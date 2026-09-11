@@ -325,6 +325,12 @@ impl ZoneName {
     pub fn as_str(&self) -> &str {
         &self.name
     }
+
+    /// The instant a local wall-clock time in this zone stands for. A time skipped by a daylight
+    /// saving change counts from after the change; a time that happens twice is the first one.
+    pub fn instant(&self, local: DateTime) -> Result<Timestamp, jiff::Error> {
+        Ok(local.to_zoned(self.zone.clone())?.timestamp())
+    }
 }
 
 impl PartialEq for ZoneName {
@@ -568,6 +574,28 @@ mod tests {
     }
 
     // 2026-09-16 is a Wednesday; Amsterdam is UTC+2 in September.
+
+    #[test]
+    fn local_times_become_instants_across_daylight_saving_changes() {
+        let zone = ZoneName::new("Europe/Amsterdam").expect("zone");
+        let summer: DateTime = "2026-09-16T17:28:00".parse().expect("datetime");
+        assert_eq!(
+            zone.instant(summer).expect("instant"),
+            at("2026-09-16T15:28:00Z")
+        );
+        // 02:30 on 29 March 2026 does not exist in Amsterdam: clocks jump from 02:00 to 03:00.
+        let skipped: DateTime = "2026-03-29T02:30:00".parse().expect("datetime");
+        assert_eq!(
+            zone.instant(skipped).expect("instant"),
+            at("2026-03-29T01:30:00Z")
+        );
+        // 02:30 on 25 October 2026 happens twice; the first is still summer time.
+        let twice: DateTime = "2026-10-25T02:30:00".parse().expect("datetime");
+        assert_eq!(
+            zone.instant(twice).expect("instant"),
+            at("2026-10-25T00:30:00Z")
+        );
+    }
 
     #[test]
     fn inside_during_opening_hours() {

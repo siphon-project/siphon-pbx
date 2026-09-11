@@ -1,0 +1,104 @@
+//! `/schedules`
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use siphon_pbx_core::schedules::{self, OverrideRequest, ScheduleRecord, ScheduleStatus};
+use siphon_pbx_flow::ids::ScheduleId;
+use siphon_pbx_flow::schedule::Schedule;
+
+use crate::AppState;
+use crate::error::ApiResult;
+use crate::session::{ApiJson, CurrentUser};
+
+pub async fn list(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Vec<ScheduleRecord>>> {
+    Ok(Json(
+        schedules::list(&state.database, &user.tenant_id).await?,
+    ))
+}
+
+pub async fn get(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ScheduleRecord>> {
+    Ok(Json(
+        schedules::get(&state.database, &user.tenant_id, &ScheduleId::from(id)).await?,
+    ))
+}
+
+pub async fn create(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiJson(body): ApiJson<Schedule>,
+) -> ApiResult<(StatusCode, Json<ScheduleRecord>)> {
+    let created = schedules::create(&state.database, &user.tenant_id, &body).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn update(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<Schedule>,
+) -> ApiResult<Json<ScheduleRecord>> {
+    Ok(Json(
+        schedules::update(
+            &state.database,
+            &user.tenant_id,
+            &ScheduleId::from(id),
+            &body,
+        )
+        .await?,
+    ))
+}
+
+pub async fn set_override(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<OverrideRequest>,
+) -> ApiResult<Json<ScheduleRecord>> {
+    Ok(Json(
+        schedules::set_override(
+            &state.database,
+            &user.tenant_id,
+            &ScheduleId::from(id),
+            body,
+            jiff::Timestamp::now(),
+        )
+        .await?,
+    ))
+}
+
+pub async fn clear_override(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ScheduleRecord>> {
+    Ok(Json(
+        schedules::clear_override(&state.database, &user.tenant_id, &ScheduleId::from(id)).await?,
+    ))
+}
+
+/// What the schedule says right now.
+pub async fn status(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ScheduleStatus>> {
+    let record = schedules::get(&state.database, &user.tenant_id, &ScheduleId::from(id)).await?;
+    Ok(Json(schedules::status(&record, jiff::Timestamp::now())))
+}
+
+pub async fn delete(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    schedules::delete(&state.database, &user.tenant_id, &ScheduleId::from(id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

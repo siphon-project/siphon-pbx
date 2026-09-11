@@ -1,0 +1,204 @@
+//! `/flows` and `/validate`.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use siphon_pbx_core::flows::{self, FlowRecord, FlowSummary, FlowVersion, PublishOutcome};
+use siphon_pbx_core::{FlowId, directory};
+use siphon_pbx_flow::model::Flow;
+use siphon_pbx_flow::validate::{Validation, validate as validate_flow};
+
+use crate::AppState;
+use crate::error::ApiResult;
+use crate::session::{ApiJson, CurrentUser};
+
+pub async fn list(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Vec<FlowSummary>>> {
+    Ok(Json(flows::list(&state.database, &user.tenant_id).await?))
+}
+
+/// A flow and what the validator says about its draft right now.
+#[derive(Serialize)]
+pub struct FlowWithValidation {
+    #[serde(flatten)]
+    flow: FlowRecord,
+    validation: Validation,
+}
+
+async fn with_validation(
+    state: &AppState,
+    user: &siphon_pbx_core::sessions::SessionUser,
+    flow: FlowRecord,
+) -> ApiResult<FlowWithValidation> {
+    let seen = directory::load(&state.database, &user.tenant_id).await?;
+    let validation = validate_flow(&flow.draft, &seen);
+    Ok(FlowWithValidation { flow, validation })
+}
+
+pub async fn get(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<FlowWithValidation>> {
+    let flow = flows::get(&state.database, &user.tenant_id, &FlowId::new(id)).await?;
+    Ok(Json(with_validation(&state, &user, flow).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewFlow {
+    name: String,
+}
+
+pub async fn create(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiJson(body): ApiJson<NewFlow>,
+) -> ApiResult<(StatusCode, Json<FlowWithValidation>)> {
+    let flow = flows::create(&state.database, &user.tenant_id, &body.name).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(with_validation(&state, &user, flow).await?),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftBody {
+    /// The revision the edit started from.
+    revision: i32,
+    flow: Flow,
+}
+
+pub async fn save_draft(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<DraftBody>,
+) -> ApiResult<Json<FlowWithValidation>> {
+    let flow = flows::save_draft(
+        &state.database,
+        &user.tenant_id,
+        &FlowId::new(id),
+        body.revision,
+        &body.flow,
+    )
+    .await?;
+    Ok(Json(with_validation(&state, &user, flow).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishBody {
+    revision: i32,
+}
+
+/// Publish the draft. A draft with errors is answered 422 with the validation.
+pub async fn publish(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<PublishBody>,
+) -> ApiResult<Response> {
+    let seen = directory::load(&state.database, &user.tenant_id).await?;
+    let outcome = flows::publish(
+        &state.database,
+        &user.tenant_id,
+        &FlowId::new(id),
+        body.revision,
+        &user.user_id,
+        &seen,
+    )
+    .await?;
+    let status = match outcome {
+        PublishOutcome::Published { .. } => StatusCode::OK,
+        PublishOutcome::Refused { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    Ok((status, Json(outcome)).into_response())
+}
+
+pub async fn versions(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<FlowVersion>>> {
+    Ok(Json(
+        flows::versions(&state.database, &user.tenant_id, &FlowId::new(id)).await?,
+    ))
+}
+
+pub async fn version(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path((id, version)): Path<(String, i32)>,
+) -> ApiResult<Json<Flow>> {
+    Ok(Json(
+        flows::version(&state.database, &user.tenant_id, &FlowId::new(id), version).await?,
+    ))
+}
+
+#[derive(Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+enum MakeLive {
+    Live {
+        #[serde(flatten)]
+        flow: FlowRecord,
+    },
+    Refused {
+        validation: Validation,
+    },
+}
+
+/// Make a published version live again. One that no longer validates is answered 422.
+pub async fn make_live(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path((id, version)): Path<(String, i32)>,
+) -> ApiResult<Response> {
+    let seen = directory::load(&state.database, &user.tenant_id).await?;
+    let result = flows::make_live(
+        &state.database,
+        &user.tenant_id,
+        &FlowId::new(id),
+        version,
+        &seen,
+    )
+    .await?;
+    Ok(match result {
+        Ok(flow) => (StatusCode::OK, Json(MakeLive::Live { flow })).into_response(),
+        Err(validation) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(MakeLive::Refused { validation }),
+        )
+            .into_response(),
+    })
+}
+
+pub async fn delete(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    flows::delete(&state.database, &user.tenant_id, &FlowId::new(id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateBody {
+    flow: Flow,
+}
+
+/// Validate a flow document (usually the editor's unsaved state) against the directory.
+pub async fn validate(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiJson(body): ApiJson<ValidateBody>,
+) -> ApiResult<Json<Validation>> {
+    let seen = directory::load(&state.database, &user.tenant_id).await?;
+    Ok(Json(validate_flow(&body.flow, &seen)))
+}

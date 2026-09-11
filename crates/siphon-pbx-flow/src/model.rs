@@ -385,7 +385,50 @@ pub struct Voicemail {
     pub mailbox: MailboxId,
 }
 
+/// Something outside the flow that a block names, and must keep existing for the flow to work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Reference<'a> {
+    Extension(&'a ExtensionId),
+    Prompt(&'a PromptId),
+    Mailbox(&'a MailboxId),
+    Schedule(&'a ScheduleId),
+    Toggle(&'a ToggleId),
+    Queue(&'a QueueId),
+}
+
+impl Block {
+    /// Everything outside the flow this block names, in the order its settings list them.
+    pub fn references(&self) -> Vec<Reference<'_>> {
+        match self {
+            Self::Inbound(_) | Self::SetVariable(_) | Self::MatchVariable(_) | Self::HangUp => {
+                Vec::new()
+            }
+            Self::TimeSchedule(block) => vec![Reference::Schedule(&block.schedule)],
+            Self::Override(block) => vec![Reference::Toggle(&block.toggle)],
+            Self::ExtensionStatus(block) => {
+                block.extensions.iter().map(Reference::Extension).collect()
+            }
+            Self::Announcement(block) => vec![Reference::Prompt(&block.prompt)],
+            Self::IvrMenu(block) => std::iter::once(Reference::Prompt(&block.prompt))
+                .chain(block.invalid_prompt.as_ref().map(Reference::Prompt))
+                .collect(),
+            Self::RingExtension(block) => vec![Reference::Extension(&block.extension)],
+            Self::RingGroup(block) => block.extensions.iter().map(Reference::Extension).collect(),
+            Self::Queue(block) => vec![Reference::Queue(&block.queue)],
+            Self::Voicemail(block) => vec![Reference::Mailbox(&block.mailbox)],
+        }
+    }
+}
+
 impl Flow {
+    /// Everything outside the flow that any of its blocks names, each once.
+    pub fn references(&self) -> std::collections::BTreeSet<Reference<'_>> {
+        self.nodes
+            .iter()
+            .flat_map(|node| node.block.references())
+            .collect()
+    }
+
     /// The node with this id.
     pub fn node(&self, id: &NodeId) -> Option<&Node> {
         self.nodes.iter().find(|node| &node.id == id)
@@ -582,6 +625,88 @@ mod tests {
         let back: Flow = serde_json::from_value(serde_json::to_value(&flow).expect("serialize"))
             .expect("reparse");
         assert_eq!(back, flow);
+    }
+
+    #[test]
+    fn a_flow_lists_everything_it_names_once() {
+        let flow = Flow {
+            name: "Main line".to_owned(),
+            nodes: vec![
+                Node {
+                    id: NodeId::from("hours"),
+                    position: Position::default(),
+                    block: Block::TimeSchedule(TimeSchedule {
+                        schedule: ScheduleId::from("office"),
+                    }),
+                },
+                Node {
+                    id: NodeId::from("menu"),
+                    position: Position::default(),
+                    block: Block::IvrMenu(IvrMenu {
+                        prompt: PromptId::from("menu"),
+                        attempts: 2,
+                        response_timeout_ms: 5000,
+                        digit_timeout_ms: 3000,
+                        invalid_prompt: Some(PromptId::from("sorry")),
+                        options: vec![],
+                    }),
+                },
+                Node {
+                    id: NodeId::from("team"),
+                    position: Position::default(),
+                    block: Block::RingGroup(RingGroup {
+                        extensions: vec![ExtensionId::from("201"), ExtensionId::from("202")],
+                        strategy: RingStrategy::All,
+                        timeout_secs: 20,
+                    }),
+                },
+                Node {
+                    id: NodeId::from("reception"),
+                    position: Position::default(),
+                    block: Block::RingExtension(RingExtension {
+                        extension: ExtensionId::from("201"),
+                        timeout_secs: 20,
+                    }),
+                },
+                Node {
+                    id: NodeId::from("closed"),
+                    position: Position::default(),
+                    block: Block::Announcement(Announcement {
+                        prompt: PromptId::from("menu"),
+                    }),
+                },
+                Node {
+                    id: NodeId::from("mailbox"),
+                    position: Position::default(),
+                    block: Block::Voicemail(Voicemail {
+                        mailbox: MailboxId::from("general"),
+                    }),
+                },
+                Node {
+                    id: NodeId::from("bye"),
+                    position: Position::default(),
+                    block: Block::HangUp,
+                },
+            ],
+            edges: vec![],
+        };
+        let office = ScheduleId::from("office");
+        let menu = PromptId::from("menu");
+        let sorry = PromptId::from("sorry");
+        let alex = ExtensionId::from("201");
+        let sam = ExtensionId::from("202");
+        let general = MailboxId::from("general");
+        let expected: std::collections::BTreeSet<Reference<'_>> = [
+            Reference::Schedule(&office),
+            Reference::Prompt(&menu),
+            Reference::Prompt(&sorry),
+            Reference::Extension(&alex),
+            Reference::Extension(&sam),
+            Reference::Mailbox(&general),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(flow.references(), expected);
     }
 
     #[test]

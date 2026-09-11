@@ -5,10 +5,10 @@
 //! same validator serve the visual editor, the simulator, the flow copilot and the live executor,
 //! so there is exactly one definition of what a valid flow is and what it does.
 //!
-//! This crate performs no I/O and has no dependency on the SIP stack. The executor drives a call
-//! through a backend trait: the live backend (in `siphon-pbx-sip`) issues real call-control
-//! actions, the simulated backend runs on a logical clock so schedules, timeouts and queue
-//! behaviour are deterministic under test.
+//! This crate performs no I/O and has no dependency on the SIP stack. The executor and the queue
+//! engine take timestamped events and answer with commands: the live adapter maps those onto
+//! siphon-sip's control plane, the simulator plays them against a scripted world on a logical
+//! clock, so schedules, timeouts and queue behaviour are deterministic under test.
 
 pub mod directory;
 pub mod executor;

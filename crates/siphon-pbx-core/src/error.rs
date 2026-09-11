@@ -1,0 +1,80 @@
+//! The one error type of the core crate. The API maps each variant to an HTTP status.
+
+/// What went wrong in a core operation.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Postgres failed or could not be reached.
+    #[error("database error: {0}")]
+    Database(#[from] tokio_postgres::Error),
+    /// The thing asked for does not exist (for this tenant).
+    #[error("{0} not found")]
+    NotFound(&'static str),
+    /// The request is well-formed but clashes with what exists: a duplicate name, a stale
+    /// revision, a prompt still used by a flow.
+    #[error("{0}")]
+    Conflict(String),
+    /// The request itself is wrong: an empty name, a number out of range, a file that is not a WAV.
+    #[error("{0}")]
+    Invalid(String),
+    /// Something stored could not be read back. Never the caller's fault.
+    #[error("stored {what} could not be read: {reason}")]
+    Corrupt { what: &'static str, reason: String },
+    /// The operating system's random number generator failed.
+    #[error("the system random number generator failed")]
+    Random,
+}
+
+/// A core result.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The SQLSTATE Postgres reports for a unique constraint violation.
+const UNIQUE_VIOLATION: &str = "23505";
+/// The SQLSTATE Postgres reports for a foreign key violation.
+const FOREIGN_KEY_VIOLATION: &str = "23503";
+
+/// Whether `error` is a unique constraint violation.
+pub(crate) fn is_unique_violation(error: &tokio_postgres::Error) -> bool {
+    error
+        .code()
+        .is_some_and(|code| code.code() == UNIQUE_VIOLATION)
+}
+
+/// Whether `error` is a foreign key violation.
+pub(crate) fn is_foreign_key_violation(error: &tokio_postgres::Error) -> bool {
+    error
+        .code()
+        .is_some_and(|code| code.code() == FOREIGN_KEY_VIOLATION)
+}
+
+/// Turn a unique violation into a [`Error::Conflict`] with `message`; pass anything else through.
+pub(crate) fn conflict_on_duplicate(
+    message: impl FnOnce() -> String,
+) -> impl FnOnce(tokio_postgres::Error) -> Error {
+    move |error| {
+        if is_unique_violation(&error) {
+            Error::Conflict(message())
+        } else {
+            Error::Database(error)
+        }
+    }
+}
+
+/// Read a JSON document stored by this crate.
+pub(crate) fn parse_stored<T: serde::de::DeserializeOwned>(
+    what: &'static str,
+    json: &str,
+) -> Result<T> {
+    serde_json::from_str(json).map_err(|error| Error::Corrupt {
+        what,
+        reason: error.to_string(),
+    })
+}
+
+/// Write a document for storage. Serializing the crate's own types cannot fail; if it ever did,
+/// the error says so rather than storing something partial.
+pub(crate) fn to_stored<T: serde::Serialize>(what: &'static str, value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|error| Error::Corrupt {
+        what,
+        reason: error.to_string(),
+    })
+}

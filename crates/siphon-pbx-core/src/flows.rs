@@ -1,0 +1,522 @@
+//! Call flows: a draft that is edited, and immutable published versions, one of which is live.
+//!
+//! Saving a draft checks the revision it was based on, so two people (or two tabs) editing the same
+//! flow cannot silently overwrite each other. Publishing validates the draft against the directory
+//! as it is now, records it as the next version and makes that version live: its inbound numbers
+//! then lead to this flow, and a number can lead to only one flow. Rolling back is making an
+//! earlier version live, which is validated the same way.
+
+use std::collections::BTreeSet;
+use std::time::SystemTime;
+
+use serde::Serialize;
+use siphon_pbx_flow::directory::Directory;
+use siphon_pbx_flow::ids::NodeId;
+use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, port};
+use siphon_pbx_flow::validate::{Validation, validate};
+use tokio_postgres::GenericClient;
+
+use crate::db::Database;
+use crate::error::{Error, Result, conflict_on_duplicate, parse_stored, to_stored};
+use crate::{FlowId, TenantId, UserId, clean_name, is_uuid, time};
+
+/// The most blocks a flow may hold.
+pub const MAX_NODES: usize = 500;
+/// The most cables a flow may hold.
+pub const MAX_EDGES: usize = 2000;
+
+/// A flow in the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FlowSummary {
+    pub id: FlowId,
+    pub name: String,
+    pub revision: i32,
+    /// The version new calls enter, if one has been published.
+    pub live_version: Option<i32>,
+    /// The newest published version.
+    pub latest_version: Option<i32>,
+    /// The inbound numbers of the live version.
+    pub numbers: Vec<String>,
+    /// Whether the draft differs from the newest published version (always true before the first).
+    pub draft_changed: bool,
+    pub updated_at: jiff::Timestamp,
+}
+
+/// A flow with its draft.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FlowRecord {
+    #[serde(flatten)]
+    pub summary: FlowSummary,
+    pub draft: Flow,
+}
+
+/// A published version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FlowVersion {
+    pub version: i32,
+    pub published_at: jiff::Timestamp,
+    /// The name of whoever published it, if their account still exists.
+    pub published_by: Option<String>,
+    pub numbers: Vec<String>,
+    pub live: bool,
+}
+
+/// What publishing did.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum PublishOutcome {
+    /// The draft is now this version, and live.
+    Published {
+        version: i32,
+        validation: Validation,
+    },
+    /// The draft has errors; nothing changed.
+    Refused { validation: Validation },
+}
+
+fn check_id(id: &FlowId) -> Result<()> {
+    if is_uuid(id.as_str()) {
+        Ok(())
+    } else {
+        Err(Error::NotFound("flow"))
+    }
+}
+
+/// A new flow's first draft: an inbound block cabled to a hang-up, ready for numbers and blocks.
+pub fn starter(name: &str) -> Flow {
+    Flow {
+        name: name.to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("inbound"),
+                position: Position { x: 40.0, y: 160.0 },
+                block: Block::Inbound(Inbound { numbers: vec![] }),
+            },
+            Node {
+                id: NodeId::from("hang-up"),
+                position: Position { x: 360.0, y: 160.0 },
+                block: Block::HangUp,
+            },
+        ],
+        edges: vec![Edge {
+            from: NodeId::from("inbound"),
+            port: port::NEXT.into(),
+            to: NodeId::from("hang-up"),
+        }],
+    }
+}
+
+fn cleaned(flow: &Flow) -> Result<Flow> {
+    let mut flow = flow.clone();
+    flow.name = clean_name("flow", &flow.name)?;
+    if flow.nodes.len() > MAX_NODES {
+        return Err(Error::Invalid(format!(
+            "a flow may hold at most {MAX_NODES} blocks"
+        )));
+    }
+    if flow.edges.len() > MAX_EDGES {
+        return Err(Error::Invalid(format!(
+            "a flow may hold at most {MAX_EDGES} cables"
+        )));
+    }
+    Ok(flow)
+}
+
+/// The inbound numbers a flow claims, each once.
+pub fn inbound_numbers(flow: &Flow) -> Vec<String> {
+    flow.nodes
+        .iter()
+        .filter_map(|node| match &node.block {
+            Block::Inbound(inbound) => Some(inbound.numbers.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+const SUMMARY: &str = "
+    flows.id::text,
+    flows.name,
+    flows.revision,
+    flows.live_version,
+    latest.version,
+    COALESCE((SELECT array_agg(number ORDER BY number) FROM flow_numbers WHERE flow_id = flows.id), '{}'),
+    flows.draft IS DISTINCT FROM latest.document,
+    flows.updated_at,
+    flows.draft::text";
+
+const FROM: &str = "
+    FROM flows
+    LEFT JOIN LATERAL (
+        SELECT version, document FROM flow_versions
+        WHERE flow_id = flows.id ORDER BY version DESC LIMIT 1
+    ) latest ON true";
+
+fn summary_from_row(row: &tokio_postgres::Row) -> Result<FlowSummary> {
+    Ok(FlowSummary {
+        id: FlowId::new(row.get::<_, String>(0)),
+        name: row.get(1),
+        revision: row.get(2),
+        live_version: row.get(3),
+        latest_version: row.get(4),
+        numbers: row.get(5),
+        draft_changed: row.get(6),
+        updated_at: time::timestamp(row.get::<_, SystemTime>(7))?,
+    })
+}
+
+fn record_from_row(row: &tokio_postgres::Row) -> Result<FlowRecord> {
+    Ok(FlowRecord {
+        summary: summary_from_row(row)?,
+        draft: parse_stored("flow", row.get(8))?,
+    })
+}
+
+async fn fetch(client: &impl GenericClient, tenant: &TenantId, id: &FlowId) -> Result<FlowRecord> {
+    let row = client
+        .query_opt(
+            &format!("SELECT {SUMMARY} {FROM} WHERE flows.tenant_id = $1::text::uuid AND flows.id = $2::text::uuid"),
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("flow"))?;
+    record_from_row(&row)
+}
+
+/// All flows, by name.
+pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<FlowSummary>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT {SUMMARY} {FROM} WHERE flows.tenant_id = $1::text::uuid ORDER BY flows.name"
+            ),
+            &[&tenant.as_str()],
+        )
+        .await?;
+    rows.iter().map(summary_from_row).collect()
+}
+
+/// One flow with its draft.
+pub async fn get(database: &Database, tenant: &TenantId, id: &FlowId) -> Result<FlowRecord> {
+    check_id(id)?;
+    let connection = database.get().await?;
+    fetch(&*connection, tenant, id).await
+}
+
+fn duplicate(name: &str) -> impl FnOnce() -> String + '_ {
+    move || format!("a flow named \u{201c}{name}\u{201d} already exists")
+}
+
+/// Create a flow with a starter draft.
+pub async fn create(database: &Database, tenant: &TenantId, name: &str) -> Result<FlowRecord> {
+    let name = clean_name("flow", name)?;
+    let draft = to_stored("flow", &starter(&name))?;
+    let connection = database.get().await?;
+    let id: String = connection
+        .query_one(
+            "INSERT INTO flows (tenant_id, draft) VALUES ($1::text::uuid, $2::text::jsonb) RETURNING id::text",
+            &[&tenant.as_str(), &draft],
+        )
+        .await
+        .map_err(conflict_on_duplicate(duplicate(&name)))?
+        .get(0);
+    fetch(&*connection, tenant, &FlowId::new(id)).await
+}
+
+/// Save the draft, if it is still at `revision`.
+pub async fn save_draft(
+    database: &Database,
+    tenant: &TenantId,
+    id: &FlowId,
+    revision: i32,
+    flow: &Flow,
+) -> Result<FlowRecord> {
+    check_id(id)?;
+    let flow = cleaned(flow)?;
+    let draft = to_stored("flow", &flow)?;
+    let connection = database.get().await?;
+    let updated = connection
+        .execute(
+            "UPDATE flows SET draft = $4::text::jsonb, revision = revision + 1, updated_at = now()
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid AND revision = $3",
+            &[&tenant.as_str(), &id.as_str(), &revision, &draft],
+        )
+        .await
+        .map_err(conflict_on_duplicate(duplicate(&flow.name)))?;
+    if updated == 0 {
+        let current = fetch(&*connection, tenant, id).await?;
+        return Err(Error::Conflict(format!(
+            "the flow was saved elsewhere since you opened it (revision {} is newer than {revision}); reload it to continue",
+            current.summary.revision
+        )));
+    }
+    fetch(&*connection, tenant, id).await
+}
+
+/// Make `flow` the live document of flow `id`: point its numbers at it. Refused if another flow's
+/// live version already claims one of them.
+async fn claim_numbers(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &FlowId,
+    flow: &Flow,
+) -> Result<()> {
+    let numbers = inbound_numbers(flow);
+    let taken = client
+        .query(
+            "SELECT flow_numbers.number, flows.name, flow_numbers.tenant_id = $1::text::uuid
+             FROM flow_numbers JOIN flows ON flows.id = flow_numbers.flow_id
+             WHERE flow_numbers.number = ANY($3) AND flow_numbers.flow_id <> $2::text::uuid
+             ORDER BY flow_numbers.number",
+            &[&tenant.as_str(), &id.as_str(), &numbers],
+        )
+        .await?;
+    if let Some(row) = taken.first() {
+        let number: String = row.get(0);
+        let same_tenant: bool = row.get(2);
+        return Err(Error::Conflict(if same_tenant {
+            format!(
+                "{number} already leads to flow \u{201c}{}\u{201d}; remove it there first",
+                row.get::<_, String>(1)
+            )
+        } else {
+            format!("{number} is in use elsewhere on this system")
+        }));
+    }
+    client
+        .execute(
+            "DELETE FROM flow_numbers WHERE flow_id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?;
+    for number in &numbers {
+        client
+            .execute(
+                "INSERT INTO flow_numbers (number, tenant_id, flow_id) VALUES ($1, $2::text::uuid, $3::text::uuid)",
+                &[number, &tenant.as_str(), &id.as_str()],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Publish the draft, if it is still at `revision` and valid against `directory`.
+pub async fn publish(
+    database: &Database,
+    tenant: &TenantId,
+    id: &FlowId,
+    revision: i32,
+    user: &UserId,
+    directory: &(dyn Directory + Sync),
+) -> Result<PublishOutcome> {
+    check_id(id)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
+        .query_opt(
+            "SELECT draft::text, revision FROM flows
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("flow"))?;
+    let draft: Flow = parse_stored("flow", row.get(0))?;
+    let current: i32 = row.get(1);
+    if current != revision {
+        return Err(Error::Conflict(format!(
+            "the flow was saved elsewhere since you opened it (revision {current} is newer than {revision}); reload it before publishing"
+        )));
+    }
+    let validation = validate(&draft, directory);
+    if !validation.is_publishable() {
+        return Ok(PublishOutcome::Refused { validation });
+    }
+    let version: i32 = transaction
+        .query_one(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM flow_versions WHERE flow_id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?
+        .get(0);
+    let document = to_stored("flow", &draft)?;
+    transaction
+        .execute(
+            "INSERT INTO flow_versions (flow_id, tenant_id, version, document, published_by)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::jsonb, $5::text::uuid)",
+            &[
+                &id.as_str(),
+                &tenant.as_str(),
+                &version,
+                &document,
+                &user.as_str(),
+            ],
+        )
+        .await?;
+    transaction
+        .execute(
+            "UPDATE flows SET live_version = $2 WHERE id = $1::text::uuid",
+            &[&id.as_str(), &version],
+        )
+        .await?;
+    claim_numbers(&transaction, tenant, id, &draft).await?;
+    transaction.commit().await?;
+    Ok(PublishOutcome::Published {
+        version,
+        validation,
+    })
+}
+
+/// Every published version, newest first.
+pub async fn versions(
+    database: &Database,
+    tenant: &TenantId,
+    id: &FlowId,
+) -> Result<Vec<FlowVersion>> {
+    check_id(id)?;
+    let connection = database.get().await?;
+    let live: Option<i32> = connection
+        .query_opt(
+            "SELECT live_version FROM flows WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("flow"))?
+        .get(0);
+    let rows = connection
+        .query(
+            "SELECT flow_versions.version, flow_versions.published_at, users.name, flow_versions.document::text
+             FROM flow_versions LEFT JOIN users ON users.id = flow_versions.published_by
+             WHERE flow_versions.flow_id = $1::text::uuid
+             ORDER BY flow_versions.version DESC",
+            &[&id.as_str()],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let version: i32 = row.get(0);
+            let document: Flow = parse_stored("flow version", row.get(3))?;
+            Ok(FlowVersion {
+                version,
+                published_at: time::timestamp(row.get::<_, SystemTime>(1))?,
+                published_by: row.get(2),
+                numbers: inbound_numbers(&document),
+                live: live == Some(version),
+            })
+        })
+        .collect()
+}
+
+/// One published version's document.
+pub async fn version(
+    database: &Database,
+    tenant: &TenantId,
+    id: &FlowId,
+    version: i32,
+) -> Result<Flow> {
+    check_id(id)?;
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT document::text FROM flow_versions
+             WHERE tenant_id = $1::text::uuid AND flow_id = $2::text::uuid AND version = $3",
+            &[&tenant.as_str(), &id.as_str(), &version],
+        )
+        .await?
+        .ok_or(Error::NotFound("flow version"))?;
+    parse_stored("flow version", row.get(0))
+}
+
+/// Make an earlier (or the latest) version live again, if it is still valid against `directory`.
+pub async fn make_live(
+    database: &Database,
+    tenant: &TenantId,
+    id: &FlowId,
+    version: i32,
+    directory: &(dyn Directory + Sync),
+) -> Result<std::result::Result<FlowRecord, Validation>> {
+    check_id(id)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
+        .query_opt(
+            "SELECT flow_versions.document::text FROM flow_versions
+             JOIN flows ON flows.id = flow_versions.flow_id
+             WHERE flows.tenant_id = $1::text::uuid AND flows.id = $2::text::uuid
+               AND flow_versions.version = $3
+             FOR UPDATE OF flows",
+            &[&tenant.as_str(), &id.as_str(), &version],
+        )
+        .await?
+        .ok_or(Error::NotFound("flow version"))?;
+    let document: Flow = parse_stored("flow version", row.get(0))?;
+    let validation = validate(&document, directory);
+    if !validation.is_publishable() {
+        return Ok(Err(validation));
+    }
+    transaction
+        .execute(
+            "UPDATE flows SET live_version = $2 WHERE id = $1::text::uuid",
+            &[&id.as_str(), &version],
+        )
+        .await?;
+    claim_numbers(&transaction, tenant, id, &document).await?;
+    let record = fetch(&transaction, tenant, id).await?;
+    transaction.commit().await?;
+    Ok(Ok(record))
+}
+
+/// Delete a flow and all its versions. Its numbers stop leading anywhere.
+pub async fn delete(database: &Database, tenant: &TenantId, id: &FlowId) -> Result<()> {
+    check_id(id)?;
+    let connection = database.get().await?;
+    let deleted = connection
+        .execute(
+            "DELETE FROM flows WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?;
+    if deleted == 0 {
+        return Err(Error::NotFound("flow"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siphon_pbx_flow::directory::StaticDirectory;
+    use siphon_pbx_flow::validate::IssueCode;
+
+    #[test]
+    fn a_new_flow_starts_cabled_but_asks_for_a_number() {
+        let flow = starter("Main line");
+        let validation = validate(&flow, &StaticDirectory::new());
+        assert_eq!(validation.with_code(IssueCode::NoNumbers).count(), 1);
+        assert!(!validation.is_publishable());
+        assert_eq!(validation.issues.len(), 1, "{:?}", validation.issues);
+    }
+
+    #[test]
+    fn inbound_numbers_are_listed_once_each_in_order() {
+        let mut flow = starter("Main line");
+        flow.nodes[0].block = Block::Inbound(Inbound {
+            numbers: vec![
+                "+15550101".to_owned(),
+                "+15550100".to_owned(),
+                "+15550101".to_owned(),
+            ],
+        });
+        assert_eq!(inbound_numbers(&flow), vec!["+15550100", "+15550101"]);
+    }
+
+    #[test]
+    fn oversized_flows_are_refused() {
+        let mut flow = starter("Big");
+        let node = flow.nodes[1].clone();
+        flow.nodes = vec![node; MAX_NODES + 1];
+        assert!(cleaned(&flow).is_err());
+    }
+}

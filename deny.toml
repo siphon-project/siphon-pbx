@@ -21,13 +21,13 @@ ignore = []
 [bans]
 multiple-versions = "warn"
 wildcards = "warn"
-# No C-FFI ban list: the binary embeds siphon-sip, which legitimately links C libraries
-# (jemalloc, libsctp, netlink) and, until its `python` feature becomes optional, CPython. The
-# crates of this workspace themselves forbid `unsafe` (see Cargo.toml).
+# The workspace crates depend on each other by path; they are never published, so a path
+# dependency without a version is not a wildcard anyone resolves from a registry.
+allow-wildcard-paths = true
 
 [licenses]
-# siphon-pbx is MIT; keep dependencies OSI-permissive. Same allow-list as siphon-sip, because the
-# binary's graph is a superset of siphon-sip's.
+# siphon-pbx is MIT; keep dependencies OSI-permissive. Same allow-list as siphon-sip: the server's
+# dependencies are all crates siphon-sip already uses.
 version = 2
 allow = [
     "MIT",
@@ -55,6 +55,5 @@ ignore = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# siphon-sip is consumed by git rev (it is not on crates.io as the embeddable library we need).
-# Added here in the same change that adds the dependency, never ahead of it.
+# No git dependencies. siphon-pbx talks to siphon-sip over its control plane and links none of it.
 allow-git = []

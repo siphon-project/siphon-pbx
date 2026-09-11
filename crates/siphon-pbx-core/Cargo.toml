@@ -1,0 +1,29 @@
+[package]
+name = "siphon-pbx-core"
+description = "Configuration, domain and Postgres storage for siphon-pbx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Integration tests against a real Postgres, found through SIPHON_PBX_TEST_DATABASE_URL. Off by
+# default so a plain `cargo test` needs nothing running; CI enables it with --all-features and a
+# Postgres service container.
+postgres-tests = []
+
+[dependencies]
+jiff.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+siphon-pbx-flow = { path = "../siphon-pbx-flow" }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true

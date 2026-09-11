@@ -1,0 +1,281 @@
+//! The HTTP API and the embedded web UI.
+//!
+//! The UI uses exactly this API; there are no private endpoints. Everything under `/api/v1` speaks
+//! JSON (prompt audio excepted) and needs a session, apart from the status, setup and sign-in
+//! endpoints. Requests that change something must carry the `X-Requested-With` header, which a
+//! page on another site cannot add without the browser asking this server first (and it never
+//! agrees), so a session cookie alone can never make a change.
+
+mod error;
+mod routes;
+mod session;
+mod simulation;
+mod ui;
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use siphon_pbx_core::db::Database;
+use siphon_pbx_core::prompts::MAX_PROMPT_BYTES;
+
+pub use error::ApiError;
+pub use session::SESSION_COOKIE;
+pub use ui::ui_is_built;
+
+/// The header a changing request must carry, and its value.
+pub const REQUESTED_WITH: &str = "x-requested-with";
+pub const REQUESTED_WITH_VALUE: &str = "siphon-pbx";
+
+/// The largest JSON body accepted (a flow of a few hundred blocks is well under this).
+const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+/// The one-time code that authorises setup, while setup is open.
+#[derive(Debug, Default)]
+pub struct SetupGate {
+    code: Mutex<Option<String>>,
+}
+
+impl SetupGate {
+    /// A gate that accepts `code`.
+    pub fn open(code: String) -> Self {
+        Self {
+            code: Mutex::new(Some(code)),
+        }
+    }
+
+    /// A gate that accepts nothing: setup is done.
+    pub fn closed() -> Self {
+        Self::default()
+    }
+
+    /// Whether `candidate` is the code. Compared in constant time.
+    pub fn accepts(&self, candidate: &str) -> bool {
+        let guard = self
+            .code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_deref().is_some_and(|code| {
+            code.len() == candidate.len()
+                && code
+                    .bytes()
+                    .zip(candidate.bytes())
+                    .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+                    == 0
+        })
+    }
+
+    /// Close the gate once setup has been completed.
+    pub fn close(&self) {
+        *self
+            .code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// What every handler can reach.
+#[derive(Clone)]
+pub struct AppState {
+    pub database: Database,
+    pub setup: Arc<SetupGate>,
+    /// Mark the session cookie Secure (the UI is served over HTTPS).
+    pub secure_cookies: bool,
+    /// This build's version, shown in the UI and recorded in the instance registry.
+    pub release: &'static str,
+}
+
+/// The whole application: API, UI and the middleware around them.
+pub fn router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/status", get(routes::system::status))
+        .route("/setup", post(routes::system::setup))
+        .route(
+            "/session",
+            get(routes::system::session)
+                .post(routes::system::sign_in)
+                .delete(routes::system::sign_out),
+        )
+        .route(
+            "/organisation",
+            get(routes::system::organisation).put(routes::system::update_organisation),
+        )
+        .route("/system", get(routes::system::system))
+        .route(
+            "/extensions",
+            get(routes::extensions::list).post(routes::extensions::create),
+        )
+        .route(
+            "/extensions/{number}",
+            put(routes::extensions::update).delete(routes::extensions::delete),
+        )
+        .route(
+            "/prompts",
+            get(routes::prompts::list)
+                .post(routes::prompts::create)
+                .layer(DefaultBodyLimit::max(MAX_PROMPT_BYTES + 64 * 1024)),
+        )
+        .route(
+            "/prompts/{id}",
+            put(routes::prompts::update).delete(routes::prompts::delete),
+        )
+        .route("/prompts/{id}/audio", get(routes::prompts::audio))
+        .route(
+            "/mailboxes",
+            get(routes::mailboxes::list).post(routes::mailboxes::create),
+        )
+        .route(
+            "/mailboxes/{id}",
+            put(routes::mailboxes::update).delete(routes::mailboxes::delete),
+        )
+        .route(
+            "/schedules",
+            get(routes::schedules::list).post(routes::schedules::create),
+        )
+        .route(
+            "/schedules/{id}",
+            get(routes::schedules::get)
+                .put(routes::schedules::update)
+                .delete(routes::schedules::delete),
+        )
+        .route(
+            "/schedules/{id}/override",
+            put(routes::schedules::set_override).delete(routes::schedules::clear_override),
+        )
+        .route("/schedules/{id}/status", get(routes::schedules::status))
+        .route(
+            "/toggles",
+            get(routes::toggles::list).post(routes::toggles::create),
+        )
+        .route(
+            "/toggles/{id}",
+            put(routes::toggles::update).delete(routes::toggles::delete),
+        )
+        .route(
+            "/queues",
+            get(routes::queues::list).post(routes::queues::create),
+        )
+        .route(
+            "/queues/{id}",
+            get(routes::queues::get)
+                .put(routes::queues::update)
+                .delete(routes::queues::delete),
+        )
+        .route(
+            "/flows",
+            get(routes::flows::list).post(routes::flows::create),
+        )
+        .route(
+            "/flows/{id}",
+            get(routes::flows::get).delete(routes::flows::delete),
+        )
+        .route("/flows/{id}/draft", put(routes::flows::save_draft))
+        .route("/flows/{id}/publish", post(routes::flows::publish))
+        .route("/flows/{id}/versions", get(routes::flows::versions))
+        .route(
+            "/flows/{id}/versions/{version}",
+            get(routes::flows::version),
+        )
+        .route(
+            "/flows/{id}/versions/{version}/live",
+            post(routes::flows::make_live),
+        )
+        .route("/validate", post(routes::flows::validate))
+        .route("/simulate", post(simulation::simulate))
+        .fallback(api_not_found)
+        .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
+        .layer(middleware::from_fn(require_requested_with));
+
+    Router::new()
+        .nest("/api/v1", api)
+        .fallback(ui::serve)
+        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn(log_request))
+        .with_state(state)
+}
+
+async fn api_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such endpoint")
+}
+
+/// Refuse changing requests that lack the `X-Requested-With` header.
+async fn require_requested_with(request: Request, next: Next) -> Response {
+    let safe = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    let marked = request
+        .headers()
+        .get(REQUESTED_WITH)
+        .is_some_and(|value| value == REQUESTED_WITH_VALUE);
+    if safe || marked {
+        next.run(request).await
+    } else {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("changing requests must carry {REQUESTED_WITH}: {REQUESTED_WITH_VALUE}"),
+        )
+        .into_response()
+    }
+}
+
+/// Headers every response carries: no sniffing, no framing, and a content security policy that
+/// allows only this origin (inline styles excepted: the flow canvas positions blocks with them).
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+    );
+    response
+}
+
+async fn log_request(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let started = Instant::now();
+    let response = next.run(request).await;
+    let status = response.status();
+    let elapsed_ms = started.elapsed().as_millis();
+    if status.is_server_error() {
+        tracing::warn!(%method, path, status = status.as_u16(), elapsed_ms, "request failed");
+    } else {
+        tracing::debug!(%method, path, status = status.as_u16(), elapsed_ms, "request");
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_setup_gate_accepts_only_its_code_and_only_while_open() {
+        let gate = SetupGate::open("5f2a9c".to_owned());
+        assert!(gate.accepts("5f2a9c"));
+        assert!(!gate.accepts("5f2a9d"));
+        assert!(!gate.accepts("5f2a9"));
+        assert!(!gate.accepts(""));
+        gate.close();
+        assert!(!gate.accepts("5f2a9c"));
+        assert!(!SetupGate::closed().accepts(""));
+    }
+}

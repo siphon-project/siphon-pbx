@@ -1,0 +1,292 @@
+//! Schema migrations, written for rolling upgrades.
+//!
+//! A rolling upgrade runs the old and the new release side by side against one database until the
+//! old one has finished its calls. So a migration is either:
+//!
+//! - **expanding**: it only adds (a table, a nullable column, an index), and the releases before it
+//!   keep working. Its `compatible_from` stays at the previous migration's value.
+//! - **contracting**: it removes or changes something an older release still uses. Its
+//!   `compatible_from` is raised to the first schema version whose release no longer needs it.
+//!
+//! Two gates follow from that, both enforced here rather than left to the operator:
+//!
+//! - a release refuses to start against a database migrated past what it can run with: an applied
+//!   migration it does not know has `compatible_from` above its own latest version;
+//! - a release does not apply a migration while a running instance of an older release would break
+//!   under it (see [`crate::instances`]); it reports which instances are in the way instead.
+//!
+//! Migrations are numbered SQL files embedded in the binary. They run one at a time, each in its own
+//! transaction, under an advisory lock so two instances starting together do not race.
+
+use std::time::Duration;
+
+use tokio_postgres::Client;
+
+use crate::error::Error;
+
+/// One schema change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Migration {
+    pub version: i32,
+    pub name: &'static str,
+    /// The oldest schema version whose release still runs correctly once this migration is applied.
+    pub compatible_from: i32,
+    pub sql: &'static str,
+}
+
+/// This release's migrations, oldest first.
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "initial",
+    compatible_from: 1,
+    sql: include_str!("../migrations/0001_initial.sql"),
+}];
+
+/// The schema version this release is written against.
+pub fn latest_version() -> i32 {
+    MIGRATIONS.last().map_or(0, |migration| migration.version)
+}
+
+/// Serialises migrations between processes. An arbitrary constant; it only has to be the same in
+/// every release.
+const MIGRATION_LOCK: i64 = 0x5349_5048_4f4e_5042;
+
+/// How recently an instance must have been seen to count as running.
+pub const INSTANCE_LIVENESS: Duration = Duration::from_secs(30);
+
+/// Why migrating stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum MigrationError {
+    #[error(transparent)]
+    Database(#[from] tokio_postgres::Error),
+    #[error(
+        "the database is at schema {applied}, migrated by a newer release that needs at least schema {needs}; this release only knows schema {known}, so it cannot run against it"
+    )]
+    TooNew {
+        applied: i32,
+        needs: i32,
+        known: i32,
+    },
+    #[error(
+        "migration {version} is recorded as {recorded:?} in the database but this release calls it {expected:?}; the database was migrated by a different build"
+    )]
+    Diverged {
+        version: i32,
+        recorded: String,
+        expected: &'static str,
+    },
+    #[error(
+        "migration {version} ({name}) would break {instances} running on schema {oldest}; it needs schema {needs} or newer. Let the older release drain and stop, then start this one again"
+    )]
+    OlderInstancesRunning {
+        version: i32,
+        name: &'static str,
+        instances: String,
+        oldest: i32,
+        needs: i32,
+    },
+    #[error("the migration list is malformed: {0}")]
+    Malformed(String),
+}
+
+impl From<MigrationError> for Error {
+    fn from(error: MigrationError) -> Self {
+        match error {
+            MigrationError::Database(error) => Error::Database(error),
+            other => Error::Conflict(other.to_string()),
+        }
+    }
+}
+
+/// What [`migrate`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationReport {
+    /// The versions this call applied.
+    pub applied: Vec<i32>,
+    /// The highest version in the database afterwards.
+    pub schema_version: i32,
+}
+
+fn check_list(migrations: &[Migration]) -> std::result::Result<(), MigrationError> {
+    let mut previous: Option<&Migration> = None;
+    for migration in migrations {
+        if migration.compatible_from > migration.version || migration.compatible_from < 1 {
+            return Err(MigrationError::Malformed(format!(
+                "migration {} has compatible_from {}",
+                migration.version, migration.compatible_from
+            )));
+        }
+        if let Some(previous) = previous {
+            if migration.version != previous.version + 1 {
+                return Err(MigrationError::Malformed(format!(
+                    "migration {} follows {}; versions must count up by one",
+                    migration.version, previous.version
+                )));
+            }
+            if migration.compatible_from < previous.compatible_from {
+                return Err(MigrationError::Malformed(format!(
+                    "migration {} lowers compatible_from below migration {}'s",
+                    migration.version, previous.version
+                )));
+            }
+        }
+        previous = Some(migration);
+    }
+    Ok(())
+}
+
+/// Bring the database up to `migrations`, refusing when that would break a running instance or
+/// when the database is ahead of what this release can run with.
+pub async fn migrate(
+    client: &mut Client,
+    migrations: &[Migration],
+) -> std::result::Result<MigrationReport, MigrationError> {
+    check_list(migrations)?;
+    let known = migrations.last().map_or(0, |migration| migration.version);
+    let mut applied_now = Vec::new();
+    loop {
+        let transaction = client.transaction().await?;
+        transaction
+            .execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
+            .await?;
+        transaction
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                     version integer PRIMARY KEY,
+                     name text NOT NULL,
+                     compatible_from integer NOT NULL,
+                     applied_at timestamptz NOT NULL DEFAULT now()
+                 )",
+            )
+            .await?;
+        let rows = transaction
+            .query(
+                "SELECT version, name, compatible_from FROM schema_migrations ORDER BY version",
+                &[],
+            )
+            .await?;
+        let mut schema_version = 0;
+        for row in &rows {
+            let version: i32 = row.get(0);
+            let name: String = row.get(1);
+            let compatible_from: i32 = row.get(2);
+            schema_version = schema_version.max(version);
+            match migrations
+                .iter()
+                .find(|migration| migration.version == version)
+            {
+                Some(migration) if migration.name != name => {
+                    return Err(MigrationError::Diverged {
+                        version,
+                        recorded: name,
+                        expected: migration.name,
+                    });
+                }
+                Some(_) => {}
+                None if compatible_from > known => {
+                    return Err(MigrationError::TooNew {
+                        applied: version,
+                        needs: compatible_from,
+                        known,
+                    });
+                }
+                None => {}
+            }
+        }
+        let Some(next) = migrations
+            .iter()
+            .find(|migration| migration.version > schema_version)
+        else {
+            transaction.commit().await?;
+            return Ok(MigrationReport {
+                applied: applied_now,
+                schema_version,
+            });
+        };
+        refuse_if_older_instances_would_break(&transaction, next).await?;
+        transaction.batch_execute(next.sql).await?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, name, compatible_from) VALUES ($1, $2, $3)",
+                &[&next.version, &next.name, &next.compatible_from],
+            )
+            .await?;
+        transaction.commit().await?;
+        tracing::info!(
+            version = next.version,
+            name = next.name,
+            "applied database migration"
+        );
+        applied_now.push(next.version);
+    }
+}
+
+async fn refuse_if_older_instances_would_break(
+    transaction: &tokio_postgres::Transaction<'_>,
+    migration: &Migration,
+) -> std::result::Result<(), MigrationError> {
+    let registry_exists: bool = transaction
+        .query_one("SELECT to_regclass('instances') IS NOT NULL", &[])
+        .await?
+        .get(0);
+    if !registry_exists {
+        return Ok(());
+    }
+    let liveness = i64::try_from(INSTANCE_LIVENESS.as_secs()).unwrap_or(i64::MAX);
+    let rows = transaction
+        .query(
+            "SELECT release, schema_version FROM instances
+             WHERE last_seen > now() - make_interval(secs => $1::bigint::double precision)
+               AND schema_version < $2
+             ORDER BY schema_version",
+            &[&liveness, &migration.compatible_from],
+        )
+        .await?;
+    let Some(oldest) = rows.first().map(|row| row.get::<_, i32>(1)) else {
+        return Ok(());
+    };
+    let instances = rows
+        .iter()
+        .map(|row| {
+            let release: String = row.get(0);
+            let schema: i32 = row.get(1);
+            format!("release {release} (schema {schema})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(MigrationError::OlderInstancesRunning {
+        version: migration.version,
+        name: migration.name,
+        instances,
+        oldest,
+        needs: migration.compatible_from,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn migration(version: i32, compatible_from: i32) -> Migration {
+        Migration {
+            version,
+            name: "m",
+            compatible_from,
+            sql: "",
+        }
+    }
+
+    #[test]
+    fn the_shipped_list_is_well_formed() {
+        check_list(MIGRATIONS).expect("well formed");
+        assert_eq!(latest_version(), MIGRATIONS.len() as i32);
+    }
+
+    #[test]
+    fn versions_count_up_by_one_and_compatibility_never_goes_back() {
+        assert!(check_list(&[migration(1, 1), migration(3, 1)]).is_err());
+        assert!(check_list(&[migration(1, 1), migration(2, 3)]).is_err());
+        assert!(check_list(&[migration(1, 1), migration(2, 2), migration(3, 1)]).is_err());
+        check_list(&[migration(1, 1), migration(2, 1), migration(3, 2)]).expect("valid");
+    }
+}

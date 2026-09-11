@@ -1,0 +1,121 @@
+//! Configuration, domain and Postgres storage for siphon-pbx.
+//!
+//! Every function that touches the PBX's configuration takes the [`TenantId`] it acts for; the
+//! product is single-tenant for now, but nothing in storage assumes it. Documents the flow crate
+//! defines (a [`siphon_pbx_flow::model::Flow`], a schedule, queue settings) are stored as the JSON
+//! the API exchanges and read back through the same serde definitions, so there is one shape for
+//! each.
+
+pub mod config;
+pub mod db;
+pub mod directory;
+pub mod error;
+pub mod extensions;
+pub mod flows;
+pub mod instances;
+pub mod mailboxes;
+pub mod migrate;
+pub mod organisation;
+pub mod password;
+pub mod prompts;
+pub mod queues;
+pub mod references;
+pub mod schedules;
+pub mod sessions;
+pub mod setup;
+#[cfg(feature = "postgres-tests")]
+pub mod testing;
+pub mod time;
+pub mod toggles;
+pub mod wav;
+
+use serde::{Deserialize, Serialize};
+
+pub use error::{Error, Result};
+
+macro_rules! uuid_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            /// Wrap an identifier read from the database.
+            pub fn new(value: impl Into<String>) -> Self {
+                Self(value.into())
+            }
+
+            /// The identifier as text.
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(&self.0)
+            }
+        }
+    };
+}
+
+uuid_id!(
+    /// The organisation a piece of configuration belongs to.
+    TenantId
+);
+uuid_id!(
+    /// An administrator account.
+    UserId
+);
+uuid_id!(
+    /// A call flow (all its versions share it).
+    FlowId
+);
+
+/// Whether `text` is a UUID in its canonical hyphenated form. Identifiers in URLs are checked with
+/// this before they reach a query, so a malformed one is "not found" rather than a database error.
+pub fn is_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+/// A name for something an administrator creates: trimmed, not empty, at most 80 characters.
+pub(crate) fn clean_name(what: &str, name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Invalid(format!("the {what} needs a name")));
+    }
+    if trimmed.chars().count() > 80 {
+        return Err(Error::Invalid(format!(
+            "the {what}'s name may have at most 80 characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_canonical_uuids_pass() {
+        assert!(is_uuid("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b"));
+        assert!(is_uuid("0B6C3F5E-2A4D-4E0F-9A4B-1C2D3E4F5A6B"));
+        assert!(!is_uuid("0b6c3f5e2a4d4e0f9a4b1c2d3e4f5a6b"));
+        assert!(!is_uuid("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6"));
+        assert!(!is_uuid("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6g"));
+        assert!(!is_uuid("../../etc/passwd"));
+    }
+
+    #[test]
+    fn names_are_trimmed_and_bounded() {
+        assert_eq!(clean_name("queue", "  Sales ").expect("valid"), "Sales");
+        assert!(clean_name("queue", "   ").is_err());
+        assert!(clean_name("queue", &"x".repeat(81)).is_err());
+    }
+}

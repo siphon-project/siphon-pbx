@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::directory::{Directory, ExtensionState};
 use crate::ids::{ExtensionId, PromptId, QueueId};
+use crate::model::Reference;
 
 /// Which free agents are offered the caller at the front of the line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +80,24 @@ pub struct QueueSettings {
     /// How long an agent is left alone after a queue call ends.
     pub wrap_up_secs: u16,
     pub members: Vec<QueueMember>,
+}
+
+impl QueueSettings {
+    /// Everything outside the queue its settings name: members, then hold music and the
+    /// announcement prompt.
+    pub fn references(&self) -> Vec<Reference<'_>> {
+        self.members
+            .iter()
+            .map(|member| Reference::Extension(&member.extension))
+            .chain(self.hold_music.as_ref().map(Reference::Prompt))
+            .chain(
+                self.announcements
+                    .as_ref()
+                    .and_then(|announcements| announcements.prompt.as_ref())
+                    .map(Reference::Prompt),
+            )
+            .collect()
+    }
 }
 
 /// The runtime's handle for one call in a queue.
@@ -671,6 +690,30 @@ mod tests {
             .fold(StaticDirectory::new(), |directory, (extension, state)| {
                 directory.with_extension_state(*extension, *state)
             })
+    }
+
+    #[test]
+    fn settings_name_their_members_and_prompts() {
+        let mut sales = settings(
+            QueueStrategy::Linear,
+            vec![member("201", 1), member("202", 2)],
+        );
+        sales.announcements = Some(QueueAnnouncements {
+            every_secs: 30,
+            position: true,
+            prompt: Some(PromptId::from("thanks")),
+        });
+        let (alex, sam) = (ExtensionId::from("201"), ExtensionId::from("202"));
+        let (hold, thanks) = (PromptId::from("hold"), PromptId::from("thanks"));
+        assert_eq!(
+            sales.references(),
+            vec![
+                Reference::Extension(&alex),
+                Reference::Extension(&sam),
+                Reference::Prompt(&hold),
+                Reference::Prompt(&thanks),
+            ]
+        );
     }
 
     fn engine(settings: QueueSettings) -> QueueEngine {
