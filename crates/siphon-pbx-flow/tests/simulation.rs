@@ -1,0 +1,1174 @@
+//! Every block, out of every one of its ports, driven through the simulator.
+//!
+//! These are the simulator halves of the flow test cases; each gains a SIPp twin once the live
+//! backend exists.
+
+// This whole crate is test code. The workspace denies unwrap/expect in production code and clippy.toml
+// allows them in `#[test]` functions, but that allowance does not reach the fixture helpers beside
+// them, so it is restated here for this test crate only.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use jiff::Timestamp;
+use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
+use siphon_pbx_flow::executor::{Command, Outcome, Step};
+use siphon_pbx_flow::ids::{
+    ExtensionId, MailboxId, NodeId, PortId, PromptId, ScheduleId, ToggleId,
+};
+use siphon_pbx_flow::model::{
+    Announcement, Block, Edge, ExtensionStatus, Flow, Inbound, IvrMenu, IvrOption, MatchCase,
+    MatchVariable, Matcher, Node, Override, Position, RingExtension, RingGroup, RingStrategy,
+    SetVariable, TimeSchedule, ValueSource, Voicemail, port, variable,
+};
+use siphon_pbx_flow::schedule::{
+    ClockTime, Day, Holiday, OverrideReset, Schedule, ScheduleOutcome, ScheduleOverride,
+    WeeklyRule, ZoneName,
+};
+use siphon_pbx_flow::sim::{BEEP_MS, KeyPress, Phone, PhoneState, Scenario, Simulation, simulate};
+use siphon_pbx_flow::validate::validate;
+
+// ── fixtures ────────────────────────────────────────────────────────────────────────────────────────
+
+const MENU_MS: u64 = 6_400;
+const CLOSED_MS: u64 = 3_000;
+const INVALID_MS: u64 = 1_500;
+const GREETING_MS: u64 = 4_000;
+
+/// Wednesday 16 Sep 2026, 17:28 in Amsterdam: inside office hours.
+const WEDNESDAY_1728: &str = "2026-09-16T15:28:00Z";
+/// Wednesday 16 Sep 2026, 18:05 in Amsterdam: after closing.
+const WEDNESDAY_1805: &str = "2026-09-16T16:05:00Z";
+/// Friday 25 Dec 2026, 11:00 in Amsterdam: a holiday.
+const CHRISTMAS: &str = "2026-12-25T10:00:00Z";
+
+fn at(text: &str) -> Timestamp {
+    text.parse().expect("timestamp")
+}
+
+fn office_hours() -> Schedule {
+    Schedule {
+        name: "Office hours".to_owned(),
+        time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        weekly: vec![
+            WeeklyRule::new(
+                vec![Day::Mon, Day::Tue, Day::Wed, Day::Thu, Day::Fri],
+                "08:30".parse::<ClockTime>().expect("time"),
+                "17:30".parse::<ClockTime>().expect("time"),
+            )
+            .expect("rule"),
+        ],
+        holidays: vec![Holiday {
+            name: "Christmas".to_owned(),
+            date: "2026-12-25".parse().expect("date"),
+            annual: true,
+        }],
+    }
+}
+
+fn directory() -> StaticDirectory {
+    StaticDirectory::new()
+        .with_extension("201", true)
+        .with_extension("202", true)
+        .with_extension("203", true)
+        .with_extension("204", true)
+        .with_prompt("menu", MENU_MS)
+        .with_prompt("closed", CLOSED_MS)
+        .with_prompt("invalid", INVALID_MS)
+        .with_prompt("greeting", GREETING_MS)
+        .with_mailbox(
+            "general",
+            MailboxSettings {
+                greeting: Some(PromptId::from("greeting")),
+                max_secs: Some(120),
+            },
+        )
+        .with_mailbox("bare", MailboxSettings::default())
+        .with_schedule("office", office_hours())
+        .with_toggle("night", false)
+        .with_toggle("storm", true)
+}
+
+/// A tiny builder so a test reads like the flow it draws.
+struct Build {
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+}
+
+impl Build {
+    fn new() -> Self {
+        let mut build = Self {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        build.node(
+            "in",
+            Block::Inbound(Inbound {
+                numbers: vec!["+15550100".to_owned()],
+            }),
+        );
+        build
+    }
+
+    fn node(&mut self, id: &str, block: Block) -> &mut Self {
+        self.nodes.push(Node {
+            id: NodeId::from(id),
+            position: Position::default(),
+            block,
+        });
+        self
+    }
+
+    fn wire(&mut self, from: &str, port: &str, to: &str) -> &mut Self {
+        self.edges.push(Edge {
+            from: NodeId::from(from),
+            port: PortId::from(port),
+            to: NodeId::from(to),
+        });
+        self
+    }
+
+    /// Plug every still-unconnected port of every node into a hang-up of its own, named after it,
+    /// so a test only wires what it cares about and the flow still validates.
+    fn finish(&mut self) -> Arc<Flow> {
+        let mut extra = Vec::new();
+        for node in &self.nodes {
+            for port in node.block.ports() {
+                let wired = self
+                    .edges
+                    .iter()
+                    .any(|edge| edge.from == node.id && edge.port == port);
+                if !wired {
+                    extra.push((node.id.clone(), port));
+                }
+            }
+        }
+        for (node, port) in extra {
+            let end = format!("end:{node}:{port}");
+            self.nodes.push(Node {
+                id: NodeId::from(end.as_str()),
+                position: Position::default(),
+                block: Block::HangUp,
+            });
+            self.edges.push(Edge {
+                from: node,
+                port,
+                to: NodeId::from(end.as_str()),
+            });
+        }
+        let flow = Flow {
+            name: "test".to_owned(),
+            nodes: self.nodes.clone(),
+            edges: self.edges.clone(),
+        };
+        let validation = validate(&flow, &directory());
+        assert!(
+            validation.is_publishable(),
+            "test flow must validate: {:#?}",
+            validation.issues
+        );
+        Arc::new(flow)
+    }
+}
+
+fn scenario(start: &str) -> Scenario {
+    Scenario {
+        start: at(start),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        keys: Vec::new(),
+        phones: BTreeMap::new(),
+        caller_hangs_up_at_ms: None,
+        max_call_ms: 3_600_000,
+    }
+}
+
+fn phone(state: PhoneState, answer_after_ms: Option<u64>) -> Phone {
+    Phone {
+        state,
+        answer_after_ms,
+    }
+}
+
+fn with_phones(mut scenario: Scenario, phones: &[(&str, Phone)]) -> Scenario {
+    for (extension, phone) in phones {
+        scenario
+            .phones
+            .insert(ExtensionId::from(*extension), *phone);
+    }
+    scenario
+}
+
+fn with_keys(mut scenario: Scenario, keys: &[(u64, char)]) -> Scenario {
+    scenario.keys = keys
+        .iter()
+        .map(|&(at_ms, key)| KeyPress { at_ms, key })
+        .collect();
+    scenario
+}
+
+fn run(flow: Arc<Flow>, scenario: &Scenario) -> Simulation {
+    simulate(flow, &directory(), scenario).expect("simulation")
+}
+
+fn run_with(flow: Arc<Flow>, directory: &StaticDirectory, scenario: &Scenario) -> Simulation {
+    simulate(flow, directory, scenario).expect("simulation")
+}
+
+/// Where the call hung up, for flows whose ends are the builder's named hang-ups.
+fn ended_at_node(simulation: &Simulation) -> String {
+    match &simulation.outcome {
+        Outcome::HungUp { node } => node.to_string(),
+        other => panic!("expected a hang-up, got {other:?}"),
+    }
+}
+
+fn elapsed_ms(simulation: &Simulation, scenario: &Scenario) -> i128 {
+    simulation
+        .ended_at
+        .duration_since(scenario.start)
+        .as_millis()
+}
+
+fn schedule_block() -> Block {
+    Block::TimeSchedule(TimeSchedule {
+        schedule: ScheduleId::from("office"),
+    })
+}
+
+fn menu_block(options: &[(&str, &str)], attempts: u8, invalid_prompt: bool) -> Block {
+    Block::IvrMenu(IvrMenu {
+        prompt: PromptId::from("menu"),
+        attempts,
+        response_timeout_ms: 5_000,
+        digit_timeout_ms: 2_000,
+        invalid_prompt: invalid_prompt.then(|| PromptId::from("invalid")),
+        options: options
+            .iter()
+            .map(|(port, digits)| IvrOption {
+                port: PortId::from(*port),
+                digits: (*digits).to_owned(),
+            })
+            .collect(),
+    })
+}
+
+fn ring_block(extension: &str, timeout_secs: u16) -> Block {
+    Block::RingExtension(RingExtension {
+        extension: ExtensionId::from(extension),
+        timeout_secs,
+    })
+}
+
+fn group_block(members: &[&str], strategy: RingStrategy, timeout_secs: u16) -> Block {
+    Block::RingGroup(RingGroup {
+        extensions: members
+            .iter()
+            .map(|member| ExtensionId::from(*member))
+            .collect(),
+        strategy,
+        timeout_secs,
+    })
+}
+
+fn voicemail_block(mailbox: &str) -> Block {
+    Block::Voicemail(Voicemail {
+        mailbox: MailboxId::from(mailbox),
+    })
+}
+
+// ── time schedule ───────────────────────────────────────────────────────────────────────────────────
+
+fn schedule_flow() -> Arc<Flow> {
+    Build::new()
+        .node("hours", schedule_block())
+        .wire("in", port::NEXT, "hours")
+        .finish()
+}
+
+#[test]
+fn schedule_takes_inside_during_opening_hours() {
+    let simulation = run(schedule_flow(), &scenario(WEDNESDAY_1728));
+    assert_eq!(ended_at_node(&simulation), "end:hours:inside");
+    assert_eq!(simulation.path(), vec!["in", "hours", "end:hours:inside"]);
+}
+
+#[test]
+fn schedule_takes_outside_after_closing() {
+    let simulation = run(schedule_flow(), &scenario(WEDNESDAY_1805));
+    assert_eq!(ended_at_node(&simulation), "end:hours:outside");
+}
+
+#[test]
+fn schedule_takes_holiday_on_a_holiday() {
+    let simulation = run(schedule_flow(), &scenario(CHRISTMAS));
+    assert_eq!(ended_at_node(&simulation), "end:hours:holiday");
+}
+
+#[test]
+fn schedule_explains_its_decision_in_the_trace() {
+    let simulation = run(schedule_flow(), &scenario(WEDNESDAY_1728));
+    let reason = simulation
+        .trace
+        .iter()
+        .find_map(|entry| match &entry.step {
+            Step::Left { port, reason } if port.as_str() == port::INSIDE => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("left through inside");
+    assert_eq!(reason, "Wed 17:28 · within Mon–Fri 08:30–17:30");
+}
+
+#[test]
+fn a_manual_schedule_override_forces_its_outcome() {
+    let directory = directory().with_schedule_override(
+        "office",
+        ScheduleOverride {
+            forced: ScheduleOutcome::Outside,
+            set_at: at("2026-09-16T06:00:00Z"),
+            reset: OverrideReset::Manual,
+        },
+    );
+    let simulation = run_with(schedule_flow(), &directory, &scenario(WEDNESDAY_1728));
+    assert_eq!(ended_at_node(&simulation), "end:hours:outside");
+}
+
+#[test]
+fn a_next_change_override_has_lapsed_by_the_next_day() {
+    let directory = directory().with_schedule_override(
+        "office",
+        ScheduleOverride {
+            forced: ScheduleOutcome::Outside,
+            set_at: at("2026-09-15T06:00:00Z"),
+            reset: OverrideReset::NextChange,
+        },
+    );
+    let simulation = run_with(schedule_flow(), &directory, &scenario(WEDNESDAY_1728));
+    assert_eq!(ended_at_node(&simulation), "end:hours:inside");
+}
+
+// ── override toggle ─────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn override_takes_normal_while_the_toggle_is_off() {
+    let flow = Build::new()
+        .node(
+            "switch",
+            Block::Override(Override {
+                toggle: ToggleId::from("night"),
+            }),
+        )
+        .wire("in", port::NEXT, "switch")
+        .finish();
+    assert_eq!(
+        ended_at_node(&run(flow, &scenario(WEDNESDAY_1728))),
+        "end:switch:normal"
+    );
+}
+
+#[test]
+fn override_takes_override_while_the_toggle_is_on() {
+    let flow = Build::new()
+        .node(
+            "switch",
+            Block::Override(Override {
+                toggle: ToggleId::from("storm"),
+            }),
+        )
+        .wire("in", port::NEXT, "switch")
+        .finish();
+    assert_eq!(
+        ended_at_node(&run(flow, &scenario(WEDNESDAY_1728))),
+        "end:switch:override"
+    );
+}
+
+// ── variables ───────────────────────────────────────────────────────────────────────────────────────
+
+fn language_flow(value: ValueSource) -> Arc<Flow> {
+    Build::new()
+        .node(
+            "set",
+            Block::SetVariable(SetVariable {
+                name: "language".to_owned(),
+                value,
+            }),
+        )
+        .node(
+            "match",
+            Block::MatchVariable(MatchVariable {
+                name: "language".to_owned(),
+                cases: vec![
+                    MatchCase {
+                        port: PortId::from("dutch"),
+                        matcher: Matcher::OneOf {
+                            values: vec!["nl".to_owned(), "nl-be".to_owned()],
+                        },
+                    },
+                    MatchCase {
+                        port: PortId::from("north_american"),
+                        matcher: Matcher::StartsWith {
+                            prefix: "+1".to_owned(),
+                        },
+                    },
+                    MatchCase {
+                        port: PortId::from("english"),
+                        matcher: Matcher::Equals {
+                            value: "en".to_owned(),
+                        },
+                    },
+                ],
+            }),
+        )
+        .wire("in", port::NEXT, "set")
+        .wire("set", port::NEXT, "match")
+        .finish()
+}
+
+#[test]
+fn match_takes_the_first_matching_case() {
+    let flow = language_flow(ValueSource::Static {
+        value: "nl-be".to_owned(),
+    });
+    assert_eq!(
+        ended_at_node(&run(flow, &scenario(WEDNESDAY_1728))),
+        "end:match:dutch"
+    );
+    let flow = language_flow(ValueSource::Static {
+        value: "en".to_owned(),
+    });
+    assert_eq!(
+        ended_at_node(&run(flow, &scenario(WEDNESDAY_1728))),
+        "end:match:english"
+    );
+}
+
+#[test]
+fn match_takes_no_match_when_no_case_matches() {
+    let flow = language_flow(ValueSource::Static {
+        value: "fr".to_owned(),
+    });
+    assert_eq!(
+        ended_at_node(&run(flow, &scenario(WEDNESDAY_1728))),
+        "end:match:no_match"
+    );
+}
+
+#[test]
+fn a_variable_can_copy_a_built_in_one() {
+    let flow = language_flow(ValueSource::Variable {
+        name: variable::CALLER_NUMBER.to_owned(),
+    });
+    let simulation = run(flow, &scenario(WEDNESDAY_1728));
+    assert_eq!(ended_at_node(&simulation), "end:match:north_american");
+}
+
+// ── extension status ────────────────────────────────────────────────────────────────────────────────
+
+fn status_flow() -> Arc<Flow> {
+    Build::new()
+        .node(
+            "status",
+            Block::ExtensionStatus(ExtensionStatus {
+                extensions: vec![
+                    ExtensionId::from("201"),
+                    ExtensionId::from("202"),
+                    ExtensionId::from("203"),
+                ],
+                threshold_percent: 60,
+            }),
+        )
+        .wire("in", port::NEXT, "status")
+        .finish()
+}
+
+#[test]
+fn extension_status_all_available() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, None)),
+            ("202", phone(PhoneState::Available, None)),
+            ("203", phone(PhoneState::Available, None)),
+        ],
+    );
+    assert_eq!(
+        ended_at_node(&run(status_flow(), &scenario)),
+        "end:status:all_available"
+    );
+}
+
+#[test]
+fn extension_status_some_available_at_or_above_the_threshold() {
+    // 2 of 3 is 66 %, above the 60 % threshold.
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, None)),
+            ("202", phone(PhoneState::Busy, None)),
+            ("203", phone(PhoneState::Available, None)),
+        ],
+    );
+    assert_eq!(
+        ended_at_node(&run(status_flow(), &scenario)),
+        "end:status:some_available"
+    );
+}
+
+#[test]
+fn extension_status_none_available_below_the_threshold() {
+    // 1 of 3 is 33 %, below 60 %.
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, None))],
+    );
+    assert_eq!(
+        ended_at_node(&run(status_flow(), &scenario)),
+        "end:status:none_available"
+    );
+}
+
+// ── announcement ────────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn announcement_answers_plays_and_continues_after_the_prompt() {
+    let flow = Build::new()
+        .node(
+            "closed",
+            Block::Announcement(Announcement {
+                prompt: PromptId::from("closed"),
+            }),
+        )
+        .wire("in", port::NEXT, "closed")
+        .finish();
+    let scenario = scenario(WEDNESDAY_1805);
+    let simulation = run(flow, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:closed:next");
+    assert_eq!(elapsed_ms(&simulation, &scenario), i128::from(CLOSED_MS));
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    assert_eq!(commands[0], &Command::Answer);
+    assert_eq!(
+        commands[1],
+        &Command::Play {
+            prompt: PromptId::from("closed")
+        }
+    );
+}
+
+// ── IVR menu ────────────────────────────────────────────────────────────────────────────────────────
+
+fn menu_flow(attempts: u8, invalid_prompt: bool) -> Arc<Flow> {
+    Build::new()
+        .node(
+            "menu",
+            menu_block(
+                &[("sales", "1"), ("support", "2"), ("billing", "31")],
+                attempts,
+                invalid_prompt,
+            ),
+        )
+        .wire("in", port::NEXT, "menu")
+        .finish()
+}
+
+#[test]
+fn menu_takes_the_option_for_the_key_pressed_after_the_prompt() {
+    let scenario = with_keys(scenario(WEDNESDAY_1728), &[(MENU_MS + 1_000, '2')]);
+    let simulation = run(menu_flow(3, false), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:menu:support");
+}
+
+#[test]
+fn a_key_during_the_prompt_stops_it_and_counts() {
+    let scenario = with_keys(scenario(WEDNESDAY_1728), &[(2_000, '1')]);
+    let simulation = run(menu_flow(3, false), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:menu:sales");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        2_000,
+        "left the moment 1 was pressed"
+    );
+    assert!(
+        simulation
+            .commands
+            .iter()
+            .any(|timed| timed.command == Command::StopPlayback),
+        "barge-in stops the prompt"
+    );
+}
+
+#[test]
+fn a_two_key_option_waits_for_its_second_key() {
+    let scenario = with_keys(scenario(WEDNESDAY_1728), &[(7_000, '3'), (8_000, '1')]);
+    let simulation = run(menu_flow(3, false), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:menu:billing");
+}
+
+#[test]
+fn menu_repeats_then_takes_no_input() {
+    let scenario = scenario(WEDNESDAY_1728);
+    let simulation = run(menu_flow(2, false), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:menu:no_input");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        2 * i128::from(MENU_MS + 5_000),
+        "two full prompts, each followed by the response timeout"
+    );
+    let plays = simulation
+        .commands
+        .iter()
+        .filter(|timed| matches!(timed.command, Command::Play { .. }))
+        .count();
+    assert_eq!(plays, 2);
+}
+
+#[test]
+fn menu_repeats_then_takes_invalid() {
+    let scenario = with_keys(
+        scenario(WEDNESDAY_1728),
+        &[(7_000, '9'), (MENU_MS + 8_000, '8')],
+    );
+    let simulation = run(menu_flow(2, false), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:menu:invalid");
+}
+
+#[test]
+fn a_wrong_key_then_a_right_one_on_the_next_attempt_succeeds() {
+    let scenario = with_keys(
+        scenario(WEDNESDAY_1728),
+        &[(7_000, '9'), (MENU_MS + 8_000, '1')],
+    );
+    let simulation = run(menu_flow(3, false), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:menu:sales");
+}
+
+#[test]
+fn an_invalid_prompt_plays_before_the_menu_repeats() {
+    let scenario = with_keys(scenario(WEDNESDAY_1728), &[(7_000, '9')]);
+    let simulation = run(menu_flow(2, true), &scenario);
+    let prompts: Vec<&str> = simulation
+        .commands
+        .iter()
+        .filter_map(|timed| match &timed.command {
+            Command::Play { prompt } => Some(prompt.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, vec!["menu", "invalid", "menu"]);
+    assert_eq!(ended_at_node(&simulation), "end:menu:no_input");
+}
+
+#[test]
+fn half_a_two_key_option_then_silence_is_invalid() {
+    let scenario = with_keys(scenario(WEDNESDAY_1728), &[(7_000, '3')]);
+    let simulation = run(menu_flow(1, false), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:menu:invalid");
+}
+
+#[test]
+fn a_menu_can_loop_back_to_itself() {
+    let flow = Build::new()
+        .node(
+            "menu",
+            menu_block(&[("repeat", "0"), ("sales", "1")], 1, false),
+        )
+        .wire("in", port::NEXT, "menu")
+        .wire("menu", "repeat", "menu")
+        .finish();
+    let scenario = with_keys(scenario(WEDNESDAY_1728), &[(7_000, '0'), (15_000, '1')]);
+    let simulation = run(flow, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:menu:sales");
+    assert_eq!(
+        simulation.path(),
+        vec!["in", "menu", "menu", "end:menu:sales"]
+    );
+}
+
+#[test]
+fn the_caller_hanging_up_in_a_menu_ends_the_call_there() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.caller_hangs_up_at_ms = Some(3_000);
+    let simulation = run(menu_flow(3, false), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::CallerHungUp {
+            node: Some(NodeId::from("menu"))
+        }
+    );
+}
+
+// ── ring extension ──────────────────────────────────────────────────────────────────────────────────
+
+fn ring_flow() -> Arc<Flow> {
+    Build::new()
+        .node("reception", ring_block("204", 20))
+        .wire("in", port::NEXT, "reception")
+        .finish()
+}
+
+#[test]
+fn ring_extension_connects_when_answered() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("204", phone(PhoneState::Available, Some(3_500)))],
+    );
+    let simulation = run(ring_flow(), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        }
+    );
+    assert_eq!(elapsed_ms(&simulation, &scenario), 3_500);
+    assert!(
+        !simulation
+            .commands
+            .iter()
+            .any(|timed| timed.command == Command::Answer),
+        "the flow never answers a call it only rings through"
+    );
+}
+
+#[test]
+fn ring_extension_takes_no_answer_after_its_timeout() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("204", phone(PhoneState::Available, None))],
+    );
+    let simulation = run(ring_flow(), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:reception:no_answer");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 20_000);
+    assert!(
+        simulation
+            .commands
+            .iter()
+            .any(|timed| timed.command == Command::CancelRing)
+    );
+}
+
+#[test]
+fn ring_extension_takes_busy() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("204", phone(PhoneState::Busy, None))],
+    );
+    assert_eq!(
+        ended_at_node(&run(ring_flow(), &scenario)),
+        "end:reception:busy"
+    );
+}
+
+#[test]
+fn ring_extension_takes_unavailable_when_nobody_is_registered() {
+    let simulation = run(ring_flow(), &scenario(WEDNESDAY_1728));
+    assert_eq!(ended_at_node(&simulation), "end:reception:unavailable");
+}
+
+#[test]
+fn a_phone_answering_after_the_timeout_is_too_late() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("204", phone(PhoneState::Available, Some(25_000)))],
+    );
+    assert_eq!(
+        ended_at_node(&run(ring_flow(), &scenario)),
+        "end:reception:no_answer"
+    );
+}
+
+// ── ring group ──────────────────────────────────────────────────────────────────────────────────────
+
+fn group_flow(strategy: RingStrategy) -> Arc<Flow> {
+    Build::new()
+        .node("sales", group_block(&["201", "202", "203"], strategy, 15))
+        .wire("in", port::NEXT, "sales")
+        .finish()
+}
+
+#[test]
+fn ring_all_connects_the_first_to_answer() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, Some(9_000))),
+            ("202", phone(PhoneState::Available, Some(4_000))),
+            ("203", phone(PhoneState::Busy, None)),
+        ],
+    );
+    let simulation = run(group_flow(RingStrategy::All), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("202")
+        }
+    );
+    assert_eq!(elapsed_ms(&simulation, &scenario), 4_000);
+}
+
+#[test]
+fn ring_all_takes_no_answer_after_the_timeout() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, None))],
+    );
+    let simulation = run(group_flow(RingStrategy::All), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:sales:no_answer");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 15_000);
+}
+
+#[test]
+fn ring_all_takes_busy_when_every_reachable_member_is_busy() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Busy, None)),
+            ("202", phone(PhoneState::Unavailable, None)),
+        ],
+    );
+    assert_eq!(
+        ended_at_node(&run(group_flow(RingStrategy::All), &scenario)),
+        "end:sales:busy"
+    );
+}
+
+#[test]
+fn ring_all_takes_unavailable_when_nobody_can_be_reached() {
+    let simulation = run(group_flow(RingStrategy::All), &scenario(WEDNESDAY_1728));
+    assert_eq!(ended_at_node(&simulation), "end:sales:unavailable");
+}
+
+#[test]
+fn sequential_rings_each_member_in_turn_until_one_answers() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, None)),
+            ("202", phone(PhoneState::Unavailable, None)),
+            ("203", phone(PhoneState::Available, Some(2_000))),
+        ],
+    );
+    let simulation = run(group_flow(RingStrategy::Sequential), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("203")
+        }
+    );
+    // 201 rings its full 15 s, 202 is skipped at once, 203 answers after 2 s.
+    assert_eq!(elapsed_ms(&simulation, &scenario), 17_000);
+    let rings: Vec<Vec<&str>> = simulation
+        .commands
+        .iter()
+        .filter_map(|timed| match &timed.command {
+            Command::Ring { targets } => Some(targets.iter().map(ExtensionId::as_str).collect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rings, vec![vec!["201"], vec!["202"], vec!["203"]]);
+}
+
+#[test]
+fn sequential_takes_no_answer_when_someone_rang_but_nobody_answered() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, None)),
+            ("202", phone(PhoneState::Busy, None)),
+        ],
+    );
+    let simulation = run(group_flow(RingStrategy::Sequential), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:sales:no_answer");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 15_000);
+}
+
+#[test]
+fn sequential_takes_busy_when_nobody_rang_and_someone_was_busy() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("202", phone(PhoneState::Busy, None))],
+    );
+    assert_eq!(
+        ended_at_node(&run(group_flow(RingStrategy::Sequential), &scenario)),
+        "end:sales:busy"
+    );
+}
+
+#[test]
+fn sequential_takes_unavailable_when_nobody_could_be_reached() {
+    let simulation = run(
+        group_flow(RingStrategy::Sequential),
+        &scenario(WEDNESDAY_1728),
+    );
+    assert_eq!(ended_at_node(&simulation), "end:sales:unavailable");
+    assert_eq!(elapsed_ms(&simulation, &scenario(WEDNESDAY_1728)), 0);
+}
+
+// ── voicemail ───────────────────────────────────────────────────────────────────────────────────────
+
+fn voicemail_flow(mailbox: &str) -> Arc<Flow> {
+    Build::new()
+        .node("vm", voicemail_block(mailbox))
+        .wire("in", port::NEXT, "vm")
+        .finish()
+}
+
+#[test]
+fn voicemail_plays_the_greeting_and_beep_then_records_until_hash() {
+    let press_hash_at = GREETING_MS + BEEP_MS + 12_000;
+    let scenario = with_keys(scenario(WEDNESDAY_1805), &[(press_hash_at, '#')]);
+    let simulation = run(voicemail_flow("general"), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::VoicemailLeft {
+            mailbox: MailboxId::from("general"),
+            duration_ms: 12_000
+        }
+    );
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    assert!(matches!(commands[0], Command::Answer));
+    assert!(matches!(commands[1], Command::Play { .. }));
+    assert!(matches!(commands[2], Command::PlayTone { .. }));
+    assert!(matches!(commands[3], Command::Record { max_secs: 120, .. }));
+}
+
+#[test]
+fn voicemail_stops_at_the_mailboxes_limit() {
+    let simulation = run(voicemail_flow("general"), &scenario(WEDNESDAY_1805));
+    assert_eq!(
+        simulation.outcome,
+        Outcome::VoicemailLeft {
+            mailbox: MailboxId::from("general"),
+            duration_ms: 120_000
+        }
+    );
+}
+
+#[test]
+fn a_caller_hanging_up_mid_message_still_leaves_it() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.caller_hangs_up_at_ms = Some(GREETING_MS + BEEP_MS + 8_000);
+    let simulation = run(voicemail_flow("general"), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::VoicemailLeft {
+            mailbox: MailboxId::from("general"),
+            duration_ms: 8_000
+        }
+    );
+}
+
+#[test]
+fn a_mailbox_without_a_greeting_goes_straight_to_the_beep() {
+    let simulation = run(voicemail_flow("bare"), &scenario(WEDNESDAY_1805));
+    assert!(matches!(
+        simulation.commands[1].command,
+        Command::PlayTone { .. }
+    ));
+}
+
+// ── hang up, errors, determinism ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn hang_up_ends_the_call_there() {
+    let flow = Build::new()
+        .node("bye", Block::HangUp)
+        .wire("in", port::NEXT, "bye")
+        .finish();
+    let simulation = run(flow, &scenario(WEDNESDAY_1728));
+    assert_eq!(ended_at_node(&simulation), "bye");
+}
+
+#[test]
+fn an_unconnected_port_at_runtime_is_a_flow_error_and_a_hang_up() {
+    let flow = Arc::new(Flow {
+        name: "draft".to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("in"),
+                position: Position::default(),
+                block: Block::Inbound(Inbound {
+                    numbers: vec!["+15550100".to_owned()],
+                }),
+            },
+            Node {
+                id: NodeId::from("hours"),
+                position: Position::default(),
+                block: schedule_block(),
+            },
+        ],
+        edges: vec![Edge {
+            from: NodeId::from("in"),
+            port: PortId::from(port::NEXT),
+            to: NodeId::from("hours"),
+        }],
+    });
+    let simulation = run(flow, &scenario(WEDNESDAY_1728));
+    assert!(matches!(
+        &simulation.outcome,
+        Outcome::FlowError { node: Some(node), .. } if node.as_str() == "hours"
+    ));
+    assert!(
+        simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::Hangup { .. })),
+        "the caller is hung up on, not left in silence"
+    );
+}
+
+#[test]
+fn a_flow_with_no_entry_hangs_up_at_once() {
+    let flow = Arc::new(Flow {
+        name: "empty".to_owned(),
+        nodes: vec![],
+        edges: vec![],
+    });
+    let simulation = run(flow, &scenario(WEDNESDAY_1728));
+    assert!(matches!(
+        simulation.outcome,
+        Outcome::FlowError { node: None, .. }
+    ));
+}
+
+#[test]
+fn the_same_scenario_always_gives_the_same_result() {
+    let scenario = with_keys(
+        with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("204", phone(PhoneState::Available, Some(3_000)))],
+        ),
+        &[(4_800, '1')],
+    );
+    let flow = sheet_example();
+    let first = run(Arc::clone(&flow), &scenario);
+    let second = run(flow, &scenario);
+    assert_eq!(first, second);
+}
+
+// ── the requirements sheet's example ────────────────────────────────────────────────────────────────
+
+/// inbound → office hours → [inside] main menu → [1] sales group (one by one) → [no answer]
+/// reception → [no answer] voicemail. Outside hours and holidays → "we are closed" → voicemail.
+fn sheet_example() -> Arc<Flow> {
+    Build::new()
+        .node("hours", schedule_block())
+        .node(
+            "menu",
+            menu_block(&[("sales", "1"), ("support", "2")], 3, true),
+        )
+        .node(
+            "sales",
+            group_block(&["201", "202"], RingStrategy::Sequential, 15),
+        )
+        .node("support", group_block(&["203"], RingStrategy::All, 20))
+        .node("reception", ring_block("204", 20))
+        .node(
+            "closed",
+            Block::Announcement(Announcement {
+                prompt: PromptId::from("closed"),
+            }),
+        )
+        .node("vm", voicemail_block("general"))
+        .wire("in", port::NEXT, "hours")
+        .wire("hours", port::INSIDE, "menu")
+        .wire("hours", port::OUTSIDE, "closed")
+        .wire("hours", port::HOLIDAY, "closed")
+        .wire("menu", "sales", "sales")
+        .wire("menu", "support", "support")
+        .wire("menu", port::NO_INPUT, "reception")
+        .wire("menu", port::INVALID, "reception")
+        .wire("sales", port::NO_ANSWER, "reception")
+        .wire("sales", port::BUSY, "reception")
+        .wire("sales", port::UNAVAILABLE, "reception")
+        .wire("support", port::NO_ANSWER, "vm")
+        .wire("support", port::BUSY, "vm")
+        .wire("support", port::UNAVAILABLE, "vm")
+        .wire("reception", port::NO_ANSWER, "vm")
+        .wire("reception", port::BUSY, "vm")
+        .wire("reception", port::UNAVAILABLE, "vm")
+        .wire("closed", port::NEXT, "vm")
+        .finish()
+}
+
+#[test]
+fn sheet_example_sales_nobody_free_falls_back_to_reception() {
+    let scenario = with_keys(
+        with_phones(
+            scenario(WEDNESDAY_1728),
+            &[
+                ("201", phone(PhoneState::Available, None)),
+                ("202", phone(PhoneState::Busy, None)),
+                ("204", phone(PhoneState::Available, Some(3_500))),
+            ],
+        ),
+        &[(4_800, '1')],
+    );
+    let simulation = run(sheet_example(), &scenario);
+    assert_eq!(
+        simulation.path(),
+        vec!["in", "hours", "menu", "sales", "reception"]
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        }
+    );
+    // 4.8 s in the menu, 15 s ringing 201, 202 busy at once, 3.5 s until reception answers.
+    assert_eq!(elapsed_ms(&simulation, &scenario), 4_800 + 15_000 + 3_500);
+}
+
+#[test]
+fn sheet_example_after_hours_reaches_voicemail_through_the_closed_message() {
+    let scenario = scenario(WEDNESDAY_1805);
+    let simulation = run(sheet_example(), &scenario);
+    assert_eq!(simulation.path(), vec!["in", "hours", "closed", "vm"]);
+    assert!(matches!(simulation.outcome, Outcome::VoicemailLeft { .. }));
+}
+
+#[test]
+fn sheet_example_on_a_holiday_takes_the_same_closed_route() {
+    let simulation = run(sheet_example(), &scenario(CHRISTMAS));
+    assert_eq!(simulation.path(), vec!["in", "hours", "closed", "vm"]);
+}
+
+#[test]
+fn sheet_example_silence_in_the_menu_goes_to_reception() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("204", phone(PhoneState::Available, Some(1_000)))],
+    );
+    let simulation = run(sheet_example(), &scenario);
+    assert_eq!(simulation.path(), vec!["in", "hours", "menu", "reception"]);
+}
+
+#[test]
+fn trace_and_outcome_serialize_for_the_editor() {
+    let scenario = with_keys(
+        with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("204", phone(PhoneState::Available, Some(3_500)))],
+        ),
+        &[(4_800, '1')],
+    );
+    let json = serde_json::to_value(run(sheet_example(), &scenario)).expect("serialize");
+    assert_eq!(json["outcome"]["outcome"], "answered");
+    assert_eq!(json["outcome"]["by"], "204");
+    let first = &json["trace"][0];
+    assert_eq!(first["step"], "entered");
+    assert_eq!(first["block"], "inbound");
+    assert_eq!(first["node"], "in");
+    assert_eq!(first["at"], "2026-09-16T15:28:00Z");
+    let command = &json["commands"][0];
+    assert_eq!(command["command"], "answer");
+}

@@ -1,0 +1,1065 @@
+//! Runs one call through a flow.
+//!
+//! The executor is a state machine with no I/O and no clock. It is fed timestamped [`Event`]s (a key
+//! was pressed, a phone answered, a timer fired) and answers with [`Command`]s (answer, play, ring,
+//! start a timer, hang up). The live backend turns commands into SIP and media actions and SIP and
+//! media happenings into events; the simulator does the same against a scripted caller on a logical
+//! clock. Every piece of PBX behaviour, from menu retries to ring timeouts to schedule overrides,
+//! lives here once.
+//!
+//! Every path ends a call explicitly. A missing cable, a missing schedule or a runaway loop becomes a
+//! traced [`Outcome::FlowError`] and a hang-up, never a call left with nothing driving it.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use jiff::Timestamp;
+use serde::Serialize;
+
+use crate::directory::Directory;
+use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId};
+use crate::model::{Block, Flow, IvrMenu, RingStrategy, ValueSource, port, variable};
+use crate::schedule::ScheduleOutcome;
+
+/// How many blocks a call may pass through without waiting for anything. The validator already
+/// refuses loops of instant blocks; this bounds a flow that was never validated.
+pub const MAX_INSTANT_STEPS: u32 = 256;
+
+/// Who is calling, and what they dialled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallInfo {
+    pub caller_number: String,
+    pub caller_name: String,
+    pub dialled_number: String,
+}
+
+/// A timer the executor asked for; events carry it back so a stale timer is recognised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct TimerId(pub u64);
+
+/// Tones the executor can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    /// The short tone before a voicemail recording starts.
+    Beep,
+}
+
+/// Why the executor ends a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HangupCause {
+    /// The flow reached its end.
+    Normal,
+    /// The flow could not continue (see the trace for why).
+    FlowError,
+}
+
+/// What the executor asks the backend to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum Command {
+    /// Answer the caller (media starts flowing). Issued once, before the first prompt.
+    Answer,
+    /// Play a prompt to the caller; [`Event::PlaybackFinished`] follows unless it is stopped.
+    Play { prompt: PromptId },
+    /// Play a tone to the caller; [`Event::PlaybackFinished`] follows.
+    PlayTone { tone: Tone },
+    /// Stop whatever is playing. No [`Event::PlaybackFinished`] follows for it.
+    StopPlayback,
+    /// Ring these extensions together. The executor times the ring itself.
+    Ring { targets: Vec<ExtensionId> },
+    /// Stop ringing.
+    CancelRing,
+    /// Record the caller into a mailbox for at most `max_secs`.
+    Record { mailbox: MailboxId, max_secs: u32 },
+    /// Stop the recording early; [`Event::RecordingFinished`] follows.
+    StopRecording,
+    /// Fire [`Event::TimerFired`] after `after_ms`.
+    StartTimer { timer: TimerId, after_ms: u64 },
+    /// Forget a timer; it must not fire.
+    CancelTimer { timer: TimerId },
+    /// End the call.
+    Hangup { cause: HangupCause },
+}
+
+/// Something that happened to the call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// The current prompt or tone finished playing.
+    PlaybackFinished,
+    /// The caller pressed a key (`0`-`9`, `*`, `#`).
+    Digit { key: char },
+    /// One of the ringing extensions answered; the call is now connected to it.
+    RingAnswered { by: ExtensionId },
+    /// Every ringing extension is busy.
+    RingBusy,
+    /// None of the ringing extensions can be reached.
+    RingUnavailable,
+    /// A timer fired.
+    TimerFired { timer: TimerId },
+    /// The recording ended (stopped, limit reached).
+    RecordingFinished { duration_ms: u64 },
+    /// The caller hung up.
+    CallerHungUp,
+    /// The extension the caller was connected to hung up.
+    CalleeHungUp,
+}
+
+/// How the call ended, as far as the flow is concerned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Outcome {
+    /// Connected to a person.
+    Answered { by: ExtensionId },
+    /// The caller left a message.
+    VoicemailLeft {
+        mailbox: MailboxId,
+        duration_ms: u64,
+    },
+    /// The flow hung up on purpose.
+    HungUp { node: NodeId },
+    /// The caller hung up before the flow finished.
+    CallerHungUp {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        node: Option<NodeId>,
+    },
+    /// The flow could not continue.
+    FlowError {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        node: Option<NodeId>,
+        message: String,
+    },
+}
+
+/// One line of a call's path through the flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TraceEntry {
+    pub at: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodeId>,
+    #[serde(flatten)]
+    pub step: Step,
+}
+
+/// What happened at a trace line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum Step {
+    /// The call entered a block.
+    Entered { block: &'static str },
+    /// The call left a block through a port.
+    Left { port: PortId, reason: String },
+    /// Something worth showing that did not move the call.
+    Note { text: String },
+    /// The call was connected to an extension.
+    Connected { extension: ExtensionId },
+    /// The call ended.
+    Finished { outcome: Outcome },
+}
+
+#[derive(Debug)]
+enum Phase {
+    Announcement { node: NodeId },
+    Menu(MenuState),
+    Ringing(RingState),
+    Connected,
+    Voicemail(VoicemailState),
+    Finished,
+}
+
+#[derive(Debug)]
+struct MenuState {
+    node: NodeId,
+    attempt: u8,
+    collected: String,
+    stage: MenuStage,
+    timer: Option<TimerId>,
+}
+
+#[derive(Debug, PartialEq)]
+enum MenuStage {
+    Prompt,
+    InvalidPrompt,
+    Waiting,
+}
+
+#[derive(Debug)]
+struct RingState {
+    node: NodeId,
+    members: Vec<ExtensionId>,
+    strategy: RingStrategy,
+    timeout_ms: u64,
+    index: usize,
+    timer: TimerId,
+    any_rang: bool,
+    any_busy: bool,
+}
+
+#[derive(Debug)]
+struct VoicemailState {
+    node: NodeId,
+    mailbox: MailboxId,
+    stage: VoicemailStage,
+}
+
+#[derive(Debug)]
+enum VoicemailStage {
+    Greeting,
+    Beep,
+    Recording { started: Timestamp },
+}
+
+/// One call's progress through a flow.
+#[derive(Debug)]
+pub struct CallExecutor {
+    flow: Arc<Flow>,
+    variables: BTreeMap<String, String>,
+    answered: bool,
+    phase: Phase,
+    next_timer: u64,
+    instant_steps: u32,
+    trace: Vec<TraceEntry>,
+    outcome: Option<Outcome>,
+}
+
+impl CallExecutor {
+    /// Start a call at the flow's entry. Returns the executor and its first commands.
+    pub fn start(
+        flow: Arc<Flow>,
+        call: CallInfo,
+        now: Timestamp,
+        directory: &dyn Directory,
+    ) -> (Self, Vec<Command>) {
+        let variables = BTreeMap::from([
+            (
+                variable::CALLER_NUMBER.to_owned(),
+                call.caller_number.clone(),
+            ),
+            (variable::CALLER_NAME.to_owned(), call.caller_name.clone()),
+            (
+                variable::DIALLED_NUMBER.to_owned(),
+                call.dialled_number.clone(),
+            ),
+        ]);
+        let entry = flow.entries().next().map(|node| node.id.clone());
+        let mut executor = Self {
+            flow,
+            variables,
+            answered: false,
+            phase: Phase::Finished,
+            next_timer: 0,
+            instant_steps: 0,
+            trace: Vec::new(),
+            outcome: None,
+        };
+        let mut commands = Vec::new();
+        match entry {
+            Some(entry) => executor.run_from(entry, now, directory, &mut commands),
+            None => executor.fail(
+                None,
+                "the flow has no inbound block".to_owned(),
+                now,
+                &mut commands,
+            ),
+        }
+        (executor, commands)
+    }
+
+    /// Feed one event; returns the commands it causes.
+    pub fn handle(
+        &mut self,
+        now: Timestamp,
+        event: Event,
+        directory: &dyn Directory,
+    ) -> Vec<Command> {
+        let mut commands = Vec::new();
+        if matches!(self.phase, Phase::Finished) {
+            return commands;
+        }
+        self.instant_steps = 0;
+        match event {
+            Event::CallerHungUp => self.caller_hung_up(now, &mut commands),
+            Event::CalleeHungUp => {
+                if matches!(self.phase, Phase::Connected) {
+                    self.close(now);
+                }
+            }
+            event => {
+                let phase = std::mem::replace(&mut self.phase, Phase::Finished);
+                match phase {
+                    Phase::Announcement { node } => {
+                        self.announcement_event(node, event, now, directory, &mut commands);
+                    }
+                    Phase::Menu(state) => {
+                        self.menu_event(state, event, now, directory, &mut commands)
+                    }
+                    Phase::Ringing(state) => {
+                        self.ring_event(state, event, now, directory, &mut commands);
+                    }
+                    Phase::Voicemail(state) => {
+                        self.voicemail_event(state, event, now, directory, &mut commands)
+                    }
+                    other => self.phase = other,
+                }
+            }
+        }
+        commands
+    }
+
+    /// The call's path so far.
+    pub fn trace(&self) -> &[TraceEntry] {
+        &self.trace
+    }
+
+    /// How the call ended for the flow, once it has (connected counts as ended for the flow).
+    pub fn outcome(&self) -> Option<&Outcome> {
+        self.outcome.as_ref()
+    }
+
+    /// Whether the call is over and no further events matter.
+    pub fn is_finished(&self) -> bool {
+        matches!(self.phase, Phase::Finished)
+    }
+
+    /// The call's variables, built-in ones included.
+    pub fn variables(&self) -> &BTreeMap<String, String> {
+        &self.variables
+    }
+
+    // ── moving through blocks ───────────────────────────────────────────────────────────────────
+
+    /// Enter `current` and keep going through instant blocks until one waits or the call ends.
+    fn run_from(
+        &mut self,
+        mut current: NodeId,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        let flow = Arc::clone(&self.flow);
+        loop {
+            self.instant_steps += 1;
+            if self.instant_steps > MAX_INSTANT_STEPS {
+                self.fail(
+                    Some(current),
+                    format!(
+                        "passed through {MAX_INSTANT_STEPS} blocks without waiting; the flow loops"
+                    ),
+                    now,
+                    out,
+                );
+                return;
+            }
+            let Some(node) = flow.node(&current) else {
+                self.fail(
+                    Some(current.clone()),
+                    format!("block {current} does not exist"),
+                    now,
+                    out,
+                );
+                return;
+            };
+            self.record(
+                now,
+                Some(&node.id),
+                Step::Entered {
+                    block: node.block.kind().as_str(),
+                },
+            );
+            let next = match &node.block {
+                Block::Inbound(_) => {
+                    let reason = format!(
+                        "call to {} from {}",
+                        self.variable(variable::DIALLED_NUMBER),
+                        self.variable(variable::CALLER_NUMBER)
+                    );
+                    self.follow(&node.id, port::NEXT, reason, now, out)
+                }
+                Block::TimeSchedule(block) => {
+                    let Some(schedule) = directory.schedule(&block.schedule) else {
+                        self.fail(
+                            Some(node.id.clone()),
+                            format!("schedule {} does not exist", block.schedule),
+                            now,
+                            out,
+                        );
+                        return;
+                    };
+                    let override_state = directory.schedule_override(&block.schedule);
+                    let evaluation = schedule.effective(now, override_state.as_ref());
+                    let port = match evaluation.outcome {
+                        ScheduleOutcome::Inside => port::INSIDE,
+                        ScheduleOutcome::Outside => port::OUTSIDE,
+                        ScheduleOutcome::Holiday => port::HOLIDAY,
+                    };
+                    let reason = schedule.explain(&evaluation);
+                    self.follow(&node.id, port, reason, now, out)
+                }
+                Block::Override(block) => {
+                    let on = directory.toggle_on(&block.toggle);
+                    let (port, reason) = if on {
+                        (port::OVERRIDE, format!("{} is switched on", block.toggle))
+                    } else {
+                        (port::NORMAL, format!("{} is off", block.toggle))
+                    };
+                    self.follow(&node.id, port, reason, now, out)
+                }
+                Block::SetVariable(block) => {
+                    let value = match &block.value {
+                        ValueSource::Static { value } => value.clone(),
+                        ValueSource::Variable { name } => self.variable(name).to_owned(),
+                    };
+                    let reason = format!("{} = {value:?}", block.name);
+                    self.variables.insert(block.name.clone(), value);
+                    self.follow(&node.id, port::NEXT, reason, now, out)
+                }
+                Block::MatchVariable(block) => {
+                    let value = self.variable(&block.name).to_owned();
+                    let (port, reason) =
+                        match block.cases.iter().find(|case| case.matcher.matches(&value)) {
+                            Some(case) => {
+                                (case.port.as_str(), format!("{} is {value:?}", block.name))
+                            }
+                            None => (
+                                port::NO_MATCH,
+                                format!("{} is {value:?}, no case matches", block.name),
+                            ),
+                        };
+                    let port = port.to_owned();
+                    self.follow(&node.id, &port, reason, now, out)
+                }
+                Block::ExtensionStatus(block) => {
+                    let total = block.extensions.len();
+                    let available = block
+                        .extensions
+                        .iter()
+                        .filter(|extension| directory.extension_available(extension))
+                        .count();
+                    let threshold = usize::from(block.threshold_percent);
+                    let port = if total > 0 && available == total {
+                        port::ALL_AVAILABLE
+                    } else if total > 0 && available * 100 >= threshold * total {
+                        port::SOME_AVAILABLE
+                    } else {
+                        port::NONE_AVAILABLE
+                    };
+                    let reason = format!("{available} of {total} available");
+                    self.follow(&node.id, port, reason, now, out)
+                }
+                Block::Announcement(block) => {
+                    self.ensure_answered(out);
+                    out.push(Command::Play {
+                        prompt: block.prompt.clone(),
+                    });
+                    self.phase = Phase::Announcement {
+                        node: node.id.clone(),
+                    };
+                    return;
+                }
+                Block::IvrMenu(menu) => {
+                    self.ensure_answered(out);
+                    out.push(Command::Play {
+                        prompt: menu.prompt.clone(),
+                    });
+                    self.phase = Phase::Menu(MenuState {
+                        node: node.id.clone(),
+                        attempt: 1,
+                        collected: String::new(),
+                        stage: MenuStage::Prompt,
+                        timer: None,
+                    });
+                    return;
+                }
+                Block::RingExtension(block) => {
+                    self.start_ring(
+                        node.id.clone(),
+                        vec![block.extension.clone()],
+                        RingStrategy::All,
+                        block.timeout_secs,
+                        out,
+                    );
+                    return;
+                }
+                Block::RingGroup(block) => {
+                    self.start_ring(
+                        node.id.clone(),
+                        block.extensions.clone(),
+                        block.strategy,
+                        block.timeout_secs,
+                        out,
+                    );
+                    return;
+                }
+                Block::Voicemail(block) => {
+                    self.ensure_answered(out);
+                    let stage = match directory.mailbox_greeting(&block.mailbox) {
+                        Some(greeting) => {
+                            out.push(Command::Play { prompt: greeting });
+                            VoicemailStage::Greeting
+                        }
+                        None => {
+                            out.push(Command::PlayTone { tone: Tone::Beep });
+                            VoicemailStage::Beep
+                        }
+                    };
+                    self.phase = Phase::Voicemail(VoicemailState {
+                        node: node.id.clone(),
+                        mailbox: block.mailbox.clone(),
+                        stage,
+                    });
+                    return;
+                }
+                Block::HangUp => {
+                    out.push(Command::Hangup {
+                        cause: HangupCause::Normal,
+                    });
+                    self.finish(
+                        Outcome::HungUp {
+                            node: node.id.clone(),
+                        },
+                        now,
+                    );
+                    return;
+                }
+            };
+            match next {
+                Some(next) => current = next,
+                None => return,
+            }
+        }
+    }
+
+    /// Leave `node` through `port`: trace it and return the next node, or fail if nothing is plugged in.
+    fn follow(
+        &mut self,
+        node: &NodeId,
+        port: &str,
+        reason: String,
+        now: Timestamp,
+        out: &mut Vec<Command>,
+    ) -> Option<NodeId> {
+        let port = PortId::from(port);
+        self.record(
+            now,
+            Some(node),
+            Step::Left {
+                port: port.clone(),
+                reason,
+            },
+        );
+        let next = self.flow.next(node, &port).cloned();
+        match next {
+            Some(next) => Some(next),
+            None => {
+                self.fail(
+                    Some(node.clone()),
+                    format!("output {port} is not connected"),
+                    now,
+                    out,
+                );
+                None
+            }
+        }
+    }
+
+    /// Leave a waiting block through `port` and run on from wherever it leads.
+    fn exit(
+        &mut self,
+        node: &NodeId,
+        port: &str,
+        reason: String,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        if let Some(next) = self.follow(node, port, reason, now, out) {
+            self.run_from(next, now, directory, out);
+        }
+    }
+
+    // ── announcements ───────────────────────────────────────────────────────────────────────────
+
+    fn announcement_event(
+        &mut self,
+        node: NodeId,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::PlaybackFinished => {
+                self.exit(&node, port::NEXT, "played".to_owned(), now, directory, out);
+            }
+            _ => self.phase = Phase::Announcement { node },
+        }
+    }
+
+    // ── menus ───────────────────────────────────────────────────────────────────────────────────
+
+    fn menu_event(
+        &mut self,
+        mut state: MenuState,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        let Some(menu) = self.menu_block(&state.node) else {
+            self.fail(
+                Some(state.node.clone()),
+                "the menu block disappeared".to_owned(),
+                now,
+                out,
+            );
+            return;
+        };
+        match event {
+            Event::Digit { key } => {
+                match state.stage {
+                    MenuStage::Prompt => out.push(Command::StopPlayback),
+                    MenuStage::InvalidPrompt => {
+                        out.push(Command::StopPlayback);
+                        state.attempt += 1;
+                        state.collected.clear();
+                    }
+                    MenuStage::Waiting => {
+                        if let Some(timer) = state.timer.take() {
+                            out.push(Command::CancelTimer { timer });
+                        }
+                    }
+                }
+                state.collected.push(key);
+                self.menu_evaluate(state, &menu, now, directory, out);
+            }
+            Event::PlaybackFinished => match state.stage {
+                MenuStage::Prompt => {
+                    state.stage = MenuStage::Waiting;
+                    state.timer = Some(self.start_timer(u64::from(menu.response_timeout_ms), out));
+                    self.phase = Phase::Menu(state);
+                }
+                MenuStage::InvalidPrompt => {
+                    state.attempt += 1;
+                    state.stage = MenuStage::Prompt;
+                    out.push(Command::Play {
+                        prompt: menu.prompt.clone(),
+                    });
+                    self.phase = Phase::Menu(state);
+                }
+                MenuStage::Waiting => self.phase = Phase::Menu(state),
+            },
+            Event::TimerFired { timer } if state.timer == Some(timer) => {
+                state.timer = None;
+                if state.collected.is_empty() {
+                    self.menu_no_input(state, &menu, now, directory, out);
+                } else {
+                    self.menu_invalid(state, &menu, now, directory, out);
+                }
+            }
+            _ => self.phase = Phase::Menu(state),
+        }
+    }
+
+    fn menu_evaluate(
+        &mut self,
+        mut state: MenuState,
+        menu: &IvrMenu,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        if let Some(option) = menu
+            .options
+            .iter()
+            .find(|option| option.digits == state.collected)
+        {
+            let reason = format!("pressed {}", state.collected);
+            self.exit(
+                &state.node,
+                option.port.as_str(),
+                reason,
+                now,
+                directory,
+                out,
+            );
+        } else if menu
+            .options
+            .iter()
+            .any(|option| option.digits.starts_with(state.collected.as_str()))
+        {
+            state.stage = MenuStage::Waiting;
+            state.timer = Some(self.start_timer(u64::from(menu.digit_timeout_ms), out));
+            self.phase = Phase::Menu(state);
+        } else {
+            self.menu_invalid(state, menu, now, directory, out);
+        }
+    }
+
+    fn menu_invalid(
+        &mut self,
+        mut state: MenuState,
+        menu: &IvrMenu,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        let pressed = std::mem::take(&mut state.collected);
+        if state.attempt >= menu.attempts {
+            let reason = format!(
+                "pressed {pressed}, no such option, after {} attempts",
+                menu.attempts
+            );
+            self.exit(&state.node, port::INVALID, reason, now, directory, out);
+            return;
+        }
+        self.record(
+            now,
+            Some(&state.node),
+            Step::Note {
+                text: format!(
+                    "pressed {pressed}, no such option; attempt {} of {}",
+                    state.attempt, menu.attempts
+                ),
+            },
+        );
+        match &menu.invalid_prompt {
+            Some(prompt) => {
+                out.push(Command::Play {
+                    prompt: prompt.clone(),
+                });
+                state.stage = MenuStage::InvalidPrompt;
+            }
+            None => {
+                state.attempt += 1;
+                out.push(Command::Play {
+                    prompt: menu.prompt.clone(),
+                });
+                state.stage = MenuStage::Prompt;
+            }
+        }
+        self.phase = Phase::Menu(state);
+    }
+
+    fn menu_no_input(
+        &mut self,
+        mut state: MenuState,
+        menu: &IvrMenu,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        if state.attempt >= menu.attempts {
+            let reason = format!("no key pressed after {} attempts", menu.attempts);
+            self.exit(&state.node, port::NO_INPUT, reason, now, directory, out);
+            return;
+        }
+        self.record(
+            now,
+            Some(&state.node),
+            Step::Note {
+                text: format!(
+                    "no key pressed; attempt {} of {}",
+                    state.attempt, menu.attempts
+                ),
+            },
+        );
+        state.attempt += 1;
+        state.stage = MenuStage::Prompt;
+        out.push(Command::Play {
+            prompt: menu.prompt.clone(),
+        });
+        self.phase = Phase::Menu(state);
+    }
+
+    fn menu_block(&self, node: &NodeId) -> Option<IvrMenu> {
+        match self.flow.node(node).map(|node| &node.block) {
+            Some(Block::IvrMenu(menu)) => Some(menu.clone()),
+            _ => None,
+        }
+    }
+
+    // ── ringing ─────────────────────────────────────────────────────────────────────────────────
+
+    fn start_ring(
+        &mut self,
+        node: NodeId,
+        members: Vec<ExtensionId>,
+        strategy: RingStrategy,
+        timeout_secs: u16,
+        out: &mut Vec<Command>,
+    ) {
+        let timeout_ms = u64::from(timeout_secs) * 1000;
+        let targets = match strategy {
+            RingStrategy::All => members.clone(),
+            RingStrategy::Sequential => members.first().cloned().into_iter().collect(),
+        };
+        out.push(Command::Ring { targets });
+        let timer = self.start_timer(timeout_ms, out);
+        self.phase = Phase::Ringing(RingState {
+            node,
+            members,
+            strategy,
+            timeout_ms,
+            index: 0,
+            timer,
+            any_rang: false,
+            any_busy: false,
+        });
+    }
+
+    fn ring_event(
+        &mut self,
+        mut state: RingState,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::RingAnswered { by } => {
+                out.push(Command::CancelTimer { timer: state.timer });
+                self.record(
+                    now,
+                    Some(&state.node),
+                    Step::Connected {
+                        extension: by.clone(),
+                    },
+                );
+                self.outcome = Some(Outcome::Answered { by });
+                self.phase = Phase::Connected;
+            }
+            Event::RingBusy | Event::RingUnavailable => {
+                let busy = matches!(event, Event::RingBusy);
+                out.push(Command::CancelTimer { timer: state.timer });
+                match state.strategy {
+                    RingStrategy::All => {
+                        let (port, reason) = if busy {
+                            (port::BUSY, "busy".to_owned())
+                        } else {
+                            (port::UNAVAILABLE, "not reachable".to_owned())
+                        };
+                        self.exit(&state.node, port, reason, now, directory, out);
+                    }
+                    RingStrategy::Sequential => {
+                        state.any_busy |= busy;
+                        self.ring_next_member(state, now, directory, out);
+                    }
+                }
+            }
+            Event::TimerFired { timer } if timer == state.timer => {
+                out.push(Command::CancelRing);
+                match state.strategy {
+                    RingStrategy::All => {
+                        let reason = format!("no answer within {} s", state.timeout_ms / 1000);
+                        self.exit(&state.node, port::NO_ANSWER, reason, now, directory, out);
+                    }
+                    RingStrategy::Sequential => {
+                        state.any_rang = true;
+                        self.ring_next_member(state, now, directory, out);
+                    }
+                }
+            }
+            _ => self.phase = Phase::Ringing(state),
+        }
+    }
+
+    fn ring_next_member(
+        &mut self,
+        mut state: RingState,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        state.index += 1;
+        if let Some(member) = state.members.get(state.index).cloned() {
+            out.push(Command::Ring {
+                targets: vec![member],
+            });
+            state.timer = self.start_timer(state.timeout_ms, out);
+            self.phase = Phase::Ringing(state);
+            return;
+        }
+        let (port, reason) = if state.any_rang {
+            (port::NO_ANSWER, "nobody answered")
+        } else if state.any_busy {
+            (port::BUSY, "everyone busy")
+        } else {
+            (port::UNAVAILABLE, "nobody reachable")
+        };
+        self.exit(&state.node, port, reason.to_owned(), now, directory, out);
+    }
+
+    // ── voicemail ───────────────────────────────────────────────────────────────────────────────
+
+    fn voicemail_event(
+        &mut self,
+        mut state: VoicemailState,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        let greeting = matches!(state.stage, VoicemailStage::Greeting);
+        let beep = matches!(state.stage, VoicemailStage::Beep);
+        let recording = matches!(state.stage, VoicemailStage::Recording { .. });
+        match event {
+            Event::PlaybackFinished if greeting => {
+                out.push(Command::PlayTone { tone: Tone::Beep });
+                state.stage = VoicemailStage::Beep;
+            }
+            Event::PlaybackFinished if beep => {
+                out.push(Command::Record {
+                    mailbox: state.mailbox.clone(),
+                    max_secs: directory.mailbox_max_secs(&state.mailbox),
+                });
+                state.stage = VoicemailStage::Recording { started: now };
+            }
+            Event::Digit { key: '#' } if recording => out.push(Command::StopRecording),
+            Event::RecordingFinished { duration_ms } if recording => {
+                out.push(Command::Hangup {
+                    cause: HangupCause::Normal,
+                });
+                self.record(
+                    now,
+                    Some(&state.node),
+                    Step::Note {
+                        text: format!("message recorded, {duration_ms} ms"),
+                    },
+                );
+                self.finish(
+                    Outcome::VoicemailLeft {
+                        mailbox: state.mailbox,
+                        duration_ms,
+                    },
+                    now,
+                );
+                return;
+            }
+            _ => {}
+        }
+        self.phase = Phase::Voicemail(state);
+    }
+
+    // ── endings ─────────────────────────────────────────────────────────────────────────────────
+
+    fn caller_hung_up(&mut self, now: Timestamp, out: &mut Vec<Command>) {
+        let phase = std::mem::replace(&mut self.phase, Phase::Finished);
+        let outcome = match phase {
+            Phase::Connected => {
+                self.close(now);
+                return;
+            }
+            Phase::Voicemail(VoicemailState {
+                node,
+                mailbox,
+                stage: VoicemailStage::Recording { started },
+            }) => {
+                let duration_ms = now
+                    .duration_since(started)
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(0);
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("caller hung up after a {duration_ms} ms message"),
+                    },
+                );
+                Outcome::VoicemailLeft {
+                    mailbox,
+                    duration_ms,
+                }
+            }
+            Phase::Voicemail(VoicemailState { node, .. }) | Phase::Announcement { node } => {
+                Outcome::CallerHungUp { node: Some(node) }
+            }
+            Phase::Menu(state) => {
+                if let Some(timer) = state.timer {
+                    out.push(Command::CancelTimer { timer });
+                }
+                Outcome::CallerHungUp {
+                    node: Some(state.node),
+                }
+            }
+            Phase::Ringing(state) => {
+                out.push(Command::CancelRing);
+                out.push(Command::CancelTimer { timer: state.timer });
+                Outcome::CallerHungUp {
+                    node: Some(state.node),
+                }
+            }
+            Phase::Finished => return,
+        };
+        self.finish(outcome, now);
+    }
+
+    /// A connected call ended; the outcome (answered) stays as it is.
+    fn close(&mut self, now: Timestamp) {
+        if let Some(outcome) = self.outcome.clone() {
+            self.record(now, None, Step::Finished { outcome });
+        }
+        self.phase = Phase::Finished;
+    }
+
+    fn finish(&mut self, outcome: Outcome, now: Timestamp) {
+        let node = match &outcome {
+            Outcome::HungUp { node } => Some(node.clone()),
+            Outcome::CallerHungUp { node } | Outcome::FlowError { node, .. } => node.clone(),
+            Outcome::Answered { .. } | Outcome::VoicemailLeft { .. } => None,
+        };
+        self.record(
+            now,
+            node.as_ref(),
+            Step::Finished {
+                outcome: outcome.clone(),
+            },
+        );
+        self.outcome = Some(outcome);
+        self.phase = Phase::Finished;
+    }
+
+    fn fail(
+        &mut self,
+        node: Option<NodeId>,
+        message: String,
+        now: Timestamp,
+        out: &mut Vec<Command>,
+    ) {
+        out.push(Command::Hangup {
+            cause: HangupCause::FlowError,
+        });
+        self.finish(Outcome::FlowError { node, message }, now);
+    }
+
+    // ── small helpers ───────────────────────────────────────────────────────────────────────────
+
+    fn ensure_answered(&mut self, out: &mut Vec<Command>) {
+        if !self.answered {
+            out.push(Command::Answer);
+            self.answered = true;
+        }
+    }
+
+    fn start_timer(&mut self, after_ms: u64, out: &mut Vec<Command>) -> TimerId {
+        self.next_timer += 1;
+        let timer = TimerId(self.next_timer);
+        out.push(Command::StartTimer { timer, after_ms });
+        timer
+    }
+
+    fn variable(&self, name: &str) -> &str {
+        self.variables.get(name).map(String::as_str).unwrap_or("")
+    }
+
+    fn record(&mut self, at: Timestamp, node: Option<&NodeId>, step: Step) {
+        self.trace.push(TraceEntry {
+            at,
+            node: node.cloned(),
+            step,
+        });
+    }
+}

@@ -9,3 +9,11 @@
 //! through a backend trait: the live backend (in `siphon-pbx-sip`) issues real call-control
 //! actions, the simulated backend runs on a logical clock so schedules, timeouts and queue
 //! behaviour are deterministic under test.
+
+pub mod directory;
+pub mod executor;
+pub mod ids;
+pub mod model;
+pub mod schedule;
+pub mod sim;
+pub mod validate;

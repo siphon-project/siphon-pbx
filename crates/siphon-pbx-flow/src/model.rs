@@ -1,0 +1,553 @@
+//! The flow graph: nodes holding blocks, and edges from a block's output port to the next node.
+//!
+//! This is the shape the editor saves and the API exchanges. A flow is only data; whether it is
+//! valid is [`crate::validate`]'s job, and what it does is [`crate::executor`]'s.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, ScheduleId, ToggleId};
+
+/// Port names shared by several blocks.
+pub mod port {
+    pub const NEXT: &str = "next";
+    pub const INSIDE: &str = "inside";
+    pub const OUTSIDE: &str = "outside";
+    pub const HOLIDAY: &str = "holiday";
+    pub const NORMAL: &str = "normal";
+    pub const OVERRIDE: &str = "override";
+    pub const NO_MATCH: &str = "no_match";
+    pub const ALL_AVAILABLE: &str = "all_available";
+    pub const SOME_AVAILABLE: &str = "some_available";
+    pub const NONE_AVAILABLE: &str = "none_available";
+    pub const NO_INPUT: &str = "no_input";
+    pub const INVALID: &str = "invalid";
+    pub const NO_ANSWER: &str = "no_answer";
+    pub const BUSY: &str = "busy";
+    pub const UNAVAILABLE: &str = "unavailable";
+}
+
+/// A call flow: one entry block and everything reachable from it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Flow {
+    pub name: String,
+    pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub edges: Vec<Edge>,
+}
+
+/// A block placed on the canvas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    pub id: NodeId,
+    /// Where the editor draws it. Irrelevant to behaviour.
+    #[serde(default)]
+    pub position: Position,
+    pub block: Block,
+}
+
+/// Canvas coordinates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Position {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// A cable from one block's output port to the next node. A node has a single input that any number
+/// of cables may plug into; an output port carries at most one cable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edge {
+    pub from: NodeId,
+    pub port: PortId,
+    pub to: NodeId,
+}
+
+/// Everything a node can be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Block {
+    /// Entry point: a call to one of these numbers starts the flow here.
+    Inbound(Inbound),
+    /// Branch on a time schedule: inside hours, outside hours, or a holiday.
+    TimeSchedule(TimeSchedule),
+    /// Branch on a manual toggle: the normal route, or the override route while it is switched on.
+    Override(Override),
+    /// Store a value in a call variable.
+    SetVariable(SetVariable),
+    /// Branch on a call variable's value.
+    MatchVariable(MatchVariable),
+    /// Branch on how many of a set of extensions are available right now.
+    ExtensionStatus(ExtensionStatus),
+    /// Play a prompt, then continue.
+    Announcement(Announcement),
+    /// Play a menu and branch on the key the caller presses.
+    IvrMenu(IvrMenu),
+    /// Ring one extension. A call that is answered ends the flow.
+    RingExtension(RingExtension),
+    /// Ring several extensions, together or one after another.
+    RingGroup(RingGroup),
+    /// Let the caller leave a message. Ends the flow.
+    Voicemail(Voicemail),
+    /// Hang up. Ends the flow.
+    HangUp,
+}
+
+/// What kind of block a node holds, independent of its settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockKind {
+    Inbound,
+    TimeSchedule,
+    Override,
+    SetVariable,
+    MatchVariable,
+    ExtensionStatus,
+    Announcement,
+    IvrMenu,
+    RingExtension,
+    RingGroup,
+    Voicemail,
+    HangUp,
+}
+
+impl BlockKind {
+    /// The editor's name for the block type, matching its JSON `type` tag.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbound => "inbound",
+            Self::TimeSchedule => "time_schedule",
+            Self::Override => "override",
+            Self::SetVariable => "set_variable",
+            Self::MatchVariable => "match_variable",
+            Self::ExtensionStatus => "extension_status",
+            Self::Announcement => "announcement",
+            Self::IvrMenu => "ivr_menu",
+            Self::RingExtension => "ring_extension",
+            Self::RingGroup => "ring_group",
+            Self::Voicemail => "voicemail",
+            Self::HangUp => "hang_up",
+        }
+    }
+
+    /// Whether the block decides and moves on without waiting for anything. A cycle made only of
+    /// instant blocks would spin forever, so the validator refuses one and the executor bounds it.
+    pub fn is_instant(self) -> bool {
+        matches!(
+            self,
+            Self::Inbound
+                | Self::TimeSchedule
+                | Self::Override
+                | Self::SetVariable
+                | Self::MatchVariable
+                | Self::ExtensionStatus
+        )
+    }
+}
+
+impl Block {
+    /// The kind of block.
+    pub fn kind(&self) -> BlockKind {
+        match self {
+            Self::Inbound(_) => BlockKind::Inbound,
+            Self::TimeSchedule(_) => BlockKind::TimeSchedule,
+            Self::Override(_) => BlockKind::Override,
+            Self::SetVariable(_) => BlockKind::SetVariable,
+            Self::MatchVariable(_) => BlockKind::MatchVariable,
+            Self::ExtensionStatus(_) => BlockKind::ExtensionStatus,
+            Self::Announcement(_) => BlockKind::Announcement,
+            Self::IvrMenu(_) => BlockKind::IvrMenu,
+            Self::RingExtension(_) => BlockKind::RingExtension,
+            Self::RingGroup(_) => BlockKind::RingGroup,
+            Self::Voicemail(_) => BlockKind::Voicemail,
+            Self::HangUp => BlockKind::HangUp,
+        }
+    }
+
+    /// The block's output ports, in the order the editor draws them.
+    pub fn ports(&self) -> Vec<PortId> {
+        let fixed = |names: &[&str]| names.iter().map(|&name| PortId::from(name)).collect();
+        match self {
+            Self::Inbound(_) | Self::SetVariable(_) | Self::Announcement(_) => fixed(&[port::NEXT]),
+            Self::TimeSchedule(_) => fixed(&[port::INSIDE, port::OUTSIDE, port::HOLIDAY]),
+            Self::Override(_) => fixed(&[port::NORMAL, port::OVERRIDE]),
+            Self::MatchVariable(block) => block
+                .cases
+                .iter()
+                .map(|case| case.port.clone())
+                .chain(std::iter::once(PortId::from(port::NO_MATCH)))
+                .collect(),
+            Self::ExtensionStatus(_) => fixed(&[
+                port::ALL_AVAILABLE,
+                port::SOME_AVAILABLE,
+                port::NONE_AVAILABLE,
+            ]),
+            Self::IvrMenu(block) => block
+                .options
+                .iter()
+                .map(|option| option.port.clone())
+                .chain([PortId::from(port::NO_INPUT), PortId::from(port::INVALID)])
+                .collect(),
+            Self::RingExtension(_) | Self::RingGroup(_) => {
+                fixed(&[port::NO_ANSWER, port::BUSY, port::UNAVAILABLE])
+            }
+            Self::Voicemail(_) | Self::HangUp => Vec::new(),
+        }
+    }
+}
+
+/// Entry point for calls to one or more numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inbound {
+    /// Dialled numbers that start this flow, digits with an optional leading `+`.
+    pub numbers: Vec<String>,
+}
+
+/// Branch on a shared time schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeSchedule {
+    pub schedule: ScheduleId,
+}
+
+/// Branch on a manual toggle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Override {
+    pub toggle: ToggleId,
+}
+
+/// Built-in, read-only call variables every call starts with.
+pub mod variable {
+    /// The caller's number, as received.
+    pub const CALLER_NUMBER: &str = "caller.number";
+    /// The caller's display name, empty when none was sent.
+    pub const CALLER_NAME: &str = "caller.name";
+    /// The number the caller dialled.
+    pub const DIALLED_NUMBER: &str = "dialled.number";
+    /// Prefixes reserved for built-in variables.
+    pub const RESERVED_PREFIXES: [&str; 2] = ["caller.", "dialled."];
+}
+
+/// Where a variable's value comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum ValueSource {
+    /// A fixed value.
+    Static { value: String },
+    /// A copy of another variable, built-in or set earlier in the call.
+    Variable { name: String },
+}
+
+/// Store a value in a call variable for the rest of the call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetVariable {
+    pub name: String,
+    pub value: ValueSource,
+}
+
+/// How a case compares the variable's value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Matcher {
+    /// Exactly this value.
+    Equals { value: String },
+    /// Starts with this prefix.
+    StartsWith { prefix: String },
+    /// Any one of these values.
+    OneOf { values: Vec<String> },
+}
+
+impl Matcher {
+    /// Whether `value` satisfies this matcher.
+    pub fn matches(&self, value: &str) -> bool {
+        match self {
+            Self::Equals { value: expected } => value == expected,
+            Self::StartsWith { prefix } => value.starts_with(prefix.as_str()),
+            Self::OneOf { values } => values.iter().any(|candidate| candidate == value),
+        }
+    }
+}
+
+/// One outcome of a [`MatchVariable`] block: its own port, taken when the matcher matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchCase {
+    pub port: PortId,
+    pub matcher: Matcher,
+}
+
+/// Branch on a variable. Cases are tried in order; the first match wins, otherwise `no_match`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchVariable {
+    pub name: String,
+    pub cases: Vec<MatchCase>,
+}
+
+/// Branch on availability: all of them, at least `threshold_percent` of them, or fewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionStatus {
+    pub extensions: Vec<ExtensionId>,
+    /// 1..=99. `some_available` when at least this share is available but not all of them.
+    pub threshold_percent: u8,
+}
+
+/// Play one prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Announcement {
+    pub prompt: PromptId,
+}
+
+/// One key (or short key sequence) in a menu, with its own output port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IvrOption {
+    pub port: PortId,
+    /// `0`-`9`, `*`, `#`; one or more.
+    pub digits: String,
+}
+
+/// A spoken menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IvrMenu {
+    pub prompt: PromptId,
+    /// How many times the caller hears the menu before `no_input` / `invalid` is taken. 1..=10.
+    pub attempts: u8,
+    /// How long to wait for the first key after the prompt ends.
+    pub response_timeout_ms: u32,
+    /// How long to wait between keys of a multi-key option.
+    pub digit_timeout_ms: u32,
+    /// Played after a wrong key, before the menu repeats.
+    #[serde(default)]
+    pub invalid_prompt: Option<PromptId>,
+    pub options: Vec<IvrOption>,
+}
+
+/// Ring one extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RingExtension {
+    pub extension: ExtensionId,
+    pub timeout_secs: u16,
+}
+
+/// How a ring group rings its members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RingStrategy {
+    /// All members at once; the first to answer takes the call.
+    All,
+    /// One member at a time, in order, each for the timeout.
+    Sequential,
+}
+
+/// Ring several extensions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RingGroup {
+    pub extensions: Vec<ExtensionId>,
+    pub strategy: RingStrategy,
+    /// For `all`, how long the group rings; for `sequential`, how long each member rings.
+    pub timeout_secs: u16,
+}
+
+/// Leave a message in a mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Voicemail {
+    pub mailbox: MailboxId,
+}
+
+impl Flow {
+    /// The node with this id.
+    pub fn node(&self, id: &NodeId) -> Option<&Node> {
+        self.nodes.iter().find(|node| &node.id == id)
+    }
+
+    /// The entry nodes (a valid flow has exactly one).
+    pub fn entries(&self) -> impl Iterator<Item = &Node> {
+        self.nodes
+            .iter()
+            .filter(|node| node.block.kind() == BlockKind::Inbound)
+    }
+
+    /// Where the cable on `node`'s `port` leads, if it is connected.
+    pub fn next(&self, node: &NodeId, port: &PortId) -> Option<&NodeId> {
+        self.edges
+            .iter()
+            .find(|edge| &edge.from == node && &edge.port == port)
+            .map(|edge| &edge.to)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_use_the_editors_type_tags() {
+        let block = Block::RingExtension(RingExtension {
+            extension: ExtensionId::from("204"),
+            timeout_secs: 20,
+        });
+        let json = serde_json::to_value(&block).expect("serialize");
+        assert_eq!(json["type"], "ring_extension");
+        assert_eq!(json["extension"], "204");
+        assert_eq!(
+            serde_json::to_value(Block::HangUp).expect("serialize")["type"],
+            "hang_up"
+        );
+    }
+
+    #[test]
+    fn every_kind_names_itself_like_its_json_tag() {
+        let blocks = [
+            Block::Inbound(Inbound { numbers: vec![] }),
+            Block::TimeSchedule(TimeSchedule {
+                schedule: ScheduleId::from("s"),
+            }),
+            Block::Override(Override {
+                toggle: ToggleId::from("t"),
+            }),
+            Block::SetVariable(SetVariable {
+                name: "x".to_owned(),
+                value: ValueSource::Static {
+                    value: String::new(),
+                },
+            }),
+            Block::MatchVariable(MatchVariable {
+                name: "x".to_owned(),
+                cases: vec![],
+            }),
+            Block::ExtensionStatus(ExtensionStatus {
+                extensions: vec![],
+                threshold_percent: 50,
+            }),
+            Block::Announcement(Announcement {
+                prompt: PromptId::from("p"),
+            }),
+            Block::IvrMenu(IvrMenu {
+                prompt: PromptId::from("p"),
+                attempts: 1,
+                response_timeout_ms: 1,
+                digit_timeout_ms: 1,
+                invalid_prompt: None,
+                options: vec![],
+            }),
+            Block::RingExtension(RingExtension {
+                extension: ExtensionId::from("e"),
+                timeout_secs: 1,
+            }),
+            Block::RingGroup(RingGroup {
+                extensions: vec![],
+                strategy: RingStrategy::All,
+                timeout_secs: 1,
+            }),
+            Block::Voicemail(Voicemail {
+                mailbox: MailboxId::from("m"),
+            }),
+            Block::HangUp,
+        ];
+        for block in blocks {
+            let json = serde_json::to_value(&block).expect("serialize");
+            assert_eq!(json["type"], block.kind().as_str());
+        }
+    }
+
+    #[test]
+    fn dynamic_ports_follow_the_blocks_own_options() {
+        let menu = Block::IvrMenu(IvrMenu {
+            prompt: PromptId::from("menu"),
+            attempts: 3,
+            response_timeout_ms: 5000,
+            digit_timeout_ms: 3000,
+            invalid_prompt: None,
+            options: vec![
+                IvrOption {
+                    port: PortId::from("sales"),
+                    digits: "1".to_owned(),
+                },
+                IvrOption {
+                    port: PortId::from("support"),
+                    digits: "2".to_owned(),
+                },
+            ],
+        });
+        assert_eq!(
+            menu.ports(),
+            vec![
+                PortId::from("sales"),
+                PortId::from("support"),
+                PortId::from(port::NO_INPUT),
+                PortId::from(port::INVALID)
+            ]
+        );
+        assert!(Block::HangUp.ports().is_empty());
+    }
+
+    #[test]
+    fn only_deciding_blocks_are_instant() {
+        assert!(BlockKind::TimeSchedule.is_instant());
+        assert!(BlockKind::MatchVariable.is_instant());
+        assert!(!BlockKind::IvrMenu.is_instant());
+        assert!(!BlockKind::Announcement.is_instant());
+        assert!(!BlockKind::HangUp.is_instant());
+    }
+
+    #[test]
+    fn matchers_compare_the_way_they_are_named() {
+        let equals = Matcher::Equals {
+            value: "nl".to_owned(),
+        };
+        assert!(equals.matches("nl"));
+        assert!(!equals.matches("nl-be"));
+        let prefix = Matcher::StartsWith {
+            prefix: "+1555".to_owned(),
+        };
+        assert!(prefix.matches("+15550142"));
+        assert!(!prefix.matches("+15560142"));
+        let one_of = Matcher::OneOf {
+            values: vec!["gold".to_owned(), "silver".to_owned()],
+        };
+        assert!(one_of.matches("silver"));
+        assert!(!one_of.matches("bronze"));
+    }
+
+    #[test]
+    fn a_flow_round_trips_through_the_editor_json() {
+        let json = r#"{
+            "name": "Main line",
+            "nodes": [
+                { "id": "in", "position": { "x": 16, "y": 250 },
+                  "block": { "type": "inbound", "numbers": ["+15550100"] } },
+                { "id": "bye", "block": { "type": "hang_up" } }
+            ],
+            "edges": [ { "from": "in", "port": "next", "to": "bye" } ]
+        }"#;
+        let flow: Flow = serde_json::from_str(json).expect("parse");
+        assert_eq!(flow.entries().count(), 1);
+        assert_eq!(
+            flow.next(&NodeId::from("in"), &PortId::from("next")),
+            Some(&NodeId::from("bye"))
+        );
+        assert_eq!(flow.nodes[1].position, Position::default());
+        let back: Flow = serde_json::from_value(serde_json::to_value(&flow).expect("serialize"))
+            .expect("reparse");
+        assert_eq!(back, flow);
+    }
+
+    #[test]
+    fn unknown_fields_are_refused_rather_than_silently_dropped() {
+        let typo = r#"{ "type": "ring_extension", "extension": "204", "timeout_sec": 20 }"#;
+        assert!(serde_json::from_str::<Block>(typo).is_err());
+        let unknown_type = r#"{ "type": "teleport" }"#;
+        assert!(serde_json::from_str::<Block>(unknown_type).is_err());
+    }
+}
