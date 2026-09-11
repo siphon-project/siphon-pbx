@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, ScheduleId, ToggleId};
+use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId};
 
 /// Port names shared by several blocks.
 pub mod port {
@@ -24,6 +24,8 @@ pub mod port {
     pub const NO_ANSWER: &str = "no_answer";
     pub const BUSY: &str = "busy";
     pub const UNAVAILABLE: &str = "unavailable";
+    pub const FAILOVER: &str = "failover";
+    pub const BREAKOUT: &str = "breakout";
 }
 
 /// A call flow: one entry block and everything reachable from it.
@@ -89,6 +91,8 @@ pub enum Block {
     RingExtension(RingExtension),
     /// Ring several extensions, together or one after another.
     RingGroup(RingGroup),
+    /// Wait in a call queue until an agent answers. A call that is answered ends the flow.
+    Queue(QueueBlock),
     /// Let the caller leave a message. Ends the flow.
     Voicemail(Voicemail),
     /// Hang up. Ends the flow.
@@ -108,6 +112,7 @@ pub enum BlockKind {
     IvrMenu,
     RingExtension,
     RingGroup,
+    Queue,
     Voicemail,
     HangUp,
 }
@@ -126,6 +131,7 @@ impl BlockKind {
             Self::IvrMenu => "ivr_menu",
             Self::RingExtension => "ring_extension",
             Self::RingGroup => "ring_group",
+            Self::Queue => "queue",
             Self::Voicemail => "voicemail",
             Self::HangUp => "hang_up",
         }
@@ -160,6 +166,7 @@ impl Block {
             Self::IvrMenu(_) => BlockKind::IvrMenu,
             Self::RingExtension(_) => BlockKind::RingExtension,
             Self::RingGroup(_) => BlockKind::RingGroup,
+            Self::Queue(_) => BlockKind::Queue,
             Self::Voicemail(_) => BlockKind::Voicemail,
             Self::HangUp => BlockKind::HangUp,
         }
@@ -192,6 +199,9 @@ impl Block {
             Self::RingExtension(_) | Self::RingGroup(_) => {
                 fixed(&[port::NO_ANSWER, port::BUSY, port::UNAVAILABLE])
             }
+            Self::Queue(block) => std::iter::once(PortId::from(port::FAILOVER))
+                .chain(block.breakout_key.map(|_| PortId::from(port::BREAKOUT)))
+                .collect(),
             Self::Voicemail(_) | Self::HangUp => Vec::new(),
         }
     }
@@ -358,6 +368,16 @@ pub struct RingGroup {
     pub timeout_secs: u16,
 }
 
+/// Wait in a queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueBlock {
+    pub queue: QueueId,
+    /// A key that lets a waiting caller leave the queue through the `breakout` port.
+    #[serde(default)]
+    pub breakout_key: Option<char>,
+}
+
 /// Leave a message in a mailbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -450,6 +470,10 @@ mod tests {
                 strategy: RingStrategy::All,
                 timeout_secs: 1,
             }),
+            Block::Queue(QueueBlock {
+                queue: QueueId::from("q"),
+                breakout_key: None,
+            }),
             Block::Voicemail(Voicemail {
                 mailbox: MailboxId::from("m"),
             }),
@@ -490,6 +514,23 @@ mod tests {
             ]
         );
         assert!(Block::HangUp.ports().is_empty());
+    }
+
+    #[test]
+    fn a_queue_has_a_breakout_port_only_with_a_breakout_key() {
+        let plain = Block::Queue(QueueBlock {
+            queue: QueueId::from("sales"),
+            breakout_key: None,
+        });
+        assert_eq!(plain.ports(), vec![PortId::from(port::FAILOVER)]);
+        let with_key = Block::Queue(QueueBlock {
+            queue: QueueId::from("sales"),
+            breakout_key: Some('0'),
+        });
+        assert_eq!(
+            with_key.ports(),
+            vec![PortId::from(port::FAILOVER), PortId::from(port::BREAKOUT)]
+        );
     }
 
     #[test]

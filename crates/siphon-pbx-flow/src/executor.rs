@@ -17,8 +17,9 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::directory::Directory;
-use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId};
+use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId};
 use crate::model::{Block, Flow, IvrMenu, RingStrategy, ValueSource, port, variable};
+use crate::queue::FailoverReason;
 use crate::schedule::ScheduleOutcome;
 
 /// How many blocks a call may pass through without waiting for anything. The validator already
@@ -76,6 +77,10 @@ pub enum Command {
     Record { mailbox: MailboxId, max_secs: u32 },
     /// Stop the recording early; [`Event::RecordingFinished`] follows.
     StopRecording,
+    /// Put the caller in a queue; [`Event::QueueConnected`] or [`Event::QueueFailover`] follows.
+    JoinQueue { queue: QueueId },
+    /// Take the caller out of the queue they are waiting in.
+    LeaveQueue,
     /// Fire [`Event::TimerFired`] after `after_ms`.
     StartTimer { timer: TimerId, after_ms: u64 },
     /// Forget a timer; it must not fire.
@@ -102,6 +107,10 @@ pub enum Event {
     TimerFired { timer: TimerId },
     /// The recording ended (stopped, limit reached).
     RecordingFinished { duration_ms: u64 },
+    /// A queue agent answered; the call is now connected to them.
+    QueueConnected { by: ExtensionId },
+    /// The queue sent the caller to its failover route.
+    QueueFailover { reason: FailoverReason },
     /// The caller hung up.
     CallerHungUp,
     /// The extension the caller was connected to hung up.
@@ -162,9 +171,15 @@ pub enum Step {
 
 #[derive(Debug)]
 enum Phase {
-    Announcement { node: NodeId },
+    Announcement {
+        node: NodeId,
+    },
     Menu(MenuState),
     Ringing(RingState),
+    Queued {
+        node: NodeId,
+        breakout: Option<char>,
+    },
     Connected,
     Voicemail(VoicemailState),
     Finished,
@@ -301,6 +316,9 @@ impl CallExecutor {
                     }
                     Phase::Voicemail(state) => {
                         self.voicemail_event(state, event, now, directory, &mut commands)
+                    }
+                    Phase::Queued { node, breakout } => {
+                        self.queue_event(node, breakout, event, now, directory, &mut commands);
                     }
                     other => self.phase = other,
                 }
@@ -491,6 +509,26 @@ impl CallExecutor {
                         block.timeout_secs,
                         out,
                     );
+                    return;
+                }
+                Block::Queue(block) => {
+                    if directory.queue(&block.queue).is_none() {
+                        self.fail(
+                            Some(node.id.clone()),
+                            format!("queue {} does not exist", block.queue),
+                            now,
+                            out,
+                        );
+                        return;
+                    }
+                    self.ensure_answered(out);
+                    out.push(Command::JoinQueue {
+                        queue: block.queue.clone(),
+                    });
+                    self.phase = Phase::Queued {
+                        node: node.id.clone(),
+                        breakout: block.breakout_key,
+                    };
                     return;
                 }
                 Block::Voicemail(block) => {
@@ -892,6 +930,54 @@ impl CallExecutor {
         self.exit(&state.node, port, reason.to_owned(), now, directory, out);
     }
 
+    // ── queues ──────────────────────────────────────────────────────────────────────────────────
+
+    fn queue_event(
+        &mut self,
+        node: NodeId,
+        breakout: Option<char>,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::QueueConnected { by } => {
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Connected {
+                        extension: by.clone(),
+                    },
+                );
+                self.outcome = Some(Outcome::Answered { by });
+                self.phase = Phase::Connected;
+            }
+            Event::QueueFailover { reason } => {
+                self.exit(
+                    &node,
+                    port::FAILOVER,
+                    reason.to_string(),
+                    now,
+                    directory,
+                    out,
+                );
+            }
+            Event::Digit { key } if Some(key) == breakout => {
+                out.push(Command::LeaveQueue);
+                self.exit(
+                    &node,
+                    port::BREAKOUT,
+                    format!("pressed {key}"),
+                    now,
+                    directory,
+                    out,
+                );
+            }
+            _ => self.phase = Phase::Queued { node, breakout },
+        }
+    }
+
     // ── voicemail ───────────────────────────────────────────────────────────────────────────────
 
     fn voicemail_event(
@@ -991,6 +1077,10 @@ impl CallExecutor {
                 Outcome::CallerHungUp {
                     node: Some(state.node),
                 }
+            }
+            Phase::Queued { node, .. } => {
+                out.push(Command::LeaveQueue);
+                Outcome::CallerHungUp { node: Some(node) }
             }
             Phase::Finished => return,
         };

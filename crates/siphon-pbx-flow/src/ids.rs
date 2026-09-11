@@ -72,6 +72,10 @@ string_id!(
     /// A manual override toggle (a "night mode" switch), flipped by a feature code or from the UI.
     ToggleId
 );
+string_id!(
+    /// A call queue, shared between flows.
+    QueueId
+);
 
 #[cfg(test)]
 mod tests {

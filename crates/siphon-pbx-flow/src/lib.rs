@@ -14,6 +14,7 @@ pub mod directory;
 pub mod executor;
 pub mod ids;
 pub mod model;
+pub mod queue;
 pub mod schedule;
 pub mod sim;
 pub mod validate;

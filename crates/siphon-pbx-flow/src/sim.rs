@@ -12,10 +12,13 @@ use std::sync::Arc;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::directory::Directory;
+use crate::directory::{Directory, ExtensionState};
 use crate::executor::{CallExecutor, CallInfo, Command, Event, Outcome, TimerId, TraceEntry};
-use crate::ids::{ExtensionId, MailboxId, PromptId, ScheduleId, ToggleId};
+use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId};
 use crate::model::Flow;
+use crate::queue::{
+    CallKey, FailoverReason, QueueAction, QueueEngine, QueueSettings, QueueTimerId,
+};
 use crate::schedule::{Schedule, ScheduleOverride};
 
 /// How long the simulated beep before a voicemail recording lasts.
@@ -85,6 +88,9 @@ pub struct Scenario {
     /// When the caller gives up, counted from the start of the call.
     #[serde(default)]
     pub caller_hangs_up_at_ms: Option<u64>,
+    /// Which dynamic members are logged in to which queue. `None` takes the directory's logins.
+    #[serde(default)]
+    pub queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
     #[serde(default = "default_max_call_ms")]
     pub max_call_ms: u64,
 }
@@ -101,14 +107,27 @@ pub struct TimedCommand {
     pub command: Command,
 }
 
+/// Something a queue engine did, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TimedQueueAction {
+    pub at: Timestamp,
+    pub queue: QueueId,
+    #[serde(flatten)]
+    pub action: QueueAction,
+}
+
 /// The result of a simulated call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Simulation {
     pub trace: Vec<TraceEntry>,
     pub outcome: Outcome,
     pub commands: Vec<TimedCommand>,
+    pub queue_actions: Vec<TimedQueueAction>,
     pub ended_at: Timestamp,
 }
+
+/// The one simulated caller's handle in any queue it joins.
+const CALLER: CallKey = CallKey(1);
 
 impl Simulation {
     /// The ids of the nodes the call entered, in order, one entry per visit.
@@ -126,24 +145,82 @@ impl Simulation {
 #[derive(Debug, Clone)]
 enum Pending {
     Key(char),
-    PlaybackFinished { generation: u64 },
-    RingAnswered { by: ExtensionId, generation: u64 },
-    RingBusy { generation: u64 },
-    RingUnavailable { generation: u64 },
+    PlaybackFinished {
+        generation: u64,
+    },
+    RingAnswered {
+        by: ExtensionId,
+        generation: u64,
+    },
+    RingBusy {
+        generation: u64,
+    },
+    RingUnavailable {
+        generation: u64,
+    },
     Timer(TimerId),
-    RecordingFinished { generation: u64, started: Timestamp },
+    RecordingFinished {
+        generation: u64,
+        started: Timestamp,
+    },
     CallerHangsUp,
+    QueueOfferAnswered {
+        queue: QueueId,
+        by: ExtensionId,
+        generation: u64,
+    },
+    QueueOfferFailed {
+        queue: QueueId,
+        generation: u64,
+    },
+    QueueTimer {
+        queue: QueueId,
+        timer: QueueTimerId,
+    },
+    QueueConnected {
+        by: ExtensionId,
+    },
+    QueueFailover {
+        reason: FailoverReason,
+    },
+}
+
+/// Where an event goes: to the call's executor, or to the engine of a call queue.
+enum Delivery {
+    Call(Event),
+    Queue(QueueId, QueueInput),
+}
+
+enum QueueInput {
+    OfferAnswered(ExtensionId),
+    OfferFailed,
+    Timer(QueueTimerId),
+}
+
+/// What ringing a set of phones leads to.
+enum RingOutcome {
+    /// The quickest phone to answer does so after this long.
+    Answered { after_ms: u64, by: ExtensionId },
+    /// No phone can ring: `busy` if someone was there but on a call.
+    NobodyRings { busy: bool },
+    /// Phones ring but none will answer; whoever set a timeout decides.
+    Ringing,
 }
 
 struct World<'scenario> {
     scenario: &'scenario Scenario,
-    queue: BTreeMap<(Timestamp, u64), Pending>,
+    pending: BTreeMap<(Timestamp, u64), Pending>,
     sequence: u64,
     playback: u64,
     ring: u64,
+    offer: u64,
     recording: u64,
     recording_started: Option<Timestamp>,
     cancelled_timers: BTreeSet<TimerId>,
+    call_queues: BTreeMap<QueueId, QueueEngine>,
+    cancelled_queue_timers: BTreeSet<(QueueId, QueueTimerId)>,
+    waiting_in: Option<QueueId>,
+    queue_log: Vec<TimedQueueAction>,
 }
 
 impl<'scenario> World<'scenario> {
@@ -153,7 +230,7 @@ impl<'scenario> World<'scenario> {
 
     fn schedule(&mut self, at: Timestamp, pending: Pending) {
         self.sequence += 1;
-        self.queue.insert((at, self.sequence), pending);
+        self.pending.insert((at, self.sequence), pending);
     }
 
     fn apply(
@@ -219,21 +296,97 @@ impl<'scenario> World<'scenario> {
                 Command::CancelTimer { timer } => {
                     self.cancelled_timers.insert(*timer);
                 }
+                Command::JoinQueue { queue } => {
+                    let Some(settings) = directory.queue(queue).cloned() else {
+                        continue;
+                    };
+                    let engine = self
+                        .call_queues
+                        .entry(queue.clone())
+                        .or_insert_with(|| QueueEngine::new(queue.clone(), settings));
+                    let actions = engine.join(CALLER, now, directory);
+                    self.waiting_in = Some(queue.clone());
+                    self.apply_queue(now, queue, actions)?;
+                }
+                Command::LeaveQueue => {
+                    if let Some(queue) = self.waiting_in.take()
+                        && let Some(engine) = self.call_queues.get_mut(&queue)
+                    {
+                        let actions = engine.leave(CALLER, now, directory);
+                        self.apply_queue(now, &queue, actions)?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    /// Decide what ringing these targets leads to. The first available phone to answer wins; if no
-    /// phone can ring at all, the group is busy (someone was there) or unreachable. Phones that ring
-    /// without answering leave the outcome to the executor's own timer.
-    fn ring_targets(
+    /// Carry out what a queue engine asked for: ring its agents, connect or divert the caller, time
+    /// things. Hold music and announcements are only logged; nothing waits on them.
+    fn apply_queue(
         &mut self,
         now: Timestamp,
-        targets: &[ExtensionId],
+        queue: &QueueId,
+        actions: Vec<QueueAction>,
     ) -> Result<(), SimulationError> {
-        self.ring += 1;
-        let generation = self.ring;
+        for action in actions {
+            match &action {
+                QueueAction::StartHoldMusic { .. } | QueueAction::Announce { .. } => {}
+                QueueAction::Offer { agents, .. } => {
+                    self.offer += 1;
+                    let generation = self.offer;
+                    match self.ring_outcome(agents) {
+                        RingOutcome::Answered { after_ms, by } => self.schedule(
+                            offset(now, after_ms)?,
+                            Pending::QueueOfferAnswered {
+                                queue: queue.clone(),
+                                by,
+                                generation,
+                            },
+                        ),
+                        RingOutcome::NobodyRings { .. } => self.schedule(
+                            now,
+                            Pending::QueueOfferFailed {
+                                queue: queue.clone(),
+                                generation,
+                            },
+                        ),
+                        RingOutcome::Ringing => {}
+                    }
+                }
+                QueueAction::CancelOffer { .. } => self.offer += 1,
+                QueueAction::Connect { agent, .. } => {
+                    self.waiting_in = None;
+                    self.schedule(now, Pending::QueueConnected { by: agent.clone() });
+                }
+                QueueAction::Failover { reason, .. } => {
+                    self.waiting_in = None;
+                    self.schedule(now, Pending::QueueFailover { reason: *reason });
+                }
+                QueueAction::StartTimer { timer, after_ms } => self.schedule(
+                    offset(now, *after_ms)?,
+                    Pending::QueueTimer {
+                        queue: queue.clone(),
+                        timer: *timer,
+                    },
+                ),
+                QueueAction::CancelTimer { timer } => {
+                    self.cancelled_queue_timers.insert((queue.clone(), *timer));
+                }
+            }
+            self.queue_log.push(TimedQueueAction {
+                at: now,
+                queue: queue.clone(),
+                action,
+            });
+        }
+        Ok(())
+    }
+
+    /// What ringing these phones leads to: the quickest to answer wins; if none can ring at all the
+    /// set is busy (someone was there) or unreachable; phones that ring without answering leave it to
+    /// whoever set the timeout.
+    fn ring_outcome(&self, targets: &[ExtensionId]) -> RingOutcome {
         let mut first_answer: Option<(u64, &ExtensionId)> = None;
         let mut anyone_rings = false;
         let mut anyone_busy = false;
@@ -261,57 +414,91 @@ impl<'scenario> World<'scenario> {
                 | None => {}
             }
         }
-        if let Some((after, by)) = first_answer {
-            let by = by.clone();
-            self.schedule(
-                offset(now, after)?,
-                Pending::RingAnswered { by, generation },
-            );
-        } else if !anyone_rings {
-            let pending = if anyone_busy {
-                Pending::RingBusy { generation }
-            } else {
-                Pending::RingUnavailable { generation }
-            };
-            self.schedule(now, pending);
+        match first_answer {
+            Some((after_ms, by)) => RingOutcome::Answered {
+                after_ms,
+                by: by.clone(),
+            },
+            None if !anyone_rings => RingOutcome::NobodyRings { busy: anyone_busy },
+            None => RingOutcome::Ringing,
+        }
+    }
+
+    /// Ring a flow block's targets; the result goes to the call's executor.
+    fn ring_targets(
+        &mut self,
+        now: Timestamp,
+        targets: &[ExtensionId],
+    ) -> Result<(), SimulationError> {
+        self.ring += 1;
+        let generation = self.ring;
+        match self.ring_outcome(targets) {
+            RingOutcome::Answered { after_ms, by } => {
+                self.schedule(
+                    offset(now, after_ms)?,
+                    Pending::RingAnswered { by, generation },
+                );
+            }
+            RingOutcome::NobodyRings { busy: true } => {
+                self.schedule(now, Pending::RingBusy { generation });
+            }
+            RingOutcome::NobodyRings { busy: false } => {
+                self.schedule(now, Pending::RingUnavailable { generation });
+            }
+            RingOutcome::Ringing => {}
         }
         Ok(())
     }
 
     /// The next event still worth delivering, dropping stale ones.
-    fn next_event(&mut self) -> Option<(Timestamp, Event)> {
-        while let Some(((at, _), pending)) = self.queue.pop_first() {
-            let event = match pending {
-                Pending::Key(key) => Some(Event::Digit { key }),
-                Pending::PlaybackFinished { generation } => {
-                    (generation == self.playback).then_some(Event::PlaybackFinished)
-                }
-                Pending::RingAnswered { by, generation } => {
-                    (generation == self.ring).then_some(Event::RingAnswered { by })
-                }
-                Pending::RingBusy { generation } => {
-                    (generation == self.ring).then_some(Event::RingBusy)
-                }
-                Pending::RingUnavailable { generation } => {
-                    (generation == self.ring).then_some(Event::RingUnavailable)
-                }
-                Pending::Timer(timer) => {
-                    (!self.cancelled_timers.contains(&timer)).then_some(Event::TimerFired { timer })
-                }
-                Pending::RecordingFinished {
-                    generation,
-                    started,
-                } => (generation == self.recording).then(|| Event::RecordingFinished {
-                    duration_ms: at
-                        .duration_since(started)
-                        .as_millis()
-                        .try_into()
-                        .unwrap_or(0),
-                }),
-                Pending::CallerHangsUp => Some(Event::CallerHungUp),
-            };
-            if let Some(event) = event {
-                return Some((at, event));
+    fn next_event(&mut self) -> Option<(Timestamp, Delivery)> {
+        while let Some(((at, _), pending)) = self.pending.pop_first() {
+            let call = |event: Event| Some(Delivery::Call(event));
+            let delivery =
+                match pending {
+                    Pending::Key(key) => call(Event::Digit { key }),
+                    Pending::PlaybackFinished { generation } => (generation == self.playback)
+                        .then_some(Delivery::Call(Event::PlaybackFinished)),
+                    Pending::RingAnswered { by, generation } => (generation == self.ring)
+                        .then_some(Delivery::Call(Event::RingAnswered { by })),
+                    Pending::RingBusy { generation } => {
+                        (generation == self.ring).then_some(Delivery::Call(Event::RingBusy))
+                    }
+                    Pending::RingUnavailable { generation } => {
+                        (generation == self.ring).then_some(Delivery::Call(Event::RingUnavailable))
+                    }
+                    Pending::Timer(timer) => (!self.cancelled_timers.contains(&timer))
+                        .then_some(Delivery::Call(Event::TimerFired { timer })),
+                    Pending::RecordingFinished {
+                        generation,
+                        started,
+                    } => (generation == self.recording).then(|| {
+                        Delivery::Call(Event::RecordingFinished {
+                            duration_ms: at
+                                .duration_since(started)
+                                .as_millis()
+                                .try_into()
+                                .unwrap_or(0),
+                        })
+                    }),
+                    Pending::CallerHangsUp => call(Event::CallerHungUp),
+                    Pending::QueueConnected { by } => call(Event::QueueConnected { by }),
+                    Pending::QueueFailover { reason } => call(Event::QueueFailover { reason }),
+                    Pending::QueueOfferAnswered {
+                        queue,
+                        by,
+                        generation,
+                    } => (generation == self.offer)
+                        .then_some(Delivery::Queue(queue, QueueInput::OfferAnswered(by))),
+                    Pending::QueueOfferFailed { queue, generation } => (generation == self.offer)
+                        .then_some(Delivery::Queue(queue, QueueInput::OfferFailed)),
+                    Pending::QueueTimer { queue, timer } => (!self
+                        .cancelled_queue_timers
+                        .contains(&(queue.clone(), timer)))
+                    .then_some(Delivery::Queue(queue, QueueInput::Timer(timer))),
+                };
+            if let Some(delivery) = delivery {
+                return Some((at, delivery));
             }
         }
         None
@@ -329,6 +516,7 @@ fn offset(from: Timestamp, milliseconds: u64) -> Result<Timestamp, SimulationErr
 struct ScenarioDirectory<'a> {
     inner: &'a dyn Directory,
     phones: &'a BTreeMap<ExtensionId, Phone>,
+    queue_logins: Option<&'a BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
 }
 
 impl Directory for ScenarioDirectory<'_> {
@@ -336,10 +524,12 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.has_extension(extension)
     }
 
-    fn extension_available(&self, extension: &ExtensionId) -> bool {
-        self.phones
-            .get(extension)
-            .is_some_and(|phone| phone.state == PhoneState::Available)
+    fn extension_state(&self, extension: &ExtensionId) -> ExtensionState {
+        match self.phones.get(extension).map(|phone| phone.state) {
+            Some(PhoneState::Available) => ExtensionState::Available,
+            Some(PhoneState::Busy) => ExtensionState::Busy,
+            Some(PhoneState::Unavailable) | None => ExtensionState::Unavailable,
+        }
     }
 
     fn prompt_duration_ms(&self, prompt: &PromptId) -> Option<u64> {
@@ -373,6 +563,19 @@ impl Directory for ScenarioDirectory<'_> {
     fn toggle_on(&self, toggle: &ToggleId) -> bool {
         self.inner.toggle_on(toggle)
     }
+
+    fn queue(&self, queue: &QueueId) -> Option<&QueueSettings> {
+        self.inner.queue(queue)
+    }
+
+    fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
+        match self.queue_logins {
+            Some(logins) => logins
+                .get(queue)
+                .is_some_and(|members| members.contains(extension)),
+            None => self.inner.queue_member_logged_in(queue, extension),
+        }
+    }
 }
 
 /// Run `flow` against `scenario`.
@@ -384,16 +587,22 @@ pub fn simulate(
     let directory = ScenarioDirectory {
         inner: directory,
         phones: &scenario.phones,
+        queue_logins: scenario.queue_logins.as_ref(),
     };
     let mut world = World {
         scenario,
-        queue: BTreeMap::new(),
+        pending: BTreeMap::new(),
         sequence: 0,
         playback: 0,
         ring: 0,
+        offer: 0,
         recording: 0,
         recording_started: None,
         cancelled_timers: BTreeSet::new(),
+        call_queues: BTreeMap::new(),
+        cancelled_queue_timers: BTreeSet::new(),
+        waiting_in: None,
+        queue_log: Vec::new(),
     };
     for press in &scenario.keys {
         let at = world.at(press.at_ms)?;
@@ -425,17 +634,34 @@ pub fn simulate(
         if executor.is_finished() || connected {
             break;
         }
-        let Some((at, event)) = world.next_event() else {
+        let Some((at, delivery)) = world.next_event() else {
             return Err(SimulationError::Stalled);
         };
         now = at;
-        let commands = executor.handle(now, event, &directory);
-        world.apply(now, &commands, &directory)?;
-        log.extend(
-            commands
-                .into_iter()
-                .map(|command| TimedCommand { at: now, command }),
-        );
+        match delivery {
+            Delivery::Call(event) => {
+                let commands = executor.handle(now, event, &directory);
+                world.apply(now, &commands, &directory)?;
+                log.extend(
+                    commands
+                        .into_iter()
+                        .map(|command| TimedCommand { at: now, command }),
+                );
+            }
+            Delivery::Queue(queue, input) => {
+                let Some(engine) = world.call_queues.get_mut(&queue) else {
+                    continue;
+                };
+                let actions = match input {
+                    QueueInput::OfferAnswered(by) => {
+                        engine.offer_answered(CALLER, by, now, &directory)
+                    }
+                    QueueInput::OfferFailed => engine.offer_failed(CALLER, now, &directory),
+                    QueueInput::Timer(timer) => engine.timer_fired(timer, now, &directory),
+                };
+                world.apply_queue(now, &queue, actions)?;
+            }
+        }
     }
 
     let outcome = executor
@@ -446,6 +672,7 @@ pub fn simulate(
         trace: executor.trace().to_vec(),
         outcome,
         commands: log,
+        queue_actions: world.queue_log,
         ended_at: now,
     })
 }

@@ -51,6 +51,7 @@ pub enum IssueCode {
     UnknownExtension,
     UnknownPrompt,
     UnknownMailbox,
+    UnknownQueue,
     InvalidVariableName,
     ReadOnlyVariable,
     DuplicatePort,
@@ -442,6 +443,26 @@ fn check_block(
                 check_extension(node, extension, directory, validation);
             }
             check_ring_timeout(node, block.timeout_secs, validation);
+        }
+        Block::Queue(block) => {
+            if directory.queue(&block.queue).is_none() {
+                validation.error(
+                    IssueCode::UnknownQueue,
+                    here,
+                    None,
+                    format!("queue {} does not exist", block.queue),
+                );
+            }
+            if let Some(key) = block.breakout_key
+                && !(key.is_ascii_digit() || key == '*' || key == '#')
+            {
+                validation.error(
+                    IssueCode::InvalidDigits,
+                    here,
+                    None,
+                    format!("{key:?} is not a key: use 0-9, * or #"),
+                );
+            }
         }
         Block::Voicemail(block) => {
             if !directory.has_mailbox(&block.mailbox) {

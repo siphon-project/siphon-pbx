@@ -4,20 +4,39 @@
 //! states and extension availability while a call runs. In production the core crate answers from
 //! Postgres and Redis; the simulator and the tests use [`StaticDirectory`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ids::{ExtensionId, MailboxId, PromptId, ScheduleId, ToggleId};
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId};
+use crate::queue::QueueSettings;
 use crate::schedule::{Schedule, ScheduleOverride};
 
 /// The default longest voicemail message, in seconds, when a mailbox does not set its own.
 pub const DEFAULT_VOICEMAIL_MAX_SECS: u32 = 180;
 
+/// Whether an extension can take a call right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionState {
+    /// Registered and free.
+    Available,
+    /// Registered, on a call.
+    Busy,
+    /// Not registered, or on do-not-disturb.
+    Unavailable,
+}
+
 /// Read-only access to the configuration and live state a flow depends on.
 pub trait Directory {
     /// Whether the extension exists.
     fn has_extension(&self, extension: &ExtensionId) -> bool;
-    /// Whether the extension can take a call right now (registered, not on do-not-disturb).
-    fn extension_available(&self, extension: &ExtensionId) -> bool;
+    /// Whether the extension can take a call right now. Unknown extensions are unavailable.
+    fn extension_state(&self, extension: &ExtensionId) -> ExtensionState;
+    /// Whether the extension is registered and free.
+    fn extension_available(&self, extension: &ExtensionId) -> bool {
+        self.extension_state(extension) == ExtensionState::Available
+    }
     /// The prompt's playing time in milliseconds, or `None` if it is not in the announcement
     /// library.
     fn prompt_duration_ms(&self, prompt: &PromptId) -> Option<u64>;
@@ -39,6 +58,10 @@ pub trait Directory {
     fn has_toggle(&self, toggle: &ToggleId) -> bool;
     /// Whether the toggle is switched on.
     fn toggle_on(&self, toggle: &ToggleId) -> bool;
+    /// The queue's settings, if it exists.
+    fn queue(&self, queue: &QueueId) -> Option<&QueueSettings>;
+    /// Whether a dynamic member is logged in to the queue.
+    fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool;
 }
 
 /// A mailbox as the flow sees it.
@@ -51,12 +74,14 @@ pub struct MailboxSettings {
 /// An in-memory [`Directory`], built up with its `with_*` methods.
 #[derive(Debug, Clone, Default)]
 pub struct StaticDirectory {
-    extensions: BTreeMap<ExtensionId, bool>,
+    extensions: BTreeMap<ExtensionId, ExtensionState>,
     prompts: BTreeMap<PromptId, u64>,
     mailboxes: BTreeMap<MailboxId, MailboxSettings>,
     schedules: BTreeMap<ScheduleId, Schedule>,
     schedule_overrides: BTreeMap<ScheduleId, ScheduleOverride>,
     toggles: BTreeMap<ToggleId, bool>,
+    queues: BTreeMap<QueueId, QueueSettings>,
+    queue_logins: BTreeSet<(QueueId, ExtensionId)>,
 }
 
 impl StaticDirectory {
@@ -65,9 +90,39 @@ impl StaticDirectory {
         Self::default()
     }
 
-    /// Add an extension, available unless marked otherwise.
-    pub fn with_extension(mut self, extension: impl Into<ExtensionId>, available: bool) -> Self {
-        self.extensions.insert(extension.into(), available);
+    /// Add an extension that is either available or unavailable.
+    pub fn with_extension(self, extension: impl Into<ExtensionId>, available: bool) -> Self {
+        let state = if available {
+            ExtensionState::Available
+        } else {
+            ExtensionState::Unavailable
+        };
+        self.with_extension_state(extension, state)
+    }
+
+    /// Add an extension in a given state.
+    pub fn with_extension_state(
+        mut self,
+        extension: impl Into<ExtensionId>,
+        state: ExtensionState,
+    ) -> Self {
+        self.extensions.insert(extension.into(), state);
+        self
+    }
+
+    /// Add a queue.
+    pub fn with_queue(mut self, id: impl Into<QueueId>, settings: QueueSettings) -> Self {
+        self.queues.insert(id.into(), settings);
+        self
+    }
+
+    /// Log a dynamic member in to a queue.
+    pub fn with_queue_login(
+        mut self,
+        queue: impl Into<QueueId>,
+        extension: impl Into<ExtensionId>,
+    ) -> Self {
+        self.queue_logins.insert((queue.into(), extension.into()));
         self
     }
 
@@ -115,8 +170,11 @@ impl Directory for StaticDirectory {
         self.extensions.contains_key(extension)
     }
 
-    fn extension_available(&self, extension: &ExtensionId) -> bool {
-        self.extensions.get(extension).copied().unwrap_or(false)
+    fn extension_state(&self, extension: &ExtensionId) -> ExtensionState {
+        self.extensions
+            .get(extension)
+            .copied()
+            .unwrap_or(ExtensionState::Unavailable)
     }
 
     fn prompt_duration_ms(&self, prompt: &PromptId) -> Option<u64> {
@@ -154,6 +212,15 @@ impl Directory for StaticDirectory {
 
     fn toggle_on(&self, toggle: &ToggleId) -> bool {
         self.toggles.get(toggle).copied().unwrap_or(false)
+    }
+
+    fn queue(&self, queue: &QueueId) -> Option<&QueueSettings> {
+        self.queues.get(queue)
+    }
+
+    fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
+        self.queue_logins
+            .contains(&(queue.clone(), extension.clone()))
     }
 }
 
@@ -215,6 +282,35 @@ mod tests {
             Some(6400)
         );
         assert_eq!(directory.prompt_duration_ms(&PromptId::from("other")), None);
+    }
+
+    #[test]
+    fn extension_states_are_three_valued_and_unknown_is_unavailable() {
+        let directory = StaticDirectory::new()
+            .with_extension_state("201", ExtensionState::Busy)
+            .with_extension("202", true);
+        assert_eq!(
+            directory.extension_state(&ExtensionId::from("201")),
+            ExtensionState::Busy
+        );
+        assert!(!directory.extension_available(&ExtensionId::from("201")));
+        assert!(directory.extension_available(&ExtensionId::from("202")));
+        assert_eq!(
+            directory.extension_state(&ExtensionId::from("999")),
+            ExtensionState::Unavailable
+        );
+    }
+
+    #[test]
+    fn queue_logins_are_per_queue() {
+        let directory = StaticDirectory::new().with_queue_login("sales", "201");
+        assert!(
+            directory.queue_member_logged_in(&QueueId::from("sales"), &ExtensionId::from("201"))
+        );
+        assert!(
+            !directory.queue_member_logged_in(&QueueId::from("support"), &ExtensionId::from("201"))
+        );
+        assert!(directory.queue(&QueueId::from("sales")).is_none());
     }
 
     #[test]

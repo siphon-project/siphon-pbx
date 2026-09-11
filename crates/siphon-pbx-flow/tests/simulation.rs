@@ -15,19 +15,20 @@ use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{Command, Outcome, Step};
 use siphon_pbx_flow::ids::{
-    ExtensionId, MailboxId, NodeId, PortId, PromptId, ScheduleId, ToggleId,
+    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
 };
 use siphon_pbx_flow::model::{
     Announcement, Block, Edge, ExtensionStatus, Flow, Inbound, IvrMenu, IvrOption, MatchCase,
-    MatchVariable, Matcher, Node, Override, Position, RingExtension, RingGroup, RingStrategy,
-    SetVariable, TimeSchedule, ValueSource, Voicemail, port, variable,
+    MatchVariable, Matcher, Node, Override, Position, QueueBlock, RingExtension, RingGroup,
+    RingStrategy, SetVariable, TimeSchedule, ValueSource, Voicemail, port, variable,
 };
+use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{
     ClockTime, Day, Holiday, OverrideReset, Schedule, ScheduleOutcome, ScheduleOverride,
     WeeklyRule, ZoneName,
 };
 use siphon_pbx_flow::sim::{BEEP_MS, KeyPress, Phone, PhoneState, Scenario, Simulation, simulate};
-use siphon_pbx_flow::validate::validate;
+use siphon_pbx_flow::validate::{IssueCode, validate};
 
 // ── fixtures ────────────────────────────────────────────────────────────────────────────────────────
 
@@ -88,6 +89,44 @@ fn directory() -> StaticDirectory {
         .with_schedule("office", office_hours())
         .with_toggle("night", false)
         .with_toggle("storm", true)
+        .with_prompt("hold", 30_000)
+        .with_queue("sales_q", queue_settings(QueueStrategy::Linear, true))
+        .with_queue("all_q", queue_settings(QueueStrategy::RingAll, true))
+        .with_queue("strict_q", queue_settings(QueueStrategy::Linear, false))
+}
+
+/// 201 and 202 at priority 1, 203 a dynamic member at priority 2. Waits at most 60 s; each agent
+/// rings for 10 s.
+fn queue_settings(strategy: QueueStrategy, join_when_empty: bool) -> QueueSettings {
+    QueueSettings {
+        name: "Sales".to_owned(),
+        strategy,
+        max_wait_secs: 60,
+        join_when_empty,
+        leave_when_empty: false,
+        hold_music: Some(PromptId::from("hold")),
+        announcements: None,
+        agent_ring_secs: 10,
+        agent_retry_secs: 5,
+        wrap_up_secs: 15,
+        members: vec![
+            QueueMember {
+                extension: ExtensionId::from("201"),
+                priority: 1,
+                dynamic: false,
+            },
+            QueueMember {
+                extension: ExtensionId::from("202"),
+                priority: 1,
+                dynamic: false,
+            },
+            QueueMember {
+                extension: ExtensionId::from("203"),
+                priority: 2,
+                dynamic: true,
+            },
+        ],
+    }
 }
 
 /// A tiny builder so a test reads like the flow it draws.
@@ -181,6 +220,7 @@ fn scenario(start: &str) -> Scenario {
         keys: Vec::new(),
         phones: BTreeMap::new(),
         caller_hangs_up_at_ms: None,
+        queue_logins: None,
         max_call_ms: 3_600_000,
     }
 }
@@ -1171,4 +1211,303 @@ fn trace_and_outcome_serialize_for_the_editor() {
     assert_eq!(first["at"], "2026-09-16T15:28:00Z");
     let command = &json["commands"][0];
     assert_eq!(command["command"], "answer");
+}
+
+// ── queue ───────────────────────────────────────────────────────────────────────────────────────────
+
+fn queue_flow(queue: &str, breakout_key: Option<char>) -> Arc<Flow> {
+    Build::new()
+        .node(
+            "queue",
+            Block::Queue(QueueBlock {
+                queue: QueueId::from(queue),
+                breakout_key,
+            }),
+        )
+        .wire("in", port::NEXT, "queue")
+        .finish()
+}
+
+fn offers(simulation: &Simulation) -> Vec<Vec<&str>> {
+    simulation
+        .queue_actions
+        .iter()
+        .filter_map(|timed| match &timed.action {
+            QueueAction::Offer { agents, .. } => {
+                Some(agents.iter().map(ExtensionId::as_str).collect())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn queue_connects_the_agent_who_answers_and_plays_hold_music_meanwhile() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Available, Some(4_000)))],
+    );
+    let simulation = run(queue_flow("sales_q", None), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+    assert_eq!(elapsed_ms(&simulation, &scenario), 4_000);
+    assert!(matches!(
+        simulation.queue_actions[0].action,
+        QueueAction::StartHoldMusic { .. }
+    ));
+    assert_eq!(offers(&simulation), vec![vec!["201"]]);
+    assert_eq!(
+        simulation.commands[0].command,
+        Command::Answer,
+        "a queued caller is answered"
+    );
+}
+
+#[test]
+fn queue_moves_to_the_next_agent_when_one_does_not_answer() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, None)),
+            ("202", phone(PhoneState::Available, Some(2_000))),
+        ],
+    );
+    let simulation = run(queue_flow("sales_q", None), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("202")
+        }
+    );
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        12_000,
+        "10 s on 201, then 202 answers in 2 s"
+    );
+    assert_eq!(offers(&simulation), vec![vec!["201"], vec!["202"]]);
+}
+
+#[test]
+fn queue_takes_failover_after_the_maximum_wait() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Busy, None)),
+            ("202", phone(PhoneState::Busy, None)),
+        ],
+    );
+    let simulation = run(queue_flow("sales_q", None), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:queue:failover");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 60_000);
+    let reason = simulation
+        .trace
+        .iter()
+        .find_map(|entry| match &entry.step {
+            Step::Left { port, reason } if port.as_str() == port::FAILOVER => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("left through failover");
+    assert_eq!(reason, "waited the maximum time");
+}
+
+#[test]
+fn queue_turns_a_caller_away_when_nobody_staffs_it_and_it_is_set_to() {
+    let simulation = run(queue_flow("strict_q", None), &scenario(WEDNESDAY_1728));
+    assert_eq!(ended_at_node(&simulation), "end:queue:failover");
+    assert_eq!(elapsed_ms(&simulation, &scenario(WEDNESDAY_1728)), 0);
+}
+
+#[test]
+fn queue_ring_all_offers_everyone_free_and_the_first_to_answer_wins() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, Some(7_000))),
+            ("202", phone(PhoneState::Available, Some(3_000))),
+        ],
+    );
+    let simulation = run(queue_flow("all_q", None), &scenario);
+    assert_eq!(offers(&simulation), vec![vec!["201", "202"]]);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("202")
+        }
+    );
+}
+
+#[test]
+fn a_dynamic_member_takes_calls_only_while_logged_in() {
+    let mut logged_in = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Busy, None)),
+            ("202", phone(PhoneState::Busy, None)),
+            ("203", phone(PhoneState::Available, Some(1_000))),
+        ],
+    );
+    let mut logins = BTreeMap::new();
+    logins.insert(
+        QueueId::from("sales_q"),
+        [ExtensionId::from("203")].into_iter().collect(),
+    );
+    logged_in.queue_logins = Some(logins);
+    let simulation = run(queue_flow("sales_q", None), &logged_in);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("203")
+        }
+    );
+
+    let mut logged_out = logged_in.clone();
+    logged_out.queue_logins = Some(BTreeMap::new());
+    let simulation = run(queue_flow("sales_q", None), &logged_out);
+    assert_eq!(ended_at_node(&simulation), "end:queue:failover");
+}
+
+#[test]
+fn the_breakout_key_leaves_the_queue_through_its_own_port() {
+    let scenario = with_keys(
+        with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("201", phone(PhoneState::Busy, None))],
+        ),
+        &[(20_000, '0')],
+    );
+    let simulation = run(queue_flow("sales_q", Some('0')), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:queue:breakout");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 20_000);
+    assert!(
+        simulation
+            .commands
+            .iter()
+            .any(|timed| timed.command == Command::LeaveQueue)
+    );
+}
+
+#[test]
+fn other_keys_do_not_break_out() {
+    let scenario = with_keys(
+        with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("201", phone(PhoneState::Busy, None))],
+        ),
+        &[(20_000, '5')],
+    );
+    let simulation = run(queue_flow("sales_q", Some('0')), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:queue:failover");
+}
+
+#[test]
+fn a_caller_hanging_up_in_the_queue_leaves_it() {
+    let mut scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("201", phone(PhoneState::Busy, None))],
+    );
+    scenario.caller_hangs_up_at_ms = Some(30_000);
+    let simulation = run(queue_flow("sales_q", None), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::CallerHungUp {
+            node: Some(NodeId::from("queue"))
+        }
+    );
+    assert!(
+        simulation
+            .commands
+            .iter()
+            .any(|timed| timed.command == Command::LeaveQueue)
+    );
+    assert!(
+        simulation
+            .queue_actions
+            .iter()
+            .any(|timed| matches!(timed.action, QueueAction::CancelTimer { .. })),
+        "the queue forgets the caller's timers"
+    );
+}
+
+#[test]
+fn a_queue_that_does_not_exist_is_a_validation_error() {
+    let flow = Flow {
+        name: "draft".to_owned(),
+        nodes: vec![Node {
+            id: NodeId::from("q"),
+            position: Position::default(),
+            block: Block::Queue(QueueBlock {
+                queue: QueueId::from("nope"),
+                breakout_key: Some('x'),
+            }),
+        }],
+        edges: vec![],
+    };
+    let validation = validate(&flow, &directory());
+    assert!(
+        validation
+            .with_code(IssueCode::UnknownQueue)
+            .next()
+            .is_some()
+    );
+    assert!(
+        validation
+            .with_code(IssueCode::InvalidDigits)
+            .next()
+            .is_some()
+    );
+}
+
+/// The requirements example with its queue: menu 1 → sales queue → (failover) reception → voicemail.
+fn sheet_example_with_queue() -> Arc<Flow> {
+    Build::new()
+        .node("hours", schedule_block())
+        .node("menu", menu_block(&[("sales", "1")], 3, false))
+        .node(
+            "queue",
+            Block::Queue(QueueBlock {
+                queue: QueueId::from("sales_q"),
+                breakout_key: None,
+            }),
+        )
+        .node("reception", ring_block("204", 20))
+        .node("vm", voicemail_block("general"))
+        .wire("in", port::NEXT, "hours")
+        .wire("hours", port::INSIDE, "menu")
+        .wire("menu", "sales", "queue")
+        .wire("queue", port::FAILOVER, "reception")
+        .wire("reception", port::NO_ANSWER, "vm")
+        .wire("reception", port::BUSY, "vm")
+        .wire("reception", port::UNAVAILABLE, "vm")
+        .finish()
+}
+
+#[test]
+fn sheet_example_with_queue_nobody_free_fails_over_to_reception() {
+    let scenario = with_keys(
+        with_phones(
+            scenario(WEDNESDAY_1728),
+            &[
+                ("201", phone(PhoneState::Busy, None)),
+                ("202", phone(PhoneState::Busy, None)),
+                ("204", phone(PhoneState::Available, Some(3_500))),
+            ],
+        ),
+        &[(4_800, '1')],
+    );
+    let simulation = run(sheet_example_with_queue(), &scenario);
+    assert_eq!(
+        simulation.path(),
+        vec!["in", "hours", "menu", "queue", "reception"]
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        }
+    );
+    assert_eq!(elapsed_ms(&simulation, &scenario), 4_800 + 60_000 + 3_500);
 }
