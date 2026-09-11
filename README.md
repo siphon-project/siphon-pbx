@@ -5,13 +5,15 @@ A PBX built on [siphon-sip](https://github.com/siphon-project/siphon-sip) and
 visual call flows, with voice AI as a first-class building block rather than an add-on.
 
 ```
-browser ──HTTPS/WSS──▶ siphon-pbx ─────────── one process, one image
-                        ├─ siphon-sip core      transports, transactions, dialogs, B2BUA, registrar
-                        ├─ native call policy   REGISTER auth, every call handed to the flow engine
-                        ├─ flow engine          versioned call flows, live or on a simulated clock
-                        └─ API + embedded UI    the UI uses the same public API an integration does
-siphon-rtp ◀── media, driven by the siphon-sip core          postgres        redis
+browser ──HTTPS/WSS──▶ siphon-pbx ──control plane──▶ siphon-sip ──▶ siphon-rtp
+                        ├─ flow engine        versioned call flows, live or on a simulated clock
+                        ├─ queue engine       callers in line, agents offered the caller at the front
+                        └─ API + embedded UI  the UI uses the same public API an integration does
+                                                              postgres        redis
 ```
+
+siphon-pbx drives siphon-sip over its remote control plane only; siphon-sip runs from its stock release
+image with no routing script.
 
 ## What it is for
 
@@ -29,7 +31,7 @@ siphon-rtp ◀── media, driven by the siphon-sip core          postgres     
 ## Status
 
 Pre-alpha, under active design. Nothing here is usable yet. The first milestone is the flow designer
-and simulator; live telephony follows once the native call-policy interface lands in siphon-sip.
+and simulator; live telephony follows as the control-plane additions it needs land in siphon-sip.
 
 ## Layout
 

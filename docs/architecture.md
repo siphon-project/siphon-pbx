@@ -1,72 +1,80 @@
 # Architecture
 
-siphon-pbx is one process built on the siphon-sip library, with siphon-rtp beside it for media,
-Postgres for persistence and Redis for live state. This document is the reference for how the pieces
-fit and, more importantly, why they fit that way. When the code and this document disagree, one of
-them is wrong; fix whichever it is in the same change.
+siphon-pbx is a controller: a Rust service that drives siphon-sip entirely over siphon-sip's remote
+control plane, with siphon-rtp behind siphon-sip for media, Postgres for persistence and Redis for live
+state. This document is the reference for how the pieces fit and, more importantly, why they fit that
+way. When the code and this document disagree, one of them is wrong; fix whichever it is in the same
+change.
 
 ## Shape
 
 ```
-browser ──HTTPS / WSS──▶ siphon-pbx  (one process, one image)
-                          ├─ siphon-sip core (library): transports, transactions, dialogs, B2BUA, registrar
-                          ├─ native call policy: REGISTER auth → registrar; every INVITE → flow engine
-                          ├─ flow engine: one actor per call, CallBackend trait (live | simulated clock)
-                          ├─ services: schedules and overrides, queues, voicemail, CDR + path trace,
+browser ──HTTPS / WSS──▶ siphon-pbx  (its own container)
+                          ├─ control-plane client ──siphon-control.v1 (loopback)──▶ siphon-sip
+                          ├─ flow engine: one executor per call, commands out, events in
+                          ├─ queue engine: one per queue, shared by the calls waiting in it
+                          ├─ services: schedules and overrides, voicemail, CDR + path trace,
                           │           AI gateway (hosted providers or an OpenAI-compatible local endpoint)
                           └─ HTTP API + event stream + embedded UI
-siphon-rtp ◀── driven by siphon-sip's media backend (loopback control)     postgres     redis
+siphon-sip (stock release image, no script) ──▶ siphon-rtp (media)      postgres      redis
 optional:  pipecat bot (pipecat-siphon)   |   local GPU voice agent (siphon-voice-agent)
 ```
 
-### One binary, embedding siphon-sip
+### A controller on the control plane
 
-The `siphon-pbx` binary is built on `SiphonServer::builder()`, the same embedding interface other
-siphon-based network functions use. The binary supplies:
+siphon-sip offers a remote control plane: a WebSocket protocol through which an application is handed
+calls and drives them with verbs (answer, play, dial, bridge, transfer, stream to an AI agent) while
+receiving events (digits, answers, hang-ups). siphon-pbx is such an application, and the control plane
+is its only interface to siphon-sip. That choice is deliberate:
 
-- its own product identity (`product`), which is what appears in `User-Agent`/`Server` headers and
-  the startup banner;
-- siphon-sip's configuration, **rendered from the PBX database** and passed with `config_string`,
-  so an operator never edits a siphon YAML file;
-- a native call policy (below) and its long-running services (`register_task`).
+- **Calls survive a PBX restart.** The control plane keeps a disconnected controller's calls up for a
+  grace period and hands them back on reconnect (`resync`), so upgrading or restarting siphon-pbx does
+  not drop anyone.
+- **What ships is what runs.** siphon-sip runs from its stock release image. The PBX exercises exactly
+  the control plane every other controller uses, and every gap it finds is fixed there, for all of them.
+- **Releases are independent.** siphon-pbx is pinned to the protocol, not to a build of siphon-sip.
 
-It is deliberately not a module of the general-purpose `siphon` binary: a PBX owns its configuration
-lifecycle, its first-boot setup mode and its identity, none of which fit a module that is configured
-from somebody else's YAML. The crates are still libraries with a thin binary on top, so composing
-them into another binary later stays possible.
-
-### No scripting, no remote control plane
+### No scripting
 
 siphon-sip is scriptable in Python, which is the right tool for complex carrier deployments where an
 engineer writes routing logic. A PBX is the opposite case: its administrator configures behaviour
-through the UI and never sees a script. siphon-pbx therefore implements siphon-sip's **native call
-policy** interface in Rust: the decisions a routing script would make (answer, ring these contacts,
-fail over, bridge, play, transfer) are made by the flow engine, in-process, against typed Rust.
+through the UI and never sees a script. The PBX deployment therefore contains no script at all: calls
+and registrations reach siphon-sip's control plane and registrar through configuration alone, and every
+routing decision is made by siphon-pbx's flow engine.
 
-For the same reason it does not use siphon-sip's remote control plane. That interface exists for
-out-of-process controllers; in-process, it would add a serialisation hop and a second call-state
-model with gaps of its own (it cannot ring a phone while keeping the caller unanswered, for
-instance). The native B2BUA path already forks to registered contacts over their own flows and
-relays hold between two legs.
+### Configuration and credentials
 
-What the native path lacks for a PBX is being added to siphon-sip: the native policy interface
-itself, acting on a failed or unanswered ring instead of only observing it, and correct handling of
-hold, UPDATE and INFO on calls the PBX answered itself. Until the policy interface lands, the live
-call path does not exist here, and nothing in this repository pretends otherwise.
+- siphon-pbx **renders siphon-sip's configuration** from its own database onto a volume the siphon-sip
+  container mounts, so an operator never edits a siphon YAML file. Settings that need siphon-sip to
+  restart (listeners, TLS) are applied as an explicit, announced restart; everything else is applied at
+  runtime.
+- **SIP credentials** live in siphon-pbx's Postgres. siphon-sip reads them for REGISTER through a
+  database view exposing only digest HA1 values (MD5 and SHA-256), so phones keep registering while
+  siphon-pbx restarts, and nobody who can read the view can register as a phone. Plaintext SIP
+  passwords are shown once when generated and never stored.
+
+### What siphon-sip still needs
+
+Being the only interface to siphon-sip asks things of the control plane it does not do yet: taking calls
+and registrations with no script, ringing a phone while keeping the caller unanswered and in the
+controller's hands, relaying a phone's hold on a controlled call, and reaching phones registered over
+TCP, TLS or WebSocket. These are being added to siphon-sip. Until they land, the live call path does not
+exist here, and nothing in this repository pretends otherwise: no routing script, no answering callers
+first to imitate a dial.
 
 ### Media
 
 siphon-pbx never opens its own control connection to siphon-rtp. An engine call belongs to the
 control connection that created it, so a second controller could not act on siphon-sip's calls in
-any case. Every media intent (play a prompt, collect DTMF, record, bridge, stream to an AI agent)
-goes through siphon-sip's media backend. Gaps in what the engine can do are fixed in siphon-rtp,
-not worked around here.
+any case. Every media intent (play a prompt, collect digits, record, bridge, stream to an AI agent)
+is a control-plane verb to siphon-sip, which drives the engine. Gaps in what the engine can do are
+fixed in siphon-rtp, not worked around here.
 
 ## Call flows
 
 A call flow is a graph: nodes are blocks, each block has typed output ports, and an edge connects a
 port to the next node. The model, its validator and its executor live in `crates/siphon-pbx-flow`,
-which has no I/O and no dependency on the SIP stack.
+which has no I/O, no clock and no dependency on the SIP stack or the control plane.
 
 - **Versioned.** A flow is edited as a draft and published as an immutable version. A call pins the
   version it entered on, so publishing never changes the behaviour of a call in progress, and rolling
@@ -88,18 +96,22 @@ which has no I/O and no dependency on the SIP stack.
   presents the simple ones as forms that generate the flow, so there is a single engine and no second,
   hidden dialplan.
 
-### Executor and the two clocks
+### Executor, queues and the two clocks
 
-The executor runs each call as one task that owns the call's flow state and variables. It acts on the
-call through a `CallBackend` trait:
+Each call has an executor: a state machine that owns the call's flow state and variables. It is fed
+timestamped events (a key was pressed, a phone answered, a timer fired) and answers with commands
+(answer, play, ring, record, join a queue, start a timer, hang up). A call queue is shared by every call
+waiting in it, so it has its own engine of the same kind: callers in line, agents offered the caller at
+the front.
 
-- the **live** backend (`crates/siphon-pbx-sip`, later) issues call-control actions through the
-  native policy interface;
-- the **simulated** backend runs on a logical clock with scripted inputs: time of day, caller ID,
-  DTMF, extension and agent states.
+- the **live** adapter maps commands to control-plane verbs and control-plane events back to engine
+  events;
+- the **simulator** plays the same part against a scripted world on a logical clock: time of day,
+  caller ID, keys pressed, how each phone behaves.
 
-Flow logic never reads the wall clock directly; time comes from the backend. That is what makes
-schedules, ring timeouts, queue behaviour and IVR timeouts deterministic under test.
+Neither engine reads the wall clock; time arrives with each event. That is what makes schedules, ring
+timeouts, queue behaviour and menu timeouts deterministic under test, and what lets the simulator
+answer "what happens if" questions exactly.
 
 ### Test cases and the path trace
 
@@ -147,7 +159,7 @@ schedules, ring timeouts, queue behaviour and IVR timeouts deterministic under t
 3. The browser wizard collects the administrator account, the public address or domain (detected where
    possible), TLS, time zone and locale, an extension range with generated SIP passwords, and
    optionally a first trunk and an AI provider.
-4. siphon-pbx renders siphon-sip's configuration from that and restarts its core in normal mode.
+4. siphon-pbx renders siphon-sip's configuration from that and starts siphon-sip with it.
 
 `.env` exists only for optional overrides; a working system needs none.
 
@@ -162,13 +174,13 @@ schedules, ring timeouts, queue behaviour and IVR timeouts deterministic under t
 
 ## Crates
 
-| Crate | Responsibility | Depends on siphon-sip |
-|---|---|---|
-| `siphon-pbx-flow` | flow model, validator, executor, simulator | no |
-| `siphon-pbx-core` | domain (extensions, queues, schedules, voicemail, CDR), Postgres, Redis | no |
-| `siphon-pbx-api` | HTTP API, authentication, event stream, embedded UI | no |
-| `siphon-pbx-sip` | the native call policy: the live `CallBackend` | yes |
-| `siphon-pbx` (bin) | embedding, configuration rendering, setup mode | yes |
+| Crate | Responsibility |
+|---|---|
+| `siphon-pbx-flow` | flow model, validator, executor, queue engine, simulator; no I/O |
+| `siphon-pbx-core` | domain (extensions, queues, schedules, voicemail, CDR), Postgres, Redis |
+| `siphon-pbx-api` | HTTP API, authentication, event stream, embedded UI |
+| `siphon-pbx-control` | the live adapter: engine commands to control-plane verbs, events back |
+| `siphon-pbx` (bin) | wiring, siphon-sip configuration rendering, setup mode |
 
-Only the last two link the SIP stack, so everything else builds and tests quickly and without it.
-Crates are added in the change that gives them real content.
+None of them links siphon-sip; siphon-pbx speaks to it over the control plane only. Crates are added in
+the change that gives them real content.
