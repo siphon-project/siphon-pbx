@@ -189,6 +189,9 @@ pub fn router(state: AppState) -> Router {
             "/flows/{id}/versions/{version}/live",
             post(routes::flows::make_live),
         )
+        .route("/captures", get(routes::captures::list))
+        .route("/captures/call", get(routes::captures::call))
+        .route("/captures/call.pcap", get(routes::captures::pcap))
         .route("/validate", post(routes::flows::validate))
         .route("/simulate", post(simulation::simulate))
         .fallback(api_not_found)

@@ -34,6 +34,11 @@ pub struct Metrics {
     sign_ins_refused: AtomicU64,
     flows_published: AtomicU64,
     simulations_total: AtomicU64,
+    captured_total: AtomicU64,
+    capture_refused: AtomicU64,
+    capture_dropped: AtomicU64,
+    capture_stored: AtomicU64,
+    capture_store_failures: AtomicU64,
 }
 
 impl Metrics {
@@ -66,6 +71,29 @@ impl Metrics {
     /// A call was simulated.
     pub fn simulated(&self) {
         self.simulations_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A HEP packet arrived; `kept` says whether it was one this can file under a call.
+    pub fn captured(&self, kept: bool) {
+        self.captured_total.fetch_add(1, Ordering::Relaxed);
+        if !kept {
+            self.capture_refused.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A captured packet was thrown away because the writer was behind.
+    pub fn capture_dropped(&self) {
+        self.capture_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Captured packets were written.
+    pub fn capture_stored(&self, packets: u64) {
+        self.capture_stored.fetch_add(packets, Ordering::Relaxed);
+    }
+
+    /// A batch of captured packets could not be written.
+    pub fn capture_store_failed(&self) {
+        self.capture_store_failures.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -148,6 +176,42 @@ pub async fn render(state: &AppState) -> String {
         "counter",
         "Calls run through the simulator.",
         load(&metrics.simulations_total),
+    );
+
+    metric(
+        &mut out,
+        "siphon_pbx_capture_packets_total",
+        "counter",
+        "HEP packets received.",
+        load(&metrics.captured_total),
+    );
+    metric(
+        &mut out,
+        "siphon_pbx_capture_refused_total",
+        "counter",
+        "HEP packets that were not readable or named no call.",
+        load(&metrics.capture_refused),
+    );
+    metric(
+        &mut out,
+        "siphon_pbx_capture_dropped_total",
+        "counter",
+        "Captured packets thrown away because the writer was behind.",
+        load(&metrics.capture_dropped),
+    );
+    metric(
+        &mut out,
+        "siphon_pbx_capture_stored_total",
+        "counter",
+        "Captured packets written to the database.",
+        load(&metrics.capture_stored),
+    );
+    metric(
+        &mut out,
+        "siphon_pbx_capture_store_failures_total",
+        "counter",
+        "Batches of captured packets that could not be written.",
+        load(&metrics.capture_store_failures),
     );
 
     match counts::system(&state.database).await {

@@ -262,3 +262,50 @@ export interface Simulation {
   queue_actions: TimedQueueAction[];
   validation: Validation;
 }
+
+/** What the captured RTCP says about how a call sounded. */
+export interface Quality {
+  reports: number;
+  worst_loss_percent: number;
+  mean_loss_percent: number;
+  worst_jitter_ms: number;
+  mean_jitter_ms: number;
+  round_trip_ms: number | null;
+  mos: number;
+}
+
+export interface CallSummary {
+  call_id: string;
+  started_at: string;
+  ended_at: string;
+  packets: number;
+  sip_packets: number;
+  rtcp_packets: number;
+  first_line: string | null;
+  source_address: string;
+  destination_address: string;
+  nodes: string[];
+}
+
+export interface PacketView {
+  captured_at: string;
+  protocol: number;
+  transport: number;
+  source_address: string;
+  source_port: number;
+  destination_address: string;
+  destination_port: number;
+  node: string | null;
+  summary: string | null;
+  offset_ms: number;
+  text: string | null;
+  bytes: number;
+}
+
+export interface CallView {
+  call_id: string;
+  started_at: string;
+  packets: PacketView[];
+  quality: Quality | null;
+  truncated: boolean;
+}

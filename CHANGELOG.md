@@ -21,4 +21,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 - Rolling upgrades: migrations declare the oldest release that can still run against them, a release
   refuses to start against a schema it cannot serve, and a migration that would break a running older
   release waits for it to stop. Running instances are listed in the UI.
+- Continuous capture: a HEP collector for the SIP and RTCP that siphon-sip and siphon-rtp send,
+  stored per call in a month-partitioned table, with a Calls page showing the SIP ladder, the quality
+  the RTCP reports (loss, jitter, round trip, an E-model score) and a pcap of the whole call.
+- Prometheus metrics on their own listener, and a compose stack with Prometheus scraping siphon-pbx,
+  ready for siphon-sip and siphon-rtp when they join it.
 - A compose stack that generates its own secrets on first start.

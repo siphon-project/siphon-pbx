@@ -2,6 +2,8 @@
 
 import type { Flow } from "../flow/model";
 import type {
+  CallSummary,
+  CallView,
   Extension,
   FlowRecord,
   FlowSummary,
@@ -183,6 +185,13 @@ export const api = {
     makeLive: (id: string, version: number) =>
       request<MakeLiveOutcome>("POST", `/flows/${segment(id)}/versions/${version}/live`, { accept: [422] }),
     remove: (id: string) => remove(`/flows/${segment(id)}`),
+  },
+
+  captures: {
+    list: (hours: number, limit: number) => get<CallSummary[]>(`/captures?hours=${hours}&limit=${limit}`),
+    call: (id: string) => get<CallView>(`/captures/call?id=${segment(id)}`),
+    /** The browser downloads this one itself, so it is a URL rather than a call. */
+    pcapUrl: (id: string) => `/api/v1/captures/call.pcap?id=${segment(id)}`,
   },
 
   validate: (flow: Flow) => post<Validation>("/validate", { flow }),

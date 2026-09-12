@@ -7,6 +7,7 @@ import { Icon, type IconName, Logo } from "./components/Icon";
 import { Toasts } from "./components/Toasts";
 import { clearDirectory, useDirectory } from "./directory";
 import { FlowEditor } from "./editor/FlowEditor";
+import { Calls } from "./pages/Calls";
 import { Extensions } from "./pages/Extensions";
 import { Flows } from "./pages/Flows";
 import { Mailboxes } from "./pages/Mailboxes";
@@ -132,6 +133,10 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
 
   const sections: { label: string; entries: NavEntry[] }[] = [
     {
+      label: "Overview",
+      entries: [{ to: "/calls", label: "Calls", icon: "pulse" }],
+    },
+    {
       label: "Routing",
       entries: [
         { to: "/flows", label: "Flows", icon: "flows" },
@@ -155,7 +160,8 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   ];
 
   let page: ReactNode;
-  if (path.startsWith("/flows")) page = <Flows />;
+  if (path.startsWith("/calls")) page = <Calls />;
+  else if (path.startsWith("/flows")) page = <Flows />;
   else if (path.startsWith("/schedules")) page = <Schedules />;
   else if (path.startsWith("/overrides")) page = <Toggles />;
   else if (path.startsWith("/extensions")) page = <Extensions />;

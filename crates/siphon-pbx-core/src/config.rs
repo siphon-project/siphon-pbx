@@ -55,6 +55,16 @@ pub struct Config {
     /// address on purpose: give it an address the monitoring stack can reach and nothing else.
     #[serde(default)]
     pub metrics_listen: Option<SocketAddr>,
+    /// Where captured SIP and RTCP arrive over HEP, if anywhere. siphon-sip and siphon-rtp send
+    /// here continuously, so any call can be read back afterwards.
+    #[serde(default)]
+    pub hep_listen: Option<SocketAddr>,
+    /// A HEP authenticate key senders must carry, when one is configured.
+    #[serde(default)]
+    pub hep_key: Option<String>,
+    /// How long captured packets are kept.
+    #[serde(default = "default_retention_days")]
+    pub capture_retention_days: u16,
     #[serde(default)]
     pub database: DatabaseConfig,
 }
@@ -89,6 +99,9 @@ impl Default for Config {
             listen: default_listen(),
             public_url: None,
             metrics_listen: None,
+            hep_listen: None,
+            hep_key: None,
+            capture_retention_days: default_retention_days(),
             database: DatabaseConfig::default(),
         }
     }
@@ -106,11 +119,18 @@ fn default_pool_size() -> usize {
     DEFAULT_POOL_SIZE
 }
 
+fn default_retention_days() -> u16 {
+    crate::capture::DEFAULT_RETENTION_DAYS
+}
+
 /// Environment variables that override the file.
 pub mod environment {
     pub const LISTEN: &str = "SIPHON_PBX_LISTEN";
     pub const PUBLIC_URL: &str = "SIPHON_PBX_PUBLIC_URL";
     pub const METRICS_LISTEN: &str = "SIPHON_PBX_METRICS_LISTEN";
+    pub const HEP_LISTEN: &str = "SIPHON_PBX_HEP_LISTEN";
+    pub const HEP_KEY: &str = "SIPHON_PBX_HEP_KEY";
+    pub const CAPTURE_RETENTION_DAYS: &str = "SIPHON_PBX_CAPTURE_RETENTION_DAYS";
     pub const DATABASE_URL: &str = "SIPHON_PBX_DATABASE_URL";
     pub const DATABASE_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_PASSWORD_FILE";
 }
@@ -151,6 +171,22 @@ impl Config {
                     reason: format!("{error}"),
                 })?);
         }
+        if let Some(listen) = lookup(environment::HEP_LISTEN) {
+            config.hep_listen = Some(listen.parse().map_err(|error| ConfigError::Environment {
+                variable: environment::HEP_LISTEN,
+                reason: format!("{error}"),
+            })?);
+        }
+        if let Some(key) = lookup(environment::HEP_KEY) {
+            config.hep_key = Some(key);
+        }
+        if let Some(days) = lookup(environment::CAPTURE_RETENTION_DAYS) {
+            config.capture_retention_days =
+                days.parse().map_err(|error| ConfigError::Environment {
+                    variable: environment::CAPTURE_RETENTION_DAYS,
+                    reason: format!("{error}"),
+                })?;
+        }
         if let Some(url) = lookup(environment::DATABASE_URL) {
             config.database.url = url;
         }
@@ -162,6 +198,11 @@ impl Config {
     }
 
     fn check(&self) -> Result<(), ConfigError> {
+        if self.capture_retention_days == 0 {
+            return Err(ConfigError::Invalid(
+                "capture_retention_days must be at least 1; capture is turned off by leaving hep_listen unset".to_owned(),
+            ));
+        }
         if self.database.pool_size == 0 {
             return Err(ConfigError::Invalid(
                 "database.pool_size must be at least 1".to_owned(),
@@ -237,6 +278,8 @@ mod tests {
                 (environment::DATABASE_URL, "postgresql://b@db/b"),
                 (environment::DATABASE_PASSWORD_FILE, "/run/secrets/db"),
                 (environment::METRICS_LISTEN, "0.0.0.0:9109"),
+                (environment::HEP_LISTEN, "0.0.0.0:9060"),
+                (environment::CAPTURE_RETENTION_DAYS, "7"),
             ]),
         )
         .expect("load");
@@ -248,6 +291,8 @@ mod tests {
         );
         assert_eq!(config.database.pool_size, 4);
         assert_eq!(config.metrics_listen, "0.0.0.0:9109".parse().ok());
+        assert_eq!(config.hep_listen, "0.0.0.0:9060".parse().ok());
+        assert_eq!(config.capture_retention_days, 7);
         assert!(config.secure_cookies());
         assert_eq!(config.base_url(), "https://pbx.example.com");
         std::fs::remove_dir_all(&directory).expect("cleanup");

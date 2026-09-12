@@ -53,12 +53,16 @@ services:
       SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
       # Metrics and the health check, on the compose network only (nothing publishes this port).
       SIPHON_PBX_METRICS_LISTEN: 0.0.0.0:9109
+      # Continuous capture: siphon-sip and siphon-rtp send every SIP message and RTCP report here.
+      SIPHON_PBX_HEP_LISTEN: 0.0.0.0:9060
+      SIPHON_PBX_CAPTURE_RETENTION_DAYS: ${SIPHON_PBX_CAPTURE_RETENTION_DAYS:-30}
       # The address people open in a browser. Set it to the machine's address or its name; an
       # https:// address also marks the session cookie secure.
       SIPHON_PBX_PUBLIC_URL: ${SIPHON_PBX_PUBLIC_URL:-http://localhost:8080}
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "${SIPHON_PBX_PORT:-8080}:8080"
+      - "${SIPHON_PBX_HEP_PORT:-9060}:9060/udp"
     volumes:
       - secrets:/secrets:ro
     depends_on:

@@ -10,6 +10,7 @@
 //! release still running next to it during a rolling upgrade), registers itself in the instance
 //! registry and serves. Until setup has been done it prints a one-time setup link.
 
+mod capture;
 mod secrets;
 
 use std::path::PathBuf;
@@ -168,6 +169,19 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),
         None => None,
     };
+    let collecting = match config.hep_listen {
+        Some(address) => {
+            capture::collect(
+                database.clone(),
+                address,
+                config.hep_key.clone(),
+                config.capture_retention_days,
+                Arc::clone(&state.metrics),
+            )
+            .await?
+        }
+        None => Vec::new(),
+    };
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|error| format!("cannot listen on {}: {error}", config.listen))?;
@@ -177,6 +191,9 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         .await
         .map_err(|error| format!("the HTTP server failed: {error}"));
 
+    for task in collecting {
+        task.abort();
+    }
     if let Some(metrics) = metrics {
         metrics.abort();
     }

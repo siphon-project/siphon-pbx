@@ -7,11 +7,12 @@
 // Test helpers unwrap: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use siphon_pbx_core::capture::{self, Packet};
 use siphon_pbx_core::error::Error;
 use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate};
 use siphon_pbx_core::flows::{self, PublishOutcome};
 use siphon_pbx_core::mailboxes::{self, MailboxSettings};
-use siphon_pbx_core::migrate::{MIGRATIONS, Migration, MigrationError, migrate};
+use siphon_pbx_core::migrate::{MIGRATIONS, Migration, MigrationError, latest_version, migrate};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::schedules::{self, OverrideRequest};
 use siphon_pbx_core::setup::{self, ExtensionRange, NewAdministrator, Setup};
@@ -135,12 +136,19 @@ async fn migrations_apply_once() {
     let test = TestDatabase::empty().await.expect("test database");
     let mut connection = test.database.get().await.expect("connection");
     let first = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-    assert_eq!(first.applied, vec![1]);
+    let every: Vec<i32> = MIGRATIONS
+        .iter()
+        .map(|migration| migration.version)
+        .collect();
+    assert_eq!(
+        first.applied, every,
+        "a fresh database gets every migration"
+    );
     let second = migrate(&mut connection, MIGRATIONS)
         .await
         .expect("migrate again");
     assert!(second.applied.is_empty());
-    assert_eq!(second.schema_version, 1);
+    assert_eq!(second.schema_version, latest_version());
     drop(connection);
     test.finish().await.expect("cleanup");
 }
@@ -190,26 +198,32 @@ async fn an_older_release_runs_against_expanded_schemas_but_not_contracted_ones(
 #[tokio::test]
 async fn a_contracting_migration_waits_for_older_instances_to_stop() {
     let test = TestDatabase::migrated().await.expect("test database");
+    // A release from before this one, still running: it knows schema 1 and nothing later.
     let old = instances::register(&test.database, "0.1.0", 1)
         .await
         .expect("register");
     let mut connection = test.database.get().await.expect("connection");
-    let one = migration(1, "initial", 1, MIGRATIONS[0].sql);
 
-    let expanding = migration(2, "add notes", 1, "CREATE TABLE notes (id integer)");
-    migrate(&mut connection, &[one, expanding])
+    // Two migrations after the ones this release ships: one that only adds, one that takes away.
+    let next = latest_version() + 1;
+    let expanding = migration(next, "add notes", 1, "CREATE TABLE notes (id integer)");
+    let contracting = migration(next + 1, "drop notes", 2, "DROP TABLE notes");
+    let mut with_expanding = MIGRATIONS.to_vec();
+    with_expanding.push(expanding);
+    let mut with_both = with_expanding.clone();
+    with_both.push(contracting);
+
+    migrate(&mut connection, &with_expanding)
         .await
         .expect("an expanding migration runs next to the old release");
 
-    let contracting = migration(3, "drop notes", 2, "DROP TABLE notes");
-    let blocked = migrate(&mut connection, &[one, expanding, contracting])
+    let blocked = migrate(&mut connection, &with_both)
         .await
         .expect_err("the old release is still running");
     assert!(
         matches!(
             &blocked,
             MigrationError::OlderInstancesRunning {
-                version: 3,
                 oldest: 1,
                 needs: 2,
                 ..
@@ -225,10 +239,10 @@ async fn a_contracting_migration_waits_for_older_instances_to_stop() {
     instances::deregister(&test.database, &old)
         .await
         .expect("old release stops");
-    let report = migrate(&mut connection, &[one, expanding, contracting])
+    let report = migrate(&mut connection, &with_both)
         .await
         .expect("nothing in the way any more");
-    assert_eq!(report.applied, vec![3]);
+    assert_eq!(report.applied, vec![next + 1]);
     drop(connection);
     test.finish().await.expect("cleanup");
 }
@@ -644,5 +658,155 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
         matches!(freed, PublishOutcome::Published { version: 1, .. }),
         "the number is free again"
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// A SIP message as the collector would have filed it.
+fn sip_packet(call_id: &str, at: jiff::Timestamp, first_line: &str) -> Packet {
+    Packet {
+        captured_at: at,
+        call_id: call_id.to_owned(),
+        protocol: 1,
+        transport: 17,
+        source_address: "192.0.2.10".to_owned(),
+        source_port: 5060,
+        destination_address: "192.0.2.20".to_owned(),
+        destination_port: 5060,
+        capture_id: 2001,
+        node: Some("siphon-sip".to_owned()),
+        summary: Some(first_line.to_owned()),
+        payload: format!("{first_line}\r\nCall-ID: {call_id}\r\n\r\n").into_bytes(),
+    }
+}
+
+/// An RTCP receiver report block (RFC 3550 section 6.4.2) losing `fraction_lost`/256 of its packets.
+fn rtcp_packet(call_id: &str, at: jiff::Timestamp, fraction_lost: u8, jitter: u32) -> Packet {
+    let mut payload = vec![0x81, 201];
+    payload.extend(7u16.to_be_bytes());
+    payload.extend(0x1234_5678u32.to_be_bytes());
+    payload.extend(0xdead_beefu32.to_be_bytes());
+    payload.push(fraction_lost);
+    payload.extend([0, 0, 12]);
+    payload.extend(4000u32.to_be_bytes());
+    payload.extend(jitter.to_be_bytes());
+    payload.extend([0; 8]);
+    Packet {
+        captured_at: at,
+        call_id: call_id.to_owned(),
+        protocol: 5,
+        transport: 17,
+        source_address: "192.0.2.10".to_owned(),
+        source_port: 16384,
+        destination_address: "192.0.2.20".to_owned(),
+        destination_port: 16385,
+        capture_id: 2002,
+        node: Some("siphon-rtp".to_owned()),
+        summary: None,
+        payload,
+    }
+}
+
+#[tokio::test]
+async fn captured_traffic_is_kept_per_call_and_read_back_as_quality_and_a_pcap() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let now: jiff::Timestamp = jiff::Timestamp::now();
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("partitions");
+
+    let call = "3c26700a1e91@192.0.2.10";
+    let later = |seconds: i64| {
+        now.checked_add(jiff::SignedDuration::from_secs(seconds))
+            .expect("in range")
+    };
+    let packets = vec![
+        sip_packet(call, now, "INVITE sip:201@pbx.example"),
+        sip_packet(call, later(1), "200 OK"),
+        rtcp_packet(call, later(5), 0, 40),
+        rtcp_packet(call, later(10), 26, 400),
+        sip_packet("another@192.0.2.11", later(2), "OPTIONS sip:pbx.example"),
+    ];
+    assert_eq!(capture::store(database, &packets).await.expect("store"), 5);
+    assert_eq!(capture::store(database, &[]).await.expect("nothing"), 0);
+
+    let calls = capture::recent_calls(
+        database,
+        now.checked_sub(jiff::SignedDuration::from_hours(1))
+            .expect("in range"),
+        10,
+    )
+    .await
+    .expect("calls");
+    assert_eq!(calls.len(), 2);
+    let summary = calls
+        .iter()
+        .find(|entry| entry.call_id == call)
+        .expect("the call");
+    assert_eq!(summary.packets, 4);
+    assert_eq!(summary.sip_packets, 2);
+    assert_eq!(summary.rtcp_packets, 2);
+    assert_eq!(
+        summary.first_line.as_deref(),
+        Some("INVITE sip:201@pbx.example")
+    );
+    assert_eq!(summary.source_address, "192.0.2.10");
+    assert!(summary.nodes.contains(&"siphon-sip".to_owned()));
+    assert!(summary.nodes.contains(&"siphon-rtp".to_owned()));
+
+    let stored = capture::call_packets(database, call, 100)
+        .await
+        .expect("packets");
+    assert_eq!(stored.len(), 4);
+    assert!(stored[0].text().expect("SIP is text").starts_with("INVITE"));
+    assert_eq!(stored[2].text(), None, "RTCP is not text");
+
+    let quality = capture::quality(&stored).expect("the call had RTCP");
+    assert_eq!(quality.reports, 2);
+    assert!((quality.worst_loss_percent - 10.156).abs() < 0.01);
+    assert!((quality.worst_jitter_ms - 50.0).abs() < 0.001);
+    assert!(
+        quality.mos < 3.6,
+        "ten percent lost is not a good call: {}",
+        quality.mos
+    );
+
+    let pcap = capture::as_pcap(&stored);
+    assert_eq!(&pcap[0..4], &0xa1b2_c3d4u32.to_be_bytes(), "classic pcap");
+    let text = String::from_utf8_lossy(&pcap);
+    assert!(
+        text.contains("INVITE sip:201@pbx.example"),
+        "the SIP is in the file"
+    );
+
+    assert!(matches!(
+        capture::call_packets(database, "never-happened", 10).await,
+        Err(Error::NotFound("call"))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn capture_retention_drops_a_months_partition_whole() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let now: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("partitions");
+    {
+        let connection = database.get().await.expect("connection");
+        connection
+            .batch_execute(
+                "CREATE TABLE capture_packets_2026_01 PARTITION OF capture_packets
+                 FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')",
+            )
+            .await
+            .expect("an old partition");
+    }
+    let dropped = capture::prune(database, 30, now).await.expect("prune");
+    assert_eq!(dropped, vec!["capture_packets_2026_01".to_owned()]);
+    let again = capture::prune(database, 30, now).await.expect("prune");
+    assert!(again.is_empty(), "this month and next are kept");
     test.finish().await.expect("cleanup");
 }

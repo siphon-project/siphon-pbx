@@ -66,6 +66,29 @@ Configuration is a small YAML file, or environment variables on top of it: `SIPH
 `SIPHON_PBX_METRICS_LISTEN`. Everything about the PBX itself lives in the database and is edited in
 the UI.
 
+### Capture
+
+siphon-pbx is also the capture collector: siphon-sip and siphon-rtp send every SIP message and RTCP
+report to it over HEP, continuously, so nothing has to be turned on before a call goes wrong. The
+Calls page shows a call's SIP ladder, what the RTCP says about how it sounded (loss, jitter, round
+trip and an E-model score), and offers the whole call as a pcap. Packets are kept for
+`SIPHON_PBX_CAPTURE_RETENTION_DAYS` days (30 by default) in a table partitioned by month, so
+retention costs a `DROP TABLE` rather than a delete.
+
+Point the senders at it:
+
+```yaml
+# siphon-sip's siphon.yaml
+capture:
+  hep:
+    address: "siphon-pbx:9060"
+```
+
+```sh
+# siphon-rtp
+siphon-rtp --hep-addr siphon-pbx:9060
+```
+
 ### Graphs
 
 The stack includes Prometheus, on <http://localhost:9090> by default. It scrapes siphon-pbx's

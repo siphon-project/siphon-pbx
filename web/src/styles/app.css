@@ -1131,3 +1131,113 @@ button.chip:hover {
 .seg.wrap > button {
   flex: 1 1 45%;
 }
+
+/* Captured calls */
+.call-id {
+  font-size: 11px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hep-hint {
+  display: block;
+  text-align: left;
+  font-size: 11.5px;
+  color: var(--text-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  padding: 10px 12px;
+  line-height: 1.7;
+}
+
+.quality {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.message {
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.message.open {
+  border-color: var(--border-2);
+}
+
+.message-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: none;
+  border: none;
+  text-align: left;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.message-head:disabled {
+  cursor: default;
+}
+
+.message-head:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.message-time {
+  font-size: 11px;
+  width: 62px;
+  flex: none;
+}
+
+/* The summary reads first; where it came from and went sits under it, so a narrow panel keeps both. */
+.message-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+
+.message-summary {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.message-hosts {
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.message-bytes {
+  flex: none;
+  font-size: 11px;
+}
+
+.message-body {
+  margin: 0;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-soft);
+  background: var(--surface-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow: auto;
+}

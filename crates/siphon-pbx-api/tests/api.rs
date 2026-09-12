@@ -205,7 +205,11 @@ async fn setup_needs_the_code_and_the_header_and_happens_once() {
         )
         .await;
     assert_eq!(back.status, StatusCode::OK);
-    assert_eq!(app.get("/api/v1/system").await.body["schema_version"], 1);
+    assert_eq!(
+        app.get("/api/v1/system").await.body["schema_version"],
+        siphon_pbx_core::migrate::latest_version(),
+        "the API reports the schema this release is at"
+    );
     test.finish().await.expect("cleanup");
 }
 

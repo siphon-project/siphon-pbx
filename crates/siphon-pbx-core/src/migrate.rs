@@ -35,12 +35,22 @@ pub struct Migration {
 }
 
 /// This release's migrations, oldest first.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial",
-    compatible_from: 1,
-    sql: include_str!("../migrations/0001_initial.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial",
+        compatible_from: 1,
+        sql: include_str!("../migrations/0001_initial.sql"),
+    },
+    // Expanding: it only adds the capture tables, so a release that knows nothing about them keeps
+    // running against this schema.
+    Migration {
+        version: 2,
+        name: "capture",
+        compatible_from: 1,
+        sql: include_str!("../migrations/0002_capture.sql"),
+    },
+];
 
 /// The schema version this release is written against.
 pub fn latest_version() -> i32 {
@@ -279,7 +289,10 @@ mod tests {
     #[test]
     fn the_shipped_list_is_well_formed() {
         check_list(MIGRATIONS).expect("well formed");
-        assert_eq!(latest_version(), MIGRATIONS.len() as i32);
+        assert_eq!(
+            latest_version(),
+            i32::try_from(MIGRATIONS.len()).expect("fits")
+        );
     }
 
     #[test]
