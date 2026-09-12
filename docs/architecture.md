@@ -62,6 +62,44 @@ TCP, TLS or WebSocket. These are being added to siphon-sip. Until they land, the
 exist here, and nothing in this repository pretends otherwise: no routing script, no answering callers
 first to imitate a dial.
 
+### Rolling upgrades
+
+Upgrading the PBX must not drop calls, so the old and the new release run side by side against one
+database until the old one has finished the calls it holds.
+
+- **The database allows it.** Every migration declares the oldest release that can still run against
+  it. A release refuses to start against a schema it cannot serve, and a migration that would break a
+  release still running waits for that release to stop rather than breaking it. Migrations that only
+  add are the normal case; one that takes something away is a separate release, after the code that
+  used it is gone.
+- **Instances are known.** Each process registers and refreshes a row while it runs, so an upgrade in
+  progress is visible in the UI and to the migration gate.
+- **Why not restart and resync.** The control plane hands a reconnecting controller its calls back,
+  but not where each call was: which menu it was in, how long it had been queued. Finishing those
+  calls in the old process is the only way to keep them whole.
+- **What siphon-sip still needs for it.** A connection cannot say it is draining, so the old process
+  keeps being given new calls until its socket closes, and there is no verb to hand one call to
+  another connection of the same application, which is what a queue needs to pass its waiting callers
+  on with their place in line. Both are in the change requests.
+
+### Capture and observability
+
+siphon-sip and siphon-rtp export HEP, so siphon-pbx collects it: every SIP message and RTCP report,
+continuously, filed under its call. Nothing has to be turned on before a call goes wrong.
+
+- Packets live in a table partitioned by month, so retention costs a dropped partition rather than a
+  delete of millions of rows. Office volume fits Postgres comfortably; a carrier-scale deployment
+  would put the same rows in a column store, which is a change to one module.
+- A call's page shows its ladder, what the far end heard from its RTCP (loss, jitter, round trip, a
+  score from the G.107 impairment factors) and a pcap of the whole call, with the frames rebuilt
+  around each payload. siphon-rtp scores the leg it carries itself; the reports are the other end's
+  view, arriving while the call is still up.
+- The CDR joins the same call: one page for what happened, what was said on the wire and how it
+  sounded, rather than three places to look.
+- Prometheus metrics are served on their own listener, never on the public side. The stack scrapes
+  siphon-pbx, siphon-sip and siphon-rtp, so call volume, media quality and system health share one
+  set of graphs.
+
 ### Media
 
 siphon-pbx never opens its own control connection to siphon-rtp. An engine call belongs to the
