@@ -1,0 +1,81 @@
+# Supply chain
+
+Two questions get asked about anything that runs in a phone system: what is inside it, and how do
+you know it is not vulnerable. This page answers both for siphon-pbx, and says plainly what is not
+covered yet.
+
+## Bill of materials
+
+Every CI run produces a bill of materials from the exact dependency graphs that build the artifact,
+uploaded as the `sbom` artifact of the run:
+
+| Document | Format | Covers |
+|---|---|---|
+| `siphon-pbx.spdx.json` | SPDX 2.3 (JSON) | the Rust crate graph, from `Cargo.lock` |
+| `siphon-pbx.cdx.json` | CycloneDX 1.4 (JSON) | the same graph, for vulnerability scanners |
+| `siphon-pbx-web.cdx.json` | CycloneDX (JSON) | the web packages, runtime only, from `web/package-lock.json` |
+
+Two formats for the crate graph because tools differ: SPDX is what most licence compliance tooling
+expects, CycloneDX is what Grype, Trivy and Dependency-Track ingest natively.
+
+The web graph is there because the UI is built into the binary rather than served beside it. What
+ships is one executable containing both, so a bill of materials that listed only the crates would be
+describing half of it.
+
+Generate the same documents from any checkout:
+
+```sh
+cargo install cargo-sbom --version 0.10.0 --locked
+cargo sbom --output-format spdx_json_2_3 > siphon-pbx.spdx.json
+cargo sbom --output-format cyclone_dx_json_1_4 > siphon-pbx.cdx.json
+
+cd web
+npm ci
+npm sbom --sbom-format cyclonedx --omit dev > ../siphon-pbx-web.cdx.json
+```
+
+Because both are derived from the lockfiles, a checkout of the same commit produces an equivalent
+component list.
+
+## Scanning it
+
+```sh
+grype sbom:./siphon-pbx.cdx.json
+trivy sbom ./siphon-pbx.cdx.json
+```
+
+For continuous monitoring, upload the CycloneDX documents to Dependency-Track, which re-evaluates the
+component list as new advisories are filed rather than waiting for another scan.
+
+## Keeping it clean
+
+A bill of materials is a snapshot; advisories keep arriving. Two gates run beside it:
+
+- **`cargo deny check bans licenses sources` on every pull request.** Dependencies must resolve to an
+  OSI-permissive licence from an explicit allow-list, and come from crates.io.
+- **RustSec advisories weekly and on any change to the dependency set**, in `audit.yml`, so an
+  advisory against unchanged code surfaces within a week.
+
+The dependency policy behind those gates: prefer what siphon-sip and siphon-rtp already use, then the
+standard library, then a small hand-rolled helper. Adding a package is a decision someone makes, not
+a convenience.
+
+## Fonts and other bundled assets
+
+The UI bundles its typefaces (Inter and JetBrains Mono, both SIL Open Font License 1.1) rather than
+fetching them at runtime, because a PBX has to work on a closed network. The files, their versions,
+their checksums and their licences are in `web/public/fonts`, and they are the released files
+unmodified.
+
+## Known gaps
+
+Stated honestly, because a supply-chain page that overclaims is worse than none:
+
+- **No release workflow yet**, so the documents live as CI artifacts rather than release assets. When
+  releases start, they attach there as they do for siphon-sip and siphon-rtp.
+- **No container image bill of materials or build provenance.** The documents describe the crate and
+  web graphs, not the image layers under them. Scan the image with your registry scanner until
+  `docker buildx --sbom --provenance` is wired.
+- **No signing of artifacts.**
+- **The web graph is enumerated but not scanned in CI.** `cargo deny` covers the Rust side; the
+  CycloneDX document for the web side is produced for your scanner rather than checked here.

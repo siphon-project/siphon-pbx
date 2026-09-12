@@ -27,3 +27,7 @@ All notable changes to siphon-pbx are documented here. The format follows
 - Prometheus metrics on their own listener, and a compose stack with Prometheus scraping siphon-pbx,
   ready for siphon-sip and siphon-rtp when they join it.
 - A compose stack that generates its own secrets on first start.
+- A bill of materials on every CI run: the crate graph as SPDX and CycloneDX, and the web packages as
+  CycloneDX, because the UI is built into the binary. See `docs/supply-chain.md`.
+- Inter and JetBrains Mono are bundled with the UI (SIL Open Font License 1.1, unmodified release
+  files with their checksums recorded), so it keeps its type on a closed network.

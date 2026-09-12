@@ -116,12 +116,50 @@ jobs:
       - name: Check bans + licenses + sources
         run: cargo deny --all-features check bans licenses sources
 
+  # A bill of materials for what actually ships: the crate graph, and the web packages, because the
+  # UI is built into the binary rather than served beside it.
+  sbom:
+    name: SBOM (SPDX + CycloneDX)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # Pinned like cargo-deny: the component list a scanner ingests should not change because a
+      # tool shipped a new version overnight.
+      - name: Install cargo-sbom (pinned)
+        run: cargo install cargo-sbom --version 0.10.0 --locked
+      - name: Crate graph as SPDX
+        run: cargo sbom --output-format spdx_json_2_3 > siphon-pbx.spdx.json
+      - name: Crate graph as CycloneDX
+        run: cargo sbom --output-format cyclone_dx_json_1_4 > siphon-pbx.cdx.json
+      - name: Install web packages
+        run: npm ci
+        working-directory: web
+      # Runtime packages only: the build tools are not in the binary.
+      - name: Web graph as CycloneDX
+        run: npm sbom --sbom-format cyclonedx --omit dev > ../siphon-pbx-web.cdx.json
+        working-directory: web
+      - name: Upload the bill of materials
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: |
+            siphon-pbx.spdx.json
+            siphon-pbx.cdx.json
+            siphon-pbx-web.cdx.json
+
   # Single required status check: branch protection points at this one job, so adding or renaming
   # a job above never silently drops it from the gate.
   ci:
     name: CI passed
     if: always()
-    needs: [fmt, clippy, test, docs, deny, web]
+    needs: [fmt, clippy, test, docs, deny, web, sbom]
     runs-on: ubuntu-latest
     steps:
       - name: All jobs succeeded
