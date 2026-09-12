@@ -13,11 +13,15 @@ name: siphon-pbx
 
 services:
   # One-shot: creates the database password if it does not exist yet. Running it again keeps it.
+  # As root, because a named volume starts out owned by root and this is the step that fills it. The
+  # secret is written readable by the other containers of the stack (Postgres runs as its own user)
+  # and by nothing else: no other container mounts this volume, and nothing publishes it.
   init:
     build:
       context: ..
       dockerfile: Dockerfile
     image: siphon-pbx:local
+    user: "0:0"
     command: ["init-secrets", "/secrets"]
     volumes:
       - secrets:/secrets

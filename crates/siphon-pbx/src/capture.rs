@@ -37,6 +37,11 @@ pub async fn collect(
     retention_days: u16,
     metrics: Arc<Metrics>,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
+    // Before the first packet arrives, not six hours later: without this month's partition the
+    // first writes would fail and the traffic would be lost.
+    if let Err(error) = capture::ensure_partitions(&database, jiff::Timestamp::now()).await {
+        tracing::warn!(%error, "capture partitions could not be created");
+    }
     let socket = UdpSocket::bind(address)
         .await
         .map_err(|error| format!("cannot listen for HEP on {address}: {error}"))?;
