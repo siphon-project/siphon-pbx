@@ -1,0 +1,92 @@
+# The whole system: clone, `docker compose up`, then open the setup link from the siphon-pbx log.
+#
+# Secrets are generated on first start into a named volume by the init step and never passed on a
+# command line or in this file. Nothing here needs editing to get a working system.
+#
+#   docker compose up -d --build
+#   docker compose logs siphon-pbx | grep setup
+#
+# siphon-sip and siphon-rtp are not in this stack yet: the control-plane pieces a PBX needs are
+# still being added there, so siphon-pbx cannot place a call. Everything else works.
+
+name: siphon-pbx
+
+services:
+  # One-shot: creates the database password if it does not exist yet. Running it again keeps it.
+  init:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    command: ["init-secrets", "/secrets"]
+    volumes:
+      - secrets:/secrets
+    restart: "no"
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: siphon_pbx
+      POSTGRES_DB: siphon_pbx
+      POSTGRES_PASSWORD_FILE: /secrets/postgres_password
+    volumes:
+      - secrets:/secrets:ro
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U siphon_pbx -d siphon_pbx"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  siphon-pbx:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    environment:
+      SIPHON_PBX_LISTEN: 0.0.0.0:8080
+      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
+      SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+      # Metrics and the health check, on the compose network only (nothing publishes this port).
+      SIPHON_PBX_METRICS_LISTEN: 0.0.0.0:9109
+      # The address people open in a browser. Set it to the machine's address or its name; an
+      # https:// address also marks the session cookie secure.
+      SIPHON_PBX_PUBLIC_URL: ${SIPHON_PBX_PUBLIC_URL:-http://localhost:8080}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "${SIPHON_PBX_PORT:-8080}:8080"
+    volumes:
+      - secrets:/secrets:ro
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # What the stack graphs. Prometheus scrapes siphon-pbx now, and siphon-sip and siphon-rtp when
+  # they join the stack (their jobs are in prometheus.yml, ready to uncomment).
+  prometheus:
+    image: prom/prometheus:v3.7.3
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus:/prometheus
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      - siphon-pbx
+    restart: unless-stopped
+
+volumes:
+  secrets:
+  postgres:
+  prometheus:

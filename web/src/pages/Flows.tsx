@@ -1,0 +1,114 @@
+import { type FormEvent, useEffect, useState } from "react";
+import { api } from "../api/client";
+import type { FlowSummary } from "../api/types";
+import { Field } from "../components/Fields";
+import { Icon } from "../components/Icon";
+import { Modal } from "../components/Modal";
+import { Empty, Topbar } from "../components/Page";
+import { toastError } from "../components/Toasts";
+import { ago } from "../format";
+import { navigate } from "../router";
+
+export function Flows() {
+  const [flows, setFlows] = useState<FlowSummary[] | null>(null);
+  const [creating, setCreating] = useState(false);
+
+  useEffect(() => {
+    api.flows.list().then(setFlows, toastError);
+  }, []);
+
+  const live = flows?.filter((flow) => flow.live_version !== null).length ?? 0;
+  return (
+    <>
+      <Topbar
+        title="Flows"
+        note={flows ? `${flows.length} flows · ${live} live` : undefined}
+        actions={
+          <button className="btn primary" type="button" onClick={() => setCreating(true)}>
+            <Icon name="plus" size={14} strokeWidth={1.8} />
+            New flow
+          </button>
+        }
+      />
+      <div className="page">
+        <div className="card" style={{ overflow: "hidden" }}>
+          {flows === null ? (
+            <div className="loading">Loading…</div>
+          ) : flows.length === 0 ? (
+            <Empty title="No flows yet">
+              <span>A flow decides what happens to a call: hours, menus, who rings, voicemail.</span>
+              <button className="btn primary" type="button" onClick={() => setCreating(true)}>
+                Build the first one
+              </button>
+            </Empty>
+          ) : (
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Flow</th>
+                  <th>Numbers</th>
+                  <th style={{ width: 150 }}>Live</th>
+                  <th style={{ width: 150 }}>Draft</th>
+                  <th style={{ width: 130 }}>Edited</th>
+                </tr>
+              </thead>
+              <tbody>
+                {flows.map((flow) => (
+                  <tr key={flow.id} className="clickable" onClick={() => navigate(`/flows/${flow.id}`)}>
+                    <td style={{ fontWeight: 500 }}>{flow.name}</td>
+                    <td className="mono muted">{flow.numbers.length ? flow.numbers.join(", ") : <span className="faint">none live</span>}</td>
+                    <td>
+                      {flow.live_version !== null ? (
+                        <span className="pill ok">
+                          <span className="dot" style={{ background: "var(--ok)" }} />v{flow.live_version} live
+                        </span>
+                      ) : (
+                        <span className="pill idle">not published</span>
+                      )}
+                    </td>
+                    <td>{flow.draft_changed ? <span className="pill warn">unpublished changes</span> : <span className="faint">same as v{flow.latest_version}</span>}</td>
+                    <td className="faint">{ago(flow.updated_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+      {creating ? <NewFlow onClose={() => setCreating(false)} /> : null}
+    </>
+  );
+}
+
+function NewFlow({ onClose }: { onClose: () => void }) {
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const flow = await api.flows.create(name);
+      navigate(`/flows/${flow.id}`);
+    } catch (error) {
+      toastError(error);
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title="New flow" onClose={onClose}>
+      <form className="stack" onSubmit={submit}>
+        <Field label="Name" hint="It starts with an inbound block cabled to a hang-up.">
+          <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus placeholder="Main line" />
+        </Field>
+        <div className="panel-foot" style={{ marginTop: 4 }}>
+          <button className="btn" type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" type="submit" disabled={busy || !name.trim()}>
+            Create and open
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}

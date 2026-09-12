@@ -115,7 +115,10 @@ pub async fn publish(
     )
     .await?;
     let status = match outcome {
-        PublishOutcome::Published { .. } => StatusCode::OK,
+        PublishOutcome::Published { .. } => {
+            state.metrics.flow_published();
+            StatusCode::OK
+        }
         PublishOutcome::Refused { .. } => StatusCode::UNPROCESSABLE_ENTITY,
     };
     Ok((status, Json(outcome)).into_response())

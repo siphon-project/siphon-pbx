@@ -1,0 +1,113 @@
+// What a block says on its card: the name it goes by, and a couple of lines of settings.
+
+import type { Directory } from "../directory";
+import { blockInfo } from "../flow/catalogue";
+import type { Block, FlowNode } from "../flow/model";
+import { duration } from "../format";
+
+function promptName(directory: Directory, id: string): string {
+  return directory.prompts.find((prompt) => prompt.id === id)?.name ?? "no prompt";
+}
+
+function extensionLabel(directory: Directory, number: string): string {
+  const extension = directory.extensions.find((candidate) => candidate.number === number);
+  return extension ? `${extension.number} ${extension.name}` : number || "no extension";
+}
+
+/** The name a block goes by when it has no label of its own. */
+export function blockTitle(block: Block, directory: Directory): string {
+  switch (block.type) {
+    case "inbound":
+      return block.numbers[0] ?? "no number yet";
+    case "time_schedule":
+      return directory.schedules.find((schedule) => schedule.id === block.schedule)?.name ?? "no schedule";
+    case "override":
+      return directory.toggles.find((toggle) => toggle.id === block.toggle)?.name ?? "no override";
+    case "set_variable":
+      return block.name || "no variable";
+    case "match_variable":
+      return block.name || "no variable";
+    case "extension_status":
+      return block.extensions.length === 1 ? extensionLabel(directory, block.extensions[0] ?? "") : `${block.extensions.length} extensions`;
+    case "announcement":
+      return promptName(directory, block.prompt);
+    case "ivr_menu":
+      return promptName(directory, block.prompt);
+    case "ring_extension":
+      return extensionLabel(directory, block.extension);
+    case "ring_group":
+      return `${block.extensions.length} extensions`;
+    case "queue":
+      return directory.queues.find((queue) => queue.id === block.queue)?.name ?? "no queue";
+    case "voicemail":
+      return directory.mailboxes.find((mailbox) => mailbox.id === block.mailbox)?.name ?? "no mailbox";
+    case "hang_up":
+      return "Hang up";
+  }
+}
+
+/** The mono lines under the title. */
+export function blockParams(block: Block, directory: Directory): string[] {
+  switch (block.type) {
+    case "inbound":
+      return block.numbers.length > 1 ? [`${block.numbers.length} numbers`] : [];
+    case "time_schedule": {
+      const schedule = directory.schedules.find((candidate) => candidate.id === block.schedule);
+      if (!schedule) return [];
+      return [schedule.summary[0] ?? "no opening hours", `${schedule.holidays.length} holidays`];
+    }
+    case "override": {
+      const toggle = directory.toggles.find((candidate) => candidate.id === block.toggle);
+      return toggle ? [toggle.on ? "on right now" : "off right now"] : [];
+    }
+    case "set_variable":
+      return [block.value.from === "static" ? `= ${block.value.value || "empty"}` : `= ${block.value.name}`];
+    case "match_variable":
+      return [`${block.cases.length} cases`];
+    case "extension_status":
+      return [`${block.threshold_percent}% free is “some”`];
+    case "announcement": {
+      const prompt = directory.prompts.find((candidate) => candidate.id === block.prompt);
+      return prompt ? [duration(prompt.duration_ms)] : [];
+    }
+    case "ivr_menu":
+      return [
+        `${block.options.length} options · ×${block.attempts}`,
+        `wait ${Math.round(block.response_timeout_ms / 1000)} s`,
+      ];
+    case "ring_extension":
+      return [`${block.timeout_secs} s`];
+    case "ring_group":
+      return [block.strategy === "all" ? `ring all · ${block.timeout_secs} s` : `in turn · ${block.timeout_secs} s each`];
+    case "queue": {
+      const queue = directory.queues.find((candidate) => candidate.id === block.queue);
+      if (!queue) return [];
+      return [`${queue.members.length} agents`, `max wait ${duration(queue.max_wait_secs * 1000)}`];
+    }
+    case "voicemail": {
+      const mailbox = directory.mailboxes.find((candidate) => candidate.id === block.mailbox);
+      return mailbox?.greeting ? ["own greeting"] : [];
+    }
+    case "hang_up":
+      return [];
+  }
+}
+
+export interface NodeSummary {
+  family: ReturnType<typeof blockInfo>["family"];
+  icon: ReturnType<typeof blockInfo>["icon"];
+  kind: string;
+  title: string;
+  params: string[];
+}
+
+export function nodeSummary(node: FlowNode, directory: Directory): NodeSummary {
+  const info = blockInfo(node.block.type);
+  return {
+    family: info.family,
+    icon: info.icon,
+    kind: info.name,
+    title: node.label?.trim() || blockTitle(node.block, directory),
+    params: blockParams(node.block, directory),
+  };
+}

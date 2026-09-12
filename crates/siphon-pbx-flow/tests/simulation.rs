@@ -154,6 +154,7 @@ impl Build {
         self.nodes.push(Node {
             id: NodeId::from(id),
             position: Position::default(),
+            label: None,
             block,
         });
         self
@@ -188,6 +189,7 @@ impl Build {
             self.nodes.push(Node {
                 id: NodeId::from(end.as_str()),
                 position: Position::default(),
+                label: None,
                 block: Block::HangUp,
             });
             self.edges.push(Edge {
@@ -1036,6 +1038,7 @@ fn an_unconnected_port_at_runtime_is_a_flow_error_and_a_hang_up() {
             Node {
                 id: NodeId::from("in"),
                 position: Position::default(),
+                label: None,
                 block: Block::Inbound(Inbound {
                     numbers: vec!["+15550100".to_owned()],
                 }),
@@ -1043,6 +1046,7 @@ fn an_unconnected_port_at_runtime_is_a_flow_error_and_a_hang_up() {
             Node {
                 id: NodeId::from("hours"),
                 position: Position::default(),
+                label: None,
                 block: schedule_block(),
             },
         ],
@@ -1439,6 +1443,7 @@ fn a_queue_that_does_not_exist_is_a_validation_error() {
         nodes: vec![Node {
             id: NodeId::from("q"),
             position: Position::default(),
+            label: None,
             block: Block::Queue(QueueBlock {
                 queue: QueueId::from("nope"),
                 breakout_key: Some('x'),

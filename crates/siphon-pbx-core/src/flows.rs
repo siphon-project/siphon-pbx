@@ -90,11 +90,13 @@ pub fn starter(name: &str) -> Flow {
             Node {
                 id: NodeId::from("inbound"),
                 position: Position { x: 40.0, y: 160.0 },
+                label: None,
                 block: Block::Inbound(Inbound { numbers: vec![] }),
             },
             Node {
                 id: NodeId::from("hang-up"),
                 position: Position { x: 360.0, y: 160.0 },
+                label: None,
                 block: Block::HangUp,
             },
         ],

@@ -1,0 +1,12 @@
+# Keep the build context small and reproducible: sources, manifests and the web app only.
+target/
+web/node_modules/
+web/dist/
+.git/
+.github/
+.worktrees/
+docs/
+deploy/
+*.md
+CLAUDE.md
+.claude/

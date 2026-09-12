@@ -7,6 +7,7 @@
 //! each.
 
 pub mod config;
+pub mod counts;
 pub mod db;
 pub mod directory;
 pub mod error;

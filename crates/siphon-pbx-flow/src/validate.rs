@@ -673,6 +673,7 @@ mod tests {
         Node {
             id: NodeId::from(id),
             position: Position::default(),
+            label: None,
             block,
         }
     }

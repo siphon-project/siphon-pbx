@@ -45,6 +45,24 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
+    # The storage and API tests run against a real Postgres, never a mock: the schema, the
+    # migrations and every query are part of what is under test.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: siphon_pbx
+          POSTGRES_PASSWORD: siphon-pbx-test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U siphon_pbx"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      SIPHON_PBX_TEST_DATABASE_URL: postgresql://siphon_pbx:siphon-pbx-test@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -52,6 +70,25 @@ jobs:
       # Integration tests are not #[ignore]d, so they run here too. --locked keeps the build
       # reproducible against the committed lockfile.
       - run: cargo test --workspace --all-features --locked
+
+  web:
+    name: web (types, tests, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      # The editor carries its own copy of the port rules; this checks it against the fixture the
+      # Rust model writes, so the two cannot drift apart unnoticed.
+      - run: npm test
+      - run: npm run build
 
   docs:
     name: doc
@@ -84,7 +121,7 @@ jobs:
   ci:
     name: CI passed
     if: always()
-    needs: [fmt, clippy, test, docs, deny]
+    needs: [fmt, clippy, test, docs, deny, web]
     runs-on: ubuntu-latest
     steps:
       - name: All jobs succeeded

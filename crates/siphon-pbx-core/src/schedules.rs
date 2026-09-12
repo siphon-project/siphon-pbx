@@ -27,6 +27,8 @@ pub struct ScheduleRecord {
     pub schedule: Schedule,
     #[serde(rename = "override")]
     pub override_state: Option<ScheduleOverride>,
+    /// Each weekly rule in words, `"Mon–Fri 08:30–17:30"`, for lists and flow blocks.
+    pub summary: Vec<String>,
     pub updated_at: jiff::Timestamp,
 }
 
@@ -78,9 +80,11 @@ fn cleaned(schedule: &Schedule) -> Result<Schedule> {
 }
 
 fn from_row(row: &tokio_postgres::Row) -> Result<ScheduleRecord> {
+    let schedule: Schedule = parse_stored("schedule", row.get(1))?;
     Ok(ScheduleRecord {
         id: ScheduleId::from(row.get::<_, String>(0)),
-        schedule: parse_stored("schedule", row.get(1))?,
+        summary: schedule.weekly.iter().map(|rule| rule.describe()).collect(),
+        schedule,
         override_state: row
             .get::<_, Option<&str>>(2)
             .map(|json| parse_stored("schedule override", json))
@@ -276,6 +280,7 @@ mod tests {
             id: ScheduleId::from("office"),
             schedule: cleaned(&office()).expect("valid"),
             override_state,
+            summary: vec!["Mon–Fri 08:30–17:30".to_owned()],
             updated_at: "2026-09-01T00:00:00Z".parse().expect("timestamp"),
         }
     }

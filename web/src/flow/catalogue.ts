@@ -1,0 +1,89 @@
+// What the editor knows about each kind of block: its family (and tint), icon, name, and the block
+// a new node starts as. Only blocks the engine runs are listed; nothing here is a placeholder.
+
+import type { IconName } from "../components/Icon";
+import type { Block, BlockType } from "./model";
+
+export type Family = "start" | "route" | "prompt" | "people" | "message" | "end";
+
+export interface BlockInfo {
+  type: BlockType;
+  name: string;
+  family: Family;
+  icon: IconName;
+  description: string;
+}
+
+export const FAMILY_NAMES: Record<Family, string> = {
+  start: "Start",
+  route: "Routing",
+  prompt: "Prompts",
+  people: "People",
+  message: "Messages",
+  end: "End",
+};
+
+export const CATALOGUE: BlockInfo[] = [
+  { type: "inbound", name: "Inbound number", family: "start", icon: "inbound", description: "Where calls to your numbers start." },
+  { type: "time_schedule", name: "Time schedule", family: "route", icon: "clock", description: "Inside hours, outside hours or a holiday." },
+  { type: "override", name: "Override", family: "route", icon: "toggle", description: "A switch you flip, such as night service." },
+  { type: "set_variable", name: "Set variable", family: "route", icon: "braces", description: "Remember a value for later in the call." },
+  { type: "match_variable", name: "Match variable", family: "route", icon: "branch", description: "Branch on a variable, such as the caller's number." },
+  { type: "extension_status", name: "Extension status", family: "route", icon: "pulse", description: "Branch on how many people are free." },
+  { type: "announcement", name: "Announcement", family: "prompt", icon: "speaker", description: "Play a prompt, then carry on." },
+  { type: "ivr_menu", name: "IVR menu", family: "prompt", icon: "keypad", description: "Play a menu and branch on the key pressed." },
+  { type: "ring_extension", name: "Ring extension", family: "people", icon: "phone", description: "Ring one person." },
+  { type: "ring_group", name: "Ring group", family: "people", icon: "people", description: "Ring several people, together or in turn." },
+  { type: "queue", name: "Queue", family: "people", icon: "queue", description: "Wait in line for the next free agent." },
+  { type: "voicemail", name: "Voicemail", family: "message", icon: "voicemail", description: "Let the caller leave a message." },
+  { type: "hang_up", name: "Hang up", family: "end", icon: "hangup", description: "End the call." },
+];
+
+export function blockInfo(type: BlockType): BlockInfo {
+  const info = CATALOGUE.find((entry) => entry.type === type);
+  if (!info) throw new Error(`unknown block type ${type}`);
+  return info;
+}
+
+/** What a new block of `type` starts as, naming the first matching thing that exists. */
+export function newBlock(
+  type: BlockType,
+  first: { schedule?: string; toggle?: string; prompt?: string; extension?: string; queue?: string; mailbox?: string },
+): Block {
+  switch (type) {
+    case "inbound":
+      return { type, numbers: [] };
+    case "time_schedule":
+      return { type, schedule: first.schedule ?? "" };
+    case "override":
+      return { type, toggle: first.toggle ?? "" };
+    case "set_variable":
+      return { type, name: "", value: { from: "static", value: "" } };
+    case "match_variable":
+      return { type, name: "caller.number", cases: [] };
+    case "extension_status":
+      return { type, extensions: first.extension ? [first.extension] : [], threshold_percent: 50 };
+    case "announcement":
+      return { type, prompt: first.prompt ?? "" };
+    case "ivr_menu":
+      return {
+        type,
+        prompt: first.prompt ?? "",
+        attempts: 3,
+        response_timeout_ms: 5000,
+        digit_timeout_ms: 3000,
+        invalid_prompt: null,
+        options: [{ port: "option_1", digits: "1" }],
+      };
+    case "ring_extension":
+      return { type, extension: first.extension ?? "", timeout_secs: 20 };
+    case "ring_group":
+      return { type, extensions: first.extension ? [first.extension] : [], strategy: "all", timeout_secs: 20 };
+    case "queue":
+      return { type, queue: first.queue ?? "", breakout_key: null };
+    case "voicemail":
+      return { type, mailbox: first.mailbox ?? "" };
+    case "hang_up":
+      return { type };
+  }
+}

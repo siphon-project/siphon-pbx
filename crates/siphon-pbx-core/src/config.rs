@@ -51,6 +51,10 @@ pub struct Config {
     /// setup link in the log, and an `https` address marks the session cookie secure.
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Where Prometheus metrics and the health check are served, if anywhere. Kept off the API's
+    /// address on purpose: give it an address the monitoring stack can reach and nothing else.
+    #[serde(default)]
+    pub metrics_listen: Option<SocketAddr>,
     #[serde(default)]
     pub database: DatabaseConfig,
 }
@@ -84,6 +88,7 @@ impl Default for Config {
         Self {
             listen: default_listen(),
             public_url: None,
+            metrics_listen: None,
             database: DatabaseConfig::default(),
         }
     }
@@ -105,6 +110,7 @@ fn default_pool_size() -> usize {
 pub mod environment {
     pub const LISTEN: &str = "SIPHON_PBX_LISTEN";
     pub const PUBLIC_URL: &str = "SIPHON_PBX_PUBLIC_URL";
+    pub const METRICS_LISTEN: &str = "SIPHON_PBX_METRICS_LISTEN";
     pub const DATABASE_URL: &str = "SIPHON_PBX_DATABASE_URL";
     pub const DATABASE_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_PASSWORD_FILE";
 }
@@ -137,6 +143,13 @@ impl Config {
         }
         if let Some(url) = lookup(environment::PUBLIC_URL) {
             config.public_url = Some(url);
+        }
+        if let Some(listen) = lookup(environment::METRICS_LISTEN) {
+            config.metrics_listen =
+                Some(listen.parse().map_err(|error| ConfigError::Environment {
+                    variable: environment::METRICS_LISTEN,
+                    reason: format!("{error}"),
+                })?);
         }
         if let Some(url) = lookup(environment::DATABASE_URL) {
             config.database.url = url;
@@ -200,6 +213,10 @@ mod tests {
         assert_eq!(config.database.url, DEFAULT_DATABASE_URL);
         assert_eq!(config.database.pool_size, DEFAULT_POOL_SIZE);
         assert!(!config.secure_cookies());
+        assert_eq!(
+            config.metrics_listen, None,
+            "metrics are off unless an address is given"
+        );
         assert_eq!(config.base_url(), "http://127.0.0.1:8080");
     }
 
@@ -219,6 +236,7 @@ mod tests {
             environment(&[
                 (environment::DATABASE_URL, "postgresql://b@db/b"),
                 (environment::DATABASE_PASSWORD_FILE, "/run/secrets/db"),
+                (environment::METRICS_LISTEN, "0.0.0.0:9109"),
             ]),
         )
         .expect("load");
@@ -229,6 +247,7 @@ mod tests {
             Some(PathBuf::from("/run/secrets/db"))
         );
         assert_eq!(config.database.pool_size, 4);
+        assert_eq!(config.metrics_listen, "0.0.0.0:9109".parse().ok());
         assert!(config.secure_cookies());
         assert_eq!(config.base_url(), "https://pbx.example.com");
         std::fs::remove_dir_all(&directory).expect("cleanup");

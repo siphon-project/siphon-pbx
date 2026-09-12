@@ -46,6 +46,9 @@ pub struct Node {
     /// Where the editor draws it. Irrelevant to behaviour.
     #[serde(default)]
     pub position: Position,
+    /// What the editor calls it ("Main menu"); the block's own settings name it otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub block: Block,
 }
 
@@ -609,7 +612,7 @@ mod tests {
         let json = r#"{
             "name": "Main line",
             "nodes": [
-                { "id": "in", "position": { "x": 16, "y": 250 },
+                { "id": "in", "position": { "x": 16, "y": 250 }, "label": "Main number",
                   "block": { "type": "inbound", "numbers": ["+15550100"] } },
                 { "id": "bye", "block": { "type": "hang_up" } }
             ],
@@ -622,6 +625,8 @@ mod tests {
             Some(&NodeId::from("bye"))
         );
         assert_eq!(flow.nodes[1].position, Position::default());
+        assert_eq!(flow.nodes[0].label.as_deref(), Some("Main number"));
+        assert_eq!(flow.nodes[1].label, None);
         let back: Flow = serde_json::from_value(serde_json::to_value(&flow).expect("serialize"))
             .expect("reparse");
         assert_eq!(back, flow);
@@ -635,6 +640,7 @@ mod tests {
                 Node {
                     id: NodeId::from("hours"),
                     position: Position::default(),
+                    label: None,
                     block: Block::TimeSchedule(TimeSchedule {
                         schedule: ScheduleId::from("office"),
                     }),
@@ -642,6 +648,7 @@ mod tests {
                 Node {
                     id: NodeId::from("menu"),
                     position: Position::default(),
+                    label: None,
                     block: Block::IvrMenu(IvrMenu {
                         prompt: PromptId::from("menu"),
                         attempts: 2,
@@ -654,6 +661,7 @@ mod tests {
                 Node {
                     id: NodeId::from("team"),
                     position: Position::default(),
+                    label: None,
                     block: Block::RingGroup(RingGroup {
                         extensions: vec![ExtensionId::from("201"), ExtensionId::from("202")],
                         strategy: RingStrategy::All,
@@ -663,6 +671,7 @@ mod tests {
                 Node {
                     id: NodeId::from("reception"),
                     position: Position::default(),
+                    label: None,
                     block: Block::RingExtension(RingExtension {
                         extension: ExtensionId::from("201"),
                         timeout_secs: 20,
@@ -671,6 +680,7 @@ mod tests {
                 Node {
                     id: NodeId::from("closed"),
                     position: Position::default(),
+                    label: None,
                     block: Block::Announcement(Announcement {
                         prompt: PromptId::from("menu"),
                     }),
@@ -678,6 +688,7 @@ mod tests {
                 Node {
                     id: NodeId::from("mailbox"),
                     position: Position::default(),
+                    label: None,
                     block: Block::Voicemail(Voicemail {
                         mailbox: MailboxId::from("general"),
                     }),
@@ -685,6 +696,7 @@ mod tests {
                 Node {
                     id: NodeId::from("bye"),
                     position: Position::default(),
+                    label: None,
                     block: Block::HangUp,
                 },
             ],

@@ -7,6 +7,7 @@
 //! agrees), so a session cookie alone can never make a change.
 
 mod error;
+mod metrics;
 mod routes;
 mod session;
 mod simulation;
@@ -25,6 +26,7 @@ use siphon_pbx_core::db::Database;
 use siphon_pbx_core::prompts::MAX_PROMPT_BYTES;
 
 pub use error::ApiError;
+pub use metrics::{Metrics, router as metrics_router};
 pub use session::SESSION_COOKIE;
 pub use ui::ui_is_built;
 
@@ -88,6 +90,8 @@ pub struct AppState {
     pub secure_cookies: bool,
     /// This build's version, shown in the UI and recorded in the instance registry.
     pub release: &'static str,
+    /// What this process has served, for the metrics endpoint.
+    pub metrics: Arc<Metrics>,
 }
 
 /// The whole application: API, UI and the middleware around them.
@@ -195,6 +199,10 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", api)
         .fallback(ui::serve)
         .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            metrics::count_request,
+        ))
         .layer(middleware::from_fn(log_request))
         .with_state(state)
 }

@@ -79,6 +79,7 @@ fn ring_flow(name: &str, number: &str, extension: &str) -> Flow {
             Node {
                 id: NodeId::from("inbound"),
                 position: Position::default(),
+                label: None,
                 block: Block::Inbound(Inbound {
                     numbers: vec![number.to_owned()],
                 }),
@@ -86,6 +87,7 @@ fn ring_flow(name: &str, number: &str, extension: &str) -> Flow {
             Node {
                 id: NodeId::from("ring"),
                 position: Position::default(),
+                label: None,
                 block: Block::RingExtension(RingExtension {
                     extension: ExtensionId::from(extension),
                     timeout_secs: 20,
@@ -94,6 +96,7 @@ fn ring_flow(name: &str, number: &str, extension: &str) -> Flow {
             Node {
                 id: NodeId::from("bye"),
                 position: Position::default(),
+                label: None,
                 block: Block::HangUp,
             },
         ],

@@ -13,7 +13,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
-use siphon_pbx_api::{AppState, REQUESTED_WITH, REQUESTED_WITH_VALUE, SetupGate, router};
+use siphon_pbx_api::{AppState, Metrics, REQUESTED_WITH, REQUESTED_WITH_VALUE, SetupGate, router};
 use siphon_pbx_core::testing::TestDatabase;
 use tower::ServiceExt;
 
@@ -21,6 +21,7 @@ const CODE: &str = "0123456789abcdef";
 
 struct App {
     router: Router,
+    state: AppState,
     cookie: Option<String>,
 }
 
@@ -37,9 +38,11 @@ impl App {
             setup: Arc::new(SetupGate::open(CODE.to_owned())),
             secure_cookies: false,
             release: "test",
+            metrics: Arc::new(Metrics::default()),
         };
         Self {
-            router: router(state),
+            router: router(state.clone()),
+            state,
             cookie: None,
         }
     }
@@ -377,5 +380,72 @@ async fn a_flow_is_built_published_and_simulated_over_the_api() {
         app.get("/api/v1/nothing-here").await.status,
         StatusCode::NOT_FOUND
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn metrics_report_the_size_of_the_configuration_and_what_the_api_did() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut app = App::new(&test);
+    assert_eq!(
+        app.json("POST", "/api/v1/setup", setup_body(CODE))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    // One refused sign-in and one accepted, so both counters have something to say.
+    app.json(
+        "POST",
+        "/api/v1/session",
+        json!({ "email": "admin@example.com", "password": "nope" }),
+    )
+    .await;
+    app.json(
+        "POST",
+        "/api/v1/session",
+        json!({ "email": "admin@example.com", "password": "correct horse battery staple" }),
+    )
+    .await;
+
+    let request = Request::builder()
+        .method("GET")
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    let response = siphon_pbx_api::metrics_router(app.state.clone())
+        .oneshot(request)
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let text = String::from_utf8(bytes.to_vec()).expect("utf-8");
+
+    assert!(
+        text.contains("siphon_pbx_build_info{release=\"test\"} 1"),
+        "{text}"
+    );
+    assert!(text.contains("siphon_pbx_extensions 3"), "{text}");
+    assert!(text.contains("siphon_pbx_flows 0"), "{text}");
+    assert!(text.contains("siphon_pbx_database_up 1"), "{text}");
+    assert!(text.contains("siphon_pbx_sign_ins_total 2"), "{text}");
+    assert!(
+        text.contains("siphon_pbx_sign_ins_refused_total 1"),
+        "{text}"
+    );
+    assert!(text.contains("siphon_pbx_instances_running 0"), "{text}");
+    // Every metric carries its help and type, or Prometheus warns about it.
+    let names: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .filter_map(|line| line.split([' ', '{']).next())
+        .collect();
+    for name in names {
+        assert!(
+            text.contains(&format!("# TYPE {name} ")),
+            "{name} has no TYPE line"
+        );
+    }
     test.finish().await.expect("cleanup");
 }

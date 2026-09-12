@@ -140,6 +140,7 @@ pub async fn simulate(
         .await
         .map_err(|_| ApiError::invalid("the simulation was interrupted"))?
         .map_err(|error| ApiError::invalid(error.to_string()))?;
+    state.metrics.simulated();
     let path = simulation.path().into_iter().map(str::to_owned).collect();
     Ok(Json(SimulateResponse {
         start,

@@ -1,0 +1,147 @@
+// The flow document as the API exchanges it: the same shape as the Rust model in
+// crates/siphon-pbx-flow/src/model.rs. Port rules are checked against the Rust side by
+// ports.fixture.json, which a Rust test writes and model.test.ts reads.
+
+export interface Position {
+  x: number;
+  y: number;
+}
+
+export type ValueSource = { from: "static"; value: string } | { from: "variable"; name: string };
+
+export type Matcher =
+  | { kind: "equals"; value: string }
+  | { kind: "starts_with"; prefix: string }
+  | { kind: "one_of"; values: string[] };
+
+export interface MatchCase {
+  port: string;
+  matcher: Matcher;
+}
+
+export interface IvrOption {
+  port: string;
+  digits: string;
+}
+
+export type RingStrategy = "all" | "sequential";
+
+export type Block =
+  | { type: "inbound"; numbers: string[] }
+  | { type: "time_schedule"; schedule: string }
+  | { type: "override"; toggle: string }
+  | { type: "set_variable"; name: string; value: ValueSource }
+  | { type: "match_variable"; name: string; cases: MatchCase[] }
+  | { type: "extension_status"; extensions: string[]; threshold_percent: number }
+  | { type: "announcement"; prompt: string }
+  | {
+      type: "ivr_menu";
+      prompt: string;
+      attempts: number;
+      response_timeout_ms: number;
+      digit_timeout_ms: number;
+      invalid_prompt: string | null;
+      options: IvrOption[];
+    }
+  | { type: "ring_extension"; extension: string; timeout_secs: number }
+  | { type: "ring_group"; extensions: string[]; strategy: RingStrategy; timeout_secs: number }
+  | { type: "queue"; queue: string; breakout_key: string | null }
+  | { type: "voicemail"; mailbox: string }
+  | { type: "hang_up" };
+
+export type BlockType = Block["type"];
+
+export interface FlowNode {
+  id: string;
+  position: Position;
+  label?: string;
+  block: Block;
+}
+
+export interface Edge {
+  from: string;
+  port: string;
+  to: string;
+}
+
+export interface Flow {
+  name: string;
+  nodes: FlowNode[];
+  edges: Edge[];
+}
+
+/** The block's output ports, in the order the editor draws them. */
+export function ports(block: Block): string[] {
+  switch (block.type) {
+    case "inbound":
+    case "set_variable":
+    case "announcement":
+      return ["next"];
+    case "time_schedule":
+      return ["inside", "outside", "holiday"];
+    case "override":
+      return ["normal", "override"];
+    case "match_variable":
+      return [...block.cases.map((entry) => entry.port), "no_match"];
+    case "extension_status":
+      return ["all_available", "some_available", "none_available"];
+    case "ivr_menu":
+      return [...block.options.map((option) => option.port), "no_input", "invalid"];
+    case "ring_extension":
+    case "ring_group":
+      return ["no_answer", "busy", "unavailable"];
+    case "queue":
+      return block.breakout_key ? ["failover", "breakout"] : ["failover"];
+    case "voicemail":
+    case "hang_up":
+      return [];
+  }
+}
+
+/** Whether cables may plug into the block. The entry block is where calls start; nothing leads to it. */
+export function hasInput(block: Block): boolean {
+  return block.type !== "inbound";
+}
+
+const PORT_LABELS: Record<string, string> = {
+  inside: "inside hours",
+  outside: "outside hours",
+  no_match: "no match",
+  all_available: "all available",
+  some_available: "some available",
+  none_available: "none available",
+  no_input: "no input",
+  no_answer: "no answer",
+};
+
+/** What a port is called on the canvas. */
+export function portLabel(block: Block, port: string): string {
+  if (block.type === "ivr_menu") {
+    const option = block.options.find((candidate) => candidate.port === port);
+    if (option) return `${option.digits} · ${port.replaceAll("_", " ")}`;
+  }
+  if (block.type === "queue" && port === "breakout" && block.breakout_key) {
+    return `breakout · ${block.breakout_key}`;
+  }
+  return PORT_LABELS[port] ?? port.replaceAll("_", " ");
+}
+
+/** A port id from a name someone typed: lower case, words joined by underscores. */
+export function portId(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+/** An id for a new node of `type`, unused in `flow`: `menu`, `menu-2`, ... */
+export function newNodeId(flow: Flow, type: BlockType): string {
+  const base = type.replaceAll("_", "-");
+  const taken = new Set(flow.nodes.map((node) => node.id));
+  if (!taken.has(base)) return base;
+  for (let index = 2; ; index += 1) {
+    const candidate = `${base}-${index}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}

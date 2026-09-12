@@ -1,0 +1,264 @@
+// Response and request shapes of /api/v1, as the Rust handlers serialize them.
+
+import type { Flow } from "../flow/model";
+
+export interface Status {
+  setup_required: boolean;
+  release: string;
+  schema_version: number;
+}
+
+export interface Organisation {
+  name: string;
+  time_zone: string;
+}
+
+export interface User {
+  user_id: string;
+  name: string;
+  email: string;
+}
+
+export interface Me {
+  user: User;
+  organisation: Organisation;
+}
+
+export interface Instance {
+  id: string;
+  release: string;
+  schema_version: number;
+  started_at: string;
+  last_seen: string;
+}
+
+export interface SystemInfo {
+  release: string;
+  schema_version: number;
+  instances: Instance[];
+}
+
+export interface Extension {
+  number: string;
+  name: string;
+}
+
+export interface Prompt {
+  id: string;
+  name: string;
+  duration_ms: number;
+  sample_rate: number;
+  channels: number;
+  size_bytes: number;
+  created_at: string;
+}
+
+export interface Mailbox {
+  id: string;
+  name: string;
+  greeting: string | null;
+  max_message_secs: number | null;
+}
+
+export interface MailboxSettings {
+  name: string;
+  greeting: string | null;
+  max_message_secs: number | null;
+}
+
+export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+
+export interface WeeklyRule {
+  days: Day[];
+  start: string;
+  end: string;
+}
+
+export interface Holiday {
+  name: string;
+  date: string;
+  annual: boolean;
+}
+
+export interface Schedule {
+  name: string;
+  time_zone: string;
+  weekly: WeeklyRule[];
+  holidays: Holiday[];
+}
+
+export type ScheduleOutcome = "inside" | "outside" | "holiday";
+export type OverrideReset = "manual" | "next_change";
+
+export interface ScheduleOverride {
+  forced: ScheduleOutcome;
+  set_at: string;
+  reset: OverrideReset;
+}
+
+export interface ScheduleRecord extends Schedule {
+  id: string;
+  override: ScheduleOverride | null;
+  summary: string[];
+  updated_at: string;
+}
+
+export interface ScheduleStatus {
+  outcome: ScheduleOutcome;
+  explanation: string;
+  forced: boolean;
+  next_change: string | null;
+}
+
+export interface Toggle {
+  id: string;
+  name: string;
+  on: boolean;
+  changed_at: string;
+}
+
+export type QueueStrategy = "ring_all" | "linear" | "least_recent" | "fewest_calls";
+
+export interface QueueMember {
+  extension: string;
+  priority: number;
+  dynamic: boolean;
+}
+
+export interface QueueAnnouncements {
+  every_secs: number;
+  position: boolean;
+  prompt: string | null;
+}
+
+export interface QueueSettings {
+  name: string;
+  strategy: QueueStrategy;
+  max_wait_secs: number;
+  join_when_empty: boolean;
+  leave_when_empty: boolean;
+  hold_music: string | null;
+  announcements: QueueAnnouncements | null;
+  agent_ring_secs: number;
+  agent_retry_secs: number;
+  wrap_up_secs: number;
+  members: QueueMember[];
+}
+
+export interface QueueRecord extends QueueSettings {
+  id: string;
+  updated_at: string;
+}
+
+export type Severity = "warning" | "error";
+
+export interface Issue {
+  severity: Severity;
+  code: string;
+  node?: string;
+  port?: string;
+  message: string;
+}
+
+export interface Validation {
+  issues: Issue[];
+}
+
+export interface FlowSummary {
+  id: string;
+  name: string;
+  revision: number;
+  live_version: number | null;
+  latest_version: number | null;
+  numbers: string[];
+  draft_changed: boolean;
+  updated_at: string;
+}
+
+export interface FlowRecord extends FlowSummary {
+  draft: Flow;
+  validation: Validation;
+}
+
+export interface FlowVersion {
+  version: number;
+  published_at: string;
+  published_by: string | null;
+  numbers: string[];
+  live: boolean;
+}
+
+export type PublishOutcome =
+  | { result: "published"; version: number; validation: Validation }
+  | { result: "refused"; validation: Validation };
+
+export type MakeLiveOutcome =
+  | ({ result: "live" } & Omit<FlowRecord, "validation">)
+  | { result: "refused"; validation: Validation };
+
+export type PhoneState = "available" | "busy" | "unavailable";
+
+export interface Phone {
+  state: PhoneState;
+  answer_after_ms: number | null;
+}
+
+export interface KeyPress {
+  at_ms: number;
+  key: string;
+}
+
+export interface SimulateRequest {
+  flow: Flow;
+  local_time: string;
+  time_zone?: string;
+  caller_number: string;
+  caller_name?: string;
+  dialled_number?: string;
+  keys: KeyPress[];
+  phones: Record<string, Phone>;
+  caller_hangs_up_at_ms?: number | null;
+  queue_logins?: Record<string, string[]> | null;
+}
+
+export type Outcome =
+  | { outcome: "answered"; by: string }
+  | { outcome: "voicemail_left"; mailbox: string; duration_ms: number }
+  | { outcome: "hung_up"; node: string }
+  | { outcome: "caller_hung_up"; node?: string }
+  | { outcome: "flow_error"; node?: string; message: string };
+
+export type Step =
+  | { step: "entered"; block: string }
+  | { step: "left"; port: string; reason: string }
+  | { step: "note"; text: string }
+  | { step: "connected"; extension: string }
+  | { step: "finished"; outcome: Outcome };
+
+export type TraceEntry = { offset_ms: number; at: string; node?: string } & Step;
+
+export interface TimedCommand {
+  offset_ms: number;
+  command: string;
+  [field: string]: unknown;
+}
+
+export interface TimedQueueAction {
+  offset_ms: number;
+  queue: string;
+  action: string;
+  [field: string]: unknown;
+}
+
+export interface Simulation {
+  start: string;
+  time_zone: string;
+  dialled_number: string;
+  outcome: Outcome;
+  duration_ms: number;
+  path: string[];
+  trace: TraceEntry[];
+  commands: TimedCommand[];
+  queue_actions: TimedQueueAction[];
+  validation: Validation;
+}

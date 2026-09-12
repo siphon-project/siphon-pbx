@@ -85,15 +85,15 @@ pub async fn sign_in(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<SignIn>,
 ) -> ApiResult<impl IntoResponse> {
-    let session = sessions::sign_in(&state.database, &body.email, &body.password)
-        .await?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "sign_in",
-                "the e-mail address or the password is not right",
-            )
-        })?;
+    let attempt = sessions::sign_in(&state.database, &body.email, &body.password).await?;
+    state.metrics.sign_in(attempt.is_some());
+    let session = attempt.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "sign_in",
+            "the e-mail address or the password is not right",
+        )
+    })?;
     let me = me(&state, &session.token).await?;
     let cookie = start_cookie(&session.token, state.secure_cookies)?;
     Ok((with_cookie(cookie), Json(me)))

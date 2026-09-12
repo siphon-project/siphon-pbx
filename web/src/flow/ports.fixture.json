@@ -1,0 +1,196 @@
+[
+  {
+    "block": {
+      "numbers": [
+        "+15550100"
+      ],
+      "type": "inbound"
+    },
+    "ports": [
+      "next"
+    ]
+  },
+  {
+    "block": {
+      "schedule": "office",
+      "type": "time_schedule"
+    },
+    "ports": [
+      "inside",
+      "outside",
+      "holiday"
+    ]
+  },
+  {
+    "block": {
+      "toggle": "night",
+      "type": "override"
+    },
+    "ports": [
+      "normal",
+      "override"
+    ]
+  },
+  {
+    "block": {
+      "name": "language",
+      "type": "set_variable",
+      "value": {
+        "from": "static",
+        "value": "nl"
+      }
+    },
+    "ports": [
+      "next"
+    ]
+  },
+  {
+    "block": {
+      "cases": [
+        {
+          "matcher": {
+            "kind": "equals",
+            "value": "nl"
+          },
+          "port": "dutch"
+        },
+        {
+          "matcher": {
+            "kind": "starts_with",
+            "prefix": "+32"
+          },
+          "port": "belgian"
+        }
+      ],
+      "name": "language",
+      "type": "match_variable"
+    },
+    "ports": [
+      "dutch",
+      "belgian",
+      "no_match"
+    ]
+  },
+  {
+    "block": {
+      "cases": [],
+      "name": "caller.number",
+      "type": "match_variable"
+    },
+    "ports": [
+      "no_match"
+    ]
+  },
+  {
+    "block": {
+      "extensions": [
+        "201",
+        "202"
+      ],
+      "threshold_percent": 50,
+      "type": "extension_status"
+    },
+    "ports": [
+      "all_available",
+      "some_available",
+      "none_available"
+    ]
+  },
+  {
+    "block": {
+      "prompt": "closed",
+      "type": "announcement"
+    },
+    "ports": [
+      "next"
+    ]
+  },
+  {
+    "block": {
+      "attempts": 3,
+      "digit_timeout_ms": 3000,
+      "invalid_prompt": null,
+      "options": [
+        {
+          "digits": "1",
+          "port": "sales"
+        },
+        {
+          "digits": "2",
+          "port": "support"
+        }
+      ],
+      "prompt": "menu",
+      "response_timeout_ms": 5000,
+      "type": "ivr_menu"
+    },
+    "ports": [
+      "sales",
+      "support",
+      "no_input",
+      "invalid"
+    ]
+  },
+  {
+    "block": {
+      "extension": "204",
+      "timeout_secs": 20,
+      "type": "ring_extension"
+    },
+    "ports": [
+      "no_answer",
+      "busy",
+      "unavailable"
+    ]
+  },
+  {
+    "block": {
+      "extensions": [
+        "201",
+        "202"
+      ],
+      "strategy": "sequential",
+      "timeout_secs": 15,
+      "type": "ring_group"
+    },
+    "ports": [
+      "no_answer",
+      "busy",
+      "unavailable"
+    ]
+  },
+  {
+    "block": {
+      "breakout_key": null,
+      "queue": "sales",
+      "type": "queue"
+    },
+    "ports": [
+      "failover"
+    ]
+  },
+  {
+    "block": {
+      "breakout_key": "0",
+      "queue": "sales",
+      "type": "queue"
+    },
+    "ports": [
+      "failover",
+      "breakout"
+    ]
+  },
+  {
+    "block": {
+      "mailbox": "general",
+      "type": "voicemail"
+    },
+    "ports": []
+  },
+  {
+    "block": {
+      "type": "hang_up"
+    },
+    "ports": []
+  }
+]

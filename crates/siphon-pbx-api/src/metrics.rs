@@ -1,0 +1,336 @@
+//! Prometheus metrics, on a listener of their own.
+//!
+//! Kept on a separate address from the API so the numbers are not on the public side of the system:
+//! the compose stack gives Prometheus a network path to it and publishes nothing to the host. The
+//! text format is small and stable enough to write by hand, so this adds no dependency.
+//!
+//! Counters come from the HTTP layer as requests are served; gauges are read from the database when
+//! a scrape asks, which is a handful of counts.
+
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use siphon_pbx_core::{counts, instances};
+
+use crate::AppState;
+
+/// What the process has done since it started.
+#[derive(Debug, Default)]
+pub struct Metrics {
+    requests_total: AtomicU64,
+    responses_2xx: AtomicU64,
+    responses_3xx: AtomicU64,
+    responses_4xx: AtomicU64,
+    responses_5xx: AtomicU64,
+    request_micros: AtomicU64,
+    sign_ins_total: AtomicU64,
+    sign_ins_refused: AtomicU64,
+    flows_published: AtomicU64,
+    simulations_total: AtomicU64,
+}
+
+impl Metrics {
+    fn record(&self, status: StatusCode, elapsed_micros: u64) {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.request_micros
+            .fetch_add(elapsed_micros, Ordering::Relaxed);
+        let bucket = match status.as_u16() {
+            200..=299 => &self.responses_2xx,
+            300..=399 => &self.responses_3xx,
+            400..=499 => &self.responses_4xx,
+            _ => &self.responses_5xx,
+        };
+        bucket.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A sign-in was attempted; `accepted` says whether it worked.
+    pub fn sign_in(&self, accepted: bool) {
+        self.sign_ins_total.fetch_add(1, Ordering::Relaxed);
+        if !accepted {
+            self.sign_ins_refused.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A flow version was published.
+    pub fn flow_published(&self) {
+        self.flows_published.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A call was simulated.
+    pub fn simulated(&self) {
+        self.simulations_total.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn metric(out: &mut String, name: &str, kind: &str, help: &str, value: impl std::fmt::Display) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {value}");
+}
+
+/// Everything this process can say about itself, in the Prometheus text format.
+pub async fn render(state: &AppState) -> String {
+    let metrics = &state.metrics;
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "# HELP siphon_pbx_build_info The running release.");
+    let _ = writeln!(out, "# TYPE siphon_pbx_build_info gauge");
+    let _ = writeln!(
+        out,
+        "siphon_pbx_build_info{{release=\"{}\"}} 1",
+        state.release
+    );
+
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    metric(
+        &mut out,
+        "siphon_pbx_http_requests_total",
+        "counter",
+        "HTTP requests served.",
+        load(&metrics.requests_total),
+    );
+    for (class, counter) in [
+        ("2xx", &metrics.responses_2xx),
+        ("3xx", &metrics.responses_3xx),
+        ("4xx", &metrics.responses_4xx),
+        ("5xx", &metrics.responses_5xx),
+    ] {
+        if class == "2xx" {
+            let _ = writeln!(
+                out,
+                "# HELP siphon_pbx_http_responses_total HTTP responses by status class."
+            );
+            let _ = writeln!(out, "# TYPE siphon_pbx_http_responses_total counter");
+        }
+        let _ = writeln!(
+            out,
+            "siphon_pbx_http_responses_total{{class=\"{class}\"}} {}",
+            load(counter)
+        );
+    }
+    metric(
+        &mut out,
+        "siphon_pbx_http_request_seconds_total",
+        "counter",
+        "Time spent serving HTTP requests.",
+        format!("{:.6}", load(&metrics.request_micros) as f64 / 1_000_000.0),
+    );
+    metric(
+        &mut out,
+        "siphon_pbx_sign_ins_total",
+        "counter",
+        "Sign-in attempts.",
+        load(&metrics.sign_ins_total),
+    );
+    metric(
+        &mut out,
+        "siphon_pbx_sign_ins_refused_total",
+        "counter",
+        "Sign-in attempts refused.",
+        load(&metrics.sign_ins_refused),
+    );
+    metric(
+        &mut out,
+        "siphon_pbx_flow_versions_published_total",
+        "counter",
+        "Flow versions published.",
+        load(&metrics.flows_published),
+    );
+    metric(
+        &mut out,
+        "siphon_pbx_simulations_total",
+        "counter",
+        "Calls run through the simulator.",
+        load(&metrics.simulations_total),
+    );
+
+    match counts::system(&state.database).await {
+        Ok(counts) => {
+            metric(
+                &mut out,
+                "siphon_pbx_database_up",
+                "gauge",
+                "Whether the database answered the last scrape.",
+                1,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_extensions",
+                "gauge",
+                "Configured extensions.",
+                counts.extensions,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_flows",
+                "gauge",
+                "Configured flows.",
+                counts.flows,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_flows_live",
+                "gauge",
+                "Flows with a live version.",
+                counts.flows_live,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_flow_numbers",
+                "gauge",
+                "Numbers that lead to a flow.",
+                counts.flow_numbers,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_queues",
+                "gauge",
+                "Configured queues.",
+                counts.queues,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_prompts",
+                "gauge",
+                "Prompts in the announcement library.",
+                counts.prompts,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_schedules",
+                "gauge",
+                "Configured schedules.",
+                counts.schedules,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_mailboxes",
+                "gauge",
+                "Configured mailboxes.",
+                counts.mailboxes,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_sessions_active",
+                "gauge",
+                "Sign-ins that have not expired.",
+                counts.sessions,
+            );
+            metric(
+                &mut out,
+                "siphon_pbx_schema_version",
+                "gauge",
+                "The database schema this release is at.",
+                counts.schema_version,
+            );
+        }
+        Err(error) => {
+            tracing::warn!(%error, "metrics could not read the database");
+            metric(
+                &mut out,
+                "siphon_pbx_database_up",
+                "gauge",
+                "Whether the database answered the last scrape.",
+                0,
+            );
+        }
+    }
+
+    match instances::running(&state.database).await {
+        Ok(running) => {
+            metric(
+                &mut out,
+                "siphon_pbx_instances_running",
+                "gauge",
+                "siphon-pbx processes running against this database. More than one during a rolling upgrade.",
+                running.len(),
+            );
+        }
+        Err(error) => tracing::warn!(%error, "metrics could not read the instance registry"),
+    }
+
+    // Live call metrics (calls in progress, calls per hour, queue waits) arrive with the live call
+    // path; siphon-sip and siphon-rtp already export their own, which the stack scrapes.
+    out
+}
+
+async fn serve(State(state): State<AppState>) -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        render(&state).await,
+    )
+        .into_response()
+}
+
+async fn healthy() -> &'static str {
+    "ok\n"
+}
+
+/// The metrics listener: `/metrics` for Prometheus and `/healthz` for a container check.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/metrics", get(serve))
+        .route("/healthz", get(healthy))
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .with_state(state)
+}
+
+/// Count every request served by the API.
+pub(crate) async fn count_request(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let started = Instant::now();
+    let response = next.run(request).await;
+    let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    state.metrics.record(response.status(), micros);
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counters_land_in_the_right_bucket() {
+        let metrics = Metrics::default();
+        metrics.record(StatusCode::OK, 1_500);
+        metrics.record(StatusCode::NOT_FOUND, 500);
+        metrics.record(StatusCode::INTERNAL_SERVER_ERROR, 2_000);
+        metrics.sign_in(true);
+        metrics.sign_in(false);
+        assert_eq!(metrics.requests_total.load(Ordering::Relaxed), 3);
+        assert_eq!(metrics.responses_2xx.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.responses_4xx.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.responses_5xx.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.request_micros.load(Ordering::Relaxed), 4_000);
+        assert_eq!(metrics.sign_ins_total.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.sign_ins_refused.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_metric_is_rendered_with_its_help_and_type() {
+        let mut out = String::new();
+        metric(
+            &mut out,
+            "siphon_pbx_flows",
+            "gauge",
+            "Configured flows.",
+            3,
+        );
+        assert_eq!(
+            out,
+            "# HELP siphon_pbx_flows Configured flows.\n# TYPE siphon_pbx_flows gauge\nsiphon_pbx_flows 3\n"
+        );
+    }
+}

@@ -1,0 +1,73 @@
+//! The editor draws a block's ports itself, while it is being edited, so the web UI carries its own
+//! copy of the port rules (web/src/flow/model.ts). This test pins both sides to one fixture:
+//! it checks that `web/src/flow/ports.fixture.json` is exactly what the Rust model says, and the
+//! web UI's tests check its copy against the same file. Change a port rule and this fails until the
+//! fixture is regenerated with SIPHON_PBX_WRITE_FIXTURES=1, which then fails the web tests until
+//! model.ts agrees.
+
+// Test code unwraps: a failure here is the test failing, which is what should happen.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+use siphon_pbx_flow::model::Block;
+
+fn samples() -> Vec<Value> {
+    vec![
+        json!({ "type": "inbound", "numbers": ["+15550100"] }),
+        json!({ "type": "time_schedule", "schedule": "office" }),
+        json!({ "type": "override", "toggle": "night" }),
+        json!({ "type": "set_variable", "name": "language", "value": { "from": "static", "value": "nl" } }),
+        json!({ "type": "match_variable", "name": "language", "cases": [
+            { "port": "dutch", "matcher": { "kind": "equals", "value": "nl" } },
+            { "port": "belgian", "matcher": { "kind": "starts_with", "prefix": "+32" } }
+        ] }),
+        json!({ "type": "match_variable", "name": "caller.number", "cases": [] }),
+        json!({ "type": "extension_status", "extensions": ["201", "202"], "threshold_percent": 50 }),
+        json!({ "type": "announcement", "prompt": "closed" }),
+        json!({ "type": "ivr_menu", "prompt": "menu", "attempts": 3, "response_timeout_ms": 5000,
+                "digit_timeout_ms": 3000, "invalid_prompt": null,
+                "options": [ { "port": "sales", "digits": "1" }, { "port": "support", "digits": "2" } ] }),
+        json!({ "type": "ring_extension", "extension": "204", "timeout_secs": 20 }),
+        json!({ "type": "ring_group", "extensions": ["201", "202"], "strategy": "sequential", "timeout_secs": 15 }),
+        json!({ "type": "queue", "queue": "sales", "breakout_key": null }),
+        json!({ "type": "queue", "queue": "sales", "breakout_key": "0" }),
+        json!({ "type": "voicemail", "mailbox": "general" }),
+        json!({ "type": "hang_up" }),
+    ]
+}
+
+fn fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/src/flow/ports.fixture.json")
+}
+
+#[test]
+fn the_web_editors_port_fixture_matches_the_model() {
+    let entries: Vec<Value> = samples()
+        .into_iter()
+        .map(|sample| {
+            let block: Block = serde_json::from_value(sample).expect("sample block");
+            let ports: Vec<String> = block
+                .ports()
+                .iter()
+                .map(|port| port.as_str().to_owned())
+                .collect();
+            json!({ "block": serde_json::to_value(&block).expect("serialize"), "ports": ports })
+        })
+        .collect();
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Array(entries)).expect("json")
+    );
+    let path = fixture_path();
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "{} is out of date; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1 cargo test -p siphon-pbx-flow --test editor_contract",
+        path.display()
+    );
+}

@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use siphon_pbx_api::{AppState, SetupGate};
+use siphon_pbx_api::{AppState, Metrics, SetupGate};
 use siphon_pbx_core::config::Config;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
@@ -162,6 +162,11 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         setup: Arc::new(setup_gate),
         secure_cookies: config.secure_cookies(),
         release: RELEASE,
+        metrics: Arc::new(Metrics::default()),
+    };
+    let metrics = match config.metrics_listen {
+        Some(address) => Some(serve_metrics(address, state.clone()).await?),
+        None => None,
     };
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
@@ -172,12 +177,31 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         .await
         .map_err(|error| format!("the HTTP server failed: {error}"));
 
+    if let Some(metrics) = metrics {
+        metrics.abort();
+    }
     heartbeat.abort();
     if let Err(error) = instances::deregister(&database, &registration).await {
         tracing::warn!(%error, "could not remove this instance from the registry");
     }
     tracing::info!("siphon-pbx stopped");
     served
+}
+
+/// Serve Prometheus metrics and the health check on their own address.
+async fn serve_metrics(
+    address: std::net::SocketAddr,
+    state: AppState,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| format!("cannot listen for metrics on {address}: {error}"))?;
+    tracing::info!("metrics on {address}/metrics");
+    Ok(tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, siphon_pbx_api::metrics_router(state)).await {
+            tracing::error!(%error, "the metrics server failed");
+        }
+    }))
 }
 
 /// Apply migrations. When an older release still running next to this one would break under a

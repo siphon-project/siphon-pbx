@@ -1,0 +1,88 @@
+// Everything a flow can name, loaded once and refreshed after each change, so every page and the
+// flow editor show the same names.
+
+import { useEffect, useSyncExternalStore } from "react";
+import { api } from "./api/client";
+import type { Extension, Mailbox, Prompt, QueueRecord, ScheduleRecord, Toggle } from "./api/types";
+import { toastError } from "./components/Toasts";
+
+export interface Directory {
+  loaded: boolean;
+  extensions: Extension[];
+  prompts: Prompt[];
+  mailboxes: Mailbox[];
+  schedules: ScheduleRecord[];
+  toggles: Toggle[];
+  queues: QueueRecord[];
+}
+
+type Part = Exclude<keyof Directory, "loaded">;
+
+let state: Directory = {
+  loaded: false,
+  extensions: [],
+  prompts: [],
+  mailboxes: [],
+  schedules: [],
+  toggles: [],
+  queues: [],
+};
+const listeners = new Set<() => void>();
+let loading: Promise<void> | null = null;
+
+function set(update: Partial<Directory>): void {
+  state = { ...state, ...update };
+  for (const listener of listeners) listener();
+}
+
+const loaders: Record<Part, () => Promise<Directory[Part]>> = {
+  extensions: api.extensions.list,
+  prompts: api.prompts.list,
+  mailboxes: api.mailboxes.list,
+  schedules: api.schedules.list,
+  toggles: api.toggles.list,
+  queues: api.queues.list,
+};
+
+/** Reload some parts of the directory, or all of it. */
+export async function refresh(...parts: Part[]): Promise<void> {
+  const wanted = parts.length ? parts : (Object.keys(loaders) as Part[]);
+  try {
+    const values = await Promise.all(wanted.map((part) => loaders[part]()));
+    const update: Partial<Directory> = { loaded: true };
+    wanted.forEach((part, index) => {
+      (update as Record<Part, unknown>)[part] = values[index];
+    });
+    set(update);
+  } catch (error) {
+    toastError(error);
+  }
+}
+
+/** Forget everything, on sign-out. */
+export function clearDirectory(): void {
+  loading = null;
+  set({ loaded: false, extensions: [], prompts: [], mailboxes: [], schedules: [], toggles: [], queues: [] });
+}
+
+export function useDirectory(): Directory {
+  const current = useSyncExternalStore(
+    (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    () => state,
+  );
+  useEffect(() => {
+    if (!state.loaded && !loading) {
+      loading = refresh().finally(() => {
+        loading = null;
+      });
+    }
+  }, []);
+  return current;
+}
+
+export function extensionName(directory: Directory, number: string): string | undefined {
+  return directory.extensions.find((extension) => extension.number === number)?.name;
+}
