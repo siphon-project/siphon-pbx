@@ -115,6 +115,10 @@ pub enum Event {
     CallerHungUp,
     /// The extension the caller was connected to hung up.
     CalleeHungUp,
+    /// The backend could not carry out a command this call issued: a verb the signalling side does
+    /// not offer, or a media action it refused. The flow cannot continue as drawn, so the call ends
+    /// as a flow error at the block it was in, with the reason in the trace.
+    CommandFailed { reason: String },
 }
 
 /// How the call ended, as far as the flow is concerned.
@@ -297,6 +301,7 @@ impl CallExecutor {
         self.instant_steps = 0;
         match event {
             Event::CallerHungUp => self.caller_hung_up(now, &mut commands),
+            Event::CommandFailed { reason } => self.command_failed(reason, now, &mut commands),
             Event::CalleeHungUp => {
                 if matches!(self.phase, Phase::Connected) {
                     self.close(now);
@@ -1085,6 +1090,42 @@ impl CallExecutor {
             Phase::Finished => return,
         };
         self.finish(outcome, now);
+    }
+
+    /// The backend could not carry out a command. Undo what the waiting block had started, then end
+    /// the call as a flow error at that block. A connected call is past the flow: it is hung up and
+    /// keeps its answered outcome, with the failure noted in the trace.
+    fn command_failed(&mut self, reason: String, now: Timestamp, out: &mut Vec<Command>) {
+        let message = format!("this step could not be carried out: {reason}");
+        let phase = std::mem::replace(&mut self.phase, Phase::Finished);
+        let node = match phase {
+            Phase::Connected => {
+                self.record(now, None, Step::Note { text: message });
+                out.push(Command::Hangup {
+                    cause: HangupCause::FlowError,
+                });
+                self.close(now);
+                return;
+            }
+            Phase::Announcement { node } | Phase::Voicemail(VoicemailState { node, .. }) => node,
+            Phase::Menu(state) => {
+                if let Some(timer) = state.timer {
+                    out.push(Command::CancelTimer { timer });
+                }
+                state.node
+            }
+            Phase::Ringing(state) => {
+                out.push(Command::CancelRing);
+                out.push(Command::CancelTimer { timer: state.timer });
+                state.node
+            }
+            Phase::Queued { node, .. } => {
+                out.push(Command::LeaveQueue);
+                node
+            }
+            Phase::Finished => return,
+        };
+        self.fail(Some(node), message, now, out);
     }
 
     /// A connected call ended; the outcome (answered) stays as it is.

@@ -1,7 +1,8 @@
 //! Every block, out of every one of its ports, driven through the simulator.
 //!
 //! These are the simulator halves of the flow test cases; each gains a SIPp twin once the live
-//! backend exists.
+//! backend exists. The last section drives the executor directly, for what only a live backend can
+//! cause: a command it could not carry out.
 
 // This whole crate is test code. The workspace denies unwrap/expect in production code and clippy.toml
 // allows them in `#[test]` functions, but that allowance does not reach the fixture helpers beside
@@ -13,7 +14,9 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
-use siphon_pbx_flow::executor::{Command, Outcome, Step};
+use siphon_pbx_flow::executor::{
+    CallExecutor, CallInfo, Command, Event, HangupCause, Outcome, Step,
+};
 use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
 };
@@ -1515,4 +1518,283 @@ fn sheet_example_with_queue_nobody_free_fails_over_to_reception() {
         }
     );
     assert_eq!(elapsed_ms(&simulation, &scenario), 4_800 + 60_000 + 3_500);
+}
+
+// ── a step the backend cannot carry out ─────────────────────────────────────────────────────────────
+//
+// The live backend can be unable to do what a command asks: a verb the signalling side does not have
+// yet, or a media action it refuses. The simulator never fails a command, so these drive the executor
+// directly.
+
+const REFUSAL: &str = "not available on this system";
+
+fn start_call(flow: Arc<Flow>) -> (CallExecutor, Vec<Command>) {
+    CallExecutor::start(
+        flow,
+        CallInfo {
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            dialled_number: "+15550100".to_owned(),
+        },
+        at(WEDNESDAY_1728),
+        &directory(),
+    )
+}
+
+fn feed(executor: &mut CallExecutor, event: Event) -> Vec<Command> {
+    executor.handle(at(WEDNESDAY_1728), event, &directory())
+}
+
+fn fail_command(executor: &mut CallExecutor) -> Vec<Command> {
+    feed(
+        executor,
+        Event::CommandFailed {
+            reason: REFUSAL.to_owned(),
+        },
+    )
+}
+
+fn single_block_flow(id: &str, block: Block) -> Arc<Flow> {
+    Build::new()
+        .node(id, block)
+        .wire("in", port::NEXT, id)
+        .finish()
+}
+
+fn announcement_block(prompt: &str) -> Block {
+    Block::Announcement(Announcement {
+        prompt: PromptId::from(prompt),
+    })
+}
+
+fn failed_at(executor: &CallExecutor, id: &str) -> bool {
+    matches!(
+        executor.outcome(),
+        Some(Outcome::FlowError { node: Some(node), message })
+            if *node == NodeId::from(id)
+                && message == &format!("this step could not be carried out: {REFUSAL}")
+    )
+}
+
+#[test]
+fn a_failed_answer_before_an_announcement_ends_as_a_flow_error_at_that_block() {
+    let (mut executor, commands) =
+        start_call(single_block_flow("welcome", announcement_block("closed")));
+    assert_eq!(
+        commands,
+        vec![
+            Command::Answer,
+            Command::Play {
+                prompt: PromptId::from("closed")
+            }
+        ]
+    );
+    let commands = fail_command(&mut executor);
+    assert_eq!(
+        commands,
+        vec![Command::Hangup {
+            cause: HangupCause::FlowError
+        }]
+    );
+    assert!(executor.is_finished());
+    assert!(failed_at(&executor, "welcome"), "{:?}", executor.outcome());
+}
+
+#[test]
+fn a_failed_ring_cancels_the_ring_and_its_timer_then_hangs_up() {
+    let (mut executor, commands) = start_call(single_block_flow("desk", ring_block("201", 20)));
+    let timer = match commands.as_slice() {
+        [Command::Ring { .. }, Command::StartTimer { timer, .. }] => *timer,
+        other => panic!("expected a ring and its timer, got {other:?}"),
+    };
+    let commands = fail_command(&mut executor);
+    assert_eq!(
+        commands,
+        vec![
+            Command::CancelRing,
+            Command::CancelTimer { timer },
+            Command::Hangup {
+                cause: HangupCause::FlowError
+            }
+        ]
+    );
+    assert!(failed_at(&executor, "desk"), "{:?}", executor.outcome());
+}
+
+#[test]
+fn a_failed_command_in_a_waiting_menu_cancels_the_menu_timer() {
+    let (mut executor, _) = start_call(single_block_flow(
+        "menu",
+        menu_block(&[("sales", "1")], 3, false),
+    ));
+    let commands = feed(&mut executor, Event::PlaybackFinished);
+    let timer = match commands.as_slice() {
+        [Command::StartTimer { timer, .. }] => *timer,
+        other => panic!("expected the menu's response timer, got {other:?}"),
+    };
+    let commands = fail_command(&mut executor);
+    assert_eq!(
+        commands,
+        vec![
+            Command::CancelTimer { timer },
+            Command::Hangup {
+                cause: HangupCause::FlowError
+            }
+        ]
+    );
+    assert!(failed_at(&executor, "menu"), "{:?}", executor.outcome());
+}
+
+#[test]
+fn a_failed_command_while_queued_leaves_the_queue() {
+    let (mut executor, commands) = start_call(single_block_flow(
+        "queue",
+        Block::Queue(QueueBlock {
+            queue: QueueId::from("sales_q"),
+            breakout_key: None,
+        }),
+    ));
+    assert_eq!(
+        commands,
+        vec![
+            Command::Answer,
+            Command::JoinQueue {
+                queue: QueueId::from("sales_q")
+            }
+        ]
+    );
+    let commands = fail_command(&mut executor);
+    assert_eq!(
+        commands,
+        vec![
+            Command::LeaveQueue,
+            Command::Hangup {
+                cause: HangupCause::FlowError
+            }
+        ]
+    );
+    assert!(failed_at(&executor, "queue"), "{:?}", executor.outcome());
+}
+
+#[test]
+fn a_failed_command_during_a_voicemail_recording_is_a_flow_error_not_a_message() {
+    let (mut executor, _) = start_call(single_block_flow("vm", voicemail_block("general")));
+    feed(&mut executor, Event::PlaybackFinished);
+    let commands = feed(&mut executor, Event::PlaybackFinished);
+    assert!(
+        matches!(commands.as_slice(), [Command::Record { .. }]),
+        "expected the recording to start, got {commands:?}"
+    );
+    let commands = fail_command(&mut executor);
+    assert_eq!(
+        commands,
+        vec![Command::Hangup {
+            cause: HangupCause::FlowError
+        }]
+    );
+    assert!(failed_at(&executor, "vm"), "{:?}", executor.outcome());
+}
+
+#[test]
+fn a_failed_command_while_connected_hangs_up_and_keeps_the_answered_outcome() {
+    let (mut executor, _) = start_call(single_block_flow("desk", ring_block("201", 20)));
+    let commands = feed(
+        &mut executor,
+        Event::RingAnswered {
+            by: ExtensionId::from("201"),
+        },
+    );
+    assert!(
+        matches!(commands.as_slice(), [Command::CancelTimer { .. }]),
+        "{commands:?}"
+    );
+    let commands = fail_command(&mut executor);
+    assert_eq!(
+        commands,
+        vec![Command::Hangup {
+            cause: HangupCause::FlowError
+        }]
+    );
+    assert!(executor.is_finished());
+    assert_eq!(
+        executor.outcome(),
+        Some(&Outcome::Answered {
+            by: ExtensionId::from("201")
+        })
+    );
+    assert!(
+        executor
+            .trace()
+            .iter()
+            .any(|entry| matches!(&entry.step, Step::Note { text } if text.contains(REFUSAL))),
+        "the failure must be in the trace: {:#?}",
+        executor.trace()
+    );
+}
+
+#[test]
+fn a_failed_command_after_the_call_finished_is_ignored() {
+    let (mut executor, _) = start_call(schedule_flow());
+    assert!(executor.is_finished());
+    let before = executor.trace().len();
+    let commands = fail_command(&mut executor);
+    assert!(commands.is_empty(), "{commands:?}");
+    assert_eq!(executor.trace().len(), before);
+    assert!(matches!(executor.outcome(), Some(Outcome::HungUp { .. })));
+}
+
+#[test]
+fn every_waiting_block_resolves_a_failed_command_with_exactly_one_flow_error_hangup() {
+    let blocks = vec![
+        ("announcement", announcement_block("closed")),
+        ("menu", menu_block(&[("sales", "1")], 3, true)),
+        ("ring", ring_block("201", 20)),
+        (
+            "group",
+            group_block(&["201", "202"], RingStrategy::Sequential, 15),
+        ),
+        (
+            "queue",
+            Block::Queue(QueueBlock {
+                queue: QueueId::from("sales_q"),
+                breakout_key: Some('*'),
+            }),
+        ),
+        ("voicemail", voicemail_block("bare")),
+    ];
+    for (id, block) in blocks {
+        let (mut executor, _) = start_call(single_block_flow(id, block));
+        assert!(!executor.is_finished(), "{id} should be waiting");
+        let commands = fail_command(&mut executor);
+        let hangups = commands
+            .iter()
+            .filter(|command| matches!(command, Command::Hangup { .. }))
+            .count();
+        assert_eq!(hangups, 1, "{id}: {commands:?}");
+        assert_eq!(
+            commands.last(),
+            Some(&Command::Hangup {
+                cause: HangupCause::FlowError
+            }),
+            "{id}"
+        );
+        assert!(executor.is_finished(), "{id}");
+        assert!(failed_at(&executor, id), "{id}: {:?}", executor.outcome());
+        assert!(
+            feed(&mut executor, Event::CallerHungUp).is_empty(),
+            "{id}: a finished call ignores later events"
+        );
+    }
+}
+
+#[test]
+fn a_failed_command_serialises_with_its_reason() {
+    let json = serde_json::to_value(Event::CommandFailed {
+        reason: "no such verb".to_owned(),
+    })
+    .expect("serialise");
+    assert_eq!(
+        json,
+        serde_json::json!({ "event": "command_failed", "reason": "no such verb" })
+    );
 }
