@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# The telephony stack end to end, on siphon-sip 1.8.7 and siphon-rtp 0.6.0, with nothing mocked.
+#
+# Brings up docker-compose.yml with docker-compose.telephony.yml under a project name of its own, sets
+# siphon-pbx up through its API, publishes two flows and places calls with SIPp from inside
+# siphon-sip's network namespace. It asserts what siphon-sip 1.8.7 can carry:
+#
+#   a number no flow owns            404
+#   a flow that hangs up             480, kept in the call history with its path, its SIP captured
+#   a flow that rings an extension   500, kept as a flow error naming what siphon-sip cannot do yet
+#   siphon-pbx restarted             it reconnects, and calls reach the flows again
+#
+# The 500 is a gap assertion, not the ring block's validation: it becomes a ringing phone once
+# siphon-sip can ring one while the caller stays unanswered.
+#
+# Not covered, because siphon-sip 1.8.7 cannot do it: a call arriving while siphon-pbx is away.
+# siphon-sip means to answer it 503, but the response never leaves, its script executor stalls, and
+# siphon-sip stops itself 30 seconds later. That case joins this test when siphon-sip answers it.
+#
+# Needs Docker with Compose 2.24 or newer, curl and jq. Everything the stack publishes goes to free
+# ports on loopback, so it runs next to anything else on the machine. KEEP=1 leaves the stack running
+# afterwards.
+
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+deploy="$(dirname "$here")"
+project=siphon-pbx-e2e
+sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
+run="$(date +%s)"
+
+# Every call comes from inside the stack, so siphon-sip advertises loopback.
+export SIPHON_PBX_SIP_ADDRESS=127.0.0.1
+# The compose files publish "<port>:<container port>"; "127.0.0.1:" as the port makes that
+# "127.0.0.1::<container port>", a free port on loopback that Docker picks.
+export SIPHON_PBX_PORT=127.0.0.1:
+export SIPHON_PBX_SIP_PORT=127.0.0.1:
+export SIPHON_PBX_HEP_PORT=127.0.0.1:
+export PROMETHEUS_PORT=127.0.0.1:
+api=""
+
+work="$(mktemp -d)"
+mkdir "$work/scenarios"
+cookies="$work/cookies"
+
+compose() {
+  docker compose --project-name "$project" \
+    -f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml" "$@"
+}
+
+step() { printf '== %s\n' "$*"; }
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+finish() {
+  local status=$?
+  if [ "$status" -ne 0 ]; then
+    compose logs --no-color >"$work/stack.log" 2>&1 || true
+    printf 'logs of the stack and of each SIPp run are in %s\n' "$work" >&2
+  fi
+  if [ "${KEEP:-0}" != 1 ]; then
+    compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+  fi
+  if [ "$status" -eq 0 ]; then
+    rm -rf "$work"
+  fi
+  exit "$status"
+}
+trap finish EXIT
+
+# api_call <method> <path> [json body]
+api_call() {
+  local method="$1" path="$2" body="${3:-}"
+  local arguments=(--silent --show-error --fail-with-body --cookie "$cookies" --cookie-jar "$cookies"
+    --request "$method" --header "x-requested-with: siphon-pbx")
+  if [ -n "$body" ]; then
+    arguments+=(--header "content-type: application/json" --data "$body")
+  fi
+  curl "${arguments[@]}" "$api$path"
+}
+
+uri_encoded() { jq -rn --arg value "$1" '$value | @uri'; }
+
+# publish_flow <flow document>: creates, saves and publishes a flow; prints its id.
+publish_flow() {
+  local document="$1" name id
+  name="$(jq -r .name <<<"$document")"
+  id="$(api_call POST /flows "$(jq -cn --arg name "$name" '{name: $name}')" | jq -r .id)"
+  api_call PUT "/flows/$id/draft" "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')" |
+    jq -e '.validation.issues == []' >/dev/null || fail "the flow \"$name\" does not validate"
+  api_call POST "/flows/$id/publish" '{"revision": 2}' |
+    jq -e '.result == "published"' >/dev/null || fail "the flow \"$name\" was not published"
+  printf '%s' "$id"
+}
+
+wait_until_connected() {
+  for _ in $(seq 90); do
+    if api_call GET /system 2>/dev/null | jq -e '.live_calls.connected' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  fail "siphon-pbx did not connect to siphon-sip's control plane"
+}
+
+# place_call <dialled number> <expected final status> <call id>
+place_call() {
+  local number="$1" status="$2" call_id="$3"
+  local scenario="invite_$status.xml" log="$work/sipp-$call_id.log"
+  sed "s/EXPECTED_STATUS/$status/" "$here/invite_final_uac.xml" >"$work/scenarios/$scenario"
+  if ! docker run --rm --network "container:$(compose ps --quiet siphon-sip)" \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$scenario" -i 127.0.0.1 -p 5070 -s "$number" -cid_str "$call_id" \
+    -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$log" 2>&1; then
+    tail -n 40 "$log" >&2
+    fail "the call to $number did not end in $status"
+  fi
+}
+
+# call_record <call id>: prints what siphon-pbx kept of the call.
+call_record() {
+  local record
+  for _ in $(seq 20); do
+    record="$(api_call GET "/calls?call_id=$(uri_encoded "$1")" | jq -c '.[0] // empty')"
+    if [ -n "$record" ]; then
+      printf '%s' "$record"
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "siphon-pbx kept no record of the call $1"
+}
+
+# captured <call id> <jq condition over the SIP texts captured for the call>
+captured() {
+  for _ in $(seq 30); do
+    if api_call GET "/captures/call?id=$(uri_encoded "$1")" |
+      jq -e "[.packets[].text // empty] | $2" >/dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "the capture of $1 does not satisfy: $2"
+}
+
+step "starting the telephony stack"
+compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+compose up --detach --build --quiet-pull
+compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
+api="http://$(compose port siphon-sip 8080)/api/v1"
+
+step "setting siphon-pbx up through its API"
+code=""
+for _ in $(seq 60); do
+  code="$(compose logs --no-color siphon-pbx | grep -o 'setup?code=[0-9a-f]\{16\}' | tail -n 1 | cut -d= -f2)" || true
+  if [ -n "$code" ]; then
+    break
+  fi
+  sleep 1
+done
+[ -n "$code" ] || fail "siphon-pbx printed no setup link"
+api_call POST /setup "$(jq -cn --arg code "$code" '{code: $code, setup: {
+  organisation: {name: "Example Office", time_zone: "Europe/Amsterdam"},
+  administrator: {name: "Alex Morgan", email: "admin@example.com", password: "correct horse battery staple"},
+  extensions: {first: "201", count: 3, names: ["Alex Morgan", "Sam Carter", "Reception"]}}}')" >/dev/null
+
+step "publishing a flow that hangs up and a flow that rings an extension"
+hang_up_flow="$(publish_flow '{
+  "name": "Closed line",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550100"]}},
+    {"id": "bye", "position": {"x": 200, "y": 0}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [{"from": "inbound", "port": "next", "to": "bye"}]
+}')"
+ring_flow="$(publish_flow '{
+  "name": "Reception line",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550101"]}},
+    {"id": "reception", "position": {"x": 200, "y": 0}, "block": {"type": "ring_extension", "extension": "201", "timeout_secs": 20}},
+    {"id": "bye", "position": {"x": 400, "y": 0}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [
+    {"from": "inbound", "port": "next", "to": "reception"},
+    {"from": "reception", "port": "no_answer", "to": "bye"},
+    {"from": "reception", "port": "busy", "to": "bye"},
+    {"from": "reception", "port": "unavailable", "to": "bye"}
+  ]
+}')"
+wait_until_connected
+
+step "a number no flow owns: 404"
+place_call +15550199 404 "e2e-404-$run@example.invalid"
+
+step "a flow that hangs up: 480, kept with its path, its SIP captured"
+call_id="e2e-480-$run@example.invalid"
+place_call +15550100 480 "$call_id"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .flow_version == 1
+  and .outcome.outcome == "hung_up" and .outcome.node == "bye" and (.trace | length > 0)' \
+  <<<"$record" >/dev/null || fail "the 480 call was kept as $record"
+captured "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 480"))'
+
+step "a flow that rings an extension: 500, kept as a flow error naming what is missing"
+call_id="e2e-500-$run@example.invalid"
+place_call +15550101 500 "$call_id"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$ring_flow" '.final_code == 500 and .flow_id == $flow
+  and .outcome.outcome == "flow_error" and .outcome.node == "reception"
+  and (.outcome.message | contains("ring a phone"))' \
+  <<<"$record" >/dev/null || fail "the 500 call was kept as $record"
+
+step "siphon-pbx restarted: it reconnects, and calls reach the flows again"
+compose restart siphon-pbx >/dev/null
+wait_until_connected
+place_call +15550100 480 "e2e-480-again-$run@example.invalid"
+
+step "passed"

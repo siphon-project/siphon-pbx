@@ -1,8 +1,10 @@
 //! siphon-pbx.
 //!
 //! ```text
-//! siphon-pbx [--config <file>]     run the server (API and UI)
-//! siphon-pbx init-secrets <dir>    create the secrets a compose stack needs, if they are missing
+//! siphon-pbx [--config <file>]               run the server (API and UI)
+//! siphon-pbx init-secrets <dir>              create the secrets a compose stack needs, if missing
+//! siphon-pbx init-telephony <secrets> <dir>  write siphon-sip's configuration for the telephony stack
+//! siphon-pbx probe [--wait <secs>] <url>...  wait until every http URL answers 200
 //! siphon-pbx --version
 //! ```
 //!
@@ -12,7 +14,9 @@
 //! control plane is configured it also takes the calls siphon-sip hands over.
 
 mod capture;
+mod probe;
 mod secrets;
+mod telephony;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,18 +45,24 @@ const MIGRATION_RETRY: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "\
 usage:
-  siphon-pbx [--config <file>]     run the server
-  siphon-pbx init-secrets <dir>    create the compose stack's secrets in <dir> if they are missing
+  siphon-pbx [--config <file>]               run the server
+  siphon-pbx init-secrets <dir>              create the compose stack's secrets in <dir> if missing
+  siphon-pbx init-telephony <secrets> <dir>  write siphon-sip's siphon.yaml into <dir>
+  siphon-pbx probe [--wait <secs>] <url>...  wait until every http://<ip>:<port>/ URL answers 200
   siphon-pbx --version
 
 The configuration file is optional (YAML); SIPHON_PBX_CONFIG names one too. Environment variables
 override it: SIPHON_PBX_LISTEN, SIPHON_PBX_PUBLIC_URL, SIPHON_PBX_DATABASE_URL,
 SIPHON_PBX_DATABASE_PASSWORD_FILE, and for live calls SIPHON_PBX_CONTROL_URL,
-SIPHON_PBX_CONTROL_APP and SIPHON_PBX_CONTROL_TOKEN_FILE. Logging follows RUST_LOG (default: info).";
+SIPHON_PBX_CONTROL_APP and SIPHON_PBX_CONTROL_TOKEN_FILE. Logging follows RUST_LOG (default: info).
+init-telephony reads SIPHON_PBX_SIP_ADDRESS, the address phones and trunks reach this machine at.";
 
+#[derive(Debug)]
 enum Command {
     Serve { config: Option<PathBuf> },
     InitSecrets { directory: PathBuf },
+    InitTelephony { secrets: PathBuf, config: PathBuf },
+    Probe { wait: Duration, urls: Vec<String> },
     Version,
     Help,
 }
@@ -66,6 +76,29 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
         [command, directory] if command == "init-secrets" => Ok(Command::InitSecrets {
             directory: PathBuf::from(directory),
         }),
+        [command, secrets, config] if command == "init-telephony" => Ok(Command::InitTelephony {
+            secrets: PathBuf::from(secrets),
+            config: PathBuf::from(config),
+        }),
+        [command, rest @ ..] if command == "probe" => {
+            let (wait, urls) = match rest {
+                [flag, seconds, urls @ ..] if flag == "--wait" => (
+                    seconds
+                        .parse()
+                        .map(Duration::from_secs)
+                        .map_err(|_| format!("--wait takes whole seconds, not {seconds:?}"))?,
+                    urls,
+                ),
+                urls => (probe::DEFAULT_WAIT, urls),
+            };
+            if urls.is_empty() {
+                return Err("probe needs at least one URL".to_owned());
+            }
+            Ok(Command::Probe {
+                wait,
+                urls: urls.to_vec(),
+            })
+        }
         [flag] if flag == "--version" || flag == "-V" => Ok(Command::Version),
         [flag] if flag == "--help" || flag == "-h" => Ok(Command::Help),
         _ => Err(format!("unrecognised arguments: {}", arguments.join(" "))),
@@ -97,6 +130,36 @@ fn main() -> ExitCode {
                 }
                 ExitCode::SUCCESS
             }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::InitTelephony { secrets, config } => {
+            let address = std::env::var("SIPHON_PBX_SIP_ADDRESS").unwrap_or_default();
+            match telephony::init(&secrets, &config, &address) {
+                Ok(written) => {
+                    let path = config.join(telephony::CONFIG_FILE);
+                    match written {
+                        telephony::Written::Created => println!("created {}", path.display()),
+                        telephony::Written::Replaced => println!(
+                            "replaced {}; siphon-sip reads it when it next starts",
+                            path.display()
+                        ),
+                        telephony::Written::Unchanged => {
+                            println!("{} is up to date", path.display());
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Probe { wait, urls } => match probe::wait(&urls, wait) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
                 eprintln!("{message}");
                 ExitCode::FAILURE
@@ -357,10 +420,50 @@ mod tests {
             Ok(Command::InitSecrets { .. })
         ));
         assert!(matches!(
+            parse(&arguments(&["init-telephony", "/secrets", "/siphon-sip"])),
+            Ok(Command::InitTelephony { .. })
+        ));
+        assert!(parse(&arguments(&["init-telephony", "/secrets"])).is_err());
+        assert!(matches!(
             parse(&arguments(&["--version"])),
             Ok(Command::Version)
         ));
         assert!(parse(&arguments(&["--config"])).is_err());
         assert!(parse(&arguments(&["serve", "now"])).is_err());
+    }
+
+    #[test]
+    fn probe_takes_urls_and_an_optional_wait() {
+        match parse(&arguments(&["probe", "http://127.0.0.1:9091/readyz"])) {
+            Ok(Command::Probe { wait, urls }) => {
+                assert_eq!(wait, probe::DEFAULT_WAIT);
+                assert_eq!(urls, vec!["http://127.0.0.1:9091/readyz"]);
+            }
+            other => panic!("expected a probe, got {other:?}"),
+        }
+        match parse(&arguments(&[
+            "probe",
+            "--wait",
+            "90",
+            "http://127.0.0.1:9091/readyz",
+            "http://127.0.0.1:8888/metrics",
+        ])) {
+            Ok(Command::Probe { wait, urls }) => {
+                assert_eq!(wait, Duration::from_secs(90));
+                assert_eq!(urls.len(), 2);
+            }
+            other => panic!("expected a probe, got {other:?}"),
+        }
+        assert!(parse(&arguments(&["probe"])).is_err());
+        assert!(parse(&arguments(&["probe", "--wait", "90"])).is_err());
+        assert!(
+            parse(&arguments(&[
+                "probe",
+                "--wait",
+                "soon",
+                "http://127.0.0.1:1/"
+            ]))
+            .is_err()
+        );
     }
 }

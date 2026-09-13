@@ -27,6 +27,7 @@ pub mod references;
 pub mod schedules;
 pub mod sessions;
 pub mod setup;
+pub mod siphon_sip;
 #[cfg(feature = "postgres-tests")]
 pub mod testing;
 pub mod time;

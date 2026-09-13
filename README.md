@@ -39,8 +39,11 @@ simulator.
 
 **No call reaches a phone yet.** siphon-pbx's only interface to siphon-sip is the control plane, and the
 pieces a PBX needs there (taking calls and registrations with no script, ringing a phone while the
-caller stays unanswered and in the controller's hands) are still being added to siphon-sip. Nothing
-here pretends otherwise: the UI says so, and there is no routing script standing in for it.
+caller stays unanswered and in the controller's hands, media on a handed-over call) are still being
+added to siphon-sip. With siphon-sip 1.8.7 the telephony stack below runs the routing part of a call's
+flow and ends the call with the flow's answer; a step that needs audio or a ringing phone ends it with
+500 and a trace saying what was missing. Nothing here pretends otherwise, and the one routing script in
+that stack is a temporary handover that goes as soon as siphon-sip no longer needs one.
 
 ## Running it
 
@@ -63,8 +66,27 @@ cargo run --release -- --config siphon-pbx.yaml
 
 Configuration is a small YAML file, or environment variables on top of it: `SIPHON_PBX_LISTEN`,
 `SIPHON_PBX_PUBLIC_URL`, `SIPHON_PBX_DATABASE_URL`, `SIPHON_PBX_DATABASE_PASSWORD_FILE`,
-`SIPHON_PBX_METRICS_LISTEN`. Everything about the PBX itself lives in the database and is edited in
-the UI.
+`SIPHON_PBX_METRICS_LISTEN`, `SIPHON_PBX_HEP_LISTEN`, and for live calls `SIPHON_PBX_CONTROL_URL`,
+`SIPHON_PBX_CONTROL_APP` and `SIPHON_PBX_CONTROL_TOKEN_FILE`. Everything about the PBX itself lives in
+the database and is edited in the UI.
+
+### Taking calls
+
+`deploy/docker-compose.telephony.yml` adds siphon-sip 1.8.7 and siphon-rtp 0.6.0, both pinned by
+digest, on top of the stack above:
+
+```sh
+cd deploy
+export SIPHON_PBX_SIP_ADDRESS=192.0.2.10    # the address phones and trunks reach this machine at
+docker compose -f docker-compose.yml -f docker-compose.telephony.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.telephony.yml run --rm telephony-ready
+```
+
+siphon-sip takes SIP on port 5060 (`SIPHON_PBX_SIP_PORT` publishes another) and hands every call to
+siphon-pbx, which runs the live flow of the dialled number, the Request-URI's user part. siphon-pbx
+writes siphon-sip's configuration itself, so there is nothing to edit. What a call can do with 1.8.7
+is at the top of that file, and `deploy/e2e/telephony.sh` checks it against the running stack with
+SIPp.
 
 ### Capture
 
@@ -75,26 +97,26 @@ trip and an E-model score), and offers the whole call as a pcap. Packets are kep
 `SIPHON_PBX_CAPTURE_RETENTION_DAYS` days (30 by default) in a table partitioned by month, so
 retention costs a `DROP TABLE` rather than a delete.
 
-Point the senders at it:
+The telephony stack points siphon-sip and siphon-rtp at it already. Anywhere else, both take the
+collector as an IP address and a port, not a name:
 
 ```yaml
 # siphon-sip's siphon.yaml
-capture:
+tracing:
   hep:
-    address: "siphon-pbx:9060"
+    endpoint: "192.0.2.10:9060"
 ```
 
 ```sh
 # siphon-rtp
-siphon-rtp --hep-addr siphon-pbx:9060
+SIPHON_RTP_HEP_COLLECTOR=192.0.2.10:9060 siphon-rtp --control 127.0.0.1:8081
 ```
 
 ### Graphs
 
 The stack includes Prometheus, on <http://localhost:9090> by default. It scrapes siphon-pbx's
-`/metrics` (its own listener, reachable on the compose network and published nowhere), and
-`deploy/prometheus.yml` carries the jobs for siphon-sip and siphon-rtp, which export their own
-metrics, ready for when they join the stack.
+`/metrics` (its own listener, reachable on the compose network and published nowhere), and in the
+telephony stack siphon-sip's and siphon-rtp's too (`deploy/prometheus.telephony.yml`).
 
 ## Layout
 
@@ -103,9 +125,10 @@ metrics, ready for when they join the stack.
 | `crates/siphon-pbx-flow` | Call-flow model, validator, executor, queue engine and simulator. No I/O. |
 | `crates/siphon-pbx-core` | Configuration, Postgres storage, migrations, domain. |
 | `crates/siphon-pbx-api` | HTTP API, sessions, the embedded UI. |
-| `crates/siphon-pbx` | The binary: start-up, migrations, setup mode, serving. |
+| `crates/siphon-pbx-control` | Live calls: siphon-sip's control plane in, the flow executor behind it. |
+| `crates/siphon-pbx` | The binary: start-up, migrations, setup mode, serving, the stack's one-shot steps. |
 | `web/` | The UI: React, Vite, TypeScript, `@xyflow/react` for the canvas. |
-| `deploy/` | The compose stack. |
+| `deploy/` | The compose stack, the telephony stack on top of it, and its end-to-end test. |
 | `docs/architecture.md` | How the pieces fit and why. |
 
 ## Building and testing

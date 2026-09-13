@@ -1,6 +1,7 @@
 # What the stack graphs. siphon-pbx exports the size of the configuration and what its API is
 # doing; siphon-sip and siphon-rtp export the call and media side, which is where call volume,
-# registrations, media quality and memory live.
+# registrations, media quality and memory live. The telephony stack scrapes all three with
+# prometheus.telephony.yml instead of this file.
 #
 # siphon-pbx's metrics listener is on the compose network only: nothing publishes it to the host.
 
@@ -12,17 +13,3 @@ scrape_configs:
   - job_name: siphon-pbx
     static_configs:
       - targets: ["siphon-pbx:9109"]
-
-  # siphon-sip and siphon-rtp are not in this stack yet: siphon-pbx cannot place a call until the
-  # control-plane additions it needs land there (see docs/architecture.md). Both already export
-  # Prometheus metrics, so when they join the stack these two jobs are all it takes.
-  #
-  # siphon-sip: metrics.prometheus.listen: "0.0.0.0:9090" in its siphon.yaml.
-  # - job_name: siphon-sip
-  #   static_configs:
-  #     - targets: ["siphon-sip:9090"]
-  #
-  # siphon-rtp: started with --metrics-addr 0.0.0.0:9091.
-  # - job_name: siphon-rtp
-  #   static_configs:
-  #     - targets: ["siphon-rtp:9091"]

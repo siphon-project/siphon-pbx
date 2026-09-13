@@ -1,0 +1,331 @@
+//! siphon-sip's configuration, as siphon-pbx writes it.
+//!
+//! An operator never edits siphon-sip's YAML: siphon-pbx renders it. This is the pure part, a typed
+//! rendering of exactly the settings siphon-pbx controls, under the keys siphon-sip 1.8.7 reads.
+//! Everything else is left to siphon-sip's defaults.
+//!
+//! siphon-sip expands `${NAME}` anywhere in its configuration from its environment, with no way to
+//! escape it, so a value containing that sequence is refused here rather than silently changed there.
+
+use serde::Serialize;
+
+/// What siphon-pbx sets in siphon-sip's configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Telephony {
+    /// The address siphon-sip advertises to phones and trunks, and the domain it treats as its own.
+    pub advertised_address: String,
+    /// Where siphon-sip listens for SIP, over UDP and TCP.
+    pub sip_listen: String,
+    /// The routing script siphon-sip 1.8.7 cannot start without: the temporary handover script.
+    pub script_path: String,
+    /// Where siphon-sip's control plane listens.
+    pub control_listen: String,
+    /// The control application siphon-pbx connects as.
+    pub control_app: String,
+    /// That application's bearer token.
+    pub control_token: String,
+    /// The media engine's control address.
+    pub engine_address: String,
+    /// The secret siphon-sip presents to the media engine.
+    pub engine_secret: String,
+    /// Where siphon-sip sends the SIP it captures over HEP: siphon-pbx's collector.
+    pub hep_endpoint: String,
+    /// Where siphon-sip serves Prometheus metrics.
+    pub metrics_listen: String,
+}
+
+/// Why siphon-sip's configuration could not be rendered.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RenderError {
+    #[error(
+        "the {field} contains \"${{\", which siphon-sip would replace from its environment; choose a value without it"
+    )]
+    Expansion { field: &'static str },
+    #[error("cannot write siphon-sip's configuration: {0}")]
+    Yaml(String),
+}
+
+/// How long siphon-sip keeps a call for siphon-pbx after the control connection drops.
+const REATTACH_GRACE_SECS: u64 = 10;
+/// How long siphon-sip waits for siphon-pbx to act on a handed-over call before answering it itself.
+const HANDOFF_DEADLINE_MS: u64 = 3_000;
+/// How long siphon-sip waits for the media engine to answer a command.
+const ENGINE_TIMEOUT_MS: u64 = 2_000;
+
+#[derive(Serialize)]
+struct Document<'a> {
+    listen: Listen<'a>,
+    domain: Domain<'a>,
+    advertised_address: &'a str,
+    script: Script<'a>,
+    control: Control<'a>,
+    media: Media<'a>,
+    tracing: Tracing<'a>,
+    metrics: Metrics<'a>,
+}
+
+#[derive(Serialize)]
+struct Listen<'a> {
+    udp: Vec<&'a str>,
+    tcp: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Domain<'a> {
+    local: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Script<'a> {
+    path: &'a str,
+}
+
+#[derive(Serialize)]
+struct Control<'a> {
+    listen: &'a str,
+    apps: Vec<ControlApp<'a>>,
+    limits: ControlLimits,
+}
+
+#[derive(Serialize)]
+struct ControlApp<'a> {
+    name: &'a str,
+    token: &'a str,
+    per_call_connect: bool,
+    on_lost: &'static str,
+}
+
+#[derive(Serialize)]
+struct ControlLimits {
+    reattach_grace_secs: u64,
+    handoff_deadline_ms: u64,
+}
+
+#[derive(Serialize)]
+struct Media<'a> {
+    backend: &'static str,
+    siphon_rtp: Engine<'a>,
+}
+
+#[derive(Serialize)]
+struct Engine<'a> {
+    address: &'a str,
+    control_secret: &'a str,
+    timeout_ms: u64,
+}
+
+#[derive(Serialize)]
+struct Tracing<'a> {
+    hep: Hep<'a>,
+}
+
+#[derive(Serialize)]
+struct Hep<'a> {
+    endpoint: &'a str,
+    version: u8,
+    transport: &'static str,
+}
+
+#[derive(Serialize)]
+struct Metrics<'a> {
+    prometheus: Prometheus<'a>,
+}
+
+#[derive(Serialize)]
+struct Prometheus<'a> {
+    listen: &'a str,
+    path: &'static str,
+}
+
+/// Render siphon-sip's configuration.
+pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
+    for (field, value) in [
+        ("advertised address", &telephony.advertised_address),
+        ("SIP listen address", &telephony.sip_listen),
+        ("script path", &telephony.script_path),
+        ("control listen address", &telephony.control_listen),
+        ("control application name", &telephony.control_app),
+        ("control token", &telephony.control_token),
+        ("media engine address", &telephony.engine_address),
+        ("media engine secret", &telephony.engine_secret),
+        ("HEP endpoint", &telephony.hep_endpoint),
+        ("metrics listen address", &telephony.metrics_listen),
+    ] {
+        if value.contains("${") {
+            return Err(RenderError::Expansion { field });
+        }
+    }
+    let document = Document {
+        listen: Listen {
+            udp: vec![&telephony.sip_listen],
+            tcp: vec![&telephony.sip_listen],
+        },
+        domain: Domain {
+            local: vec![&telephony.advertised_address],
+        },
+        advertised_address: &telephony.advertised_address,
+        script: Script {
+            path: &telephony.script_path,
+        },
+        control: Control {
+            listen: &telephony.control_listen,
+            apps: vec![ControlApp {
+                name: &telephony.control_app,
+                token: &telephony.control_token,
+                per_call_connect: false,
+                on_lost: "hangup",
+            }],
+            limits: ControlLimits {
+                reattach_grace_secs: REATTACH_GRACE_SECS,
+                handoff_deadline_ms: HANDOFF_DEADLINE_MS,
+            },
+        },
+        media: Media {
+            backend: "siphon-rtp",
+            siphon_rtp: Engine {
+                address: &telephony.engine_address,
+                control_secret: &telephony.engine_secret,
+                timeout_ms: ENGINE_TIMEOUT_MS,
+            },
+        },
+        tracing: Tracing {
+            hep: Hep {
+                endpoint: &telephony.hep_endpoint,
+                version: 3,
+                transport: "udp",
+            },
+        },
+        metrics: Metrics {
+            prometheus: Prometheus {
+                listen: &telephony.metrics_listen,
+                path: "/metrics",
+            },
+        },
+    };
+    let yaml = serde_yaml_ng::to_string(&document)
+        .map_err(|error| RenderError::Yaml(error.to_string()))?;
+    Ok(format!(
+        "# Written by siphon-pbx. Changes made here are lost the next time it writes this file.\n{yaml}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_yaml_ng::Value;
+
+    fn telephony() -> Telephony {
+        Telephony {
+            advertised_address: "192.0.2.10".to_owned(),
+            sip_listen: "0.0.0.0:5060".to_owned(),
+            script_path: "/etc/siphon/scripts/pbx_handover.py".to_owned(),
+            control_listen: "127.0.0.1:9092".to_owned(),
+            control_app: "pbx".to_owned(),
+            control_token: "3f9a0c5e7b1d".to_owned(),
+            engine_address: "127.0.0.1:8081".to_owned(),
+            engine_secret: "a1b2c3d4e5f6".to_owned(),
+            hep_endpoint: "127.0.0.1:9060".to_owned(),
+            metrics_listen: "0.0.0.0:8888".to_owned(),
+        }
+    }
+
+    fn rendered() -> Value {
+        let text = render(&telephony()).unwrap_or_else(|error| panic!("render: {error}"));
+        serde_yaml_ng::from_str(&text).unwrap_or_else(|error| panic!("not YAML: {error}\n{text}"))
+    }
+
+    fn text(value: &Value) -> &str {
+        value
+            .as_str()
+            .unwrap_or_else(|| panic!("{value:?} is not a string"))
+    }
+
+    #[test]
+    fn every_setting_siphon_pbx_controls_is_under_the_key_siphon_sip_reads() {
+        let config = rendered();
+        assert_eq!(text(&config["listen"]["udp"][0]), "0.0.0.0:5060");
+        assert_eq!(text(&config["listen"]["tcp"][0]), "0.0.0.0:5060");
+        assert_eq!(text(&config["domain"]["local"][0]), "192.0.2.10");
+        assert_eq!(text(&config["advertised_address"]), "192.0.2.10");
+        assert_eq!(
+            text(&config["script"]["path"]),
+            "/etc/siphon/scripts/pbx_handover.py"
+        );
+        assert_eq!(text(&config["control"]["listen"]), "127.0.0.1:9092");
+        let app = &config["control"]["apps"][0];
+        assert_eq!(text(&app["name"]), "pbx");
+        assert_eq!(text(&app["token"]), "3f9a0c5e7b1d");
+        assert_eq!(app["per_call_connect"].as_bool(), Some(false));
+        assert_eq!(text(&app["on_lost"]), "hangup");
+        assert_eq!(
+            config["control"]["limits"]["handoff_deadline_ms"].as_u64(),
+            Some(3_000)
+        );
+        assert_eq!(text(&config["media"]["backend"]), "siphon-rtp");
+        assert_eq!(
+            text(&config["media"]["siphon_rtp"]["address"]),
+            "127.0.0.1:8081"
+        );
+        assert_eq!(
+            text(&config["media"]["siphon_rtp"]["control_secret"]),
+            "a1b2c3d4e5f6"
+        );
+        assert_eq!(
+            text(&config["tracing"]["hep"]["endpoint"]),
+            "127.0.0.1:9060"
+        );
+        assert_eq!(text(&config["tracing"]["hep"]["transport"]), "udp");
+        assert_eq!(
+            text(&config["metrics"]["prometheus"]["listen"]),
+            "0.0.0.0:8888"
+        );
+    }
+
+    #[test]
+    fn nothing_else_is_set() {
+        let config = rendered();
+        let mut keys: Vec<&str> = config
+            .as_mapping()
+            .unwrap_or_else(|| panic!("the document is not a mapping"))
+            .keys()
+            .map(text)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "advertised_address",
+                "control",
+                "domain",
+                "listen",
+                "media",
+                "metrics",
+                "script",
+                "tracing"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_siphon_sip_would_expand_from_its_environment_is_refused() {
+        let mut telephony = telephony();
+        telephony.control_token = "abc${HOME}".to_owned();
+        assert_eq!(
+            render(&telephony),
+            Err(RenderError::Expansion {
+                field: "control token"
+            })
+        );
+        let mut telephony = self::telephony();
+        telephony.engine_secret = "${SECRET:-x}".to_owned();
+        assert!(matches!(
+            render(&telephony),
+            Err(RenderError::Expansion { .. })
+        ));
+    }
+
+    #[test]
+    fn the_same_settings_always_render_the_same_file() {
+        assert_eq!(render(&telephony()), render(&telephony()));
+    }
+}

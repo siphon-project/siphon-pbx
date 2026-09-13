@@ -1,0 +1,132 @@
+# Telephony: siphon-sip and siphon-rtp next to siphon-pbx, so calls reach the flows.
+#
+#   export SIPHON_PBX_SIP_ADDRESS=<the address phones and trunks reach this machine at>
+#   docker compose -f docker-compose.yml -f docker-compose.telephony.yml up -d --build
+#   docker compose -f docker-compose.yml -f docker-compose.telephony.yml run --rm telephony-ready
+#
+# What a caller gets on siphon-sip 1.8.7: a call to a number with a published flow runs the routing
+# part of that flow (schedules, overrides, variables) and ends with the flow's answer: 480 when the
+# flow hangs up, 404 for a number no flow owns. A step that needs audio or a ringing phone ends the
+# call with 500, and the call's trace names what was missing. Phones cannot register yet (REGISTER
+# gets 405), and no media port is published, because 1.8.7 cannot anchor a handed-over call's media
+# on siphon-rtp. docs/architecture.md has the full list.
+#
+# Restart siphon-pbx only while no calls are arriving: siphon-sip 1.8.7 does not answer a call it
+# cannot hand over, and stops itself 30 seconds later. When siphon-sip restarts on its own like that,
+# restart siphon-rtp and siphon-pbx after it: they stay behind in the network namespace it left.
+#
+# siphon-sip, siphon-rtp and siphon-pbx share siphon-sip's network namespace and reach each other on
+# loopback (crates/siphon-pbx/src/telephony.rs explains why), so siphon-sip publishes siphon-pbx's
+# ports as well as its own. Needs Docker Compose 2.24 or newer, for `!reset`.
+
+services:
+  # One-shot: writes siphon-sip's siphon.yaml onto a volume only siphon-sip mounts, readable by root
+  # alone, because it carries the control token and the engine secret (siphon-sip reads secrets only
+  # literally or from its environment). Running it again rewrites the file only when
+  # SIPHON_PBX_SIP_ADDRESS has changed, and siphon-sip is then restarted to read it.
+  init-telephony:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    user: "0:0"
+    command: ["init-telephony", "/secrets", "/siphon-sip"]
+    environment:
+      SIPHON_PBX_SIP_ADDRESS: ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
+    volumes:
+      - secrets:/secrets:ro
+      - siphon-sip-config:/siphon-sip
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: "no"
+
+  siphon-sip:
+    image: ghcr.io/siphon-project/siphon-sip:1.8.7@sha256:481ebe80124d48c368cd20b3e51c22980bb52a71c68cb069041605d8a09c777a
+    command: ["--config", "/etc/siphon/pbx/siphon.yaml"]
+    volumes:
+      - siphon-sip-config:/etc/siphon/pbx:ro
+      # Temporary: 1.8.7 cannot hand calls to siphon-pbx without a script. See the file.
+      - ./siphon-sip/pbx_handover.py:/etc/siphon/handover/pbx_handover.py:ro
+    ports:
+      - "${SIPHON_PBX_SIP_PORT:-5060}:5060/udp"
+      - "${SIPHON_PBX_SIP_PORT:-5060}:5060/tcp"
+      # siphon-pbx's UI and HEP collector: it runs in this service's network namespace.
+      - "${SIPHON_PBX_PORT:-8080}:8080"
+      - "${SIPHON_PBX_HEP_PORT:-9060}:9060/udp"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    depends_on:
+      init-telephony:
+        condition: service_completed_successfully
+        restart: true
+    restart: unless-stopped
+
+  siphon-rtp:
+    image: ghcr.io/siphon-project/siphon-rtp:0.6.0@sha256:96ab1249b281a8a028c474cca614cdab7ab15d4d2346eb9ae1561c8c5fd90e40
+    network_mode: "service:siphon-sip"
+    # The control listener stays on loopback: siphon-sip is its one client. Its own default port is
+    # siphon-pbx's.
+    command:
+      - --control
+      - 127.0.0.1:8081
+      - --control-secret-file
+      - /secrets/media_engine_secret
+      - --metrics-addr
+      - 0.0.0.0:9091
+    environment:
+      SIPHON_RTP_HEP_COLLECTOR: 127.0.0.1:9060
+    volumes:
+      - secrets:/secrets:ro
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    depends_on:
+      siphon-sip:
+        condition: service_started
+        restart: true
+    restart: unless-stopped
+
+  siphon-pbx:
+    network_mode: "service:siphon-sip"
+    # Published by siphon-sip instead; a service in another's network namespace cannot publish.
+    ports: !reset []
+    environment:
+      SIPHON_PBX_CONTROL_URL: ws://127.0.0.1:9092/control/ws
+      SIPHON_PBX_CONTROL_TOKEN_FILE: /secrets/control_token
+    depends_on:
+      siphon-sip:
+        condition: service_started
+        restart: true
+
+  # One-shot: exits once siphon-sip, siphon-rtp and siphon-pbx all answer on their metrics listeners.
+  # The engine's image has no shell to run a health check with, so siphon-pbx's image does the asking.
+  telephony-ready:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    network_mode: "service:siphon-sip"
+    command:
+      - probe
+      - --wait
+      - "120"
+      - http://127.0.0.1:8888/metrics
+      - http://127.0.0.1:9091/readyz
+      - http://127.0.0.1:9109/healthz
+    depends_on:
+      siphon-rtp:
+        condition: service_started
+      siphon-pbx:
+        condition: service_started
+    restart: "no"
+
+  prometheus:
+    volumes:
+      - ./prometheus.telephony.yml:/etc/prometheus/prometheus.yml:ro
+
+volumes:
+  siphon-sip-config:

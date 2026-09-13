@@ -38,3 +38,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   answering sends 480, an unknown number 404. Set with `SIPHON_PBX_CONTROL_URL`,
   `SIPHON_PBX_CONTROL_APP` and `SIPHON_PBX_CONTROL_TOKEN_FILE`; the connection and what became of each
   call show on `/metrics` and the Settings page.
+- A telephony compose stack (`deploy/docker-compose.telephony.yml`) with siphon-sip 1.8.7 and
+  siphon-rtp 0.6.0, pinned by digest, with their open-file limits raised to 65536. siphon-pbx writes
+  siphon-sip's configuration (`siphon-pbx init-telephony`), the three share siphon-sip's network
+  namespace, `siphon-pbx probe` waits until all three answer, and `deploy/e2e/telephony.sh` places
+  SIPp calls against the running stack. 1.8.7 only hands calls over from a routing script, so the
+  stack carries a temporary one that hands over every INVITE and does nothing else.

@@ -42,16 +42,39 @@ through the UI and never sees a script. The PBX deployment therefore contains no
 and registrations reach siphon-sip's control plane and registrar through configuration alone, and every
 routing decision is made by siphon-pbx's flow engine.
 
+One exception exists, and it is temporary. siphon-sip 1.8.7 does not start without a routing script,
+and in that release a script is the only way a call reaches the control plane. So the telephony stack
+mounts `deploy/siphon-sip/pbx_handover.py`, which hands every INVITE to siphon-pbx and decides
+nothing. It is deleted when siphon-sip takes calls from configuration alone.
+
 ### Configuration and credentials
 
 - siphon-pbx **renders siphon-sip's configuration** from its own database onto a volume the siphon-sip
   container mounts, so an operator never edits a siphon YAML file. Settings that need siphon-sip to
   restart (listeners, TLS) are applied as an explicit, announced restart; everything else is applied at
-  runtime.
+  runtime. For now `siphon-pbx init-telephony` writes it once as the stack starts, from the stack's
+  secrets and the address phones reach the machine at; it moves into the database with trunks and
+  the SIP domain.
+- siphon-sip reads secrets only literally or from its environment, so the **control token and the
+  engine secret are in that file**. It is readable by root alone, on a volume only siphon-sip mounts.
 - **SIP credentials** live in siphon-pbx's Postgres. siphon-sip reads them for REGISTER through a
   database view exposing only digest HA1 values (MD5 and SHA-256), so phones keep registering while
   siphon-pbx restarts, and nobody who can read the view can register as a phone. Plaintext SIP
   passwords are shown once when generated and never stored.
+
+### The telephony stack
+
+siphon-sip, siphon-rtp and siphon-pbx share one network namespace, siphon-sip's, and reach each other
+on loopback: the control plane on port 9092, the engine on 8081, siphon-pbx's HEP collector on 9060.
+That is forced rather than chosen. siphon-sip reads the engine's address and its HEP endpoint as an IP
+and a port, siphon-rtp reads its HEP collector the same way, and no committed file may name a real
+address. The control listener and the engine therefore never face a network: siphon-sip publishes
+SIP, siphon-pbx's UI and the HEP port, and nothing else. The engine's image has no shell to run a
+health check with, so `siphon-pbx probe` waits for all three to answer before the stack counts as up.
+
+The namespace belongs to siphon-sip's container, and that is its weak point. siphon-pbx or siphon-rtp
+restarting rejoins it, but when siphon-sip restarts on its own (after a crash, say) it comes back in a
+new namespace and leaves the other two in the old one, unreachable, until they are restarted as well.
 
 ### What siphon-sip still needs
 
@@ -63,6 +86,19 @@ the routing part of its flow (schedules, overrides, variables) and ends: a step 
 ringing phone is reported to the flow as a command the connected siphon-sip could not carry out, and the
 call ends as a flow error its trace explains. Nothing here pretends otherwise: no answering callers first
 to imitate a dial, and no 200 with nothing behind it.
+
+With siphon-sip 1.8.7 that means:
+- a number no flow owns gets 404;
+- a flow that hangs up before answering gets 480, not a 6xx, so a trunk can still try elsewhere;
+- a step that needs anchored media (announcement, menu, voicemail, queue) or a ringing phone gets 500,
+  and the call's trace names the missing capability;
+- a call that arrives while siphon-pbx is not connected is not answered at all: siphon-sip means to
+  send 503, but the response never leaves, and siphon-sip stops itself 30 seconds later, dropping
+  every call it holds. Until siphon-sip answers that call, restart siphon-pbx only while no calls are
+  arriving.
+
+Phones cannot register (REGISTER gets 405), and no media port is published, because no handed-over
+call can have its media anchored on the engine.
 
 ### Rolling upgrades
 

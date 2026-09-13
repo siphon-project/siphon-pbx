@@ -6,13 +6,14 @@
 #   docker compose up -d --build
 #   docker compose logs siphon-pbx | grep setup
 #
-# siphon-sip and siphon-rtp are not in this stack yet: the control-plane pieces a PBX needs are
-# still being added there, so siphon-pbx cannot place a call. Everything else works.
+# This stack takes no calls. docker-compose.telephony.yml adds siphon-sip and siphon-rtp on top of it;
+# what a call can do there, while siphon-sip is still gaining what a PBX needs, is listed in that file.
 
 name: siphon-pbx
 
 services:
-  # One-shot: creates the database password if it does not exist yet. Running it again keeps it.
+  # One-shot: creates the stack's secrets (the database password, and the control token and engine
+  # secret the telephony stack uses) if they do not exist yet. Running it again keeps them.
   # As root, because a named volume starts out owned by root and this is the step that fills it. The
   # secret is written readable by the other containers of the stack (Postgres runs as its own user)
   # and by nothing else: no other container mounts this volume, and nothing publishes it.
@@ -76,8 +77,8 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  # What the stack graphs. Prometheus scrapes siphon-pbx now, and siphon-sip and siphon-rtp when
-  # they join the stack (their jobs are in prometheus.yml, ready to uncomment).
+  # What the stack graphs: siphon-pbx here, and siphon-sip and siphon-rtp too in the telephony stack
+  # (prometheus.telephony.yml).
   prometheus:
     image: prom/prometheus:v3.7.3
     command:
