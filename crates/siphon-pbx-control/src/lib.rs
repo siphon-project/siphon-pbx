@@ -1,0 +1,17 @@
+//! The live adapter: calls siphon-sip hands over on its control plane, run through the flow engine.
+//!
+//! siphon-pbx's only interface to siphon-sip is the control plane (`siphon-control.v1`). A call
+//! arrives as a `StasisStart`; its dialled number picks the live version of a flow; the flow's
+//! executor turns what happens into commands, and this crate carries each command out with a control
+//! verb, or reports honestly that the connected siphon-sip cannot, which ends the call as a flow
+//! error rather than leaving it with nothing driving it.
+
+pub mod actor;
+pub mod clock;
+pub mod control;
+pub mod history;
+pub mod incoming;
+pub mod live;
+pub mod mapping;
+pub mod resolve;
+pub mod supervisor;

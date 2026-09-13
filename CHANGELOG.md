@@ -31,3 +31,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   CycloneDX, because the UI is built into the binary. See `docs/supply-chain.md`.
 - Inter and JetBrains Mono are bundled with the UI (SIL Open Font License 1.1, unmodified release
   files with their checksums recorded), so it keeps its type on a closed network.
+- Live calls from siphon-sip's control plane (`siphon-pbx-control`): the dialled number of a
+  handed-over call picks the live version of its flow, the flow runs, and the call is kept in a call
+  history with its path (`GET /api/v1/calls`). A step the connected siphon-sip cannot carry out ends
+  the call as a traced flow error (500) instead of leaving it hanging; a flow that hangs up before
+  answering sends 480, an unknown number 404. Set with `SIPHON_PBX_CONTROL_URL`,
+  `SIPHON_PBX_CONTROL_APP` and `SIPHON_PBX_CONTROL_TOKEN_FILE`; the connection and what became of each
+  call show on `/metrics` and the Settings page.

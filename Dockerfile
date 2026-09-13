@@ -14,11 +14,12 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml ./
 COPY crates/siphon-pbx/Cargo.toml crates/siphon-pbx/
 COPY crates/siphon-pbx-api/Cargo.toml crates/siphon-pbx-api/
+COPY crates/siphon-pbx-control/Cargo.toml crates/siphon-pbx-control/
 COPY crates/siphon-pbx-core/Cargo.toml crates/siphon-pbx-core/
 COPY crates/siphon-pbx-flow/Cargo.toml crates/siphon-pbx-flow/
-RUN mkdir -p crates/siphon-pbx/src crates/siphon-pbx-api/src crates/siphon-pbx-core/src crates/siphon-pbx-flow/src \
+RUN mkdir -p crates/siphon-pbx/src crates/siphon-pbx-api/src crates/siphon-pbx-control/src crates/siphon-pbx-core/src crates/siphon-pbx-flow/src \
     && echo 'fn main() {}' > crates/siphon-pbx/src/main.rs \
-    && touch crates/siphon-pbx-api/src/lib.rs crates/siphon-pbx-core/src/lib.rs crates/siphon-pbx-flow/src/lib.rs \
+    && touch crates/siphon-pbx-api/src/lib.rs crates/siphon-pbx-control/src/lib.rs crates/siphon-pbx-core/src/lib.rs crates/siphon-pbx-flow/src/lib.rs \
     && cargo fetch --locked
 COPY crates/ crates/
 COPY --from=web /web/dist web/dist

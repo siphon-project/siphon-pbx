@@ -1,0 +1,21 @@
+[package]
+name = "siphon-pbx-control"
+description = "siphon-pbx: the live adapter between the flow engine and siphon-sip's control plane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jiff.workspace = true
+serde_json.workspace = true
+siphon-control-client.workspace = true
+siphon-pbx-core = { path = "../siphon-pbx-core" }
+siphon-pbx-flow = { path = "../siphon-pbx-flow" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

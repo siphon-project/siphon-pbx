@@ -4,6 +4,7 @@ import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { ApiError, api, whenUnauthorized } from "./api/client";
 import type { Me } from "./api/types";
 import { Icon, type IconName, Logo } from "./components/Icon";
+import { LiveStatus } from "./components/LiveStatus";
 import { Toasts } from "./components/Toasts";
 import { clearDirectory, useDirectory } from "./directory";
 import { FlowEditor } from "./editor/FlowEditor";
@@ -198,14 +199,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
           ))}
         </nav>
         <div className="sidebar-foot">
-          <span
-            className="row"
-            style={{ gap: 7 }}
-            title="Calls reach siphon-pbx through siphon-sip's control plane, which does not have the pieces the PBX needs yet. Everything here can be built, published and simulated."
-          >
-            <span className="dot" style={{ background: "var(--warn)" }} />
-            live calls not connected
-          </span>
+          <LiveStatus />
           <span>siphon-pbx {release}</span>
         </div>
       </aside>

@@ -36,6 +36,8 @@ export interface SystemInfo {
   release: string;
   schema_version: number;
   instances: Instance[];
+  /** Whether the process that answered takes live calls, and whether siphon-sip's control plane answered it. */
+  live_calls: { configured: boolean; connected: boolean };
 }
 
 export interface Extension {

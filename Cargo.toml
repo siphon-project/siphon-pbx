@@ -3,16 +3,19 @@ resolver = "3"
 members = [
     "crates/siphon-pbx",
     "crates/siphon-pbx-api",
+    "crates/siphon-pbx-control",
     "crates/siphon-pbx-core",
     "crates/siphon-pbx-flow",
 ]
 
 [workspace.dependencies]
-# Every crate here except jiff is already in siphon-sip's tree, at the version its lockfile pins, so
-# the server adds no new supply-chain edge. jiff is the one new edge, approved for schedule
-# evaluation: no default features means no system time zone lookup (a PBX's zone is configuration,
-# never ambient), and the zone database is bundled so a distroless image evaluates schedules
-# without /usr/share/zoneinfo.
+# Every crate here except jiff and siphon-control-client is already in siphon-sip's tree, at the
+# version its lockfile pins. jiff is approved for schedule evaluation: no default features means no
+# system time zone lookup (a PBX's zone is configuration, never ambient), and the zone database is
+# bundled so a distroless image evaluates schedules without /usr/share/zoneinfo.
+# siphon-control-client is siphon-sip's own client for its control plane, approved for the live
+# adapter and pinned exactly. It brings tokio-tungstenite 0.30 with rustls and webpki-roots, which
+# the client always enables, although siphon-pbx only speaks ws:// over loopback.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
 jiff = { version = "0.2.35", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
 mime_guess = "2.0.5"
@@ -21,6 +24,7 @@ rust-embed = "8.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 serde_yaml_ng = "0.10.0"
+siphon-control-client = "=0.2.0"
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = "0.7.18"

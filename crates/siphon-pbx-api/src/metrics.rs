@@ -319,9 +319,92 @@ pub async fn render(state: &AppState) -> String {
         Err(error) => tracing::warn!(%error, "metrics could not read the instance registry"),
     }
 
-    // Live call metrics (calls in progress, calls per hour, queue waits) arrive with the live call
-    // path; siphon-sip and siphon-rtp already export their own, which the stack scrapes.
+    live_call_metrics(&mut out, &state.live_calls.snapshot());
     out
+}
+
+/// A metric with one label, one line per label value.
+fn labelled<V: std::fmt::Display>(
+    out: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    label: &str,
+    values: impl Iterator<Item = (V, u64)>,
+) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+    for (value, count) in values {
+        let _ = writeln!(out, "{name}{{{label}=\"{value}\"}} {count}");
+    }
+}
+
+/// What the live adapter is doing. Rendered whether or not this process takes live calls, so a graph
+/// shows zero rather than a gap.
+fn live_call_metrics(out: &mut String, live: &siphon_pbx_core::live_calls::LiveCallsSnapshot) {
+    metric(
+        out,
+        "siphon_pbx_live_calls_configured",
+        "gauge",
+        "Whether this process takes calls from siphon-sip's control plane.",
+        u8::from(live.configured),
+    );
+    metric(
+        out,
+        "siphon_pbx_control_connected",
+        "gauge",
+        "Whether siphon-sip's control plane answered the last time it was asked.",
+        u8::from(live.connected),
+    );
+    metric(
+        out,
+        "siphon_pbx_control_connect_failures_total",
+        "counter",
+        "Failed attempts to connect to siphon-sip's control plane.",
+        live.connect_failures,
+    );
+    metric(
+        out,
+        "siphon_pbx_calls_started_total",
+        "counter",
+        "Calls siphon-sip handed over.",
+        live.started,
+    );
+    metric(
+        out,
+        "siphon_pbx_calls_in_progress",
+        "gauge",
+        "Handed-over calls not over yet.",
+        live.in_progress,
+    );
+    labelled(
+        out,
+        "siphon_pbx_calls_ended_total",
+        "counter",
+        "Handed-over calls that are over, by how they ended.",
+        "outcome",
+        live.ended.iter().map(|(outcome, count)| (*outcome, *count)),
+    );
+    labelled(
+        out,
+        "siphon_pbx_call_final_responses_total",
+        "counter",
+        "Final responses siphon-pbx sent to handed-over calls, by code.",
+        "code",
+        live.responses
+            .iter()
+            .map(|(code, count)| (code.as_str(), *count)),
+    );
+    labelled(
+        out,
+        "siphon_pbx_flow_steps_unsupported_total",
+        "counter",
+        "Flow steps the connected siphon-sip could not carry out, by command.",
+        "command",
+        live.unsupported
+            .iter()
+            .map(|(command, count)| (*command, *count)),
+    );
 }
 
 async fn serve(State(state): State<AppState>) -> Response {
@@ -396,5 +479,33 @@ mod tests {
             out,
             "# HELP siphon_pbx_flows Configured flows.\n# TYPE siphon_pbx_flows gauge\nsiphon_pbx_flows 3\n"
         );
+    }
+
+    #[test]
+    fn live_call_numbers_are_rendered_with_their_labels() {
+        use siphon_pbx_core::live_calls::{CallOutcome, LiveCalls};
+        let live = LiveCalls::default();
+        live.set_configured();
+        live.set_connected(true);
+        live.call_started();
+        live.call_ended(CallOutcome::FlowError, Some(500), &["answer"]);
+        let mut out = String::new();
+        live_call_metrics(&mut out, &live.snapshot());
+        for line in [
+            "siphon_pbx_live_calls_configured 1",
+            "siphon_pbx_control_connected 1",
+            "siphon_pbx_calls_started_total 1",
+            "siphon_pbx_calls_in_progress 0",
+            "# TYPE siphon_pbx_calls_ended_total counter",
+            "siphon_pbx_calls_ended_total{outcome=\"flow_error\"} 1",
+            "siphon_pbx_calls_ended_total{outcome=\"hung_up\"} 0",
+            "siphon_pbx_call_final_responses_total{code=\"500\"} 1",
+            "siphon_pbx_flow_steps_unsupported_total{command=\"answer\"} 1",
+        ] {
+            assert!(
+                out.lines().any(|candidate| candidate == line),
+                "missing {line:?} in\n{out}"
+            );
+        }
     }
 }

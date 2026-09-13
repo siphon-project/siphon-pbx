@@ -17,6 +17,8 @@ pub const DEFAULT_LISTEN: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr
 pub const DEFAULT_DATABASE_URL: &str = "postgresql://siphon_pbx@localhost:5432/siphon_pbx";
 /// How many Postgres connections the process keeps at most.
 pub const DEFAULT_POOL_SIZE: usize = 16;
+/// The control-plane application name siphon-sip hands calls to, unless configured otherwise.
+pub const DEFAULT_CONTROL_APP: &str = "pbx";
 
 /// A configuration problem, reported before anything starts.
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +69,10 @@ pub struct Config {
     pub capture_retention_days: u16,
     #[serde(default)]
     pub database: DatabaseConfig,
+    /// siphon-sip's control plane, when this process takes live calls. Without it the API, the UI
+    /// and capture work and no call is handed to this process.
+    #[serde(default)]
+    pub control: Option<ControlConfig>,
 }
 
 /// How to reach Postgres.
@@ -81,6 +87,19 @@ pub struct DatabaseConfig {
     pub password_file: Option<PathBuf>,
     #[serde(default = "default_pool_size")]
     pub pool_size: usize,
+}
+
+/// Where siphon-sip's control plane is, and how this process authenticates to it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlConfig {
+    /// The control plane's WebSocket URL, `ws://` or `wss://`.
+    pub url: String,
+    /// The application siphon-sip hands calls to; siphon-sip configures the token for this name.
+    #[serde(default = "default_control_app")]
+    pub app: String,
+    /// A file holding the application's bearer token, as a secrets volume provides it.
+    pub token_file: PathBuf,
 }
 
 impl Default for DatabaseConfig {
@@ -103,6 +122,7 @@ impl Default for Config {
             hep_key: None,
             capture_retention_days: default_retention_days(),
             database: DatabaseConfig::default(),
+            control: None,
         }
     }
 }
@@ -123,6 +143,10 @@ fn default_retention_days() -> u16 {
     crate::capture::DEFAULT_RETENTION_DAYS
 }
 
+fn default_control_app() -> String {
+    DEFAULT_CONTROL_APP.to_owned()
+}
+
 /// Environment variables that override the file.
 pub mod environment {
     pub const LISTEN: &str = "SIPHON_PBX_LISTEN";
@@ -133,6 +157,9 @@ pub mod environment {
     pub const CAPTURE_RETENTION_DAYS: &str = "SIPHON_PBX_CAPTURE_RETENTION_DAYS";
     pub const DATABASE_URL: &str = "SIPHON_PBX_DATABASE_URL";
     pub const DATABASE_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_PASSWORD_FILE";
+    pub const CONTROL_URL: &str = "SIPHON_PBX_CONTROL_URL";
+    pub const CONTROL_APP: &str = "SIPHON_PBX_CONTROL_APP";
+    pub const CONTROL_TOKEN_FILE: &str = "SIPHON_PBX_CONTROL_TOKEN_FILE";
 }
 
 impl Config {
@@ -193,6 +220,12 @@ impl Config {
         if let Some(path) = lookup(environment::DATABASE_PASSWORD_FILE) {
             config.database.password_file = Some(PathBuf::from(path));
         }
+        config.control = control_from(
+            config.control.take(),
+            lookup(environment::CONTROL_URL),
+            lookup(environment::CONTROL_APP),
+            lookup(environment::CONTROL_TOKEN_FILE).map(PathBuf::from),
+        )?;
         config.check()?;
         Ok(config)
     }
@@ -215,6 +248,19 @@ impl Config {
                 "public_url must start with http:// or https://, not {url:?}"
             )));
         }
+        if let Some(control) = &self.control {
+            if !(control.url.starts_with("ws://") || control.url.starts_with("wss://")) {
+                return Err(ConfigError::Invalid(format!(
+                    "control.url must start with ws:// or wss://, not {:?}",
+                    control.url
+                )));
+            }
+            if control.app.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "control.app must name the application siphon-sip hands calls to".to_owned(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -231,6 +277,56 @@ impl Config {
             Some(url) => url.trim_end_matches('/').to_owned(),
             None => format!("http://{}", self.listen),
         }
+    }
+}
+
+/// The control-plane settings: the file's, with any environment variable on top. A partial setting
+/// is refused rather than half-applied, since a URL without a token (or the reverse) can only fail
+/// later, at the first call.
+fn control_from(
+    file: Option<ControlConfig>,
+    url: Option<String>,
+    app: Option<String>,
+    token_file: Option<PathBuf>,
+) -> Result<Option<ControlConfig>, ConfigError> {
+    if url.is_none() && app.is_none() && token_file.is_none() {
+        return Ok(file);
+    }
+    let url = url.or_else(|| file.as_ref().map(|control| control.url.clone()));
+    let token_file = token_file.or_else(|| file.as_ref().map(|control| control.token_file.clone()));
+    let app = app
+        .or_else(|| file.as_ref().map(|control| control.app.clone()))
+        .unwrap_or_else(default_control_app);
+    match (url, token_file) {
+        (Some(url), Some(token_file)) => Ok(Some(ControlConfig {
+            url,
+            app,
+            token_file,
+        })),
+        _ => Err(ConfigError::Invalid(format!(
+            "the control plane needs both a URL and a token file ({} and {})",
+            environment::CONTROL_URL,
+            environment::CONTROL_TOKEN_FILE
+        ))),
+    }
+}
+
+impl ControlConfig {
+    /// The application's bearer token, read from its file without surrounding whitespace.
+    pub fn token(&self) -> Result<String, ConfigError> {
+        let text =
+            std::fs::read_to_string(&self.token_file).map_err(|source| ConfigError::Read {
+                path: self.token_file.clone(),
+                source,
+            })?;
+        let token = text.trim();
+        if token.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "{} is empty; it should hold the control plane token",
+                self.token_file.display()
+            )));
+        }
+        Ok(token.to_owned())
     }
 }
 
@@ -321,5 +417,94 @@ mod tests {
             ),
             Err(ConfigError::Invalid(_))
         ));
+    }
+
+    const CONTROL_URL: &str = "ws://127.0.0.1:9092/control/ws";
+    const TOKEN_FILE: &str = "/secrets/control_token";
+
+    #[test]
+    fn the_control_plane_is_off_until_a_url_is_given() {
+        let config = Config::load(None, environment(&[])).expect("defaults");
+        assert_eq!(config.control, None);
+    }
+
+    #[test]
+    fn the_control_plane_comes_from_the_environment() {
+        let config = Config::load(
+            None,
+            environment(&[
+                (environment::CONTROL_URL, CONTROL_URL),
+                (environment::CONTROL_TOKEN_FILE, TOKEN_FILE),
+            ]),
+        )
+        .expect("load");
+        assert_eq!(
+            config.control,
+            Some(ControlConfig {
+                url: CONTROL_URL.to_owned(),
+                app: "pbx".to_owned(),
+                token_file: PathBuf::from(TOKEN_FILE),
+            })
+        );
+        let named = Config::load(
+            None,
+            environment(&[
+                (environment::CONTROL_URL, "wss://sip.example.com/control/ws"),
+                (environment::CONTROL_APP, "office"),
+                (environment::CONTROL_TOKEN_FILE, TOKEN_FILE),
+            ]),
+        )
+        .expect("load");
+        assert_eq!(
+            named.control.map(|control| control.app),
+            Some("office".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_incomplete_or_malformed_control_plane_setting_is_refused() {
+        let cases: [&[(&str, &str)]; 5] = [
+            &[(environment::CONTROL_URL, CONTROL_URL)],
+            &[(environment::CONTROL_TOKEN_FILE, TOKEN_FILE)],
+            &[(environment::CONTROL_APP, "pbx")],
+            &[
+                (environment::CONTROL_URL, "http://127.0.0.1:9092/control/ws"),
+                (environment::CONTROL_TOKEN_FILE, TOKEN_FILE),
+            ],
+            &[
+                (environment::CONTROL_URL, CONTROL_URL),
+                (environment::CONTROL_APP, " "),
+                (environment::CONTROL_TOKEN_FILE, TOKEN_FILE),
+            ],
+        ];
+        for pairs in cases {
+            assert!(
+                matches!(
+                    Config::load(None, environment(pairs)),
+                    Err(ConfigError::Invalid(_))
+                ),
+                "{pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_control_token_is_read_from_its_file_trimmed_and_never_empty() {
+        let directory =
+            std::env::temp_dir().join(format!("siphon-pbx-control-token-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("control_token");
+        let control = ControlConfig {
+            url: CONTROL_URL.to_owned(),
+            app: "pbx".to_owned(),
+            token_file: path.clone(),
+        };
+        std::fs::write(&path, "3f9a0c\n").expect("write");
+        assert_eq!(control.token().expect("token"), "3f9a0c");
+        std::fs::write(&path, " \n").expect("write");
+        assert!(matches!(control.token(), Err(ConfigError::Invalid(_))));
+        std::fs::remove_file(&path).expect("remove");
+        assert!(matches!(control.token(), Err(ConfigError::Read { .. })));
+        std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 }

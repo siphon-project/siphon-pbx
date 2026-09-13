@@ -92,6 +92,8 @@ pub struct AppState {
     pub release: &'static str,
     /// What this process has served, for the metrics endpoint.
     pub metrics: Arc<Metrics>,
+    /// What the live adapter is doing, for the metrics endpoint and the system page.
+    pub live_calls: Arc<siphon_pbx_core::live_calls::LiveCalls>,
 }
 
 /// The whole application: API, UI and the middleware around them.
@@ -189,6 +191,7 @@ pub fn router(state: AppState) -> Router {
             "/flows/{id}/versions/{version}/live",
             post(routes::flows::make_live),
         )
+        .route("/calls", get(routes::calls::by_call_id))
         .route("/captures", get(routes::captures::list))
         .route("/captures/call", get(routes::captures::call))
         .route("/captures/call.pcap", get(routes::captures::pcap))

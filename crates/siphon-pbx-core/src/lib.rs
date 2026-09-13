@@ -16,6 +16,7 @@ pub mod error;
 pub mod extensions;
 pub mod flows;
 pub mod instances;
+pub mod live_calls;
 pub mod mailboxes;
 pub mod migrate;
 pub mod organisation;

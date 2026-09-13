@@ -10,8 +10,9 @@ use std::path::Path;
 
 use siphon_pbx_core::password::random_hex;
 
-/// Secrets the stack reads, by file name.
-const SECRETS: [&str; 1] = ["postgres_password"];
+/// Secrets the stack reads, by file name: the database password, and the token siphon-pbx presents
+/// to siphon-sip's control plane (siphon-sip is configured with the same token).
+const SECRETS: [&str; 2] = ["postgres_password", "control_token"];
 
 /// Create the missing secrets; returns the names of the files created.
 pub fn init(directory: &Path) -> Result<Vec<&'static str>, String> {
@@ -52,13 +53,24 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("siphon-pbx-secrets-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
-        assert_eq!(init(&directory).expect("init"), vec!["postgres_password"]);
-        let first = std::fs::read_to_string(directory.join("postgres_password")).expect("read");
-        assert_eq!(first.len(), 48);
-        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(
+            init(&directory).expect("init"),
+            vec!["postgres_password", "control_token"]
+        );
+        let first_password =
+            std::fs::read_to_string(directory.join("postgres_password")).expect("read");
+        let first_token = std::fs::read_to_string(directory.join("control_token")).expect("read");
+        for secret in [&first_password, &first_token] {
+            assert_eq!(secret.len(), 48);
+            assert!(secret.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        }
+        assert_ne!(first_password, first_token);
         assert!(init(&directory).expect("init again").is_empty());
-        let second = std::fs::read_to_string(directory.join("postgres_password")).expect("read");
-        assert_eq!(first, second);
+        let second_password =
+            std::fs::read_to_string(directory.join("postgres_password")).expect("read");
+        let second_token = std::fs::read_to_string(directory.join("control_token")).expect("read");
+        assert_eq!(first_password, second_password);
+        assert_eq!(first_token, second_token);
         std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 }

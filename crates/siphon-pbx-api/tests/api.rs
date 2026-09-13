@@ -39,6 +39,7 @@ impl App {
             secure_cookies: false,
             release: "test",
             metrics: Arc::new(Metrics::default()),
+            live_calls: Arc::new(siphon_pbx_core::live_calls::LiveCalls::default()),
         };
         Self {
             router: router(state.clone()),
@@ -439,6 +440,16 @@ async fn metrics_report_the_size_of_the_configuration_and_what_the_api_did() {
         "{text}"
     );
     assert!(text.contains("siphon_pbx_instances_running 0"), "{text}");
+    // No control plane in this test: the live-call numbers are there, at zero.
+    assert!(
+        text.contains("siphon_pbx_live_calls_configured 0"),
+        "{text}"
+    );
+    assert!(text.contains("siphon_pbx_control_connected 0"), "{text}");
+    assert!(
+        text.contains("siphon_pbx_calls_ended_total{outcome=\"flow_error\"} 0"),
+        "{text}"
+    );
     // Every metric carries its help and type, or Prometheus warns about it.
     let names: Vec<&str> = text
         .lines()
@@ -451,5 +462,79 @@ async fn metrics_report_the_size_of_the_configuration_and_what_the_api_did() {
             "{name} has no TYPE line"
         );
     }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_finished_call_is_read_back_by_its_call_id() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut app = App::new(&test);
+    assert_eq!(
+        app.json("POST", "/api/v1/setup", setup_body(CODE))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        app.get("/api/v1/system").await.body["live_calls"],
+        json!({ "configured": false, "connected": false })
+    );
+
+    let created = app
+        .json("POST", "/api/v1/flows", json!({ "name": "Main line" }))
+        .await;
+    assert!(created.status.is_success(), "{}", created.body);
+    let flow_id = created.body["id"].as_str().expect("flow id").to_owned();
+    let tenant: String = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT id::text FROM tenants", &[])
+        .await
+        .expect("tenant")
+        .get(0);
+    let at: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
+    siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::calls::CallRecord {
+            tenant: siphon_pbx_core::TenantId::new(tenant),
+            sip_call_id: "e2e-480-1@example.invalid".to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            flow_id: siphon_pbx_core::FlowId::new(flow_id.clone()),
+            flow_version: 1,
+            started_at: at,
+            ended_at: at,
+            final_code: Some(480),
+            outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+                node: siphon_pbx_flow::ids::NodeId::from("bye"),
+            },
+            trace: Vec::new(),
+        },
+    )
+    .await
+    .expect("record");
+
+    let found = app
+        .get("/api/v1/calls?call_id=e2e-480-1%40example.invalid")
+        .await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.body);
+    assert_eq!(found.body[0]["final_code"], 480);
+    assert_eq!(found.body[0]["flow_id"], flow_id.as_str());
+    assert_eq!(found.body[0]["outcome"]["outcome"], "hung_up");
+    assert_eq!(
+        app.get("/api/v1/calls?call_id=someone-else%40example.invalid")
+            .await
+            .body,
+        json!([])
+    );
+    assert!(
+        app.get("/api/v1/calls?call_id=%20")
+            .await
+            .status
+            .is_client_error()
+    );
     test.finish().await.expect("cleanup");
 }

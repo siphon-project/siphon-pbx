@@ -147,16 +147,30 @@ pub struct System {
     /// Every siphon-pbx process running against this database. More than one during a rolling
     /// upgrade.
     instances: Vec<Instance>,
+    /// Whether the process answering takes live calls, and whether siphon-sip's control plane
+    /// answered it last time it asked.
+    live_calls: LiveCallsStatus,
 }
 
-/// This build and every running instance.
+#[derive(Serialize)]
+pub struct LiveCallsStatus {
+    configured: bool,
+    connected: bool,
+}
+
+/// This build, every running instance, and the state of live calls.
 pub async fn system(
     State(state): State<AppState>,
     CurrentUser(_): CurrentUser,
 ) -> ApiResult<Json<System>> {
+    let live = state.live_calls.snapshot();
     Ok(Json(System {
         release: state.release,
         schema_version: latest_version(),
         instances: instances::running(&state.database).await?,
+        live_calls: LiveCallsStatus {
+            configured: live.configured,
+            connected: live.connected,
+        },
     }))
 }

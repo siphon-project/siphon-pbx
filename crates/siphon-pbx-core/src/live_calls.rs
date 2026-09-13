@@ -1,0 +1,269 @@
+//! What the live adapter is doing, as numbers: whether it is connected to siphon-sip's control plane,
+//! and what became of the calls handed over.
+//!
+//! Atomics the adapter updates and a scrape or the system page reads. Every label has a fixed set of
+//! values, so the metrics text stays small and is written by hand like the rest.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// How a handed-over call ended, as counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallOutcome {
+    /// No published flow claims the dialled number.
+    UnknownNumber,
+    /// The dialled number's flow could not be looked up.
+    LookupFailed,
+    /// siphon-sip's handover could not be read.
+    Unreadable,
+    /// siphon-pbx reconnected and no longer had the call's flow state.
+    LostOnRestart,
+    /// siphon-sip ended the call before its flow was looked up.
+    EndedBeforeFlow,
+    /// The flow hung up.
+    HungUp,
+    /// The caller hung up while the flow ran.
+    CallerHungUp,
+    /// The flow could not continue, or a step could not be carried out.
+    FlowError,
+    /// A person answered.
+    Answered,
+    /// The caller left a message.
+    VoicemailLeft,
+}
+
+impl CallOutcome {
+    /// Every outcome, in the order the counters keep them.
+    pub const ALL: [Self; 10] = [
+        Self::UnknownNumber,
+        Self::LookupFailed,
+        Self::Unreadable,
+        Self::LostOnRestart,
+        Self::EndedBeforeFlow,
+        Self::HungUp,
+        Self::CallerHungUp,
+        Self::FlowError,
+        Self::Answered,
+        Self::VoicemailLeft,
+    ];
+
+    /// The metrics label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UnknownNumber => "unknown_number",
+            Self::LookupFailed => "lookup_failed",
+            Self::Unreadable => "unreadable",
+            Self::LostOnRestart => "lost_on_restart",
+            Self::EndedBeforeFlow => "ended_before_flow",
+            Self::HungUp => "hung_up",
+            Self::CallerHungUp => "caller_hung_up",
+            Self::FlowError => "flow_error",
+            Self::Answered => "answered",
+            Self::VoicemailLeft => "voicemail_left",
+        }
+    }
+
+    fn slot(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|outcome| *outcome == self)
+            .unwrap_or_default()
+    }
+}
+
+/// The final responses counted by their own code; any other code counts as `other`.
+pub const COUNTED_CODES: [u16; 3] = [404, 480, 500];
+/// The refused flow commands counted by name; any other name counts as `other`.
+pub const COUNTED_COMMANDS: [&str; 6] = [
+    "answer",
+    "play",
+    "play_tone",
+    "ring",
+    "record",
+    "join_queue",
+];
+
+/// The live adapter's counters.
+#[derive(Debug, Default)]
+pub struct LiveCalls {
+    configured: AtomicBool,
+    connected: AtomicBool,
+    connect_failures: AtomicU64,
+    started: AtomicU64,
+    in_progress: AtomicU64,
+    ended: [AtomicU64; CallOutcome::ALL.len()],
+    responses: [AtomicU64; COUNTED_CODES.len() + 1],
+    unsupported: [AtomicU64; COUNTED_COMMANDS.len() + 1],
+}
+
+/// The counters at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveCallsSnapshot {
+    /// Whether this process is set up to take live calls at all.
+    pub configured: bool,
+    /// Whether the control plane answered the last time it was asked.
+    pub connected: bool,
+    pub connect_failures: u64,
+    pub started: u64,
+    pub in_progress: u64,
+    pub ended: Vec<(&'static str, u64)>,
+    pub responses: Vec<(String, u64)>,
+    pub unsupported: Vec<(&'static str, u64)>,
+}
+
+impl LiveCalls {
+    /// This process takes live calls.
+    pub fn set_configured(&self) {
+        self.configured.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the control plane answered the last time it was asked.
+    pub fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::Relaxed);
+    }
+
+    /// Connecting to the control plane failed.
+    pub fn connect_failed(&self) {
+        self.connect_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A call was handed over.
+    pub fn call_started(&self) {
+        self.started.fetch_add(1, Ordering::Relaxed);
+        self.in_progress.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A handed-over call is over: how, the final response siphon-pbx sent if any, and the flow
+    /// commands the connected siphon-sip could not carry out.
+    pub fn call_ended(&self, outcome: CallOutcome, final_code: Option<u16>, unsupported: &[&str]) {
+        let _ = self
+            .in_progress
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(value.saturating_sub(1))
+            });
+        if let Some(counter) = self.ended.get(outcome.slot()) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(code) = final_code {
+            let slot = COUNTED_CODES
+                .iter()
+                .position(|counted| *counted == code)
+                .unwrap_or(COUNTED_CODES.len());
+            if let Some(counter) = self.responses.get(slot) {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for command in unsupported {
+            let slot = COUNTED_COMMANDS
+                .iter()
+                .position(|counted| counted == command)
+                .unwrap_or(COUNTED_COMMANDS.len());
+            if let Some(counter) = self.unsupported.get(slot) {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Read every counter.
+    pub fn snapshot(&self) -> LiveCallsSnapshot {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        LiveCallsSnapshot {
+            configured: self.configured.load(Ordering::Relaxed),
+            connected: self.connected.load(Ordering::Relaxed),
+            connect_failures: load(&self.connect_failures),
+            started: load(&self.started),
+            in_progress: load(&self.in_progress),
+            ended: CallOutcome::ALL
+                .iter()
+                .zip(&self.ended)
+                .map(|(outcome, counter)| (outcome.label(), load(counter)))
+                .collect(),
+            responses: COUNTED_CODES
+                .iter()
+                .map(u16::to_string)
+                .chain(std::iter::once("other".to_owned()))
+                .zip(&self.responses)
+                .map(|(code, counter)| (code, load(counter)))
+                .collect(),
+            unsupported: COUNTED_COMMANDS
+                .iter()
+                .copied()
+                .chain(std::iter::once("other"))
+                .zip(&self.unsupported)
+                .map(|(command, counter)| (command, load(counter)))
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count<T: PartialEq>(pairs: &[(T, u64)], key: T) -> u64 {
+        pairs
+            .iter()
+            .find(|(label, _)| *label == key)
+            .map_or(0, |(_, value)| *value)
+    }
+
+    #[test]
+    fn calls_in_progress_drain_back_to_zero_once_every_started_call_ends() {
+        let live = LiveCalls::default();
+        for _ in 0..3 {
+            live.call_started();
+        }
+        assert_eq!(live.snapshot().in_progress, 3);
+        live.call_ended(CallOutcome::HungUp, Some(480), &[]);
+        live.call_ended(CallOutcome::FlowError, Some(500), &["answer"]);
+        live.call_ended(CallOutcome::UnknownNumber, Some(404), &[]);
+        let snapshot = live.snapshot();
+        assert_eq!(snapshot.started, 3);
+        assert_eq!(snapshot.in_progress, 0);
+        live.call_ended(CallOutcome::HungUp, None, &[]);
+        assert_eq!(
+            live.snapshot().in_progress,
+            0,
+            "an unmatched end never wraps below zero"
+        );
+    }
+
+    #[test]
+    fn every_outcome_has_its_own_counter() {
+        let live = LiveCalls::default();
+        for outcome in CallOutcome::ALL {
+            live.call_started();
+            live.call_ended(outcome, None, &[]);
+        }
+        let snapshot = live.snapshot();
+        for outcome in CallOutcome::ALL {
+            assert_eq!(count(&snapshot.ended, outcome.label()), 1, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn codes_and_commands_outside_the_counted_sets_count_as_other() {
+        let live = LiveCalls::default();
+        live.call_ended(CallOutcome::FlowError, Some(500), &["ring", "transfer"]);
+        live.call_ended(CallOutcome::HungUp, Some(486), &[]);
+        let snapshot = live.snapshot();
+        assert_eq!(count(&snapshot.responses, "500".to_owned()), 1);
+        assert_eq!(count(&snapshot.responses, "other".to_owned()), 1);
+        assert_eq!(count(&snapshot.unsupported, "ring"), 1);
+        assert_eq!(count(&snapshot.unsupported, "other"), 1);
+    }
+
+    #[test]
+    fn connection_state_is_reported_as_last_set() {
+        let live = LiveCalls::default();
+        assert!(!live.snapshot().configured);
+        live.set_configured();
+        live.set_connected(true);
+        live.connect_failed();
+        let snapshot = live.snapshot();
+        assert!(snapshot.configured);
+        assert!(snapshot.connected);
+        assert_eq!(snapshot.connect_failures, 1);
+        live.set_connected(false);
+        assert!(!live.snapshot().connected);
+    }
+}

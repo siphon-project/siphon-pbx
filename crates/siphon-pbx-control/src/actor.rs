@@ -1,0 +1,806 @@
+//! One handed-over call, driven to its end.
+//!
+//! Each call is one task that owns its flow executor. What happens to the call reaches it through one
+//! bounded mailbox, in order, and its timers are its own. Every path ends with a final response sent
+//! (or the call already gone on siphon-sip) and, once the call has entered a flow, a record in the
+//! call history.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use siphon_pbx_core::calls::CallRecord;
+use siphon_pbx_flow::directory::StaticDirectory;
+use siphon_pbx_flow::executor::{CallExecutor, CallInfo, Command, Event, Outcome, TimerId};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use crate::clock::Clock;
+use crate::control::{CallControl, VerbError};
+use crate::history::CallHistory;
+use crate::incoming::IncomingCall;
+use crate::mapping::{Action, translate};
+use crate::resolve::{FlowResolver, Resolution};
+
+/// How many inputs may wait for a call's actor before the sender has to wait too.
+pub const MAILBOX_DEPTH: usize = 64;
+
+/// Something that happened to a call, delivered to its actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallInput {
+    /// siphon-sip ended the call (`StasisEnd`), for this reason.
+    Ended { reason: String },
+}
+
+/// A call siphon-sip handed over, read and ready for its actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handover {
+    pub sip_call_id: String,
+    pub call: IncomingCall,
+}
+
+/// What a call's actor needs besides the call itself.
+#[derive(Clone)]
+pub struct Services {
+    pub resolver: Arc<dyn FlowResolver>,
+    pub history: Arc<dyn CallHistory>,
+    pub clock: Arc<dyn Clock>,
+}
+
+/// How a call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// No published flow claims the dialled number, or the call dialled none.
+    UnknownNumber,
+    /// The number's flow could not be looked up.
+    LookupFailed,
+    /// siphon-sip ended the call before its flow was looked up.
+    EndedBeforeFlow,
+    /// The call ran through its flow and ended like this.
+    Flow(FlowEnding),
+}
+
+/// How a call that entered a flow ended, as the flow says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowEnding {
+    HungUp,
+    CallerHungUp,
+    FlowError,
+    Answered,
+    VoicemailLeft,
+}
+
+impl FlowEnding {
+    fn of(outcome: &Outcome) -> Self {
+        match outcome {
+            Outcome::HungUp { .. } => Self::HungUp,
+            Outcome::CallerHungUp { .. } => Self::CallerHungUp,
+            Outcome::FlowError { .. } => Self::FlowError,
+            Outcome::Answered { .. } => Self::Answered,
+            Outcome::VoicemailLeft { .. } => Self::VoicemailLeft,
+        }
+    }
+}
+
+/// What the supervisor counts about a finished call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallSummary {
+    pub ending: Ending,
+    /// The final response siphon-pbx sent, when it sent one.
+    pub final_code: Option<u16>,
+    /// The flow commands the connected siphon-sip could not carry out.
+    pub unsupported: Vec<&'static str>,
+}
+
+/// Drive one handed-over call to its end.
+pub async fn run(
+    handover: Handover,
+    control: &dyn CallControl,
+    mut mailbox: mpsc::Receiver<CallInput>,
+    services: &Services,
+) -> CallSummary {
+    let sip_call_id = handover.sip_call_id.as_str();
+    let started_at = services.clock.now();
+    let Some(number) = handover.call.dialled_number.clone() else {
+        tracing::warn!(
+            sip_call_id,
+            "the handed-over call dials no number; rejecting it 404"
+        );
+        return refuse(
+            control,
+            sip_call_id,
+            404,
+            "Not Found",
+            Ending::UnknownNumber,
+        )
+        .await;
+    };
+
+    // siphon-sip can end the call while the lookup runs (the caller's CANCEL); then nothing is sent.
+    let resolution = tokio::select! {
+        biased;
+        input = mailbox.recv() => {
+            tracing::info!(sip_call_id, %number, ?input, "the call ended before its flow was looked up");
+            return CallSummary {
+                ending: Ending::EndedBeforeFlow,
+                final_code: None,
+                unsupported: Vec::new(),
+            };
+        }
+        resolution = services.resolver.resolve(&number) => resolution,
+    };
+    let (tenant, flow_id, version, flow, directory) = match resolution {
+        Ok(Resolution::Live {
+            tenant,
+            flow_id,
+            version,
+            flow,
+            directory,
+        }) => (tenant, flow_id, version, flow, directory),
+        Ok(Resolution::Unknown) => {
+            tracing::warn!(sip_call_id, %number, "no published flow claims the dialled number; rejecting the call 404");
+            return refuse(
+                control,
+                sip_call_id,
+                404,
+                "Not Found",
+                Ending::UnknownNumber,
+            )
+            .await;
+        }
+        Err(error) => {
+            tracing::error!(sip_call_id, %number, %error, "cannot look up the dialled number's flow; rejecting the call 500");
+            return refuse(
+                control,
+                sip_call_id,
+                500,
+                "Server Internal Error",
+                Ending::LookupFailed,
+            )
+            .await;
+        }
+    };
+
+    let info = CallInfo {
+        caller_number: handover.call.caller_number.clone(),
+        caller_name: handover.call.caller_name.clone(),
+        dialled_number: number.clone(),
+    };
+    let (mut executor, first) =
+        CallExecutor::start(flow, info, services.clock.now(), directory.as_ref());
+    let mut calling = Calling {
+        control,
+        sip_call_id,
+        timers: Timers::default(),
+        final_code: None,
+        unsupported: Vec::new(),
+    };
+    calling
+        .carry_out(&mut executor, first, services, &directory)
+        .await;
+    while !executor.is_finished() {
+        let event = tokio::select! {
+            input = mailbox.recv() => event_for(input),
+            () = sleep_until(calling.timers.next_deadline()) => {
+                match calling.timers.take_due(Instant::now()) {
+                    Some(timer) => Event::TimerFired { timer },
+                    None => continue,
+                }
+            }
+        };
+        let commands = executor.handle(services.clock.now(), event, directory.as_ref());
+        calling
+            .carry_out(&mut executor, commands, services, &directory)
+            .await;
+    }
+
+    let ended_at = services.clock.now();
+    let Some(outcome) = executor.outcome().cloned() else {
+        tracing::error!(sip_call_id, %number, "the flow finished without an outcome; the call is not recorded");
+        return CallSummary {
+            ending: Ending::Flow(FlowEnding::FlowError),
+            final_code: calling.final_code,
+            unsupported: calling.unsupported,
+        };
+    };
+    match &outcome {
+        Outcome::FlowError { node, message } => {
+            tracing::error!(sip_call_id, %number, flow = %flow_id, version, ?node, message, "the call ended as a flow error");
+        }
+        other => {
+            tracing::info!(sip_call_id, %number, flow = %flow_id, version, outcome = ?other, "the call ended");
+        }
+    }
+    let ending = Ending::Flow(FlowEnding::of(&outcome));
+    let final_code = calling.final_code;
+    let unsupported = calling.unsupported;
+    let record = CallRecord {
+        tenant,
+        sip_call_id: handover.sip_call_id.clone(),
+        dialled_number: number,
+        caller_number: handover.call.caller_number,
+        caller_name: handover.call.caller_name,
+        flow_id,
+        flow_version: version,
+        started_at,
+        ended_at,
+        final_code,
+        outcome,
+        trace: executor.trace().to_vec(),
+    };
+    if let Err(error) = services.history.record(&record).await {
+        tracing::error!(sip_call_id = %record.sip_call_id, %error, "cannot record the finished call");
+    }
+    CallSummary {
+        ending,
+        final_code,
+        unsupported,
+    }
+}
+
+/// The per-call state the adapter keeps next to the executor.
+struct Calling<'a> {
+    control: &'a dyn CallControl,
+    sip_call_id: &'a str,
+    timers: Timers,
+    final_code: Option<u16>,
+    unsupported: Vec<&'static str>,
+}
+
+impl Calling<'_> {
+    /// Carry out a batch of commands in order. A command the connected siphon-sip cannot carry out is
+    /// reported to the executor, and its answer replaces the rest of the batch, which assumed the
+    /// step had happened.
+    async fn carry_out(
+        &mut self,
+        executor: &mut CallExecutor,
+        commands: Vec<Command>,
+        services: &Services,
+        directory: &StaticDirectory,
+    ) {
+        let mut queue = commands;
+        let mut index = 0;
+        while index < queue.len() {
+            let (action, name) = {
+                let command = &queue[index];
+                (translate(command), command_name(command))
+            };
+            match action {
+                Action::Reject { code, phrase } => {
+                    self.final_code = Some(code);
+                    self.reject(code, phrase).await;
+                }
+                Action::StartTimer { timer, after_ms } => self.timers.start(timer, after_ms),
+                Action::CancelTimer { timer } => self.timers.cancel(timer),
+                Action::Nothing => {}
+                Action::Unsupported { reason } => {
+                    tracing::warn!(
+                        sip_call_id = self.sip_call_id,
+                        command = name,
+                        reason,
+                        "a flow step cannot be carried out on the connected siphon-sip"
+                    );
+                    self.unsupported.push(name);
+                    queue = executor.handle(
+                        services.clock.now(),
+                        Event::CommandFailed {
+                            reason: reason.to_owned(),
+                        },
+                        directory,
+                    );
+                    index = 0;
+                    continue;
+                }
+            }
+            index += 1;
+        }
+    }
+
+    async fn reject(&self, code: u16, phrase: &'static str) {
+        match self.control.reject(code, phrase).await {
+            Ok(()) => {}
+            Err(VerbError::Gone) => tracing::info!(
+                sip_call_id = self.sip_call_id,
+                code,
+                "the call was already gone when its final response was due"
+            ),
+            Err(error) => tracing::error!(
+                sip_call_id = self.sip_call_id,
+                code,
+                %error,
+                "the call's final response could not be sent; siphon-sip's own deadline answers it"
+            ),
+        }
+    }
+}
+
+/// End a call that never entered a flow.
+async fn refuse(
+    control: &dyn CallControl,
+    sip_call_id: &str,
+    code: u16,
+    phrase: &'static str,
+    ending: Ending,
+) -> CallSummary {
+    let calling = Calling {
+        control,
+        sip_call_id,
+        timers: Timers::default(),
+        final_code: Some(code),
+        unsupported: Vec::new(),
+    };
+    calling.reject(code, phrase).await;
+    CallSummary {
+        ending,
+        final_code: Some(code),
+        unsupported: Vec::new(),
+    }
+}
+
+/// What the executor hears when siphon-sip ends a call it is still driving.
+fn event_for(input: Option<CallInput>) -> Event {
+    match input {
+        Some(CallInput::Ended { reason }) if reason == "cancelled" || reason == "bye" => {
+            Event::CallerHungUp
+        }
+        Some(CallInput::Ended { reason }) => Event::CommandFailed {
+            reason: format!("siphon-sip ended the call ({reason})"),
+        },
+        None => Event::CommandFailed {
+            reason: "the control connection closed".to_owned(),
+        },
+    }
+}
+
+/// The executor's timers, kept by the adapter.
+#[derive(Debug, Default)]
+struct Timers {
+    deadlines: HashMap<TimerId, Instant>,
+}
+
+impl Timers {
+    fn start(&mut self, timer: TimerId, after_ms: u64) {
+        self.deadlines
+            .insert(timer, Instant::now() + Duration::from_millis(after_ms));
+    }
+
+    fn cancel(&mut self, timer: TimerId) {
+        self.deadlines.remove(&timer);
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.deadlines.values().min().copied()
+    }
+
+    /// The earliest timer due at `now`, taken off the list.
+    fn take_due(&mut self, now: Instant) -> Option<TimerId> {
+        let due = self
+            .deadlines
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .min_by_key(|(_, deadline)| **deadline)
+            .map(|(timer, _)| *timer)?;
+        self.deadlines.remove(&due);
+        Some(due)
+    }
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn command_name(command: &Command) -> &'static str {
+    match command {
+        Command::Answer => "answer",
+        Command::Play { .. } => "play",
+        Command::PlayTone { .. } => "play_tone",
+        Command::StopPlayback => "stop_playback",
+        Command::Ring { .. } => "ring",
+        Command::CancelRing => "cancel_ring",
+        Command::Record { .. } => "record",
+        Command::StopRecording => "stop_recording",
+        Command::JoinQueue { .. } => "join_queue",
+        Command::LeaveQueue => "leave_queue",
+        Command::StartTimer { .. } => "start_timer",
+        Command::CancelTimer { .. } => "cancel_timer",
+        Command::Hangup { .. } => "hangup",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, PoisonError};
+
+    use siphon_pbx_core::{FlowId, TenantId};
+    use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId, PromptId};
+    use siphon_pbx_flow::model::{
+        Announcement, Block, Edge, Flow, Inbound, Node, Position, RingExtension, port,
+    };
+
+    use crate::control::VerbFuture;
+    use crate::history::RecordFuture;
+    use crate::resolve::ResolveFuture;
+
+    const NUMBER: &str = "+15550100";
+    const TENANT: &str = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
+    const FLOW: &str = "5d0c1b2a-3e4f-4a5b-8c6d-7e8f9a0b1c2d";
+
+    struct FakeControl {
+        rejects: Mutex<Vec<(u16, &'static str)>>,
+        answer: Result<(), VerbError>,
+    }
+
+    impl FakeControl {
+        fn answering(answer: Result<(), VerbError>) -> Self {
+            Self {
+                rejects: Mutex::new(Vec::new()),
+                answer,
+            }
+        }
+
+        fn rejects(&self) -> Vec<(u16, &'static str)> {
+            self.rejects
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl CallControl for FakeControl {
+        fn reject(&self, code: u16, phrase: &'static str) -> VerbFuture<'_> {
+            self.rejects
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((code, phrase));
+            let answer = self.answer.clone();
+            Box::pin(async move { answer })
+        }
+    }
+
+    enum Lookup {
+        Live(Flow),
+        Unknown,
+        Fails,
+        NeverAnswers,
+    }
+
+    struct FakeResolver(Lookup);
+
+    impl FlowResolver for FakeResolver {
+        fn resolve<'a>(&'a self, number: &'a str) -> ResolveFuture<'a> {
+            Box::pin(async move {
+                match &self.0 {
+                    Lookup::Live(flow) => Ok(Resolution::Live {
+                        tenant: TenantId::new(TENANT),
+                        flow_id: FlowId::new(FLOW),
+                        version: 3,
+                        flow: Arc::new(flow.clone()),
+                        directory: Arc::new(directory()),
+                    }),
+                    Lookup::Unknown => Ok(Resolution::Unknown),
+                    Lookup::Fails => Err(siphon_pbx_core::Error::Invalid(format!(
+                        "no database to look up {number}"
+                    ))),
+                    Lookup::NeverAnswers => {
+                        std::future::pending::<Result<Resolution, siphon_pbx_core::Error>>().await
+                    }
+                }
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeHistory(Mutex<Vec<CallRecord>>);
+
+    impl FakeHistory {
+        fn records(&self) -> Vec<CallRecord> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl CallHistory for FakeHistory {
+        fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(call.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now(&self) -> jiff::Timestamp {
+            "2026-09-16T15:28:00Z"
+                .parse()
+                .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        }
+    }
+
+    fn directory() -> StaticDirectory {
+        StaticDirectory::new()
+            .with_extension("201", true)
+            .with_prompt("welcome", 3_000)
+    }
+
+    fn node(id: &str, block: Block) -> Node {
+        Node {
+            id: NodeId::from(id),
+            position: Position::default(),
+            label: None,
+            block,
+        }
+    }
+
+    fn edge(from: &str, port: &str, to: &str) -> Edge {
+        Edge {
+            from: NodeId::from(from),
+            port: PortId::from(port),
+            to: NodeId::from(to),
+        }
+    }
+
+    fn flow(nodes: Vec<Node>, edges: Vec<Edge>) -> Flow {
+        let mut all = vec![node(
+            "inbound",
+            Block::Inbound(Inbound {
+                numbers: vec![NUMBER.to_owned()],
+            }),
+        )];
+        all.extend(nodes);
+        Flow {
+            name: "Main line".to_owned(),
+            nodes: all,
+            edges,
+        }
+    }
+
+    fn hang_up_flow() -> Flow {
+        flow(
+            vec![node("bye", Block::HangUp)],
+            vec![edge("inbound", port::NEXT, "bye")],
+        )
+    }
+
+    fn announcement_flow() -> Flow {
+        flow(
+            vec![
+                node(
+                    "welcome",
+                    Block::Announcement(Announcement {
+                        prompt: PromptId::from("welcome"),
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "welcome"),
+                edge("welcome", port::NEXT, "bye"),
+            ],
+        )
+    }
+
+    fn ring_flow() -> Flow {
+        flow(
+            vec![
+                node(
+                    "desk",
+                    Block::RingExtension(RingExtension {
+                        extension: ExtensionId::from("201"),
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "desk"),
+                edge("desk", port::NO_ANSWER, "bye"),
+                edge("desk", port::BUSY, "bye"),
+                edge("desk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    fn handover(dialled_number: Option<&str>) -> Handover {
+        Handover {
+            sip_call_id: "e2e-1@example.invalid".to_owned(),
+            call: IncomingCall {
+                dialled_number: dialled_number.map(str::to_owned),
+                caller_number: "+15550142".to_owned(),
+                caller_name: "Test Caller".to_owned(),
+            },
+        }
+    }
+
+    struct Finished {
+        summary: CallSummary,
+        rejects: Vec<(u16, &'static str)>,
+        records: Vec<CallRecord>,
+    }
+
+    async fn call(lookup: Lookup, handover: Handover, answer: Result<(), VerbError>) -> Finished {
+        let control = FakeControl::answering(answer);
+        let history = Arc::new(FakeHistory::default());
+        let services = Services {
+            resolver: Arc::new(FakeResolver(lookup)),
+            history: Arc::clone(&history) as Arc<dyn CallHistory>,
+            clock: Arc::new(FixedClock),
+        };
+        // Held open for the whole call: a closed mailbox means siphon-sip went away.
+        let (sender, mailbox) = mpsc::channel(MAILBOX_DEPTH);
+        let summary = run(handover, &control, mailbox, &services).await;
+        drop(sender);
+        Finished {
+            summary,
+            rejects: control.rejects(),
+            records: history.records(),
+        }
+    }
+
+    fn visited(record: &CallRecord) -> Vec<String> {
+        let mut nodes: Vec<String> = Vec::new();
+        for entry in &record.trace {
+            if let Some(node) = &entry.node
+                && nodes.last() != Some(&node.to_string())
+            {
+                nodes.push(node.to_string());
+            }
+        }
+        nodes
+    }
+
+    #[tokio::test]
+    async fn an_unknown_number_is_rejected_404_and_not_recorded() {
+        let finished = call(Lookup::Unknown, handover(Some(NUMBER)), Ok(())).await;
+        assert_eq!(finished.rejects, vec![(404, "Not Found")]);
+        assert_eq!(finished.summary.ending, Ending::UnknownNumber);
+        assert_eq!(finished.summary.final_code, Some(404));
+        assert!(finished.records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_that_dials_no_number_is_rejected_404() {
+        let finished = call(Lookup::Live(hang_up_flow()), handover(None), Ok(())).await;
+        assert_eq!(finished.rejects, vec![(404, "Not Found")]);
+        assert_eq!(finished.summary.ending, Ending::UnknownNumber);
+        assert!(finished.records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_flow_that_hangs_up_is_rejected_480_and_recorded_with_its_path() {
+        let finished = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER)), Ok(())).await;
+        assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+        assert!(finished.summary.unsupported.is_empty());
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(record.sip_call_id, "e2e-1@example.invalid");
+        assert_eq!(record.dialled_number, NUMBER);
+        assert_eq!(record.caller_number, "+15550142");
+        assert_eq!(record.caller_name, "Test Caller");
+        assert_eq!(record.flow_id, FlowId::new(FLOW));
+        assert_eq!(record.flow_version, 3);
+        assert_eq!(record.final_code, Some(480));
+        assert_eq!(
+            record.outcome,
+            Outcome::HungUp {
+                node: NodeId::from("bye")
+            }
+        );
+        assert_eq!(visited(record), vec!["inbound", "bye"]);
+    }
+
+    #[tokio::test]
+    async fn an_announcement_is_refused_and_the_call_ends_500_as_a_flow_error_at_that_block() {
+        let finished = call(
+            Lookup::Live(announcement_flow()),
+            handover(Some(NUMBER)),
+            Ok(()),
+        )
+        .await;
+        assert_eq!(finished.rejects, vec![(500, "Server Internal Error")]);
+        assert_eq!(finished.summary.unsupported, vec!["answer"]);
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::FlowError));
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(record.final_code, Some(500));
+        assert!(
+            matches!(
+                &record.outcome,
+                Outcome::FlowError { node: Some(node), message }
+                    if *node == NodeId::from("welcome") && message.contains("WebSocket")
+            ),
+            "{:?}",
+            record.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ring_is_refused_with_500_and_leaves_no_timer_running() {
+        let finished = call(Lookup::Live(ring_flow()), handover(Some(NUMBER)), Ok(())).await;
+        assert_eq!(finished.rejects, vec![(500, "Server Internal Error")]);
+        assert_eq!(finished.summary.unsupported, vec!["ring"]);
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(
+                &record.outcome,
+                Outcome::FlowError { node: Some(node), message }
+                    if *node == NodeId::from("desk") && message.contains("ring")
+            ),
+            "{:?}",
+            record.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_is_rejected_500_and_not_recorded() {
+        let finished = call(Lookup::Fails, handover(Some(NUMBER)), Ok(())).await;
+        assert_eq!(finished.rejects, vec![(500, "Server Internal Error")]);
+        assert_eq!(finished.summary.ending, Ending::LookupFailed);
+        assert!(finished.records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_ended_during_the_lookup_is_sent_nothing() {
+        let control = FakeControl::answering(Ok(()));
+        let history = Arc::new(FakeHistory::default());
+        let services = Services {
+            resolver: Arc::new(FakeResolver(Lookup::NeverAnswers)),
+            history: Arc::clone(&history) as Arc<dyn CallHistory>,
+            clock: Arc::new(FixedClock),
+        };
+        let (sender, mailbox) = mpsc::channel(MAILBOX_DEPTH);
+        sender
+            .send(CallInput::Ended {
+                reason: "cancelled".to_owned(),
+            })
+            .await
+            .unwrap_or_else(|error| panic!("mailbox closed: {error}"));
+        let summary = run(handover(Some(NUMBER)), &control, mailbox, &services).await;
+        assert_eq!(summary.ending, Ending::EndedBeforeFlow);
+        assert_eq!(summary.final_code, None);
+        assert!(control.rejects().is_empty());
+        assert!(history.records().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_already_gone_when_its_final_response_is_due_is_still_recorded() {
+        let finished = call(
+            Lookup::Live(hang_up_flow()),
+            handover(Some(NUMBER)),
+            Err(VerbError::Gone),
+        )
+        .await;
+        assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);
+        assert_eq!(finished.records.len(), 1);
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+    }
+
+    #[test]
+    fn timers_come_due_in_deadline_order_and_a_cancelled_one_never_does() {
+        let mut timers = Timers::default();
+        let start = Instant::now();
+        timers.start(TimerId(1), 5_000);
+        timers.start(TimerId(2), 1_000);
+        timers.start(TimerId(3), 3_000);
+        timers.cancel(TimerId(3));
+        assert_eq!(timers.take_due(start), None, "nothing is due yet");
+        let later = start + Duration::from_millis(6_000);
+        assert_eq!(timers.take_due(later), Some(TimerId(2)));
+        assert_eq!(timers.take_due(later), Some(TimerId(1)));
+        assert_eq!(timers.take_due(later), None);
+        assert_eq!(timers.next_deadline(), None);
+    }
+}

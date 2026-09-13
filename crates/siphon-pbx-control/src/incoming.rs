@@ -1,0 +1,269 @@
+//! What siphon-sip says about a call it hands over, read into what a flow routes on.
+//!
+//! The `StasisStart` payload carries the INVITE as siphon-sip received it (`invite.ruri` and every
+//! header, in order), so the dialled number is the user part of the Request-URI and the caller is the
+//! From header. Nothing is normalised here: a number is matched exactly as it arrived.
+
+/// The parts of a handed-over call a flow needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingCall {
+    /// The user part of the Request-URI; none when the URI has no user part.
+    pub dialled_number: Option<String>,
+    /// The user part of the From URI, empty when it has none.
+    pub caller_number: String,
+    /// The From display name, empty when none was sent.
+    pub caller_name: String,
+}
+
+/// Why a `StasisStart` payload could not be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IncomingError {
+    #[error("the handover carries no INVITE")]
+    NoInvite,
+    #[error("the request URI {0:?} is not a sip, sips or tel URI")]
+    UnsupportedUri(String),
+    #[error("the INVITE has no From header")]
+    NoFrom,
+}
+
+/// Read a `StasisStart` payload.
+pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError> {
+    let invite = payload.get("invite").ok_or(IncomingError::NoInvite)?;
+    let ruri = invite
+        .get("ruri")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(IncomingError::NoInvite)?;
+    let dialled_number =
+        uri_user(ruri).ok_or_else(|| IncomingError::UnsupportedUri(ruri.to_owned()))?;
+    let from = invite
+        .get("headers")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|header| {
+            let pair = header.as_array()?;
+            let name = pair.first()?.as_str()?;
+            let value = pair.get(1)?.as_str()?;
+            // RFC 3261 §7.3.3: `f` is the compact form of From.
+            (name.eq_ignore_ascii_case("from") || name.eq_ignore_ascii_case("f")).then_some(value)
+        })
+        .ok_or(IncomingError::NoFrom)?;
+    let (caller_name, from_uri) = name_addr(from);
+    Ok(IncomingCall {
+        dialled_number,
+        caller_number: uri_user(from_uri).flatten().unwrap_or_default(),
+        caller_name,
+    })
+}
+
+/// The user part of a sip, sips or tel URI: `Some(None)` when the URI has none, `None` when it is a
+/// URI of another kind.
+fn uri_user(uri: &str) -> Option<Option<String>> {
+    let (scheme, rest) = uri.split_once(':')?;
+    if scheme.eq_ignore_ascii_case("tel") {
+        let number = rest.split(';').next().unwrap_or_default();
+        return Some((!number.is_empty()).then(|| percent_decode(number)));
+    }
+    if !(scheme.eq_ignore_ascii_case("sip") || scheme.eq_ignore_ascii_case("sips")) {
+        return None;
+    }
+    let before_headers = rest.split('?').next().unwrap_or(rest);
+    let Some((userinfo, _host)) = before_headers.split_once('@') else {
+        return Some(None);
+    };
+    // RFC 3261 §19.1.1: userinfo is the user, then an optional `:password`; a telephone-subscriber
+    // user carries its own `;` parameters.
+    let user = userinfo.split([';', ':']).next().unwrap_or_default();
+    Some((!user.is_empty()).then(|| percent_decode(user)))
+}
+
+/// Split a From value into its display name and URI (RFC 3261 §20.10: name-addr or addr-spec).
+fn name_addr(value: &str) -> (String, &str) {
+    let value = value.trim();
+    let (name, rest) = match value.strip_prefix('"') {
+        Some(quoted) => quoted_string(quoted),
+        None => match value.find('<') {
+            Some(open) => (value[..open].trim().to_owned(), &value[open..]),
+            // An addr-spec: the URI runs to the first header parameter.
+            None => return (String::new(), value.split(';').next().unwrap_or(value)),
+        },
+    };
+    let rest = rest.trim_start();
+    match rest.strip_prefix('<') {
+        Some(inner) => (name, inner.split('>').next().unwrap_or(inner)),
+        None => (name, rest.split(';').next().unwrap_or(rest)),
+    }
+}
+
+/// A quoted string's content up to its closing quote, with backslash escapes undone, and what
+/// follows it.
+fn quoted_string(text: &str) -> (String, &str) {
+    let mut name = String::new();
+    let mut characters = text.char_indices();
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '\\' => {
+                if let Some((_, escaped)) = characters.next() {
+                    name.push(escaped);
+                }
+            }
+            '"' => return (name, &text[index + 1..]),
+            other => name.push(other),
+        }
+    }
+    (name, "")
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(index + 1).and_then(hex_value),
+                bytes.get(index + 2).and_then(hex_value),
+            )
+        {
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_value(byte: &u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn payload_with_headers(ruri: &str, headers: Vec<serde_json::Value>) -> serde_json::Value {
+        json!({
+            "invite": { "method": "INVITE", "ruri": ruri, "headers": headers, "body": null },
+            "source_ip": "192.0.2.10",
+            "source_port": 5060,
+            "transport": "udp",
+            "vars": {}
+        })
+    }
+
+    fn payload(ruri: &str, from: &str) -> serde_json::Value {
+        payload_with_headers(
+            ruri,
+            vec![
+                json!(["Via", "SIP/2.0/UDP 192.0.2.10:5060;branch=z9hG4bK-1"]),
+                json!(["From", from]),
+                json!(["To", format!("<{ruri}>")]),
+            ],
+        )
+    }
+
+    const FROM: &str = "<sip:+15550142@example.com>;tag=1";
+
+    #[test]
+    fn the_dialled_number_is_the_user_part_of_the_request_uri() {
+        let call = parse(&payload(
+            "sip:+15550100@pbx.example.com;transport=udp",
+            FROM,
+        ))
+        .expect("parse");
+        assert_eq!(call.dialled_number.as_deref(), Some("+15550100"));
+    }
+
+    #[test]
+    fn sips_uris_user_parameters_ports_and_percent_encoding_are_understood() {
+        for (ruri, expected) in [
+            ("sips:204@pbx.example.com", "204"),
+            ("sip:+15550100;npdi@pbx.example.com", "+15550100"),
+            ("sip:%2B15550100@pbx.example.com", "+15550100"),
+            ("SIP:0201@pbx.example.com:5080", "0201"),
+        ] {
+            let call = parse(&payload(ruri, FROM)).expect("parse");
+            assert_eq!(call.dialled_number.as_deref(), Some(expected), "{ruri}");
+        }
+    }
+
+    #[test]
+    fn a_tel_uri_gives_its_subscriber_number() {
+        let call = parse(&payload("tel:+15550100;phone-context=example.com", FROM)).expect("parse");
+        assert_eq!(call.dialled_number.as_deref(), Some("+15550100"));
+    }
+
+    #[test]
+    fn a_request_uri_without_a_user_part_dials_nothing() {
+        let call = parse(&payload("sip:pbx.example.com", FROM)).expect("parse");
+        assert_eq!(call.dialled_number, None);
+    }
+
+    #[test]
+    fn other_uri_schemes_are_refused() {
+        assert_eq!(
+            parse(&payload("urn:service:sos", FROM)),
+            Err(IncomingError::UnsupportedUri("urn:service:sos".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_caller_is_the_from_header_with_its_display_name() {
+        for (from, number, name) in [
+            (
+                "\"Test Caller\" <sip:+15550142@example.com>;tag=abc",
+                "+15550142",
+                "Test Caller",
+            ),
+            (
+                "Test Caller <sip:+15550142@example.com>;tag=abc",
+                "+15550142",
+                "Test Caller",
+            ),
+            ("<sips:alice@example.com>;tag=abc", "alice", ""),
+            ("sip:+15550142@example.com;tag=abc", "+15550142", ""),
+            (
+                "\"Say \\\"hi\\\"\" <tel:+15550142>",
+                "+15550142",
+                "Say \"hi\"",
+            ),
+            ("<sip:example.com>;tag=abc", "", ""),
+        ] {
+            let call = parse(&payload("sip:+15550100@pbx.example.com", from)).expect("parse");
+            assert_eq!(call.caller_number, number, "{from}");
+            assert_eq!(call.caller_name, name, "{from}");
+        }
+    }
+
+    #[test]
+    fn header_names_match_whatever_their_case_and_the_compact_form_counts() {
+        for name in ["from", "FROM", "f"] {
+            let call = parse(&payload_with_headers(
+                "sip:+15550100@pbx.example.com",
+                vec![json!([name, FROM])],
+            ))
+            .expect("parse");
+            assert_eq!(call.caller_number, "+15550142", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_handover_without_an_invite_or_a_from_header_is_refused() {
+        assert_eq!(parse(&json!({ "vars": {} })), Err(IncomingError::NoInvite));
+        assert_eq!(
+            parse(&payload_with_headers(
+                "sip:+15550100@pbx.example.com",
+                vec![json!(["To", "<sip:+15550100@pbx.example.com>"])],
+            )),
+            Err(IncomingError::NoFrom)
+        );
+    }
+}

@@ -42,8 +42,9 @@ export function Mailboxes() {
         <div className="notice warn">
           <Icon name="warning" />
           <span>
-            Mailboxes can be built and reached by a flow in simulation. Recording and listening to messages arrives with
-            the live call path.
+            Mailboxes can be built and reached by a flow in simulation. Recording messages needs a siphon-sip that can
+            answer a call with media and record it, which the connected version cannot do yet: a live call reaching a
+            voicemail block ends with an error its trace explains.
           </span>
         </div>
         <div className="card" style={{ overflow: "hidden" }}>

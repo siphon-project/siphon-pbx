@@ -79,9 +79,13 @@ export function Settings({ me, onSignedOut }: { me: Me; onSignedOut: () => void 
               <div className="notice warn">
                 <Icon name="warning" />
                 <span>
-                  siphon-pbx drives calls through siphon-sip's control plane. The pieces a PBX needs there are still
-                  being added, so nothing here rings a phone yet. Everything else is real: flows are validated,
-                  published, versioned and simulated against the same engine that will run the calls.
+                  {!system
+                    ? "Checking…"
+                    : !system.live_calls.configured
+                      ? "This siphon-pbx takes no live calls: no siphon-sip control plane is configured. Flows are still validated, published, versioned and simulated against the same engine that runs live calls."
+                      : !system.live_calls.connected
+                        ? "Live calls are configured, but siphon-sip's control plane is not answering. Until it does, siphon-sip answers calls itself with 503."
+                        : "Connected to siphon-sip's control plane. A call runs its flow's routing (schedules, overrides, variables) and ends; announcements, menus, ringing, queues and voicemail need media and ringing the connected siphon-sip cannot do yet, so a call reaching one ends with an error its trace explains."}
                 </span>
               </div>
             </div>

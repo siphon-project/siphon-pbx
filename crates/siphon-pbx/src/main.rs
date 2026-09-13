@@ -8,7 +8,8 @@
 //!
 //! On start it waits for Postgres, applies migrations (waiting, rather than breaking an older
 //! release still running next to it during a rolling upgrade), registers itself in the instance
-//! registry and serves. Until setup has been done it prints a one-time setup link.
+//! registry and serves. Until setup has been done it prints a one-time setup link. When siphon-sip's
+//! control plane is configured it also takes the calls siphon-sip hands over.
 
 mod capture;
 mod secrets;
@@ -19,10 +20,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use siphon_pbx_api::{AppState, Metrics, SetupGate};
+use siphon_pbx_control::actor::Services;
+use siphon_pbx_control::clock::SystemClock;
+use siphon_pbx_control::history::DatabaseHistory;
+use siphon_pbx_control::resolve::DatabaseResolver;
+use siphon_pbx_control::supervisor::{self, Settings};
 use siphon_pbx_core::config::Config;
 use siphon_pbx_core::db::Database;
+use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
 use siphon_pbx_core::{instances, password, setup};
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -39,7 +47,8 @@ usage:
 
 The configuration file is optional (YAML); SIPHON_PBX_CONFIG names one too. Environment variables
 override it: SIPHON_PBX_LISTEN, SIPHON_PBX_PUBLIC_URL, SIPHON_PBX_DATABASE_URL,
-SIPHON_PBX_DATABASE_PASSWORD_FILE. Logging follows RUST_LOG (default: info).";
+SIPHON_PBX_DATABASE_PASSWORD_FILE, and for live calls SIPHON_PBX_CONTROL_URL,
+SIPHON_PBX_CONTROL_APP and SIPHON_PBX_CONTROL_TOKEN_FILE. Logging follows RUST_LOG (default: info).";
 
 enum Command {
     Serve { config: Option<PathBuf> },
@@ -126,6 +135,16 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
     let config = Config::load(config_file.as_deref(), |name| std::env::var(name).ok())
         .map_err(|error| error.to_string())?;
     tracing::info!(release = RELEASE, listen = %config.listen, "siphon-pbx starting");
+    // Read the control plane token before anything starts, so a missing or empty token file stops
+    // the process with a clear error instead of surfacing at the first call.
+    let control = match &config.control {
+        Some(control) => Some(Settings {
+            url: control.url.clone(),
+            app: control.app.clone(),
+            token: control.token().map_err(|error| error.to_string())?,
+        }),
+        None => None,
+    };
 
     let database = Database::new(&config.database).map_err(|error| error.to_string())?;
     database
@@ -158,12 +177,36 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         );
     }
 
+    let live_calls = Arc::new(LiveCalls::default());
+    let (stop_live_calls, live_calls_stopping) = watch::channel(false);
+    let supervising = match control {
+        Some(settings) => {
+            tracing::info!(url = %settings.url, app = %settings.app, "taking calls from siphon-sip's control plane");
+            let services = Services {
+                resolver: Arc::new(DatabaseResolver::new(database.clone())),
+                history: Arc::new(DatabaseHistory::new(database.clone())),
+                clock: Arc::new(SystemClock),
+            };
+            Some(tokio::spawn(supervisor::supervise(
+                settings,
+                services,
+                Arc::clone(&live_calls),
+                live_calls_stopping,
+            )))
+        }
+        None => {
+            tracing::info!("no control plane is configured, so this process takes no live calls");
+            None
+        }
+    };
+
     let state = AppState {
         database: database.clone(),
         setup: Arc::new(setup_gate),
         secure_cookies: config.secure_cookies(),
         release: RELEASE,
         metrics: Arc::new(Metrics::default()),
+        live_calls,
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),
@@ -191,6 +234,13 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         .await
         .map_err(|error| format!("the HTTP server failed: {error}"));
 
+    // Calls first: they get a moment to finish while the database is still there to record them.
+    let _ = stop_live_calls.send(true);
+    if let Some(supervising) = supervising
+        && let Err(error) = supervising.await
+    {
+        tracing::error!(%error, "the live call supervisor ended abnormally");
+    }
     for task in collecting {
         task.abort();
     }

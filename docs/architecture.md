@@ -58,9 +58,11 @@ routing decision is made by siphon-pbx's flow engine.
 Being the only interface to siphon-sip asks things of the control plane it does not do yet: taking calls
 and registrations with no script, ringing a phone while keeping the caller unanswered and in the
 controller's hands, relaying a phone's hold on a controlled call, and reaching phones registered over
-TCP, TLS or WebSocket. These are being added to siphon-sip. Until they land, the live call path does not
-exist here, and nothing in this repository pretends otherwise: no routing script, no answering callers
-first to imitate a dial.
+TCP, TLS or WebSocket. These are being added to siphon-sip. Until they land, a handed-over call runs only
+the routing part of its flow (schedules, overrides, variables) and ends: a step that needs media or a
+ringing phone is reported to the flow as a command the connected siphon-sip could not carry out, and the
+call ends as a flow error its trace explains. Nothing here pretends otherwise: no answering callers first
+to imitate a dial, and no 200 with nothing behind it.
 
 ### Rolling upgrades
 
