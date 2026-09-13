@@ -7,6 +7,7 @@
 // Test helpers unwrap: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture::{self, Packet};
 use siphon_pbx_core::error::Error;
 use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate};
@@ -20,6 +21,7 @@ use siphon_pbx_core::testing::TestDatabase;
 use siphon_pbx_core::toggles::{self, ToggleSettings};
 use siphon_pbx_core::{TenantId, UserId, directory, instances, prompts, queues, sessions};
 use siphon_pbx_flow::directory::Directory;
+use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId, NodeId, PromptId, QueueId, ScheduleId};
 use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, RingExtension, port};
 use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
@@ -808,5 +810,216 @@ async fn capture_retention_drops_a_months_partition_whole() {
     assert_eq!(dropped, vec!["capture_packets_2026_01".to_owned()]);
     let again = capture::prune(database, 30, now).await.expect("prune");
     assert!(again.is_empty(), "this month and next are kept");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let seen = directory::load(database, &tenant).await.expect("directory");
+    let lookup = |number: &'static str| flows::live_for_number(database, number);
+    assert!(
+        lookup("+15550100").await.expect("lookup").is_none(),
+        "nothing is published yet"
+    );
+
+    let created = flows::create(database, &tenant, "Main line")
+        .await
+        .expect("flow");
+    let id = created.summary.id.clone();
+    flows::save_draft(
+        database,
+        &tenant,
+        &id,
+        1,
+        &ring_flow("Main line", "+15550100", "201"),
+    )
+    .await
+    .expect("save");
+    assert!(matches!(
+        flows::publish(database, &tenant, &id, 2, &user, &seen)
+            .await
+            .expect("publish"),
+        PublishOutcome::Published { version: 1, .. }
+    ));
+    let live = lookup("+15550100")
+        .await
+        .expect("lookup")
+        .expect("the number leads somewhere");
+    assert_eq!(live.tenant, tenant);
+    assert_eq!(live.flow_id, id);
+    assert_eq!(live.version, 1);
+    assert_eq!(live.document, ring_flow("Main line", "+15550100", "201"));
+    assert!(
+        lookup("+15550199").await.expect("lookup").is_none(),
+        "an unknown number leads nowhere"
+    );
+
+    // New calls enter the newest version; making an earlier one live again takes them back there.
+    flows::save_draft(
+        database,
+        &tenant,
+        &id,
+        2,
+        &ring_flow("Main line", "+15550100", "202"),
+    )
+    .await
+    .expect("save");
+    assert!(matches!(
+        flows::publish(database, &tenant, &id, 3, &user, &seen)
+            .await
+            .expect("publish"),
+        PublishOutcome::Published { version: 2, .. }
+    ));
+    let live = lookup("+15550100").await.expect("lookup").expect("live");
+    assert_eq!(live.version, 2);
+    assert_eq!(live.document, ring_flow("Main line", "+15550100", "202"));
+    flows::make_live(database, &tenant, &id, 1, &seen)
+        .await
+        .expect("make live")
+        .expect("still valid");
+    let live = lookup("+15550100").await.expect("lookup").expect("live");
+    assert_eq!(live.version, 1);
+    assert_eq!(live.document, ring_flow("Main line", "+15550100", "201"));
+
+    // A number the live version no longer carries stops leading here.
+    flows::save_draft(
+        database,
+        &tenant,
+        &id,
+        3,
+        &ring_flow("Main line", "+15550101", "201"),
+    )
+    .await
+    .expect("save");
+    assert!(matches!(
+        flows::publish(database, &tenant, &id, 4, &user, &seen)
+            .await
+            .expect("publish"),
+        PublishOutcome::Published { version: 3, .. }
+    ));
+    assert!(lookup("+15550100").await.expect("lookup").is_none());
+    assert_eq!(
+        lookup("+15550101")
+            .await
+            .expect("lookup")
+            .expect("live")
+            .version,
+        3
+    );
+
+    flows::delete(database, &tenant, &id).await.expect("delete");
+    assert!(
+        lookup("+15550101").await.expect("lookup").is_none(),
+        "a deleted flow leads nowhere"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let seen = directory::load(database, &tenant).await.expect("directory");
+    let created = flows::create(database, &tenant, "Main line")
+        .await
+        .expect("flow");
+    let id = created.summary.id.clone();
+    flows::save_draft(
+        database,
+        &tenant,
+        &id,
+        1,
+        &ring_flow("Main line", "+15550100", "201"),
+    )
+    .await
+    .expect("save");
+    flows::publish(database, &tenant, &id, 2, &user, &seen)
+        .await
+        .expect("publish");
+
+    let started: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
+    let ended: jiff::Timestamp = "2026-09-16T15:28:00.250Z".parse().expect("timestamp");
+    let outcome = Outcome::FlowError {
+        node: Some(NodeId::from("ring")),
+        message: "this step could not be carried out: ringing a phone is not available".to_owned(),
+    };
+    let trace = vec![
+        TraceEntry {
+            at: started,
+            node: Some(NodeId::from("inbound")),
+            step: Step::Entered { block: "inbound" },
+        },
+        TraceEntry {
+            at: started,
+            node: Some(NodeId::from("ring")),
+            step: Step::Entered {
+                block: "ring_extension",
+            },
+        },
+        TraceEntry {
+            at: ended,
+            node: Some(NodeId::from("ring")),
+            step: Step::Finished {
+                outcome: outcome.clone(),
+            },
+        },
+    ];
+    let record = CallRecord {
+        tenant: tenant.clone(),
+        sip_call_id: "e2e-500-1@example.invalid".to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        flow_id: id.clone(),
+        flow_version: 1,
+        started_at: started,
+        ended_at: ended,
+        final_code: Some(500),
+        outcome: outcome.clone(),
+        trace: trace.clone(),
+    };
+    calls::record(database, &record).await.expect("record");
+
+    let found = calls::by_sip_call_id(database, &tenant, "e2e-500-1@example.invalid")
+        .await
+        .expect("read");
+    assert_eq!(found.len(), 1);
+    let call = &found[0];
+    assert_eq!(call.sip_call_id, "e2e-500-1@example.invalid");
+    assert_eq!(call.dialled_number, "+15550100");
+    assert_eq!(call.caller_number, "+15550142");
+    assert_eq!(call.caller_name, "Test Caller");
+    assert_eq!(call.flow_id.as_ref(), Some(&id));
+    assert_eq!(call.flow_version, 1);
+    assert_eq!(call.started_at, started);
+    assert_eq!(call.ended_at, ended);
+    assert_eq!(call.final_code, Some(500));
+    assert_eq!(call.outcome, serde_json::to_value(&outcome).unwrap());
+    assert_eq!(call.trace, serde_json::to_value(&trace).unwrap());
+    assert!(
+        calls::by_sip_call_id(database, &tenant, "someone-else@example.invalid")
+            .await
+            .expect("read")
+            .is_empty()
+    );
+
+    // The history stays when the flow goes.
+    flows::delete(database, &tenant, &id).await.expect("delete");
+    let kept = calls::by_sip_call_id(database, &tenant, "e2e-500-1@example.invalid")
+        .await
+        .expect("read");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].flow_id, None);
+    assert_eq!(kept[0].flow_version, 1);
+
+    // A record that ends before it started is refused rather than stored.
+    let backwards = CallRecord {
+        started_at: ended,
+        ended_at: started,
+        ..record
+    };
+    assert!(calls::record(database, &backwards).await.is_err());
     test.finish().await.expect("cleanup");
 }

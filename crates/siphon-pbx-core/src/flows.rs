@@ -486,6 +486,42 @@ pub async fn delete(database: &Database, tenant: &TenantId, id: &FlowId) -> Resu
     Ok(())
 }
 
+/// What a dialled number leads to: the live version of the flow that claims it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveFlow {
+    pub tenant: TenantId,
+    pub flow_id: FlowId,
+    pub version: i32,
+    pub document: Flow,
+}
+
+/// The flow version a call to `number` enters, if a published flow claims the number. A number leads
+/// to one flow on the whole system, so the number alone also decides the tenant.
+pub async fn live_for_number(database: &Database, number: &str) -> Result<Option<LiveFlow>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT flow_numbers.tenant_id::text, flows.id::text, flows.live_version,
+                    flow_versions.document::text
+             FROM flow_numbers
+             JOIN flows ON flows.id = flow_numbers.flow_id
+             JOIN flow_versions ON flow_versions.flow_id = flows.id
+                               AND flow_versions.version = flows.live_version
+             WHERE flow_numbers.number = $1",
+            &[&number],
+        )
+        .await?;
+    row.map(|row| {
+        Ok(LiveFlow {
+            tenant: TenantId::new(row.get::<_, String>(0)),
+            flow_id: FlowId::new(row.get::<_, String>(1)),
+            version: row.get(2),
+            document: parse_stored("flow version", row.get(3))?,
+        })
+    })
+    .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

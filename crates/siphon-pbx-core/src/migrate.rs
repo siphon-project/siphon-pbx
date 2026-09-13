@@ -50,6 +50,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 1,
         sql: include_str!("../migrations/0002_capture.sql"),
     },
+    // Expanding: it only adds the call history.
+    Migration {
+        version: 3,
+        name: "calls",
+        compatible_from: 1,
+        sql: include_str!("../migrations/0003_calls.sql"),
+    },
 ];
 
 /// The schema version this release is written against.
