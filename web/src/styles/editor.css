@@ -209,6 +209,21 @@
   height: 28px;
 }
 
+/* The picker a cable let go of over empty canvas opens: the palette's list, where the cable ended. */
+.block-picker {
+  position: absolute;
+  z-index: 6;
+  width: 240px;
+  max-height: 340px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.block-picker .palette-item {
+  cursor: pointer;
+}
+
 /* Blocks on the canvas */
 .block-node {
   width: 156px;

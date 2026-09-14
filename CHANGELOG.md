@@ -144,6 +144,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 - An API token may send 120 requests a minute to `/mcp` on each instance. Past that its requests are
   answered 429 with `Retry-After` until its minute is over, other tokens carry on, and each refusal
   counts in `siphon_pbx_mcp_rate_limited_total`.
+- In the flow editor, a cable dragged from a block's port and let go of over empty canvas opens a list
+  of the blocks it can lead to, searchable like the palette. The block picked is placed where the cable
+  ended with the cable plugged into it, and is selected; one undo takes both back. A port that already
+  had a cable is rewired. Escape or a click outside closes the list and changes nothing.
 
 ### Changed
 

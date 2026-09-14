@@ -15,6 +15,9 @@ import { nodeSummary } from "./summary";
 /// Matches .block-node in editor.css.
 export const BLOCK_WIDTH = 156;
 
+/// How far down its block the middle of the input jack sits. Matches .jack-in in editor.css.
+export const INPUT_JACK_TOP = 22;
+
 export interface Size {
   width: number;
   height: number;

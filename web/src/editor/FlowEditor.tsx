@@ -10,6 +10,7 @@ import {
   BackgroundVariant,
   type Connection,
   type Edge as FlowEdge,
+  type FinalConnectionState,
   type Node as RfNode,
   type NodeChange,
   ReactFlow,
@@ -23,14 +24,16 @@ import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
 import { toast, toastError } from "../components/Toasts";
 import { useDirectory } from "../directory";
-import { CATALOGUE, FAMILY_NAMES, type Family, newBlock } from "../flow/catalogue";
-import { type BlockType, type Flow, type FlowNode, newNodeId, ports } from "../flow/model";
+import { newBlock } from "../flow/catalogue";
+import { type BlockType, type Flow, type Position, ports } from "../flow/model";
 import { ago } from "../format";
 import { makeOverride } from "../overrides";
 import { Link, navigate } from "../router";
 import { BlockForm } from "./BlockForm";
+import { BlockList, BlockPicker } from "./BlockList";
 import { BlockNode, type BlockNodeData } from "./BlockNode";
-import { canvasNodes, rememberSizes, type Size } from "./canvas";
+import { type CableEnd, looseCable, placeBlock, wire } from "./cables";
+import { canvasNodes, INPUT_JACK_TOP, rememberSizes, type Size } from "./canvas";
 import { tidy } from "./layout";
 import { SimulationPanel } from "./SimulationPanel";
 
@@ -46,6 +49,16 @@ export function FlowEditor({ id }: { id: string }) {
 }
 
 type Tab = "block" | "flow" | "history";
+
+/** A cable let go of over empty canvas, waiting for the block picked to plug into. */
+interface DroppedCable {
+  from: CableEnd;
+  /** Where the picked block goes on the canvas: with its input jack where the cable was let go of. */
+  position: Position;
+  /** Where the cable was let go of within the canvas element, and the element's size, for the picker. */
+  at: { x: number; y: number };
+  within: { width: number; height: number };
+}
 
 function Editor({ id }: { id: string }) {
   const directory = useDirectory();
@@ -64,10 +77,11 @@ function Editor({ id }: { id: string }) {
   const [simulating, setSimulating] = useState(false);
   const [simulation, setSimulation] = useState<Simulation | null>(null);
   const [versions, setVersions] = useState<FlowVersion[] | null>(null);
-  const [filter, setFilter] = useState("");
   const [deleting, setDeleting] = useState(false);
+  const [cable, setCable] = useState<DroppedCable | null>(null);
   const undo = useRef<Flow[]>([]);
   const redo = useRef<Flow[]>([]);
+  const canvasElement = useRef<HTMLDivElement>(null);
   // The size React Flow measured for each block, handed back on every node built so a moved block is
   // not hidden to be measured again. React Flow already draws with it, so a new size needs no render.
   const sizes = useRef(new Map<string, Size>());
@@ -256,13 +270,7 @@ function Editor({ id }: { id: string }) {
   const onConnect = useCallback(
     (connection: Connection) => {
       if (!flow || !connection.source || !connection.target || !connection.sourceHandle) return;
-      const others = flow.edges.filter(
-        (edge) => !(edge.from === connection.source && edge.port === connection.sourceHandle),
-      );
-      change({
-        ...flow,
-        edges: [...others, { from: connection.source, port: connection.sourceHandle, to: connection.target }],
-      });
+      change(wire(flow, { node: connection.source, port: connection.sourceHandle }, connection.target));
     },
     [flow, change],
   );
@@ -277,7 +285,7 @@ function Editor({ id }: { id: string }) {
   );
 
   const addBlock = useCallback(
-    async (type: BlockType, at?: { x: number; y: number }) => {
+    async (type: BlockType, at?: { x: number; y: number }, from?: CableEnd) => {
       if (!flow) return;
       // An override block makes its own override first; if that fails, no block is added without one.
       let toggle: string | undefined;
@@ -302,9 +310,9 @@ function Editor({ id }: { id: string }) {
         queue: directory.queues[0]?.id,
         mailbox: directory.mailboxes[0]?.id,
       });
-      const node: FlowNode = { id: newNodeId(current, type), position: at ?? { x: 160, y: 160 }, block };
-      change({ ...current, nodes: [...current.nodes, node] });
-      setSelected(node.id);
+      const placed = placeBlock(current, block, at ?? { x: 160, y: 160 }, from);
+      change(placed.flow);
+      setSelected(placed.id);
       setTab("block");
     },
     [flow, directory, change],
@@ -318,6 +326,29 @@ function Editor({ id }: { id: string }) {
       void addBlock(type, screenToFlowPosition({ x: event.clientX - 78, y: event.clientY - 30 }));
     },
     [addBlock, screenToFlowPosition],
+  );
+
+  // A cable from an output port let go of over empty canvas opens the picker there. Anything else a
+  // cable is let go of on is React Flow's to handle, as before.
+  const onConnectEnd = useCallback(
+    (event: MouseEvent | TouchEvent, connectionState: FinalConnectionState) => {
+      const pointer = "changedTouches" in event ? event.changedTouches[0] : event;
+      const bounds = canvasElement.current?.getBoundingClientRect();
+      if (!pointer || !bounds) return;
+      // A touch event names the element the touch began on, so ask what is under the point instead.
+      const under = document.elementFromPoint(pointer.clientX, pointer.clientY);
+      const overEmptyCanvas = Boolean(under?.closest(".react-flow__pane") && !under.closest(".react-flow__node"));
+      const from = looseCable(connectionState, overEmptyCanvas);
+      if (!from) return;
+      const released = screenToFlowPosition({ x: pointer.clientX, y: pointer.clientY });
+      setCable({
+        from,
+        position: { x: released.x, y: released.y - INPUT_JACK_TOP },
+        at: { x: pointer.clientX - bounds.left, y: pointer.clientY - bounds.top },
+        within: { width: bounds.width, height: bounds.height },
+      });
+    },
+    [screenToFlowPosition],
   );
 
   const publish = async () => {
@@ -379,11 +410,6 @@ function Editor({ id }: { id: string }) {
   const errors = validation.issues.filter((issue) => issue.severity === "error");
   const warnings = validation.issues.filter((issue) => issue.severity === "warning");
   const selectedNode = flow.nodes.find((node) => node.id === selected) ?? null;
-  const groups = new Map<Family, typeof CATALOGUE>();
-  for (const entry of CATALOGUE) {
-    if (filter && !entry.name.toLowerCase().includes(filter.toLowerCase())) continue;
-    groups.set(entry.family, [...(groups.get(entry.family) ?? []), entry]);
-  }
 
   return (
     <div className={simulating ? "editor simulating" : "editor"}>
@@ -439,38 +465,10 @@ function Editor({ id }: { id: string }) {
       ) : null}
 
       <aside className="palette">
-        <div className="palette-search">
-          <span className="faint">
-            <Icon name="search" size={14} />
-          </span>
-          <input className="input" placeholder="Search blocks" value={filter} onChange={(event) => setFilter(event.target.value)} />
-        </div>
-        <div className="palette-list">
-          {[...groups.entries()].map(([family, entries]) => (
-            <div key={family}>
-              <div className="palette-group">{FAMILY_NAMES[family]}</div>
-              {entries.map((entry) => (
-                <button
-                  key={entry.type}
-                  type="button"
-                  className="palette-item"
-                  title={entry.description}
-                  draggable
-                  onDragStart={(event) => event.dataTransfer.setData("application/siphon-pbx-block", entry.type)}
-                  onClick={() => void addBlock(entry.type)}
-                >
-                  <span className={`tile t-${entry.family}`}>
-                    <Icon name={entry.icon} size={14} />
-                  </span>
-                  {entry.name}
-                </button>
-              ))}
-            </div>
-          ))}
-        </div>
+        <BlockList draggable onPick={(type) => void addBlock(type)} />
       </aside>
 
-      <div className="canvas" onDrop={onDrop} onDragOver={(event) => event.preventDefault()}>
+      <div className="canvas" ref={canvasElement} onDrop={onDrop} onDragOver={(event) => event.preventDefault()}>
         <ReactFlow
           nodes={rfNodes}
           edges={rfEdges}
@@ -478,6 +476,7 @@ function Editor({ id }: { id: string }) {
           onNodesChange={onNodesChange}
           onEdgesDelete={onEdgesDelete}
           onConnect={onConnect}
+          onConnectEnd={onConnectEnd}
           onNodeClick={(_, node) => {
             setSelected(node.id);
             setTab("block");
@@ -527,6 +526,18 @@ function Editor({ id }: { id: string }) {
             <Icon name="fit" size={14} />
           </button>
         </div>
+
+        {cable ? (
+          <BlockPicker
+            at={cable.at}
+            within={cable.within}
+            onPick={(type) => {
+              void addBlock(type, cable.position, cable.from);
+              setCable(null);
+            }}
+            onClose={() => setCable(null)}
+          />
+        ) : null}
       </div>
 
       <aside className="inspector">
