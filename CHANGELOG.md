@@ -94,3 +94,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   `siphon_sip_auth` role, which can read nothing else. A digest made for an earlier SIP domain is no
   longer served. Not reachable from the API yet, and phones cannot register until siphon-sip reads
   credentials from a database.
+- Phone passwords in the UI and the API. The operator gives an organisation its SIP domain
+  (`PUT /api/v1/operator/organisations/{id}/sip-domain`, asking first when phones already use one);
+  on the Extensions page an administrator sets, replaces or revokes an extension's password
+  (`POST`/`DELETE /api/v1/extensions/{number}/credential`), sees it once with what the phone needs,
+  and sees which phones need a new password after the SIP domain changed (`GET /api/v1/credentials`).
+  The password is sent once, marked not to be cached, and never shown again.

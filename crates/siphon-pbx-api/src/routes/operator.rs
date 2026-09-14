@@ -212,6 +212,31 @@ pub async fn remove_hostname(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SipDomainBody {
+    sip_domain: Option<String>,
+}
+
+/// Give an organisation the SIP domain its phones register in, or take it away with `null`.
+/// Credentials issued for an earlier domain stop working, since their digests were made for it.
+pub async fn set_sip_domain(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<SipDomainBody>,
+) -> ApiResult<Json<Tenant>> {
+    let tenant = organisation_id(&id)?;
+    let domain = body
+        .sip_domain
+        .as_deref()
+        .map(Hostname::parse)
+        .transpose()?;
+    tenants::set_sip_domain(&state.database, &tenant, domain.as_ref()).await?;
+    tracing::info!(organisation = %tenant, sip_domain = ?domain.as_ref().map(Hostname::as_str), operator = %operator.operator_id, "SIP domain set");
+    Ok(Json(tenants::get(&state.database, &tenant).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InviteRequest {
     email: String,
 }

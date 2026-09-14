@@ -45,6 +45,8 @@ export interface OpenInvite {
 export interface OrganisationRecord extends Organisation {
   id: string;
   hostnames: string[];
+  /** The realm the organisation's phones register in, once the operator has given it one. */
+  sip_domain: string | null;
   has_administrator: boolean;
   open_invite: OpenInvite | null;
 }
@@ -94,6 +96,23 @@ export interface SystemInfo {
 export interface Extension {
   number: string;
   name: string;
+}
+
+/** An extension's SIP credential, never its password. */
+export interface CredentialState {
+  number: string;
+  /** The SIP domain its digests were made for. */
+  realm: string;
+  rotated_at: string;
+  /** Whether that is still the organisation's SIP domain; if not, the phone needs a new password. */
+  current: boolean;
+}
+
+/** A password just issued: this is the only time it is shown. */
+export interface IssuedCredential {
+  username: string;
+  realm: string;
+  password: string;
 }
 
 export interface Prompt {

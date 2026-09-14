@@ -142,6 +142,10 @@ pub fn router(state: AppState) -> Router {
             delete(routes::operator::remove_hostname),
         )
         .route(
+            "/operator/organisations/{id}/sip-domain",
+            put(routes::operator::set_sip_domain),
+        )
+        .route(
             "/operator/organisations/{id}/invite",
             post(routes::operator::invite),
         )
@@ -167,6 +171,12 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/extensions/{number}",
             put(routes::extensions::update).delete(routes::extensions::delete),
+        )
+        .route("/credentials", get(routes::extensions::credentials))
+        .route(
+            "/extensions/{number}/credential",
+            post(routes::extensions::issue_credential)
+                .delete(routes::extensions::revoke_credential),
         )
         .route(
             "/prompts",

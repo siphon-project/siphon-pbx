@@ -1,9 +1,12 @@
-//! `/extensions`
+//! `/extensions`, and the SIP credentials their phones register with.
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::IntoResponse;
 use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate};
+use siphon_pbx_core::sip_credentials::{self, CredentialState};
 use siphon_pbx_flow::ids::ExtensionId;
 
 use crate::AppState;
@@ -46,5 +49,46 @@ pub async fn delete(
     Path(number): Path<String>,
 ) -> ApiResult<StatusCode> {
     extensions::delete(&state.database, &user.tenant_id, &ExtensionId::from(number)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Which extensions have a credential, and whether it still matches the organisation's SIP domain.
+/// Never a password.
+pub async fn credentials(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Vec<CredentialState>>> {
+    Ok(Json(
+        sip_credentials::list(&state.database, &user.tenant_id).await?,
+    ))
+}
+
+/// A new password for the extension's phone, replacing the one it had. It is in this answer and
+/// nowhere else, so the answer must not be cached.
+pub async fn issue_credential(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(number): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let issued =
+        sip_credentials::issue(&state.database, &user.tenant_id, &ExtensionId::from(number))
+            .await?;
+    tracing::info!(organisation = %user.tenant_id, extension = %issued.username, "SIP credential issued");
+    Ok((
+        StatusCode::CREATED,
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(issued),
+    ))
+}
+
+/// Take the extension's credential away: its phone can no longer register.
+pub async fn revoke_credential(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(number): Path<String>,
+) -> ApiResult<StatusCode> {
+    let number = ExtensionId::from(number);
+    sip_credentials::revoke(&state.database, &user.tenant_id, &number).await?;
+    tracing::info!(organisation = %user.tenant_id, extension = %number, "SIP credential revoked");
     Ok(StatusCode::NO_CONTENT)
 }

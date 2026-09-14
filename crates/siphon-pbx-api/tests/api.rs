@@ -1745,3 +1745,118 @@ async fn the_operator_reads_every_calls_capture_and_the_running_instances() {
     }
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn an_extensions_phone_gets_a_password_shown_once_in_its_organisations_sip_domain() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let sip_domain = format!("/api/v1/operator/organisations/{office_id}/sip-domain");
+
+    // No SIP domain, so no realm to make a password's digests for.
+    let refused = office
+        .json("POST", "/api/v1/extensions/201/credential", Value::Null)
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+
+    // The operator gives the organisation its SIP domain, kept in one form; an IP address is not one,
+    // and the organisation cannot set its own.
+    let set = operator
+        .json(
+            "PUT",
+            &sip_domain,
+            json!({ "sip_domain": "Phones.Office.Test." }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["sip_domain"], "phones.office.test");
+    assert_eq!(
+        operator
+            .json("PUT", &sip_domain, json!({ "sip_domain": "192.0.2.10" }))
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        office
+            .json("PUT", &sip_domain, json!({ "sip_domain": "other.test" }))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    let issued = office
+        .json("POST", "/api/v1/extensions/201/credential", Value::Null)
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    assert_eq!(issued.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(issued.body["username"], "201");
+    assert_eq!(issued.body["realm"], "phones.office.test");
+    let password = issued.body["password"]
+        .as_str()
+        .expect("password")
+        .to_owned();
+    assert_eq!(password.len(), 24);
+
+    // siphon-sip reads this password's digests, and the password is not shown again.
+    let stored: String = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT ha1_md5 FROM sip_credentials WHERE username = '201' AND realm = 'phones.office.test'",
+            &[],
+        )
+        .await
+        .expect("digests")
+        .get(0);
+    assert_eq!(
+        stored,
+        siphon_pbx_core::sip_credentials::ha1_md5("201", "phones.office.test", &password)
+    );
+    let listed = office.get("/api/v1/credentials").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body.as_array().expect("list").len(), 1);
+    assert_eq!(listed.body[0]["number"], "201");
+    assert_eq!(listed.body[0]["realm"], "phones.office.test");
+    assert_eq!(listed.body[0]["current"], true);
+    assert!(!listed.body.to_string().contains(&password));
+
+    // Issuing again rotates it; an extension that does not exist has none; revoked, it is gone.
+    let rotated = office
+        .json("POST", "/api/v1/extensions/201/credential", Value::Null)
+        .await;
+    assert_eq!(rotated.status, StatusCode::CREATED, "{}", rotated.body);
+    assert_ne!(rotated.body["password"], issued.body["password"]);
+    assert_eq!(
+        office
+            .json("POST", "/api/v1/extensions/299/credential", Value::Null)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office
+            .delete("/api/v1/extensions/201/credential")
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .delete("/api/v1/extensions/201/credential")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(office.get("/api/v1/credentials").await.body, json!([]));
+
+    // The operator can take the SIP domain away again.
+    let cleared = operator
+        .json("PUT", &sip_domain, json!({ "sip_domain": null }))
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["sip_domain"], Value::Null);
+    test.finish().await.expect("cleanup");
+}

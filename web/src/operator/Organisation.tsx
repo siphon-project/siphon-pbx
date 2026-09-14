@@ -24,11 +24,14 @@ export function OrganisationPage({ id }: { id: string }) {
   const [removing, setRemoving] = useState<string | null>(null);
   const [email, setEmail] = useState("");
   const [invitation, setInvitation] = useState<Invitation | null>(null);
-  const [busy, setBusy] = useState<"settings" | "hostname" | "invite" | null>(null);
+  const [sipDomain, setSipDomain] = useState("");
+  const [changingDomain, setChangingDomain] = useState(false);
+  const [busy, setBusy] = useState<"settings" | "hostname" | "invite" | "sip" | null>(null);
 
   const show = (updated: OrganisationRecord) => {
     setRecord(updated);
     setSettings({ name: updated.name, time_zone: updated.time_zone });
+    setSipDomain(updated.sip_domain ?? "");
   };
 
   useEffect(() => {
@@ -38,6 +41,7 @@ export function OrganisationPage({ id }: { id: string }) {
         if (!active) return;
         setRecord(loaded);
         setSettings({ name: loaded.name, time_zone: loaded.time_zone });
+        setSipDomain(loaded.sip_domain ?? "");
       },
       (error) => {
         if (!active) return;
@@ -76,6 +80,21 @@ export function OrganisationPage({ id }: { id: string }) {
   const typed = hostname.trim() ? toHostname(hostname) : null;
   const changed = settings.name !== record.name || settings.time_zone !== record.time_zone;
   const canCopy = window.isSecureContext && typeof navigator.clipboard?.writeText === "function";
+  const domainValue = sipDomain.trim() ? toHostname(sipDomain) : null;
+  const invalidDomain = sipDomain.trim() !== "" && domainValue === null;
+  const domainChanged = !invalidDomain && domainValue !== record.sip_domain;
+
+  const saveDomain = async () => {
+    setBusy("sip");
+    try {
+      show(await api.operator.organisations.setSipDomain(id, domainValue));
+      toast(domainValue ? `SIP domain set to ${domainValue}` : "SIP domain removed");
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const addHostname = async (event: FormEvent) => {
     event.preventDefault();
@@ -282,9 +301,47 @@ export function OrganisationPage({ id }: { id: string }) {
                 </button>
               </div>
             </div>
+
+            <div className="card panel stack">
+              <div className="panel-head">
+                <h2>SIP domain</h2>
+              </div>
+              <p className="muted" style={{ margin: 0 }}>
+                The domain the organisation's phones register in. Each phone's password is made for it, so changing it
+                means a new password for every phone.
+              </p>
+              <Field label="Domain" hint={invalidDomain ? "A name such as office.example.com, without a port or a path." : undefined}>
+                <input
+                  className={invalidDomain ? "input mono invalid" : "input mono"}
+                  placeholder="office.example.com"
+                  value={sipDomain}
+                  onChange={(event) => setSipDomain(event.target.value)}
+                  spellCheck={false}
+                />
+              </Field>
+              <div className="panel-foot">
+                <button
+                  className="btn"
+                  type="button"
+                  disabled={!domainChanged || busy === "sip"}
+                  onClick={() => (record.sip_domain ? setChangingDomain(true) : void saveDomain())}
+                >
+                  {busy === "sip" ? "Saving…" : !domainChanged ? "Saved" : domainValue ? "Save domain" : "Remove domain"}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
+      {changingDomain ? (
+        <Confirm
+          title={domainValue ? `Change the SIP domain to ${domainValue}?` : "Remove the SIP domain?"}
+          message="Every phone of this organisation stops registering until it gets a new password, which its administrator sets on the Extensions page."
+          confirm={domainValue ? "Change domain" : "Remove domain"}
+          onConfirm={() => void saveDomain()}
+          onClose={() => setChangingDomain(false)}
+        />
+      ) : null}
       {removing ? (
         <Confirm
           title={`Remove ${removing}?`}

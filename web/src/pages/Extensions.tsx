@@ -1,20 +1,29 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Extension } from "../api/types";
+import type { CredentialState, Extension, IssuedCredential } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
-import { avatarTint, initials } from "../format";
+import { ago, avatarTint, initials } from "../format";
 
 export function Extensions() {
   const directory = useDirectory();
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<Extension | null>(null);
   const [removing, setRemoving] = useState<Extension | null>(null);
+  const [rotating, setRotating] = useState<Extension | null>(null);
+  const [revoking, setRevoking] = useState<Extension | null>(null);
+  const [issued, setIssued] = useState<IssuedCredential | null>(null);
+  const [credentials, setCredentials] = useState<Map<string, CredentialState>>(new Map());
   const [filter, setFilter] = useState("");
+
+  const loadCredentials = useCallback(() => {
+    api.credentials.list().then((list) => setCredentials(new Map(list.map((entry) => [entry.number, entry]))), toastError);
+  }, []);
+  useEffect(loadCredentials, [loadCredentials]);
 
   const shown = directory.extensions.filter((extension) => {
     const needle = filter.trim().toLowerCase();
@@ -25,9 +34,31 @@ export function Extensions() {
     try {
       await api.extensions.remove(extension.number);
       await refresh("extensions");
+      loadCredentials();
       toast(`Extension ${extension.number} deleted`);
     } catch (error) {
       toastError(error);
+    }
+  };
+
+  const issue = async (extension: Extension) => {
+    try {
+      setIssued(await api.credentials.issue(extension.number));
+    } catch (error) {
+      toastError(error);
+    } finally {
+      loadCredentials();
+    }
+  };
+
+  const revoke = async (extension: Extension) => {
+    try {
+      await api.credentials.revoke(extension.number);
+      toast(`Extension ${extension.number}'s phone can no longer register`);
+    } catch (error) {
+      toastError(error);
+    } finally {
+      loadCredentials();
     }
   };
 
@@ -71,31 +102,50 @@ export function Extensions() {
                 <tr>
                   <th>Person</th>
                   <th style={{ width: 120 }}>Extension</th>
+                  <th style={{ width: 230 }}>Phone</th>
                   <th />
                 </tr>
               </thead>
               <tbody>
-                {shown.map((extension) => (
-                  <tr key={extension.number}>
-                    <td>
-                      <span className="row" style={{ gap: 10 }}>
-                        <span className="avatar" style={avatarTint(extension.number)}>
-                          {initials(extension.name)}
+                {shown.map((extension) => {
+                  const credential = credentials.get(extension.number);
+                  return (
+                    <tr key={extension.number}>
+                      <td>
+                        <span className="row" style={{ gap: 10 }}>
+                          <span className="avatar" style={avatarTint(extension.number)}>
+                            {initials(extension.name)}
+                          </span>
+                          <span style={{ fontWeight: 500 }}>{extension.name}</span>
                         </span>
-                        <span style={{ fontWeight: 500 }}>{extension.name}</span>
-                      </span>
-                    </td>
-                    <td className="mono muted">{extension.number}</td>
-                    <td className="actions">
-                      <button className="link" type="button" onClick={() => setEditing(extension)}>
-                        Rename
-                      </button>
-                      <button className="link danger" type="button" style={{ marginLeft: 14 }} onClick={() => setRemoving(extension)}>
-                        Delete
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="mono muted">{extension.number}</td>
+                      <td>
+                        <CredentialCell credential={credential} />
+                      </td>
+                      <td className="actions">
+                        <button
+                          className="link"
+                          type="button"
+                          onClick={() => (credential ? setRotating(extension) : void issue(extension))}
+                        >
+                          {credential ? "New password" : "Set password"}
+                        </button>
+                        {credential ? (
+                          <button className="link danger" type="button" style={{ marginLeft: 14 }} onClick={() => setRevoking(extension)}>
+                            Revoke
+                          </button>
+                        ) : null}
+                        <button className="link" type="button" style={{ marginLeft: 14 }} onClick={() => setEditing(extension)}>
+                          Rename
+                        </button>
+                        <button className="link danger" type="button" style={{ marginLeft: 14 }} onClick={() => setRemoving(extension)}>
+                          Delete
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}
@@ -103,16 +153,106 @@ export function Extensions() {
       </div>
       {adding ? <AddExtensions onClose={() => setAdding(false)} /> : null}
       {editing ? <RenameExtension extension={editing} onClose={() => setEditing(null)} /> : null}
+      {issued ? <IssuedPassword credential={issued} onClose={() => setIssued(null)} /> : null}
       {removing ? (
         <Confirm
           title={`Delete extension ${removing.number}?`}
-          message={`${removing.name} will no longer be reachable. A flow or queue that rings it keeps it.`}
+          message={`${removing.name} will no longer be reachable, and its phone's password stops working. A flow or queue that rings it keeps it.`}
           confirm="Delete"
           onConfirm={() => void remove(removing)}
           onClose={() => setRemoving(null)}
         />
       ) : null}
+      {rotating ? (
+        <Confirm
+          title={`A new password for extension ${rotating.number}?`}
+          message="The phone's current password stops working at once. Enter the new one in the phone straight after."
+          confirm="New password"
+          onConfirm={() => void issue(rotating)}
+          onClose={() => setRotating(null)}
+        />
+      ) : null}
+      {revoking ? (
+        <Confirm
+          title={`Revoke extension ${revoking.number}'s password?`}
+          message="Its phone can no longer register until it gets a new password."
+          confirm="Revoke"
+          onConfirm={() => void revoke(revoking)}
+          onClose={() => setRevoking(null)}
+        />
+      ) : null}
     </>
+  );
+}
+
+function CredentialCell({ credential }: { credential: CredentialState | undefined }) {
+  if (!credential) return <span className="faint">no password</span>;
+  if (!credential.current) {
+    return (
+      <span className="pill warn" title={`Made for ${credential.realm}, which is no longer this organisation's SIP domain`}>
+        needs a new password
+      </span>
+    );
+  }
+  return (
+    <span className="row" style={{ gap: 8 }}>
+      <span className="pill ok">password set</span>
+      <span className="faint">{ago(credential.rotated_at)}</span>
+    </span>
+  );
+}
+
+/** A password just issued, with what a phone is configured with. This is the only time it is shown. */
+function IssuedPassword({ credential, onClose }: { credential: IssuedCredential; onClose: () => void }) {
+  const canCopy = window.isSecureContext && typeof navigator.clipboard?.writeText === "function";
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(credential.password);
+      toast("Password copied");
+    } catch (error) {
+      toastError(error);
+    }
+  };
+  return (
+    <Modal title={`Extension ${credential.username}`} onClose={onClose} width={500}>
+      <div className="stack">
+        <div className="notice info">
+          <Icon name="lock" />
+          <span>Enter this in the phone now. The password is shown only here; if it is lost, set a new one.</span>
+        </div>
+        <dl className="review">
+          <dt>Username</dt>
+          <dd className="mono">{credential.username}</dd>
+          <dt>Password</dt>
+          <dd>
+            <span className="row">
+              <input className="input mono" readOnly value={credential.password} onFocus={(event) => event.currentTarget.select()} aria-label="Password" />
+              {canCopy ? (
+                <button className="btn small" type="button" onClick={() => void copy()}>
+                  Copy
+                </button>
+              ) : null}
+            </span>
+          </dd>
+          <dt>SIP domain</dt>
+          <dd className="mono">{credential.realm}</dd>
+          <dt>Registrar</dt>
+          <dd className="mono">{credential.realm}, port 5060, UDP or TCP</dd>
+        </dl>
+        <div className="notice warn">
+          <Icon name="warning" />
+          <span>
+            Phones cannot register yet: the connected siphon-sip does not read passwords from siphon-pbx. This one is ready
+            for when it does.
+          </span>
+        </div>
+        <div className="panel-foot" style={{ marginTop: 4 }}>
+          <button className="btn primary" type="button" onClick={onClose}>
+            Done
+          </button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 

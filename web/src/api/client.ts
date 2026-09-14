@@ -4,11 +4,13 @@ import type { Flow } from "../flow/model";
 import type {
   CallSummary,
   CallView,
+  CredentialState,
   Extension,
   FlowRecord,
   FlowSummary,
   FlowVersion,
   Invitation,
+  IssuedCredential,
   InviteDetails,
   Mailbox,
   MailboxSettings,
@@ -157,6 +159,8 @@ export const api = {
         post<OrganisationRecord>(`/operator/organisations/${segment(id)}/hostnames`, { hostname }),
       removeHostname: (id: string, hostname: string) =>
         remove(`/operator/organisations/${segment(id)}/hostnames/${segment(hostname)}`),
+      setSipDomain: (id: string, sipDomain: string | null) =>
+        put<OrganisationRecord>(`/operator/organisations/${segment(id)}/sip-domain`, { sip_domain: sipDomain }),
       invite: (id: string, email: string) => post<Invitation>(`/operator/organisations/${segment(id)}/invite`, { email }),
     },
   },
@@ -166,6 +170,13 @@ export const api = {
     create: (extension: Extension) => post<Extension>("/extensions", extension),
     rename: (number: string, name: string) => put<Extension>(`/extensions/${segment(number)}`, { name }),
     remove: (number: string) => remove(`/extensions/${segment(number)}`),
+  },
+
+  /** The SIP credentials extensions' phones register with. */
+  credentials: {
+    list: () => get<CredentialState[]>("/credentials"),
+    issue: (number: string) => post<IssuedCredential>(`/extensions/${segment(number)}/credential`),
+    revoke: (number: string) => remove(`/extensions/${segment(number)}/credential`),
   },
 
   prompts: {
