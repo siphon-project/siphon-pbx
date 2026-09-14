@@ -25,6 +25,7 @@ import { Settings } from "./pages/Settings";
 import { SetupWizard } from "./pages/Setup";
 import { SignIn } from "./pages/SignIn";
 import { Toggles } from "./pages/Toggles";
+import { Trunks } from "./pages/Trunks";
 import { UnknownSite } from "./pages/UnknownSite";
 import { Link, match, navigate, useLocation } from "./router";
 import { isSecondFactorAsked } from "./secondFactor";
@@ -239,7 +240,13 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
       label: "Media",
       entries: [{ to: "/prompts", label: "Prompts", icon: "speaker", count: directory.prompts.length }],
     },
-    { label: "System", entries: [{ to: "/settings", label: "Settings", icon: "settings" }] },
+    {
+      label: "System",
+      entries: [
+        { to: "/trunks", label: "Trunks", icon: "server" },
+        { to: "/settings", label: "Settings", icon: "settings" },
+      ],
+    },
   ];
 
   let page: ReactNode;
@@ -251,6 +258,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   else if (path.startsWith("/queues")) page = <Queues />;
   else if (path.startsWith("/voicemail")) page = <Mailboxes />;
   else if (path.startsWith("/prompts")) page = <Prompts />;
+  else if (path.startsWith("/trunks")) page = <Trunks />;
   else if (path.startsWith("/settings")) page = <Settings me={me} />;
   else page = <Flows />;
 

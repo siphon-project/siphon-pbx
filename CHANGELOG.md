@@ -195,8 +195,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   wider than a /16 for IPv4 or a /32 for IPv6, since a wider one would keep every other
   organisation out of it. One with bits set after its prefix is refused rather than rounded down. A
   clash within the organisation names the trunk that has the network; a clash with another
-  organisation's says nothing about it. Every change is in the audit log. Not reachable from the API yet, and trunks
-  do not reach siphon-sip until its configuration is rendered from them.
+  organisation's says nothing about it. Every change is in the audit log. Trunks do not reach
+  siphon-sip until its configuration is rendered from them.
+- Trunks in the API (`GET`/`POST /api/v1/trunks`, `GET`/`PUT`/`DELETE /api/v1/trunks/{id}`) and on a
+  Trunks page under System: a table of the organisation's trunks, and a form to add or change one with
+  its host, port and transport, its authentication, whether siphon-pbx registers with it, and its
+  source networks one per line. The password is write-only: no answer carries it, only whether one is
+  set, a change that leaves it empty keeps the stored one, and every answer is marked not to be
+  cached. A digest trunk on a siphon-pbx without a master key answers 409 and says so, as does a
+  source network that overlaps another trunk's, naming that trunk only when it is the organisation's
+  own. The page says plainly that siphon-sip does not use trunks yet.
 - A second sign-in factor from an authenticator app, in storage, for an organisation's users and
   operators alike (`siphon_pbx_core::second_factor`, with the codes in `siphon_pbx_core::totp`, checked
   against the test values of RFC 4226, RFC 6238 and RFC 4648). Turning it on makes a 20-byte secret,

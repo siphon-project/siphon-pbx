@@ -45,6 +45,8 @@ import type {
   Status,
   SystemInfo,
   Toggle,
+  Trunk,
+  TrunkSettings,
   Validation,
 } from "./types";
 
@@ -256,6 +258,15 @@ export const api = {
     list: () => get<CredentialState[]>("/credentials"),
     issue: (number: string) => post<IssuedCredential>(`/extensions/${segment(number)}/credential`),
     revoke: (number: string) => remove(`/extensions/${segment(number)}/credential`),
+  },
+
+  /** The SIP connections to carriers. A trunk's password goes in and never comes back. */
+  trunks: {
+    list: () => get<Trunk[]>("/trunks"),
+    get: (id: string) => get<Trunk>(`/trunks/${segment(id)}`),
+    create: (settings: TrunkSettings) => post<Trunk>("/trunks", settings),
+    update: (id: string, settings: TrunkSettings) => put<Trunk>(`/trunks/${segment(id)}`, settings),
+    remove: (id: string) => remove(`/trunks/${segment(id)}`),
   },
 
   prompts: {

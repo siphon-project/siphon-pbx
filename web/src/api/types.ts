@@ -203,6 +203,54 @@ export interface IssuedCredential {
   password: string;
 }
 
+export type TrunkDirection = "inbound" | "outbound" | "both";
+export type TrunkTransport = "udp" | "tcp" | "tls";
+/** By the addresses the trunk sends from, or by a username and password. */
+export type TrunkAuthentication = "ip" | "digest";
+
+/** A trunk as created or changed. */
+export interface TrunkSettings {
+  name: string;
+  direction: TrunkDirection;
+  /** A DNS name or an IP address, without the port. */
+  host: string;
+  /** 5060, or 5061 over TLS, when null. */
+  port: number | null;
+  transport: TrunkTransport;
+  authentication: TrunkAuthentication;
+  username: string | null;
+  /** Write-only. On a change, null keeps the stored password; authentication by address clears it. */
+  password: string | null;
+  realm: string | null;
+  registers: boolean;
+  /** 3600 when null. */
+  registration_interval_secs: number | null;
+  /** In CIDR form, or single addresses. */
+  source_networks: string[];
+}
+
+/** A trunk as read back: whether it has a password, never the password. */
+export interface Trunk {
+  id: string;
+  name: string;
+  direction: TrunkDirection;
+  host: string;
+  port: number;
+  transport: TrunkTransport;
+  authentication: TrunkAuthentication;
+  username: string | null;
+  has_password: boolean;
+  realm: string | null;
+  registers: boolean;
+  registration_interval_secs: number;
+  /** The user part of the Contact siphon-pbx registers. */
+  contact_user: string;
+  /** IPv4 before IPv6, each with its prefix. */
+  source_networks: string[];
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Prompt {
   id: string;
   name: string;

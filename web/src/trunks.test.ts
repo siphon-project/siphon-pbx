@@ -1,0 +1,218 @@
+import { describe, expect, it } from "vitest";
+import type { Trunk } from "./api/types";
+import { blankTrunkForm, renewedEvery, type TrunkForm, trunkAddress, trunkForm, trunkProblems, trunkSettings } from "./trunks";
+
+/** A trunk known by the addresses it sends from, as typed. */
+const addressForm: TrunkForm = {
+  ...blankTrunkForm(),
+  name: "Carrier",
+  host: "sip.example.com",
+  sourceNetworks: "198.51.100.0/24",
+};
+
+/** A trunk registered with by username and password, as typed. */
+const digestForm: TrunkForm = {
+  ...blankTrunkForm(),
+  name: "Registrar",
+  direction: "outbound",
+  host: "registrar.example.com",
+  transport: "tls",
+  authentication: "digest",
+  username: "office@pbx.example.com",
+  password: "carrier secret",
+  registers: true,
+};
+
+/** A digest trunk as the API reads it back. */
+const storedRegistrar: Trunk = {
+  id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+  name: "Registrar",
+  direction: "outbound",
+  host: "registrar.example.com",
+  port: 5061,
+  transport: "tls",
+  authentication: "digest",
+  username: "office@pbx.example.com",
+  has_password: true,
+  realm: "registrar.example.com",
+  registers: true,
+  registration_interval_secs: 600,
+  contact_user: "5d0e7a3c8b1f4c2e9d6a7f8e9a0b1c2d",
+  source_networks: ["203.0.113.0/24", "2001:db8:10::/48"],
+  created_at: "2026-09-14T10:00:00Z",
+  updated_at: "2026-09-14T10:00:00Z",
+};
+
+describe("a trunk form as settings", () => {
+  it("sends a trunk known by its addresses with no credentials, whatever was typed before switching", () => {
+    const settings = trunkSettings({
+      ...addressForm,
+      username: "office@pbx.example.com",
+      password: "carrier secret",
+      realm: "registrar.example.com",
+      registers: true,
+    });
+    expect(settings).toEqual({
+      name: "Carrier",
+      direction: "both",
+      host: "sip.example.com",
+      port: null,
+      transport: "udp",
+      authentication: "ip",
+      username: null,
+      password: null,
+      realm: null,
+      registers: false,
+      registration_interval_secs: 3600,
+      source_networks: ["198.51.100.0/24"],
+    });
+  });
+
+  it("trims names and addresses but sends the password exactly as typed", () => {
+    const settings = trunkSettings({
+      ...digestForm,
+      name: "  Registrar ",
+      host: " registrar.example.com ",
+      username: " office@pbx.example.com ",
+      password: " carrier secret ",
+      realm: "   ",
+    });
+    expect(settings.name).toBe("Registrar");
+    expect(settings.host).toBe("registrar.example.com");
+    expect(settings.username).toBe("office@pbx.example.com");
+    expect(settings.password).toBe(" carrier secret ");
+    expect(settings.realm).toBeNull();
+  });
+
+  it("sends no password when none is typed, so a change keeps the stored one", () => {
+    expect(trunkSettings({ ...digestForm, password: "" }).password).toBeNull();
+  });
+
+  it("leaves a blank port to the server, which takes the transport's default", () => {
+    expect(trunkSettings({ ...digestForm, port: "" }).port).toBeNull();
+    expect(trunkSettings({ ...digestForm, port: " 5080 " }).port).toBe(5080);
+  });
+
+  it("reads source networks one per line, dropping blank lines and spaces", () => {
+    const settings = trunkSettings({ ...addressForm, sourceNetworks: "198.51.100.0/24\r\n\n  203.0.113.7 \n2001:db8::/32\n" });
+    expect(settings.source_networks).toEqual(["198.51.100.0/24", "203.0.113.7", "2001:db8::/32"]);
+    expect(trunkSettings({ ...addressForm, sourceNetworks: " \n " }).source_networks).toEqual([]);
+  });
+
+  it("sends the registration interval, and keeps it while not registering unless it is out of range", () => {
+    expect(trunkSettings({ ...digestForm, registrationInterval: "600" }).registration_interval_secs).toBe(600);
+    expect(trunkSettings({ ...digestForm, registers: false, registrationInterval: "600" }).registration_interval_secs).toBe(600);
+    expect(trunkSettings({ ...digestForm, registers: false, registrationInterval: "59" }).registration_interval_secs).toBeNull();
+    expect(trunkSettings({ ...digestForm, registers: false, registrationInterval: "" }).registration_interval_secs).toBeNull();
+  });
+});
+
+describe("a stored trunk as a form", () => {
+  it("starts from the stored settings with no password, networks one per line", () => {
+    expect(trunkForm(storedRegistrar)).toEqual({
+      name: "Registrar",
+      direction: "outbound",
+      host: "registrar.example.com",
+      port: "",
+      transport: "tls",
+      authentication: "digest",
+      username: "office@pbx.example.com",
+      password: "",
+      realm: "registrar.example.com",
+      registers: true,
+      registrationInterval: "600",
+      sourceNetworks: "203.0.113.0/24\n2001:db8:10::/48",
+    });
+  });
+
+  it("leaves a port blank only when it is its transport's default, so it follows the transport", () => {
+    expect(trunkForm({ ...storedRegistrar, transport: "udp", port: 5060 }).port).toBe("");
+    expect(trunkForm({ ...storedRegistrar, transport: "udp", port: 5061 }).port).toBe("5061");
+    expect(trunkForm({ ...storedRegistrar, transport: "tls", port: 5060 }).port).toBe("5060");
+  });
+
+  it("is sent back unchanged, keeping the stored password", () => {
+    expect(trunkSettings(trunkForm(storedRegistrar))).toEqual({
+      name: "Registrar",
+      direction: "outbound",
+      host: "registrar.example.com",
+      port: null,
+      transport: "tls",
+      authentication: "digest",
+      username: "office@pbx.example.com",
+      password: null,
+      realm: "registrar.example.com",
+      registers: true,
+      registration_interval_secs: 600,
+      source_networks: ["203.0.113.0/24", "2001:db8:10::/48"],
+    });
+  });
+
+  it("shows where the trunk is reached, an IPv6 host in brackets", () => {
+    expect(trunkAddress(storedRegistrar)).toBe("registrar.example.com:5061");
+    expect(trunkAddress({ ...storedRegistrar, host: "[2001:db8::10]", port: 5080 })).toBe("[2001:db8::10]:5080");
+  });
+
+  it("says how often a registration is renewed in the largest whole unit", () => {
+    expect(renewedEvery(3600)).toBe("every 1 h");
+    expect(renewedEvery(86_400)).toBe("every 24 h");
+    expect(renewedEvery(600)).toBe("every 10 min");
+    expect(renewedEvery(90)).toBe("every 90 s");
+  });
+});
+
+describe("what keeps a trunk form from being sent", () => {
+  it("is nothing for a complete trunk of either kind", () => {
+    expect(trunkProblems(addressForm, null)).toEqual([]);
+    expect(trunkProblems(digestForm, null)).toEqual([]);
+  });
+
+  it("asks for a name and a host first", () => {
+    expect(trunkProblems(blankTrunkForm(), null)).toEqual(["Give the trunk a name.", "Give the host: a DNS name or an IP address."]);
+  });
+
+  it("wants the port in its own field, not after the host", () => {
+    for (const host of ["sip.example.com:5060", "192.0.2.10:5060", "[2001:db8::10]:5060"]) {
+      expect(trunkProblems({ ...addressForm, host }, null)).toEqual(["Give the port in its own field, not after the host."]);
+    }
+    for (const host of ["2001:db8::10", "[2001:db8::10]", "192.0.2.10"]) {
+      expect(trunkProblems({ ...addressForm, host }, null)).toEqual([]);
+    }
+  });
+
+  it("takes a port from 1 to 65535, or none", () => {
+    for (const port of ["0", "65536", "50.5", "-1", "sip"]) {
+      expect(trunkProblems({ ...addressForm, port }, null)).toEqual(["The port is a whole number from 1 to 65535."]);
+    }
+    for (const port of ["", "1", "65535", " 5080 "]) {
+      expect(trunkProblems({ ...addressForm, port }, null)).toEqual([]);
+    }
+  });
+
+  it("wants a username and a password for digest, unless a change keeps the stored password", () => {
+    expect(trunkProblems({ ...digestForm, username: " ", password: "" }, null)).toEqual([
+      "A trunk with digest authentication needs a username.",
+      "A trunk with digest authentication needs a password.",
+    ]);
+    expect(trunkProblems({ ...digestForm, password: "" }, storedRegistrar)).toEqual([]);
+    expect(trunkProblems({ ...digestForm, password: "" }, { ...storedRegistrar, authentication: "ip", has_password: false })).toEqual([
+      "A trunk with digest authentication needs a password.",
+    ]);
+  });
+
+  it("holds the registration interval to 60 to 86400 seconds only while registering", () => {
+    for (const registrationInterval of ["59", "86401", "", "an hour"]) {
+      expect(trunkProblems({ ...digestForm, registrationInterval }, null)).toEqual(["A registration is renewed every 60 to 86400 seconds."]);
+      expect(trunkProblems({ ...digestForm, registers: false, registrationInterval }, null)).toEqual([]);
+    }
+    expect(trunkProblems({ ...digestForm, registrationInterval: "86400" }, null)).toEqual([]);
+  });
+
+  it("names a source network line that is no address, such as a list on one line", () => {
+    expect(trunkProblems({ ...addressForm, sourceNetworks: "198.51.100.0/24, 203.0.113.0/24\nsip.example.com" }, null)).toEqual([
+      "“198.51.100.0/24, 203.0.113.0/24” is not a network: give one per line, such as 198.51.100.0/24 or 2001:db8::/32.",
+      "“sip.example.com” is not a network: give one per line, such as 198.51.100.0/24 or 2001:db8::/32.",
+    ]);
+    expect(trunkProblems({ ...addressForm, sourceNetworks: "203.0.113.7\n2001:db8:10::/48" }, null)).toEqual([]);
+  });
+});

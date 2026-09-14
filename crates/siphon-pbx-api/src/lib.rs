@@ -118,8 +118,9 @@ pub struct AppState {
     pub simulations: Arc<tokio::sync::Semaphore>,
     /// How many requests each API token may still send to `/mcp` on this instance.
     pub token_limits: Arc<TokenLimits>,
-    /// The key authenticator apps' secrets are sealed under, when one is configured. Without it no
-    /// second factor is turned on, and an account that has one cannot finish signing in.
+    /// The key authenticator apps' secrets and trunk passwords are sealed under, when one is
+    /// configured. Without it no second factor is turned on, an account that has one cannot finish
+    /// signing in, and a trunk password is refused rather than stored.
     pub master_key: Option<Arc<MasterKey>>,
 }
 
@@ -280,6 +281,16 @@ pub fn router(state: AppState) -> Router {
             "/extensions/{number}/credential",
             post(routes::extensions::issue_credential)
                 .delete(routes::extensions::revoke_credential),
+        )
+        .route(
+            "/trunks",
+            get(routes::trunks::list).post(routes::trunks::create),
+        )
+        .route(
+            "/trunks/{id}",
+            get(routes::trunks::get)
+                .put(routes::trunks::update)
+                .delete(routes::trunks::delete),
         )
         .route(
             "/prompts",

@@ -1,0 +1,176 @@
+// A trunk as its form is typed, and the settings the API takes from that. The server checks every
+// setting again and has the last word (`trunks::checked`); these checks say what is missing before
+// anything is sent.
+
+import type { Trunk, TrunkAuthentication, TrunkDirection, TrunkSettings, TrunkTransport } from "./api/types";
+
+/** The port a trunk is reached on unless given one, and over TLS. */
+export const DEFAULT_PORT = 5060;
+export const DEFAULT_TLS_PORT = 5061;
+/** How often a registration may be renewed, in seconds. */
+export const MIN_REGISTRATION_INTERVAL_SECS = 60;
+export const MAX_REGISTRATION_INTERVAL_SECS = 86_400;
+/** How often a registration is renewed unless the trunk says otherwise, in seconds. */
+export const DEFAULT_REGISTRATION_INTERVAL_SECS = 3600;
+
+export const DIRECTIONS: { value: TrunkDirection; label: string }[] = [
+  { value: "both", label: "Inbound and outbound" },
+  { value: "inbound", label: "Inbound only" },
+  { value: "outbound", label: "Outbound only" },
+];
+
+export const TRANSPORTS: { value: TrunkTransport; label: string }[] = [
+  { value: "udp", label: "UDP" },
+  { value: "tcp", label: "TCP" },
+  { value: "tls", label: "TLS" },
+];
+
+/** A trunk's form as typed. Numbers stay text, so a half-typed port stays on screen as it is. */
+export interface TrunkForm {
+  name: string;
+  direction: TrunkDirection;
+  host: string;
+  port: string;
+  transport: TrunkTransport;
+  authentication: TrunkAuthentication;
+  username: string;
+  password: string;
+  realm: string;
+  registers: boolean;
+  registrationInterval: string;
+  /** One network per line. */
+  sourceNetworks: string;
+}
+
+/** A host with a port after it: a name or an IPv4 address, or an IPv6 address in brackets. */
+const HOST_WITH_PORT = /^([^\s:[\]]+|\[[^\]]*\]):\d+$/;
+/** What a network looks like at a glance: address characters, then perhaps a prefix. Whether it is
+ *  one is the server's to say. */
+const NETWORK_SHAPE = /^[0-9a-f.:]+(\/\d{1,3})?$/i;
+
+export function defaultPort(transport: TrunkTransport): number {
+  return transport === "tls" ? DEFAULT_TLS_PORT : DEFAULT_PORT;
+}
+
+export function blankTrunkForm(): TrunkForm {
+  return {
+    name: "",
+    direction: "both",
+    host: "",
+    port: "",
+    transport: "udp",
+    authentication: "ip",
+    username: "",
+    password: "",
+    realm: "",
+    registers: false,
+    registrationInterval: String(DEFAULT_REGISTRATION_INTERVAL_SECS),
+    sourceNetworks: "",
+  };
+}
+
+/** A stored trunk's form, to change it: no password, since the stored one is never shown, and a port
+ *  that is its transport's default left blank, so it follows the transport if that changes. */
+export function trunkForm(trunk: Trunk): TrunkForm {
+  return {
+    name: trunk.name,
+    direction: trunk.direction,
+    host: trunk.host,
+    port: trunk.port === defaultPort(trunk.transport) ? "" : String(trunk.port),
+    transport: trunk.transport,
+    authentication: trunk.authentication,
+    username: trunk.username ?? "",
+    password: "",
+    realm: trunk.realm ?? "",
+    registers: trunk.registers,
+    registrationInterval: String(trunk.registration_interval_secs),
+    sourceNetworks: trunk.source_networks.join("\n"),
+  };
+}
+
+/** Where a trunk is reached: `sip.example.com:5060`, `[2001:db8::10]:5080`. */
+export function trunkAddress(trunk: Trunk): string {
+  return `${trunk.host}:${trunk.port}`;
+}
+
+/** How often a registration is renewed, as a table says it: `every 1 h`, `every 10 min`, `every 90 s`. */
+export function renewedEvery(secs: number): string {
+  if (secs % 3600 === 0) return `every ${secs / 3600} h`;
+  if (secs % 60 === 0) return `every ${secs / 60} min`;
+  return `every ${secs} s`;
+}
+
+/** Source networks typed one per line: each line trimmed, blank lines dropped. */
+export function sourceNetworkLines(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+/** A whole number typed as digits, or null for anything else. */
+function wholeNumber(text: string): number | null {
+  const trimmed = text.trim();
+  return /^\d+$/.test(trimmed) ? Number(trimmed) : null;
+}
+
+function isRegistrationInterval(secs: number | null): boolean {
+  return secs !== null && secs >= MIN_REGISTRATION_INTERVAL_SECS && secs <= MAX_REGISTRATION_INTERVAL_SECS;
+}
+
+/** Text as typed into an optional field: trimmed, and null if nothing is left. */
+function filled(text: string): string | null {
+  return text.trim() || null;
+}
+
+/** The settings a form sends. A trunk known by its addresses sends no credentials, whatever was typed
+ *  before switching to it. */
+export function trunkSettings(form: TrunkForm): TrunkSettings {
+  const digest = form.authentication === "digest";
+  const registers = digest && form.registers;
+  const interval = wholeNumber(form.registrationInterval);
+  return {
+    name: form.name.trim(),
+    direction: form.direction,
+    host: form.host.trim(),
+    port: wholeNumber(form.port),
+    transport: form.transport,
+    authentication: form.authentication,
+    username: digest ? filled(form.username) : null,
+    // As typed, spaces and all. Empty is none, which keeps the stored password on a change.
+    password: digest && form.password !== "" ? form.password : null,
+    realm: digest ? filled(form.realm) : null,
+    registers,
+    // A trunk that stops registering keeps its interval for when it starts again; one typed out of
+    // range before the field was hidden is not sent.
+    registration_interval_secs: registers || isRegistrationInterval(interval) ? interval : null,
+    source_networks: sourceNetworkLines(form.sourceNetworks),
+  };
+}
+
+/** Why a form cannot be sent yet, in the order to fix them; empty when it can. `stored` is the trunk
+ *  being changed, whose password a change without one keeps. */
+export function trunkProblems(form: TrunkForm, stored: Trunk | null): string[] {
+  const problems: string[] = [];
+  if (!form.name.trim()) problems.push("Give the trunk a name.");
+  const host = form.host.trim();
+  if (!host) problems.push("Give the host: a DNS name or an IP address.");
+  else if (HOST_WITH_PORT.test(host)) problems.push("Give the port in its own field, not after the host.");
+  const port = wholeNumber(form.port);
+  if (form.port.trim() && (port === null || port < 1 || port > 65_535)) {
+    problems.push("The port is a whole number from 1 to 65535.");
+  }
+  if (form.authentication === "digest") {
+    if (!form.username.trim()) problems.push("A trunk with digest authentication needs a username.");
+    if (form.password === "" && !stored?.has_password) problems.push("A trunk with digest authentication needs a password.");
+    if (form.registers && !isRegistrationInterval(wholeNumber(form.registrationInterval))) {
+      problems.push(`A registration is renewed every ${MIN_REGISTRATION_INTERVAL_SECS} to ${MAX_REGISTRATION_INTERVAL_SECS} seconds.`);
+    }
+  }
+  for (const line of sourceNetworkLines(form.sourceNetworks)) {
+    if (!NETWORK_SHAPE.test(line)) {
+      problems.push(`“${line}” is not a network: give one per line, such as 198.51.100.0/24 or 2001:db8::/32.`);
+    }
+  }
+  return problems;
+}

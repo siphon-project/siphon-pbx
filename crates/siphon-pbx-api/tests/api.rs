@@ -99,6 +99,21 @@ impl App {
         }
     }
 
+    /// This browser, with its cookie, at another server on the same database configured without a
+    /// master key.
+    fn without_master_key(&self) -> Self {
+        let state = AppState {
+            master_key: None,
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
     /// Another browser, holding no cookie, at `host` of the same server.
     fn at(&self, host: &str) -> Self {
         Self {
@@ -3596,6 +3611,374 @@ async fn an_extensions_phone_gets_a_password_shown_once_in_its_organisations_sip
         .await;
     assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
     assert_eq!(cleared.body["sip_domain"], Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
+const TRUNK_PASSWORD: &str = "carrier secret for the office";
+const NEW_TRUNK_PASSWORD: &str = "a new carrier secret";
+
+/// A trunk that knows the organisation by the addresses it sends from, `networks`.
+fn address_trunk(name: &str, networks: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "direction": "both",
+        "host": "sip.example.com",
+        "transport": "udp",
+        "authentication": "ip",
+        "source_networks": networks
+    })
+}
+
+/// A trunk the organisation registers with over TLS, by username and `password` if one is given.
+fn registering_trunk(name: &str, password: Option<&str>) -> Value {
+    let mut trunk = json!({
+        "name": name,
+        "direction": "outbound",
+        "host": "registrar.example.com",
+        "transport": "tls",
+        "authentication": "digest",
+        "username": "office@pbx.example.com",
+        "realm": "registrar.example.com",
+        "registers": true
+    });
+    if let Some(password) = password {
+        trunk["password"] = json!(password);
+    }
+    trunk
+}
+
+/// The names of the trunks a list answer holds, in its order.
+fn trunk_names(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .expect("trunks")
+        .iter()
+        .map(|trunk| trunk["name"].as_str().expect("name"))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_organisation_keeps_its_trunks_and_a_trunks_password_never_comes_back() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    // Every answer, to look for the password in at the end.
+    let mut answers: Vec<Value> = Vec::new();
+
+    let carrier = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk(
+                " Carrier ",
+                &["2001:db8:10::/48", "203.0.113.7", "198.51.100.0/24"],
+            ),
+        )
+        .await;
+    assert_eq!(carrier.status, StatusCode::CREATED, "{}", carrier.body);
+    assert_eq!(carrier.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(carrier.body["name"], "Carrier");
+    assert_eq!(carrier.body["direction"], "both");
+    assert_eq!(carrier.body["host"], "sip.example.com");
+    assert_eq!(carrier.body["port"], 5060);
+    assert_eq!(carrier.body["transport"], "udp");
+    assert_eq!(carrier.body["authentication"], "ip");
+    assert_eq!(carrier.body["username"], Value::Null);
+    assert_eq!(carrier.body["has_password"], false);
+    assert_eq!(carrier.body["registers"], false);
+    assert_eq!(
+        carrier.body["source_networks"],
+        json!(["198.51.100.0/24", "203.0.113.7/32", "2001:db8:10::/48"])
+    );
+    answers.push(carrier.body.clone());
+
+    let registrar = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            registering_trunk("Registrar", Some(TRUNK_PASSWORD)),
+        )
+        .await;
+    assert_eq!(registrar.status, StatusCode::CREATED, "{}", registrar.body);
+    assert_eq!(registrar.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(registrar.body["has_password"], true);
+    assert!(
+        registrar.body.get("password").is_none(),
+        "{}",
+        registrar.body
+    );
+    assert_eq!(registrar.body["port"], 5061, "TLS on its own default port");
+    assert_eq!(registrar.body["username"], "office@pbx.example.com");
+    assert_eq!(registrar.body["registers"], true);
+    assert_eq!(registrar.body["registration_interval_secs"], 3600);
+    answers.push(registrar.body.clone());
+    let id = registrar.body["id"].as_str().expect("id").to_owned();
+    let path = format!("/api/v1/trunks/{id}");
+
+    // A digest trunk needs a password when it is created, and settings that are not a trunk store
+    // nothing.
+    let mut port_in_host = address_trunk("Port in the host", &[]);
+    port_in_host["host"] = json!("sip.example.com:5060");
+    for refused in [
+        registering_trunk("No password", None),
+        address_trunk("Host bits", &["198.51.100.7/24"]),
+        port_in_host,
+    ] {
+        let answer = office.json("POST", "/api/v1/trunks", refused).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            answer.body
+        );
+        assert_eq!(answer.body["error"]["code"], "invalid");
+    }
+
+    // Listed by name, and read one at a time.
+    let listed = office.get("/api/v1/trunks").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(trunk_names(&listed.body), vec!["Carrier", "Registrar"]);
+    answers.push(listed.body.clone());
+    let read = office.get(&path).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(read.body, registrar.body);
+    answers.push(read.body.clone());
+
+    // Changed without a password, or with an empty one, the trunk keeps the password it has; a new
+    // one replaces it.
+    let mut renamed = registering_trunk("Main registrar", None);
+    renamed["registration_interval_secs"] = json!(600);
+    let mut emptied = registering_trunk("Main registrar", Some(""));
+    emptied["registration_interval_secs"] = json!(600);
+    for (settings, what) in [
+        (renamed, "no password"),
+        (emptied, "an empty password"),
+        (
+            registering_trunk("Main registrar", Some(NEW_TRUNK_PASSWORD)),
+            "a new password",
+        ),
+    ] {
+        let updated = office.json("PUT", &path, settings).await;
+        assert_eq!(updated.status, StatusCode::OK, "{what}: {}", updated.body);
+        assert_eq!(updated.cache_control.as_deref(), Some("no-store"));
+        assert_eq!(updated.body["name"], "Main registrar");
+        assert_eq!(updated.body["has_password"], true, "{what}");
+        assert!(updated.body.get("password").is_none(), "{}", updated.body);
+        answers.push(updated.body);
+    }
+    let kept = office.get(&path).await;
+    assert_eq!(kept.body["registration_interval_secs"], 3600);
+    assert_eq!(kept.body["has_password"], true);
+    answers.push(kept.body);
+
+    // Deleted, it is gone; an id that is not one was never there.
+    let deleted = office.delete(&path).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(deleted.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(office.get(&path).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(office.delete(&path).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        office
+            .json("PUT", &path, address_trunk("Back again", &[]))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office.get("/api/v1/trunks/not-a-uuid").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        trunk_names(&office.get("/api/v1/trunks").await.body),
+        vec!["Carrier"]
+    );
+
+    for answer in &answers {
+        let text = answer.to_string();
+        assert!(
+            !text.contains(TRUNK_PASSWORD) && !text.contains(NEW_TRUNK_PASSWORD),
+            "{text}"
+        );
+    }
+
+    // Every change is in the audit log under whoever made it, and no entry holds a password.
+    let log = office.get("/api/v1/audit?limit=6").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    let seen: Vec<(&str, &str, &str)> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| {
+            (
+                entry["action"].as_str().expect("action"),
+                entry["subject"].as_str().expect("subject"),
+                entry["actor"].as_str().expect("actor"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("trunk.deleted", "Main registrar", "Alex Morgan"),
+            ("trunk.updated", "Main registrar", "Alex Morgan"),
+            ("trunk.updated", "Main registrar", "Alex Morgan"),
+            ("trunk.updated", "Main registrar", "Alex Morgan"),
+            ("trunk.created", "Registrar", "Alex Morgan"),
+            ("trunk.created", "Carrier", "Alex Morgan"),
+        ]
+    );
+    let log_text = log.body.to_string();
+    assert!(!log_text.contains(TRUNK_PASSWORD) && !log_text.contains(NEW_TRUNK_PASSWORD));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn without_a_master_key_a_digest_trunk_is_refused_saying_why() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let registrar = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            registering_trunk("Registrar", Some(TRUNK_PASSWORD)),
+        )
+        .await;
+    assert_eq!(registrar.status, StatusCode::CREATED, "{}", registrar.body);
+    let id = registrar.body["id"].as_str().expect("id").to_owned();
+
+    // The same organisation, signed in, on a server configured without a master key.
+    let mut keyless = office.without_master_key();
+    let refused = keyless
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            registering_trunk("Second registrar", Some(TRUNK_PASSWORD)),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.body["error"]["code"], "conflict");
+    let message = refused.body["error"]["message"].as_str().expect("message");
+    assert!(message.contains("master key"), "{message}");
+    assert!(message.contains("SIPHON_PBX_MASTER_KEY_FILE"), "{message}");
+    assert!(!message.contains(TRUNK_PASSWORD), "{message}");
+
+    // A digest trunk cannot be changed there either, even keeping its password; a trunk known by its
+    // addresses has nothing to seal.
+    let unchanged = keyless
+        .json(
+            "PUT",
+            &format!("/api/v1/trunks/{id}"),
+            registering_trunk("Renamed registrar", None),
+        )
+        .await;
+    assert_eq!(unchanged.status, StatusCode::CONFLICT, "{}", unchanged.body);
+    let carrier = keyless
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk("Carrier", &["198.51.100.0/24"]),
+        )
+        .await;
+    assert_eq!(carrier.status, StatusCode::CREATED, "{}", carrier.body);
+
+    let listed = keyless.get("/api/v1/trunks").await;
+    assert_eq!(trunk_names(&listed.body), vec!["Carrier", "Registrar"]);
+    assert_eq!(listed.body[1]["has_password"], true);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn trunks_are_the_organisations_own_and_a_network_clash_names_nothing_of_another() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    let carrier = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk("Carrier", &["198.51.100.0/24", "2001:db8:10::/48"]),
+        )
+        .await;
+    assert_eq!(carrier.status, StatusCode::CREATED, "{}", carrier.body);
+    let path = format!(
+        "/api/v1/trunks/{}",
+        carrier.body["id"].as_str().expect("id")
+    );
+
+    // Within the organisation, the clash names the trunk that has the network.
+    let clash = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk("Backup", &["198.51.100.128/25"]),
+        )
+        .await;
+    assert_eq!(clash.status, StatusCode::CONFLICT, "{}", clash.body);
+    let message = clash.body["error"]["message"].as_str().expect("message");
+    for named in ["198.51.100.128/25", "198.51.100.0/24", "Carrier"] {
+        assert!(message.contains(named), "{named} not in {message}");
+    }
+
+    // Across organisations it is refused too, and says nothing of the organisation that has it.
+    let theirs = other
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk("Their trunk", &["2001:db8:10:ff::/64"]),
+        )
+        .await;
+    assert_eq!(theirs.status, StatusCode::CONFLICT, "{}", theirs.body);
+    let message = theirs.body["error"]["message"].as_str().expect("message");
+    assert!(message.contains("2001:db8:10:ff::/64"), "{message}");
+    for leaked in ["Carrier", "2001:db8:10::/48", "Example Office"] {
+        assert!(!message.contains(leaked), "{leaked} in {message}");
+    }
+
+    // Another organisation neither lists, reads, changes nor deletes the trunk.
+    let listed = other.get("/api/v1/trunks").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body, json!([]));
+    assert_eq!(other.get(&path).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        other
+            .json("PUT", &path, address_trunk("Taken over", &[]))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(other.delete(&path).await.status, StatusCode::NOT_FOUND);
+    let their_log = other.get("/api/v1/audit").await;
+    assert!(
+        their_log
+            .body
+            .as_array()
+            .expect("entries")
+            .iter()
+            .all(|entry| !entry["action"]
+                .as_str()
+                .expect("action")
+                .starts_with("trunk."))
+    );
+
+    // Nobody signed out reaches them, and the operator address has none.
+    assert_eq!(
+        operator
+            .at("office.test")
+            .get("/api/v1/trunks")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        operator.get("/api/v1/trunks").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    let kept = office.get(&path).await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert_eq!(kept.body, carrier.body);
     test.finish().await.expect("cleanup");
 }
 
