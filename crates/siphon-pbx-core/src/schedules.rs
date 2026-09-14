@@ -325,7 +325,7 @@ mod tests {
         serde_json::from_str(
             r#"{ "name": " Office hours ", "time_zone": "Europe/Amsterdam",
                  "weekly": [ { "days": ["mon","tue","wed","thu","fri"], "start": "08:30", "end": "17:30" } ],
-                 "holidays": [ { "name": "Christmas", "date": "2026-12-25", "annual": true } ] }"#,
+                 "holidays": [ { "name": "Christmas", "from": "2026-12-25", "to": "2026-12-25", "annual": true } ] }"#,
         )
         .expect("schedule")
     }

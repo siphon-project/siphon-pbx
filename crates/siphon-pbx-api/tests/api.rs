@@ -2117,6 +2117,83 @@ async fn a_schedule_rule_running_past_midnight_is_refused_with_the_reason() {
 }
 
 #[tokio::test]
+async fn a_holiday_covers_a_date_range_or_its_hours_and_a_bad_one_is_refused_with_the_reason() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let weekly =
+        json!([ { "days": ["mon","tue","wed","thu","fri"], "start": "08:30", "end": "17:30" } ]);
+    let holidays = json!([
+        { "name": "Winter closure", "from": "2026-12-24", "to": "2027-01-02", "annual": true },
+        { "name": "Staff afternoons", "from": "2026-09-16", "to": "2026-09-18",
+          "hours": { "start": "13:00", "end": "24:00" }, "annual": false }
+    ]);
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/schedules",
+            json!({ "name": "Office hours", "time_zone": "Europe/Amsterdam",
+                    "weekly": weekly, "holidays": holidays }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["holidays"], holidays);
+    let schedule = created.body["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        office
+            .get(&format!("/api/v1/schedules/{schedule}"))
+            .await
+            .body["holidays"],
+        holidays
+    );
+
+    for (holiday, reason) in [
+        (
+            json!({ "name": "Closure", "from": "2026-09-22", "to": "2026-09-21", "annual": false }),
+            "its last day is before its first",
+        ),
+        (
+            json!({ "name": "Closure", "from": "2026-09-21", "to": "2026-09-21",
+                    "hours": { "start": "17:00", "end": "09:00" }, "annual": false }),
+            "a holiday's hours end on each of its days after they start",
+        ),
+    ] {
+        let refused_reason = |reply: &Reply| {
+            assert_eq!(
+                reply.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{}",
+                reply.body
+            );
+            let message = reply.body["error"]["message"].as_str().expect("message");
+            assert!(message.contains(reason), "{message}");
+        };
+        let with_it = json!({ "name": "Office hours", "time_zone": "Europe/Amsterdam",
+                              "weekly": weekly, "holidays": [holiday] });
+        refused_reason(
+            &office
+                .json(
+                    "PUT",
+                    &format!("/api/v1/schedules/{schedule}"),
+                    with_it.clone(),
+                )
+                .await,
+        );
+        let mut new_one = with_it;
+        new_one["name"] = json!("Another office");
+        refused_reason(&office.json("POST", "/api/v1/schedules", new_one).await);
+    }
+    assert_eq!(
+        office
+            .get(&format!("/api/v1/schedules/{schedule}"))
+            .await
+            .body["holidays"],
+        holidays,
+        "a refused change changes nothing"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn metrics_report_the_size_of_the_configuration_and_what_the_api_did() {
     let test = TestDatabase::migrated().await.expect("test database");
     let (_operator, mut app) = onboard(&test).await;

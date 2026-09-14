@@ -11,6 +11,7 @@ import { TimeInput } from "../components/TimeInput";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
 import { weekdayTime } from "../format";
+import { isDate, normaliseHolidays, rangeProblem, withFrom } from "../holidays";
 import { timeZones } from "../timezones";
 
 const DAYS: { day: Day; letter: string }[] = [
@@ -41,6 +42,9 @@ const RESETS: { value: OverrideReset; label: string; hint: string }[] = [
     hint: "Forcing stays, however often the opening hours change, until someone picks Follow the hours.",
   },
 ];
+
+/** The hours a holiday gets when it stops covering whole days: the afternoon. */
+const AFTERNOON = { start: "12:00", end: "24:00" };
 
 /** A schedule not saved yet: weekday office hours in the organisation's time zone, and no name. */
 function newSchedule(zone: string): Schedule {
@@ -169,22 +173,25 @@ function ScheduleEditor({
   // The hours as they would be saved: null while a time cannot be read or a rule does not end after
   // it starts, which keeps Save off.
   const hours = normaliseHours(weekly);
+  // The holidays likewise: null while a date or a time cannot be read, or a holiday's days or hours
+  // cannot be saved.
+  const holidaysToSave = normaliseHolidays(holidays);
   const changed =
     record === null ||
     name !== record.name ||
     zone !== record.time_zone ||
     JSON.stringify(hours ?? weekly) !== JSON.stringify(record.weekly) ||
-    JSON.stringify(holidays) !== JSON.stringify(record.holidays);
-  const ready = name.trim() !== "" && hours !== null;
+    JSON.stringify(holidaysToSave ?? holidays) !== JSON.stringify(record.holidays);
+  const ready = name.trim() !== "" && hours !== null && holidaysToSave !== null;
   // The stored override counts only while the status says it still decides the outcome: one that
   // lasted until the hours changed stays stored after it lapses.
   const forcedNow = record?.override && status?.forced ? record.override : null;
   const shownReset = forcedNow?.reset ?? reset;
 
   const save = async () => {
-    if (hours === null) return;
+    if (hours === null || holidaysToSave === null) return;
     setBusy(true);
-    const schedule: Schedule = { name, time_zone: zone, weekly: hours, holidays };
+    const schedule: Schedule = { name, time_zone: zone, weekly: hours, holidays: holidaysToSave };
     try {
       if (record) await api.schedules.update(record.id, schedule);
       else await api.schedules.create(schedule);
@@ -343,43 +350,95 @@ function ScheduleEditor({
 
       <div className="stack-tight">
         <span className="section-title">Holidays</span>
-        {holidays.map((holiday, index) => (
-          <div key={index} className="rule">
-            <input
-              className="input"
-              value={holiday.name}
-              placeholder="Christmas"
-              onChange={(event) => setHolidays(holidays.map((candidate, other) => (other === index ? { ...candidate, name: event.target.value } : candidate)))}
-            />
-            <div className="rule-line">
-              <input
-                className="input mono"
-                type="date"
-                value={holiday.date}
-                onChange={(event) => setHolidays(holidays.map((candidate, other) => (other === index ? { ...candidate, date: event.target.value } : candidate)))}
-              />
-              <label className="row" style={{ gap: 6, fontSize: 12.5, whiteSpace: "nowrap" }}>
+        {holidays.map((holiday, index) => {
+          const change = (changed: Holiday) => setHolidays(holidays.map((candidate, other) => (other === index ? changed : candidate)));
+          // A date that cannot be read marks its own field; days that cannot be saved mark the last one.
+          const problem = rangeProblem(holiday);
+          const fromInvalid = !isDate(holiday.from);
+          const toInvalid = !isDate(holiday.to) || problem !== null;
+          const holidayHours = holiday.hours;
+          return (
+            <div key={index} className="rule">
+              <div className="rule-line">
                 <input
-                  type="checkbox"
-                  checked={holiday.annual}
-                  onChange={(event) => setHolidays(holidays.map((candidate, other) => (other === index ? { ...candidate, annual: event.target.checked } : candidate)))}
+                  className="input holiday-name"
+                  value={holiday.name}
+                  placeholder="Christmas"
+                  aria-label="Holiday name"
+                  onChange={(event) => change({ ...holiday, name: event.target.value })}
                 />
-                every year
-              </label>
-              <button className="ghost" type="button" aria-label="Remove holiday" onClick={() => setHolidays(holidays.filter((_, other) => other !== index))}>
-                <Icon name="trash" size={14} />
-              </button>
+                <label className="row" style={{ gap: 6, fontSize: 12.5, whiteSpace: "nowrap" }}>
+                  <input type="checkbox" checked={holiday.annual} onChange={(event) => change({ ...holiday, annual: event.target.checked })} />
+                  every year
+                </label>
+                <button className="ghost" type="button" aria-label="Remove holiday" onClick={() => setHolidays(holidays.filter((_, other) => other !== index))}>
+                  <Icon name="trash" size={14} />
+                </button>
+              </div>
+              <div className="rule-line holiday-dates">
+                <input
+                  className={fromInvalid ? "input mono invalid" : "input mono"}
+                  type="date"
+                  aria-label="From"
+                  aria-invalid={fromInvalid}
+                  value={holiday.from}
+                  onChange={(event) => change(withFrom(holiday, event.target.value))}
+                />
+                <span className="faint">to</span>
+                <input
+                  className={toInvalid ? "input mono invalid" : "input mono"}
+                  type="date"
+                  aria-label="To"
+                  aria-invalid={toInvalid}
+                  value={holiday.to}
+                  onChange={(event) => change({ ...holiday, to: event.target.value })}
+                />
+              </div>
+              <div className="rule-line">
+                <label className="row" style={{ gap: 6, fontSize: 12.5, whiteSpace: "nowrap" }}>
+                  <input
+                    type="checkbox"
+                    checked={holidayHours === undefined}
+                    onChange={(event) => {
+                      const { name: holidayName, from, to, annual } = holiday;
+                      change(event.target.checked ? { name: holidayName, from, to, annual } : { ...holiday, hours: { ...AFTERNOON } });
+                    }}
+                  />
+                  All day
+                </label>
+                {holidayHours ? (
+                  <>
+                    <TimeInput value={holidayHours.start} label="Holiday start" onChange={(start) => change({ ...holiday, hours: { ...holidayHours, start } })} />
+                    <span className="faint">to</span>
+                    <TimeInput
+                      value={holidayHours.end}
+                      label="Holiday end"
+                      allowEndOfDay
+                      refused={endNotAfterStart(holidayHours)}
+                      onChange={(end) => change({ ...holiday, hours: { ...holidayHours, end } })}
+                    />
+                  </>
+                ) : null}
+              </div>
+              {problem ? <span className="hint holiday-problem">{problem}</span> : null}
             </div>
-          </div>
-        ))}
+          );
+        })}
         <button
           className="btn small"
           type="button"
-          onClick={() => setHolidays([...holidays, { name: "", date: new Date().toISOString().slice(0, 10), annual: true }])}
+          onClick={() => {
+            const today = new Date().toISOString().slice(0, 10);
+            setHolidays([...holidays, { name: "", from: today, to: today, annual: true }]);
+          }}
         >
           <Icon name="plus" size={13} strokeWidth={1.8} />
           Add holiday
         </button>
+        <span className="hint">
+          A holiday runs from its first day to its last, all day or only between two times on each of them. Every year repeats it on the
+          same dates, across New Year too.
+        </span>
       </div>
 
       <div className="stack-tight">

@@ -146,9 +146,19 @@ export interface WeeklyRule {
   end: string;
 }
 
+export interface HolidayHours {
+  start: string;
+  end: string;
+}
+
 export interface Holiday {
   name: string;
-  date: string;
+  /** The first day, `YYYY-MM-DD`. */
+  from: string;
+  /** The last day, included: the same as `from` for a holiday of one day. */
+  to: string;
+  /** Only these hours of each day; absent for whole days. */
+  hours?: HolidayHours;
   annual: boolean;
 }
 

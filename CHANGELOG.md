@@ -176,6 +176,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   ends at 24:00), so stored schedules say what they said before, and it waits until instances of
   older releases have stopped, since those could still save such a rule. The API refuses one with
   422, and the schedule editor marks its end and keeps Save off.
+- A holiday covers a range of days, from its first to its last, and either the whole of each day or
+  only the hours set for it, so an afternoon off leaves the morning to the opening hours. An annual
+  holiday repeats by month and day and may run across New Year (24 December to 2 January). A holiday
+  used to be one whole date. The migration to schema 12 turns each stored holiday into a range of that
+  one day, so stored schedules say what they said before, and it waits until instances of older
+  releases have stopped, since those still read and save a holiday as one date. The API refuses a last
+  day before the first, hours that do not end after they start, a one-off holiday of more than 366
+  days and an annual one covering the whole year with 422, and the schedule editor marks them and
+  keeps Save off.
 
 ### Fixed
 

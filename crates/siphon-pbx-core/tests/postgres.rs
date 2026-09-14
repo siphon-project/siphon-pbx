@@ -406,9 +406,16 @@ async fn stored_rules_running_past_midnight_become_two_rules_that_say_the_same()
     );
     let office_before = stored_definition(&test, &office_hours, "{}").await;
 
-    let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    // What migration 11 itself writes; later migrations rewrite other parts of a schedule.
+    let through_schema_11: Vec<Migration> = MIGRATIONS
+        .iter()
+        .copied()
+        .take_while(|migration| migration.version <= 11)
+        .collect();
+    let report = migrate(&mut connection, &through_schema_11)
+        .await
+        .expect("migrate");
     assert_eq!(report.applied, vec![11]);
-    drop(connection);
 
     // An overnight rule becomes its days up to 24:00 and the following days from 00:00, in its place.
     let night_desk_rules = serde_json::json!([
@@ -435,6 +442,12 @@ async fn stored_rules_running_past_midnight_become_two_rules_that_say_the_same()
         office_before,
         "a schedule without such a rule is left as it was"
     );
+
+    // This release reads them once the database is at its own schema.
+    migrate(&mut connection, MIGRATIONS)
+        .await
+        .expect("migrate the rest");
+    drop(connection);
 
     let night_desk = schedules::get(database, &tenant, &night_desk)
         .await
@@ -499,6 +512,115 @@ async fn stored_rules_running_past_midnight_become_two_rules_that_say_the_same()
             .next_change_after("2026-09-16T23:00:00Z".parse().unwrap()),
         Some("2026-09-17T00:00:00Z".parse().unwrap())
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn stored_holidays_on_one_date_become_ranges_of_that_one_day() {
+    // Schema 11 is the last whose release stored a holiday as one date.
+    let test = TestDatabase::migrated_to(11).await.expect("test database");
+    let database = &test.database;
+    let mut connection = database.get().await.expect("connection");
+    let tenant = TenantId::new(
+        connection
+            .query_one(
+                "INSERT INTO tenants (name, time_zone) VALUES ('Example Office', 'UTC')
+                 RETURNING id::text",
+                &[],
+            )
+            .await
+            .expect("organisation")
+            .get::<_, String>(0),
+    );
+    let mut stored = Vec::new();
+    for definition in [
+        r#"{ "name": "Office hours", "time_zone": "Europe/Amsterdam", "weekly": [
+               { "days": ["mon","tue","wed","thu","fri"], "start": "08:30", "end": "17:30" } ],
+             "holidays": [ { "name": "Christmas", "date": "2026-12-25", "annual": true },
+                           { "name": "Company day", "date": "2026-09-21", "annual": false } ] }"#,
+        r#"{ "name": "Always closed", "time_zone": "UTC", "weekly": [], "holidays": [] }"#,
+    ] {
+        let row = connection
+            .query_one(
+                "INSERT INTO schedules (tenant_id, definition) VALUES ($1::text::uuid, $2::text::jsonb)
+                 RETURNING id::text",
+                &[&tenant.as_str(), &definition],
+            )
+            .await
+            .expect("schedule as an older release stored it");
+        stored.push(ScheduleId::from(row.get::<_, String>(0)));
+    }
+    let [office_hours, always_closed] = stored.try_into().expect("two schedules");
+    assert!(
+        matches!(
+            schedules::get(database, &tenant, &office_hours).await,
+            Err(Error::Corrupt { .. })
+        ),
+        "this release cannot read a holiday on one date"
+    );
+    let always_closed_before = stored_definition(&test, &always_closed, "{}").await;
+
+    let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    assert_eq!(report.applied, vec![12]);
+    drop(connection);
+
+    // Each holiday becomes a range of its one day, in its place.
+    let ranges = serde_json::json!([
+        { "name": "Christmas", "from": "2026-12-25", "to": "2026-12-25", "annual": true },
+        { "name": "Company day", "from": "2026-09-21", "to": "2026-09-21", "annual": false },
+    ]);
+    assert_eq!(
+        stored_definition(&test, &office_hours, "{holidays}").await,
+        ranges
+    );
+    assert_eq!(
+        stored_definition(&test, &always_closed, "{}").await,
+        always_closed_before,
+        "a schedule without holidays is left as it was"
+    );
+
+    let office_hours = schedules::get(database, &tenant, &office_hours)
+        .await
+        .expect("office hours reads");
+    schedules::get(database, &tenant, &always_closed)
+        .await
+        .expect("always closed reads");
+    assert_eq!(
+        serde_json::to_value(&office_hours.schedule.holidays).unwrap(),
+        ranges
+    );
+
+    // Each is a holiday on the one day it was and on neither side of it, in Amsterdam's time.
+    use ScheduleOutcome::{Holiday, Inside, Outside};
+    for (instant, expected, what) in [
+        ("2026-12-24T10:00:00Z", Inside, "Thursday 24 December"),
+        ("2026-12-24T23:00:00Z", Holiday, "00:00 on Christmas Day"),
+        ("2026-12-25T22:59:00Z", Holiday, "23:59 on Christmas Day"),
+        ("2026-12-25T23:00:00Z", Outside, "Saturday 26 December"),
+        ("2027-12-24T23:00:00Z", Holiday, "Christmas the year after"),
+        (
+            "2026-09-20T21:59:00Z",
+            Outside,
+            "Sunday 20 September, 23:59",
+        ),
+        ("2026-09-20T22:00:00Z", Holiday, "00:00 on the company day"),
+        ("2026-09-21T21:59:00Z", Holiday, "23:59 on the company day"),
+        ("2026-09-22T08:00:00Z", Inside, "Tuesday 22 September"),
+        (
+            "2027-09-21T08:00:00Z",
+            Inside,
+            "the company day does not repeat",
+        ),
+    ] {
+        assert_eq!(
+            office_hours
+                .schedule
+                .evaluate(instant.parse().unwrap())
+                .outcome,
+            expected,
+            "{what}"
+        );
+    }
     test.finish().await.expect("cleanup");
 }
 

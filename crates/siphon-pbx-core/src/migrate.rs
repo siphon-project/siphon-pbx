@@ -120,6 +120,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 11,
         sql: include_str!("../migrations/0011_opening_hours_within_a_day.sql"),
     },
+    // Contracting: an older release reads and saves a holiday as one date, which this release refuses
+    // to read, and cannot read the ranges this migration writes, so every running instance must be at
+    // schema 12 or newer first.
+    Migration {
+        version: 12,
+        name: "holiday ranges",
+        compatible_from: 12,
+        sql: include_str!("../migrations/0012_holiday_ranges.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

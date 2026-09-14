@@ -1170,6 +1170,22 @@ button.chip:hover {
   margin-left: auto;
 }
 
+/* A holiday: its name beside every year, and its first and last day sharing a line. */
+.rule-line .input.holiday-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.rule-line.holiday-dates .input[type="date"] {
+  width: auto;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.hint.holiday-problem {
+  color: var(--crit);
+}
+
 .seg.wrap {
   flex-wrap: wrap;
 }

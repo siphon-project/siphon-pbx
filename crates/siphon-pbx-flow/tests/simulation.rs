@@ -27,8 +27,8 @@ use siphon_pbx_flow::model::{
 };
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{
-    ClockTime, Day, Holiday, OverrideReset, Schedule, ScheduleOutcome, ScheduleOverride,
-    WeeklyRule, ZoneName,
+    ClockTime, Day, Holiday, HolidayHours, OverrideReset, Schedule, ScheduleOutcome,
+    ScheduleOverride, WeeklyRule, ZoneName,
 };
 use siphon_pbx_flow::sim::{BEEP_MS, KeyPress, Phone, PhoneState, Scenario, Simulation, simulate};
 use siphon_pbx_flow::validate::{IssueCode, validate};
@@ -63,11 +63,16 @@ fn office_hours() -> Schedule {
             )
             .expect("rule"),
         ],
-        holidays: vec![Holiday {
-            name: "Christmas".to_owned(),
-            date: "2026-12-25".parse().expect("date"),
-            annual: true,
-        }],
+        holidays: vec![
+            Holiday::new(
+                "Christmas".to_owned(),
+                "2026-12-25".parse().expect("date"),
+                "2026-12-25".parse().expect("date"),
+                None,
+                true,
+            )
+            .expect("holiday"),
+        ],
     }
 }
 
@@ -350,6 +355,111 @@ fn schedule_takes_outside_after_closing() {
 fn schedule_takes_holiday_on_a_holiday() {
     let simulation = run(schedule_flow(), &scenario(CHRISTMAS));
     assert_eq!(ended_at_node(&simulation), "end:hours:holiday");
+}
+
+/// Office hours with a summer closure from Tuesday 4 to Thursday 6 August 2026, and a staff afternoon
+/// from 12:00 to 15:00 on Thursday 17 September 2026. Amsterdam is UTC+2 in both.
+fn directory_with_closures() -> StaticDirectory {
+    let mut schedule = office_hours();
+    schedule.holidays.extend([
+        Holiday::new(
+            "Summer closure".to_owned(),
+            "2026-08-04".parse().expect("date"),
+            "2026-08-06".parse().expect("date"),
+            None,
+            false,
+        )
+        .expect("holiday"),
+        Holiday::new(
+            "Staff afternoon".to_owned(),
+            "2026-09-17".parse().expect("date"),
+            "2026-09-17".parse().expect("date"),
+            Some(HolidayHours {
+                start: "12:00".parse().expect("time"),
+                end: "15:00".parse().expect("time"),
+            }),
+            false,
+        )
+        .expect("holiday"),
+    ]);
+    directory().with_schedule("office", schedule)
+}
+
+#[test]
+fn schedule_takes_holiday_inside_a_holiday_range_and_follows_the_hours_either_side() {
+    let directory = directory_with_closures();
+    for (instant, port, what) in [
+        (
+            "2026-08-03T08:00:00Z",
+            port::INSIDE,
+            "Monday, the day before",
+        ),
+        ("2026-08-04T08:00:00Z", port::HOLIDAY, "the first day"),
+        (
+            "2026-08-05T16:05:00Z",
+            port::HOLIDAY,
+            "18:05 on the middle day",
+        ),
+        ("2026-08-06T08:00:00Z", port::HOLIDAY, "the last day"),
+        (
+            "2026-08-07T08:00:00Z",
+            port::INSIDE,
+            "Friday, the day after",
+        ),
+        ("2026-08-07T16:05:00Z", port::OUTSIDE, "18:05 the day after"),
+    ] {
+        let simulation = run_with(schedule_flow(), &directory, &scenario(instant));
+        assert_eq!(
+            ended_at_node(&simulation),
+            format!("end:hours:{port}"),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn schedule_takes_holiday_only_inside_a_holidays_hours() {
+    let directory = directory_with_closures();
+    for (instant, port, what) in [
+        (
+            "2026-09-17T09:59:00Z",
+            port::INSIDE,
+            "11:59, before the hours",
+        ),
+        (
+            "2026-09-17T10:00:00Z",
+            port::HOLIDAY,
+            "12:00, as the hours start",
+        ),
+        ("2026-09-17T12:59:00Z", port::HOLIDAY, "14:59"),
+        (
+            "2026-09-17T13:00:00Z",
+            port::INSIDE,
+            "15:00, when the rest of the day follows the opening hours",
+        ),
+        ("2026-09-17T15:30:00Z", port::OUTSIDE, "17:30, closing time"),
+    ] {
+        let simulation = run_with(schedule_flow(), &directory, &scenario(instant));
+        assert_eq!(
+            ended_at_node(&simulation),
+            format!("end:hours:{port}"),
+            "{what}"
+        );
+    }
+    let simulation = run_with(
+        schedule_flow(),
+        &directory,
+        &scenario("2026-09-17T10:00:00Z"),
+    );
+    let reason = simulation
+        .trace
+        .iter()
+        .find_map(|entry| match &entry.step {
+            Step::Left { port, reason } if port.as_str() == port::HOLIDAY => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("left through holiday");
+    assert_eq!(reason, "Thu 12:00 · holiday: Staff afternoon");
 }
 
 #[test]
