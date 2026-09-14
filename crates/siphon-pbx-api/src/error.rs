@@ -40,6 +40,16 @@ impl ApiError {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", "sign in first")
     }
 
+    /// The current password sent with a password change is not right. 403 rather than 401: the
+    /// session is fine, and the UI signs out on a 401.
+    pub fn wrong_current_password() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "current_password",
+            "the current password is not right",
+        )
+    }
+
     /// The request is not acceptable as sent.
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", message)

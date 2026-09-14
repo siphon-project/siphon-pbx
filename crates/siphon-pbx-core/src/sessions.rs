@@ -97,6 +97,15 @@ pub(crate) async fn check_password<I: Send + 'static>(
     .map_err(|_| Error::Invalid("checking the password was interrupted".to_owned()))
 }
 
+/// Hash a new password for storage, on a blocking thread like [`check_password`]: at the iterations it
+/// takes, hashing on the runtime would hold up the other requests sharing its thread.
+pub(crate) async fn hash_password(secret: &str) -> Result<String> {
+    let secret = secret.to_owned();
+    tokio::task::spawn_blocking(move || password::hash(&secret))
+        .await
+        .map_err(|_| Error::Invalid("hashing the password was interrupted".to_owned()))?
+}
+
 /// The user a session token belongs to, if the session is the organisation's, exists and has not
 /// expired.
 pub async fn user(

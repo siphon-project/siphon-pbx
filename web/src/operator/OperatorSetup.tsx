@@ -6,6 +6,7 @@ import { ApiError, api } from "../api/client";
 import type { Operator } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon, Logo } from "../components/Icon";
+import { PASSWORD_RULE, newPasswordProblems } from "../password";
 
 export function OperatorSetup({ code: linked, onDone }: { code: string; onDone: (operator: Operator) => void }) {
   const [code, setCode] = useState(linked);
@@ -16,8 +17,7 @@ export function OperatorSetup({ code: linked, onDone }: { code: string; onDone: 
   const problems = [
     ...(account.name.trim() ? [] : ["Enter your name."]),
     ...(/^[^@\s]+@[^@\s]+$/.test(account.email.trim()) ? [] : ["Enter an e-mail address."]),
-    ...(account.password.length >= 12 ? [] : ["The password needs at least 12 characters."]),
-    ...(account.password === account.repeat ? [] : ["The passwords differ."]),
+    ...newPasswordProblems(account.password, account.repeat),
     ...(code.trim() ? [] : ["Enter the setup code from the siphon-pbx log."]),
   ];
 
@@ -61,7 +61,7 @@ export function OperatorSetup({ code: linked, onDone }: { code: string; onDone: 
           <input className="input" type="email" value={account.email} onChange={(event) => setAccount({ ...account, email: event.target.value })} autoComplete="username" />
         </Field>
         <div className="grid-2">
-          <Field label="Password" hint="At least 12 characters.">
+          <Field label="Password" hint={PASSWORD_RULE}>
             <input className="input" type="password" value={account.password} onChange={(event) => setAccount({ ...account, password: event.target.value })} autoComplete="new-password" />
           </Field>
           <Field label="Again">

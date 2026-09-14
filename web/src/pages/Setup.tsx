@@ -8,6 +8,7 @@ import type { InviteDetails, Me } from "../api/types";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon, Logo } from "../components/Icon";
 import { day } from "../format";
+import { PASSWORD_RULE, newPasswordProblems } from "../password";
 import { browserZone, timeZones } from "../timezones";
 
 const STEPS = ["Organisation", "Administrator", "Extensions", "Review"] as const;
@@ -97,8 +98,7 @@ export function SetupWizard({ token, onDone, onSignIn }: { token: string; onDone
     ],
     [
       ...(admin.name.trim() ? [] : ["Enter your name."]),
-      ...(admin.password.length >= 12 ? [] : ["The password needs at least 12 characters."]),
-      ...(admin.password === admin.repeat ? [] : ["The passwords differ."]),
+      ...newPasswordProblems(admin.password, admin.repeat),
     ],
     createExtensions
       ? [
@@ -160,7 +160,7 @@ export function SetupWizard({ token, onDone, onSignIn }: { token: string; onDone
             <input className="input" type="email" value={details.email} autoComplete="username" readOnly disabled />
           </Field>
           <div className="grid-2">
-            <Field label="Password" hint="At least 12 characters.">
+            <Field label="Password" hint={PASSWORD_RULE}>
               <input className="input" type="password" value={admin.password} onChange={(event) => setAdmin({ ...admin, password: event.target.value })} autoComplete="new-password" />
             </Field>
             <Field label="Again">

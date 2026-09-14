@@ -11,7 +11,7 @@ use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::operators::SessionOperator;
 use crate::organisation::{Organisation, zone};
-use crate::sessions::SessionUser;
+use crate::sessions::{SessionUser, hash_password};
 use crate::setup::{TenantSetup, clean_email};
 use crate::{TenantId, UserId, clean_name, password, time};
 
@@ -145,10 +145,7 @@ pub async fn accept(
         Some(range) => range.extensions()?,
         None => Vec::new(),
     };
-    let secret = setup.administrator.password.clone();
-    let password_hash = tokio::task::spawn_blocking(move || password::hash(&secret))
-        .await
-        .map_err(|_| Error::Invalid("hashing the password was interrupted".to_owned()))??;
+    let password_hash = hash_password(&setup.administrator.password).await?;
     let token_hash = password::token_hash(token);
 
     let mut connection = database.get().await?;

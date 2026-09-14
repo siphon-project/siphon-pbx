@@ -7,6 +7,7 @@
 // Test helpers unwrap: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
 use siphon_pbx_core::audit::{self, Actor, AuditScope};
 use siphon_pbx_core::calls::{self, CallRecord};
@@ -3796,5 +3797,352 @@ async fn what_an_organisation_changes_in_its_own_setup_is_in_its_audit_log() {
             .take(recorded.len())
             .all(|entry| entry.actor == "Alex Morgan" && entry.actor_kind == audit::ActorKind::User)
     );
+    test.finish().await.expect("cleanup");
+}
+
+const NEW_PASSWORD: &str = "a brand new battery staple";
+
+fn password_change(current_password: &str, new_password: &str) -> PasswordChange {
+    PasswordChange {
+        current_password: current_password.to_owned(),
+        new_password: new_password.to_owned(),
+    }
+}
+
+/// The newest entry a scope of the audit log sees.
+async fn latest_entry(test: &TestDatabase, scope: AuditScope<'_>) -> audit::Entry {
+    audit::list(&test.database, scope, None, 1)
+        .await
+        .expect("audit log")
+        .remove(0)
+}
+
+/// Whether a token is still a session of the organisation.
+async fn user_signed_in(test: &TestDatabase, tenant: &TenantId, token: &str) -> bool {
+    sessions::user(&test.database, tenant, token)
+        .await
+        .expect("lookup")
+        .is_some()
+}
+
+/// Whether a token is still an operator's session.
+async fn operator_signed_in(test: &TestDatabase, token: &str) -> bool {
+    operators::session_operator(&test.database, token)
+        .await
+        .expect("lookup")
+        .is_some()
+}
+
+/// Whether no entry anywhere in the audit log mentions either password.
+async fn no_password_is_logged(test: &TestDatabase) -> bool {
+    audit::list(&test.database, AuditScope::Everything, None, 100)
+        .await
+        .expect("audit log")
+        .iter()
+        .map(|entry| format!("{entry:?}"))
+        .all(|entry| !entry.contains(PASSWORD) && !entry.contains(NEW_PASSWORD))
+}
+
+#[tokio::test]
+async fn a_user_changes_their_own_password_and_only_their_other_sessions_end() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let issuer = the_operator(&test).await;
+
+    // The administrator signed in on two devices, a colleague in the same organisation, and the same
+    // address's account in another organisation, with the same password there.
+    let current = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    let laptop = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    let administrator = sessions::user(database, &tenant, &current.token)
+        .await
+        .expect("lookup")
+        .expect("a user");
+    assert_eq!(administrator.user_id, user);
+    let colleague: String = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "INSERT INTO users (tenant_id, email, name, password_hash)
+             VALUES ($1::text::uuid, 'colleague@example.com', 'Sam Carter', $2) RETURNING id::text",
+            &[&tenant.as_str(), &password::hash(PASSWORD).expect("hash")],
+        )
+        .await
+        .expect("a second user")
+        .get(0);
+    let colleague = sessions::start(database, &UserId::new(colleague))
+        .await
+        .expect("session");
+    let other = tenants::create(database, &issuer, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    hostnames::add(
+        database,
+        &issuer,
+        &other,
+        &Hostname::parse("other.test").unwrap(),
+        &Hostname::parse("pbx.test").unwrap(),
+    )
+    .await
+    .expect("hostname");
+    let invite = invites::issue(database, &other, "admin@example.com", &issuer)
+        .await
+        .expect("invite");
+    invites::accept(
+        database,
+        &other,
+        &invite.token,
+        &TenantSetup {
+            organisation: amsterdam("Other Office"),
+            administrator: InvitedAdministrator {
+                name: "Alex Morgan".to_owned(),
+                password: PASSWORD.to_owned(),
+            },
+            extensions: None,
+        },
+    )
+    .await
+    .expect("accept");
+    let elsewhere = sessions::sign_in(database, &other, "admin@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    let by = Actor::User(&administrator);
+
+    // A wrong current password, a weak new password, and a session that is not the account's own each
+    // change nothing and log nothing.
+    assert_eq!(
+        accounts::change_password(
+            database,
+            by,
+            &current.token,
+            &password_change("not the password", NEW_PASSWORD)
+        )
+        .await
+        .expect("checked"),
+        PasswordChanged::WrongCurrentPassword
+    );
+    assert!(matches!(
+        accounts::change_password(
+            database,
+            by,
+            &current.token,
+            &password_change(PASSWORD, "short")
+        )
+        .await,
+        Err(Error::Invalid(message)) if message.contains("at least 12 characters")
+    ));
+    assert_eq!(
+        accounts::change_password(
+            database,
+            by,
+            &colleague.token,
+            &password_change(PASSWORD, NEW_PASSWORD)
+        )
+        .await
+        .expect("checked"),
+        PasswordChanged::WrongCurrentPassword
+    );
+    assert!(user_signed_in(&test, &tenant, &laptop.token).await);
+    assert!(
+        sessions::sign_in(database, &tenant, "admin@example.com", NEW_PASSWORD)
+            .await
+            .expect("sign in")
+            .is_none()
+    );
+    assert_eq!(
+        latest_entry(&test, AuditScope::Tenant(&tenant))
+            .await
+            .action,
+        "invite.accepted"
+    );
+
+    assert_eq!(
+        accounts::change_password(
+            database,
+            by,
+            &current.token,
+            &password_change(PASSWORD, NEW_PASSWORD)
+        )
+        .await
+        .expect("changed"),
+        PasswordChanged::Changed
+    );
+    // The session the change came from goes on, and the account's other session has ended.
+    assert!(user_signed_in(&test, &tenant, &current.token).await);
+    assert!(!user_signed_in(&test, &tenant, &laptop.token).await);
+    // Another user's session, and the same address's account in another organisation with its session
+    // and its password, are untouched.
+    assert!(user_signed_in(&test, &tenant, &colleague.token).await);
+    assert!(user_signed_in(&test, &other, &elsewhere.token).await);
+    assert!(
+        sessions::sign_in(database, &other, "admin@example.com", PASSWORD)
+            .await
+            .expect("sign in")
+            .is_some()
+    );
+    // The old password no longer signs in; the new one does.
+    assert!(
+        sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
+            .await
+            .expect("sign in")
+            .is_none()
+    );
+    assert!(
+        sessions::sign_in(database, &tenant, "admin@example.com", NEW_PASSWORD)
+            .await
+            .expect("sign in")
+            .is_some()
+    );
+
+    // The change is logged under the account, in its organisation only, with no password in it.
+    let entry = latest_entry(&test, AuditScope::Tenant(&tenant)).await;
+    assert_eq!(
+        (
+            entry.action.as_str(),
+            entry.subject.as_str(),
+            entry.actor.as_str()
+        ),
+        ("password.changed", "admin@example.com", "Alex Morgan")
+    );
+    assert_eq!(entry.actor_kind, audit::ActorKind::User);
+    assert_eq!(
+        latest_entry(&test, AuditScope::Tenant(&other)).await.action,
+        "invite.accepted"
+    );
+    assert!(no_password_is_logged(&test).await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_changes_their_own_password_and_only_their_other_sessions_end() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+
+    // The operator signed in on two devices, a second operator, and the organisation's administrator.
+    let current = operators::sign_in(database, "operator@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    let laptop = operators::sign_in(database, "operator@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    let operator = operators::session_operator(database, &current.token)
+        .await
+        .expect("session")
+        .expect("an operator");
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO operators (email, name, password_hash)
+             VALUES ('second@example.com', 'Sam Carter', $1)",
+            &[&password::hash(PASSWORD).expect("hash")],
+        )
+        .await
+        .expect("a second operator");
+    let second = operators::sign_in(database, "second@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    let administrator = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    let by = Actor::Operator(&operator);
+
+    assert_eq!(
+        accounts::change_password(
+            database,
+            by,
+            &current.token,
+            &password_change("not the password", NEW_PASSWORD)
+        )
+        .await
+        .expect("checked"),
+        PasswordChanged::WrongCurrentPassword
+    );
+    assert!(matches!(
+        accounts::change_password(
+            database,
+            by,
+            &current.token,
+            &password_change(PASSWORD, "short")
+        )
+        .await,
+        Err(Error::Invalid(message)) if message.contains("at least 12 characters")
+    ));
+    assert_eq!(
+        accounts::change_password(
+            database,
+            by,
+            &second.token,
+            &password_change(PASSWORD, NEW_PASSWORD)
+        )
+        .await
+        .expect("checked"),
+        PasswordChanged::WrongCurrentPassword
+    );
+    assert!(operator_signed_in(&test, &laptop.token).await);
+    assert_eq!(
+        latest_entry(&test, AuditScope::Everything).await.action,
+        "invite.accepted"
+    );
+
+    assert_eq!(
+        accounts::change_password(
+            database,
+            by,
+            &current.token,
+            &password_change(PASSWORD, NEW_PASSWORD)
+        )
+        .await
+        .expect("changed"),
+        PasswordChanged::Changed
+    );
+    assert!(operator_signed_in(&test, &current.token).await);
+    assert!(!operator_signed_in(&test, &laptop.token).await);
+    assert!(operator_signed_in(&test, &second.token).await);
+    assert!(user_signed_in(&test, &tenant, &administrator.token).await);
+    assert!(
+        operators::sign_in(database, "operator@example.com", PASSWORD)
+            .await
+            .expect("sign in")
+            .is_none()
+    );
+    assert!(
+        operators::sign_in(database, "operator@example.com", NEW_PASSWORD)
+            .await
+            .expect("sign in")
+            .is_some()
+    );
+    assert!(
+        operators::sign_in(database, "second@example.com", PASSWORD)
+            .await
+            .expect("sign in")
+            .is_some()
+    );
+
+    // An operator's change belongs to the system, not to an organisation.
+    let entry = latest_entry(&test, AuditScope::Everything).await;
+    assert_eq!(
+        (
+            entry.action.as_str(),
+            entry.subject.as_str(),
+            entry.actor.as_str()
+        ),
+        ("password.changed", "operator@example.com", "Robin Hale")
+    );
+    assert_eq!(entry.actor_kind, audit::ActorKind::Operator);
+    assert_eq!(entry.organisation_id, None);
+    assert!(no_password_is_logged(&test).await);
     test.finish().await.expect("cleanup");
 }

@@ -6,6 +6,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
+use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::instances::{self, Instance};
 use siphon_pbx_core::invites::{self, InviteDetails};
@@ -174,6 +175,25 @@ pub async fn session(
     let token =
         token(&headers, session_cookie(state.secure_cookies)).ok_or_else(ApiError::unauthorized)?;
     Ok(Json(me(&state, &tenant, &token).await?))
+}
+
+/// Change the signed-in user's own password. Their other sessions end; the one this request was sent
+/// in goes on, so the browser that made the change stays signed in.
+pub async fn change_password(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<PasswordChange>,
+) -> ApiResult<StatusCode> {
+    let token =
+        token(&headers, session_cookie(state.secure_cookies)).ok_or_else(ApiError::unauthorized)?;
+    match accounts::change_password(&state.database, Actor::User(&user), &token, &body).await? {
+        PasswordChanged::Changed => {
+            tracing::info!(organisation = %user.tenant_id, user = %user.user_id, "password changed, other sessions ended");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        PasswordChanged::WrongCurrentPassword => Err(ApiError::wrong_current_password()),
+    }
 }
 
 /// The organisation's settings.

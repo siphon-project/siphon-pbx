@@ -3757,3 +3757,304 @@ async fn an_organisations_changes_to_its_own_setup_are_logged_under_the_signed_i
     );
     test.finish().await.expect("cleanup");
 }
+
+const NEW_PASSWORD: &str = "a brand new battery staple";
+
+fn password_change(current_password: &str, new_password: &str) -> Value {
+    json!({ "current_password": current_password, "new_password": new_password })
+}
+
+#[tokio::test]
+async fn a_user_changes_their_own_password_and_their_other_sessions_are_signed_out() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let office_cookie = office.cookie.clone().expect("office session");
+    let mut laptop = operator.at("office.test");
+    assert_eq!(
+        laptop
+            .json(
+                "POST",
+                "/api/v1/session",
+                json!({ "email": "admin@example.com", "password": PASSWORD }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // A wrong current password is 403, not 401: the session is fine, and a 401 signs the UI out.
+    let wrong = office
+        .json(
+            "PUT",
+            "/api/v1/session/password",
+            password_change("not the password", NEW_PASSWORD),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{}", wrong.body);
+    assert_eq!(wrong.body["error"]["code"], "current_password");
+    assert_eq!(
+        wrong.body["error"]["message"],
+        "the current password is not right"
+    );
+    let weak = office
+        .json(
+            "PUT",
+            "/api/v1/session/password",
+            password_change(PASSWORD, "short"),
+        )
+        .await;
+    assert_eq!(
+        weak.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        weak.body
+    );
+    assert_eq!(
+        weak.body["error"]["message"],
+        "the password needs at least 12 characters"
+    );
+    let mut extra = password_change(PASSWORD, NEW_PASSWORD);
+    extra["email"] = json!("other@example.com");
+    let refused = office.json("PUT", "/api/v1/session/password", extra).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert_eq!(refused.body["error"]["code"], "bad_request");
+    // The office's session carried to the other organisation's hostname changes nothing there.
+    let mut carried = office.at("other.test");
+    carried.cookie = Some(office_cookie);
+    assert_eq!(
+        carried
+            .json(
+                "PUT",
+                "/api/v1/session/password",
+                password_change(PASSWORD, NEW_PASSWORD),
+            )
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    // Nor is the route served at the operator address, and an organisation has no operator's route.
+    assert_eq!(
+        operator
+            .json(
+                "PUT",
+                "/api/v1/session/password",
+                password_change(PASSWORD, NEW_PASSWORD),
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/operator/session/password",
+                password_change(PASSWORD, NEW_PASSWORD),
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        laptop.get("/api/v1/extensions").await.status,
+        StatusCode::OK,
+        "nothing refused ends a session"
+    );
+
+    let changed = office
+        .json(
+            "PUT",
+            "/api/v1/session/password",
+            password_change(PASSWORD, NEW_PASSWORD),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.body);
+    assert_eq!(changed.set_cookie, None, "this session's cookie stays");
+    // This browser stays signed in; the account's other session is signed out.
+    assert_eq!(
+        office.get("/api/v1/extensions").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        laptop.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // Another organisation's session and the operator's are untouched.
+    assert_eq!(other.get("/api/v1/extensions").await.status, StatusCode::OK);
+    assert_eq!(
+        operator.get("/api/v1/operator/organisations").await.status,
+        StatusCode::OK
+    );
+    // The old password no longer signs in; the new one does.
+    for (password, signs_in) in [
+        (PASSWORD, StatusCode::UNAUTHORIZED),
+        (NEW_PASSWORD, StatusCode::OK),
+    ] {
+        assert_eq!(
+            operator
+                .at("office.test")
+                .json(
+                    "POST",
+                    "/api/v1/session",
+                    json!({ "email": "admin@example.com", "password": password }),
+                )
+                .await
+                .status,
+            signs_in,
+            "{password}"
+        );
+    }
+
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    assert_eq!(log.body[0]["action"], "password.changed");
+    assert_eq!(log.body[0]["subject"], "admin@example.com");
+    assert_eq!(log.body[0]["actor"], "Alex Morgan");
+    let everything = operator
+        .get("/api/v1/operator/audit")
+        .await
+        .body
+        .to_string();
+    assert!(!everything.contains(PASSWORD) && !everything.contains(NEW_PASSWORD));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_changes_their_own_password_and_their_other_sessions_are_signed_out() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let mut laptop = operator.at("pbx.test");
+    assert_eq!(
+        laptop
+            .json(
+                "POST",
+                "/api/v1/operator/session",
+                json!({ "email": "operator@example.com", "password": PASSWORD }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    let wrong = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/session/password",
+            password_change("not the password", NEW_PASSWORD),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{}", wrong.body);
+    assert_eq!(wrong.body["error"]["code"], "current_password");
+    let weak = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/session/password",
+            password_change(PASSWORD, "short"),
+        )
+        .await;
+    assert_eq!(
+        weak.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        weak.body
+    );
+    assert_eq!(
+        weak.body["error"]["message"],
+        "the password needs at least 12 characters"
+    );
+    let mut extra = password_change(PASSWORD, NEW_PASSWORD);
+    extra["operator_id"] = json!("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b");
+    let refused = operator
+        .json("PUT", "/api/v1/operator/session/password", extra)
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert_eq!(refused.body["error"]["code"], "bad_request");
+    let mut signed_out = operator.at("pbx.test");
+    assert_eq!(
+        signed_out
+            .json(
+                "PUT",
+                "/api/v1/operator/session/password",
+                password_change(PASSWORD, NEW_PASSWORD),
+            )
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        laptop.get("/api/v1/operator/organisations").await.status,
+        StatusCode::OK
+    );
+
+    let changed = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/session/password",
+            password_change(PASSWORD, NEW_PASSWORD),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.body);
+    assert_eq!(
+        operator.get("/api/v1/operator/organisations").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        laptop.get("/api/v1/operator/organisations").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        office.get("/api/v1/extensions").await.status,
+        StatusCode::OK,
+        "an organisation's session is untouched"
+    );
+    for (password, signs_in) in [
+        (PASSWORD, StatusCode::UNAUTHORIZED),
+        (NEW_PASSWORD, StatusCode::OK),
+    ] {
+        assert_eq!(
+            operator
+                .at("pbx.test")
+                .json(
+                    "POST",
+                    "/api/v1/operator/session",
+                    json!({ "email": "operator@example.com", "password": password }),
+                )
+                .await
+                .status,
+            signs_in,
+            "{password}"
+        );
+    }
+    // The administrator's password, the same text as the operator's was, still signs in.
+    assert_eq!(
+        operator
+            .at("office.test")
+            .json(
+                "POST",
+                "/api/v1/session",
+                json!({ "email": "admin@example.com", "password": PASSWORD }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    let log = operator.get("/api/v1/operator/audit?limit=1").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    assert_eq!(log.body[0]["action"], "password.changed");
+    assert_eq!(log.body[0]["subject"], "operator@example.com");
+    assert_eq!(log.body[0]["actor_kind"], "operator");
+    assert_eq!(log.body[0]["organisation"], Value::Null);
+    test.finish().await.expect("cleanup");
+}

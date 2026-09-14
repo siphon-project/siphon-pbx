@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::sessions::{NewSession, check_password};
+use crate::sessions::{NewSession, check_password, hash_password};
 use crate::setup::clean_email;
 use crate::{OperatorId, clean_name, password};
 
@@ -51,10 +51,7 @@ pub async fn create_first(database: &Database, operator: &NewOperator) -> Result
     let name = clean_name("operator", &operator.name)?;
     let email = clean_email(&operator.email)?;
     password::check_strength(&operator.password).map_err(Error::Invalid)?;
-    let secret = operator.password.clone();
-    let password_hash = tokio::task::spawn_blocking(move || password::hash(&secret))
-        .await
-        .map_err(|_| Error::Invalid("hashing the password was interrupted".to_owned()))??;
+    let password_hash = hash_password(&operator.password).await?;
 
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;

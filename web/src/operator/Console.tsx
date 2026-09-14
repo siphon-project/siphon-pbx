@@ -52,7 +52,13 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
           ))}
         </nav>
         <div className="sidebar-foot">
-          <SignedIn name={operator.name} email={operator.email} signOut={api.operator.signOut} onSignedOut={onSignedOut} />
+          <SignedIn
+            name={operator.name}
+            email={operator.email}
+            signOut={api.operator.signOut}
+            changePassword={api.operator.changePassword}
+            onSignedOut={onSignedOut}
+          />
           <span>siphon-pbx {release}</span>
         </div>
       </aside>

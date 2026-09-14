@@ -130,6 +130,9 @@ export const api = {
   me: () => get<Me>("/session"),
   signIn: (email: string, password: string) => post<Me>("/session", { email, password }),
   signOut: () => remove("/session"),
+  /** Ends every other session of the account; this one goes on. A wrong current password is a 403. */
+  changePassword: (currentPassword: string, newPassword: string) =>
+    put<null>("/session/password", { current_password: currentPassword, new_password: newPassword }),
   organisation: {
     get: () => get<Organisation>("/organisation"),
     update: (organisation: Organisation) => put<Organisation>("/organisation", organisation),
@@ -150,6 +153,8 @@ export const api = {
     me: () => get<OperatorMe>("/operator/session"),
     signIn: (email: string, password: string) => post<OperatorMe>("/operator/session", { email, password }),
     signOut: () => remove("/operator/session"),
+    changePassword: (currentPassword: string, newPassword: string) =>
+      put<null>("/operator/session/password", { current_password: currentPassword, new_password: newPassword }),
     organisations: {
       list: () => get<OrganisationRecord[]>("/operator/organisations"),
       get: (id: string) => get<OrganisationRecord>(`/operator/organisations/${segment(id)}`),

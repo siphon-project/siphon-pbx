@@ -168,6 +168,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   pcap, for as long as its capture is kept. `GET /api/v1/calls` lists the calls of the last `hours`
   (1 to 744, 24 by default), newest first, at most `limit` of them (1 to 500, 100 by default); with
   `call_id` it reads one call as before. The operator console keeps its list of all captured traffic.
+- A signed-in user or operator changes their own password, from Settings or beside Sign out in the
+  sidebar (`PUT /api/v1/session/password` on an organisation's hostname,
+  `PUT /api/v1/operator/session/password` at the operator address). The current password is checked
+  first and the new one is held to the same rule as at setup. Every other session of the account
+  ends, while the one that made the change goes on. A wrong current password answers 403 rather than
+  401, so the page stays signed in. The change is in the audit log, with no password in its entry.
 
 ### Changed
 

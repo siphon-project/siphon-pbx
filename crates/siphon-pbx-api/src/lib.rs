@@ -131,12 +131,17 @@ pub fn router(state: AppState) -> Router {
                 .post(routes::system::sign_in)
                 .delete(routes::system::sign_out),
         )
+        .route("/session/password", put(routes::system::change_password))
         .route("/operator/setup", post(routes::operator::setup))
         .route(
             "/operator/session",
             get(routes::operator::session)
                 .post(routes::operator::sign_in)
                 .delete(routes::operator::sign_out),
+        )
+        .route(
+            "/operator/session/password",
+            put(routes::operator::change_password),
         )
         .route(
             "/operator/organisations",

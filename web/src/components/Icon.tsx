@@ -153,6 +153,12 @@ const paths = {
       <path d="M6.5 8h7M10.5 4.8 13.5 8l-3 3.2" />
     </>
   ),
+  key: (
+    <>
+      <circle cx="5" cy="11" r="2.8" />
+      <path d="M7 9 13.5 2.5M11 5l1.8 1.8M9.3 6.7l1.3 1.3" />
+    </>
+  ),
   lock: (
     <>
       <rect x="3" y="7" width="10" height="7" rx="1.5" />

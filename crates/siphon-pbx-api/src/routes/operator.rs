@@ -7,6 +7,7 @@ use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::hostnames::{self, Hostname};
 use siphon_pbx_core::operators::{self, NewOperator, OPERATOR_SESSION_LIFETIME, SessionOperator};
@@ -111,6 +112,27 @@ pub async fn sign_out(
 /// The signed-in operator.
 pub async fn session(CurrentOperator(operator): CurrentOperator) -> Json<Me> {
     Json(Me { operator })
+}
+
+/// Change the signed-in operator's own password. Their other sessions end; the one this request was
+/// sent in goes on.
+pub async fn change_password(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<PasswordChange>,
+) -> ApiResult<StatusCode> {
+    let token = token(&headers, operator_cookie(state.secure_cookies))
+        .ok_or_else(ApiError::unauthorized)?;
+    match accounts::change_password(&state.database, Actor::Operator(&operator), &token, &body)
+        .await?
+    {
+        PasswordChanged::Changed => {
+            tracing::info!(operator = %operator.operator_id, "password changed, other sessions ended");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        PasswordChanged::WrongCurrentPassword => Err(ApiError::wrong_current_password()),
+    }
 }
 
 /// An organisation's id from a URL. One that is not a UUID is not found, rather than a database

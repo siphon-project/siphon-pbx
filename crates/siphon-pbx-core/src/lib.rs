@@ -6,6 +6,7 @@
 //! the API exchanges and read back through the same serde definitions, so there is one shape for
 //! each.
 
+pub mod accounts;
 pub mod api_tokens;
 pub mod audit;
 pub mod calls;

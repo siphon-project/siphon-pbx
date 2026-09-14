@@ -261,7 +261,13 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
           ))}
         </nav>
         <div className="sidebar-foot">
-          <SignedIn name={me.user.name} email={me.user.email} signOut={api.signOut} onSignedOut={onSignedOut} />
+          <SignedIn
+            name={me.user.name}
+            email={me.user.email}
+            signOut={api.signOut}
+            changePassword={api.changePassword}
+            onSignedOut={onSignedOut}
+          />
           <LiveStatus />
           <span>siphon-pbx {release}</span>
         </div>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { Me, Organisation, OrganisationSystem } from "../api/types";
+import { ChangePassword } from "../components/ChangePassword";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Topbar } from "../components/Page";
@@ -13,6 +14,7 @@ export function Settings({ me }: { me: Me }) {
   const [saved, setSaved] = useState<Organisation>(me.organisation);
   const [system, setSystem] = useState<OrganisationSystem | null>(null);
   const [busy, setBusy] = useState(false);
+  const [changingPassword, setChangingPassword] = useState(false);
 
   useEffect(() => {
     api.system().then(setSystem, toastError);
@@ -96,10 +98,17 @@ export function Settings({ me }: { me: Me }) {
                   <span className="faint">{me.user.email}</span>
                 </span>
               </div>
+              <div className="row">
+                <button className="btn" type="button" onClick={() => setChangingPassword(true)}>
+                  <Icon name="key" />
+                  Change password
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </div>
+      {changingPassword ? <ChangePassword change={api.changePassword} onClose={() => setChangingPassword(false)} /> : null}
     </>
   );
 }

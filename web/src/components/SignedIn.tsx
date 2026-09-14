@@ -1,8 +1,10 @@
-// Who is signed in, and the way out, at the foot of the sidebar. An organisation's app and the
-// operator console both show it, so signing out looks and works the same in each.
+// Who is signed in, and the ways to change the password or leave, at the foot of the sidebar. An
+// organisation's app and the operator console both show it, so both work the same in each.
 
 import { useState } from "react";
+import { createPortal } from "react-dom";
 import { avatarTint, initials } from "../format";
+import { ChangePassword } from "./ChangePassword";
 import { Icon } from "./Icon";
 import { toastError } from "./Toasts";
 
@@ -21,14 +23,17 @@ export function SignedIn({
   name,
   email,
   signOut,
+  changePassword,
   onSignedOut,
 }: {
   name: string;
   email: string;
   signOut: () => Promise<unknown>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<unknown>;
   onSignedOut: () => void;
 }) {
   const [leaving, setLeaving] = useState(false);
+  const [changing, setChanging] = useState(false);
 
   return (
     <div className="signed-in">
@@ -43,19 +48,33 @@ export function SignedIn({
           {email}
         </span>
       </span>
-      <button
-        className="ghost"
-        type="button"
-        title="Sign out"
-        aria-label="Sign out"
-        disabled={leaving}
-        onClick={() => {
-          setLeaving(true);
-          void endSession(signOut, onSignedOut);
-        }}
-      >
-        <Icon name="signout" />
-      </button>
+      <span className="actions">
+        <button
+          className="ghost"
+          type="button"
+          title="Change password"
+          aria-label="Change password"
+          disabled={leaving}
+          onClick={() => setChanging(true)}
+        >
+          <Icon name="key" />
+        </button>
+        <button
+          className="ghost"
+          type="button"
+          title="Sign out"
+          aria-label="Sign out"
+          disabled={leaving}
+          onClick={() => {
+            setLeaving(true);
+            void endSession(signOut, onSignedOut);
+          }}
+        >
+          <Icon name="signout" />
+        </button>
+      </span>
+      {/* On the page itself, not in the sidebar's small monospaced type. */}
+      {changing ? createPortal(<ChangePassword change={changePassword} onClose={() => setChanging(false)} />, document.body) : null}
     </div>
   );
 }
