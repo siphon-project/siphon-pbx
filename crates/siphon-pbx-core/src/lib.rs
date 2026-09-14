@@ -30,6 +30,7 @@ pub mod references;
 pub mod schedules;
 pub mod sessions;
 pub mod setup;
+pub mod sip_credentials;
 pub mod siphon_sip;
 pub mod tenants;
 #[cfg(feature = "postgres-tests")]

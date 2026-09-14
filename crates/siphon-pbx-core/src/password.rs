@@ -26,8 +26,14 @@ pub const MIN_PASSWORD_CHARS: usize = 12;
 /// attempt to make the server work, not a password.
 pub const MAX_PASSWORD_CHARS: usize = 256;
 
-fn to_hex(bytes: &[u8]) -> String {
+/// Bytes as lower-case hex.
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Fill `buffer` from the operating system's random number generator.
+pub(crate) fn fill_random(buffer: &mut [u8]) -> Result<()> {
+    SystemRandom::new().fill(buffer).map_err(|_| Error::Random)
 }
 
 fn from_hex(text: &str) -> Option<Vec<u8>> {
@@ -42,9 +48,7 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
 
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| Error::Random)?;
+    fill_random(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -131,9 +135,7 @@ pub fn token_hash(token: &str) -> Vec<u8> {
 /// A random value for one-time codes, in hex.
 pub fn random_hex(bytes: usize) -> Result<String> {
     let mut buffer = vec![0u8; bytes];
-    SystemRandom::new()
-        .fill(&mut buffer)
-        .map_err(|_| Error::Random)?;
+    fill_random(&mut buffer)?;
     Ok(to_hex(&buffer))
 }
 

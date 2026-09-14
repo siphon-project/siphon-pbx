@@ -87,3 +87,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 - The operator console has the Calls page too, with the organisation that took each call, and a
   System page with the running instances; an organisation's `/api/v1/system` and its Settings page no
   longer show them, only the release and whether calls go live.
+- SIP credentials for extensions, in storage: an organisation's SIP domain (set by the operator, one
+  organisation per domain) is the realm, and a phone's credential is a generated 24-character password
+  kept only as its MD5 and SHA-256 digests. siphon-sip reads them through the `sip_credentials` view,
+  `SELECT ha1_md5, ha1_sha256 FROM sip_credentials WHERE username = $1 AND realm = $2`, as the
+  `siphon_sip_auth` role, which can read nothing else. A digest made for an earlier SIP domain is no
+  longer served. Not reachable from the API yet, and phones cannot register until siphon-sip reads
+  credentials from a database.

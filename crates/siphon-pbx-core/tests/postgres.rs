@@ -23,7 +23,9 @@ use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
 use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::TestDatabase;
 use siphon_pbx_core::toggles::{self, ToggleSettings};
-use siphon_pbx_core::{TenantId, UserId, directory, instances, prompts, queues, sessions};
+use siphon_pbx_core::{
+    TenantId, UserId, directory, instances, prompts, queues, sessions, sip_credentials,
+};
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId, NodeId, PromptId, QueueId, ScheduleId};
@@ -1885,6 +1887,244 @@ async fn an_organisation_reads_only_the_captured_calls_it_claimed() {
             .await
             .expect("claim again"),
         "the old claim went with its month"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// What siphon-sip's configured credential query returns, run as the role siphon-sip reads with.
+async fn what_siphon_sip_reads(
+    test: &TestDatabase,
+    username: &str,
+    realm: &str,
+) -> Vec<(String, String)> {
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .batch_execute("SET ROLE siphon_sip_auth")
+        .await
+        .expect("become siphon-sip");
+    let rows = connection
+        .query(
+            "SELECT ha1_md5, ha1_sha256 FROM sip_credentials WHERE username = $1 AND realm = $2",
+            &[&username, &realm],
+        )
+        .await
+        .expect("the configured query");
+    connection
+        .batch_execute("RESET ROLE")
+        .await
+        .expect("reset role");
+    rows.iter().map(|row| (row.get(0), row.get(1))).collect()
+}
+
+#[tokio::test]
+async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_username_and_realm() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let number = ExtensionId::from("201");
+
+    // No realm, so no credential, until the operator gives the organisation a SIP domain.
+    assert!(matches!(
+        sip_credentials::issue(database, &tenant, &number).await,
+        Err(Error::Conflict(_))
+    ));
+    tenants::set_sip_domain(
+        database,
+        &tenant,
+        Some(&Hostname::parse("Office.Test.").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    assert_eq!(
+        tenants::get(database, &tenant)
+            .await
+            .expect("organisation")
+            .sip_domain,
+        Some(Hostname::parse("office.test").unwrap())
+    );
+
+    let issued = sip_credentials::issue(database, &tenant, &number)
+        .await
+        .expect("issue");
+    assert_eq!(issued.username, "201");
+    assert_eq!(issued.realm, "office.test");
+    assert_eq!(
+        issued.password.chars().count(),
+        sip_credentials::PASSWORD_CHARS
+    );
+    assert!(matches!(
+        sip_credentials::issue(database, &tenant, &ExtensionId::from("299")).await,
+        Err(Error::NotFound("extension"))
+    ));
+    let digests = |realm: &str, password: &str| {
+        (
+            sip_credentials::ha1_md5("201", realm, password),
+            sip_credentials::ha1_sha256("201", realm, password),
+        )
+    };
+    assert_eq!(
+        what_siphon_sip_reads(&test, "201", "office.test").await,
+        vec![digests("office.test", &issued.password)]
+    );
+
+    // The password itself is kept nowhere, and siphon-sip's role reads the digests and nothing else.
+    let connection = database.get().await.expect("connection");
+    let stored: String = connection
+        .query_one(
+            "SELECT row_to_json(extension_credentials)::text FROM extension_credentials",
+            &[],
+        )
+        .await
+        .expect("stored credential")
+        .get(0);
+    assert!(!stored.contains(&issued.password), "{stored}");
+    connection
+        .batch_execute("SET ROLE siphon_sip_auth")
+        .await
+        .expect("become siphon-sip");
+    for table in ["extension_credentials", "users", "tenants"] {
+        let refused = connection
+            .query(&format!("SELECT 1 FROM {table}"), &[])
+            .await
+            .expect_err(table);
+        assert_eq!(
+            refused.code(),
+            Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+            "{table}"
+        );
+    }
+    connection
+        .batch_execute("RESET ROLE")
+        .await
+        .expect("reset role");
+    drop(connection);
+
+    // Issuing again rotates: the old password stops working.
+    let rotated = sip_credentials::issue(database, &tenant, &number)
+        .await
+        .expect("rotate");
+    assert_ne!(rotated.password, issued.password);
+    assert_eq!(
+        what_siphon_sip_reads(&test, "201", "office.test").await,
+        vec![digests("office.test", &rotated.password)]
+    );
+
+    // Another organisation has a realm of its own, where the same extension number is another phone.
+    let other = tenants::create(database, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    extensions::create(
+        database,
+        &other,
+        &Extension {
+            number: number.clone(),
+            name: "Front desk".to_owned(),
+        },
+    )
+    .await
+    .expect("extension");
+    assert!(matches!(
+        tenants::set_sip_domain(
+            database,
+            &other,
+            Some(&Hostname::parse("office.test").unwrap())
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        tenants::set_sip_domain(
+            database,
+            &other,
+            Some(&Hostname::parse("192.0.2.10").unwrap())
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    tenants::set_sip_domain(
+        database,
+        &other,
+        Some(&Hostname::parse("other.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    let theirs = sip_credentials::issue(database, &other, &number)
+        .await
+        .expect("issue");
+    assert_eq!(
+        what_siphon_sip_reads(&test, "201", "other.test").await,
+        vec![digests("other.test", &theirs.password)]
+    );
+    assert_eq!(
+        what_siphon_sip_reads(&test, "201", "office.test").await,
+        vec![digests("office.test", &rotated.password)]
+    );
+
+    // The Extensions page's view: never a password, and whether the digests match the realm.
+    let listed = sip_credentials::list(database, &tenant)
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].number, number);
+    assert_eq!(listed[0].realm, "office.test");
+    assert!(listed[0].current);
+
+    // A new SIP domain leaves the digests of the old realm useless: siphon-sip no longer reads them
+    // and the page says they need a new password.
+    tenants::set_sip_domain(
+        database,
+        &tenant,
+        Some(&Hostname::parse("phones.office.test").unwrap()),
+    )
+    .await
+    .expect("new SIP domain");
+    assert!(
+        what_siphon_sip_reads(&test, "201", "office.test")
+            .await
+            .is_empty()
+    );
+    assert!(
+        what_siphon_sip_reads(&test, "201", "phones.office.test")
+            .await
+            .is_empty()
+    );
+    assert!(
+        !sip_credentials::list(database, &tenant)
+            .await
+            .expect("list")[0]
+            .current
+    );
+
+    // Revoked, and gone with its extension.
+    sip_credentials::revoke(database, &tenant, &number)
+        .await
+        .expect("revoke");
+    assert!(matches!(
+        sip_credentials::revoke(database, &tenant, &number).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(
+        sip_credentials::list(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    extensions::delete(database, &other, &number)
+        .await
+        .expect("delete the extension");
+    assert!(
+        what_siphon_sip_reads(&test, "201", "other.test")
+            .await
+            .is_empty()
+    );
+    tenants::set_sip_domain(database, &other, None)
+        .await
+        .expect("no SIP domain");
+    assert_eq!(
+        tenants::get(database, &other)
+            .await
+            .expect("organisation")
+            .sip_domain,
+        None
     );
     test.finish().await.expect("cleanup");
 }

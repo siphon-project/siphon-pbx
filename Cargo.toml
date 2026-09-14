@@ -16,8 +16,12 @@ members = [
 # siphon-control-client is siphon-sip's own client for its control plane, approved for the live
 # adapter and pinned exactly. It brings tokio-tungstenite 0.30 with rustls and webpki-roots, which
 # the client always enables, although siphon-pbx only speaks ws:// over loopback.
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
+# md-5 is approved for the MD5 HA1 of SIP digest credentials, which phones still use; it is already
+# compiled in through the Postgres driver (postgres-protocol), so it adds no new code. SHA-256 comes
+# from ring.
+axum ={ version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
 jiff = { version = "0.2.35", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
+md-5 = "0.11.0"
 mime_guess = "2.0.5"
 ring = "0.17.14"
 rust-embed = "8.12.0"

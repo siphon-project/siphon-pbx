@@ -89,6 +89,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 7,
         sql: include_str!("../migrations/0007_one_address_per_organisation.sql"),
     },
+    // Expanding: it only adds the SIP domain, the credentials, the view siphon-sip reads them through
+    // and the role it reads as.
+    Migration {
+        version: 8,
+        name: "sip credentials",
+        compatible_from: 7,
+        sql: include_str!("../migrations/0008_sip_credentials.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

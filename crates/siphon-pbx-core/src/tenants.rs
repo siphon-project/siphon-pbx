@@ -7,7 +7,7 @@ use serde::Serialize;
 use tokio_postgres::Row;
 
 use crate::db::Database;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::hostnames::Hostname;
 use crate::organisation::{Organisation, zone};
 use crate::{TenantId, is_uuid, time};
@@ -20,6 +20,8 @@ pub struct Tenant {
     pub organisation: Organisation,
     /// The hostnames it answers on, in order.
     pub hostnames: Vec<Hostname>,
+    /// The realm its phones register in, once the operator has given it one.
+    pub sip_domain: Option<Hostname>,
     /// Whether its first administrator has an account. Until then it takes an invite.
     pub has_administrator: bool,
     pub open_invite: Option<OpenInvite>,
@@ -38,7 +40,7 @@ const SELECT_TENANTS: &str = "SELECT tenants.id::text, tenants.name, tenants.tim
         ARRAY(SELECT hostname FROM tenant_hostnames
               WHERE tenant_hostnames.tenant_id = tenants.id ORDER BY hostname),
         EXISTS (SELECT 1 FROM users WHERE users.tenant_id = tenants.id),
-        tenant_invites.email, tenant_invites.expires_at
+        tenant_invites.email, tenant_invites.expires_at, tenants.sip_domain
     FROM tenants
     LEFT JOIN tenant_invites ON tenant_invites.tenant_id = tenants.id
         AND tenant_invites.accepted_at IS NULL AND tenant_invites.expires_at > now()";
@@ -86,6 +88,43 @@ pub async fn get(database: &Database, id: &TenantId) -> Result<Tenant> {
     tenant(&row)
 }
 
+/// Give an organisation the SIP domain its phones register in, or take it away with `None`. An IP
+/// address and a domain another organisation has are refused. Credentials issued for an earlier
+/// domain stop being served, since their digests were made for that domain.
+pub async fn set_sip_domain(
+    database: &Database,
+    id: &TenantId,
+    domain: Option<&Hostname>,
+) -> Result<()> {
+    if let Some(domain) = domain
+        && domain.is_ip_address()
+    {
+        return Err(Error::Invalid(format!(
+            "{domain} is an IP address; a SIP domain is a name"
+        )));
+    }
+    if !is_uuid(id.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let connection = database.get().await?;
+    let updated = connection
+        .execute(
+            "UPDATE tenants SET sip_domain = $2 WHERE id = $1::text::uuid",
+            &[&id.as_str(), &domain.map(Hostname::as_str)],
+        )
+        .await
+        .map_err(conflict_on_duplicate(|| {
+            format!(
+                "{} is already another organisation's SIP domain",
+                domain.map_or("", Hostname::as_str)
+            )
+        }))?;
+    if updated == 0 {
+        return Err(Error::NotFound("organisation"));
+    }
+    Ok(())
+}
+
 fn tenant(row: &Row) -> Result<Tenant> {
     let open_invite = match (
         row.get::<_, Option<String>>(5),
@@ -108,6 +147,7 @@ fn tenant(row: &Row) -> Result<Tenant> {
             .into_iter()
             .map(Hostname::from_stored)
             .collect(),
+        sip_domain: row.get::<_, Option<String>>(7).map(Hostname::from_stored),
         has_administrator: row.get(4),
         open_invite,
     })

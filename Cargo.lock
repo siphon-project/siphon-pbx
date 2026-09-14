@@ -1143,6 +1143,7 @@ name = "siphon-pbx-core"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "md-5",
  "ring",
  "serde",
  "serde_json",
