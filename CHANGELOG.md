@@ -81,3 +81,6 @@ All notable changes to siphon-pbx are documented here. The format follows
   carry the `__Host-` prefix, so a browser keeps each to the exact host that set it and no other
   hostname under the same domain can plant one; on such an instance, sessions started before the
   upgrade end and their users sign in again.
+- The operator reads every captured call, including traffic no organisation's flow took, with the
+  organisation that claimed each (`/api/v1/operator/captures`, a call's packets and its pcap), and
+  sees the running instances and the state of live calls (`/api/v1/operator/system`).

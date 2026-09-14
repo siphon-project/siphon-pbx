@@ -1809,6 +1809,38 @@ async fn an_organisation_reads_only_the_captured_calls_it_claimed() {
         .await
         .expect("calls");
     assert_eq!(everything.len(), 3);
+    // The operator sees which organisation took each call, and traffic nobody's flow took.
+    let claimed_by = |call_id: &str| {
+        everything
+            .iter()
+            .find(|call| call.call_id == call_id)
+            .expect("listed")
+            .claimed_by
+            .clone()
+    };
+    assert_eq!(
+        claimed_by(ours),
+        Some(capture::ClaimedBy {
+            organisation_id: tenant.clone(),
+            organisation: "Example Office".to_owned(),
+        })
+    );
+    assert_eq!(
+        claimed_by(theirs).map(|claim| claim.organisation),
+        Some("Other Office".to_owned())
+    );
+    assert_eq!(claimed_by(unclaimed), None);
+    assert_eq!(
+        capture::claim_of(database, ours)
+            .await
+            .expect("claim")
+            .map(|claim| claim.organisation_id),
+        Some(tenant.clone())
+    );
+    assert_eq!(
+        capture::claim_of(database, unclaimed).await.expect("claim"),
+        None
+    );
 
     assert_eq!(
         capture::call_packets(database, CaptureScope::Tenant(&tenant), ours, 100)

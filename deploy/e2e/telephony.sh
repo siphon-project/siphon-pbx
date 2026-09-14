@@ -7,7 +7,7 @@
 # administrator and places calls with SIPp from inside siphon-sip's network namespace. It asserts what
 # siphon-sip 1.8.7 can carry:
 #
-#   a number no flow owns            404
+#   a number no flow owns            404, its SIP captured for the operator and for no organisation
 #   a flow that hangs up             480, kept in the call history with its path, its SIP captured
 #   a flow that rings an extension   500, kept as a flow error naming what siphon-sip cannot do yet
 #   siphon-pbx restarted             it reconnects, and calls reach the flows again
@@ -162,16 +162,24 @@ wait_for_logged() {
   fail "$1 did not log \"$2\" again"
 }
 
-# captured <call id> <jq condition over the SIP texts captured for the call>
+# captured <api_call or operator_call> <captures path> <call id> <jq condition over the SIP texts
+# captured for the call>: waits until what that caller reads of the call satisfies the condition.
 captured() {
+  local caller="$1" path="$2" call_id="$3" condition="$4"
   for _ in $(seq 30); do
-    if api_call GET "/captures/call?id=$(uri_encoded "$1")" |
-      jq -e "[.packets[].text // empty] | $2" >/dev/null; then
+    if "$caller" GET "$path/call?id=$(uri_encoded "$call_id")" |
+      jq -e "[.packets[].text // empty] | $condition" >/dev/null; then
       return 0
     fi
     sleep 0.5
   done
-  fail "the capture of $1 does not satisfy: $2"
+  fail "the capture of $call_id at $path does not satisfy: $condition"
+}
+
+# office_status <path>: the HTTP status the organisation's administrator gets for a GET of the path.
+office_status() {
+  curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$office_cookies" \
+    --resolve "office.test:$port:127.0.0.1" "http://office.test:$port/api/v1$1"
 }
 
 step "starting the telephony stack"
@@ -232,8 +240,12 @@ ring_flow="$(publish_flow '{
 }')"
 wait_until_connected
 
-step "a number no flow owns: 404"
-place_call +15550199 404 "e2e-404-$run@example.invalid"
+step "a number no flow owns: 404, its SIP captured for the operator and for no organisation"
+call_id="e2e-404-$run@example.invalid"
+place_call +15550199 404 "$call_id"
+captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 404"))'
+[ "$(office_status "/captures/call?id=$(uri_encoded "$call_id")")" = 404 ] ||
+  fail "the organisation reads the capture of a call none of its flows took"
 
 step "a flow that hangs up: 480, kept with its path, its SIP captured"
 call_id="e2e-480-$run@example.invalid"
@@ -242,7 +254,7 @@ record="$(call_record "$call_id")"
 jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .flow_version == 1
   and .outcome.outcome == "hung_up" and .outcome.node == "bye" and (.trace | length > 0)' \
   <<<"$record" >/dev/null || fail "the 480 call was kept as $record"
-captured "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 480"))'
+captured api_call /captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 480"))'
 
 step "a flow that rings an extension: 500, kept as a flow error naming what is missing"
 call_id="e2e-500-$run@example.invalid"

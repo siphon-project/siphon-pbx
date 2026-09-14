@@ -302,6 +302,30 @@ fn partition_month(name: &str) -> Option<Date> {
     Date::new(year.parse().ok()?, month.parse().ok()?, 1).ok()
 }
 
+/// The organisation whose flow took a call, and so claimed the call's captured traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClaimedBy {
+    pub organisation_id: TenantId,
+    pub organisation: String,
+}
+
+/// The organisation that claimed a call's captured traffic, if one did.
+pub async fn claim_of(database: &Database, call_id: &str) -> Result<Option<ClaimedBy>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT capture_claims.tenant_id::text, tenants.name
+             FROM capture_claims JOIN tenants ON tenants.id = capture_claims.tenant_id
+             WHERE capture_claims.call_id = $1",
+            &[&call_id],
+        )
+        .await?;
+    Ok(row.map(|row| ClaimedBy {
+        organisation_id: TenantId::new(row.get::<_, String>(0)),
+        organisation: row.get(1),
+    }))
+}
+
 /// A call as the capture saw it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CallSummary {
@@ -316,6 +340,8 @@ pub struct CallSummary {
     pub source_address: String,
     pub destination_address: String,
     pub nodes: Vec<String>,
+    /// The organisation whose flow took the call; `None` for traffic no flow took.
+    pub claimed_by: Option<ClaimedBy>,
 }
 
 /// Calls the scope may see, captured since `since`, most recent first.
@@ -326,21 +352,27 @@ pub async fn recent_calls(
     limit: i64,
 ) -> Result<Vec<CallSummary>> {
     let sql = format!(
-        "SELECT call_id,
-                min(captured_at) AS started_at,
-                max(captured_at) AS ended_at,
-                count(*) AS packets,
-                count(*) FILTER (WHERE protocol = 1) AS sip_packets,
-                count(*) FILTER (WHERE protocol = 5) AS rtcp_packets,
-                (array_remove(array_agg(summary ORDER BY captured_at), NULL))[1] AS first_line,
-                (array_agg(source_address ORDER BY captured_at))[1] AS source_address,
-                (array_agg(destination_address ORDER BY captured_at))[1] AS destination_address,
-                array_remove(array_agg(DISTINCT node), NULL) AS nodes
-         FROM capture_packets
-         WHERE captured_at >= $1 AND {SCOPE_CONDITION}
-         GROUP BY call_id
-         ORDER BY started_at DESC
-         LIMIT $2"
+        "SELECT calls.*, capture_claims.tenant_id::text, tenants.name
+         FROM (
+             SELECT call_id,
+                    min(captured_at) AS started_at,
+                    max(captured_at) AS ended_at,
+                    count(*) AS packets,
+                    count(*) FILTER (WHERE protocol = 1) AS sip_packets,
+                    count(*) FILTER (WHERE protocol = 5) AS rtcp_packets,
+                    (array_remove(array_agg(summary ORDER BY captured_at), NULL))[1] AS first_line,
+                    (array_agg(source_address ORDER BY captured_at))[1] AS source_address,
+                    (array_agg(destination_address ORDER BY captured_at))[1] AS destination_address,
+                    array_remove(array_agg(DISTINCT node), NULL) AS nodes
+             FROM capture_packets
+             WHERE captured_at >= $1 AND {SCOPE_CONDITION}
+             GROUP BY call_id
+             ORDER BY started_at DESC
+             LIMIT $2
+         ) AS calls
+         LEFT JOIN capture_claims ON capture_claims.call_id = calls.call_id
+         LEFT JOIN tenants ON tenants.id = capture_claims.tenant_id
+         ORDER BY calls.started_at DESC"
     );
     let connection = database.get().await?;
     let rows = connection
@@ -367,6 +399,13 @@ pub async fn recent_calls(
                 source_address: row.get(7),
                 destination_address: row.get(8),
                 nodes: row.get(9),
+                claimed_by: match (row.get::<_, Option<String>>(10), row.get(11)) {
+                    (Some(organisation_id), Some(organisation)) => Some(ClaimedBy {
+                        organisation_id: TenantId::new(organisation_id),
+                        organisation,
+                    }),
+                    _ => None,
+                },
             })
         })
         .collect()

@@ -145,6 +145,16 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/invite",
             post(routes::operator::invite),
         )
+        .route("/operator/system", get(routes::system::operator_system))
+        .route("/operator/captures", get(routes::captures::operator_list))
+        .route(
+            "/operator/captures/call",
+            get(routes::captures::operator_call),
+        )
+        .route(
+            "/operator/captures/call.pcap",
+            get(routes::captures::operator_pcap),
+        )
         .route(
             "/organisation",
             get(routes::system::organisation).put(routes::system::update_organisation),

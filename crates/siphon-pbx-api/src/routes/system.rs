@@ -17,7 +17,8 @@ use siphon_pbx_core::{TenantId, operators};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::session::{
-    ApiJson, CurrentUser, end_cookie, session_cookie, start_cookie, token, with_cookie,
+    ApiJson, CurrentOperator, CurrentUser, end_cookie, session_cookie, start_cookie, token,
+    with_cookie,
 };
 use crate::site::{Site, TenantSite};
 
@@ -218,8 +219,20 @@ pub async fn system(
     State(state): State<AppState>,
     CurrentUser(_): CurrentUser,
 ) -> ApiResult<Json<System>> {
+    Ok(Json(running(&state).await?))
+}
+
+/// The same, for the operator.
+pub async fn operator_system(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+) -> ApiResult<Json<System>> {
+    Ok(Json(running(&state).await?))
+}
+
+async fn running(state: &AppState) -> ApiResult<System> {
     let live = state.live_calls.snapshot();
-    Ok(Json(System {
+    Ok(System {
         release: state.release,
         schema_version: latest_version(),
         instances: instances::running(&state.database).await?,
@@ -227,5 +240,5 @@ pub async fn system(
             configured: live.configured,
             connected: live.connected,
         },
-    }))
+    })
 }

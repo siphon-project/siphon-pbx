@@ -1,4 +1,6 @@
-//! `/captures`: the calls the collector has seen, what was said on the wire, and a pcap of it.
+//! `/captures`: the calls the collector has seen, what was said on the wire, and a pcap of it. An
+//! organisation reads the calls its own flows took, on its hostname; the operator reads every call
+//! at `/operator/captures`, traffic no flow took included, with the organisation that claimed each.
 //!
 //! A call is named by its Call-ID, which can hold characters a path segment cannot, so it is a query
 //! parameter rather than part of the path.
@@ -6,14 +8,16 @@
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, header};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::capture::rtcp::Quality;
-use siphon_pbx_core::capture::{self, CallSummary, CaptureScope, MAX_CALL_PACKETS, StoredPacket};
+use siphon_pbx_core::capture::{
+    self, CallSummary, CaptureScope, ClaimedBy, MAX_CALL_PACKETS, StoredPacket,
+};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::session::CurrentUser;
+use crate::session::{CurrentOperator, CurrentUser};
 
 /// How far back the list looks when nothing says otherwise.
 const DEFAULT_HOURS: i64 = 24;
@@ -36,19 +40,30 @@ pub async fn list(
     CurrentUser(user): CurrentUser,
     Query(window): Query<Window>,
 ) -> ApiResult<Json<Vec<CallSummary>>> {
+    recent(&state, CaptureScope::Tenant(&user.tenant_id), window).await
+}
+
+/// Every call captured recently, newest first, traffic no organisation's flow took included.
+pub async fn operator_list(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+    Query(window): Query<Window>,
+) -> ApiResult<Json<Vec<CallSummary>>> {
+    recent(&state, CaptureScope::Everything, window).await
+}
+
+async fn recent(
+    state: &AppState,
+    scope: CaptureScope<'_>,
+    window: Window,
+) -> ApiResult<Json<Vec<CallSummary>>> {
     let hours = window.hours.unwrap_or(DEFAULT_HOURS).clamp(1, MAX_HOURS);
     let limit = window.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let since = jiff::Timestamp::now()
         .checked_sub(jiff::SignedDuration::from_hours(hours))
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
     Ok(Json(
-        capture::recent_calls(
-            &state.database,
-            CaptureScope::Tenant(&user.tenant_id),
-            since,
-            limit,
-        )
-        .await?,
+        capture::recent_calls(&state.database, scope, since, limit).await?,
     ))
 }
 
@@ -79,6 +94,8 @@ pub struct CallView {
     quality: Option<Quality>,
     /// Whether the call had more packets than one page shows.
     truncated: bool,
+    /// The organisation whose flow took the call; `None` for traffic no flow took.
+    claimed_by: Option<ClaimedBy>,
 }
 
 async fn packets(
@@ -98,7 +115,24 @@ pub async fn call(
     CurrentUser(user): CurrentUser,
     Query(query): Query<CallQuery>,
 ) -> ApiResult<Json<CallView>> {
-    let mut stored = packets(&state, CaptureScope::Tenant(&user.tenant_id), &query.id).await?;
+    view(&state, CaptureScope::Tenant(&user.tenant_id), query).await
+}
+
+/// Everything captured for any call.
+pub async fn operator_call(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+    Query(query): Query<CallQuery>,
+) -> ApiResult<Json<CallView>> {
+    view(&state, CaptureScope::Everything, query).await
+}
+
+async fn view(
+    state: &AppState,
+    scope: CaptureScope<'_>,
+    query: CallQuery,
+) -> ApiResult<Json<CallView>> {
+    let mut stored = packets(state, scope, &query.id).await?;
     let truncated = stored.len() as i64 > MAX_CALL_PACKETS;
     stored.truncate(usize::try_from(MAX_CALL_PACKETS).unwrap_or(usize::MAX));
     let quality = capture::quality(&stored);
@@ -120,12 +154,14 @@ pub async fn call(
             packet,
         })
         .collect();
+    let claimed_by = capture::claim_of(&state.database, &query.id).await?;
     Ok(Json(CallView {
         call_id: query.id,
         started_at,
         packets,
         quality,
         truncated,
+        claimed_by,
     }))
 }
 
@@ -134,8 +170,25 @@ pub async fn pcap(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Query(query): Query<CallQuery>,
-) -> ApiResult<impl IntoResponse> {
-    let mut stored = packets(&state, CaptureScope::Tenant(&user.tenant_id), &query.id).await?;
+) -> ApiResult<Response> {
+    pcap_file(&state, CaptureScope::Tenant(&user.tenant_id), query).await
+}
+
+/// Any call as a pcap file.
+pub async fn operator_pcap(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+    Query(query): Query<CallQuery>,
+) -> ApiResult<Response> {
+    pcap_file(&state, CaptureScope::Everything, query).await
+}
+
+async fn pcap_file(
+    state: &AppState,
+    scope: CaptureScope<'_>,
+    query: CallQuery,
+) -> ApiResult<Response> {
+    let mut stored = packets(state, scope, &query.id).await?;
     stored.truncate(usize::try_from(MAX_CALL_PACKETS).unwrap_or(usize::MAX));
     let file = capture::as_pcap(&stored);
     let name: String = query
@@ -163,5 +216,6 @@ pub async fn pcap(
             (header::CONTENT_DISPOSITION, disposition),
         ],
         file,
-    ))
+    )
+        .into_response())
 }

@@ -1585,3 +1585,155 @@ async fn another_organisation_finds_none_of_the_offices_configuration_by_its_ids
     assert_eq!(extensions.body[0]["name"], "Alex Morgan");
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn the_operator_reads_every_calls_capture_and_the_running_instances() {
+    use siphon_pbx_core::capture;
+
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let database = &test.database;
+    let now = jiff::Timestamp::now();
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("partitions");
+    let invite = |call_id: &str, line: &str| capture::Packet {
+        captured_at: now,
+        call_id: call_id.to_owned(),
+        protocol: 1,
+        transport: 17,
+        source_address: "192.0.2.10".to_owned(),
+        source_port: 5060,
+        destination_address: "192.0.2.20".to_owned(),
+        destination_port: 5060,
+        capture_id: 2001,
+        node: Some("siphon-sip".to_owned()),
+        summary: Some(line.to_owned()),
+        payload: format!("{line} SIP/2.0\r\n\r\n").into_bytes(),
+    };
+    // One call the office's flow took, and one nobody's flow took.
+    capture::store(
+        database,
+        &[
+            invite("office-call@192.0.2.10", "INVITE sip:+15550100@pbx.example"),
+            invite("scan@198.51.100.7", "INVITE sip:+15550199@pbx.example"),
+        ],
+    )
+    .await
+    .expect("store");
+    assert!(
+        capture::claim(
+            database,
+            &tenant_of(&test, "office.test").await,
+            "office-call@192.0.2.10",
+            now,
+        )
+        .await
+        .expect("claim")
+    );
+
+    let listed = operator.get("/api/v1/operator/captures").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let calls = listed.body.as_array().expect("a list");
+    assert_eq!(calls.len(), 2);
+    let claimed_by = |call_id: &str| {
+        calls
+            .iter()
+            .find(|call| call["call_id"] == call_id)
+            .expect("listed")["claimed_by"]
+            .clone()
+    };
+    assert_eq!(
+        claimed_by("office-call@192.0.2.10")["organisation"],
+        "Example Office"
+    );
+    assert_eq!(claimed_by("scan@198.51.100.7"), Value::Null);
+
+    let scan = operator
+        .get("/api/v1/operator/captures/call?id=scan%40198.51.100.7")
+        .await;
+    assert_eq!(scan.status, StatusCode::OK, "{}", scan.body);
+    assert_eq!(scan.body["packets"].as_array().expect("packets").len(), 1);
+    assert_eq!(scan.body["claimed_by"], Value::Null);
+    assert_eq!(
+        operator
+            .get("/api/v1/operator/captures/call?id=office-call%40192.0.2.10")
+            .await
+            .body["claimed_by"]["organisation"],
+        "Example Office"
+    );
+    let pcap = operator
+        .builder(
+            "GET",
+            "/api/v1/operator/captures/call.pcap?id=scan%40198.51.100.7",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = operator
+        .router
+        .clone()
+        .oneshot(pcap)
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/vnd.tcpdump.pcap"
+    );
+
+    // An organisation sees neither the traffic nobody's flow took nor the operator's endpoints.
+    assert_eq!(
+        office
+            .get("/api/v1/captures/call?id=scan%40198.51.100.7")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    for path in ["/api/v1/operator/captures", "/api/v1/operator/system"] {
+        assert_eq!(
+            office.get(path).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+
+    // The running instances and the state of live calls, for the operator.
+    siphon_pbx_core::instances::register(
+        database,
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register");
+    let system = operator.get("/api/v1/operator/system").await;
+    assert_eq!(system.status, StatusCode::OK, "{}", system.body);
+    assert_eq!(system.body["release"], "test");
+    assert_eq!(
+        system.body["schema_version"],
+        siphon_pbx_core::migrate::latest_version()
+    );
+    assert_eq!(
+        system.body["instances"]
+            .as_array()
+            .expect("instances")
+            .len(),
+        1
+    );
+    assert_eq!(
+        system.body["live_calls"],
+        json!({ "configured": false, "connected": false })
+    );
+
+    assert_eq!(
+        operator.delete("/api/v1/operator/session").await.status,
+        StatusCode::NO_CONTENT
+    );
+    for path in ["/api/v1/operator/captures", "/api/v1/operator/system"] {
+        assert_eq!(
+            operator.get(path).await.status,
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
