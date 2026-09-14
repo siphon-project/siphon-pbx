@@ -57,3 +57,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   captured traffic by Call-ID as it enters a flow (the first claim wins), and traffic no flow took
   stays out of every organisation's view. Before this, any signed-in user could read all captured
   traffic.
+- `SIPHON_PBX_PUBLIC_URL` is checked when siphon-pbx starts: `http://` or `https://`, a host and at
+  most a port, since siphon-pbx answers at the root of its address. Without one, a server that
+  listens on every address (`0.0.0.0`) writes its setup link with `localhost` instead of an address
+  nobody can open.

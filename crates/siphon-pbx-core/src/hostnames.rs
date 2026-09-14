@@ -80,6 +80,39 @@ impl Hostname {
     pub fn is_ip_address(&self) -> bool {
         self.0.starts_with('[') || self.0.parse::<Ipv4Addr>().is_ok()
     }
+
+    /// The hostname a request was sent to, from its authority: `host` or `host:port`, an IPv6 address
+    /// in brackets. The port is dropped, since a hostname on any port is one site, as cookies see it.
+    /// `None` for anything that is not a plain host, so such a request is served as no site at all.
+    pub fn from_authority(authority: &str) -> Option<Self> {
+        if authority.is_empty()
+            || authority
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'@' | b'/' | b'?' | b'#'))
+        {
+            return None;
+        }
+        if let Some(rest) = authority.strip_prefix('[') {
+            let (inner, after) = rest.split_once(']')?;
+            if !after.is_empty() && !valid_port(after.strip_prefix(':')?) {
+                return None;
+            }
+            let address: Ipv6Addr = inner.parse().ok()?;
+            return Some(Self(format!("[{address}]")));
+        }
+        let host = match authority.rsplit_once(':') {
+            Some((host, port)) if valid_port(port) => host,
+            Some(_) => return None,
+            None => authority,
+        };
+        Self::parse(host).ok()
+    }
+}
+
+/// Whether `port` is a port as an authority may carry one: digits that fit, or nothing at all.
+fn valid_port(port: &str) -> bool {
+    port.is_empty()
+        || (port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok())
 }
 
 impl std::fmt::Display for Hostname {
@@ -165,6 +198,58 @@ pub async fn remove(database: &Database, tenant: &TenantId, hostname: &Hostname)
     Ok(())
 }
 
+/// The operator address: where siphon-pbx itself is reached, from its public URL. It decides which
+/// requests are the operator's, and gives links on an organisation's hostname the same scheme and
+/// port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicAddress {
+    scheme: &'static str,
+    host: Hostname,
+    port: Option<u16>,
+}
+
+impl PublicAddress {
+    /// A public URL: `http://` or `https://`, a host, an optional port, and nothing after it but one
+    /// slash. siphon-pbx answers at the root of its address, so a path is refused.
+    pub fn parse(url: &str) -> Result<Self> {
+        let refused = || {
+            Error::Invalid(format!(
+                "{url:?} is not a public URL: give http:// or https://, a host and at most a port, such as https://pbx.example.com"
+            ))
+        };
+        let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
+            ("https", rest)
+        } else if let Some(rest) = url.strip_prefix("http://") {
+            ("http", rest)
+        } else {
+            return Err(refused());
+        };
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        let host = Hostname::from_authority(authority).ok_or_else(refused)?;
+        let port = match authority.rsplit_once(':') {
+            // The colons inside a bracketed IPv6 address end before its closing bracket.
+            Some((_, port)) if !port.is_empty() && !port.contains(']') => {
+                Some(port.parse::<u16>().map_err(|_| refused())?)
+            }
+            _ => None,
+        };
+        Ok(Self { scheme, host, port })
+    }
+
+    /// The operator address's host.
+    pub fn host(&self) -> &Hostname {
+        &self.host
+    }
+
+    /// A link to `path`, which starts with `/`, on `host`, with this address's scheme and port.
+    pub fn link(&self, host: &Hostname, path: &str) -> String {
+        match self.port {
+            Some(port) => format!("{}://{host}:{port}{path}", self.scheme),
+            None => format!("{}://{host}{path}", self.scheme),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +307,86 @@ mod tests {
             long_name.as_str(),
         ] {
             assert!(Hostname::parse(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn the_host_a_request_was_sent_to_is_its_hostname_without_the_port() {
+        for (authority, host) in [
+            ("office.test", "office.test"),
+            ("Office.Test:8080", "office.test"),
+            ("office.test.:443", "office.test"),
+            ("pbx.test:", "pbx.test"),
+            ("192.0.2.10:80", "192.0.2.10"),
+            ("[2001:DB8::1]:8443", "[2001:db8::1]"),
+            ("[2001:db8::1]", "[2001:db8::1]"),
+        ] {
+            assert_eq!(
+                Hostname::from_authority(authority).map(|hostname| hostname.to_string()),
+                Some(host.to_owned()),
+                "{authority:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_authority_that_names_no_host_is_no_hostname() {
+        for authority in [
+            "",
+            ":8080",
+            "office.test:http",
+            "office.test:99999",
+            "admin@office.test",
+            "office.test/setup",
+            "office.test?x",
+            "office.test#x",
+            " office.test",
+            "[fe80::1%25eth0]:80",
+            "[2001:db8::1",
+            "2001:db8::1",
+            "bücher.example",
+        ] {
+            assert_eq!(Hostname::from_authority(authority), None, "{authority:?}");
+        }
+    }
+
+    #[test]
+    fn the_operator_address_comes_from_the_public_url_and_makes_links_for_any_hostname() {
+        let secure = PublicAddress::parse("https://PBX.example.com/").expect("public URL");
+        assert_eq!(secure.host().as_str(), "pbx.example.com");
+        assert_eq!(
+            secure.link(
+                &Hostname::parse("office.example.com").unwrap(),
+                "/setup?invite=0f3a"
+            ),
+            "https://office.example.com/setup?invite=0f3a"
+        );
+        let local = PublicAddress::parse("http://localhost:5173").expect("public URL");
+        assert_eq!(local.host().as_str(), "localhost");
+        assert_eq!(
+            local.link(
+                &Hostname::parse("office.localhost").unwrap(),
+                "/setup?invite=0f3a"
+            ),
+            "http://office.localhost:5173/setup?invite=0f3a"
+        );
+        let by_address = PublicAddress::parse("http://[2001:db8::1]:8080").expect("public URL");
+        assert_eq!(by_address.host().as_str(), "[2001:db8::1]");
+    }
+
+    #[test]
+    fn a_public_url_that_is_not_one_is_refused() {
+        for url in [
+            "",
+            "pbx.example.com",
+            "ftp://pbx.example.com",
+            "https://",
+            "https://pbx.example.com:port",
+            "https://admin@pbx.example.com",
+            "https://pbx_example.com",
+            "https://pbx.example.com/pbx",
+        ] {
+            assert!(PublicAddress::parse(url).is_err(), "{url:?}");
         }
     }
 }

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::hostnames::PublicAddress;
+
 /// Where siphon-pbx listens when nothing says otherwise: loopback, so a bare binary is not reachable
 /// from the network until someone decides it should be.
 pub const DEFAULT_LISTEN: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
@@ -242,11 +244,9 @@ impl Config {
             ));
         }
         if let Some(url) = &self.public_url
-            && !(url.starts_with("http://") || url.starts_with("https://"))
+            && let Err(error) = PublicAddress::parse(url.trim_end_matches('/'))
         {
-            return Err(ConfigError::Invalid(format!(
-                "public_url must start with http:// or https://, not {url:?}"
-            )));
+            return Err(ConfigError::Invalid(format!("public_url: {error}")));
         }
         if let Some(control) = &self.control {
             if !(control.url.starts_with("ws://") || control.url.starts_with("wss://")) {
@@ -271,12 +271,24 @@ impl Config {
             .is_some_and(|url| url.starts_with("https://"))
     }
 
-    /// The base address for links written to the log: the public URL, or the listen address.
+    /// The base address for links written to the log, and the operator address: the public URL, or
+    /// the listen address. An address that listens everywhere (`0.0.0.0`, `[::]`) is not one anybody
+    /// can open, so it is written as `localhost`.
     pub fn base_url(&self) -> String {
         match &self.public_url {
             Some(url) => url.trim_end_matches('/').to_owned(),
+            None if self.listen.ip().is_unspecified() => {
+                format!("http://localhost:{}", self.listen.port())
+            }
             None => format!("http://{}", self.listen),
         }
+    }
+
+    /// The operator address. `check` refuses a public URL this cannot read, so it only fails for a
+    /// configuration that did not come through [`Config::load`].
+    pub fn public_address(&self) -> Result<PublicAddress, ConfigError> {
+        PublicAddress::parse(&self.base_url())
+            .map_err(|error| ConfigError::Invalid(error.to_string()))
     }
 }
 
@@ -414,6 +426,55 @@ mod tests {
             Config::load(
                 None,
                 environment(&[(environment::PUBLIC_URL, "pbx.example.com")])
+            ),
+            Err(ConfigError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn the_operator_address_is_the_public_url_or_where_the_server_listens() {
+        let everywhere = Config::load(None, environment(&[(environment::LISTEN, "0.0.0.0:8080")]))
+            .expect("load");
+        assert_eq!(
+            everywhere.base_url(),
+            "http://localhost:8080",
+            "an address that listens everywhere is reached as localhost"
+        );
+        assert_eq!(
+            everywhere
+                .public_address()
+                .expect("operator address")
+                .host()
+                .as_str(),
+            "localhost"
+        );
+        let everywhere_v6 =
+            Config::load(None, environment(&[(environment::LISTEN, "[::]:8080")])).expect("load");
+        assert_eq!(everywhere_v6.base_url(), "http://localhost:8080");
+        let specific = Config::load(
+            None,
+            environment(&[(environment::LISTEN, "192.0.2.10:8080")]),
+        )
+        .expect("load");
+        assert_eq!(specific.base_url(), "http://192.0.2.10:8080");
+
+        let public = Config::load(
+            None,
+            environment(&[(environment::PUBLIC_URL, "https://pbx.example.com/")]),
+        )
+        .expect("load");
+        assert_eq!(
+            public
+                .public_address()
+                .expect("operator address")
+                .host()
+                .as_str(),
+            "pbx.example.com"
+        );
+        assert!(matches!(
+            Config::load(
+                None,
+                environment(&[(environment::PUBLIC_URL, "https://pbx_example.com")])
             ),
             Err(ConfigError::Invalid(_))
         ));
