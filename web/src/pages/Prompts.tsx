@@ -70,8 +70,8 @@ export function Prompts() {
         <div className="notice info">
           <Icon name="speaker" />
           <span>
-            Prompts are 16-bit PCM WAV files, mono or stereo, 8 to 48 kHz. Their length is read from the file and is what
-            the simulator uses for timing.
+            Prompts are WAV files in 8, 16, 24 or 32-bit PCM, floating point, A-law or µ-law, at 8 to 192 kHz. Each is stored
+            as 16-bit PCM, and its length, read from the file, is what the simulator uses for timing.
           </span>
         </div>
         <div className="card" style={{ overflow: "hidden" }}>
@@ -103,7 +103,8 @@ export function Prompts() {
                     <td style={{ fontWeight: 500 }}>{prompt.name}</td>
                     <td className="mono muted">{duration(prompt.duration_ms)}</td>
                     <td className="mono faint">
-                      {prompt.sample_rate / 1000} kHz {prompt.channels === 1 ? "mono" : "stereo"}
+                      {prompt.sample_rate / 1000} kHz{" "}
+                      {prompt.channels === 1 ? "mono" : prompt.channels === 2 ? "stereo" : `${prompt.channels} channels`}
                     </td>
                     <td className="actions">
                       <button className="link" type="button" onClick={() => setRenaming(prompt)}>

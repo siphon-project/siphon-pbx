@@ -1,7 +1,9 @@
 //! The announcement library: prompts uploaded as WAV files.
 //!
-//! A prompt is stored exactly as uploaded, after [`crate::wav::inspect`] has confirmed it is 16-bit
-//! PCM and measured how long it plays. The length is what flows and the simulator use.
+//! An upload is converted by [`crate::wav::normalise`] from whichever encoding it arrived in (PCM,
+//! floating point, A-law or µ-law) and stored as 16-bit PCM at its own sample rate and channel count,
+//! so the prompts page can play every prompt back in the browser, which does not play G.711 WAV. The
+//! length measured on the way is what flows and the simulator use.
 
 use std::time::SystemTime;
 
@@ -15,7 +17,8 @@ use crate::error::{Error, Result, conflict_on_duplicate, is_foreign_key_violatio
 use crate::references::ensure_unused;
 use crate::{TenantId, clean_name, is_uuid, time, wav};
 
-/// The largest prompt accepted: ten minutes of 16-bit stereo at 8 kHz, or about a minute at 48 kHz.
+/// The largest prompt accepted, both as uploaded and as stored in 16-bit PCM: ten minutes of 16-bit
+/// stereo at 8 kHz, or about a minute at 48 kHz.
 pub const MAX_PROMPT_BYTES: usize = 20 * 1024 * 1024;
 
 /// A prompt, without its audio.
@@ -82,22 +85,32 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Prompt>>
     rows.iter().map(from_row).collect()
 }
 
-/// Add a prompt from an uploaded WAV file.
+/// Add a prompt from an uploaded WAV file, stored as 16-bit PCM.
 pub async fn create(
     database: &Database,
     by: Actor<'_>,
     tenant: &TenantId,
     name: &str,
-    audio: &[u8],
+    upload: &[u8],
 ) -> Result<Prompt> {
     let name = clean_name("prompt", name)?;
-    if audio.len() > MAX_PROMPT_BYTES {
+    let megabytes = |bytes: usize| bytes.div_ceil(1024 * 1024);
+    if upload.len() > MAX_PROMPT_BYTES {
         return Err(Error::Invalid(format!(
             "a prompt may be at most {} MB",
-            MAX_PROMPT_BYTES / (1024 * 1024)
+            megabytes(MAX_PROMPT_BYTES)
         )));
     }
-    let info = wav::inspect(audio).map_err(|error| Error::Invalid(error.to_string()))?;
+    let (audio, info) =
+        wav::normalise(upload).map_err(|error| Error::Invalid(error.to_string()))?;
+    // 8-bit PCM, A-law and µ-law double in size on the way.
+    if audio.len() > MAX_PROMPT_BYTES {
+        return Err(Error::Invalid(format!(
+            "a prompt may be at most {} MB, and this one comes to {} MB once converted to 16-bit PCM",
+            megabytes(MAX_PROMPT_BYTES),
+            megabytes(audio.len())
+        )));
+    }
     let duration = i64::try_from(info.duration_ms)
         .map_err(|_| Error::Invalid("the prompt is too long".to_owned()))?;
     let sample_rate = i32::try_from(info.sample_rate)
@@ -138,7 +151,7 @@ pub async fn create(
     Ok(prompt)
 }
 
-/// A prompt's WAV file.
+/// A prompt's WAV file, in 16-bit PCM.
 pub async fn audio(database: &Database, tenant: &TenantId, id: &PromptId) -> Result<Vec<u8>> {
     check_id(id)?;
     let connection = database.get().await?;

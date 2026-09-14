@@ -69,7 +69,8 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-/// The prompt's WAV file. A prompt's audio never changes, so the browser may keep it.
+/// The prompt's WAV file, in 16-bit PCM whatever it was uploaded as. A prompt's audio never changes,
+/// so the browser may keep it.
 pub async fn audio(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,

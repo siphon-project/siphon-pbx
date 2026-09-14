@@ -115,6 +115,26 @@ fn wav(milliseconds: u32) -> Vec<u8> {
     bytes
 }
 
+/// A WAV file of `milliseconds` of G.711 A-law at 8 kHz mono, built from the RIFF layout. Every
+/// sample is code 0xD5, which G.711 expands to +8.
+fn a_law_wav(milliseconds: u32) -> Vec<u8> {
+    let data_len = milliseconds * 8;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((36 + data_len).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16u32.to_le_bytes());
+    bytes.extend(6u16.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(8000u32.to_le_bytes());
+    bytes.extend(8000u32.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(8u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(data_len.to_le_bytes());
+    bytes.extend(std::iter::repeat_n(0xD5, data_len as usize));
+    bytes
+}
+
 fn ring_flow(name: &str, number: &str, extension: &str) -> Flow {
     Flow {
         name: name.to_owned(),
@@ -821,6 +841,45 @@ async fn prompts_keep_their_audio_and_length() {
         prompts::audio(database, &tenant, &PromptId::from("not-a-uuid")).await,
         Err(Error::NotFound(_))
     ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn prompts_in_other_encodings_are_stored_as_16_bit_pcm() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let prompt = prompts::create(database, by, &tenant, "Welcome", &a_law_wav(2500))
+        .await
+        .expect("upload");
+    assert_eq!(
+        (prompt.duration_ms, prompt.sample_rate, prompt.channels),
+        (2500, 8000, 1)
+    );
+    let audio = prompts::audio(database, &tenant, &prompt.id)
+        .await
+        .expect("audio");
+    assert_eq!(prompt.size_bytes, audio.len() as u64);
+    // A 44-byte PCM header (format tag 1, 16 bits per sample), then two bytes per sample.
+    assert_eq!(&audio[..4], b"RIFF");
+    assert_eq!(&audio[20..22], &1u16.to_le_bytes());
+    assert_eq!(&audio[34..36], &16u16.to_le_bytes());
+    assert_eq!(&audio[36..40], b"data");
+    assert_eq!(audio.len(), 44 + 2500 * 16);
+    assert!(
+        audio[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|sample| *sample == 8i16.to_le_bytes())
+    );
+
+    // 12 MB of A-law is within the upload limit, but 24 MB as 16-bit PCM.
+    match prompts::create(database, by, &tenant, "Long", &a_law_wav(1_500_000)).await {
+        Err(Error::Invalid(message)) => assert!(message.contains("16-bit PCM"), "{message}"),
+        other => panic!("expected the converted size to be refused, got {other:?}"),
+    }
     test.finish().await.expect("cleanup");
 }
 

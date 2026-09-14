@@ -1345,6 +1345,25 @@ fn wav() -> Vec<u8> {
     bytes
 }
 
+/// 1.5 s of G.711 µ-law, 8 kHz mono, every sample code 0x80, which G.711 expands to +32124.
+fn mu_law_wav() -> Vec<u8> {
+    let data_len: u32 = 12_000;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((36 + data_len).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16u32.to_le_bytes());
+    bytes.extend(7u16.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(8000u32.to_le_bytes());
+    bytes.extend(8000u32.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(8u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(data_len.to_le_bytes());
+    bytes.extend(std::iter::repeat_n(0x80, data_len as usize));
+    bytes
+}
+
 #[tokio::test]
 async fn the_first_operator_is_created_once_with_the_code_and_works_only_at_the_operator_address() {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -1874,6 +1893,45 @@ async fn a_session_works_only_on_the_hostnames_of_its_own_organisation() {
     let mut same = office.at("OFFICE.test:8080");
     same.cookie = Some(office_cookie);
     assert_eq!(same.get("/api/v1/extensions").await.status, StatusCode::OK);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_mu_law_prompt_is_uploaded_and_played_back_as_16_bit_pcm() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut app) = onboard(&test).await;
+    let upload = app
+        .builder("POST", "/api/v1/prompts?name=Greeting")
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .body(Body::from(mu_law_wav()))
+        .unwrap();
+    let prompt = app.send(upload).await;
+    assert_eq!(prompt.status, StatusCode::CREATED, "{}", prompt.body);
+    assert_eq!(prompt.body["duration_ms"], 1500);
+    assert_eq!(prompt.body["size_bytes"], 44 + 24_000);
+    let prompt_id = prompt.body["id"].as_str().expect("id");
+
+    // The audio is binary, so it is read here rather than through `send`, which keeps text or JSON.
+    let request = app
+        .builder("GET", &format!("/api/v1/prompts/{prompt_id}/audio"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
+    let audio = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    assert_eq!(audio.len(), 44 + 24_000);
+    assert_eq!(&audio[20..22], &1u16.to_le_bytes(), "format tag: PCM");
+    assert_eq!(&audio[34..36], &16u16.to_le_bytes(), "bits per sample");
+    assert!(
+        audio[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|sample| *sample == 32124i16.to_le_bytes())
+    );
     test.finish().await.expect("cleanup");
 }
 

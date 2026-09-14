@@ -185,6 +185,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   day before the first, hours that do not end after they start, a one-off holiday of more than 366
   days and an annual one covering the whole year with 422, and the schedule editor marks them and
   keeps Save off.
+- Prompts are no longer limited to 16-bit PCM. A WAV file in 8, 16, 24 or 32-bit PCM, 32 or 64-bit
+  floating point, A-law or µ-law, at any rate from 8 to 192 kHz and with up to eight channels, is
+  converted on upload and stored as 16-bit PCM at its own rate and channels, so the Prompts page can
+  play every prompt back, which browsers cannot do with G.711 WAV. 8-bit and G.711 files double in
+  size on the way, and one that would come to more than 20 MB is refused. Compressed WAV (ADPCM,
+  GSM 6.10, MP3 and others) is still refused, naming what it holds.
 
 ### Fixed
 
