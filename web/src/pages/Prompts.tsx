@@ -1,6 +1,7 @@
-import { type ChangeEvent, type FormEvent, useRef, useState } from "react";
+import { type ChangeEvent, type FormEvent, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { Prompt } from "../api/types";
+import { isWavFile, prepareUpload, withoutAudioExtension } from "../audio";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
@@ -8,6 +9,9 @@ import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
 import { duration } from "../format";
+
+/** What the file pickers offer: any audio, and WAV files a system does not label as audio. */
+const AUDIO_FILES = "audio/*,.wav";
 
 export function Prompts() {
   const directory = useDirectory();
@@ -73,7 +77,8 @@ export function Prompts() {
       setPlaying(null);
     }
     try {
-      const replaced = await api.prompts.replaceAudio(prompt.id, file);
+      const prepared = await prepareUpload(file);
+      const replaced = await api.prompts.replaceAudio(prompt.id, prepared);
       await refresh("prompts");
       toast(`“${replaced.name}” replaced, now ${duration(replaced.duration_ms)}`);
     } catch (error) {
@@ -88,17 +93,17 @@ export function Prompts() {
         note={directory.loaded ? `${directory.prompts.length} in the announcement library` : undefined}
         actions={
           <>
-            <input ref={picker} type="file" accept="audio/wav,.wav" onChange={pick} className="sr-only" />
+            <input ref={picker} type="file" accept={AUDIO_FILES} onChange={pick} className="sr-only" />
             <input
               ref={replacementPicker}
               type="file"
-              accept="audio/wav,.wav"
+              accept={AUDIO_FILES}
               onChange={pickedReplacement}
               className="sr-only"
             />
             <button className="btn primary" type="button" onClick={() => picker.current?.click()}>
               <Icon name="upload" size={14} strokeWidth={1.8} />
-              Upload a WAV
+              Upload audio
             </button>
           </>
         }
@@ -107,8 +112,9 @@ export function Prompts() {
         <div className="notice info">
           <Icon name="speaker" />
           <span>
-            Prompts are WAV files in 8, 16, 24 or 32-bit PCM, floating point, A-law or µ-law, at 8 to 192 kHz. Each is stored
-            as 16-bit PCM, and its length, read from the file, is what the simulator uses for timing.
+            WAV files in 8, 16, 24 or 32-bit PCM, floating point, A-law or µ-law, at 8 to 192 kHz, are converted on the
+            server. Other audio this browser can play (MP3 and so on) is converted to 16 kHz mono WAV before it is sent.
+            Every prompt is stored as 16-bit PCM, and its length, read from the file, is what the simulator uses for timing.
           </span>
         </div>
         <div className="card" style={{ overflow: "hidden" }}>
@@ -185,34 +191,103 @@ export function Prompts() {
   );
 }
 
-function UploadPrompt({ file, onClose }: { file: File; onClose: () => void }) {
-  const [name, setName] = useState(file.name.replace(/\.wav$/i, ""));
-  const [busy, setBusy] = useState(false);
+function UploadPrompt({ file: picked, onClose }: { file: File; onClose: () => void }) {
+  const [file, setFile] = useState(picked);
+  const [name, setName] = useState(withoutAudioExtension(picked.name));
+  // Whether a file goes as it is or is converted here, once its first bytes have been read.
+  const [sniffed, setSniffed] = useState<{ file: File; wav: boolean } | null>(null);
+  const [stage, setStage] = useState<"converting" | "uploading" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const picker = useRef<HTMLInputElement | null>(null);
+  const wav = sniffed?.file === file ? sniffed.wav : null;
+  const busy = stage !== null;
+
+  useEffect(() => {
+    let current = true;
+    isWavFile(file).then(
+      (result) => {
+        if (current) setSniffed({ file, wav: result });
+      },
+      // A file that cannot be read fails again on upload, which shows why; until then there is nothing to say.
+      () => undefined,
+    );
+    return () => {
+      current = false;
+    };
+  }, [file]);
+
+  const pickAnother = (event: ChangeEvent<HTMLInputElement>) => {
+    const next = event.target.files?.[0];
+    event.target.value = "";
+    if (!next) return;
+    // A name still as suggested follows the new file; one typed in is kept.
+    if (name === withoutAudioExtension(file.name)) setName(withoutAudioExtension(next.name));
+    setFile(next);
+    setError(null);
+  };
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    setBusy(true);
+    setError(null);
+    setStage(wav === false ? "converting" : "uploading");
     try {
-      const prompt = await api.prompts.upload(name, file);
+      const prepared = await prepareUpload(file);
+      setStage("uploading");
+      const prompt = await api.prompts.upload(name, prepared);
       await refresh("prompts");
       toast(`“${prompt.name}” uploaded, ${duration(prompt.duration_ms)}`);
       onClose();
-    } catch (error) {
-      toastError(error);
-      setBusy(false);
+    } catch (failure) {
+      // The dialog stays open with the reason in it, so another file can be chosen right here.
+      setError(failure instanceof Error ? failure.message : String(failure));
+      setStage(null);
     }
   };
+
   return (
     <Modal title="Upload a prompt" onClose={onClose}>
       <form className="stack" onSubmit={submit}>
-        <Field label="Name" hint={`${file.name} · ${(file.size / 1024).toFixed(0)} kB`}>
+        <div className="field">
+          <span className="label">File</span>
+          <div className="row">
+            <span style={{ fontWeight: 500, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {file.name}
+            </span>
+            <span className="mono faint" style={{ flex: "none", fontSize: 12 }}>
+              {(file.size / 1024).toFixed(0)} kB
+            </span>
+            <input ref={picker} type="file" accept={AUDIO_FILES} onChange={pickAnother} className="sr-only" />
+            <button
+              className="btn small"
+              type="button"
+              style={{ marginLeft: "auto", flex: "none" }}
+              disabled={busy}
+              onClick={() => picker.current?.click()}
+            >
+              Choose another file
+            </button>
+          </div>
+          {wav === null ? null : (
+            <span className="hint">
+              {wav ? "WAV, sent as it is and converted on the server." : "Converted to 16 kHz mono WAV in this browser before it is sent."}
+            </span>
+          )}
+        </div>
+        <Field label="Name">
           <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus />
         </Field>
+        {error ? (
+          <div className="notice crit">
+            <Icon name="warning" />
+            {error}
+          </div>
+        ) : null}
         <div className="panel-foot" style={{ marginTop: 4 }}>
           <button className="btn" type="button" onClick={onClose}>
             Cancel
           </button>
           <button className="btn primary" type="submit" disabled={busy || !name.trim()}>
-            {busy ? "Uploading…" : "Upload"}
+            {stage === "converting" ? "Converting…" : stage === "uploading" ? "Uploading…" : "Upload"}
           </button>
         </div>
       </form>

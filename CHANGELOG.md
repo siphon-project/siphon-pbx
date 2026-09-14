@@ -154,6 +154,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   edited. The replacement is in the audit log. Prompt audio is now served with an `ETag` of its
   content and `Cache-Control: private, no-cache`, so a browser asks before playing a copy it kept
   instead of keeping the old audio for a day.
+- Prompts can be uploaded from any audio the browser can play, not only WAV. A WAV file is sent as it
+  is and converted on the server as before; anything else (MP3, OGG, AAC and so on) is decoded in the
+  browser, mixed down to mono and sent as 16 kHz 16-bit WAV, so the server still parses nothing but
+  WAV. Replace audio takes the same files. A failed upload leaves the upload dialog open with the
+  reason in it, and another file can be chosen there without cancelling and starting over.
 
 ### Changed
 
