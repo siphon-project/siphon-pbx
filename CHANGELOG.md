@@ -125,4 +125,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   administrator names a token, gives it scopes and a lifetime of 1 to 365 days (90 unless set), and
   sees it once, in an answer marked not to be cached. Only its SHA-256 is kept, with its last four
   characters to tell tokens apart, and issuing or revoking one is in the audit log. The only scope so
-  far is `flows:read`. Nothing accepts a token yet.
+  far is `flows:read`.
+- An MCP endpoint (`POST /mcp`) on an organisation's hostnames, for programs such as an assistant that
+  works on the organisation's call flows. It takes the organisation's API tokens as bearer tokens and
+  nothing else: a session cookie does not count, and a request carrying an `Origin`, as a browser page
+  sends, is refused. It speaks revision 2026-07-28 of the protocol, where every request stands on its
+  own and mirrors its version, method and name in headers that must match the body, and revisions
+  2025-11-25 and 2025-06-18, which begin with `initialize`, without keeping a session for them. For now
+  it serves the flow document's JSON Schema and the block catalogue as resources; it has no tools yet.

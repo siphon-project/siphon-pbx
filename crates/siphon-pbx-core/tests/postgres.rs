@@ -2496,6 +2496,106 @@ async fn an_api_token_is_shown_once_kept_as_a_hash_and_revoked_by_its_organisati
     test.finish().await.expect("cleanup");
 }
 
+#[tokio::test]
+async fn a_token_works_only_for_its_organisation_until_it_expires_or_is_revoked() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let issued = api_tokens::issue(
+        database,
+        by,
+        &tenant,
+        &new_token("Assistant", vec![Scope::FlowsRead], None),
+    )
+    .await
+    .expect("token");
+
+    let grant = api_tokens::authenticate(database, &tenant, &issued.token)
+        .await
+        .expect("lookup")
+        .expect("a valid token");
+    assert_eq!(grant.id, issued.details.id);
+    assert_eq!(grant.name, "Assistant");
+    assert_eq!(grant.scopes, vec![Scope::FlowsRead]);
+    let used = api_tokens::list(database, &tenant).await.expect("list");
+    assert!(used[0].last_used_at.is_some(), "a use is recorded");
+
+    // Anything but the token itself is no token, and says nothing more.
+    let lookalike = format!("spbx_{}", "0".repeat(64));
+    let shouted = issued.token.to_uppercase();
+    for wrong in [
+        "",
+        "spbx_",
+        "not a token",
+        lookalike.as_str(),
+        shouted.as_str(),
+    ] {
+        assert!(
+            api_tokens::authenticate(database, &tenant, wrong)
+                .await
+                .expect("lookup")
+                .is_none(),
+            "{wrong:?}"
+        );
+    }
+
+    // Another organisation does not accept it.
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("organisation");
+    assert!(
+        api_tokens::authenticate(database, &other, &issued.token)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+
+    // An expired token stops working, and a refused use is not recorded as one.
+    let expiring = api_tokens::issue(
+        database,
+        by,
+        &tenant,
+        &new_token("Expiring", vec![Scope::FlowsRead], Some(1)),
+    )
+    .await
+    .expect("token");
+    let connection = database.get().await.expect("connection");
+    connection
+        .execute(
+            "UPDATE api_tokens SET expires_at = now() - interval '1 second' WHERE id = $1::text::uuid",
+            &[&expiring.details.id.as_str()],
+        )
+        .await
+        .expect("expire");
+    drop(connection);
+    assert!(
+        api_tokens::authenticate(database, &tenant, &expiring.token)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    let listed = api_tokens::list(database, &tenant).await.expect("list");
+    let expired = listed
+        .iter()
+        .find(|token| token.name == "Expiring")
+        .expect("listed");
+    assert_eq!(expired.last_used_at, None);
+
+    // A revoked token stops working at once.
+    api_tokens::revoke(database, by, &tenant, &issued.details.id)
+        .await
+        .expect("revoke");
+    assert!(
+        api_tokens::authenticate(database, &tenant, &issued.token)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// The administrator `set_up` invited, as their session names them.
 async fn the_administrator(test: &TestDatabase, tenant: &TenantId) -> sessions::SessionUser {
     let session = sessions::sign_in(&test.database, tenant, "admin@example.com", PASSWORD)

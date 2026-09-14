@@ -133,9 +133,9 @@ const COLUMNS: &str = "api_tokens.id::text, api_tokens.name, api_tokens.hint, ap
 
 const FROM: &str = "FROM api_tokens LEFT JOIN users ON users.id = api_tokens.created_by";
 
-fn from_row(row: &tokio_postgres::Row) -> Result<ApiToken> {
-    let scopes = row
-        .get::<_, Vec<String>>(3)
+/// The scopes a token was stored with.
+fn stored_scopes(stored: &[String]) -> Result<Vec<Scope>> {
+    stored
         .iter()
         .map(|scope| {
             Scope::parse(scope).ok_or_else(|| Error::Corrupt {
@@ -143,7 +143,11 @@ fn from_row(row: &tokio_postgres::Row) -> Result<ApiToken> {
                 reason: format!("{scope} is not a scope this release knows"),
             })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect()
+}
+
+fn from_row(row: &tokio_postgres::Row) -> Result<ApiToken> {
+    let scopes = stored_scopes(&row.get::<_, Vec<String>>(3))?;
     Ok(ApiToken {
         id: ApiTokenId::new(row.get::<_, String>(0)),
         name: row.get(1),
@@ -265,6 +269,43 @@ pub async fn revoke(
     audit::record(&transaction, Some(tenant), by, "token.revoked", &name).await?;
     transaction.commit().await?;
     Ok(())
+}
+
+/// What a presented token may do, once it is known to be one of the organisation's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenGrant {
+    pub id: ApiTokenId,
+    pub name: String,
+    pub scopes: Vec<Scope>,
+}
+
+/// The organisation's token `presented`, if it is one and has not expired, with its use recorded. A
+/// revoked token no longer exists, so it is not found either; `None` never says which it was.
+pub async fn authenticate(
+    database: &Database,
+    tenant: &TenantId,
+    presented: &str,
+) -> Result<Option<TokenGrant>> {
+    if !presented.starts_with(PREFIX) {
+        return Ok(None);
+    }
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "UPDATE api_tokens SET last_used_at = now()
+             WHERE token_hash = $1 AND tenant_id = $2::text::uuid AND expires_at > now()
+             RETURNING id::text, name, scopes",
+            &[&password::token_hash(presented), &tenant.as_str()],
+        )
+        .await?;
+    row.map(|row| {
+        Ok(TokenGrant {
+            id: ApiTokenId::new(row.get::<_, String>(0)),
+            name: row.get(1),
+            scopes: stored_scopes(&row.get::<_, Vec<String>>(2))?,
+        })
+    })
+    .transpose()
 }
 
 #[cfg(test)]

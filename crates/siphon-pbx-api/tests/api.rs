@@ -38,6 +38,8 @@ struct Reply {
     status: StatusCode,
     set_cookie: Option<String>,
     cache_control: Option<String>,
+    /// Every header of the response.
+    headers: header::HeaderMap,
     body: Value,
 }
 
@@ -92,6 +94,7 @@ impl App {
         };
         let set_cookie = header_text(header::SET_COOKIE);
         let cache_control = header_text(header::CACHE_CONTROL);
+        let headers = response.headers().clone();
         let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
             .await
             .expect("body");
@@ -113,6 +116,7 @@ impl App {
             status,
             set_cookie,
             cache_control,
+            headers,
             body,
         }
     }
@@ -207,6 +211,551 @@ async fn an_organisation_issues_lists_and_revokes_its_api_tokens() {
         StatusCode::NO_CONTENT
     );
     assert_eq!(office.get("/api/v1/tokens").await.body, json!([]));
+    test.finish().await.expect("cleanup");
+}
+
+/// A POST to `/mcp` at `app`'s host carrying `headers` and a raw `body`, as an MCP client sends it.
+fn mcp_request(app: &App, headers: &[(&str, &str)], body: &str) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::HOST, &app.host)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Body::from(body.to_owned())).unwrap()
+}
+
+/// A `flows:read` token issued by `app`'s signed-in administrator: the token and its id.
+async fn mcp_token(app: &mut App, name: &str) -> (String, String) {
+    let issued = app
+        .json(
+            "POST",
+            "/api/v1/tokens",
+            json!({ "name": name, "scopes": ["flows:read"] }),
+        )
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    (
+        issued.body["token"].as_str().expect("token").to_owned(),
+        issued.body["id"].as_str().expect("id").to_owned(),
+    )
+}
+
+/// The request `_meta` of protocol revision 2026-07-28, as the specification's examples carry it.
+fn modern_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "ExampleClient", "version": "1.0.0" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
+/// A 2026-07-28 `server/discover` request, from the specification's example.
+fn discover_body() -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": "discover-1",
+        "method": "server/discover",
+        "params": { "_meta": modern_meta() }
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn the_mcp_endpoint_takes_an_organisations_bearer_token_on_its_hostnames_and_nothing_else() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let (token, token_id) = mcp_token(&mut office, "Assistant").await;
+    let (theirs, _) = mcp_token(&mut other, "Theirs").await;
+    let bearer = format!("Bearer {token}");
+    let discover = discover_body();
+    let with = |authorization: &str| -> Vec<(String, String)> {
+        vec![
+            ("authorization".to_owned(), authorization.to_owned()),
+            ("mcp-protocol-version".to_owned(), "2026-07-28".to_owned()),
+            ("mcp-method".to_owned(), "server/discover".to_owned()),
+        ]
+    };
+    let borrowed = |headers: &[(String, String)]| -> Vec<(String, String)> { headers.to_vec() };
+    let send = |app: &App, headers: Vec<(String, String)>, body: &str| {
+        let pairs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        mcp_request(app, &pairs, body)
+    };
+
+    let request = send(&office, with(&bearer), &discover);
+    let discovered = office.send(request).await;
+    assert_eq!(discovered.status, StatusCode::OK, "{}", discovered.body);
+    assert!(
+        discovered.headers[header::CONTENT_TYPE]
+            .to_str()
+            .expect("ascii")
+            .starts_with("application/json")
+    );
+    assert!(discovered.headers.get("mcp-session-id").is_none());
+    let result = &discovered.body["result"];
+    assert_eq!(discovered.body["id"], "discover-1");
+    assert_eq!(result["resultType"], "complete");
+    assert!(
+        result["supportedVersions"]
+            .as_array()
+            .expect("versions")
+            .contains(&json!("2026-07-28"))
+    );
+    assert_eq!(result["capabilities"]["resources"], json!({}));
+    assert!(
+        result["capabilities"].get("tools").is_none(),
+        "no tools yet"
+    );
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "siphon-pbx"
+    );
+    assert!(result["ttlMs"].as_u64().is_some());
+    assert_eq!(result["cacheScope"], "public");
+
+    // No token, a token that is not one, another organisation's, or a session cookie: 401, before
+    // anything in the body is looked at.
+    let session_cookie = office.cookie.clone().expect("signed in");
+    let lookalike = format!("Bearer spbx_{}", "0".repeat(64));
+    let their_bearer = format!("Bearer {theirs}");
+    let mut cookie_only = borrowed(&with(""));
+    cookie_only.retain(|(name, _)| name != "authorization");
+    cookie_only.push(("cookie".to_owned(), session_cookie));
+    let mut unauthenticated = with("");
+    unauthenticated.retain(|(name, _)| name != "authorization");
+    for headers in [
+        unauthenticated,
+        with(&lookalike),
+        with(&their_bearer),
+        with(&token),
+        cookie_only,
+    ] {
+        let request = send(&office, headers, "not even JSON");
+        let refused = office.send(request).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+        assert!(
+            refused.headers[header::WWW_AUTHENTICATE]
+                .to_str()
+                .expect("ascii")
+                .starts_with("Bearer")
+        );
+    }
+
+    // A browser page cannot reach it: any Origin is refused.
+    let mut from_a_page = with(&bearer);
+    from_a_page.push(("origin".to_owned(), "https://office.test".to_owned()));
+    let request = send(&office, from_a_page, &discover);
+    assert_eq!(office.send(request).await.status, StatusCode::FORBIDDEN);
+
+    // Not on the operator address or a host that is no site.
+    let request = send(&operator, with(&bearer), &discover);
+    assert_eq!(operator.send(request).await.status, StatusCode::NOT_FOUND);
+    let mut nowhere = office.at("nowhere.test");
+    let request = send(&nowhere, with(&bearer), &discover);
+    assert_eq!(nowhere.send(request).await.status, StatusCode::NOT_FOUND);
+
+    // No stream to open and no session to end.
+    for method in ["GET", "DELETE"] {
+        let request = Request::builder()
+            .method(method)
+            .uri("/mcp")
+            .header(header::HOST, "office.test")
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            office.send(request).await.status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method}"
+        );
+    }
+
+    // A revoked token stops working at once.
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/tokens/{token_id}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    let request = send(&office, with(&bearer), &discover);
+    assert_eq!(office.send(request).await.status, StatusCode::UNAUTHORIZED);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_2026_07_28_request_is_served_on_its_own_and_its_headers_must_match_its_body() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let (token, _) = mcp_token(&mut office, "Assistant").await;
+    let bearer = format!("Bearer {token}");
+    let post = |office: &App, headers: &[(&str, &str)], body: &Value| {
+        let mut all = vec![("authorization", bearer.as_str())];
+        all.extend_from_slice(headers);
+        mcp_request(office, &all, &body.to_string())
+    };
+    let modern = |method: &str, id: i64, params: Value| -> Value {
+        let mut params = params;
+        params["_meta"] = modern_meta();
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    };
+
+    // The resources: the flow document's JSON Schema and the block catalogue, the same for everyone.
+    let request = post(
+        &office,
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "resources/list"),
+        ],
+        &modern("resources/list", 1, json!({})),
+    );
+    let listed = office.send(request).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let result = &listed.body["result"];
+    assert_eq!(result["resultType"], "complete");
+    let uris: Vec<&str> = result["resources"]
+        .as_array()
+        .expect("resources")
+        .iter()
+        .map(|resource| resource["uri"].as_str().expect("uri"))
+        .collect();
+    assert_eq!(
+        uris,
+        vec!["siphon-pbx://block-catalogue", "siphon-pbx://flow-schema"]
+    );
+    assert!(result["ttlMs"].as_u64().is_some());
+    assert_eq!(result["cacheScope"], "public");
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "siphon-pbx"
+    );
+
+    let request = post(
+        &office,
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "resources/read"),
+            ("mcp-name", "siphon-pbx://flow-schema"),
+        ],
+        &modern(
+            "resources/read",
+            2,
+            json!({ "uri": "siphon-pbx://flow-schema" }),
+        ),
+    );
+    let read = office.send(request).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let contents = &read.body["result"]["contents"][0];
+    assert_eq!(contents["uri"], "siphon-pbx://flow-schema");
+    assert_eq!(contents["mimeType"], "application/schema+json");
+    let schema: Value = serde_json::from_str(contents["text"].as_str().expect("text")).unwrap();
+    assert_eq!(
+        schema,
+        serde_json::from_str::<Value>(siphon_pbx_flow::schema::FLOW_SCHEMA).unwrap()
+    );
+
+    let request = post(
+        &office,
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "resources/read"),
+            ("mcp-name", "siphon-pbx://block-catalogue"),
+        ],
+        &modern(
+            "resources/read",
+            3,
+            json!({ "uri": "siphon-pbx://block-catalogue" }),
+        ),
+    );
+    let catalogue = office.send(request).await;
+    assert_eq!(catalogue.status, StatusCode::OK, "{}", catalogue.body);
+    let blocks: Value = serde_json::from_str(
+        catalogue.body["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .unwrap();
+    assert_eq!(
+        blocks,
+        serde_json::to_value(siphon_pbx_flow::catalogue::CATALOGUE).unwrap()
+    );
+
+    // Mcp-Name may come Base64-encoded (RFC 4648 section 10: "foobar" is "Zm9vYmFy"); it is decoded
+    // before it is compared, so this request passes the headers and finds no such resource.
+    let request = post(
+        &office,
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "resources/read"),
+            ("mcp-name", "=?base64?Zm9vYmFy?="),
+        ],
+        &modern("resources/read", 4, json!({ "uri": "foobar" })),
+    );
+    let missing = office.send(request).await;
+    assert_eq!(missing.status, StatusCode::OK, "{}", missing.body);
+    assert_eq!(missing.body["id"], 4);
+    assert_eq!(missing.body["error"]["code"], -32602);
+    assert_eq!(missing.body["error"]["data"]["uri"], "foobar");
+
+    // Headers that are missing or say something else than the body: 400, HeaderMismatch.
+    for (headers, why) in [
+        (
+            vec![("mcp-method", "resources/list")],
+            "no MCP-Protocol-Version",
+        ),
+        (
+            vec![("mcp-protocol-version", "2026-07-28")],
+            "no Mcp-Method",
+        ),
+        (
+            vec![
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "tools/list"),
+            ],
+            "another method",
+        ),
+        (
+            vec![
+                ("mcp-protocol-version", "2025-11-25"),
+                ("mcp-method", "resources/list"),
+            ],
+            "another version",
+        ),
+    ] {
+        let request = post(&office, &headers, &modern("resources/list", 5, json!({})));
+        let mismatched = office.send(request).await;
+        assert_eq!(mismatched.status, StatusCode::BAD_REQUEST, "{why}");
+        assert_eq!(mismatched.body["id"], 5, "{why}");
+        assert_eq!(mismatched.body["error"]["code"], -32020, "{why}");
+    }
+    let request = post(
+        &office,
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "resources/read"),
+            ("mcp-name", "siphon-pbx://block-catalogue"),
+        ],
+        &modern(
+            "resources/read",
+            6,
+            json!({ "uri": "siphon-pbx://flow-schema" }),
+        ),
+    );
+    assert_eq!(office.send(request).await.body["error"]["code"], -32020);
+
+    // A version this server does not speak.
+    let mut old = modern("resources/list", 7, json!({}));
+    old["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("1900-01-01");
+    let request = post(
+        &office,
+        &[
+            ("mcp-protocol-version", "1900-01-01"),
+            ("mcp-method", "resources/list"),
+        ],
+        &old,
+    );
+    let unsupported = office.send(request).await;
+    assert_eq!(unsupported.status, StatusCode::BAD_REQUEST);
+    assert_eq!(unsupported.body["error"]["code"], -32022);
+    assert_eq!(unsupported.body["error"]["data"]["requested"], "1900-01-01");
+    assert!(
+        unsupported.body["error"]["data"]["supported"]
+            .as_array()
+            .expect("supported")
+            .contains(&json!("2026-07-28"))
+    );
+
+    // A request without its client capabilities is malformed.
+    let mut incomplete = modern("resources/list", 8, json!({}));
+    incomplete["params"]["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove("io.modelcontextprotocol/clientCapabilities");
+    let request = post(
+        &office,
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "resources/list"),
+        ],
+        &incomplete,
+    );
+    let malformed = office.send(request).await;
+    assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(malformed.body["error"]["code"], -32602);
+
+    // A method this server does not have.
+    let request = post(
+        &office,
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/list"),
+        ],
+        &modern("tools/list", 9, json!({})),
+    );
+    let unknown = office.send(request).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.body["error"]["code"], -32601);
+
+    // A notification is taken with nothing to say back.
+    let request = post(
+        &office,
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "notifications/cancelled"),
+        ],
+        &json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "_meta": modern_meta() } }),
+    );
+    let noted = office.send(request).await;
+    assert_eq!(noted.status, StatusCode::ACCEPTED);
+    assert_eq!(noted.body, Value::Null);
+
+    // One message per POST, and it must be JSON.
+    let request = post(
+        &office,
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "resources/list"),
+        ],
+        &json!([modern("resources/list", 10, json!({}))]),
+    );
+    let batch = office.send(request).await;
+    assert_eq!(batch.status, StatusCode::BAD_REQUEST);
+    assert_eq!(batch.body["error"]["code"], -32600);
+    let request = mcp_request(
+        &office,
+        &[("authorization", bearer.as_str())],
+        "{\"jsonrpc\": \"2.0\", \"id\": ",
+    );
+    let garbled = office.send(request).await;
+    assert_eq!(garbled.status, StatusCode::BAD_REQUEST);
+    assert_eq!(garbled.body["error"]["code"], -32700);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_initialize_based_client_is_served_without_a_session() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let (token, _) = mcp_token(&mut office, "Assistant").await;
+    let bearer = format!("Bearer {token}");
+    let post = |office: &App, version: Option<&str>, body: &Value| {
+        let mut headers = vec![("authorization", bearer.as_str())];
+        if let Some(version) = version {
+            headers.push(("mcp-protocol-version", version));
+        }
+        mcp_request(office, &headers, &body.to_string())
+    };
+    let initialize = |version: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": version,
+                "capabilities": {},
+                "clientInfo": { "name": "ExampleClient", "title": "Example Client Display Name", "version": "1.0.0" }
+            }
+        })
+    };
+
+    // The versions it speaks come back as asked; any other gets the newest of them.
+    for (asked, answered) in [
+        ("2025-06-18", "2025-06-18"),
+        ("2025-11-25", "2025-11-25"),
+        ("2024-11-05", "2025-11-25"),
+    ] {
+        let request = post(&office, None, &initialize(asked));
+        let initialized = office.send(request).await;
+        assert_eq!(initialized.status, StatusCode::OK, "{}", initialized.body);
+        assert!(
+            initialized.headers.get("mcp-session-id").is_none(),
+            "no session"
+        );
+        let result = &initialized.body["result"];
+        assert_eq!(result["protocolVersion"], answered, "{asked}");
+        assert_eq!(result["capabilities"]["resources"], json!({}));
+        assert!(result["capabilities"].get("tools").is_none());
+        assert_eq!(result["serverInfo"]["name"], "siphon-pbx");
+        assert!(
+            result.get("resultType").is_none(),
+            "shaped for its revision"
+        );
+    }
+
+    let request = post(
+        &office,
+        Some("2025-06-18"),
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    let noted = office.send(request).await;
+    assert_eq!(noted.status, StatusCode::ACCEPTED);
+    assert_eq!(noted.body, Value::Null);
+
+    let request = post(
+        &office,
+        Some("2025-06-18"),
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    );
+    let pong = office.send(request).await;
+    assert_eq!(pong.status, StatusCode::OK, "{}", pong.body);
+    assert_eq!(pong.body["result"], json!({}));
+
+    let request = post(
+        &office,
+        Some("2025-11-25"),
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }),
+    );
+    let listed = office.send(request).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(
+        listed.body["result"]["resources"]
+            .as_array()
+            .expect("resources")
+            .len(),
+        2
+    );
+
+    let request = post(
+        &office,
+        Some("2025-06-18"),
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": { "uri": "siphon-pbx://flow-schema" } }),
+    );
+    let read = office.send(request).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(
+        read.body["result"]["contents"][0]["uri"],
+        "siphon-pbx://flow-schema"
+    );
+
+    // After initialize, every request says its version, and it must be one this server speaks.
+    for version in [None, Some("1900-01-01")] {
+        let request = post(
+            &office,
+            version,
+            &json!({ "jsonrpc": "2.0", "id": 5, "method": "resources/list" }),
+        );
+        assert_eq!(
+            office.send(request).await.status,
+            StatusCode::BAD_REQUEST,
+            "{version:?}"
+        );
+    }
+
+    let request = post(
+        &office,
+        Some("2025-06-18"),
+        &json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list" }),
+    );
+    let unknown = office.send(request).await;
+    assert_eq!(unknown.body["id"], 6);
+    assert_eq!(unknown.body["error"]["code"], -32601);
     test.finish().await.expect("cleanup");
 }
 

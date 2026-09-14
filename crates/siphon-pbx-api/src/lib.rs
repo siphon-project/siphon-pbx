@@ -13,6 +13,7 @@
 
 mod certificates;
 mod error;
+mod mcp;
 mod metrics;
 mod routes;
 mod session;
@@ -268,8 +269,16 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), site::resolve))
         .layer(middleware::from_fn(require_requested_with));
 
+    // The MCP endpoint serves programs with an API token, not browsers: it is resolved to its site
+    // like the API, but it needs no X-Requested-With (it refuses any request carrying an Origin).
+    let mcp = Router::new()
+        .route("/mcp", post(mcp::handle))
+        .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
+        .layer(middleware::from_fn_with_state(state.clone(), site::resolve));
+
     Router::new()
         .nest("/api/v1", api)
+        .merge(mcp)
         .fallback(ui::serve)
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn_with_state(
