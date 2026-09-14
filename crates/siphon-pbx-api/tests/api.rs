@@ -15,7 +15,10 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
-use siphon_pbx_api::{AppState, Metrics, REQUESTED_WITH, REQUESTED_WITH_VALUE, SetupGate, router};
+use siphon_pbx_api::{
+    AppState, MAX_PROMPT_UPLOAD_BYTES, Metrics, REQUESTED_WITH, REQUESTED_WITH_VALUE, SetupGate,
+    router,
+};
 use siphon_pbx_core::hostnames::PublicAddress;
 use siphon_pbx_core::testing::TestDatabase;
 use tower::ServiceExt;
@@ -1328,7 +1331,12 @@ async fn onboard(test: &TestDatabase) -> (App, App) {
 
 /// 1.5 s of silence, 8 kHz mono 16-bit PCM.
 fn wav() -> Vec<u8> {
-    let data_len: u32 = 24_000;
+    silent_wav(1500)
+}
+
+/// `milliseconds` of silence, 8 kHz mono 16-bit PCM.
+fn silent_wav(milliseconds: u32) -> Vec<u8> {
+    let data_len: u32 = milliseconds * 16;
     let mut bytes = b"RIFF".to_vec();
     bytes.extend((36 + data_len).to_le_bytes());
     bytes.extend(b"WAVEfmt ");
@@ -1931,6 +1939,121 @@ async fn a_mu_law_prompt_is_uploaded_and_played_back_as_16_bit_pcm() {
             .0
             .iter()
             .all(|sample| *sample == 32124i16.to_le_bytes())
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A prompt's audio as a browser fetches it, sending `If-None-Match` when given a tag. The audio is
+/// binary, so it is read here rather than through `send`, which keeps text or JSON.
+async fn prompt_audio(
+    app: &App,
+    id: &str,
+    if_none_match: Option<&str>,
+) -> (StatusCode, header::HeaderMap, axum::body::Bytes) {
+    let mut builder = app.builder("GET", &format!("/api/v1/prompts/{id}/audio"));
+    if let Some(tag) = if_none_match {
+        builder = builder.header(header::IF_NONE_MATCH, tag);
+    }
+    let response = app
+        .router
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let audio = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    (status, headers, audio)
+}
+
+#[tokio::test]
+async fn a_prompts_audio_is_replaced_in_place_and_the_browser_fetches_the_new_audio() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let upload = office
+        .builder("POST", "/api/v1/prompts?name=Greeting")
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .body(Body::from(wav()))
+        .unwrap();
+    let prompt = office.send(upload).await;
+    assert_eq!(prompt.status, StatusCode::CREATED, "{}", prompt.body);
+    let prompt_id = prompt.body["id"].as_str().expect("id").to_owned();
+    let replace = |app: &App, content_type: &str, body: Vec<u8>| {
+        app.builder("PUT", &format!("/api/v1/prompts/{prompt_id}/audio"))
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    // The browser may use the audio it has only after asking, and keeps it while the tag matches.
+    let (status, headers, first) = prompt_audio(&office, &prompt_id, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first, wav());
+    let cache_control = headers[header::CACHE_CONTROL].to_str().expect("ascii");
+    assert!(cache_control.contains("no-cache"), "{cache_control}");
+    let first_tag = headers[header::ETAG].to_str().expect("ascii").to_owned();
+    // A strong tag: quoted, not W/, and the 64 hex digits of a SHA-256.
+    assert_eq!(first_tag.len(), 66, "{first_tag}");
+    assert!(
+        first_tag.starts_with('"') && first_tag.ends_with('"'),
+        "{first_tag}"
+    );
+    let (status, headers, body) = prompt_audio(&office, &prompt_id, Some(&first_tag)).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+    assert_eq!(headers[header::ETAG], first_tag);
+
+    let replacement = silent_wav(3000);
+    let request = replace(&office, "audio/wav", replacement.clone());
+    let replaced = office.send(request).await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.body);
+    assert_eq!(replaced.body["id"], prompt_id.as_str());
+    assert_eq!(replaced.body["name"], "Greeting");
+    assert_eq!(replaced.body["duration_ms"], 3000);
+    assert_eq!(replaced.body["size_bytes"], 44 + 48_000);
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(
+        log.body[0]["action"], "prompt.audio_replaced",
+        "{}",
+        log.body
+    );
+    assert_eq!(log.body[0]["subject"], "Greeting");
+
+    // The tag the browser holds no longer matches, so it gets the new audio with a new tag.
+    let (status, headers, second) = prompt_audio(&office, &prompt_id, Some(&first_tag)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second, replacement);
+    let second_tag = headers[header::ETAG].to_str().expect("ascii").to_owned();
+    assert_ne!(second_tag, first_tag);
+    assert_eq!(
+        prompt_audio(&office, &prompt_id, Some(&second_tag)).await.0,
+        StatusCode::NOT_MODIFIED
+    );
+
+    // A body over the upload limit, or one that is not a WAV, is refused.
+    let request = replace(&office, "audio/wav", vec![0; MAX_PROMPT_UPLOAD_BYTES + 1]);
+    assert_eq!(
+        office.send(request).await.status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let request = replace(&office, "text/plain", b"hello".to_vec());
+    assert_eq!(
+        office.send(request).await.status,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    // Another organisation does not find the prompt.
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let request = replace(&other, "audio/wav", silent_wav(1000));
+    let refused = other.send(request).await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+
+    // None of that changed the audio.
+    assert_eq!(
+        prompt_audio(&office, &prompt_id, Some(&second_tag)).await.0,
+        StatusCode::NOT_MODIFIED
     );
     test.finish().await.expect("cleanup");
 }

@@ -14,13 +14,28 @@ export function Prompts() {
   const [uploading, setUploading] = useState<File | null>(null);
   const [renaming, setRenaming] = useState<Prompt | null>(null);
   const [removing, setRemoving] = useState<Prompt | null>(null);
+  const [replacing, setReplacing] = useState<{ prompt: Prompt; file: File } | null>(null);
   const [playing, setPlaying] = useState<string | null>(null);
   const audio = useRef<HTMLAudioElement | null>(null);
   const picker = useRef<HTMLInputElement | null>(null);
+  const replacementPicker = useRef<HTMLInputElement | null>(null);
+  const replacementFor = useRef<Prompt | null>(null);
 
   const pick = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (file) setUploading(file);
+    event.target.value = "";
+  };
+
+  const pickReplacement = (prompt: Prompt) => {
+    replacementFor.current = prompt;
+    replacementPicker.current?.click();
+  };
+
+  const pickedReplacement = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    const prompt = replacementFor.current;
+    if (file && prompt) setReplacing({ prompt, file });
     event.target.value = "";
   };
 
@@ -51,6 +66,21 @@ export function Prompts() {
     }
   };
 
+  const replaceAudio = async (prompt: Prompt, file: File) => {
+    // What is playing is the audio about to be replaced.
+    if (playing === prompt.id) {
+      audio.current?.pause();
+      setPlaying(null);
+    }
+    try {
+      const replaced = await api.prompts.replaceAudio(prompt.id, file);
+      await refresh("prompts");
+      toast(`“${replaced.name}” replaced, now ${duration(replaced.duration_ms)}`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
   return (
     <>
       <Topbar
@@ -59,6 +89,13 @@ export function Prompts() {
         actions={
           <>
             <input ref={picker} type="file" accept="audio/wav,.wav" onChange={pick} className="sr-only" />
+            <input
+              ref={replacementPicker}
+              type="file"
+              accept="audio/wav,.wav"
+              onChange={pickedReplacement}
+              className="sr-only"
+            />
             <button className="btn primary" type="button" onClick={() => picker.current?.click()}>
               <Icon name="upload" size={14} strokeWidth={1.8} />
               Upload a WAV
@@ -110,6 +147,9 @@ export function Prompts() {
                       <button className="link" type="button" onClick={() => setRenaming(prompt)}>
                         Rename
                       </button>
+                      <button className="link" style={{ marginLeft: 14 }} type="button" onClick={() => pickReplacement(prompt)}>
+                        Replace audio
+                      </button>
                       <button className="link danger" style={{ marginLeft: 14 }} type="button" onClick={() => setRemoving(prompt)}>
                         Delete
                       </button>
@@ -123,6 +163,15 @@ export function Prompts() {
       </div>
       {uploading ? <UploadPrompt file={uploading} onClose={() => setUploading(null)} /> : null}
       {renaming ? <RenamePrompt prompt={renaming} onClose={() => setRenaming(null)} /> : null}
+      {replacing ? (
+        <Confirm
+          title={`Replace the audio of “${replacing.prompt.name}”?`}
+          message={`“${replacing.file.name}” becomes its audio. Every flow, queue and voicemail box that plays “${replacing.prompt.name}” will play the new audio.`}
+          confirm="Replace audio"
+          onConfirm={() => void replaceAudio(replacing.prompt, replacing.file)}
+          onClose={() => setReplacing(null)}
+        />
+      ) : null}
       {removing ? (
         <Confirm
           title={`Delete “${removing.name}”?`}

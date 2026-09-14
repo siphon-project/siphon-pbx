@@ -4,9 +4,13 @@
 //! floating point, A-law or µ-law) and stored as 16-bit PCM at its own sample rate and channel count,
 //! so the prompts page can play every prompt back in the browser, which does not play G.711 WAV. The
 //! length measured on the way is what flows and the simulator use.
+//!
+//! A prompt's audio can be replaced by another upload, converted the same way. The prompt keeps its id
+//! and name, so every flow, queue and mailbox that names it plays the new audio without being changed.
 
 use std::time::SystemTime;
 
+use ring::digest;
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::PromptId;
 use siphon_pbx_flow::model::Reference;
@@ -15,7 +19,7 @@ use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, is_foreign_key_violation};
 use crate::references::ensure_unused;
-use crate::{TenantId, clean_name, is_uuid, time, wav};
+use crate::{TenantId, clean_name, is_uuid, password, time, wav};
 
 /// The largest prompt accepted, both as uploaded and as stored in 16-bit PCM: ten minutes of 16-bit
 /// stereo at 8 kHz, or about a minute at 48 kHz.
@@ -85,15 +89,18 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Prompt>>
     rows.iter().map(from_row).collect()
 }
 
-/// Add a prompt from an uploaded WAV file, stored as 16-bit PCM.
-pub async fn create(
-    database: &Database,
-    by: Actor<'_>,
-    tenant: &TenantId,
-    name: &str,
-    upload: &[u8],
-) -> Result<Prompt> {
-    let name = clean_name("prompt", name)?;
+/// An upload converted for storage: the 16-bit PCM WAV file, and what it measured as the columns hold
+/// it.
+struct StoredAudio {
+    audio: Vec<u8>,
+    duration_ms: i64,
+    sample_rate: i32,
+    channels: i16,
+}
+
+/// Check an upload's size and convert it to 16-bit PCM. A new prompt and a replacement both come
+/// through here.
+fn stored_audio(upload: &[u8]) -> Result<StoredAudio> {
     let megabytes = |bytes: usize| bytes.div_ceil(1024 * 1024);
     if upload.len() > MAX_PROMPT_BYTES {
         return Err(Error::Invalid(format!(
@@ -111,12 +118,27 @@ pub async fn create(
             megabytes(audio.len())
         )));
     }
-    let duration = i64::try_from(info.duration_ms)
-        .map_err(|_| Error::Invalid("the prompt is too long".to_owned()))?;
-    let sample_rate = i32::try_from(info.sample_rate)
-        .map_err(|_| Error::Invalid("the sample rate is out of range".to_owned()))?;
-    let channels = i16::try_from(info.channels)
-        .map_err(|_| Error::Invalid("the channel count is out of range".to_owned()))?;
+    Ok(StoredAudio {
+        duration_ms: i64::try_from(info.duration_ms)
+            .map_err(|_| Error::Invalid("the prompt is too long".to_owned()))?,
+        sample_rate: i32::try_from(info.sample_rate)
+            .map_err(|_| Error::Invalid("the sample rate is out of range".to_owned()))?,
+        channels: i16::try_from(info.channels)
+            .map_err(|_| Error::Invalid("the channel count is out of range".to_owned()))?,
+        audio,
+    })
+}
+
+/// Add a prompt from an uploaded WAV file, stored as 16-bit PCM.
+pub async fn create(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    name: &str,
+    upload: &[u8],
+) -> Result<Prompt> {
+    let name = clean_name("prompt", name)?;
+    let stored = stored_audio(upload)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let row = transaction
@@ -128,10 +150,10 @@ pub async fn create(
             &[
                 &tenant.as_str(),
                 &name,
-                &duration,
-                &sample_rate,
-                &channels,
-                &audio,
+                &stored.duration_ms,
+                &stored.sample_rate,
+                &stored.channels,
+                &stored.audio,
             ],
         )
         .await
@@ -163,6 +185,15 @@ pub async fn audio(database: &Database, tenant: &TenantId, id: &PromptId) -> Res
         .await?
         .ok_or(Error::NotFound("prompt"))?;
     Ok(row.get(0))
+}
+
+/// A strong entity tag for a prompt's audio, as HTTP writes one: the SHA-256 of the WAV file in hex,
+/// quoted. It changes exactly when the audio does.
+pub fn entity_tag(audio: &[u8]) -> String {
+    format!(
+        "\"{}\"",
+        password::to_hex(digest::digest(&digest::SHA256, audio).as_ref())
+    )
 }
 
 /// Rename a prompt.
@@ -203,6 +234,49 @@ pub async fn update(
     Ok(prompt)
 }
 
+/// Replace a prompt's audio with an uploaded WAV file, stored as 16-bit PCM. The prompt keeps its id
+/// and name, so whatever plays it plays the new audio; an upload that is refused changes nothing.
+pub async fn replace_audio(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &PromptId,
+    upload: &[u8],
+) -> Result<Prompt> {
+    check_id(id)?;
+    let stored = stored_audio(upload)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
+        .query_opt(
+            &format!(
+                "UPDATE prompts SET duration_ms = $3, sample_rate = $4, channels = $5, audio = $6
+                 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid RETURNING {COLUMNS}"
+            ),
+            &[
+                &tenant.as_str(),
+                &id.as_str(),
+                &stored.duration_ms,
+                &stored.sample_rate,
+                &stored.channels,
+                &stored.audio,
+            ],
+        )
+        .await?
+        .ok_or(Error::NotFound("prompt"))?;
+    let prompt = from_row(&row)?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "prompt.audio_replaced",
+        &prompt.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(prompt)
+}
+
 /// Delete a prompt nothing uses.
 pub async fn delete(
     database: &Database,
@@ -234,4 +308,19 @@ pub async fn delete(
     audit::record(&transaction, Some(tenant), by, "prompt.deleted", &name).await?;
     transaction.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_entity_tag_is_the_quoted_sha_256_of_the_audio() {
+        // FIPS 180-2, appendix B.1: the SHA-256 of "abc".
+        assert_eq!(
+            entity_tag(b"abc"),
+            "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\""
+        );
+        assert_ne!(entity_tag(b"abc"), entity_tag(b"abd"));
+    }
 }

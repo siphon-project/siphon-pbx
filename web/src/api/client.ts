@@ -183,6 +183,9 @@ export const api = {
     list: () => get<Prompt[]>("/prompts"),
     upload: (name: string, file: Blob) =>
       request<Prompt>("POST", `/prompts?name=${segment(name)}`, { raw: file, contentType: "audio/wav" }),
+    /** The prompt keeps its id and name, so whatever plays it plays the new audio. */
+    replaceAudio: (id: string, file: Blob) =>
+      request<Prompt>("PUT", `/prompts/${segment(id)}/audio`, { raw: file, contentType: "audio/wav" }),
     rename: (id: string, name: string) => put<Prompt>(`/prompts/${segment(id)}`, { name }),
     remove: (id: string) => remove(`/prompts/${segment(id)}`),
     audioUrl: (id: string) => `/api/v1/prompts/${segment(id)}/audio`,

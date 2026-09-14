@@ -1,10 +1,11 @@
-//! `/prompts`: uploaded as the raw WAV body, named in the query string.
+//! `/prompts`: uploaded as the raw WAV body, named in the query string, and replaced the same way at
+//! `/prompts/{id}/audio`.
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::prompts::{self, Prompt, PromptUpdate};
@@ -16,6 +17,33 @@ use crate::session::{ApiJson, CurrentUser};
 
 /// Content types a WAV upload may arrive with.
 const WAV_TYPES: [&str; 4] = ["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"];
+
+/// Refuse an upload that does not say it is a WAV file.
+fn require_wav(headers: &HeaderMap) -> ApiResult<()> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or(value)
+                .trim()
+                .to_ascii_lowercase()
+        });
+    if content_type
+        .as_deref()
+        .is_some_and(|value| WAV_TYPES.contains(&value))
+    {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "media_type",
+            "upload the prompt as audio/wav",
+        ))
+    }
+}
 
 pub async fn list(
     State(state): State<AppState>,
@@ -37,27 +65,7 @@ pub async fn create(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Prompt>)> {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .split(';')
-                .next()
-                .unwrap_or(value)
-                .trim()
-                .to_ascii_lowercase()
-        });
-    if !content_type
-        .as_deref()
-        .is_some_and(|value| WAV_TYPES.contains(&value))
-    {
-        return Err(ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "media_type",
-            "upload the prompt as audio/wav",
-        ));
-    }
+    require_wav(&headers)?;
     let created = prompts::create(
         &state.database,
         Actor::User(&user),
@@ -69,23 +77,74 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-/// The prompt's WAV file, in 16-bit PCM whatever it was uploaded as. A prompt's audio never changes,
-/// so the browser may keep it.
+/// Whether the request's `If-None-Match` lists `entity_tag`, or is `*`: the client already has the
+/// audio. RFC 9110 section 13.1.2 compares weakly for this header, so the tag also matches marked `W/`.
+fn client_has(headers: &HeaderMap, entity_tag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|candidate| {
+            candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == entity_tag
+        })
+}
+
+/// The prompt's WAV file, in 16-bit PCM whatever it was uploaded as. Its audio can be replaced, so a
+/// browser must ask before playing a copy it kept (`no-cache`). It asks with the entity tag, the
+/// SHA-256 of the stored audio, and keeps its copy on a 304 for as long as the tag still matches.
 pub async fn audio(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
-) -> ApiResult<impl IntoResponse> {
+    headers: HeaderMap,
+) -> ApiResult<Response> {
     let audio = prompts::audio(&state.database, &user.tenant_id, &PromptId::from(id)).await?;
+    let entity_tag = prompts::entity_tag(&audio);
+    let tag = HeaderValue::from_str(&entity_tag).map_err(|error| {
+        tracing::error!(%error, entity_tag, "a prompt's entity tag is not a header value");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "the server could not complete the request",
+        )
+    })?;
+    let caching = [
+        (header::ETAG, tag),
+        (
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache"),
+        ),
+    ];
+    if client_has(&headers, &entity_tag) {
+        return Ok((StatusCode::NOT_MODIFIED, caching).into_response());
+    }
     Ok((
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("audio/wav")),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=86400"),
-            ),
-        ],
+        caching,
+        [(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"))],
         audio,
+    )
+        .into_response())
+}
+
+pub async fn replace_audio(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<Prompt>> {
+    require_wav(&headers)?;
+    Ok(Json(
+        prompts::replace_audio(
+            &state.database,
+            Actor::User(&user),
+            &user.tenant_id,
+            &PromptId::from(id),
+            &body,
+        )
+        .await?,
     ))
 }
 
@@ -120,4 +179,41 @@ pub async fn delete(
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TAG: &str = "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"";
+
+    fn if_none_match(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(
+                header::IF_NONE_MATCH,
+                HeaderValue::from_str(value).expect("header"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn if_none_match_holds_the_tag_alone_in_a_list_marked_weak_or_as_a_star() {
+        assert!(client_has(&if_none_match(&[TAG]), TAG));
+        assert!(client_has(
+            &if_none_match(&[&format!("\"0a\", W/{TAG}")]),
+            TAG
+        ));
+        assert!(client_has(&if_none_match(&["\"0a\"", TAG]), TAG));
+        assert!(client_has(&if_none_match(&["*"]), TAG));
+    }
+
+    #[test]
+    fn if_none_match_without_the_tag_does_not_hold_it() {
+        assert!(!client_has(&if_none_match(&[]), TAG));
+        assert!(!client_has(&if_none_match(&["\"0a\", \"0b\""]), TAG));
+        // Unquoted, it is not the same entity tag.
+        assert!(!client_has(&if_none_match(&[TAG.trim_matches('"')]), TAG));
+    }
 }

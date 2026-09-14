@@ -148,6 +148,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   of the blocks it can lead to, searchable like the palette. The block picked is placed where the cable
   ended with the cable plugged into it, and is selected; one undo takes both back. A port that already
   had a cable is rewired. Escape or a click outside closes the list and changes nothing.
+- A prompt's audio can be replaced in place (`PUT /api/v1/prompts/{id}/audio`, or Replace audio on
+  the Prompts page). The new file is checked and converted like an upload, and the prompt keeps its
+  id and name, so every flow, queue and voicemail box that plays it plays the new audio without being
+  edited. The replacement is in the audit log. Prompt audio is now served with an `ETag` of its
+  content and `Cache-Control: private, no-cache`, so a browser asks before playing a copy it kept
+  instead of keeping the old audio for a day.
 
 ### Changed
 

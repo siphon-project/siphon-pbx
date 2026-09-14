@@ -36,10 +36,12 @@ use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PromptId, QueueId, ScheduleId, ToggleId,
 };
 use siphon_pbx_flow::model::{
-    Block, Edge, Flow, Inbound, Node, Override, Position, Reference, RingExtension, port,
+    Announcement, Block, Edge, Flow, Inbound, Node, Override, Position, Reference, RingExtension,
+    port,
 };
 use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{OverrideReset, Schedule, ScheduleOutcome, ZoneName};
+use siphon_pbx_flow::validate::validate;
 use tokio_postgres::error::SqlState;
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -98,16 +100,23 @@ async fn set_up() -> (TestDatabase, TenantId, UserId) {
 
 /// A WAV file of `milliseconds` of silence at 8 kHz mono, built from the RIFF layout.
 fn wav(milliseconds: u32) -> Vec<u8> {
-    let data_len = milliseconds * 16;
+    pcm_wav(milliseconds, 8000, 1)
+}
+
+/// A WAV file of `milliseconds` of 16-bit PCM silence at `sample_rate` with `channels`, built from
+/// the RIFF layout.
+fn pcm_wav(milliseconds: u32, sample_rate: u32, channels: u16) -> Vec<u8> {
+    let block_align = channels * 2;
+    let data_len = milliseconds * sample_rate / 1000 * u32::from(block_align);
     let mut bytes = b"RIFF".to_vec();
     bytes.extend((36 + data_len).to_le_bytes());
     bytes.extend(b"WAVEfmt ");
     bytes.extend(16u32.to_le_bytes());
     bytes.extend(1u16.to_le_bytes());
-    bytes.extend(1u16.to_le_bytes());
-    bytes.extend(8000u32.to_le_bytes());
-    bytes.extend(16000u32.to_le_bytes());
-    bytes.extend(2u16.to_le_bytes());
+    bytes.extend(channels.to_le_bytes());
+    bytes.extend(sample_rate.to_le_bytes());
+    bytes.extend((sample_rate * u32::from(block_align)).to_le_bytes());
+    bytes.extend(block_align.to_le_bytes());
     bytes.extend(16u16.to_le_bytes());
     bytes.extend(b"data");
     bytes.extend(data_len.to_le_bytes());
@@ -211,6 +220,48 @@ fn override_flow(name: &str, number: &str, toggle: &ToggleId) -> Flow {
             ("inbound", port::NEXT, "night"),
             ("night", port::NORMAL, "bye"),
             ("night", port::OVERRIDE, "bye"),
+        ]
+        .into_iter()
+        .map(|(from, port, to)| Edge {
+            from: NodeId::from(from),
+            port: port.into(),
+            to: NodeId::from(to),
+        })
+        .collect(),
+    }
+}
+
+/// A flow that answers `number` with `prompt`, then hangs up.
+fn announcement_flow(name: &str, number: &str, prompt: &PromptId) -> Flow {
+    Flow {
+        name: name.to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("inbound"),
+                position: Position::default(),
+                label: None,
+                block: Block::Inbound(Inbound {
+                    numbers: vec![number.to_owned()],
+                }),
+            },
+            Node {
+                id: NodeId::from("welcome"),
+                position: Position::default(),
+                label: None,
+                block: Block::Announcement(Announcement {
+                    prompt: prompt.clone(),
+                }),
+            },
+            Node {
+                id: NodeId::from("bye"),
+                position: Position::default(),
+                label: None,
+                block: Block::HangUp,
+            },
+        ],
+        edges: [
+            ("inbound", port::NEXT, "welcome"),
+            ("welcome", port::NEXT, "bye"),
         ]
         .into_iter()
         .map(|(from, port, to)| Edge {
@@ -880,6 +931,154 @@ async fn prompts_in_other_encodings_are_stored_as_16_bit_pcm() {
         Err(Error::Invalid(message)) => assert!(message.contains("16-bit PCM"), "{message}"),
         other => panic!("expected the converted size to be refused, got {other:?}"),
     }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_prompts_audio_is_replaced_keeping_its_id_its_name_and_every_use() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let prompt = prompts::create(database, by, &tenant, "Welcome", &wav(2500))
+        .await
+        .expect("upload");
+    let flow = flows::create(database, by, &tenant, "Main line")
+        .await
+        .expect("flow");
+    flows::save_draft(
+        database,
+        &tenant,
+        &flow.summary.id,
+        1,
+        &announcement_flow("Main line", "+15550100", &prompt.id),
+    )
+    .await
+    .expect("save");
+    mailboxes::create(
+        database,
+        by,
+        &tenant,
+        &MailboxSettings {
+            name: "General".to_owned(),
+            greeting: Some(prompt.id.clone()),
+            max_message_secs: None,
+        },
+    )
+    .await
+    .expect("mailbox");
+
+    let replacement = pcm_wav(1200, 16_000, 2);
+    let replaced = prompts::replace_audio(database, by, &tenant, &prompt.id, &replacement)
+        .await
+        .expect("replace");
+    assert_eq!(
+        (&replaced.id, replaced.name.as_str(), replaced.created_at),
+        (&prompt.id, "Welcome", prompt.created_at)
+    );
+    assert_eq!(
+        (
+            replaced.duration_ms,
+            replaced.sample_rate,
+            replaced.channels,
+            replaced.size_bytes
+        ),
+        (1200, 16_000, 2, replacement.len() as u64)
+    );
+    assert_eq!(
+        prompts::audio(database, &tenant, &prompt.id)
+            .await
+            .expect("audio"),
+        replacement
+    );
+    assert_eq!(
+        prompts::list(database, &tenant).await.expect("list"),
+        vec![replaced.clone()]
+    );
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 1)
+        .await
+        .expect("audit log");
+    assert_eq!(
+        (log[0].action.as_str(), log[0].subject.as_str()),
+        ("prompt.audio_replaced", "Welcome")
+    );
+
+    // Everything that plays it still names it: the flow validates against the directory, which has
+    // the new length, and the mailbox keeps it as its greeting.
+    let seen = directory::load(database, &tenant).await.expect("directory");
+    assert_eq!(seen.prompt_duration_ms(&prompt.id), Some(1200));
+    let draft = flows::get(database, &tenant, &flow.summary.id)
+        .await
+        .expect("flow")
+        .draft;
+    assert_eq!(validate(&draft, &seen).issues, vec![]);
+    assert_eq!(
+        mailboxes::list(database, &tenant).await.expect("mailboxes")[0].greeting,
+        Some(prompt.id.clone())
+    );
+
+    // Audio that does not convert, or comes to too much once converted, changes nothing.
+    assert!(matches!(
+        prompts::replace_audio(database, by, &tenant, &prompt.id, b"ID3 not a wav").await,
+        Err(Error::Invalid(_))
+    ));
+    match prompts::replace_audio(database, by, &tenant, &prompt.id, &a_law_wav(1_500_000)).await {
+        Err(Error::Invalid(message)) => assert!(message.contains("16-bit PCM"), "{message}"),
+        other => panic!("expected the converted size to be refused, got {other:?}"),
+    }
+    assert_eq!(
+        prompts::audio(database, &tenant, &prompt.id)
+            .await
+            .expect("audio"),
+        replacement
+    );
+    assert_eq!(
+        prompts::list(database, &tenant).await.expect("list"),
+        vec![replaced.clone()]
+    );
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log");
+    assert_eq!(
+        log.iter()
+            .filter(|entry| entry.action == "prompt.audio_replaced")
+            .count(),
+        1
+    );
+
+    // Another organisation does not find the prompt, and an id that is not one is not found either.
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    assert!(matches!(
+        prompts::replace_audio(
+            database,
+            Actor::Operator(&operator),
+            &other,
+            &prompt.id,
+            &wav(1000)
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        prompts::replace_audio(
+            database,
+            by,
+            &tenant,
+            &PromptId::from("not-a-uuid"),
+            &wav(1000)
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(
+        prompts::audio(database, &tenant, &prompt.id)
+            .await
+            .expect("audio"),
+        replacement
+    );
     test.finish().await.expect("cleanup");
 }
 

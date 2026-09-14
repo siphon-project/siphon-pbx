@@ -48,6 +48,10 @@ pub const REQUESTED_WITH_VALUE: &str = "siphon-pbx";
 /// The largest JSON body accepted (a flow of a few hundred blocks is well under this).
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 
+/// The body limit of a prompt upload, new or replacing: the largest prompt and a little room, so a
+/// file just over the largest prompt is refused by the size check, which says what the limit is.
+pub const MAX_PROMPT_UPLOAD_BYTES: usize = MAX_PROMPT_BYTES + 64 * 1024;
+
 /// The one-time code that authorises setup, while setup is open.
 #[derive(Debug, Default)]
 pub struct SetupGate {
@@ -198,13 +202,18 @@ pub fn router(state: AppState) -> Router {
             "/prompts",
             get(routes::prompts::list)
                 .post(routes::prompts::create)
-                .layer(DefaultBodyLimit::max(MAX_PROMPT_BYTES + 64 * 1024)),
+                .layer(DefaultBodyLimit::max(MAX_PROMPT_UPLOAD_BYTES)),
         )
         .route(
             "/prompts/{id}",
             put(routes::prompts::update).delete(routes::prompts::delete),
         )
-        .route("/prompts/{id}/audio", get(routes::prompts::audio))
+        .route(
+            "/prompts/{id}/audio",
+            get(routes::prompts::audio)
+                .put(routes::prompts::replace_audio)
+                .layer(DefaultBodyLimit::max(MAX_PROMPT_UPLOAD_BYTES)),
+        )
         .route(
             "/mailboxes",
             get(routes::mailboxes::list).post(routes::mailboxes::create),
