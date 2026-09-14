@@ -26,6 +26,7 @@ use siphon_pbx_flow::ids::{ExtensionId, MailboxId, NodeId, PromptId, QueueId, Sc
 use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, RingExtension, port};
 use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{OverrideReset, Schedule, ScheduleOutcome, ZoneName};
+use tokio_postgres::error::SqlState;
 
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -1021,5 +1022,177 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
         ..record
     };
     assert!(calls::record(database, &backwards).await.is_err());
+    test.finish().await.expect("cleanup");
+}
+
+/// Whether a statement was refused because a row it names belongs to another organisation.
+fn refused_as_foreign(result: Result<u64, tokio_postgres::Error>) -> bool {
+    result.err().and_then(|error| error.code().cloned()) == Some(SqlState::FOREIGN_KEY_VIOLATION)
+}
+
+#[tokio::test]
+async fn references_between_rows_never_cross_organisations() {
+    let (test, tenant, user) = set_up().await;
+    let connection = test.database.get().await.expect("connection");
+    let other: String = connection
+        .query_one(
+            "INSERT INTO tenants (name, time_zone) VALUES ('Other Office', 'Europe/Amsterdam')
+             RETURNING id::text",
+            &[],
+        )
+        .await
+        .expect("second organisation")
+        .get(0);
+    let new_flow = "INSERT INTO flows (tenant_id, draft)
+                    VALUES ($1::text::uuid, jsonb_build_object('name', $2::text)) RETURNING id::text";
+    let flow: String = connection
+        .query_one(new_flow, &[&tenant.as_str(), &"Main line"])
+        .await
+        .expect("flow")
+        .get(0);
+    let other_flow: String = connection
+        .query_one(new_flow, &[&other.as_str(), &"Main line"])
+        .await
+        .expect("the other organisation's flow")
+        .get(0);
+    let prompt: String = connection
+        .query_one(
+            "INSERT INTO prompts (tenant_id, name, duration_ms, sample_rate, channels, audio)
+             VALUES ($1::text::uuid, 'Greeting', 1000, 8000, 1, decode('00', 'hex')) RETURNING id::text",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("prompt")
+        .get(0);
+
+    let number = "INSERT INTO flow_numbers (number, tenant_id, flow_id)
+                  VALUES ($1, $2::text::uuid, $3::text::uuid)";
+    let mailbox = "INSERT INTO mailboxes (tenant_id, name, greeting_prompt_id)
+                   VALUES ($1::text::uuid, 'Sales', $2::text::uuid)";
+    let version = "INSERT INTO flow_versions (flow_id, tenant_id, version, document, published_by)
+                   VALUES ($1::text::uuid, $2::text::uuid, $3, '{}', $4::text::uuid)";
+    let session = "INSERT INTO sessions (token_hash, user_id, tenant_id, expires_at)
+                   VALUES (decode($1, 'hex'), $2::text::uuid, $3::text::uuid, now() + interval '1 day')";
+    let call = "INSERT INTO calls (tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
+                                   flow_id, flow_version, started_at, ended_at, final_code, outcome, trace)
+                VALUES ($1::text::uuid, $2, '+15550100', '+15550142', 'Test Caller', $3::text::uuid, 1,
+                        now(), now(), 480, '{}', '[]')";
+    let no_user: Option<&str> = None;
+
+    // Within one organisation every link is accepted.
+    connection
+        .execute(number, &[&"+15550100", &tenant.as_str(), &flow.as_str()])
+        .await
+        .expect("its own flow's number");
+    connection
+        .execute(mailbox, &[&tenant.as_str(), &prompt.as_str()])
+        .await
+        .expect("a mailbox greeted by its own prompt");
+    connection
+        .execute(
+            version,
+            &[&flow.as_str(), &tenant.as_str(), &1, &user.as_str()],
+        )
+        .await
+        .expect("its own flow's version, published by its own administrator");
+    connection
+        .execute(session, &[&"01", &user.as_str(), &tenant.as_str()])
+        .await
+        .expect("its own administrator's session");
+    connection
+        .execute(
+            call,
+            &[&tenant.as_str(), &"same@example.invalid", &flow.as_str()],
+        )
+        .await
+        .expect("a call through its own flow");
+
+    // Across organisations every one of them is refused.
+    assert!(refused_as_foreign(
+        connection
+            .execute(number, &[&"+15550101", &other.as_str(), &flow.as_str()])
+            .await
+    ));
+    assert!(refused_as_foreign(
+        connection
+            .execute(mailbox, &[&other.as_str(), &prompt.as_str()])
+            .await
+    ));
+    assert!(refused_as_foreign(
+        connection
+            .execute(version, &[&flow.as_str(), &other.as_str(), &2, &no_user])
+            .await
+    ));
+    assert!(refused_as_foreign(
+        connection
+            .execute(
+                version,
+                &[&other_flow.as_str(), &other.as_str(), &1, &user.as_str()]
+            )
+            .await
+    ));
+    assert!(refused_as_foreign(
+        connection
+            .execute(session, &[&"02", &user.as_str(), &other.as_str()])
+            .await
+    ));
+    assert!(refused_as_foreign(
+        connection
+            .execute(
+                call,
+                &[&other.as_str(), &"cross@example.invalid", &flow.as_str()]
+            )
+            .await
+    ));
+
+    // Deleting a flow keeps its calls, still in their organisation.
+    connection
+        .execute(
+            "DELETE FROM flows WHERE id = $1::text::uuid",
+            &[&flow.as_str()],
+        )
+        .await
+        .expect("delete the flow");
+    let kept = connection
+        .query_one(
+            "SELECT flow_id IS NULL, tenant_id::text FROM calls WHERE sip_call_id = 'same@example.invalid'",
+            &[],
+        )
+        .await
+        .expect("the call is kept");
+    assert!(kept.get::<_, bool>(0));
+    assert_eq!(kept.get::<_, String>(1), tenant.as_str());
+
+    // Deleting an administrator keeps what they published, still in its organisation.
+    let second_flow: String = connection
+        .query_one(new_flow, &[&tenant.as_str(), &"Second line"])
+        .await
+        .expect("second flow")
+        .get(0);
+    connection
+        .execute(
+            version,
+            &[&second_flow.as_str(), &tenant.as_str(), &1, &user.as_str()],
+        )
+        .await
+        .expect("published by the administrator");
+    connection
+        .execute(
+            "DELETE FROM users WHERE id = $1::text::uuid",
+            &[&user.as_str()],
+        )
+        .await
+        .expect("delete the administrator");
+    let published = connection
+        .query_one(
+            "SELECT published_by IS NULL, tenant_id::text FROM flow_versions WHERE flow_id = $1::text::uuid",
+            &[&second_flow.as_str()],
+        )
+        .await
+        .expect("the version is kept");
+    assert!(published.get::<_, bool>(0));
+    assert_eq!(published.get::<_, String>(1), tenant.as_str());
+
+    drop(connection);
     test.finish().await.expect("cleanup");
 }

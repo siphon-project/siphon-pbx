@@ -57,6 +57,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 1,
         sql: include_str!("../migrations/0003_calls.sql"),
     },
+    // Expanding: each foreign key it replaces comes back as a composite key with the same action, and
+    // every row an older release writes already names rows of its own organisation.
+    Migration {
+        version: 4,
+        name: "tenant references",
+        compatible_from: 1,
+        sql: include_str!("../migrations/0004_tenant_references.sql"),
+    },
 ];
 
 /// The schema version this release is written against.
