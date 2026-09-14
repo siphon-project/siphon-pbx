@@ -1,7 +1,8 @@
 # What the telephony stack graphs (docker-compose.telephony.yml replaces prometheus.yml with this).
 #
-# siphon-pbx and siphon-rtp run in siphon-sip's network namespace, so all three are scraped at
-# siphon-sip's address, each on its own port. None of these ports is published to the host.
+# siphon-sip, siphon-rtp and siphon-pbx run in the network namespace telephony-net holds, so all three
+# are scraped at telephony-net's address, each on its own port. None of these ports is published to
+# the host.
 
 global:
   scrape_interval: 15s
@@ -10,14 +11,14 @@ global:
 scrape_configs:
   - job_name: siphon-pbx
     static_configs:
-      - targets: ["siphon-sip:9109"]
+      - targets: ["telephony-net:9109"]
 
   # metrics.prometheus.listen in the siphon.yaml init-telephony writes.
   - job_name: siphon-sip
     static_configs:
-      - targets: ["siphon-sip:8888"]
+      - targets: ["telephony-net:8888"]
 
   # siphon-rtp's --metrics-addr.
   - job_name: siphon-rtp
     static_configs:
-      - targets: ["siphon-sip:9091"]
+      - targets: ["telephony-net:9091"]

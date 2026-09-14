@@ -1,8 +1,8 @@
 //! `siphon-pbx init-telephony <secrets dir> <config dir>`: write siphon-sip's configuration for the
 //! telephony compose stack (`deploy/docker-compose.telephony.yml`).
 //!
-//! siphon-sip, siphon-rtp and siphon-pbx share one network namespace there, siphon-sip's, and reach
-//! each other on loopback. That is forced rather than chosen: siphon-sip reads the media engine's
+//! siphon-sip, siphon-rtp and siphon-pbx share one network namespace there, held by a pause
+//! container, and reach each other on loopback. That is forced rather than chosen: siphon-sip reads the media engine's
 //! address and the HEP endpoint as an IP and a port only, siphon-rtp reads its HEP collector the same
 //! way, and no real address may be written into a committed file. The addresses below are that
 //! topology; the compose file sets the matching ones on the other side (the control URL, the engine's

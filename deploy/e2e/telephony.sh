@@ -9,6 +9,7 @@
 #   a flow that hangs up             480, kept in the call history with its path, its SIP captured
 #   a flow that rings an extension   500, kept as a flow error naming what siphon-sip cannot do yet
 #   siphon-pbx restarted             it reconnects, and calls reach the flows again
+#   siphon-sip restarted on its own  it reaches siphon-rtp again, siphon-pbx reconnects, calls get through
 #
 # The 500 is a gap assertion, not the ring block's validation: it becomes a ringing phone once
 # siphon-sip can ring one while the caller stays unanswered.
@@ -110,7 +111,7 @@ place_call() {
   local number="$1" status="$2" call_id="$3"
   local scenario="invite_$status.xml" log="$work/sipp-$call_id.log"
   sed "s/EXPECTED_STATUS/$status/" "$here/invite_final_uac.xml" >"$work/scenarios/$scenario"
-  if ! docker run --rm --network "container:$(compose ps --quiet siphon-sip)" \
+  if ! docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$scenario" -i 127.0.0.1 -p 5070 -s "$number" -cid_str "$call_id" \
     -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$log" 2>&1; then
@@ -133,6 +134,22 @@ call_record() {
   fail "siphon-pbx kept no record of the call $1"
 }
 
+# logged <service> <text>: how many of the service's log lines contain the text.
+logged() {
+  compose logs --no-color "$1" | grep -c -F "$2" || true
+}
+
+# wait_for_logged <service> <text> <count>: waits until the text has been logged that many times.
+wait_for_logged() {
+  for _ in $(seq 90); do
+    if [ "$(logged "$1" "$2")" -ge "$3" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  fail "$1 did not log \"$2\" again"
+}
+
 # captured <call id> <jq condition over the SIP texts captured for the call>
 captured() {
   for _ in $(seq 30); do
@@ -149,7 +166,7 @@ step "starting the telephony stack"
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 compose up --detach --build --quiet-pull
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
-api="http://$(compose port siphon-sip 8080)/api/v1"
+api="http://$(compose port telephony-net 8080)/api/v1"
 
 step "setting siphon-pbx up through its API"
 code=""
@@ -216,5 +233,17 @@ step "siphon-pbx restarted: it reconnects, and calls reach the flows again"
 compose restart siphon-pbx >/dev/null
 wait_until_connected
 place_call +15550100 480 "e2e-480-again-$run@example.invalid"
+
+# The way it would stop after a crash: restarted by Docker, not through compose, so nothing else is
+# restarted along with it. The call waits for siphon-pbx's handshake, because siphon-sip 1.8.7 does not
+# survive a call that arrives before it.
+step "siphon-sip restarted on its own: it reaches siphon-rtp again, siphon-pbx reconnects, calls get through"
+engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
+handshakes="$(logged siphon-pbx "control: handshake complete")"
+docker restart "$(compose ps --quiet siphon-sip)" >/dev/null
+wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
+wait_for_logged siphon-pbx "control: handshake complete" $((handshakes + 1))
+compose run --rm --no-deps telephony-ready || fail "the stack did not answer again after siphon-sip restarted"
+place_call +15550100 480 "e2e-480-after-sip-restart-$run@example.invalid"
 
 step "passed"

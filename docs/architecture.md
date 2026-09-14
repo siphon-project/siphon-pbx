@@ -64,17 +64,20 @@ nothing. It is deleted when siphon-sip takes calls from configuration alone.
 
 ### The telephony stack
 
-siphon-sip, siphon-rtp and siphon-pbx share one network namespace, siphon-sip's, and reach each other
-on loopback: the control plane on port 9092, the engine on 8081, siphon-pbx's HEP collector on 9060.
-That is forced rather than chosen. siphon-sip reads the engine's address and its HEP endpoint as an IP
-and a port, siphon-rtp reads its HEP collector the same way, and no committed file may name a real
-address. The control listener and the engine therefore never face a network: siphon-sip publishes
-SIP, siphon-pbx's UI and the HEP port, and nothing else. The engine's image has no shell to run a
-health check with, so `siphon-pbx probe` waits for all three to answer before the stack counts as up.
+siphon-sip, siphon-rtp and siphon-pbx share one network namespace and reach each other on loopback:
+the control plane on port 9092, the engine on 8081, siphon-pbx's HEP collector on 9060. That is forced
+rather than chosen. siphon-sip reads the engine's address and its HEP endpoint as an IP and a port,
+siphon-rtp reads its HEP collector the same way, and no committed file may name a real address. The
+control listener and the engine therefore never face a network: the stack publishes SIP, siphon-pbx's
+UI and the HEP port, and nothing else. The engine's image has no shell to run a health check with, so
+`siphon-pbx probe` waits for all three to answer before the stack counts as up.
 
-The namespace belongs to siphon-sip's container, and that is its weak point. siphon-pbx or siphon-rtp
-restarting rejoins it, but when siphon-sip restarts on its own (after a crash, say) it comes back in a
-new namespace and leaves the other two in the old one, unreachable, until they are restarted as well.
+The namespace is held by a pause container that does nothing else, not by any of the three. A
+container that joins another's namespace comes back into it when it restarts, but the container that
+owns a namespace comes back with a new one and strands whatever had joined it. When the namespace was
+siphon-sip's, one siphon-sip crash left the engine unreachable until it was restarted by hand. The
+pause container has nothing to crash for, so each of the three restarts on its own and rejoins; the
+stack test restarts siphon-sip the way a crash would and checks that.
 
 ### What siphon-sip still needs
 

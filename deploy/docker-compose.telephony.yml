@@ -4,20 +4,20 @@
 #   docker compose -f docker-compose.yml -f docker-compose.telephony.yml up -d --build
 #   docker compose -f docker-compose.yml -f docker-compose.telephony.yml run --rm telephony-ready
 #
-# What a caller gets on siphon-sip 1.8.7: a call to a number with a published flow runs the routing
-# part of that flow (schedules, overrides, variables) and ends with the flow's answer: 480 when the
-# flow hangs up, 404 for a number no flow owns. A step that needs audio or a ringing phone ends the
-# call with 500, and the call's trace names what was missing. Phones cannot register yet (REGISTER
-# gets 405), and no media port is published, because 1.8.7 cannot anchor a handed-over call's media
-# on siphon-rtp. docs/architecture.md has the full list.
+# What a caller gets on siphon-sip 1.8.7: a call to a number with a published flow runs the routing part
+# of that flow (schedules, overrides, variables) and ends with the flow's answer: 480 when the flow
+# hangs up, 404 for a number no flow owns. A step that needs audio or a ringing phone ends the call
+# with 500, and the call's trace names what was missing. Phones cannot register yet (REGISTER gets
+# 405), and no media port is published, because 1.8.7 cannot anchor a handed-over call's media on
+# siphon-rtp. docs/architecture.md has the full list.
 #
 # Restart siphon-pbx only while no calls are arriving: siphon-sip 1.8.7 does not answer a call it
-# cannot hand over, and stops itself 30 seconds later. When siphon-sip restarts on its own like that,
-# restart siphon-rtp and siphon-pbx after it: they stay behind in the network namespace it left.
+# cannot hand over, and stops itself 30 seconds later.
 #
-# siphon-sip, siphon-rtp and siphon-pbx share siphon-sip's network namespace and reach each other on
-# loopback (crates/siphon-pbx/src/telephony.rs explains why), so siphon-sip publishes siphon-pbx's
-# ports as well as its own. Needs Docker Compose 2.24 or newer, for `!reset`.
+# siphon-sip, siphon-rtp and siphon-pbx share one network namespace and reach each other on loopback
+# (crates/siphon-pbx/src/telephony.rs explains why). A pause container holds that namespace and
+# publishes the ports, so any of the three can restart, however it stopped, and come back into it.
+# Needs Docker Compose 2.24 or newer, for `!reset`.
 
 services:
   # One-shot: writes siphon-sip's siphon.yaml onto a volume only siphon-sip mounts, readable by root
@@ -41,19 +41,28 @@ services:
         condition: service_completed_successfully
     restart: "no"
 
+  # Holds the network namespace the three share, and publishes their ports. A container that joins
+  # another's namespace comes back into it when it restarts; the one that owns a namespace comes back
+  # with a new one and strands everything that had joined. This one only waits, so it has nothing to
+  # restart for.
+  telephony-net:
+    image: registry.k8s.io/pause:3.10.1@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c
+    ports:
+      - "${SIPHON_PBX_SIP_PORT:-5060}:5060/udp"
+      - "${SIPHON_PBX_SIP_PORT:-5060}:5060/tcp"
+      # siphon-pbx's UI and HEP collector.
+      - "${SIPHON_PBX_PORT:-8080}:8080"
+      - "${SIPHON_PBX_HEP_PORT:-9060}:9060/udp"
+    restart: unless-stopped
+
   siphon-sip:
     image: ghcr.io/siphon-project/siphon-sip:1.8.7@sha256:481ebe80124d48c368cd20b3e51c22980bb52a71c68cb069041605d8a09c777a
+    network_mode: "service:telephony-net"
     command: ["--config", "/etc/siphon/pbx/siphon.yaml"]
     volumes:
       - siphon-sip-config:/etc/siphon/pbx:ro
       # Temporary: 1.8.7 cannot hand calls to siphon-pbx without a script. See the file.
       - ./siphon-sip/pbx_handover.py:/etc/siphon/handover/pbx_handover.py:ro
-    ports:
-      - "${SIPHON_PBX_SIP_PORT:-5060}:5060/udp"
-      - "${SIPHON_PBX_SIP_PORT:-5060}:5060/tcp"
-      # siphon-pbx's UI and HEP collector: it runs in this service's network namespace.
-      - "${SIPHON_PBX_PORT:-8080}:8080"
-      - "${SIPHON_PBX_HEP_PORT:-9060}:9060/udp"
     ulimits:
       nofile:
         soft: 65536
@@ -62,11 +71,13 @@ services:
       init-telephony:
         condition: service_completed_successfully
         restart: true
+      telephony-net:
+        condition: service_started
     restart: unless-stopped
 
   siphon-rtp:
     image: ghcr.io/siphon-project/siphon-rtp:0.6.0@sha256:96ab1249b281a8a028c474cca614cdab7ab15d4d2346eb9ae1561c8c5fd90e40
-    network_mode: "service:siphon-sip"
+    network_mode: "service:telephony-net"
     # The control listener stays on loopback: siphon-sip is its one client. Its own default port is
     # siphon-pbx's.
     command:
@@ -85,22 +96,20 @@ services:
         soft: 65536
         hard: 65536
     depends_on:
-      siphon-sip:
+      telephony-net:
         condition: service_started
-        restart: true
     restart: unless-stopped
 
   siphon-pbx:
-    network_mode: "service:siphon-sip"
-    # Published by siphon-sip instead; a service in another's network namespace cannot publish.
+    network_mode: "service:telephony-net"
+    # Published by telephony-net instead; a service in another's network namespace cannot publish.
     ports: !reset []
     environment:
       SIPHON_PBX_CONTROL_URL: ws://127.0.0.1:9092/control/ws
       SIPHON_PBX_CONTROL_TOKEN_FILE: /secrets/control_token
     depends_on:
-      siphon-sip:
+      telephony-net:
         condition: service_started
-        restart: true
 
   # One-shot: exits once siphon-sip, siphon-rtp and siphon-pbx all answer on their metrics listeners.
   # The engine's image has no shell to run a health check with, so siphon-pbx's image does the asking.
@@ -109,7 +118,7 @@ services:
       context: ..
       dockerfile: Dockerfile
     image: siphon-pbx:local
-    network_mode: "service:siphon-sip"
+    network_mode: "service:telephony-net"
     command:
       - probe
       - --wait
@@ -118,6 +127,8 @@ services:
       - http://127.0.0.1:9091/readyz
       - http://127.0.0.1:9109/healthz
     depends_on:
+      siphon-sip:
+        condition: service_started
       siphon-rtp:
         condition: service_started
       siphon-pbx:
