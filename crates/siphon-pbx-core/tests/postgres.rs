@@ -7,6 +7,7 @@
 // Test helpers unwrap: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use siphon_pbx_core::audit::{self, AuditScope};
 use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture::{self, CaptureScope, Packet};
 use siphon_pbx_core::error::Error;
@@ -16,7 +17,7 @@ use siphon_pbx_core::hostnames::{self, Hostname};
 use siphon_pbx_core::invites;
 use siphon_pbx_core::mailboxes::{self, MailboxSettings};
 use siphon_pbx_core::migrate::{MIGRATIONS, Migration, MigrationError, latest_version, migrate};
-use siphon_pbx_core::operators::{self, NewOperator};
+use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::schedules::{self, OverrideRequest};
 use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
@@ -41,17 +42,22 @@ const PASSWORD: &str = "correct horse battery staple";
 async fn set_up() -> (TestDatabase, TenantId, UserId) {
     let test = TestDatabase::migrated().await.expect("test database");
     let database = &test.database;
-    let issuer = operators::create_first(
-        database,
-        &operator("Robin Hale", "operator@example.com", PASSWORD),
-    )
-    .await
-    .expect("operator");
-    let tenant = tenants::create(database, &amsterdam("Example Office"))
+    let issuer = SessionOperator {
+        operator_id: operators::create_first(
+            database,
+            &operator("Robin Hale", "operator@example.com", PASSWORD),
+        )
+        .await
+        .expect("operator"),
+        name: "Robin Hale".to_owned(),
+        email: "operator@example.com".to_owned(),
+    };
+    let tenant = tenants::create(database, &issuer, &amsterdam("Example Office"))
         .await
         .expect("organisation");
     hostnames::add(
         database,
+        &issuer,
         &tenant,
         &Hostname::parse("office.test").unwrap(),
         &Hostname::parse("pbx.test").unwrap(),
@@ -310,9 +316,13 @@ async fn an_invited_administrator_signs_in_only_for_their_own_organisation() {
             "Extension 204"
         ]
     );
-    let other = tenants::create(database, &amsterdam("Other Office"))
-        .await
-        .expect("second organisation");
+    let other = tenants::create(
+        database,
+        &the_operator(&test).await,
+        &amsterdam("Other Office"),
+    )
+    .await
+    .expect("second organisation");
 
     let wrong = sessions::sign_in(database, &tenant, "admin@example.com", "not the password")
         .await
@@ -1365,13 +1375,14 @@ async fn an_operators_session_and_a_users_session_are_never_taken_for_each_other
 async fn a_hostname_is_stored_in_one_form_and_serves_one_organisation() {
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;
-    let other = tenants::create(database, &amsterdam("Other Office"))
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
         .await
         .expect("second organisation");
     let operator_host = Hostname::parse("pbx.test").unwrap();
     let office = Hostname::parse("Office.Example.test.").unwrap();
 
-    hostnames::add(database, &tenant, &office, &operator_host)
+    hostnames::add(database, &operator, &tenant, &office, &operator_host)
         .await
         .expect("add");
     assert_eq!(
@@ -1394,12 +1405,13 @@ async fn a_hostname_is_stored_in_one_form_and_serves_one_organisation() {
 
     // The operator's own address, an IP address, and a hostname another organisation holds.
     assert!(matches!(
-        hostnames::add(database, &other, &operator_host, &operator_host).await,
+        hostnames::add(database, &operator, &other, &operator_host, &operator_host).await,
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
         hostnames::add(
             database,
+            &operator,
             &other,
             &Hostname::parse("192.0.2.10").unwrap(),
             &operator_host
@@ -1408,19 +1420,19 @@ async fn a_hostname_is_stored_in_one_form_and_serves_one_organisation() {
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
-        hostnames::add(database, &other, &office, &operator_host).await,
+        hostnames::add(database, &operator, &other, &office, &operator_host).await,
         Err(Error::Conflict(_))
     ));
 
     // Only the organisation that holds a hostname removes it; then another may take it.
     assert!(matches!(
-        hostnames::remove(database, &other, &office).await,
+        hostnames::remove(database, &operator, &other, &office).await,
         Err(Error::NotFound(_))
     ));
-    hostnames::remove(database, &tenant, &office)
+    hostnames::remove(database, &operator, &tenant, &office)
         .await
         .expect("remove");
-    hostnames::add(database, &other, &office, &operator_host)
+    hostnames::add(database, &operator, &other, &office, &operator_host)
         .await
         .expect("moved");
     assert_eq!(
@@ -1440,20 +1452,13 @@ async fn a_hostname_is_stored_in_one_form_and_serves_one_organisation() {
 async fn an_address_has_an_account_in_each_organisation_that_invites_it() {
     let (test, tenant, user) = set_up().await;
     let database = &test.database;
-    let session = operators::sign_in(database, "operator@example.com", PASSWORD)
-        .await
-        .expect("sign in")
-        .expect("signed in");
-    let issuer = operators::session_operator(database, &session.token)
-        .await
-        .expect("session")
-        .expect("an operator")
-        .operator_id;
-    let other = tenants::create(database, &amsterdam("Other Office"))
+    let issuer = the_operator(&test).await;
+    let other = tenants::create(database, &issuer, &amsterdam("Other Office"))
         .await
         .expect("second organisation");
     hostnames::add(
         database,
+        &issuer,
         &other,
         &Hostname::parse("other.test").unwrap(),
         &Hostname::parse("pbx.test").unwrap(),
@@ -1528,26 +1533,19 @@ async fn an_address_has_an_account_in_each_organisation_that_invites_it() {
 async fn an_operator_lists_every_organisation_with_its_hostnames_administrator_and_open_invite() {
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;
-    let other = tenants::create(database, &amsterdam("Another Office"))
+    let issuer = the_operator(&test).await;
+    let other = tenants::create(database, &issuer, &amsterdam("Another Office"))
         .await
         .expect("second organisation");
     hostnames::add(
         database,
+        &issuer,
         &other,
         &Hostname::parse("another.test").unwrap(),
         &Hostname::parse("pbx.test").unwrap(),
     )
     .await
     .expect("hostname");
-    let session = operators::sign_in(database, "operator@example.com", PASSWORD)
-        .await
-        .expect("sign in")
-        .expect("signed in");
-    let issuer = operators::session_operator(database, &session.token)
-        .await
-        .expect("session")
-        .expect("an operator")
-        .operator_id;
     invites::issue(database, &other, "another@example.com", &issuer)
         .await
         .expect("invite");
@@ -1594,17 +1592,21 @@ async fn an_operator_lists_every_organisation_with_its_hostnames_administrator_a
 async fn an_invite_is_accepted_once_before_it_expires_and_only_for_its_organisation() {
     let test = TestDatabase::migrated().await.expect("test database");
     let database = &test.database;
-    let issuer = operators::create_first(
-        database,
-        &operator("Robin Hale", "operator@example.com", PASSWORD),
-    )
-    .await
-    .expect("operator");
+    let issuer = SessionOperator {
+        operator_id: operators::create_first(
+            database,
+            &operator("Robin Hale", "operator@example.com", PASSWORD),
+        )
+        .await
+        .expect("operator"),
+        name: "Robin Hale".to_owned(),
+        email: "operator@example.com".to_owned(),
+    };
     let organisation = amsterdam("Example Office");
-    let tenant = tenants::create(database, &organisation)
+    let tenant = tenants::create(database, &issuer, &organisation)
         .await
         .expect("organisation");
-    let other = tenants::create(database, &amsterdam("Other Office"))
+    let other = tenants::create(database, &issuer, &amsterdam("Other Office"))
         .await
         .expect("second organisation");
     let operator_host = Hostname::parse("pbx.test").unwrap();
@@ -1616,6 +1618,7 @@ async fn an_invite_is_accepted_once_before_it_expires_and_only_for_its_organisat
     ));
     hostnames::add(
         database,
+        &issuer,
         &tenant,
         &Hostname::parse("office.test").unwrap(),
         &operator_host,
@@ -1714,6 +1717,7 @@ async fn an_invite_is_accepted_once_before_it_expires_and_only_for_its_organisat
     // An invite past its expiry is gone.
     hostnames::add(
         database,
+        &issuer,
         &other,
         &Hostname::parse("other.test").unwrap(),
         &operator_host,
@@ -1750,9 +1754,13 @@ async fn an_invite_is_accepted_once_before_it_expires_and_only_for_its_organisat
 async fn an_organisation_reads_only_the_captured_calls_it_claimed() {
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;
-    let other = tenants::create(database, &amsterdam("Other Office"))
-        .await
-        .expect("second organisation");
+    let other = tenants::create(
+        database,
+        &the_operator(&test).await,
+        &amsterdam("Other Office"),
+    )
+    .await
+    .expect("second organisation");
     let now = jiff::Timestamp::now();
     capture::ensure_partitions(database, now)
         .await
@@ -1920,6 +1928,7 @@ async fn what_siphon_sip_reads(
 async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_username_and_realm() {
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;
+    let operator = the_operator(&test).await;
     let number = ExtensionId::from("201");
 
     // No realm, so no credential, until the operator gives the organisation a SIP domain.
@@ -1929,6 +1938,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     ));
     tenants::set_sip_domain(
         database,
+        &operator,
         &tenant,
         Some(&Hostname::parse("Office.Test.").unwrap()),
     )
@@ -2009,7 +2019,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     );
 
     // Another organisation has a realm of its own, where the same extension number is another phone.
-    let other = tenants::create(database, &amsterdam("Other Office"))
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
         .await
         .expect("second organisation");
     extensions::create(
@@ -2025,6 +2035,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     assert!(matches!(
         tenants::set_sip_domain(
             database,
+            &operator,
             &other,
             Some(&Hostname::parse("office.test").unwrap())
         )
@@ -2034,6 +2045,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     assert!(matches!(
         tenants::set_sip_domain(
             database,
+            &operator,
             &other,
             Some(&Hostname::parse("192.0.2.10").unwrap())
         )
@@ -2042,6 +2054,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     ));
     tenants::set_sip_domain(
         database,
+        &operator,
         &other,
         Some(&Hostname::parse("other.test").unwrap()),
     )
@@ -2072,6 +2085,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     // and the page says they need a new password.
     tenants::set_sip_domain(
         database,
+        &operator,
         &tenant,
         Some(&Hostname::parse("phones.office.test").unwrap()),
     )
@@ -2116,7 +2130,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
             .await
             .is_empty()
     );
-    tenants::set_sip_domain(database, &other, None)
+    tenants::set_sip_domain(database, &operator, &other, None)
         .await
         .expect("no SIP domain");
     assert_eq!(
@@ -2126,5 +2140,149 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
             .sip_domain,
         None
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// The operator `set_up` created, as their session names them.
+async fn the_operator(test: &TestDatabase) -> SessionOperator {
+    let session = operators::sign_in(&test.database, "operator@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    operators::session_operator(&test.database, &session.token)
+        .await
+        .expect("session")
+        .expect("an operator")
+}
+
+#[tokio::test]
+async fn what_an_operator_changes_is_in_the_audit_log_under_their_name() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+
+    // Onboarding was recorded as it happened, each change under whoever made it. The first operator
+    // and the invite's administrator are the accounts those changes created.
+    let everything = audit::list(database, AuditScope::Everything, None, 50)
+        .await
+        .expect("audit log");
+    let recorded: Vec<(&str, &str, &str, Option<&TenantId>)> = everything
+        .iter()
+        .rev()
+        .map(|entry| {
+            (
+                entry.action.as_str(),
+                entry.actor.as_str(),
+                entry.subject.as_str(),
+                entry.organisation_id.as_ref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            (
+                "operator.created",
+                "Robin Hale",
+                "operator@example.com",
+                None
+            ),
+            (
+                "organisation.created",
+                "Robin Hale",
+                "Example Office",
+                Some(&tenant)
+            ),
+            ("hostname.added", "Robin Hale", "office.test", Some(&tenant)),
+            (
+                "invite.issued",
+                "Robin Hale",
+                "admin@example.com",
+                Some(&tenant)
+            ),
+            (
+                "invite.accepted",
+                "Alex Morgan",
+                "admin@example.com",
+                Some(&tenant)
+            ),
+        ]
+    );
+    assert_eq!(everything[0].actor_kind, audit::ActorKind::User);
+    assert_eq!(everything[1].actor_kind, audit::ActorKind::Operator);
+    assert_eq!(
+        everything[0].organisation.as_deref(),
+        Some("Example Office")
+    );
+
+    // A change that is refused leaves nothing behind: the entry is written with the change or not at
+    // all.
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    assert!(matches!(
+        hostnames::add(
+            database,
+            &operator,
+            &other,
+            &Hostname::parse("office.test").unwrap(),
+            &Hostname::parse("pbx.test").unwrap(),
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    let latest = audit::list(database, AuditScope::Everything, None, 1)
+        .await
+        .expect("audit log");
+    assert_eq!(latest[0].action, "organisation.created");
+    assert_eq!(latest[0].subject, "Other Office");
+
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("office.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    hostnames::remove(
+        database,
+        &operator,
+        &tenant,
+        &Hostname::parse("office.test").unwrap(),
+    )
+    .await
+    .expect("remove");
+
+    // An organisation's own log holds its entries and nobody else's.
+    let office = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log");
+    let actions: Vec<&str> = office.iter().map(|entry| entry.action.as_str()).collect();
+    assert_eq!(
+        actions,
+        vec![
+            "hostname.removed",
+            "sip_domain.set",
+            "invite.accepted",
+            "invite.issued",
+            "hostname.added",
+            "organisation.created"
+        ]
+    );
+    assert!(
+        audit::list(database, AuditScope::Tenant(&other), None, 50)
+            .await
+            .expect("audit log")
+            .iter()
+            .all(|entry| entry.organisation_id.as_ref() == Some(&other))
+    );
+
+    // Older entries come a page at a time.
+    let page = audit::list(database, AuditScope::Tenant(&tenant), Some(office[1].id), 2)
+        .await
+        .expect("audit log");
+    let paged: Vec<&str> = page.iter().map(|entry| entry.action.as_str()).collect();
+    assert_eq!(paged, vec!["invite.accepted", "invite.issued"]);
     test.finish().await.expect("cleanup");
 }

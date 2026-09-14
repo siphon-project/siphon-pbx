@@ -1,0 +1,163 @@
+//! The audit log: every change to how the system or an organisation is set up, who made it and when.
+//! A change writes its entry in the same transaction that makes the change, so a refused change leaves
+//! no entry and every entry describes a change that happened.
+
+use std::time::SystemTime;
+
+use serde::Serialize;
+use tokio_postgres::GenericClient;
+
+use crate::db::Database;
+use crate::error::{Error, Result};
+use crate::operators::SessionOperator;
+use crate::sessions::SessionUser;
+use crate::{TenantId, time};
+
+/// Who made a change: a signed-in user of an organisation, or an operator.
+#[derive(Debug, Clone, Copy)]
+pub enum Actor<'a> {
+    User(&'a SessionUser),
+    Operator(&'a SessionOperator),
+}
+
+/// Which kind of account made a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKind {
+    User,
+    Operator,
+}
+
+impl ActorKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Operator => "operator",
+        }
+    }
+}
+
+impl Actor<'_> {
+    fn kind(self) -> ActorKind {
+        match self {
+            Self::User(_) => ActorKind::User,
+            Self::Operator(_) => ActorKind::Operator,
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::User(user) => user.user_id.as_str(),
+            Self::Operator(operator) => operator.operator_id.as_str(),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::User(user) => &user.name,
+            Self::Operator(operator) => &operator.name,
+        }
+    }
+}
+
+/// One change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    /// Entries are numbered in the order they were written; a page of older ones starts before an id.
+    pub id: i64,
+    pub at: jiff::Timestamp,
+    /// The organisation the change belongs to, and its name now; none for a change to the system.
+    pub organisation_id: Option<TenantId>,
+    pub organisation: Option<String>,
+    pub actor_kind: ActorKind,
+    /// The name of whoever made the change, as it was then.
+    pub actor: String,
+    /// What happened, such as `hostname.added`.
+    pub action: String,
+    /// What it happened to, such as the hostname.
+    pub subject: String,
+}
+
+/// Whose changes a read sees.
+#[derive(Debug, Clone, Copy)]
+pub enum AuditScope<'a> {
+    /// One organisation's.
+    Tenant(&'a TenantId),
+    /// Every change, the system's own included: the operator's view.
+    Everything,
+}
+
+/// Record a change, in the transaction that makes it.
+pub(crate) async fn record(
+    client: &impl GenericClient,
+    tenant: Option<&TenantId>,
+    actor: Actor<'_>,
+    action: &str,
+    subject: &str,
+) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO audit_log (tenant_id, actor_kind, actor_id, actor_name, action, subject)
+             VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5, $6)",
+            &[
+                &tenant.map(TenantId::as_str),
+                &actor.kind().as_str(),
+                &actor.id(),
+                &actor.name(),
+                &action,
+                &subject,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+/// The changes a scope may see, newest first; with `before`, only those written before that entry.
+pub async fn list(
+    database: &Database,
+    scope: AuditScope<'_>,
+    before: Option<i64>,
+    limit: i64,
+) -> Result<Vec<Entry>> {
+    let tenant = match scope {
+        AuditScope::Tenant(tenant) => Some(tenant.as_str()),
+        AuditScope::Everything => None,
+    };
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT audit_log.id, audit_log.at, audit_log.tenant_id::text, tenants.name,
+                    audit_log.actor_kind, audit_log.actor_name, audit_log.action, audit_log.subject
+             FROM audit_log LEFT JOIN tenants ON tenants.id = audit_log.tenant_id
+             WHERE ($1::text IS NULL OR audit_log.tenant_id = $1::text::uuid)
+               AND ($2::bigint IS NULL OR audit_log.id < $2)
+             ORDER BY audit_log.id DESC
+             LIMIT $3",
+            &[&tenant, &before, &limit],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let actor_kind = match row.get::<_, &str>(4) {
+                "user" => ActorKind::User,
+                "operator" => ActorKind::Operator,
+                other => {
+                    return Err(Error::Corrupt {
+                        what: "audit entry",
+                        reason: format!("{other} is not a kind of account"),
+                    });
+                }
+            };
+            Ok(Entry {
+                id: row.get(0),
+                at: time::timestamp(row.get::<_, SystemTime>(1))?,
+                organisation_id: row.get::<_, Option<String>>(2).map(TenantId::new),
+                organisation: row.get(3),
+                actor_kind,
+                actor: row.get(5),
+                action: row.get(6),
+                subject: row.get(7),
+            })
+        })
+        .collect()
+}

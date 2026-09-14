@@ -121,6 +121,23 @@ pub enum BlockKind {
 }
 
 impl BlockKind {
+    /// Every kind of block, in the order the editor lists them.
+    pub const ALL: [BlockKind; 13] = [
+        Self::Inbound,
+        Self::TimeSchedule,
+        Self::Override,
+        Self::SetVariable,
+        Self::MatchVariable,
+        Self::ExtensionStatus,
+        Self::Announcement,
+        Self::IvrMenu,
+        Self::RingExtension,
+        Self::RingGroup,
+        Self::Queue,
+        Self::Voicemail,
+        Self::HangUp,
+    ];
+
     /// The editor's name for the block type, matching its JSON `type` tag.
     pub fn as_str(self) -> &'static str {
         match self {

@@ -1917,3 +1917,107 @@ async fn an_extensions_phone_gets_a_password_shown_once_in_its_organisations_sip
     assert_eq!(cleared.body["sip_domain"], Value::Null);
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn who_changed_what_is_in_the_audit_log_of_the_organisation_and_of_the_operator() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let office_id = tenant_of(&test, "office.test").await;
+
+    // The organisation renames itself, and the operator gives it a SIP domain.
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/organisation",
+                json!({ "name": "Example Office B.V.", "time_zone": "Europe/Amsterdam" }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        operator
+            .json(
+                "PUT",
+                &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+                json!({ "sip_domain": "office.test" }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // The organisation's log: its own changes, newest first, each under whoever made it.
+    let log = office.get("/api/v1/audit").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    let entries = log.body.as_array().expect("entries");
+    let seen: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry["action"].as_str().expect("action"),
+                entry["actor"].as_str().expect("actor"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("sip_domain.set", "Robin Hale"),
+            ("organisation.updated", "Alex Morgan"),
+            ("invite.accepted", "Alex Morgan"),
+            ("invite.issued", "Robin Hale"),
+            ("hostname.added", "Robin Hale"),
+            ("organisation.created", "Robin Hale"),
+        ]
+    );
+    assert_eq!(entries[0]["actor_kind"], "operator");
+    assert_eq!(entries[1]["actor_kind"], "user");
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["organisation_id"] == office_id.as_str())
+    );
+
+    // A page of older entries at a time.
+    let page = office
+        .get(&format!(
+            "/api/v1/audit?before={}&limit=2",
+            entries[1]["id"]
+        ))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let paged: Vec<&str> = page
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["action"].as_str().expect("action"))
+        .collect();
+    assert_eq!(paged, vec!["invite.accepted", "invite.issued"]);
+
+    // The operator's log holds every organisation's changes and the system's own.
+    let everything = operator.get("/api/v1/operator/audit").await;
+    assert_eq!(everything.status, StatusCode::OK, "{}", everything.body);
+    let all = everything.body.as_array().expect("entries");
+    assert!(
+        all.iter()
+            .any(|entry| entry["action"] == "operator.created"
+                && entry["organisation"] == Value::Null)
+    );
+    assert!(
+        all.iter()
+            .any(|entry| entry["organisation"] == "Other Office")
+    );
+    assert_eq!(
+        office.get("/api/v1/operator/audit").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator.get("/api/v1/audit").await.status,
+        StatusCode::NOT_FOUND
+    );
+    test.finish().await.expect("cleanup");
+}

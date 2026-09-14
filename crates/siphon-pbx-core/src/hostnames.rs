@@ -10,8 +10,10 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use serde::Serialize;
 
 use crate::TenantId;
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, is_foreign_key_violation};
+use crate::operators::SessionOperator;
 
 /// The longest name DNS allows, without its trailing dot.
 const MAX_NAME: usize = 253;
@@ -157,6 +159,7 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Hostname
 /// organisation holds are refused.
 pub async fn add(
     database: &Database,
+    by: &SessionOperator,
     tenant: &TenantId,
     hostname: &Hostname,
     operator_host: &Hostname,
@@ -171,8 +174,9 @@ pub async fn add(
             "{hostname} is the operator's own address"
         )));
     }
-    let connection = database.get().await?;
-    connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    transaction
         .execute(
             "INSERT INTO tenant_hostnames (hostname, tenant_id) VALUES ($1, $2::text::uuid)",
             &[&hostname.as_str(), &tenant.as_str()],
@@ -187,13 +191,28 @@ pub async fn add(
                 )
             }
         })?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        Actor::Operator(by),
+        "hostname.added",
+        hostname.as_str(),
+    )
+    .await?;
+    transaction.commit().await?;
     Ok(())
 }
 
 /// Take a hostname away from the organisation that holds it.
-pub async fn remove(database: &Database, tenant: &TenantId, hostname: &Hostname) -> Result<()> {
-    let connection = database.get().await?;
-    let removed = connection
+pub async fn remove(
+    database: &Database,
+    by: &SessionOperator,
+    tenant: &TenantId,
+    hostname: &Hostname,
+) -> Result<()> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let removed = transaction
         .execute(
             "DELETE FROM tenant_hostnames WHERE hostname = $1 AND tenant_id = $2::text::uuid",
             &[&hostname.as_str(), &tenant.as_str()],
@@ -202,6 +221,15 @@ pub async fn remove(database: &Database, tenant: &TenantId, hostname: &Hostname)
     if removed == 0 {
         return Err(Error::NotFound("hostname"));
     }
+    audit::record(
+        &transaction,
+        Some(tenant),
+        Actor::Operator(by),
+        "hostname.removed",
+        hostname.as_str(),
+    )
+    .await?;
+    transaction.commit().await?;
     Ok(())
 }
 

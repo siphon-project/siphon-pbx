@@ -6,6 +6,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
+use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::instances::{self, Instance};
 use siphon_pbx_core::invites::{self, InviteDetails};
 use siphon_pbx_core::migrate::latest_version;
@@ -192,7 +193,7 @@ pub async fn update_organisation(
     ApiJson(body): ApiJson<Organisation>,
 ) -> ApiResult<Json<Organisation>> {
     Ok(Json(
-        organisation::update(&state.database, &user.tenant_id, &body).await?,
+        organisation::update(&state.database, Actor::User(&user), &user.tenant_id, &body).await?,
     ))
 }
 

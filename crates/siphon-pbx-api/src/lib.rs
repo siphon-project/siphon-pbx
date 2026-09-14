@@ -151,6 +151,7 @@ pub fn router(state: AppState) -> Router {
             post(routes::operator::invite),
         )
         .route("/operator/system", get(routes::system::operator_system))
+        .route("/operator/audit", get(routes::audit::operator_list))
         .route("/operator/captures", get(routes::captures::operator_list))
         .route(
             "/operator/captures/call",
@@ -165,6 +166,7 @@ pub fn router(state: AppState) -> Router {
             get(routes::system::organisation).put(routes::system::update_organisation),
         )
         .route("/system", get(routes::system::system))
+        .route("/audit", get(routes::audit::list))
         .route(
             "/extensions",
             get(routes::extensions::list).post(routes::extensions::create),

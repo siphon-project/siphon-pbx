@@ -1,0 +1,187 @@
+//! What each kind of block is, for a client that builds flows without the editor (the MCP server, an
+//! integration): its name, the family the editor files it under, what it does, and which output ports
+//! it has. The web editor keeps its own copy with icons, held to this one by
+//! `web/src/flow/catalogue.fixture.json`; the flow contract test holds this one to the model.
+
+use serde::{Serialize, Serializer};
+
+use crate::model::{BlockKind, port};
+
+/// The group the editor files a block under, each with a tint of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Family {
+    Start,
+    Route,
+    Prompt,
+    People,
+    Message,
+    End,
+}
+
+/// Which output ports a block has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "rule", rename_all = "snake_case")]
+pub enum PortRule {
+    /// Always these ports, in this order.
+    Fixed { ports: &'static [&'static str] },
+    /// One port for each entry of the block's `field` list, named by the entry's `port`, then these.
+    PerEntry {
+        field: &'static str,
+        then: &'static [&'static str],
+    },
+    /// These ports, and `port` as well while the block's `field` is set.
+    Optional {
+        ports: &'static [&'static str],
+        port: &'static str,
+        field: &'static str,
+    },
+}
+
+/// One kind of block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BlockInfo {
+    /// The kind, written as the block's `type` tag.
+    #[serde(rename = "type", serialize_with = "type_tag")]
+    pub kind: BlockKind,
+    pub name: &'static str,
+    pub family: Family,
+    pub description: &'static str,
+    pub ports: PortRule,
+}
+
+fn type_tag<S: Serializer>(kind: &BlockKind, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(kind.as_str())
+}
+
+const RINGING: PortRule = PortRule::Fixed {
+    ports: &[port::NO_ANSWER, port::BUSY, port::UNAVAILABLE],
+};
+
+/// The catalogue entry of a kind of block. A new kind of block does not compile until it has one.
+pub const fn info(kind: BlockKind) -> BlockInfo {
+    let (name, family, description, ports) = match kind {
+        BlockKind::Inbound => (
+            "Inbound number",
+            Family::Start,
+            "Where calls to your numbers start.",
+            PortRule::Fixed {
+                ports: &[port::NEXT],
+            },
+        ),
+        BlockKind::TimeSchedule => (
+            "Time schedule",
+            Family::Route,
+            "Inside hours, outside hours or a holiday.",
+            PortRule::Fixed {
+                ports: &[port::INSIDE, port::OUTSIDE, port::HOLIDAY],
+            },
+        ),
+        BlockKind::Override => (
+            "Override",
+            Family::Route,
+            "A switch you flip, such as night service.",
+            PortRule::Fixed {
+                ports: &[port::NORMAL, port::OVERRIDE],
+            },
+        ),
+        BlockKind::SetVariable => (
+            "Set variable",
+            Family::Route,
+            "Remember a value for later in the call.",
+            PortRule::Fixed {
+                ports: &[port::NEXT],
+            },
+        ),
+        BlockKind::MatchVariable => (
+            "Match variable",
+            Family::Route,
+            "Branch on a variable, such as the caller's number.",
+            PortRule::PerEntry {
+                field: "cases",
+                then: &[port::NO_MATCH],
+            },
+        ),
+        BlockKind::ExtensionStatus => (
+            "Extension status",
+            Family::Route,
+            "Branch on how many people are free.",
+            PortRule::Fixed {
+                ports: &[
+                    port::ALL_AVAILABLE,
+                    port::SOME_AVAILABLE,
+                    port::NONE_AVAILABLE,
+                ],
+            },
+        ),
+        BlockKind::Announcement => (
+            "Announcement",
+            Family::Prompt,
+            "Play a prompt, then carry on.",
+            PortRule::Fixed {
+                ports: &[port::NEXT],
+            },
+        ),
+        BlockKind::IvrMenu => (
+            "IVR menu",
+            Family::Prompt,
+            "Play a menu and branch on the key pressed.",
+            PortRule::PerEntry {
+                field: "options",
+                then: &[port::NO_INPUT, port::INVALID],
+            },
+        ),
+        BlockKind::RingExtension => (
+            "Ring extension",
+            Family::People,
+            "Ring one person.",
+            RINGING,
+        ),
+        BlockKind::RingGroup => (
+            "Ring group",
+            Family::People,
+            "Ring several people, together or in turn.",
+            RINGING,
+        ),
+        BlockKind::Queue => (
+            "Queue",
+            Family::People,
+            "Wait in line for the next free agent.",
+            PortRule::Optional {
+                ports: &[port::FAILOVER],
+                port: port::BREAKOUT,
+                field: "breakout_key",
+            },
+        ),
+        BlockKind::Voicemail => (
+            "Voicemail",
+            Family::Message,
+            "Let the caller leave a message.",
+            PortRule::Fixed { ports: &[] },
+        ),
+        BlockKind::HangUp => (
+            "Hang up",
+            Family::End,
+            "End the call.",
+            PortRule::Fixed { ports: &[] },
+        ),
+    };
+    BlockInfo {
+        kind,
+        name,
+        family,
+        description,
+        ports,
+    }
+}
+
+/// Every kind of block, in the order the editor lists them.
+pub const CATALOGUE: [BlockInfo; BlockKind::ALL.len()] = {
+    let mut entries = [info(BlockKind::HangUp); BlockKind::ALL.len()];
+    let mut index = 0;
+    while index < BlockKind::ALL.len() {
+        entries[index] = info(BlockKind::ALL[index]);
+        index += 1;
+    }
+    entries
+};
