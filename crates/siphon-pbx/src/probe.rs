@@ -35,10 +35,12 @@ pub fn answers_ok(address: SocketAddr, path: &str) -> bool {
         let mut stream = TcpStream::connect_timeout(&address, ATTEMPT_TIMEOUT)?;
         stream.set_read_timeout(Some(ATTEMPT_TIMEOUT))?;
         stream.set_write_timeout(Some(ATTEMPT_TIMEOUT))?;
-        write!(
-            stream,
-            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-        )?;
+        // One write, so the request leaves as one segment: a server that answers after its first read
+        // would otherwise close with the rest of the request unread, and the reset that follows can
+        // reach this side before the answer does.
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes())?;
         let mut head = [0u8; 16];
         let mut read = 0;
         while read < head.len() {
@@ -99,10 +101,20 @@ mod tests {
             .unwrap_or_else(|error| panic!("the test listener has no address: {error}"));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut request = [0u8; 512];
-                let _ = stream.read(&mut request);
-                let _ = write!(stream, "{status_line}\r\nContent-Length: 0\r\n\r\n");
+                // A failed accept loses one connection, not the listener: keep serving.
+                let Ok(mut stream) = stream else { continue };
+                // Read the whole request before answering. Closing with part of it unread makes the
+                // kernel reset the connection, and the reset can beat the answer to the client.
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => request.extend_from_slice(&chunk[..count]),
+                    }
+                }
+                let answer = format!("{status_line}\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.write_all(answer.as_bytes());
             }
         });
         address
