@@ -1303,3 +1303,68 @@ button.chip:hover {
   max-height: 320px;
   overflow: auto;
 }
+
+/* The call log: a call's path through its flow, and its legs */
+.path {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.path-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.path-step .tile {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  flex: none;
+}
+
+.path-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.path-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.path-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.path-time {
+  flex: none;
+  font-size: 11px;
+}
+
+.path-note {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--text-2);
+}
+
+.leg {
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+}

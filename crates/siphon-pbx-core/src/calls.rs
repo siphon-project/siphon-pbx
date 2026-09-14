@@ -42,6 +42,8 @@ pub struct Call {
     pub caller_name: String,
     /// The flow the call entered, while that flow still exists.
     pub flow_id: Option<FlowId>,
+    /// That flow's name as it is now, which may not be the name it had when the call came in.
+    pub flow_name: Option<String>,
     pub flow_version: i32,
     pub started_at: jiff::Timestamp,
     pub ended_at: jiff::Timestamp,
@@ -49,6 +51,15 @@ pub struct Call {
     pub outcome: serde_json::Value,
     pub trace: serde_json::Value,
 }
+
+/// What [`from_row`] reads. A deleted flow has left `calls.flow_id` null, so the join finds no name
+/// for its calls.
+const SELECT_CALLS: &str =
+    "SELECT calls.id::text, calls.sip_call_id, calls.dialled_number, calls.caller_number,
+            calls.caller_name, calls.flow_id::text, calls.flow_version, calls.started_at,
+            calls.ended_at, calls.final_code, calls.outcome::text, calls.trace::text, flows.name
+     FROM calls
+     LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id";
 
 /// Write a finished call.
 pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
@@ -95,6 +106,29 @@ pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
     Ok(())
 }
 
+/// The organisation's calls that started at or after `since`, newest first, at most `limit` of them.
+pub async fn list(
+    database: &Database,
+    tenant: &TenantId,
+    since: jiff::Timestamp,
+    limit: i64,
+) -> Result<Vec<Call>> {
+    let sql = format!(
+        "{SELECT_CALLS}
+         WHERE calls.tenant_id = $1::text::uuid AND calls.started_at >= $2
+         ORDER BY calls.started_at DESC, calls.id DESC
+         LIMIT $3"
+    );
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            sql.as_str(),
+            &[&tenant.as_str(), &time::system_time(since), &limit],
+        )
+        .await?;
+    rows.iter().map(from_row).collect()
+}
+
 /// The calls carrying this SIP Call-ID, oldest first. A Call-ID names one call in practice, but a
 /// caller that retries can send the same one again, so this answers a list.
 pub async fn by_sip_call_id(
@@ -102,16 +136,14 @@ pub async fn by_sip_call_id(
     tenant: &TenantId,
     sip_call_id: &str,
 ) -> Result<Vec<Call>> {
+    let sql = format!(
+        "{SELECT_CALLS}
+         WHERE calls.tenant_id = $1::text::uuid AND calls.sip_call_id = $2
+         ORDER BY calls.started_at, calls.id"
+    );
     let connection = database.get().await?;
     let rows = connection
-        .query(
-            "SELECT id::text, sip_call_id, dialled_number, caller_number, caller_name, flow_id::text,
-                    flow_version, started_at, ended_at, final_code, outcome::text, trace::text
-             FROM calls
-             WHERE tenant_id = $1::text::uuid AND sip_call_id = $2
-             ORDER BY started_at, id",
-            &[&tenant.as_str(), &sip_call_id],
-        )
+        .query(sql.as_str(), &[&tenant.as_str(), &sip_call_id])
         .await?;
     rows.iter().map(from_row).collect()
 }
@@ -133,6 +165,7 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
         caller_number: row.get(3),
         caller_name: row.get(4),
         flow_id: row.get::<_, Option<String>>(5).map(FlowId::new),
+        flow_name: row.get(12),
         flow_version: row.get(6),
         started_at: time::timestamp(row.get::<_, SystemTime>(7))?,
         ended_at: time::timestamp(row.get::<_, SystemTime>(8))?,

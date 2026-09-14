@@ -12,6 +12,7 @@
 #   a flow that rings an extension   500, kept as a flow error naming what siphon-sip cannot do yet
 #   siphon-pbx restarted             it reconnects, and calls reach the flows again
 #   siphon-sip restarted on its own  it reaches siphon-rtp again, siphon-pbx reconnects, calls get through
+#   the call log                     lists every call a flow took, newest first, and not the 404
 #
 # The 500 is a gap assertion, not the ring block's validation: it becomes a ringing phone once
 # siphon-sip can ring one while the caller stays unanswered.
@@ -281,5 +282,22 @@ wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine
 wait_for_logged siphon-pbx "control: handshake complete" $((handshakes + 1))
 compose run --rm --no-deps telephony-ready || fail "the stack did not answer again after siphon-sip restarted"
 place_call +15550100 480 "e2e-480-after-sip-restart-$run@example.invalid"
+
+step "the call log lists the calls flows took, newest first, and not the number no flow owns"
+expected="$(jq -cn --arg run "$run" '[
+  ["e2e-480-after-sip-restart-\($run)@example.invalid", "Closed line"],
+  ["e2e-480-again-\($run)@example.invalid", "Closed line"],
+  ["e2e-500-\($run)@example.invalid", "Reception line"],
+  ["e2e-480-\($run)@example.invalid", "Closed line"]
+]')"
+listed=""
+for _ in $(seq 20); do
+  listed="$(api_call GET /calls | jq -c '[.[] | [.sip_call_id, .flow_name]]')"
+  if [ "$listed" = "$expected" ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ "$listed" = "$expected" ] || fail "the call log lists $listed, not $expected"
 
 step "passed"

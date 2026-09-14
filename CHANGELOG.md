@@ -159,6 +159,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   browser, mixed down to mono and sent as 16 kHz 16-bit WAV, so the server still parses nothing but
   WAV. Replace audio takes the same files. A failed upload leaves the upload dialog open with the
   reason in it, and another file can be chosen there without cancelling and starting over.
+- A call log. An organisation's Calls page lists the calls its flows took, from the call history
+  rather than the captured traffic: when each started, who called which number, the flow (under the
+  name it has now) and the version it entered, how it ended, the final response and how long it
+  lasted. A call opens on its path through the flow, block by block, with when it entered each, the
+  port it left by and why, what the flow noted along the way and how it ended, and on its legs: today
+  the caller's one inbound leg, with its SIP ladder, what the RTCP said about how it sounded and a
+  pcap, for as long as its capture is kept. `GET /api/v1/calls` lists the calls of the last `hours`
+  (1 to 744, 24 by default), newest first, at most `limit` of them (1 to 500, 100 by default); with
+  `call_id` it reads one call as before. The operator console keeps its list of all captured traffic.
 
 ### Changed
 

@@ -2579,6 +2579,124 @@ async fn a_finished_call_is_read_back_by_its_call_id() {
 }
 
 #[tokio::test]
+async fn the_call_log_lists_an_organisations_own_calls_over_a_window_of_hours() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    let created = office
+        .json("POST", "/api/v1/flows", json!({ "name": "Main line" }))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let flow_id = created.body["id"].as_str().expect("flow id").to_owned();
+    let tenant = tenant_of(&test, "office.test").await;
+    let now = jiff::Timestamp::now();
+    for (sip_call_id, minutes_ago) in [
+        ("this-morning@example.invalid", 120),
+        ("recent@example.invalid", 1),
+        ("yesterday@example.invalid", 30 * 60),
+    ] {
+        let started_at = now
+            .checked_sub(jiff::SignedDuration::from_mins(minutes_ago))
+            .expect("in range");
+        siphon_pbx_core::calls::record(
+            &test.database,
+            &siphon_pbx_core::calls::CallRecord {
+                tenant: tenant.clone(),
+                sip_call_id: sip_call_id.to_owned(),
+                dialled_number: "+15550100".to_owned(),
+                caller_number: "+15550142".to_owned(),
+                caller_name: "Test Caller".to_owned(),
+                flow_id: siphon_pbx_core::FlowId::new(flow_id.clone()),
+                flow_version: 1,
+                started_at,
+                ended_at: started_at,
+                final_code: Some(480),
+                outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+                    node: siphon_pbx_flow::ids::NodeId::from("bye"),
+                },
+                trace: Vec::new(),
+            },
+        )
+        .await
+        .expect("record");
+    }
+
+    let listed = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .expect("a list")
+            .iter()
+            .map(|call| call["sip_call_id"].as_str().expect("a Call-ID").to_owned())
+            .collect()
+    };
+    // The last day when nothing says otherwise, newest first, under the flow's name.
+    let day = office.get("/api/v1/calls").await;
+    assert_eq!(day.status, StatusCode::OK, "{}", day.body);
+    assert_eq!(
+        listed(&day.body),
+        ["recent@example.invalid", "this-morning@example.invalid"]
+    );
+    assert_eq!(day.body[0]["flow_id"], flow_id.as_str());
+    assert_eq!(day.body[0]["flow_name"], "Main line");
+    assert_eq!(day.body[0]["outcome"]["outcome"], "hung_up");
+    assert_eq!(
+        listed(&office.get("/api/v1/calls?hours=48").await.body),
+        [
+            "recent@example.invalid",
+            "this-morning@example.invalid",
+            "yesterday@example.invalid"
+        ]
+    );
+    assert_eq!(
+        listed(&office.get("/api/v1/calls?hours=48&limit=1").await.body),
+        ["recent@example.invalid"]
+    );
+
+    // A Call-ID still names one call, whenever it was.
+    let named = office
+        .get("/api/v1/calls?call_id=yesterday%40example.invalid")
+        .await;
+    assert_eq!(named.status, StatusCode::OK, "{}", named.body);
+    assert_eq!(listed(&named.body), ["yesterday@example.invalid"]);
+
+    // Another organisation lists none of them, however far back it looks, and finds none by Call-ID.
+    let theirs = other.get("/api/v1/calls?hours=744&limit=500").await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+    assert_eq!(theirs.body, json!([]));
+    assert_eq!(
+        other
+            .get("/api/v1/calls?call_id=recent%40example.invalid")
+            .await
+            .body,
+        json!([])
+    );
+
+    // A window or a page out of bounds is refused, and so is a window next to a Call-ID.
+    for query in [
+        "hours=0",
+        "hours=-1",
+        "hours=745",
+        "limit=0",
+        "limit=501",
+        "call_id=recent%40example.invalid&hours=24",
+        "call_id=recent%40example.invalid&limit=1",
+    ] {
+        let refused = office.get(&format!("/api/v1/calls?{query}")).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{query}: {}",
+            refused.body
+        );
+    }
+    assert_eq!(
+        office.get("/api/v1/calls?hours=soon").await.status,
+        StatusCode::BAD_REQUEST
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn an_organisation_lists_and_reads_only_the_captured_calls_it_claimed() {
     use siphon_pbx_core::capture;
 

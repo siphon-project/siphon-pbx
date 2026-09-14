@@ -2,6 +2,7 @@
 
 import type { Flow } from "../flow/model";
 import type {
+  CallRecord,
   CallSummary,
   CallView,
   CredentialState,
@@ -238,6 +239,11 @@ export const api = {
     remove: (id: string) => remove(`/flows/${segment(id)}`),
   },
 
+  /** The call history: each call a flow took, how it ended and the path it took, newest first. */
+  calls: {
+    list: (hours: number, limit: number) => get<CallRecord[]>(`/calls?hours=${hours}&limit=${limit}`),
+  },
+
   captures: {
     list: (hours: number, limit: number) => get<CallSummary[]>(`/captures?hours=${hours}&limit=${limit}`),
     call: (id: string) => get<CallView>(`/captures/call?id=${segment(id)}`),
@@ -248,6 +254,3 @@ export const api = {
   validate: (flow: Flow) => post<Validation>("/validate", { flow }),
   simulate: (request: SimulateRequest) => post<Simulation>("/simulate", request),
 };
-
-/** Where a calls page reads captured calls from: an organisation's own, or the operator's view of all. */
-export type CaptureSource = typeof api.captures;

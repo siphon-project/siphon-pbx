@@ -6,8 +6,8 @@ import { api } from "../api/client";
 import type { Operator } from "../api/types";
 import { Icon, type IconName, Logo } from "../components/Icon";
 import { toastError } from "../components/Toasts";
-import { Calls } from "../pages/Calls";
 import { Link, match, navigate, useLocation } from "../router";
+import { Captures } from "./Captures";
 import { OrganisationPage } from "./Organisation";
 import { Organisations } from "./Organisations";
 import { SystemPage } from "./System";
@@ -37,7 +37,7 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
   const opened = match("/organisations/:id", path);
   let page: ReactNode;
   if (opened?.id) page = <OrganisationPage id={opened.id} key={opened.id} />;
-  else if (path.startsWith("/calls")) page = <Calls source={api.operator.captures} operator />;
+  else if (path.startsWith("/calls")) page = <Captures />;
   else if (path.startsWith("/system")) page = <SystemPage />;
   else page = <Organisations />;
 

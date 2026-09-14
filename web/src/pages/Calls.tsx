@@ -1,75 +1,51 @@
-// Calls, as the capture saw them: the SIP ladder, what the RTCP said about how it sounded, and the
-// whole thing as a pcap. An organisation sees the calls its own flows took; the operator sees every
-// call, with the organisation that took it.
+// The organisation's call log: every call its flows took, newest first. A call opens on the path it
+// took through its flow, block by block, and on its legs, each with what the capture kept of it.
 
 import { useEffect, useState } from "react";
-import type { CaptureSource } from "../api/client";
-import type { CallSummary, CallView, PacketView } from "../api/types";
+import { ApiError, api } from "../api/client";
+import type { CallRecord, CallView } from "../api/types";
+import { type Leg, callLegs, callLength, callPath, outcomeSentence, outcomeView, stepLabel } from "../callLog";
+import { CallQuality, Ladder, PcapLink } from "../components/Capture";
 import { Icon } from "../components/Icon";
-import { Empty, Topbar } from "../components/Page";
+import { Empty, Topbar, WindowPicker } from "../components/Page";
 import { toastError } from "../components/Toasts";
+import { type Directory, extensionName, useDirectory } from "../directory";
+import type { Flow } from "../flow/model";
 import { ago, duration, offset } from "../format";
 
-const WINDOWS = [
-  { hours: 1, label: "Last hour" },
-  { hours: 24, label: "Last day" },
-  { hours: 24 * 7, label: "Last week" },
-];
+/** How many calls a window lists at most; the API allows up to 500. */
+const LIMIT = 200;
 
-function mosTone(mos: number): string {
-  if (mos >= 4) return "ok";
-  if (mos >= 3.4) return "warn";
-  return "crit";
-}
-
-export function Calls({ source, operator }: { source: CaptureSource; operator: boolean }) {
+export function Calls() {
   const [hours, setHours] = useState(24);
-  const [calls, setCalls] = useState<CallSummary[] | null>(null);
+  const [calls, setCalls] = useState<CallRecord[] | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
 
   useEffect(() => {
     setCalls(null);
-    source.list(hours, 200).then(setCalls, toastError);
-  }, [hours, source]);
+    api.calls.list(hours, LIMIT).then(setCalls, toastError);
+  }, [hours]);
+
+  const open = calls?.find((call) => call.id === selected);
 
   return (
     <>
       <Topbar
         title="Calls"
-        note={calls ? `${calls.length} captured` : undefined}
-        actions={
-          <div className="seg" style={{ width: 300 }}>
-            {WINDOWS.map((window) => (
-              <button key={window.hours} type="button" className={hours === window.hours ? "on" : ""} onClick={() => setHours(window.hours)}>
-                {window.label}
-              </button>
-            ))}
-          </div>
-        }
+        note={calls ? `${calls.length} ${calls.length === 1 ? "call" : "calls"}` : undefined}
+        actions={<WindowPicker hours={hours} onChange={setHours} />}
       />
       <div className="page">
         {calls === null ? (
           <div className="loading">Loading…</div>
         ) : calls.length === 0 ? (
           <div className="card">
-            {operator ? (
-              <Empty title="Nothing captured yet">
-                <span>
-                  siphon-pbx keeps every SIP message and RTCP report that siphon-sip and siphon-rtp send it over HEP, so any
-                  call can be read back afterwards. The telephony compose stack sends them already; anywhere else, point
-                  both at port 9060 of this machine.
-                </span>
-                <code className="mono hep-hint">
-                  siphon-sip: tracing.hep.endpoint
-                  <br />
-                  siphon-rtp: SIPHON_RTP_HEP_COLLECTOR
-                </code>
-              </Empty>
-            ) : (
-              <Empty title="No calls yet">
-                <span>Every call a flow of this organisation takes shows up here, with what was said on the wire.</span>
-              </Empty>
-            )}
+            <Empty title="No calls yet">
+              <span>
+                Every call a flow of this organisation takes is kept here, with the path it took through the flow and what
+                was said on the wire.
+              </span>
+            </Empty>
           </div>
         ) : (
           <div className="split">
@@ -77,43 +53,44 @@ export function Calls({ source, operator }: { source: CaptureSource; operator: b
               <table className="table">
                 <thead>
                   <tr>
-                    <th style={{ width: 120 }}>Started</th>
+                    <th style={{ width: 100 }}>Started</th>
                     <th>Call</th>
-                    {operator ? <th style={{ width: 170 }}>Organisation</th> : null}
-                    <th style={{ width: 110 }}>Packets</th>
-                    <th style={{ width: 90 }}>Length</th>
+                    <th>Flow</th>
+                    <th style={{ width: 130 }}>Outcome</th>
+                    <th style={{ width: 60 }}>Code</th>
+                    <th style={{ width: 70 }}>Length</th>
                   </tr>
                 </thead>
                 <tbody>
                   {calls.map((call) => (
                     <tr
-                      key={call.call_id}
-                      className={call.call_id === selected ? "clickable selected" : "clickable"}
-                      onClick={() => setSelected(call.call_id)}
+                      key={call.id}
+                      className={call.id === selected ? "clickable selected" : "clickable"}
+                      onClick={() => setSelected(call.id)}
                     >
                       <td className="faint">{ago(call.started_at)}</td>
                       <td>
                         <span className="stack-tight" style={{ gap: 2 }}>
-                          <span style={{ fontWeight: 500 }}>{call.first_line ?? "media only"}</span>
-                          <span className="mono faint call-id">{call.call_id}</span>
+                          <span className="mono">
+                            {call.caller_number || "unknown"} → {call.dialled_number}
+                          </span>
+                          {call.caller_name ? <span className="faint">{call.caller_name}</span> : null}
                         </span>
                       </td>
-                      {operator ? (
-                        <td>{call.claimed_by ? call.claimed_by.organisation : <span className="faint">no flow took it</span>}</td>
-                      ) : null}
-                      <td className="mono muted">
-                        {call.sip_packets} SIP
-                        {call.rtcp_packets ? ` · ${call.rtcp_packets} RTCP` : ""}
+                      <td>
+                        <FlowName call={call} />
                       </td>
-                      <td className="mono faint">
-                        {duration(Math.max(0, Date.parse(call.ended_at) - Date.parse(call.started_at)))}
+                      <td>
+                        <OutcomePill call={call} />
                       </td>
+                      <td className="mono muted">{call.final_code ?? <span className="faint">none</span>}</td>
+                      <td className="mono faint">{duration(callLength(call))}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-            {selected ? <CallDetail key={selected} callId={selected} source={source} operator={operator} /> : null}
+            {open ? <CallDetail key={open.id} call={open} /> : null}
           </div>
         )}
       </div>
@@ -121,93 +98,191 @@ export function Calls({ source, operator }: { source: CaptureSource; operator: b
   );
 }
 
-function CallDetail({ callId, source, operator }: { callId: string; source: CaptureSource; operator: boolean }) {
-  const [call, setCall] = useState<CallView | null>(null);
-  const [open, setOpen] = useState<number | null>(null);
+function OutcomePill({ call }: { call: CallRecord }) {
+  const view = outcomeView(call.outcome);
+  return <span className={`pill ${view.tone}`}>{view.label}</span>;
+}
 
-  useEffect(() => {
-    setCall(null);
-    source.call(callId).then(setCall, toastError);
-  }, [callId, source]);
+/** The flow under the name it has now, and the version the call entered. */
+function FlowName({ call }: { call: CallRecord }) {
+  return (
+    <span>
+      {call.flow_name ?? <span className="faint">a deleted flow</span>}
+      <span className="mono faint"> v{call.flow_version}</span>
+    </span>
+  );
+}
 
-  if (!call) return <div className="card panel loading">Loading…</div>;
-
+function CallDetail({ call }: { call: CallRecord }) {
+  const directory = useDirectory();
   return (
     <div className="card panel stack">
       <div className="panel-head" style={{ marginBottom: 0 }}>
         <h2 style={{ fontSize: 15 }}>This call</h2>
-        <a className="btn small" href={source.pcapUrl(callId)} download>
-          <Icon name="upload" size={13} strokeWidth={1.8} />
-          Download pcap
-        </a>
+        <OutcomePill call={call} />
       </div>
-      <span className="mono faint" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
-        {call.call_id}
-      </span>
-      {operator ? (
-        <span className="muted">
-          {call.claimed_by ? `Taken by a flow of ${call.claimed_by.organisation}.` : "No organisation's flow took this call."}
-        </span>
-      ) : null}
-
-      {call.quality ? (
-        <div className="quality">
-          <div className={`pill ${mosTone(call.quality.mos)}`} style={{ height: 26, fontSize: 13 }}>
-            MOS {call.quality.mos.toFixed(2)}
-          </div>
-          <dl className="review" style={{ gridTemplateColumns: "120px 1fr" }}>
-            <dt>Lost</dt>
-            <dd className="mono">
-              {call.quality.worst_loss_percent.toFixed(1)}% worst · {call.quality.mean_loss_percent.toFixed(1)}% average
-            </dd>
-            <dt>Jitter</dt>
-            <dd className="mono">
-              {call.quality.worst_jitter_ms.toFixed(0)} ms worst · {call.quality.mean_jitter_ms.toFixed(0)} ms average
-            </dd>
-            <dt>Round trip</dt>
-            <dd className="mono">
-              {call.quality.round_trip_ms === null ? "not reported" : `${call.quality.round_trip_ms.toFixed(0)} ms`}
-            </dd>
-            <dt>Reports</dt>
-            <dd className="mono">{call.quality.reports}</dd>
-          </dl>
-          <span className="hint">
-            What the far end heard, from its RTCP. siphon-rtp scores the leg it carries itself.
-          </span>
-        </div>
-      ) : (
-        <span className="hint">No RTCP was captured for this call, so there is nothing to say about how it sounded.</span>
-      )}
-
+      <dl className="review" style={{ gridTemplateColumns: "90px 1fr" }}>
+        <dt>From</dt>
+        <dd>
+          <span className="mono">{call.caller_number || "unknown"}</span>
+          {call.caller_name ? ` ${call.caller_name}` : ""}
+        </dd>
+        <dt>Dialled</dt>
+        <dd className="mono">{call.dialled_number}</dd>
+        <dt>Flow</dt>
+        <dd>
+          <FlowName call={call} />
+        </dd>
+        <dt>Started</dt>
+        <dd>{new Date(call.started_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}</dd>
+        <dt>Length</dt>
+        <dd className="mono">{duration(callLength(call))}</dd>
+        <dt>Final code</dt>
+        <dd className="mono">{call.final_code ?? "none sent"}</dd>
+      </dl>
+      <Path call={call} directory={directory} />
       <div className="stack-tight">
-        <span className="section-title">On the wire</span>
-        {call.packets.map((packet, index) => (
-          <Message key={index} packet={packet} open={open === index} onToggle={() => setOpen(open === index ? null : index)} />
+        <span className="section-title">Legs</span>
+        {callLegs(call).map((leg) => (
+          <LegDetail key={leg.number} leg={leg} />
         ))}
-        {call.truncated ? <span className="hint">Only the first packets are shown; the pcap has the rest.</span> : null}
       </div>
     </div>
   );
 }
 
-function Message({ packet, open, onToggle }: { packet: PacketView; open: boolean; onToggle: () => void }) {
-  const sip = packet.protocol === 1;
+/** Each block the call passed through, under the names the flow version gives them once it has loaded. */
+function Path({ call, directory }: { call: CallRecord; directory: Directory }) {
+  const flowId = call.flow_id;
+  const [flow, setFlow] = useState<Flow | null>(null);
+  const [loading, setLoading] = useState(flowId !== null);
+
+  useEffect(() => {
+    if (flowId === null) return;
+    api.flows
+      .version(flowId, call.flow_version)
+      .then(setFlow, toastError)
+      .finally(() => setLoading(false));
+  }, [flowId, call.flow_version]);
+
+  const path = callPath(call.trace, call.started_at);
+  const finished = path.finished;
+  const extension = (number: string) => {
+    const name = extensionName(directory, number);
+    return name ? `${number} ${name}` : number;
+  };
+
   return (
-    <div className={open ? "message open" : "message"}>
-      <button type="button" className="message-head" onClick={onToggle} disabled={!packet.text}>
-        <span className="mono faint message-time">{offset(packet.offset_ms)}</span>
-        <span className={`tile ${sip ? "t-start" : "t-people"}`} style={{ width: 20, height: 20, borderRadius: 6 }}>
-          <Icon name={sip ? "phone" : "pulse"} size={12} />
+    <div className="stack-tight">
+      <span className="section-title">Path</span>
+      {loading ? (
+        <span className="hint">Loading…</span>
+      ) : path.steps.length === 0 && !finished ? (
+        <span className="hint">The record of this call holds no path.</span>
+      ) : (
+        <ol className="path">
+          {path.steps.map((step, index) => {
+            const label = stepLabel(step, flow, directory);
+            return (
+              <li key={index} className="path-step">
+                <span className={`tile t-${label.family}`}>
+                  <Icon name={label.icon} size={12} />
+                </span>
+                <span className="path-lines">
+                  <span className="path-head">
+                    <span className="path-title">{label.title}</span>
+                    <span className="mono faint path-time">{offset(step.offset_ms)}</span>
+                  </span>
+                  {label.kind ? <span className="faint">{label.kind}</span> : null}
+                  {step.notes.map((note, noteIndex) => (
+                    <span key={noteIndex} className="path-note">
+                      <span className="mono faint path-time">{offset(note.offset_ms)}</span>
+                      <span>{note.text}</span>
+                    </span>
+                  ))}
+                  {step.connected ? (
+                    <span className="path-note">
+                      <span className="mono faint path-time">{offset(step.connected.offset_ms)}</span>
+                      <span>put through to {extension(step.connected.extension)}</span>
+                    </span>
+                  ) : null}
+                  {step.left ? (
+                    <span className="path-note">
+                      <span className="mono faint path-time">{offset(step.left.offset_ms)}</span>
+                      <span>
+                        left by <strong>{label.leftBy}</strong>: {step.left.reason}
+                      </span>
+                    </span>
+                  ) : null}
+                </span>
+              </li>
+            );
+          })}
+          {finished ? (
+            <li className="path-step">
+              <span className="tile t-end">
+                <Icon name="hangup" size={12} />
+              </span>
+              <span className="path-lines">
+                <span className="path-head">
+                  <span className="path-title">Ended</span>
+                  <span className="mono faint path-time">{offset(finished.offset_ms)}</span>
+                </span>
+                <span className="path-note">{outcomeSentence(finished.outcome, directory)}</span>
+              </span>
+            </li>
+          ) : null}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+type LegCapture = { state: "loading" } | { state: "captured"; view: CallView } | { state: "gone" } | { state: "failed" };
+
+/** One leg, with what the capture kept of it for as long as it is kept. */
+function LegDetail({ leg }: { leg: Leg }) {
+  const [capture, setCapture] = useState<LegCapture>({ state: "loading" });
+
+  useEffect(() => {
+    api.captures.call(leg.sip_call_id).then(
+      (view) => setCapture({ state: "captured", view }),
+      (error: unknown) => {
+        if (error instanceof ApiError && error.status === 404) {
+          setCapture({ state: "gone" });
+        } else {
+          toastError(error);
+          setCapture({ state: "failed" });
+        }
+      },
+    );
+  }, [leg.sip_call_id]);
+
+  return (
+    <div className="leg stack-tight">
+      <div className="panel-head" style={{ marginBottom: 0 }}>
+        <span style={{ fontWeight: 600 }}>
+          Leg {leg.number}, {leg.direction}
         </span>
-        <span className="message-lines">
-          <span className="message-summary">{packet.summary ?? (sip ? "SIP" : "RTCP report")}</span>
-          <span className="mono faint message-hosts">
-            {packet.source_address}:{packet.source_port} → {packet.destination_address}:{packet.destination_port}
-          </span>
+        {capture.state === "captured" ? <PcapLink href={api.captures.pcapUrl(leg.sip_call_id)} /> : null}
+      </div>
+      <span className="mono faint" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
+        {leg.sip_call_id}
+      </span>
+      {capture.state === "loading" ? <span className="hint">Loading…</span> : null}
+      {capture.state === "gone" ? (
+        <span className="hint">
+          No capture of this leg is left. Captured SIP and RTCP are kept for a limited time, or none was sent for this call;
+          the path above stays.
         </span>
-        <span className="mono faint message-bytes">{packet.bytes} B</span>
-      </button>
-      {open && packet.text ? <pre className="message-body mono">{packet.text}</pre> : null}
+      ) : null}
+      {capture.state === "failed" ? <span className="hint">The capture of this leg could not be read.</span> : null}
+      {capture.state === "captured" ? (
+        <>
+          <CallQuality quality={capture.view.quality} />
+          <Ladder packets={capture.view.packets} truncated={capture.view.truncated} />
+        </>
+      ) : null}
     </div>
   );
 }

@@ -330,6 +330,28 @@ export type Step =
 
 export type TraceEntry = { offset_ms: number; at: string; node?: string } & Step;
 
+/** One line of a finished call's path, as the live call wrote it. */
+export type RecordedTraceEntry = { at: string; node?: string } & Step;
+
+/** A call from the call history. */
+export interface CallRecord {
+  id: string;
+  sip_call_id: string;
+  dialled_number: string;
+  caller_number: string;
+  caller_name: string;
+  /** The flow the call entered, while that flow still exists, and the name it has now. */
+  flow_id: string | null;
+  flow_name: string | null;
+  flow_version: number;
+  started_at: string;
+  ended_at: string;
+  /** The final response siphon-pbx sent; null when the caller hung up before one was due. */
+  final_code: number | null;
+  outcome: Outcome;
+  trace: RecordedTraceEntry[];
+}
+
 export interface TimedCommand {
   offset_ms: number;
   command: string;

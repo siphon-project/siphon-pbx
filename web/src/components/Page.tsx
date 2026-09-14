@@ -14,6 +14,25 @@ export function Topbar({ title, note, actions }: { title: string; note?: ReactNo
   );
 }
 
+const WINDOWS = [
+  { hours: 1, label: "Last hour" },
+  { hours: 24, label: "Last day" },
+  { hours: 24 * 7, label: "Last week" },
+];
+
+/** How far back a list of calls looks. */
+export function WindowPicker({ hours, onChange }: { hours: number; onChange: (hours: number) => void }) {
+  return (
+    <div className="seg" style={{ width: 300 }}>
+      {WINDOWS.map((window) => (
+        <button key={window.hours} type="button" className={hours === window.hours ? "on" : ""} onClick={() => onChange(window.hours)}>
+          {window.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function Empty({ title, children }: { title: string; children?: ReactNode }) {
   return (
     <div className="empty">

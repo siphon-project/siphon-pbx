@@ -1,0 +1,227 @@
+import { describe, expect, it } from "vitest";
+import type { CallRecord, RecordedTraceEntry } from "./api/types";
+import { callLegs, callLength, callPath, outcomeSentence, outcomeView, stepLabel } from "./callLog";
+import type { Directory } from "./directory";
+import type { Flow } from "./flow/model";
+
+const directory: Directory = {
+  loaded: true,
+  extensions: [{ number: "201", name: "Alex Morgan" }],
+  prompts: [
+    { id: "welcome", name: "Welcome", duration_ms: 4800, sample_rate: 8000, channels: 1, size_bytes: 38_444, created_at: "2026-09-01T09:00:00Z" },
+  ],
+  mailboxes: [{ id: "office", name: "Office", greeting: null, max_message_secs: null }],
+  schedules: [],
+  toggles: [],
+  queues: [],
+};
+
+const started = "2026-09-16T15:28:00Z";
+
+// A call through a menu: a wrong key, then 1, then answered at the desk.
+const answered: RecordedTraceEntry[] = [
+  { at: "2026-09-16T15:28:00Z", node: "inbound", step: "entered", block: "inbound" },
+  { at: "2026-09-16T15:28:00Z", node: "inbound", step: "left", port: "next", reason: "call to +15550100 from +15550142" },
+  { at: "2026-09-16T15:28:00Z", node: "menu", step: "entered", block: "ivr_menu" },
+  { at: "2026-09-16T15:28:06.5Z", node: "menu", step: "note", text: "pressed 7, no such option; attempt 1 of 3" },
+  { at: "2026-09-16T15:28:09.250123456Z", node: "menu", step: "left", port: "option_1", reason: "pressed 1" },
+  { at: "2026-09-16T15:28:09.250123456Z", node: "desk", step: "entered", block: "ring_extension" },
+  { at: "2026-09-16T15:28:13.8Z", node: "desk", step: "connected", extension: "201" },
+  { at: "2026-09-16T15:30:01Z", step: "finished", outcome: { outcome: "answered", by: "201" } },
+];
+
+const flow: Flow = {
+  name: "Main line",
+  nodes: [
+    { id: "inbound", position: { x: 0, y: 0 }, block: { type: "inbound", numbers: ["+15550100"] } },
+    {
+      id: "menu",
+      position: { x: 200, y: 0 },
+      label: "Main menu",
+      block: {
+        type: "ivr_menu",
+        prompt: "welcome",
+        attempts: 3,
+        response_timeout_ms: 5000,
+        digit_timeout_ms: 3000,
+        invalid_prompt: null,
+        options: [{ port: "option_1", digits: "1" }],
+      },
+    },
+    { id: "desk", position: { x: 400, y: 0 }, block: { type: "ring_extension", extension: "201", timeout_secs: 20 } },
+  ],
+  edges: [
+    { from: "inbound", port: "next", to: "menu" },
+    { from: "menu", port: "option_1", to: "desk" },
+  ],
+};
+
+function record(overrides: Partial<CallRecord> = {}): CallRecord {
+  return {
+    id: "0b8f6c1e-2f55-4c43-9f0e-8d6c4f7b2a10",
+    sip_call_id: "3c26700a1e91@192.0.2.10",
+    dialled_number: "+15550100",
+    caller_number: "+15550142",
+    caller_name: "Test Caller",
+    flow_id: "5d0b7a4e-1c2f-4f7a-9d3b-6e8a2c1f0b94",
+    flow_name: "Main line",
+    flow_version: 3,
+    started_at: started,
+    ended_at: "2026-09-16T15:30:01Z",
+    final_code: null,
+    outcome: { outcome: "answered", by: "201" },
+    trace: answered,
+    ...overrides,
+  };
+}
+
+describe("the call log", () => {
+  it("names each outcome with the tone its pill takes", () => {
+    expect(outcomeView({ outcome: "answered", by: "201" })).toEqual({ label: "answered", tone: "ok" });
+    expect(outcomeView({ outcome: "voicemail_left", mailbox: "office", duration_ms: 4800 })).toEqual({
+      label: "voicemail left",
+      tone: "live",
+    });
+    expect(outcomeView({ outcome: "hung_up", node: "bye" })).toEqual({ label: "hung up", tone: "idle" });
+    expect(outcomeView({ outcome: "caller_hung_up", node: "menu" })).toEqual({ label: "caller hung up", tone: "warn" });
+    expect(outcomeView({ outcome: "flow_error", node: "desk", message: "no phone" })).toEqual({ label: "flow error", tone: "crit" });
+  });
+
+  it("keeps an outcome it does not know readable instead of failing", () => {
+    const later = { outcome: "transferred" } as unknown as CallRecord["outcome"];
+    expect(outcomeView(later)).toEqual({ label: "transferred", tone: "idle" });
+    expect(outcomeSentence(later, directory)).toBe("The call ended: transferred.");
+  });
+
+  it("says how a call ended with the names the directory has", () => {
+    expect(outcomeSentence({ outcome: "answered", by: "201" }, directory)).toBe("Answered by 201 Alex Morgan.");
+    expect(outcomeSentence({ outcome: "answered", by: "299" }, directory)).toBe("Answered by 299.");
+    expect(outcomeSentence({ outcome: "voicemail_left", mailbox: "office", duration_ms: 4800 }, directory)).toBe(
+      "Left a 4.8 s message in Office.",
+    );
+    expect(outcomeSentence({ outcome: "hung_up", node: "bye" }, directory)).toBe("The flow hung up.");
+    expect(outcomeSentence({ outcome: "caller_hung_up" }, directory)).toBe("The caller hung up before the flow finished.");
+    expect(outcomeSentence({ outcome: "flow_error", message: "output busy is not connected" }, directory)).toBe(
+      "The flow could not continue: output busy is not connected.",
+    );
+  });
+
+  it("turns a trace into the blocks the call passed through, with offsets, ports, reasons and notes", () => {
+    expect(callPath(answered, started)).toEqual({
+      steps: [
+        {
+          node: "inbound",
+          block: "inbound",
+          offset_ms: 0,
+          left: { port: "next", reason: "call to +15550100 from +15550142", offset_ms: 0 },
+          connected: null,
+          notes: [],
+        },
+        {
+          node: "menu",
+          block: "ivr_menu",
+          offset_ms: 0,
+          left: { port: "option_1", reason: "pressed 1", offset_ms: 9250 },
+          connected: null,
+          notes: [{ text: "pressed 7, no such option; attempt 1 of 3", offset_ms: 6500 }],
+        },
+        {
+          node: "desk",
+          block: "ring_extension",
+          offset_ms: 9250,
+          left: null,
+          connected: { extension: "201", offset_ms: 13_800 },
+          notes: [],
+        },
+      ],
+      finished: { outcome: { outcome: "answered", by: "201" }, offset_ms: 121_000 },
+    });
+  });
+
+  it("lists a block once for every time the call entered it, and ends where the flow failed", () => {
+    const failed: RecordedTraceEntry[] = [
+      { at: started, node: "menu", step: "entered", block: "ivr_menu" },
+      { at: "2026-09-16T15:28:05Z", node: "menu", step: "left", port: "no_input", reason: "no key pressed after 3 attempts" },
+      { at: "2026-09-16T15:28:05Z", node: "menu", step: "entered", block: "ivr_menu" },
+      {
+        at: "2026-09-16T15:28:05.25Z",
+        node: "menu",
+        step: "finished",
+        outcome: { outcome: "flow_error", node: "menu", message: "output no_input is not connected" },
+      },
+    ];
+    const path = callPath(failed, started);
+    expect(path.steps.map((step) => [step.node, step.offset_ms, step.left?.port ?? null])).toEqual([
+      ["menu", 0, "no_input"],
+      ["menu", 5000, null],
+    ]);
+    expect(path.finished?.offset_ms).toBe(5250);
+  });
+
+  it("keeps a note that names no block with the block the call was last in", () => {
+    const path = callPath(
+      [
+        { at: started, node: "desk", step: "entered", block: "ring_extension" },
+        { at: "2026-09-16T15:28:04Z", node: "desk", step: "connected", extension: "201" },
+        { at: "2026-09-16T15:28:30Z", step: "note", text: "this step could not be carried out: hold is not available" },
+      ],
+      started,
+    );
+    expect(path.steps).toHaveLength(1);
+    expect(path.steps[0]?.notes).toEqual([{ text: "this step could not be carried out: hold is not available", offset_ms: 30_000 }]);
+    expect(path.finished).toBeNull();
+  });
+
+  it("starts a step for a block it saw leave without entering, and never reads a time before the call as negative", () => {
+    const path = callPath([{ at: "2026-09-16T15:27:59.9Z", node: "hours", step: "left", port: "outside", reason: "closed" }], started);
+    expect(path.steps).toEqual([
+      { node: "hours", block: null, offset_ms: 0, left: { port: "outside", reason: "closed", offset_ms: 0 }, connected: null, notes: [] },
+    ]);
+  });
+
+  it("names a step from the flow version when it is known, and by its node id when it is not", () => {
+    const [inbound, menu, desk] = callPath(answered, started).steps;
+    expect(inbound && stepLabel(inbound, flow, directory)).toEqual({
+      title: "+15550100",
+      kind: "Inbound number",
+      family: "start",
+      icon: "inbound",
+      leftBy: "next",
+    });
+    expect(menu && stepLabel(menu, flow, directory)).toEqual({
+      title: "Main menu",
+      kind: "IVR menu",
+      family: "prompt",
+      icon: "keypad",
+      leftBy: "1 · option 1",
+    });
+    expect(desk && stepLabel(desk, flow, directory)).toEqual({
+      title: "201 Alex Morgan",
+      kind: "Ring extension",
+      family: "people",
+      icon: "phone",
+      leftBy: null,
+    });
+    // The flow was deleted: the node id, and the kind the trace wrote down.
+    expect(menu && stepLabel(menu, null, directory)).toEqual({
+      title: "menu",
+      kind: "IVR menu",
+      family: "prompt",
+      icon: "keypad",
+      leftBy: "option 1",
+    });
+    // A block the version no longer has, of a kind this UI does not know.
+    expect(
+      stepLabel({ node: "gone", block: "teleport", offset_ms: 0, left: null, connected: null, notes: [] }, flow, directory),
+    ).toEqual({ title: "gone", kind: "teleport", family: "end", icon: "flows", leftBy: null });
+  });
+
+  it("has one leg per call, the caller's, named by its SIP Call-ID", () => {
+    expect(callLegs(record())).toEqual([{ number: 1, direction: "inbound", sip_call_id: "3c26700a1e91@192.0.2.10" }]);
+  });
+
+  it("measures a call from start to end", () => {
+    expect(callLength(record())).toBe(121_000);
+    expect(callLength(record({ ended_at: "2026-09-16T15:27:00Z" }))).toBe(0);
+  });
+});

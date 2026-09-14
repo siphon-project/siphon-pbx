@@ -274,7 +274,7 @@ pub fn router(state: AppState) -> Router {
             "/flows/{id}/versions/{version}/live",
             post(routes::flows::make_live),
         )
-        .route("/calls", get(routes::calls::by_call_id))
+        .route("/calls", get(routes::calls::list))
         .route("/captures", get(routes::captures::list))
         .route("/captures/call", get(routes::captures::call))
         .route("/captures/call.pcap", get(routes::captures::pcap))

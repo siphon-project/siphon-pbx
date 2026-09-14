@@ -5,6 +5,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
 import type { Phone, PhoneState, Simulation, TraceEntry } from "../api/types";
+import { outcomeView } from "../callLog";
 import { Icon } from "../components/Icon";
 import { toastError } from "../components/Toasts";
 import type { Directory } from "../directory";
@@ -263,29 +264,24 @@ export function SimulationPanel({
 function Outcome({ simulation }: { simulation: Simulation }) {
   const outcome = simulation.outcome;
   let text: string;
-  let tone = "ok";
   switch (outcome.outcome) {
     case "answered":
       text = `Answered by ${outcome.by} at ${offset(simulation.duration_ms)}`;
       break;
     case "voicemail_left":
       text = `Message left, ${duration(outcome.duration_ms)}`;
-      tone = "live";
       break;
     case "hung_up":
       text = `Flow hung up at ${offset(simulation.duration_ms)}`;
-      tone = "idle";
       break;
     case "caller_hung_up":
       text = `Caller hung up at ${offset(simulation.duration_ms)}`;
-      tone = "warn";
       break;
     case "flow_error":
       text = outcome.message;
-      tone = "crit";
       break;
   }
-  return <span className={`pill ${tone}`}>{text}</span>;
+  return <span className={`pill ${outcomeView(outcome).tone}`}>{text}</span>;
 }
 
 interface StepView {

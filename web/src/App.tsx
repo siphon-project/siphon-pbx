@@ -222,7 +222,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   ];
 
   let page: ReactNode;
-  if (path.startsWith("/calls")) page = <Calls source={api.captures} operator={false} />;
+  if (path.startsWith("/calls")) page = <Calls />;
   else if (path.startsWith("/flows")) page = <Flows />;
   else if (path.startsWith("/schedules")) page = <Schedules />;
   else if (path.startsWith("/overrides")) page = <Toggles />;

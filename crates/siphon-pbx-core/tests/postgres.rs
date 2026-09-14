@@ -1947,6 +1947,159 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
     test.finish().await.expect("cleanup");
 }
 
+#[tokio::test]
+async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_flows_current_name() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let flow = flows::create(database, by, &tenant, "Main line")
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    let issuer = the_operator(&test).await;
+    let other = tenants::create(database, &issuer, &amsterdam("Other Office"))
+        .await
+        .expect("organisation");
+    let other_flow = flows::create(database, Actor::Operator(&issuer), &other, "Other line")
+        .await
+        .expect("flow")
+        .summary
+        .id;
+
+    let at = |text: &str| -> jiff::Timestamp { text.parse().expect("timestamp") };
+    let call = |tenant: &TenantId, flow_id: &FlowId, sip_call_id: &str, started_at: &str| {
+        let started_at = at(started_at);
+        CallRecord {
+            tenant: tenant.clone(),
+            sip_call_id: sip_call_id.to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            flow_id: flow_id.clone(),
+            flow_version: 1,
+            started_at,
+            ended_at: started_at,
+            final_code: Some(480),
+            outcome: Outcome::HungUp {
+                node: NodeId::from("bye"),
+            },
+            trace: Vec::new(),
+        }
+    };
+    // Written out of order, so the order read back is the list's own.
+    for record in [
+        call(
+            &tenant,
+            &flow,
+            "noon@example.invalid",
+            "2026-09-16T12:00:00Z",
+        ),
+        call(
+            &tenant,
+            &flow,
+            "morning@example.invalid",
+            "2026-09-16T09:00:00Z",
+        ),
+        call(
+            &other,
+            &other_flow,
+            "other@example.invalid",
+            "2026-09-16T14:00:00Z",
+        ),
+        call(
+            &tenant,
+            &flow,
+            "afternoon@example.invalid",
+            "2026-09-16T15:28:00Z",
+        ),
+    ] {
+        calls::record(database, &record).await.expect("record");
+    }
+
+    let listed = |found: &[calls::Call]| -> Vec<String> {
+        found.iter().map(|call| call.sip_call_id.clone()).collect()
+    };
+    let early = at("2026-09-16T08:00:00Z");
+    let all = calls::list(database, &tenant, early, 10)
+        .await
+        .expect("list");
+    assert_eq!(
+        listed(&all),
+        [
+            "afternoon@example.invalid",
+            "noon@example.invalid",
+            "morning@example.invalid"
+        ]
+    );
+    assert!(all.iter().all(|call| call.flow_id.as_ref() == Some(&flow)
+        && call.flow_name.as_deref() == Some("Main line")));
+    let by_call_id = calls::by_sip_call_id(database, &tenant, "noon@example.invalid")
+        .await
+        .expect("read");
+    assert_eq!(by_call_id[0].flow_name.as_deref(), Some("Main line"));
+
+    // Only calls that started at or after `since`, and no more than the limit, newest kept.
+    assert_eq!(
+        listed(
+            &calls::list(database, &tenant, at("2026-09-16T12:00:00Z"), 10)
+                .await
+                .expect("list")
+        ),
+        ["afternoon@example.invalid", "noon@example.invalid"]
+    );
+    assert_eq!(
+        listed(
+            &calls::list(database, &tenant, early, 1)
+                .await
+                .expect("list")
+        ),
+        ["afternoon@example.invalid"]
+    );
+    // Each organisation lists its own calls only.
+    assert_eq!(
+        listed(
+            &calls::list(database, &other, early, 10)
+                .await
+                .expect("list")
+        ),
+        ["other@example.invalid"]
+    );
+
+    // The name is the flow's name now, not the one it had when the call came in.
+    flows::save_draft(
+        database,
+        &tenant,
+        &flow,
+        1,
+        &ring_flow("Front desk", "+15550100", "201"),
+    )
+    .await
+    .expect("rename");
+    assert!(
+        calls::list(database, &tenant, early, 10)
+            .await
+            .expect("list")
+            .iter()
+            .all(|call| call.flow_name.as_deref() == Some("Front desk"))
+    );
+
+    // A deleted flow names nothing, and its calls stay listed.
+    flows::delete(database, by, &tenant, &flow)
+        .await
+        .expect("delete");
+    let kept = calls::list(database, &tenant, early, 10)
+        .await
+        .expect("list");
+    assert_eq!(kept.len(), 3);
+    assert!(
+        kept.iter()
+            .all(|call| call.flow_id.is_none() && call.flow_name.is_none())
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// Whether a statement was refused because a row it names belongs to another organisation.
 fn refused_as_foreign(result: Result<u64, tokio_postgres::Error>) -> bool {
     result.err().and_then(|error| error.code().cloned()) == Some(SqlState::FOREIGN_KEY_VIOLATION)
