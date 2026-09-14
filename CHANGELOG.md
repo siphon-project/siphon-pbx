@@ -84,3 +84,6 @@ All notable changes to siphon-pbx are documented here. The format follows
 - The operator reads every captured call, including traffic no organisation's flow took, with the
   organisation that claimed each (`/api/v1/operator/captures`, a call's packets and its pcap), and
   sees the running instances and the state of live calls (`/api/v1/operator/system`).
+- The operator console has the Calls page too, with the organisation that took each call, and a
+  System page with the running instances; an organisation's `/api/v1/system` and its Settings page no
+  longer show them, only the release and whether calls go live.

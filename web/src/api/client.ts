@@ -17,6 +17,7 @@ import type {
   OperatorMe,
   Organisation,
   OrganisationRecord,
+  OrganisationSystem,
   OverrideReset,
   Prompt,
   PublishOutcome,
@@ -130,10 +131,17 @@ export const api = {
     get: () => get<Organisation>("/organisation"),
     update: (organisation: Organisation) => put<Organisation>("/organisation", organisation),
   },
-  system: () => get<SystemInfo>("/system"),
+  system: () => get<OrganisationSystem>("/system"),
 
   /** The operator address only. */
   operator: {
+    system: () => get<SystemInfo>("/operator/system"),
+    /** Every call, traffic no organisation's flow took included; the same shape as `captures`. */
+    captures: {
+      list: (hours: number, limit: number) => get<CallSummary[]>(`/operator/captures?hours=${hours}&limit=${limit}`),
+      call: (id: string) => get<CallView>(`/operator/captures/call?id=${segment(id)}`),
+      pcapUrl: (id: string) => `/api/v1/operator/captures/call.pcap?id=${segment(id)}`,
+    },
     setup: (code: string, operator: { name: string; email: string; password: string }) =>
       post<OperatorMe>("/operator/setup", { code, operator }),
     me: () => get<OperatorMe>("/operator/session"),
@@ -226,3 +234,6 @@ export const api = {
   validate: (flow: Flow) => post<Validation>("/validate", { flow }),
   simulate: (request: SimulateRequest) => post<Simulation>("/simulate", request),
 };
+
+/** Where a calls page reads captured calls from: an organisation's own, or the operator's view of all. */
+export type CaptureSource = typeof api.captures;

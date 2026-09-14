@@ -1,22 +1,29 @@
-// The operator console, at the operator address: the organisations on this siphon-pbx.
+// The operator console, at the operator address: the organisations on this siphon-pbx, every call
+// captured, and the system itself.
 
-import { useEffect } from "react";
+import { type ReactNode, useEffect } from "react";
 import { api } from "../api/client";
 import type { Operator } from "../api/types";
-import { Icon, Logo } from "../components/Icon";
+import { Icon, type IconName, Logo } from "../components/Icon";
 import { toastError } from "../components/Toasts";
+import { Calls } from "../pages/Calls";
 import { Link, match, navigate, useLocation } from "../router";
 import { OrganisationPage } from "./Organisation";
 import { Organisations } from "./Organisations";
+import { SystemPage } from "./System";
+
+const SECTIONS: { to: string; label: string; icon: IconName }[] = [
+  { to: "/organisations", label: "Organisations", icon: "people" },
+  { to: "/calls", label: "Calls", icon: "pulse" },
+  { to: "/system", label: "System", icon: "server" },
+];
 
 export function Console({ operator, release, onSignedOut }: { operator: Operator; release: string; onSignedOut: () => void }) {
   const { path } = useLocation();
 
   useEffect(() => {
-    if (!path.startsWith("/organisations")) navigate("/organisations", { replace: true });
+    if (!SECTIONS.some((section) => path.startsWith(section.to))) navigate("/organisations", { replace: true });
   }, [path]);
-
-  const opened = match("/organisations/:id", path);
 
   const signOut = async () => {
     try {
@@ -26,6 +33,13 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
     }
     onSignedOut();
   };
+
+  const opened = match("/organisations/:id", path);
+  let page: ReactNode;
+  if (opened?.id) page = <OrganisationPage id={opened.id} key={opened.id} />;
+  else if (path.startsWith("/calls")) page = <Calls source={api.operator.captures} operator />;
+  else if (path.startsWith("/system")) page = <SystemPage />;
+  else page = <Organisations />;
 
   return (
     <div className="shell">
@@ -39,10 +53,12 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
         </div>
         <nav className="nav" aria-label="Main">
           <div className="nav-label">System</div>
-          <Link to="/organisations" className={path.startsWith("/organisations") ? "nav-item on" : "nav-item"}>
-            <Icon name="people" size={17} strokeWidth={1.5} />
-            Organisations
-          </Link>
+          {SECTIONS.map((section) => (
+            <Link key={section.to} to={section.to} className={path.startsWith(section.to) ? "nav-item on" : "nav-item"}>
+              <Icon name={section.icon} size={17} strokeWidth={1.5} />
+              {section.label}
+            </Link>
+          ))}
         </nav>
         <div className="sidebar-foot">
           <span className="row" style={{ justifyContent: "space-between" }}>
@@ -56,7 +72,7 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
           <span>siphon-pbx {release}</span>
         </div>
       </aside>
-      <div className="content">{opened?.id ? <OrganisationPage id={opened.id} key={opened.id} /> : <Organisations />}</div>
+      <div className="content">{page}</div>
     </div>
   );
 }

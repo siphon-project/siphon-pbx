@@ -214,31 +214,42 @@ pub struct LiveCallsStatus {
     connected: bool,
 }
 
-/// This build, every running instance, and the state of live calls.
+/// What an organisation is told about the system it runs on: this build, and whether it takes live
+/// calls. The schema and the running instances are the operator's.
+#[derive(Serialize)]
+pub struct OrganisationSystem {
+    release: &'static str,
+    live_calls: LiveCallsStatus,
+}
+
+/// This build and the state of live calls.
 pub async fn system(
     State(state): State<AppState>,
     CurrentUser(_): CurrentUser,
-) -> ApiResult<Json<System>> {
-    Ok(Json(running(&state).await?))
+) -> ApiResult<Json<OrganisationSystem>> {
+    Ok(Json(OrganisationSystem {
+        release: state.release,
+        live_calls: live_calls(&state),
+    }))
 }
 
-/// The same, for the operator.
+/// This build, every running instance, and the state of live calls, for the operator.
 pub async fn operator_system(
     State(state): State<AppState>,
     CurrentOperator(_): CurrentOperator,
 ) -> ApiResult<Json<System>> {
-    Ok(Json(running(&state).await?))
-}
-
-async fn running(state: &AppState) -> ApiResult<System> {
-    let live = state.live_calls.snapshot();
-    Ok(System {
+    Ok(Json(System {
         release: state.release,
         schema_version: latest_version(),
         instances: instances::running(&state.database).await?,
-        live_calls: LiveCallsStatus {
-            configured: live.configured,
-            connected: live.connected,
-        },
-    })
+        live_calls: live_calls(&state),
+    }))
+}
+
+fn live_calls(state: &AppState) -> LiveCallsStatus {
+    let live = state.live_calls.snapshot();
+    LiveCallsStatus {
+        configured: live.configured,
+        connected: live.connected,
+    }
 }

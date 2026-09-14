@@ -2,12 +2,12 @@
 
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { SystemInfo } from "../api/types";
+import type { LiveCalls } from "../api/types";
 
 const REFRESH_MS = 30_000;
 
 export function LiveStatus() {
-  const [live, setLive] = useState<SystemInfo["live_calls"] | null>(null);
+  const [live, setLive] = useState<LiveCalls | null>(null);
 
   useEffect(() => {
     let active = true;

@@ -71,12 +71,24 @@ export interface Instance {
   last_seen: string;
 }
 
+/** Whether the process that answered takes live calls, and whether siphon-sip's control plane answered it. */
+export interface LiveCalls {
+  configured: boolean;
+  connected: boolean;
+}
+
+/** What an organisation is told about the system: the release, and whether calls go live. */
+export interface OrganisationSystem {
+  release: string;
+  live_calls: LiveCalls;
+}
+
+/** What the operator is told: every running instance too. */
 export interface SystemInfo {
   release: string;
   schema_version: number;
   instances: Instance[];
-  /** Whether the process that answered takes live calls, and whether siphon-sip's control plane answered it. */
-  live_calls: { configured: boolean; connected: boolean };
+  live_calls: LiveCalls;
 }
 
 export interface Extension {
@@ -315,7 +327,15 @@ export interface Quality {
   mos: number;
 }
 
+/** The organisation whose flow took a call, and so claimed its captured traffic. */
+export interface ClaimedBy {
+  organisation_id: string;
+  organisation: string;
+}
+
 export interface CallSummary {
+  /** Null for traffic no organisation's flow took. */
+  claimed_by: ClaimedBy | null;
   call_id: string;
   started_at: string;
   ended_at: string;
@@ -344,6 +364,7 @@ export interface PacketView {
 }
 
 export interface CallView {
+  claimed_by: ClaimedBy | null;
   call_id: string;
   started_at: string;
   packets: PacketView[];

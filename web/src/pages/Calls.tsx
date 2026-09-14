@@ -1,8 +1,9 @@
 // Calls, as the capture saw them: the SIP ladder, what the RTCP said about how it sounded, and the
-// whole thing as a pcap.
+// whole thing as a pcap. An organisation sees the calls its own flows took; the operator sees every
+// call, with the organisation that took it.
 
 import { useEffect, useState } from "react";
-import { api } from "../api/client";
+import type { CaptureSource } from "../api/client";
 import type { CallSummary, CallView, PacketView } from "../api/types";
 import { Icon } from "../components/Icon";
 import { Empty, Topbar } from "../components/Page";
@@ -21,15 +22,15 @@ function mosTone(mos: number): string {
   return "crit";
 }
 
-export function Calls() {
+export function Calls({ source, operator }: { source: CaptureSource; operator: boolean }) {
   const [hours, setHours] = useState(24);
   const [calls, setCalls] = useState<CallSummary[] | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
 
   useEffect(() => {
     setCalls(null);
-    api.captures.list(hours, 200).then(setCalls, toastError);
-  }, [hours]);
+    source.list(hours, 200).then(setCalls, toastError);
+  }, [hours, source]);
 
   return (
     <>
@@ -51,18 +52,24 @@ export function Calls() {
           <div className="loading">Loading…</div>
         ) : calls.length === 0 ? (
           <div className="card">
-            <Empty title="Nothing captured yet">
-              <span>
-                siphon-pbx collects every SIP message and RTCP report that siphon-sip and siphon-rtp send it over HEP,
-                continuously, so any call can be read back afterwards. Point them at this machine on port 9060 and calls
-                appear here.
-              </span>
-              <code className="mono hep-hint">
-                siphon-sip: capture.hep.address: "siphon-pbx:9060"
-                <br />
-                siphon-rtp: --hep-addr siphon-pbx:9060
-              </code>
-            </Empty>
+            {operator ? (
+              <Empty title="Nothing captured yet">
+                <span>
+                  siphon-pbx keeps every SIP message and RTCP report that siphon-sip and siphon-rtp send it over HEP, so any
+                  call can be read back afterwards. The telephony compose stack sends them already; anywhere else, point
+                  both at port 9060 of this machine.
+                </span>
+                <code className="mono hep-hint">
+                  siphon-sip: tracing.hep.endpoint
+                  <br />
+                  siphon-rtp: SIPHON_RTP_HEP_COLLECTOR
+                </code>
+              </Empty>
+            ) : (
+              <Empty title="No calls yet">
+                <span>Every call a flow of this organisation takes shows up here, with what was said on the wire.</span>
+              </Empty>
+            )}
           </div>
         ) : (
           <div className="split">
@@ -72,6 +79,7 @@ export function Calls() {
                   <tr>
                     <th style={{ width: 120 }}>Started</th>
                     <th>Call</th>
+                    {operator ? <th style={{ width: 170 }}>Organisation</th> : null}
                     <th style={{ width: 110 }}>Packets</th>
                     <th style={{ width: 90 }}>Length</th>
                   </tr>
@@ -90,6 +98,9 @@ export function Calls() {
                           <span className="mono faint call-id">{call.call_id}</span>
                         </span>
                       </td>
+                      {operator ? (
+                        <td>{call.claimed_by ? call.claimed_by.organisation : <span className="faint">no flow took it</span>}</td>
+                      ) : null}
                       <td className="mono muted">
                         {call.sip_packets} SIP
                         {call.rtcp_packets ? ` · ${call.rtcp_packets} RTCP` : ""}
@@ -102,7 +113,7 @@ export function Calls() {
                 </tbody>
               </table>
             </div>
-            {selected ? <CallDetail key={selected} callId={selected} /> : null}
+            {selected ? <CallDetail key={selected} callId={selected} source={source} operator={operator} /> : null}
           </div>
         )}
       </div>
@@ -110,14 +121,14 @@ export function Calls() {
   );
 }
 
-function CallDetail({ callId }: { callId: string }) {
+function CallDetail({ callId, source, operator }: { callId: string; source: CaptureSource; operator: boolean }) {
   const [call, setCall] = useState<CallView | null>(null);
   const [open, setOpen] = useState<number | null>(null);
 
   useEffect(() => {
     setCall(null);
-    api.captures.call(callId).then(setCall, toastError);
-  }, [callId]);
+    source.call(callId).then(setCall, toastError);
+  }, [callId, source]);
 
   if (!call) return <div className="card panel loading">Loading…</div>;
 
@@ -125,7 +136,7 @@ function CallDetail({ callId }: { callId: string }) {
     <div className="card panel stack">
       <div className="panel-head" style={{ marginBottom: 0 }}>
         <h2 style={{ fontSize: 15 }}>This call</h2>
-        <a className="btn small" href={api.captures.pcapUrl(callId)} download>
+        <a className="btn small" href={source.pcapUrl(callId)} download>
           <Icon name="upload" size={13} strokeWidth={1.8} />
           Download pcap
         </a>
@@ -133,6 +144,11 @@ function CallDetail({ callId }: { callId: string }) {
       <span className="mono faint" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
         {call.call_id}
       </span>
+      {operator ? (
+        <span className="muted">
+          {call.claimed_by ? `Taken by a flow of ${call.claimed_by.organisation}.` : "No organisation's flow took this call."}
+        </span>
+      ) : null}
 
       {call.quality ? (
         <div className="quality">

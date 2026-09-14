@@ -1,17 +1,17 @@
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Me, Organisation, SystemInfo } from "../api/types";
+import type { Me, Organisation, OrganisationSystem } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
-import { ago, avatarTint, initials } from "../format";
+import { avatarTint, initials } from "../format";
 import { timeZones } from "../timezones";
 
 export function Settings({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
   const [organisation, setOrganisation] = useState<Organisation>(me.organisation);
   const [saved, setSaved] = useState<Organisation>(me.organisation);
-  const [system, setSystem] = useState<SystemInfo | null>(null);
+  const [system, setSystem] = useState<OrganisationSystem | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -45,7 +45,7 @@ export function Settings({ me, onSignedOut }: { me: Me; onSignedOut: () => void 
 
   return (
     <>
-      <Topbar title="Settings" />
+      <Topbar title="Settings" note={system ? `siphon-pbx ${system.release}` : undefined} />
       <div className="page">
         <div className="split">
           <div className="stack">
@@ -110,43 +110,6 @@ export function Settings({ me, onSignedOut }: { me: Me; onSignedOut: () => void 
                   Sign out
                 </button>
               </div>
-            </div>
-
-            <div className="card panel stack">
-              <div className="panel-head">
-                <h2>System</h2>
-              </div>
-              {system ? (
-                <>
-                  <dl className="review">
-                    <dt>Release</dt>
-                    <dd className="mono">{system.release}</dd>
-                    <dt>Schema</dt>
-                    <dd className="mono">{system.schema_version}</dd>
-                  </dl>
-                  <span className="section-title">Running instances</span>
-                  <div className="stack-tight">
-                    {system.instances.map((instance) => (
-                      <div key={instance.id} className="list-row">
-                        <Icon name="server" size={15} />
-                        <span className="mono">{instance.release}</span>
-                        <span className="faint">schema {instance.schema_version}</span>
-                        <span className="faint" style={{ marginLeft: "auto" }}>
-                          started {ago(instance.started_at)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                  {system.instances.length > 1 ? (
-                    <div className="notice info">
-                      <Icon name="server" />
-                      <span>More than one instance is running: an upgrade is in progress, or the PBX is running on several machines.</span>
-                    </div>
-                  ) : null}
-                </>
-              ) : (
-                <span className="faint">Loading…</span>
-              )}
             </div>
           </div>
         </div>

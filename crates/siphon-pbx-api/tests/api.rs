@@ -664,8 +664,16 @@ async fn an_organisation_is_onboarded_on_its_own_hostname_through_an_invite() {
         office.get("/api/v1/session").await.body["user"]["name"],
         "Alex Morgan"
     );
+    // An organisation is told the release and whether calls go live; the schema and the running
+    // instances are the operator's to see.
+    let system = office.get("/api/v1/system").await;
+    assert_eq!(system.status, StatusCode::OK, "{}", system.body);
     assert_eq!(
-        office.get("/api/v1/system").await.body["schema_version"],
+        system.body,
+        json!({ "release": "test", "live_calls": { "configured": false, "connected": false } })
+    );
+    assert_eq!(
+        operator.get("/api/v1/operator/system").await.body["schema_version"],
         siphon_pbx_core::migrate::latest_version(),
         "the API reports the schema this release is at"
     );
