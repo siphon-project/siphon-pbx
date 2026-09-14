@@ -899,6 +899,18 @@ async fn a_flow_is_built_published_and_simulated_over_the_api() {
     assert_eq!(published.status, StatusCode::OK, "{}", published.body);
     assert_eq!(published.body["result"], "published");
     assert_eq!(published.body["version"], 1);
+    let log = app.get("/api/v1/audit?limit=1").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    assert_eq!(log.body[0]["action"], "flow.published");
+    assert_eq!(log.body[0]["actor"], "Alex Morgan");
+    assert!(
+        log.body[0]["subject"]
+            .as_str()
+            .expect("subject")
+            .ends_with(" version 1"),
+        "{}",
+        log.body
+    );
 
     // Wednesday 16 September 2026, 10:00 in Amsterdam: inside hours; the caller presses 1 during
     // the menu and reception answers after 4 s.

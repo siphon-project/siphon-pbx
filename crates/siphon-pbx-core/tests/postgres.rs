@@ -406,7 +406,7 @@ async fn extensions_are_unique_and_kept_while_a_flow_rings_them() {
     .expect("rename");
     assert_eq!(renamed.name, "Robin Hale");
 
-    let flow = flows::create(database, &tenant, "Main line")
+    let flow = flows::create(database, by, &tenant, "Main line")
         .await
         .expect("flow");
     flows::save_draft(
@@ -617,9 +617,11 @@ async fn the_directory_sees_everything_a_flow_can_name() {
 
 #[tokio::test]
 async fn a_flow_goes_from_draft_to_live_and_back() {
-    let (test, tenant, user) = set_up().await;
+    let (test, tenant, _) = set_up().await;
     let database = &test.database;
-    let created = flows::create(database, &tenant, "Main line")
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let created = flows::create(database, by, &tenant, "Main line")
         .await
         .expect("flow");
     let id = created.summary.id.clone();
@@ -627,7 +629,7 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
     assert!(created.summary.draft_changed);
 
     let seen = directory::load(database, &tenant).await.expect("directory");
-    match flows::publish(database, &tenant, &id, 1, &user, &seen)
+    match flows::publish(database, by, &tenant, &id, 1, &seen)
         .await
         .expect("publish")
     {
@@ -655,7 +657,7 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
     .await;
     assert!(matches!(stale, Err(Error::Conflict(_))));
 
-    match flows::publish(database, &tenant, &id, 2, &user, &seen)
+    match flows::publish(database, by, &tenant, &id, 2, &seen)
         .await
         .expect("publish")
     {
@@ -668,7 +670,7 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
     assert!(!listed[0].draft_changed);
 
     // A second flow cannot take the same number.
-    let other = flows::create(database, &tenant, "Support line")
+    let other = flows::create(database, by, &tenant, "Support line")
         .await
         .expect("flow");
     flows::save_draft(
@@ -680,7 +682,7 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
     )
     .await
     .expect("save");
-    match flows::publish(database, &tenant, &other.summary.id, 2, &user, &seen).await {
+    match flows::publish(database, by, &tenant, &other.summary.id, 2, &seen).await {
         Err(Error::Conflict(message)) => {
             assert!(
                 message.contains("already leads to flow \u{201c}Main line\u{201d}"),
@@ -701,7 +703,7 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
     .await
     .expect("save");
     assert!(matches!(
-        flows::publish(database, &tenant, &id, 3, &user, &seen)
+        flows::publish(database, by, &tenant, &id, 3, &seen)
             .await
             .expect("publish"),
         PublishOutcome::Published { version: 2, .. }
@@ -718,7 +720,7 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
     );
     assert!(versions[0].live);
     assert_eq!(versions[0].published_by.as_deref(), Some("Alex Morgan"));
-    let rolled_back = flows::make_live(database, &tenant, &id, 1, &seen)
+    let rolled_back = flows::make_live(database, by, &tenant, &id, 1, &seen)
         .await
         .expect("make live")
         .expect("still valid");
@@ -730,13 +732,43 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
         matches!(&first.nodes[1].block, Block::RingExtension(ring) if ring.extension.as_str() == "201")
     );
 
-    flows::delete(database, &tenant, &id).await.expect("delete");
-    let freed = flows::publish(database, &tenant, &other.summary.id, 2, &user, &seen)
+    flows::delete(database, by, &tenant, &id)
+        .await
+        .expect("delete");
+    let freed = flows::publish(database, by, &tenant, &other.summary.id, 2, &seen)
         .await
         .expect("publish");
     assert!(
         matches!(freed, PublishOutcome::Published { version: 1, .. }),
         "the number is free again"
+    );
+
+    // Creating, publishing, making live and deleting are logged; saved drafts and refused publishes
+    // are not.
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log");
+    let recorded: Vec<(&str, &str)> = log
+        .iter()
+        .take_while(|entry| entry.action.starts_with("flow."))
+        .map(|entry| (entry.action.as_str(), entry.subject.as_str()))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            ("flow.published", "Support line version 1"),
+            ("flow.deleted", "Main line"),
+            ("flow.made_live", "Main line version 1"),
+            ("flow.published", "Main line version 2"),
+            ("flow.created", "Support line"),
+            ("flow.published", "Main line version 1"),
+            ("flow.created", "Main line"),
+        ]
+    );
+    assert!(
+        log.iter()
+            .take(recorded.len())
+            .all(|entry| entry.actor == "Alex Morgan")
     );
     test.finish().await.expect("cleanup");
 }
@@ -894,8 +926,10 @@ async fn capture_retention_drops_a_months_partition_whole() {
 
 #[tokio::test]
 async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
-    let (test, tenant, user) = set_up().await;
+    let (test, tenant, _) = set_up().await;
     let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
     let seen = directory::load(database, &tenant).await.expect("directory");
     let lookup = |number: &'static str| flows::live_for_number(database, number);
     assert!(
@@ -903,7 +937,7 @@ async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
         "nothing is published yet"
     );
 
-    let created = flows::create(database, &tenant, "Main line")
+    let created = flows::create(database, by, &tenant, "Main line")
         .await
         .expect("flow");
     let id = created.summary.id.clone();
@@ -917,7 +951,7 @@ async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
     .await
     .expect("save");
     assert!(matches!(
-        flows::publish(database, &tenant, &id, 2, &user, &seen)
+        flows::publish(database, by, &tenant, &id, 2, &seen)
             .await
             .expect("publish"),
         PublishOutcome::Published { version: 1, .. }
@@ -946,7 +980,7 @@ async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
     .await
     .expect("save");
     assert!(matches!(
-        flows::publish(database, &tenant, &id, 3, &user, &seen)
+        flows::publish(database, by, &tenant, &id, 3, &seen)
             .await
             .expect("publish"),
         PublishOutcome::Published { version: 2, .. }
@@ -954,7 +988,7 @@ async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
     let live = lookup("+15550100").await.expect("lookup").expect("live");
     assert_eq!(live.version, 2);
     assert_eq!(live.document, ring_flow("Main line", "+15550100", "202"));
-    flows::make_live(database, &tenant, &id, 1, &seen)
+    flows::make_live(database, by, &tenant, &id, 1, &seen)
         .await
         .expect("make live")
         .expect("still valid");
@@ -973,7 +1007,7 @@ async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
     .await
     .expect("save");
     assert!(matches!(
-        flows::publish(database, &tenant, &id, 4, &user, &seen)
+        flows::publish(database, by, &tenant, &id, 4, &seen)
             .await
             .expect("publish"),
         PublishOutcome::Published { version: 3, .. }
@@ -988,7 +1022,9 @@ async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
         3
     );
 
-    flows::delete(database, &tenant, &id).await.expect("delete");
+    flows::delete(database, by, &tenant, &id)
+        .await
+        .expect("delete");
     assert!(
         lookup("+15550101").await.expect("lookup").is_none(),
         "a deleted flow leads nowhere"
@@ -998,10 +1034,12 @@ async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
 
 #[tokio::test]
 async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
-    let (test, tenant, user) = set_up().await;
+    let (test, tenant, _) = set_up().await;
     let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
     let seen = directory::load(database, &tenant).await.expect("directory");
-    let created = flows::create(database, &tenant, "Main line")
+    let created = flows::create(database, by, &tenant, "Main line")
         .await
         .expect("flow");
     let id = created.summary.id.clone();
@@ -1014,7 +1052,7 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
     )
     .await
     .expect("save");
-    flows::publish(database, &tenant, &id, 2, &user, &seen)
+    flows::publish(database, by, &tenant, &id, 2, &seen)
         .await
         .expect("publish");
 
@@ -1085,7 +1123,9 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
     );
 
     // The history stays when the flow goes.
-    flows::delete(database, &tenant, &id).await.expect("delete");
+    flows::delete(database, by, &tenant, &id)
+        .await
+        .expect("delete");
     let kept = calls::by_sip_call_id(database, &tenant, "e2e-500-1@example.invalid")
         .await
         .expect("read");

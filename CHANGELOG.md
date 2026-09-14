@@ -111,8 +111,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   queue created, changed or removed), each under the name of whoever made it. What was deleted is
   named in its entry, not only numbered. An entry is written in the same transaction as its change, so
   a refused change leaves none. `GET /api/v1/audit` lists an organisation's changes and
-  `GET /api/v1/operator/audit` every change, newest first, a page at a time with `before`. Changes to
-  flows are not in it yet.
+  `GET /api/v1/operator/audit` every change, newest first, a page at a time with `before`. A flow is
+  logged when it is created, published (with the version), made live again or deleted. Saving a draft
+  is not: the editor saves every edit as it goes, and a draft reaches no call until it is published.
 - HTTPS in front of siphon-pbx (`deploy/docker-compose.tls.yml`): Caddy on ports 80 and 443, pinned
   by digest, with a certificate from Let's Encrypt issued the first time a name is opened, and only
   for a name siphon-pbx serves. Caddy asks siphon-pbx's internal listener (`/tls/allowed`) before

@@ -16,9 +16,10 @@ use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, port};
 use siphon_pbx_flow::validate::{Validation, validate};
 use tokio_postgres::GenericClient;
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, parse_stored, to_stored};
-use crate::{FlowId, TenantId, UserId, clean_name, is_uuid, time};
+use crate::{FlowId, TenantId, clean_name, is_uuid, time};
 
 /// The most blocks a flow may hold.
 pub const MAX_NODES: usize = 500;
@@ -213,11 +214,17 @@ fn duplicate(name: &str) -> impl FnOnce() -> String + '_ {
 }
 
 /// Create a flow with a starter draft.
-pub async fn create(database: &Database, tenant: &TenantId, name: &str) -> Result<FlowRecord> {
+pub async fn create(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    name: &str,
+) -> Result<FlowRecord> {
     let name = clean_name("flow", name)?;
     let draft = to_stored("flow", &starter(&name))?;
-    let connection = database.get().await?;
-    let id: String = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let id: String = transaction
         .query_one(
             "INSERT INTO flows (tenant_id, draft) VALUES ($1::text::uuid, $2::text::jsonb) RETURNING id::text",
             &[&tenant.as_str(), &draft],
@@ -225,10 +232,14 @@ pub async fn create(database: &Database, tenant: &TenantId, name: &str) -> Resul
         .await
         .map_err(conflict_on_duplicate(duplicate(&name)))?
         .get(0);
-    fetch(&*connection, tenant, &FlowId::new(id)).await
+    let record = fetch(&transaction, tenant, &FlowId::new(id)).await?;
+    audit::record(&transaction, Some(tenant), by, "flow.created", &name).await?;
+    transaction.commit().await?;
+    Ok(record)
 }
 
-/// Save the draft, if it is still at `revision`.
+/// Save the draft, if it is still at `revision`. Not in the audit log: the editor saves every edit as
+/// it goes, and a draft reaches no call until it is published, which is logged.
 pub async fn save_draft(
     database: &Database,
     tenant: &TenantId,
@@ -308,10 +319,10 @@ async fn claim_numbers(
 /// Publish the draft, if it is still at `revision` and valid against `directory`.
 pub async fn publish(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     id: &FlowId,
     revision: i32,
-    user: &UserId,
     directory: &(dyn Directory + Sync),
 ) -> Result<PublishOutcome> {
     check_id(id)?;
@@ -344,6 +355,11 @@ pub async fn publish(
         .await?
         .get(0);
     let document = to_stored("flow", &draft)?;
+    // A version names the organisation's account that published it; an operator has none there.
+    let published_by = match by {
+        Actor::User(user) => Some(user.user_id.as_str()),
+        Actor::Operator(_) => None,
+    };
     transaction
         .execute(
             "INSERT INTO flow_versions (flow_id, tenant_id, version, document, published_by)
@@ -353,7 +369,7 @@ pub async fn publish(
                 &tenant.as_str(),
                 &version,
                 &document,
-                &user.as_str(),
+                &published_by,
             ],
         )
         .await?;
@@ -364,6 +380,14 @@ pub async fn publish(
         )
         .await?;
     claim_numbers(&transaction, tenant, id, &draft).await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "flow.published",
+        &format!("{} version {version}", draft.name),
+    )
+    .await?;
     transaction.commit().await?;
     Ok(PublishOutcome::Published {
         version,
@@ -434,6 +458,7 @@ pub async fn version(
 /// Make an earlier (or the latest) version live again, if it is still valid against `directory`.
 pub async fn make_live(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     id: &FlowId,
     version: i32,
@@ -466,23 +491,39 @@ pub async fn make_live(
         .await?;
     claim_numbers(&transaction, tenant, id, &document).await?;
     let record = fetch(&transaction, tenant, id).await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "flow.made_live",
+        &format!("{} version {version}", record.summary.name),
+    )
+    .await?;
     transaction.commit().await?;
     Ok(Ok(record))
 }
 
 /// Delete a flow and all its versions. Its numbers stop leading anywhere.
-pub async fn delete(database: &Database, tenant: &TenantId, id: &FlowId) -> Result<()> {
+pub async fn delete(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &FlowId,
+) -> Result<()> {
     check_id(id)?;
-    let connection = database.get().await?;
-    let deleted = connection
-        .execute(
-            "DELETE FROM flows WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let name: String = transaction
+        .query_opt(
+            "DELETE FROM flows WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             RETURNING name",
             &[&tenant.as_str(), &id.as_str()],
         )
-        .await?;
-    if deleted == 0 {
-        return Err(Error::NotFound("flow"));
-    }
+        .await?
+        .ok_or(Error::NotFound("flow"))?
+        .get(0);
+    audit::record(&transaction, Some(tenant), by, "flow.deleted", &name).await?;
+    transaction.commit().await?;
     Ok(())
 }
 

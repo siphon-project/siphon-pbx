@@ -5,6 +5,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::flows::{self, FlowRecord, FlowSummary, FlowVersion, PublishOutcome};
 use siphon_pbx_core::{FlowId, directory};
 use siphon_pbx_flow::model::Flow;
@@ -59,7 +60,13 @@ pub async fn create(
     CurrentUser(user): CurrentUser,
     ApiJson(body): ApiJson<NewFlow>,
 ) -> ApiResult<(StatusCode, Json<FlowWithValidation>)> {
-    let flow = flows::create(&state.database, &user.tenant_id, &body.name).await?;
+    let flow = flows::create(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &body.name,
+    )
+    .await?;
     Ok((
         StatusCode::CREATED,
         Json(with_validation(&state, &user, flow).await?),
@@ -107,10 +114,10 @@ pub async fn publish(
     let seen = directory::load(&state.database, &user.tenant_id).await?;
     let outcome = flows::publish(
         &state.database,
+        Actor::User(&user),
         &user.tenant_id,
         &FlowId::new(id),
         body.revision,
-        &user.user_id,
         &seen,
     )
     .await?;
@@ -165,6 +172,7 @@ pub async fn make_live(
     let seen = directory::load(&state.database, &user.tenant_id).await?;
     let result = flows::make_live(
         &state.database,
+        Actor::User(&user),
         &user.tenant_id,
         &FlowId::new(id),
         version,
@@ -186,7 +194,13 @@ pub async fn delete(
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    flows::delete(&state.database, &user.tenant_id, &FlowId::new(id)).await?;
+    flows::delete(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &FlowId::new(id),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
