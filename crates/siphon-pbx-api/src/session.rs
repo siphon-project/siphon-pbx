@@ -24,6 +24,26 @@ pub const SESSION_COOKIE: &str = "siphon_pbx_session";
 /// The cookie of an operator's session, at the operator address.
 pub const OPERATOR_COOKIE: &str = "siphon_pbx_operator";
 
+/// The name a user's session cookie goes by. Over HTTPS it carries the `__Host-` prefix: a browser
+/// accepts such a cookie only from the host itself, marked Secure and for the whole site, so another
+/// hostname under the same domain can neither set it nor overwrite it.
+pub fn session_cookie(secure: bool) -> &'static str {
+    if secure {
+        "__Host-siphon_pbx_session"
+    } else {
+        SESSION_COOKIE
+    }
+}
+
+/// The name an operator's session cookie goes by; see [`session_cookie`].
+pub fn operator_cookie(secure: bool) -> &'static str {
+    if secure {
+        "__Host-siphon_pbx_operator"
+    } else {
+        OPERATOR_COOKIE
+    }
+}
+
 /// The token in a request's cookie called `name`, if it carries one.
 pub fn token(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
@@ -80,7 +100,8 @@ impl FromRequestParts<AppState> for CurrentUser {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
-        let token = token(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
+        let token = token(&parts.headers, session_cookie(state.secure_cookies))
+            .ok_or_else(ApiError::unauthorized)?;
         let user = sessions::user(&state.database, &tenant, &token)
             .await?
             .ok_or_else(ApiError::unauthorized)?;
@@ -97,7 +118,8 @@ impl FromRequestParts<AppState> for CurrentOperator {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         OperatorSite::from_request_parts(parts, state).await?;
-        let token = token(&parts.headers, OPERATOR_COOKIE).ok_or_else(ApiError::unauthorized)?;
+        let token = token(&parts.headers, operator_cookie(state.secure_cookies))
+            .ok_or_else(ApiError::unauthorized)?;
         let operator = operators::session_operator(&state.database, &token)
             .await?
             .ok_or_else(ApiError::unauthorized)?;
@@ -165,6 +187,32 @@ mod tests {
         assert_eq!(token(&operator, OPERATOR_COOKIE), Some("00ff".to_owned()));
         assert_eq!(
             token(&cookies(&["siphon_pbx_session=00ff"]), OPERATOR_COOKIE),
+            None
+        );
+    }
+
+    #[test]
+    fn a_secure_cookie_is_bound_to_the_host_that_set_it() {
+        assert_eq!(session_cookie(false), SESSION_COOKIE);
+        assert_eq!(operator_cookie(false), OPERATOR_COOKIE);
+        assert_eq!(session_cookie(true), "__Host-siphon_pbx_session");
+        assert_eq!(operator_cookie(true), "__Host-siphon_pbx_operator");
+        let cookie =
+            start_cookie(session_cookie(true), "00ff", SESSION_LIFETIME, true).expect("cookie");
+        let text = cookie.to_str().expect("ascii");
+        // A browser only accepts a __Host- cookie that is Secure, has Path=/ and names no Domain.
+        assert!(text.starts_with("__Host-siphon_pbx_session=00ff; Path=/; "));
+        assert!(text.ends_with("; Secure"));
+        assert!(!text.contains("Domain"));
+        assert_eq!(
+            token(
+                &cookies(&["siphon_pbx_session=00ff; __Host-siphon_pbx_session=abcd"]),
+                session_cookie(true)
+            ),
+            Some("abcd".to_owned())
+        );
+        assert_eq!(
+            token(&cookies(&["siphon_pbx_session=00ff"]), session_cookie(true)),
             None
         );
     }

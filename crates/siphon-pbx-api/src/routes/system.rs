@@ -17,7 +17,7 @@ use siphon_pbx_core::{TenantId, operators};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::session::{
-    ApiJson, CurrentUser, SESSION_COOKIE, end_cookie, start_cookie, token, with_cookie,
+    ApiJson, CurrentUser, end_cookie, session_cookie, start_cookie, token, with_cookie,
 };
 use crate::site::{Site, TenantSite};
 
@@ -99,7 +99,7 @@ pub async fn setup(
     let session = sessions::start(&state.database, &user).await?;
     let me = me(&state, &tenant, &session.token).await?;
     let cookie = start_cookie(
-        SESSION_COOKIE,
+        session_cookie(state.secure_cookies),
         &session.token,
         SESSION_LIFETIME,
         state.secure_cookies,
@@ -139,7 +139,7 @@ pub async fn sign_in(
     })?;
     let me = me(&state, &tenant, &session.token).await?;
     let cookie = start_cookie(
-        SESSION_COOKIE,
+        session_cookie(state.secure_cookies),
         &session.token,
         SESSION_LIFETIME,
         state.secure_cookies,
@@ -153,12 +153,13 @@ pub async fn sign_out(
     TenantSite(tenant): TenantSite,
     headers: HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
-    if let Some(token) = token(&headers, SESSION_COOKIE) {
+    let name = session_cookie(state.secure_cookies);
+    if let Some(token) = token(&headers, name) {
         sessions::end(&state.database, &tenant, &token).await?;
     }
     Ok((
         StatusCode::NO_CONTENT,
-        with_cookie(end_cookie(SESSION_COOKIE, state.secure_cookies)?),
+        with_cookie(end_cookie(name, state.secure_cookies)?),
     ))
 }
 
@@ -168,7 +169,8 @@ pub async fn session(
     TenantSite(tenant): TenantSite,
     headers: HeaderMap,
 ) -> ApiResult<Json<Me>> {
-    let token = token(&headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
+    let token =
+        token(&headers, session_cookie(state.secure_cookies)).ok_or_else(ApiError::unauthorized)?;
     Ok(Json(me(&state, &tenant, &token).await?))
 }
 

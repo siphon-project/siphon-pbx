@@ -225,16 +225,25 @@ async fn an_older_release_runs_against_expanded_schemas_but_not_contracted_ones(
 #[tokio::test]
 async fn a_contracting_migration_waits_for_older_instances_to_stop() {
     let test = TestDatabase::migrated().await.expect("test database");
-    // A release from before this one, still running: it knows schema 1 and nothing later.
-    let old = instances::register(&test.database, "0.1.0", 1)
+    // A release from before the next migrations, still running: it knows this release's schema and
+    // nothing later.
+    let current = latest_version();
+    let old = instances::register(&test.database, "0.1.0", current)
         .await
         .expect("register");
     let mut connection = test.database.get().await.expect("connection");
 
-    // Two migrations after the ones this release ships: one that only adds, one that takes away.
-    let next = latest_version() + 1;
-    let expanding = migration(next, "add notes", 1, "CREATE TABLE notes (id integer)");
-    let contracting = migration(next + 1, "drop notes", 2, "DROP TABLE notes");
+    // Two migrations after the ones this release ships: one that only adds, and so keeps the
+    // compatibility the shipped list ends with, and one that takes away.
+    let compatible_now = MIGRATIONS.last().expect("migrations").compatible_from;
+    let next = current + 1;
+    let expanding = migration(
+        next,
+        "add notes",
+        compatible_now,
+        "CREATE TABLE notes (id integer)",
+    );
+    let contracting = migration(next + 1, "drop notes", next, "DROP TABLE notes");
     let mut with_expanding = MIGRATIONS.to_vec();
     with_expanding.push(expanding);
     let mut with_both = with_expanding.clone();
@@ -250,15 +259,16 @@ async fn a_contracting_migration_waits_for_older_instances_to_stop() {
     assert!(
         matches!(
             &blocked,
-            MigrationError::OlderInstancesRunning {
-                oldest: 1,
-                needs: 2,
-                ..
-            }
+            MigrationError::OlderInstancesRunning { oldest, needs, .. }
+                if *oldest == current && *needs == next
         ),
         "{blocked}"
     );
-    assert!(blocked.to_string().contains("release 0.1.0 (schema 1)"));
+    assert!(
+        blocked
+            .to_string()
+            .contains(&format!("release 0.1.0 (schema {current})"))
+    );
     let running = instances::running(&test.database).await.expect("running");
     assert_eq!(running.len(), 1);
     assert_eq!(running[0].release, "0.1.0");
@@ -1421,6 +1431,94 @@ async fn a_hostname_is_stored_in_one_form_and_serves_one_organisation() {
         hostnames::list(database, &tenant).await.expect("list"),
         vec![Hostname::parse("office.test").unwrap()]
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_address_has_an_account_in_each_organisation_that_invites_it() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let session = operators::sign_in(database, "operator@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    let issuer = operators::session_operator(database, &session.token)
+        .await
+        .expect("session")
+        .expect("an operator")
+        .operator_id;
+    let other = tenants::create(database, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    hostnames::add(
+        database,
+        &other,
+        &Hostname::parse("other.test").unwrap(),
+        &Hostname::parse("pbx.test").unwrap(),
+    )
+    .await
+    .expect("hostname");
+    let invite = invites::issue(database, &other, "Admin@Example.com", &issuer)
+        .await
+        .expect("invite");
+    let other_password = "another horse battery staple";
+    let other_user = invites::accept(
+        database,
+        &other,
+        &invite.token,
+        &TenantSetup {
+            organisation: amsterdam("Other Office"),
+            administrator: InvitedAdministrator {
+                name: "Alex Morgan".to_owned(),
+                password: other_password.to_owned(),
+            },
+            extensions: None,
+        },
+    )
+    .await
+    .expect("the same address accepted in a second organisation");
+    assert_ne!(other_user, user);
+
+    // Each organisation's password signs in to that organisation's account, and nowhere else.
+    for (organisation, password, account) in [
+        (&tenant, PASSWORD, &user),
+        (&other, other_password, &other_user),
+    ] {
+        let signed_in = sessions::sign_in(database, organisation, "admin@example.com", password)
+            .await
+            .expect("sign in")
+            .expect("signed in");
+        assert_eq!(
+            &sessions::user(database, organisation, &signed_in.token)
+                .await
+                .expect("lookup")
+                .expect("a user")
+                .user_id,
+            account
+        );
+    }
+    for (organisation, password) in [(&tenant, other_password), (&other, PASSWORD)] {
+        assert!(
+            sessions::sign_in(database, organisation, "admin@example.com", password)
+                .await
+                .expect("sign in")
+                .is_none()
+        );
+    }
+
+    // Within one organisation an address is still one account, whatever its case.
+    let duplicate = database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO users (tenant_id, email, name, password_hash)
+             VALUES ($1::text::uuid, 'ADMIN@example.com', 'Copy', 'unused')",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect_err("a second account for one address");
+    assert_eq!(duplicate.code(), Some(&SqlState::UNIQUE_VIOLATION));
     test.finish().await.expect("cleanup");
 }
 

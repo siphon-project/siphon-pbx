@@ -1189,3 +1189,399 @@ async fn an_organisation_lists_and_reads_only_the_captured_calls_it_claimed() {
     }
     test.finish().await.expect("cleanup");
 }
+
+const OTHER_PASSWORD: &str = "another horse battery staple";
+
+/// As a signed-in operator: onboard Other Office on `hostname`, its administrator invited as `email`
+/// with [`OTHER_PASSWORD`] and no extensions. A browser signed in there, and the organisation's id.
+async fn onboard_other(operator: &mut App, hostname: &str, email: &str) -> (App, String) {
+    let (id, link) = create_organisation(operator, "Other Office", hostname, email).await;
+    let mut other = operator.at(hostname);
+    let mut setup = organisation_setup(&invite_token(&link));
+    setup["setup"]["organisation"]["name"] = json!("Other Office");
+    setup["setup"]["administrator"]["password"] = json!(OTHER_PASSWORD);
+    setup["setup"]["extensions"] = Value::Null;
+    let accepted = other.json("POST", "/api/v1/setup", setup).await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    (other, id)
+}
+
+/// A flow whose live version answers +15550100 by hanging up.
+fn closed_line() -> Value {
+    json!({
+        "name": "Main line",
+        "nodes": [
+            { "id": "inbound", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": ["+15550100"] } },
+            { "id": "bye", "position": { "x": 200, "y": 0 }, "block": { "type": "hang_up" } }
+        ],
+        "edges": [ { "from": "inbound", "port": "next", "to": "bye" } ]
+    })
+}
+
+/// Create and publish [`closed_line`]; its id.
+async fn publish_closed_line(app: &mut App) -> String {
+    let created = app
+        .json("POST", "/api/v1/flows", json!({ "name": "Main line" }))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    let saved = app
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{id}/draft"),
+            json!({ "revision": 1, "flow": closed_line() }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let published = app
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{id}/publish"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    id
+}
+
+#[tokio::test]
+async fn one_address_signs_in_to_a_different_account_on_each_organisations_hostname() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    // The office's administrator is invited to a second organisation with the same address.
+    onboard_other(&mut operator, "other.test", "admin@example.com").await;
+
+    for (host, password, organisation, extensions) in [
+        ("office.test", PASSWORD, "Example Office", 3),
+        ("other.test", OTHER_PASSWORD, "Other Office", 0),
+    ] {
+        let mut browser = operator.at(host);
+        let signed_in = browser
+            .json(
+                "POST",
+                "/api/v1/session",
+                json!({ "email": "admin@example.com", "password": password }),
+            )
+            .await;
+        assert_eq!(
+            signed_in.status,
+            StatusCode::OK,
+            "{host}: {}",
+            signed_in.body
+        );
+        assert_eq!(
+            signed_in.body["organisation"]["name"], organisation,
+            "{host}"
+        );
+        assert_eq!(
+            browser
+                .get("/api/v1/extensions")
+                .await
+                .body
+                .as_array()
+                .expect("list")
+                .len(),
+            extensions,
+            "{host}"
+        );
+    }
+    // Each organisation's password works on that organisation's hostname only.
+    for (host, password) in [("office.test", OTHER_PASSWORD), ("other.test", PASSWORD)] {
+        assert_eq!(
+            operator
+                .at(host)
+                .json(
+                    "POST",
+                    "/api/v1/session",
+                    json!({ "email": "admin@example.com", "password": password }),
+                )
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED,
+            "{host}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_hostname_taken_away_ends_its_sessions_there_but_not_the_calls_to_its_numbers() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let office_path = format!("/api/v1/operator/organisations/{office_id}");
+    let (_other, other_id) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let flow_id = publish_closed_line(&mut office).await;
+
+    // The office signs in on a second hostname, which the operator then moves to the other
+    // organisation: the office's session is no session of the organisation the hostname serves now.
+    assert_eq!(
+        operator
+            .json(
+                "POST",
+                &format!("{office_path}/hostnames"),
+                json!({ "hostname": "shared.test" }),
+            )
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    let mut shared = operator.at("shared.test");
+    assert_eq!(
+        shared
+            .json(
+                "POST",
+                "/api/v1/session",
+                json!({ "email": "admin@example.com", "password": PASSWORD }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        shared.get("/api/v1/extensions").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        operator
+            .delete(&format!("{office_path}/hostnames/shared.test"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        operator
+            .json(
+                "POST",
+                &format!("/api/v1/operator/organisations/{other_id}/hostnames"),
+                json!({ "hostname": "shared.test" }),
+            )
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        shared.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Without its last hostname the office's API is served nowhere, while its number still leads
+    // to its flow.
+    assert_eq!(
+        operator
+            .delete(&format!("{office_path}/hostnames/office.test"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    let gone = office.get("/api/v1/extensions").await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(gone.body["error"]["code"], "unknown_site");
+    let live = siphon_pbx_core::flows::live_for_number(&test.database, "+15550100")
+        .await
+        .expect("lookup")
+        .expect("the number still leads to a flow");
+    assert_eq!(live.tenant, office_id);
+    assert_eq!(live.flow_id.as_str(), flow_id);
+    // Given its hostname back, the office's session works there again.
+    assert_eq!(
+        operator
+            .json(
+                "POST",
+                &format!("{office_path}/hostnames"),
+                json!({ "hostname": "office.test" }),
+            )
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        office.get("/api/v1/extensions").await.status,
+        StatusCode::OK
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn another_organisation_finds_none_of_the_offices_configuration_by_its_ids() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    // The office's configuration: one of everything that has an id. None of it names anything else,
+    // so a request about it can only fail because the thing is not the requester's.
+    let upload = office
+        .builder("POST", "/api/v1/prompts?name=Greeting")
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .body(Body::from(wav()))
+        .unwrap();
+    let prompt = office.send(upload).await.body["id"]
+        .as_str()
+        .expect("prompt id")
+        .to_owned();
+    let mailbox_settings =
+        json!({ "name": "Reception", "greeting": null, "max_message_secs": null });
+    let mailbox = office
+        .json("POST", "/api/v1/mailboxes", mailbox_settings.clone())
+        .await
+        .body["id"]
+        .as_str()
+        .expect("mailbox id")
+        .to_owned();
+    let schedule_document = json!({ "name": "Office hours", "time_zone": "Europe/Amsterdam",
+        "weekly": [ { "days": ["mon"], "start": "08:30", "end": "17:30" } ] });
+    let schedule = office
+        .json("POST", "/api/v1/schedules", schedule_document.clone())
+        .await
+        .body["id"]
+        .as_str()
+        .expect("schedule id")
+        .to_owned();
+    let toggle = office
+        .json(
+            "POST",
+            "/api/v1/toggles",
+            json!({ "name": "Closed", "on": false }),
+        )
+        .await
+        .body["id"]
+        .as_str()
+        .expect("toggle id")
+        .to_owned();
+    let queue_document = json!({
+        "name": "Sales", "strategy": "ring_all", "max_wait_secs": 300, "join_when_empty": true,
+        "leave_when_empty": false, "hold_music": null, "announcements": null, "agent_ring_secs": 20,
+        "agent_retry_secs": 5, "wrap_up_secs": 0, "members": []
+    });
+    let queue = office
+        .json("POST", "/api/v1/queues", queue_document.clone())
+        .await
+        .body["id"]
+        .as_str()
+        .expect("queue id")
+        .to_owned();
+    let flow = publish_closed_line(&mut office).await;
+
+    let requests: Vec<(&str, String, Option<Value>)> = vec![
+        ("GET", format!("/api/v1/flows/{flow}"), None),
+        (
+            "PUT",
+            format!("/api/v1/flows/{flow}/draft"),
+            Some(json!({ "revision": 2, "flow": closed_line() })),
+        ),
+        (
+            "POST",
+            format!("/api/v1/flows/{flow}/publish"),
+            Some(json!({ "revision": 2 })),
+        ),
+        ("GET", format!("/api/v1/flows/{flow}/versions"), None),
+        ("GET", format!("/api/v1/flows/{flow}/versions/1"), None),
+        (
+            "POST",
+            format!("/api/v1/flows/{flow}/versions/1/live"),
+            None,
+        ),
+        ("DELETE", format!("/api/v1/flows/{flow}"), None),
+        (
+            "PUT",
+            format!("/api/v1/prompts/{prompt}"),
+            Some(json!({ "name": "Taken" })),
+        ),
+        ("GET", format!("/api/v1/prompts/{prompt}/audio"), None),
+        ("DELETE", format!("/api/v1/prompts/{prompt}"), None),
+        (
+            "PUT",
+            format!("/api/v1/mailboxes/{mailbox}"),
+            Some(json!({ "name": "Taken", "greeting": null, "max_message_secs": null })),
+        ),
+        ("DELETE", format!("/api/v1/mailboxes/{mailbox}"), None),
+        ("GET", format!("/api/v1/schedules/{schedule}"), None),
+        (
+            "PUT",
+            format!("/api/v1/schedules/{schedule}"),
+            Some(schedule_document.clone()),
+        ),
+        ("GET", format!("/api/v1/schedules/{schedule}/status"), None),
+        (
+            "PUT",
+            format!("/api/v1/schedules/{schedule}/override"),
+            Some(json!({ "forced": "outside", "reset": "manual" })),
+        ),
+        (
+            "DELETE",
+            format!("/api/v1/schedules/{schedule}/override"),
+            None,
+        ),
+        ("DELETE", format!("/api/v1/schedules/{schedule}"), None),
+        (
+            "PUT",
+            format!("/api/v1/toggles/{toggle}"),
+            Some(json!({ "name": "Taken", "on": true })),
+        ),
+        ("DELETE", format!("/api/v1/toggles/{toggle}"), None),
+        ("GET", format!("/api/v1/queues/{queue}"), None),
+        (
+            "PUT",
+            format!("/api/v1/queues/{queue}"),
+            Some(queue_document.clone()),
+        ),
+        ("DELETE", format!("/api/v1/queues/{queue}"), None),
+        (
+            "PUT",
+            "/api/v1/extensions/201".to_owned(),
+            Some(json!({ "name": "Taken" })),
+        ),
+        ("DELETE", "/api/v1/extensions/201".to_owned(), None),
+    ];
+    for (method, path, body) in requests {
+        let reply = match (method, body) {
+            ("GET", _) => other.get(&path).await,
+            ("DELETE", _) => other.delete(&path).await,
+            (_, body) => other.json(method, &path, body.unwrap_or(Value::Null)).await,
+        };
+        assert_eq!(
+            reply.status,
+            StatusCode::NOT_FOUND,
+            "{method} {path}: {}",
+            reply.body
+        );
+    }
+    for list in [
+        "/api/v1/flows",
+        "/api/v1/prompts",
+        "/api/v1/mailboxes",
+        "/api/v1/schedules",
+        "/api/v1/toggles",
+        "/api/v1/queues",
+        "/api/v1/extensions",
+    ] {
+        assert_eq!(other.get(list).await.body, json!([]), "{list}");
+    }
+
+    // And the office's configuration is as it was.
+    let versions = office.get(&format!("/api/v1/flows/{flow}/versions")).await;
+    assert_eq!(versions.body[0]["live"], true, "{}", versions.body);
+    assert_eq!(
+        office.get("/api/v1/prompts").await.body[0]["name"],
+        "Greeting"
+    );
+    assert_eq!(
+        office.get("/api/v1/mailboxes").await.body[0]["name"],
+        "Reception"
+    );
+    assert_eq!(
+        office
+            .get(&format!("/api/v1/schedules/{schedule}"))
+            .await
+            .body["override"],
+        Value::Null
+    );
+    let toggles = office.get("/api/v1/toggles").await;
+    assert_eq!(toggles.body[0]["name"], "Closed");
+    assert_eq!(toggles.body[0]["on"], false);
+    assert_eq!(office.get("/api/v1/queues").await.body[0]["name"], "Sales");
+    let extensions = office.get("/api/v1/extensions").await;
+    assert_eq!(extensions.body.as_array().expect("list").len(), 3);
+    assert_eq!(extensions.body[0]["name"], "Alex Morgan");
+    test.finish().await.expect("cleanup");
+}

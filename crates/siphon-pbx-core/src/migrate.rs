@@ -80,6 +80,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 1,
         sql: include_str!("../migrations/0006_capture_claims.sql"),
     },
+    // Contracting: once one address can have an account in several organisations, a release that
+    // looks accounts up by address alone finds more than one, so every running instance must be at
+    // schema 7 or newer first.
+    Migration {
+        version: 7,
+        name: "one address per organisation",
+        compatible_from: 7,
+        sql: include_str!("../migrations/0007_one_address_per_organisation.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

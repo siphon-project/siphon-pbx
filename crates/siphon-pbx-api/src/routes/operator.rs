@@ -16,7 +16,7 @@ use siphon_pbx_core::{Error, TenantId, invites, is_uuid};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::session::{
-    ApiJson, CurrentOperator, OPERATOR_COOKIE, end_cookie, start_cookie, token, with_cookie,
+    ApiJson, CurrentOperator, end_cookie, operator_cookie, start_cookie, token, with_cookie,
 };
 use crate::site::OperatorSite;
 
@@ -58,7 +58,7 @@ async fn signed_in(state: &AppState, token: &str, status: StatusCode) -> ApiResu
         .await?
         .ok_or_else(ApiError::unauthorized)?;
     let cookie = start_cookie(
-        OPERATOR_COOKIE,
+        operator_cookie(state.secure_cookies),
         token,
         OPERATOR_SESSION_LIFETIME,
         state.secure_cookies,
@@ -97,12 +97,13 @@ pub async fn sign_out(
     _site: OperatorSite,
     headers: HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
-    if let Some(token) = token(&headers, OPERATOR_COOKIE) {
+    let name = operator_cookie(state.secure_cookies);
+    if let Some(token) = token(&headers, name) {
         operators::end_session(&state.database, &token).await?;
     }
     Ok((
         StatusCode::NO_CONTENT,
-        with_cookie(end_cookie(OPERATOR_COOKIE, state.secure_cookies)?),
+        with_cookie(end_cookie(name, state.secure_cookies)?),
     ))
 }
 

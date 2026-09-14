@@ -75,3 +75,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   the invite's, and sign-in works for that organisation only. Any other address says nothing is set
   up there. The setup code and invite token are taken out of the address bar as soon as they are
   read.
+- One e-mail address can have an account in each organisation that invites it, each with its own
+  password; within an organisation an address is still one account. The migration that allows it
+  (schema 7) waits until instances of older releases have stopped. Over HTTPS the session cookies
+  carry the `__Host-` prefix, so a browser keeps each to the exact host that set it and no other
+  hostname under the same domain can plant one; on such an instance, sessions started before the
+  upgrade end and their users sign in again.
