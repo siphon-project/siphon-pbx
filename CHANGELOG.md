@@ -176,3 +176,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   Firefox left the block to be dragged blind. The editor keeps the size each block was measured at,
   so a block that moves, or is selected or lit by the simulator, stays drawn instead of waiting to be
   measured again. A block whose ports change is still measured again, so its cables follow.
+- On the Schedules page, New opens an unsaved schedule (weekday office hours in the organisation's
+  time zone) instead of creating one named Office hours straight away, which made a second New fail
+  on the name and let a rename land on the schedule that was open before. Save creates or saves the
+  schedule and closes the panel, Cancel drops the edits, and nothing is open until a schedule or New
+  is picked. Opening hours are typed and shown on a 24-hour clock in every browser language (`930`
+  becomes `09:30`), a time that cannot be read is marked and keeps Save off, and the time the hours
+  next change reads 24-hour too. Forcing a schedule by hand can last until the hours next change or
+  until it is set back.

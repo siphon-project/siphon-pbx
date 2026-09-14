@@ -285,6 +285,18 @@ h3 {
   font-family: var(--mono);
 }
 
+/* A clock time typed on a 24-hour clock (TimeInput): wide enough for HH:MM and no wider. */
+.input.time-input {
+  width: 72px;
+  flex: none;
+  text-align: center;
+}
+
+.input.time-input.invalid {
+  background: var(--crit-soft);
+  color: var(--crit);
+}
+
 .grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -870,6 +882,22 @@ button.chip:hover {
   margin-top: 20px;
 }
 
+/* A panel editing one thing beside a list (EditorPanel). The stack spaces its head, and a long name
+   wraps rather than pushing the close button out of the panel. */
+.editor-panel .panel-head {
+  margin-bottom: 0;
+}
+
+.editor-panel .panel-head h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.editor-panel .panel-head .ghost {
+  margin-left: auto;
+  flex: none;
+}
+
 .section-title {
   font-size: 12px;
   font-weight: 600;
@@ -1091,11 +1119,6 @@ button.chip:hover {
   min-width: 0;
 }
 
-.rule-row .input[type="time"] {
-  width: 116px;
-  flex: none;
-}
-
 .rule-row .input[type="date"] {
   width: 152px;
   flex: none;
@@ -1137,11 +1160,6 @@ button.chip:hover {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-.rule-line .input[type="time"] {
-  /* Wide enough for a 12-hour clock with AM/PM, which some locales show. */
-  width: 132px;
 }
 
 .rule-line .input[type="date"] {

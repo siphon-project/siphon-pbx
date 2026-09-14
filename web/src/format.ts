@@ -39,6 +39,16 @@ export function day(iso: string): string {
   return new Date(then).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 }
 
+/**
+ * A moment as a weekday and a time in a zone, such as `Wed 17:30`: always a 24-hour clock, like
+ * the opening hours it sits beside, even where the reader's locale would say `05:30 PM`.
+ */
+export function weekdayTime(iso: string, timeZone: string, locale?: string): string {
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return iso;
+  return new Intl.DateTimeFormat(locale, { timeZone, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(then);
+}
+
 /** Initials for an avatar: `Alex Morgan` is `AM`. */
 export function initials(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);

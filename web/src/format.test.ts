@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ago, duration, initials, offset } from "./format";
+import { ago, duration, initials, offset, weekdayTime } from "./format";
 
 describe("formatting", () => {
   it("reads lengths the way people say them", () => {
@@ -20,6 +20,13 @@ describe("formatting", () => {
     expect(ago("2026-09-16T15:27:40Z", now)).toBe("just now");
     expect(ago("2026-09-16T15:24:00Z", now)).toBe("4 min ago");
     expect(ago("2026-09-16T12:28:00Z", now)).toBe("3 h ago");
+  });
+
+  it("gives a moment in a zone on a 24-hour clock, even in a 12-hour locale", () => {
+    expect(weekdayTime("2026-09-16T15:30:00Z", "Europe/Amsterdam", "en-US")).toBe("Wed 17:30");
+    expect(weekdayTime("2026-09-16T15:30:00Z", "America/New_York", "en-US")).toBe("Wed 11:30");
+    // Just after midnight is 00:05, not 24:05.
+    expect(weekdayTime("2026-09-16T22:05:00Z", "Europe/Amsterdam", "en-US")).toBe("Thu 00:05");
   });
 
   it("makes initials from names", () => {

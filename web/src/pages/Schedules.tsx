@@ -1,12 +1,16 @@
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Day, Holiday, ScheduleOutcome, ScheduleRecord, ScheduleStatus, WeeklyRule } from "../api/types";
+import type { Day, Holiday, OverrideReset, Schedule, ScheduleOutcome, ScheduleRecord, ScheduleStatus, WeeklyRule } from "../api/types";
+import { normaliseHours } from "../clock";
+import { EditorPanel } from "../components/EditorPanel";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
+import { TimeInput } from "../components/TimeInput";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
+import { weekdayTime } from "../format";
 import { timeZones } from "../timezones";
 
 const DAYS: { day: Day; letter: string }[] = [
@@ -25,47 +29,51 @@ const OUTCOMES: { value: ScheduleOutcome; label: string }[] = [
   { value: "holiday", label: "Holiday" },
 ];
 
-function officeHours(zone: string): { name: string; time_zone: string; weekly: WeeklyRule[]; holidays: Holiday[] } {
+const RESETS: { value: OverrideReset; label: string; hint: string }[] = [
+  {
+    value: "next_change",
+    label: "Until the hours change",
+    hint: "Forcing ends the next time the opening hours change on their own, and the schedule follows its hours from then.",
+  },
+  {
+    value: "manual",
+    label: "Until I set it back",
+    hint: "Forcing stays, however often the opening hours change, until someone picks Follow the hours.",
+  },
+];
+
+/** A schedule not saved yet: weekday office hours in the organisation's time zone, and no name. */
+function newSchedule(zone: string): Schedule {
   return {
-    name: "Office hours",
+    name: "",
     time_zone: zone,
     weekly: [{ days: ["mon", "tue", "wed", "thu", "fri"], start: "09:00", end: "17:30" }],
     holidays: [],
   };
 }
 
+/** What the panel beside the list shows: nothing, a new schedule not saved yet, or a saved one. */
+type Opened = null | "new" | { id: string };
+
 export function Schedules() {
   const directory = useDirectory();
-  const [selected, setSelected] = useState<string | null>(null);
+  const [opened, setOpened] = useState<Opened>(null);
   const [organisationZone, setOrganisationZone] = useState("UTC");
 
   useEffect(() => {
     api.organisation.get().then((organisation) => setOrganisationZone(organisation.time_zone), toastError);
   }, []);
 
-  useEffect(() => {
-    if (!selected && directory.schedules[0]) setSelected(directory.schedules[0].id);
-  }, [directory.schedules, selected]);
-
-  const create = async () => {
-    try {
-      const created = await api.schedules.create(officeHours(organisationZone));
-      await refresh("schedules");
-      setSelected(created.id);
-      toast("Schedule created");
-    } catch (error) {
-      toastError(error);
-    }
-  };
-
-  const record = directory.schedules.find((schedule) => schedule.id === selected) ?? null;
+  const openedId = opened !== null && opened !== "new" ? opened.id : null;
+  const record = directory.schedules.find((schedule) => schedule.id === openedId) ?? null;
+  const close = () => setOpened(null);
   return (
     <>
       <Topbar
         title="Schedules"
         note={directory.loaded ? `${directory.schedules.length} schedules` : undefined}
         actions={
-          <button className="btn primary" type="button" onClick={() => void create()}>
+          <button className="btn primary" type="button" onClick={() => setOpened("new")}>
             <Icon name="plus" size={14} strokeWidth={1.8} />
             New schedule
           </button>
@@ -74,24 +82,31 @@ export function Schedules() {
       <div className="page">
         {!directory.loaded ? (
           <div className="loading">Loading…</div>
-        ) : directory.schedules.length === 0 ? (
+        ) : directory.schedules.length === 0 && opened !== "new" ? (
           <div className="card">
             <Empty title="No schedules yet">
               <span>A schedule holds opening hours and holidays in one time zone. A time schedule block branches on it.</span>
-              <button className="btn primary" type="button" onClick={() => void create()}>
-                Create office hours
+              <button className="btn primary" type="button" onClick={() => setOpened("new")}>
+                New schedule
               </button>
             </Empty>
           </div>
         ) : (
           <div className="split">
             <div className="stack-tight">
+              {directory.schedules.length === 0 ? (
+                <div className="card">
+                  <Empty title="No schedules yet">
+                    <span>A schedule holds opening hours and holidays in one time zone. A time schedule block branches on it.</span>
+                  </Empty>
+                </div>
+              ) : null}
               {directory.schedules.map((schedule) => (
                 <button
                   key={schedule.id}
                   type="button"
-                  className={schedule.id === selected ? "card panel card-choice selected" : "card panel card-choice"}
-                  onClick={() => setSelected(schedule.id)}
+                  className={schedule.id === openedId ? "card panel card-choice selected" : "card panel card-choice"}
+                  onClick={() => setOpened({ id: schedule.id })}
                 >
                   <div className="row">
                     <span className="tile t-route">
@@ -109,7 +124,13 @@ export function Schedules() {
                 </button>
               ))}
             </div>
-            {record ? <ScheduleEditor key={record.id} record={record} onDeleted={() => setSelected(null)} /> : null}
+            {opened === "new" ? (
+              <ScheduleEditor key="new" record={null} organisationZone={organisationZone} onClose={close} />
+            ) : record ? (
+              <ScheduleEditor key={record.id} record={record} organisationZone={organisationZone} onClose={close} />
+            ) : (
+              <div className="card panel hint">Pick a schedule to see or change it, or make a new one.</div>
+            )}
           </div>
         )}
       </div>
@@ -117,41 +138,68 @@ export function Schedules() {
   );
 }
 
-function ScheduleEditor({ record, onDeleted }: { record: ScheduleRecord; onDeleted: () => void }) {
-  const [name, setName] = useState(record.name);
-  const [zone, setZone] = useState(record.time_zone);
-  const [weekly, setWeekly] = useState<WeeklyRule[]>(record.weekly);
-  const [holidays, setHolidays] = useState<Holiday[]>(record.holidays);
+/** Edits a saved schedule, or a new one (`record` null) that Save creates. */
+function ScheduleEditor({
+  record,
+  organisationZone,
+  onClose,
+}: {
+  record: ScheduleRecord | null;
+  organisationZone: string;
+  onClose: () => void;
+}) {
+  const [initial] = useState<Schedule>(() => record ?? newSchedule(organisationZone));
+  const [name, setName] = useState(initial.name);
+  const [zone, setZone] = useState(initial.time_zone);
+  const [weekly, setWeekly] = useState<WeeklyRule[]>(initial.weekly);
+  const [holidays, setHolidays] = useState<Holiday[]>(initial.holidays);
   const [status, setStatus] = useState<ScheduleStatus | null>(null);
+  // How long the next force lasts; while one is set, the segment shows that one's instead.
+  const [reset, setReset] = useState<OverrideReset>(record?.override?.reset ?? "next_change");
   const [removing, setRemoving] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  const id = record?.id;
+  const updatedAt = record?.updated_at;
   useEffect(() => {
-    api.schedules.status(record.id).then(setStatus, toastError);
-  }, [record.id, record.updated_at]);
+    if (!id) return;
+    api.schedules.status(id).then(setStatus, toastError);
+  }, [id, updatedAt]);
 
+  // The hours as they would be saved: null while a time cannot be read, which keeps Save off.
+  const hours = normaliseHours(weekly);
   const changed =
+    record === null ||
     name !== record.name ||
     zone !== record.time_zone ||
-    JSON.stringify(weekly) !== JSON.stringify(record.weekly) ||
+    JSON.stringify(hours ?? weekly) !== JSON.stringify(record.weekly) ||
     JSON.stringify(holidays) !== JSON.stringify(record.holidays);
+  const ready = name.trim() !== "" && hours !== null;
+  // The stored override counts only while the status says it still decides the outcome: one that
+  // lasted until the hours changed stays stored after it lapses.
+  const forcedNow = record?.override && status?.forced ? record.override : null;
+  const shownReset = forcedNow?.reset ?? reset;
 
   const save = async () => {
+    if (hours === null) return;
     setBusy(true);
+    const schedule: Schedule = { name, time_zone: zone, weekly: hours, holidays };
     try {
-      await api.schedules.update(record.id, { name, time_zone: zone, weekly, holidays });
+      if (record) await api.schedules.update(record.id, schedule);
+      else await api.schedules.create(schedule);
       await refresh("schedules");
-      toast("Schedule saved");
+      toast(record ? "Schedule saved" : "Schedule created");
+      onClose();
     } catch (error) {
       toastError(error);
-    } finally {
       setBusy(false);
     }
   };
 
-  const force = async (forced: ScheduleOutcome | null) => {
+  const force = async (forced: ScheduleOutcome | null, until: OverrideReset) => {
+    if (!record) return;
     try {
-      if (forced) await api.schedules.force(record.id, forced, "next_change");
+      if (forced) await api.schedules.force(record.id, forced, until);
       else await api.schedules.clearOverride(record.id);
       await refresh("schedules");
       setStatus(await api.schedules.status(record.id));
@@ -160,11 +208,17 @@ function ScheduleEditor({ record, onDeleted }: { record: ScheduleRecord; onDelet
     }
   };
 
+  const chooseReset = (until: OverrideReset) => {
+    setReset(until);
+    if (forcedNow && forcedNow.reset !== until) void force(forcedNow.forced, until);
+  };
+
   const remove = async () => {
+    if (!record) return;
     try {
       await api.schedules.remove(record.id);
       await refresh("schedules");
-      onDeleted();
+      onClose();
       toast(`“${record.name}” deleted`);
     } catch (error) {
       toastError(error);
@@ -172,8 +226,26 @@ function ScheduleEditor({ record, onDeleted }: { record: ScheduleRecord; onDelet
   };
 
   return (
-    <div className="card panel stack">
-      {status ? (
+    <EditorPanel
+      title={record ? record.name : "New schedule"}
+      onClose={onClose}
+      footer={
+        <>
+          {record ? (
+            <button className="btn danger" type="button" style={{ marginRight: "auto" }} onClick={() => setRemoving(true)}>
+              Delete
+            </button>
+          ) : null}
+          <button className="btn" type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" type="button" disabled={!changed || !ready || busy} onClick={() => void save()}>
+            {busy ? "Saving…" : !record ? "Save schedule" : changed ? "Save changes" : "Saved"}
+          </button>
+        </>
+      }
+    >
+      {record && status ? (
         <div className={status.outcome === "inside" ? "notice ok" : status.outcome === "holiday" ? "notice info" : "notice warn"}>
           <Icon name="clock" />
           <span>
@@ -182,10 +254,7 @@ function ScheduleEditor({ record, onDeleted }: { record: ScheduleRecord; onDelet
             {status.next_change ? (
               <>
                 <br />
-                The hours next change at{" "}
-                <span className="mono">
-                  {new Date(status.next_change).toLocaleString(undefined, { timeZone: zone, weekday: "short", hour: "2-digit", minute: "2-digit" })}
-                </span>
+                The hours next change at <span className="mono">{weekdayTime(status.next_change, record.time_zone)}</span>
               </>
             ) : null}
           </span>
@@ -194,7 +263,7 @@ function ScheduleEditor({ record, onDeleted }: { record: ScheduleRecord; onDelet
 
       <div className="grid-2">
         <Field label="Name">
-          <input className="input" value={name} onChange={(event) => setName(event.target.value)} />
+          <input className="input" value={name} placeholder="Office hours" autoFocus={!record} onChange={(event) => setName(event.target.value)} />
         </Field>
         <Field label="Time zone">
           <select className="select" value={zone} onChange={(event) => setZone(event.target.value)}>
@@ -243,18 +312,17 @@ function ScheduleEditor({ record, onDeleted }: { record: ScheduleRecord; onDelet
               ))}
             </div>
             <div className="rule-line">
-              <input
-                className="input mono"
-                type="time"
+              <TimeInput
                 value={rule.start}
-                onChange={(event) => setWeekly(weekly.map((candidate, other) => (other === index ? { ...candidate, start: event.target.value } : candidate)))}
+                label="Start"
+                onChange={(start) => setWeekly(weekly.map((candidate, other) => (other === index ? { ...candidate, start } : candidate)))}
               />
               <span className="faint">to</span>
-              <input
-                className="input mono"
-                type="time"
+              <TimeInput
                 value={rule.end}
-                onChange={(event) => setWeekly(weekly.map((candidate, other) => (other === index ? { ...candidate, end: event.target.value } : candidate)))}
+                label="End"
+                allowEndOfDay
+                onChange={(end) => setWeekly(weekly.map((candidate, other) => (other === index ? { ...candidate, end } : candidate)))}
               />
               <button className="ghost" type="button" aria-label="Remove rule" onClick={() => setWeekly(weekly.filter((_, other) => other !== index))}>
                 <Icon name="trash" size={14} />
@@ -312,33 +380,38 @@ function ScheduleEditor({ record, onDeleted }: { record: ScheduleRecord; onDelet
 
       <div className="stack-tight">
         <span className="section-title">Force by hand</span>
-        <div className="seg wrap">
-          <button type="button" className={record.override ? "" : "on"} onClick={() => void force(null)}>
-            Follow the hours
-          </button>
-          {OUTCOMES.map((outcome) => (
-            <button
-              key={outcome.value}
-              type="button"
-              className={record.override?.forced === outcome.value ? "on" : ""}
-              onClick={() => void force(outcome.value)}
-            >
-              {outcome.label}
-            </button>
-          ))}
-        </div>
-        <span className="hint">Forcing lasts until the hours next change on their own, or until you set it back.</span>
+        {record ? (
+          <>
+            <div className="seg wrap">
+              <button type="button" className={forcedNow ? "" : "on"} onClick={() => void force(null, shownReset)}>
+                Follow the hours
+              </button>
+              {OUTCOMES.map((outcome) => (
+                <button
+                  key={outcome.value}
+                  type="button"
+                  className={forcedNow?.forced === outcome.value ? "on" : ""}
+                  onClick={() => void force(outcome.value, shownReset)}
+                >
+                  {outcome.label}
+                </button>
+              ))}
+            </div>
+            <div className="seg">
+              {RESETS.map((entry) => (
+                <button key={entry.value} type="button" className={shownReset === entry.value ? "on" : ""} onClick={() => chooseReset(entry.value)}>
+                  {entry.label}
+                </button>
+              ))}
+            </div>
+            <span className="hint">{RESETS.find((entry) => entry.value === shownReset)?.hint}</span>
+          </>
+        ) : (
+          <span className="hint">Save the schedule to force it by hand.</span>
+        )}
       </div>
 
-      <div className="panel-foot">
-        <button className="btn danger" type="button" onClick={() => setRemoving(true)}>
-          Delete
-        </button>
-        <button className="btn primary" type="button" disabled={!changed || busy} onClick={() => void save()}>
-          {busy ? "Saving…" : changed ? "Save changes" : "Saved"}
-        </button>
-      </div>
-      {removing ? (
+      {record && removing ? (
         <Confirm
           title={`Delete “${record.name}”?`}
           message="A flow that branches on it keeps it."
@@ -347,6 +420,6 @@ function ScheduleEditor({ record, onDeleted }: { record: ScheduleRecord; onDelet
           onClose={() => setRemoving(false)}
         />
       ) : null}
-    </div>
+    </EditorPanel>
   );
 }
