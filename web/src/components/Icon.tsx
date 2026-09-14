@@ -147,6 +147,12 @@ const paths = {
       <path d="M2.5 10.5v3h11v-3" />
     </>
   ),
+  signout: (
+    <>
+      <path d="M6 2.5H3.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1H6" />
+      <path d="M6.5 8h7M10.5 4.8 13.5 8l-3 3.2" />
+    </>
+  ),
   lock: (
     <>
       <rect x="3" y="7" width="10" height="7" rx="1.5" />

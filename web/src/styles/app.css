@@ -805,6 +805,7 @@ button.chip:hover {
 }
 
 .sidebar-foot {
+  flex: none;
   margin-top: auto;
   padding: 14px 18px;
   border-top: 1px solid var(--border-soft);
@@ -813,6 +814,44 @@ button.chip:hover {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+/* Who is signed in, and the way out, at the foot of every sidebar. */
+.signed-in {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  font: 13px/1.35 var(--sans);
+}
+
+.signed-in .who {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.signed-in .name,
+.signed-in .email {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.signed-in .name {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.signed-in .email {
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.signed-in .ghost {
+  flex: none;
+  margin-right: -7px;
 }
 
 .content {

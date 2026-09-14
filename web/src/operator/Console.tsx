@@ -5,7 +5,7 @@ import { type ReactNode, useEffect } from "react";
 import { api } from "../api/client";
 import type { Operator } from "../api/types";
 import { Icon, type IconName, Logo } from "../components/Icon";
-import { toastError } from "../components/Toasts";
+import { SignedIn } from "../components/SignedIn";
 import { Link, match, navigate, useLocation } from "../router";
 import { Captures } from "./Captures";
 import { OrganisationPage } from "./Organisation";
@@ -24,15 +24,6 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
   useEffect(() => {
     if (!SECTIONS.some((section) => path.startsWith(section.to))) navigate("/organisations", { replace: true });
   }, [path]);
-
-  const signOut = async () => {
-    try {
-      await api.operator.signOut();
-    } catch (error) {
-      toastError(error);
-    }
-    onSignedOut();
-  };
 
   const opened = match("/organisations/:id", path);
   let page: ReactNode;
@@ -61,14 +52,7 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
           ))}
         </nav>
         <div className="sidebar-foot">
-          <span className="row" style={{ justifyContent: "space-between" }}>
-            <span title={operator.email} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {operator.name}
-            </span>
-            <button className="link" type="button" onClick={() => void signOut()}>
-              Sign out
-            </button>
-          </span>
+          <SignedIn name={operator.name} email={operator.email} signOut={api.operator.signOut} onSignedOut={onSignedOut} />
           <span>siphon-pbx {release}</span>
         </div>
       </aside>

@@ -8,6 +8,7 @@ import type { Me, Operator } from "./api/types";
 import { startFor } from "./boot";
 import { Icon, type IconName, Logo } from "./components/Icon";
 import { LiveStatus } from "./components/LiveStatus";
+import { SignedIn } from "./components/SignedIn";
 import { Toasts } from "./components/Toasts";
 import { clearDirectory, useDirectory } from "./directory";
 import { FlowEditor } from "./editor/FlowEditor";
@@ -230,7 +231,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   else if (path.startsWith("/queues")) page = <Queues />;
   else if (path.startsWith("/voicemail")) page = <Mailboxes />;
   else if (path.startsWith("/prompts")) page = <Prompts />;
-  else if (path.startsWith("/settings")) page = <Settings me={me} onSignedOut={onSignedOut} />;
+  else if (path.startsWith("/settings")) page = <Settings me={me} />;
   else page = <Flows />;
 
   return (
@@ -260,6 +261,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
           ))}
         </nav>
         <div className="sidebar-foot">
+          <SignedIn name={me.user.name} email={me.user.email} signOut={api.signOut} onSignedOut={onSignedOut} />
           <LiveStatus />
           <span>siphon-pbx {release}</span>
         </div>

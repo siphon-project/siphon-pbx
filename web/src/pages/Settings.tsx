@@ -8,7 +8,7 @@ import { toast, toastError } from "../components/Toasts";
 import { avatarTint, initials } from "../format";
 import { timeZones } from "../timezones";
 
-export function Settings({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
+export function Settings({ me }: { me: Me }) {
   const [organisation, setOrganisation] = useState<Organisation>(me.organisation);
   const [saved, setSaved] = useState<Organisation>(me.organisation);
   const [system, setSystem] = useState<OrganisationSystem | null>(null);
@@ -32,15 +32,6 @@ export function Settings({ me, onSignedOut }: { me: Me; onSignedOut: () => void 
     } finally {
       setBusy(false);
     }
-  };
-
-  const signOut = async () => {
-    try {
-      await api.signOut();
-    } catch (error) {
-      toastError(error);
-    }
-    onSignedOut();
   };
 
   return (
@@ -104,11 +95,6 @@ export function Settings({ me, onSignedOut }: { me: Me; onSignedOut: () => void 
                   <span style={{ fontWeight: 500 }}>{me.user.name}</span>
                   <span className="faint">{me.user.email}</span>
                 </span>
-              </div>
-              <div className="panel-foot">
-                <button className="btn" type="button" onClick={() => void signOut()}>
-                  Sign out
-                </button>
               </div>
             </div>
           </div>

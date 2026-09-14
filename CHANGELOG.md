@@ -233,3 +233,5 @@ All notable changes to siphon-pbx are documented here. The format follows
   agent after" and says what it does: an agent who lets an offered call ring out, or is busy or
   unreachable, gets no call from that queue for that long. Deleting a queue no longer claims a flow
   that sends callers into it keeps it: a queue a flow still uses cannot be deleted.
+- Sign out is in the sidebar on every page, next to who is signed in, in an organisation's app and
+  the operator console alike. It used to be only on the Settings page.
