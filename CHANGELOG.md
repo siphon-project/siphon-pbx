@@ -174,6 +174,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   first and the new one is held to the same rule as at setup. Every other session of the account
   ends, while the one that made the change goes on. A wrong current password answers 403 rather than
   401, so the page stays signed in. The change is in the audit log, with no password in its entry.
+- Sealing for secrets siphon-pbx has to read back, such as trunk passwords and authenticator-app
+  secrets (`siphon_pbx_core::seal`): AES-256-GCM under a master key, with the table, the column and the
+  row a value is stored in bound to it, so an altered value or one copied elsewhere does not open, and
+  a value sealed under another key says so. `init-secrets` creates the key once as `master_key`,
+  readable only by the user siphon-pbx runs as (uid 10001 in the image, `--key-owner` for another), and
+  siphon-pbx reads it from `SIPHON_PBX_MASTER_KEY_FILE`, refusing to start on a key file it cannot read
+  or parse; without one it starts and warns that such secrets cannot be stored. The compose stack sets
+  it. Back the key up with the database: without it, what was sealed cannot be recovered. Nothing is
+  sealed yet.
 
 ### Changed
 

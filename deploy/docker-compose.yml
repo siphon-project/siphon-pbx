@@ -12,11 +12,13 @@
 name: siphon-pbx
 
 services:
-  # One-shot: creates the stack's secrets (the database password, and the control token and engine
-  # secret the telephony stack uses) if they do not exist yet. Running it again keeps them.
+  # One-shot: creates the stack's secrets (the database password, the control token and engine secret
+  # the telephony stack uses, and the master key siphon-pbx seals stored secrets under) if they do not
+  # exist yet. Running it again keeps them.
   # As root, because a named volume starts out owned by root and this is the step that fills it. The
-  # secret is written readable by the other containers of the stack (Postgres runs as its own user)
-  # and by nothing else: no other container mounts this volume, and nothing publishes it.
+  # secrets are written readable by the other containers of the stack (Postgres runs as its own user)
+  # and by nothing else: no other container mounts this volume, and nothing publishes it. The master
+  # key is the exception: it is readable by siphon-pbx's user alone (uid 10001, the image's user).
   init:
     build:
       context: ..
@@ -56,6 +58,9 @@ services:
       SIPHON_PBX_LISTEN: 0.0.0.0:8080
       SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
       SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+      # What secrets kept in the database are sealed under; init creates it. Back it up with the
+      # database: without it, nothing sealed can be read back.
+      SIPHON_PBX_MASTER_KEY_FILE: /secrets/master_key
       # Metrics and the health check, on the compose network only (nothing publishes this port).
       SIPHON_PBX_METRICS_LISTEN: 0.0.0.0:9109
       # Continuous capture: siphon-sip and siphon-rtp send every SIP message and RTCP report here.

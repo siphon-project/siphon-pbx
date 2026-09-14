@@ -31,6 +31,7 @@ pub mod prompts;
 pub mod queues;
 pub mod references;
 pub mod schedules;
+pub mod seal;
 pub mod sessions;
 pub mod setup;
 pub mod sip_credentials;

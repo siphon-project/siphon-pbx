@@ -76,9 +76,25 @@ cargo run --release -- --config siphon-pbx.yaml
 
 Configuration is a small YAML file, or environment variables on top of it: `SIPHON_PBX_LISTEN`,
 `SIPHON_PBX_PUBLIC_URL`, `SIPHON_PBX_DATABASE_URL`, `SIPHON_PBX_DATABASE_PASSWORD_FILE`,
-`SIPHON_PBX_METRICS_LISTEN`, `SIPHON_PBX_HEP_LISTEN`, and for live calls `SIPHON_PBX_CONTROL_URL`,
-`SIPHON_PBX_CONTROL_APP` and `SIPHON_PBX_CONTROL_TOKEN_FILE`. Everything about the PBX itself lives in
-the database and is edited in the UI.
+`SIPHON_PBX_MASTER_KEY_FILE`, `SIPHON_PBX_METRICS_LISTEN`, `SIPHON_PBX_HEP_LISTEN`, and for live calls
+`SIPHON_PBX_CONTROL_URL`, `SIPHON_PBX_CONTROL_APP` and `SIPHON_PBX_CONTROL_TOKEN_FILE`. Everything about
+the PBX itself lives in the database and is edited in the UI.
+
+### The master key
+
+Some secrets siphon-pbx has to read back, such as a trunk's password or an authenticator app's secret,
+so they cannot be kept as digests the way sign-in passwords, phone passwords and tokens are. They are
+sealed instead, with AES-256-GCM under a master key: 32 random bytes that `init-secrets` writes to
+`master_key` in the `secrets` volume on first start, readable by siphon-pbx's user alone, and never
+replaces. `SIPHON_PBX_MASTER_KEY_FILE` (`master_key_file` in the YAML) names the file, and the compose
+stack sets it. siphon-pbx refuses to start on a key file it cannot read or that does not hold 64
+hexadecimal characters. Without a key configured it starts, warns, and stores no such secret.
+
+**Back the key up together with the database, and store the two copies apart.** A database without
+its key is a database whose sealed secrets nobody can recover; each has to be entered again. A copy
+that holds both is as good as those secrets in plain text. Running `init-secrets` as another user than
+root, or for a siphon-pbx that runs as a uid other than the image's 10001, takes
+`--key-owner <uid>`.
 
 ### HTTPS
 

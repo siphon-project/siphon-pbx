@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::hostnames::PublicAddress;
+use crate::seal::MasterKey;
 
 /// Where siphon-pbx listens when nothing says otherwise: loopback, so a bare binary is not reachable
 /// from the network until someone decides it should be.
@@ -75,6 +76,10 @@ pub struct Config {
     /// and capture work and no call is handed to this process.
     #[serde(default)]
     pub control: Option<ControlConfig>,
+    /// A file holding the master key that secrets kept in the database are sealed under, as 64
+    /// hexadecimal characters; `init-secrets` creates one. Without it no such secret can be stored.
+    #[serde(default)]
+    pub master_key_file: Option<PathBuf>,
 }
 
 /// How to reach Postgres.
@@ -125,6 +130,7 @@ impl Default for Config {
             capture_retention_days: default_retention_days(),
             database: DatabaseConfig::default(),
             control: None,
+            master_key_file: None,
         }
     }
 }
@@ -159,6 +165,7 @@ pub mod environment {
     pub const CAPTURE_RETENTION_DAYS: &str = "SIPHON_PBX_CAPTURE_RETENTION_DAYS";
     pub const DATABASE_URL: &str = "SIPHON_PBX_DATABASE_URL";
     pub const DATABASE_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_PASSWORD_FILE";
+    pub const MASTER_KEY_FILE: &str = "SIPHON_PBX_MASTER_KEY_FILE";
     pub const CONTROL_URL: &str = "SIPHON_PBX_CONTROL_URL";
     pub const CONTROL_APP: &str = "SIPHON_PBX_CONTROL_APP";
     pub const CONTROL_TOKEN_FILE: &str = "SIPHON_PBX_CONTROL_TOKEN_FILE";
@@ -221,6 +228,9 @@ impl Config {
         }
         if let Some(path) = lookup(environment::DATABASE_PASSWORD_FILE) {
             config.database.password_file = Some(PathBuf::from(path));
+        }
+        if let Some(path) = lookup(environment::MASTER_KEY_FILE) {
+            config.master_key_file = Some(PathBuf::from(path));
         }
         config.control = control_from(
             config.control.take(),
@@ -289,6 +299,24 @@ impl Config {
     pub fn public_address(&self) -> Result<PublicAddress, ConfigError> {
         PublicAddress::parse(&self.base_url())
             .map_err(|error| ConfigError::Invalid(error.to_string()))
+    }
+
+    /// The master key, read from `master_key_file` without surrounding whitespace; `None` when no
+    /// file is configured. An error names the file and never repeats what is in it.
+    pub fn master_key(&self) -> Result<Option<MasterKey>, ConfigError> {
+        let Some(path) = &self.master_key_file else {
+            return Ok(None);
+        };
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        MasterKey::from_hex(text.trim()).map(Some).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "{} does not hold a master key: it must be 64 hexadecimal characters",
+                path.display()
+            ))
+        })
     }
 }
 
@@ -566,6 +594,110 @@ mod tests {
         assert!(matches!(control.token(), Err(ConfigError::Invalid(_))));
         std::fs::remove_file(&path).expect("remove");
         assert!(matches!(control.token(), Err(ConfigError::Read { .. })));
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    /// A master key as its file holds it: 64 hexadecimal characters.
+    const MASTER_KEY: &str = "3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7d9f2a4c";
+
+    #[test]
+    fn the_master_key_file_comes_from_the_file_and_the_environment_overrides_it() {
+        let directory =
+            std::env::temp_dir().join(format!("siphon-pbx-master-key-file-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("siphon-pbx.yaml");
+        std::fs::write(&path, "master_key_file: /etc/siphon-pbx/master_key\n").expect("write");
+        assert_eq!(
+            Config::load(Some(&path), environment(&[]))
+                .expect("load")
+                .master_key_file,
+            Some(PathBuf::from("/etc/siphon-pbx/master_key"))
+        );
+        assert_eq!(
+            Config::load(
+                Some(&path),
+                environment(&[(environment::MASTER_KEY_FILE, "/secrets/master_key")])
+            )
+            .expect("load")
+            .master_key_file,
+            Some(PathBuf::from("/secrets/master_key"))
+        );
+        let unset = Config::load(None, environment(&[])).expect("defaults");
+        assert_eq!(unset.master_key_file, None);
+        assert!(matches!(unset.master_key(), Ok(None)));
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn the_master_key_is_read_from_its_file_trimmed() {
+        let directory =
+            std::env::temp_dir().join(format!("siphon-pbx-master-key-read-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("master_key");
+        let config = Config::load(
+            None,
+            environment(&[(
+                environment::MASTER_KEY_FILE,
+                path.to_str().expect("a UTF-8 path"),
+            )]),
+        )
+        .expect("load");
+        std::fs::write(&path, format!("{MASTER_KEY}\n")).expect("write");
+        let key = config
+            .master_key()
+            .expect("a readable key")
+            .expect("a configured key");
+        assert_eq!(
+            Some(key.id()),
+            MasterKey::from_hex(MASTER_KEY).map(|key| key.id())
+        );
+        std::fs::remove_file(&path).expect("remove");
+        assert!(matches!(config.master_key(), Err(ConfigError::Read { .. })));
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn a_malformed_master_key_is_refused_without_repeating_the_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "siphon-pbx-master-key-malformed-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("master_key");
+        let config = Config::load(
+            None,
+            environment(&[(
+                environment::MASTER_KEY_FILE,
+                path.to_str().expect("a UTF-8 path"),
+            )]),
+        )
+        .expect("load");
+        let with_a_letter_replaced = format!("{}g{}", &MASTER_KEY[..40], &MASTER_KEY[41..]);
+        for contents in [
+            String::new(),
+            " \n".to_owned(),
+            MASTER_KEY[..63].to_owned(),
+            format!("{MASTER_KEY}0"),
+            format!("{} {}", &MASTER_KEY[..32], &MASTER_KEY[32..]),
+            with_a_letter_replaced,
+            "correct horse battery staple, not a key at all".to_owned(),
+        ] {
+            std::fs::write(&path, &contents).expect("write");
+            let error = config.master_key().expect_err("a malformed key");
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error:?}");
+            let message = error.to_string();
+            let debug = format!("{error:?}");
+            assert!(
+                message.contains(&path.display().to_string()),
+                "the error does not name the file: {message}"
+            );
+            let contents = contents.trim();
+            for window in contents.as_bytes().windows(12) {
+                let window = String::from_utf8_lossy(window);
+                assert!(!message.contains(&*window), "{message} repeats {window}");
+                assert!(!debug.contains(&*window), "{debug} repeats {window}");
+            }
+        }
         std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 }

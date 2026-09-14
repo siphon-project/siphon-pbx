@@ -61,6 +61,11 @@ nothing. It is deleted when siphon-sip takes calls from configuration alone.
   database view exposing only digest HA1 values (MD5 and SHA-256), so phones keep registering while
   siphon-pbx restarts, and nobody who can read the view can register as a phone. Plaintext SIP
   passwords are shown once when generated and never stored.
+- **Secrets siphon-pbx must read back** (a trunk's password, an authenticator app's secret) are sealed
+  with AES-256-GCM under a master key that lives in a file on the secrets volume, readable by
+  siphon-pbx alone, never in the database. The table, column and row a value is stored in are its
+  additional data, so a sealed value moved to another row does not open, and a database dump alone
+  opens nothing. Losing the key makes them unrecoverable, so it is backed up with the database.
 
 ### The telephony stack
 

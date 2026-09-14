@@ -36,7 +36,8 @@ pub(crate) fn fill_random(buffer: &mut [u8]) -> Result<()> {
     SystemRandom::new().fill(buffer).map_err(|_| Error::Random)
 }
 
-fn from_hex(text: &str) -> Option<Vec<u8>> {
+/// Hex as bytes; `None` for an odd length or a pair that is not a number in base 16.
+pub(crate) fn from_hex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }

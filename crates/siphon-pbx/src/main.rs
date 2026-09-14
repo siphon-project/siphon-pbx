@@ -2,17 +2,18 @@
 //!
 //! ```text
 //! siphon-pbx [--config <file>]               run the server (API and UI)
-//! siphon-pbx init-secrets <dir>              create the secrets a compose stack needs, if missing
+//! siphon-pbx init-secrets [--key-owner <uid>] <dir>
+//!                                            create the secrets a compose stack needs, if missing
 //! siphon-pbx init-telephony <secrets> <dir>  write siphon-sip's configuration for the telephony stack
 //! siphon-pbx probe [--wait <secs>] <url>...  wait until every http URL answers 200
 //! siphon-pbx --version
 //! ```
 //!
-//! On start it waits for Postgres, applies migrations (waiting, rather than breaking an older
-//! release still running next to it during a rolling upgrade), registers itself in the instance
-//! registry and serves. Until the first operator exists it prints a one-time link to create one, at
-//! the operator address. When siphon-sip's control plane is configured it also takes the calls
-//! siphon-sip hands over.
+//! On start it reads the master key when one is configured, waits for Postgres, applies migrations
+//! (waiting, rather than breaking an older release still running next to it during a rolling
+//! upgrade), registers itself in the instance registry and serves. Until the first operator exists
+//! it prints a one-time link to create one, at the operator address. When siphon-sip's control plane
+//! is configured it also takes the calls siphon-sip hands over.
 
 mod capture;
 mod probe;
@@ -30,7 +31,7 @@ use siphon_pbx_control::clock::SystemClock;
 use siphon_pbx_control::history::DatabaseHistory;
 use siphon_pbx_control::resolve::DatabaseResolver;
 use siphon_pbx_control::supervisor::{self, Settings};
-use siphon_pbx_core::config::Config;
+use siphon_pbx_core::config::{Config, environment};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
@@ -47,21 +48,24 @@ const MIGRATION_RETRY: Duration = Duration::from_secs(10);
 const USAGE: &str = "\
 usage:
   siphon-pbx [--config <file>]               run the server
-  siphon-pbx init-secrets <dir>              create the compose stack's secrets in <dir> if missing
+  siphon-pbx init-secrets [--key-owner <uid>] <dir>
+                                             create the compose stack's secrets in <dir> if missing,
+                                             the master key owned by <uid> (default 10001)
   siphon-pbx init-telephony <secrets> <dir>  write siphon-sip's siphon.yaml into <dir>
   siphon-pbx probe [--wait <secs>] <url>...  wait until every http://<ip>:<port>/ URL answers 200
   siphon-pbx --version
 
 The configuration file is optional (YAML); SIPHON_PBX_CONFIG names one too. Environment variables
 override it: SIPHON_PBX_LISTEN, SIPHON_PBX_PUBLIC_URL, SIPHON_PBX_DATABASE_URL,
-SIPHON_PBX_DATABASE_PASSWORD_FILE, and for live calls SIPHON_PBX_CONTROL_URL,
-SIPHON_PBX_CONTROL_APP and SIPHON_PBX_CONTROL_TOKEN_FILE. Logging follows RUST_LOG (default: info).
-init-telephony reads SIPHON_PBX_SIP_ADDRESS, the address phones and trunks reach this machine at.";
+SIPHON_PBX_DATABASE_PASSWORD_FILE, SIPHON_PBX_MASTER_KEY_FILE, and for live calls
+SIPHON_PBX_CONTROL_URL, SIPHON_PBX_CONTROL_APP and SIPHON_PBX_CONTROL_TOKEN_FILE. Logging follows
+RUST_LOG (default: info). init-telephony reads SIPHON_PBX_SIP_ADDRESS, the address phones and trunks
+reach this machine at.";
 
 #[derive(Debug)]
 enum Command {
     Serve { config: Option<PathBuf> },
-    InitSecrets { directory: PathBuf },
+    InitSecrets { directory: PathBuf, key_owner: u32 },
     InitTelephony { secrets: PathBuf, config: PathBuf },
     Probe { wait: Duration, urls: Vec<String> },
     Version,
@@ -74,9 +78,20 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
         [flag, path] if flag == "--config" => Ok(Command::Serve {
             config: Some(PathBuf::from(path)),
         }),
-        [command, directory] if command == "init-secrets" => Ok(Command::InitSecrets {
-            directory: PathBuf::from(directory),
-        }),
+        [command, directory] if command == "init-secrets" && !directory.starts_with('-') => {
+            Ok(Command::InitSecrets {
+                directory: PathBuf::from(directory),
+                key_owner: secrets::DEFAULT_KEY_OWNER,
+            })
+        }
+        [command, flag, owner, directory] if command == "init-secrets" && flag == "--key-owner" => {
+            Ok(Command::InitSecrets {
+                directory: PathBuf::from(directory),
+                key_owner: owner
+                    .parse()
+                    .map_err(|_| format!("--key-owner takes a numeric uid, not {owner:?}"))?,
+            })
+        }
         [command, secrets, config] if command == "init-telephony" => Ok(Command::InitTelephony {
             secrets: PathBuf::from(secrets),
             config: PathBuf::from(config),
@@ -124,7 +139,10 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Command::InitSecrets { directory } => match secrets::init(&directory) {
+        Command::InitSecrets {
+            directory,
+            key_owner,
+        } => match secrets::init(&directory, key_owner) {
             Ok(created) => {
                 for name in created {
                     println!("created {}", directory.join(name).display());
@@ -209,6 +227,18 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         }),
         None => None,
     };
+    // The master key likewise: a key file that is configured but unreadable or malformed stops the
+    // process now, not when someone first stores a secret.
+    match config
+        .master_key()
+        .map_err(|error| format!("cannot load the master key: {error}"))?
+    {
+        Some(key) => tracing::info!(key_id = %key.id(), "master key loaded"),
+        None => tracing::warn!(
+            "no master key is configured ({}), so trunk passwords and authenticator-app secrets cannot be stored",
+            environment::MASTER_KEY_FILE
+        ),
+    }
 
     let database = Database::new(&config.database).map_err(|error| error.to_string())?;
     database
@@ -451,6 +481,44 @@ mod tests {
         ));
         assert!(parse(&arguments(&["--config"])).is_err());
         assert!(parse(&arguments(&["serve", "now"])).is_err());
+    }
+
+    #[test]
+    fn init_secrets_gives_the_master_key_to_the_images_user_unless_told_otherwise() {
+        match parse(&arguments(&["init-secrets", "/secrets"])) {
+            Ok(Command::InitSecrets {
+                directory,
+                key_owner,
+            }) => {
+                assert_eq!(directory, PathBuf::from("/secrets"));
+                assert_eq!(key_owner, 10001);
+            }
+            other => panic!("expected init-secrets, got {other:?}"),
+        }
+        match parse(&arguments(&[
+            "init-secrets",
+            "--key-owner",
+            "1000",
+            "/srv/secrets",
+        ])) {
+            Ok(Command::InitSecrets {
+                directory,
+                key_owner,
+            }) => {
+                assert_eq!(directory, PathBuf::from("/srv/secrets"));
+                assert_eq!(key_owner, 1000);
+            }
+            other => panic!("expected init-secrets, got {other:?}"),
+        }
+        for refused in [
+            &["init-secrets", "--key-owner", "siphon-pbx", "/secrets"][..],
+            &["init-secrets", "--key-owner", "-1", "/secrets"],
+            &["init-secrets", "--key-owner", "1000"],
+            &["init-secrets", "--key-owner"],
+            &["init-secrets", "--owner", "1000", "/secrets"],
+        ] {
+            assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

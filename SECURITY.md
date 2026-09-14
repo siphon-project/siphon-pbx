@@ -43,6 +43,23 @@ until the first tagged release.
 - **Behind a reverse proxy, pass Host through unchanged.** A proxy that rewrites Host to one name makes
   every request look like that one site.
 
+## Secrets at rest
+
+- **Hashed where they only have to be checked.** Sign-in passwords are PBKDF2 hashes, phone passwords
+  are kept as their digest HA1 values, and session, invite and API tokens as SHA-256.
+- **Sealed where they have to be read back.** A trunk's password or an authenticator app's secret is
+  sealed with AES-256-GCM under the master key, with the table, the column and the row it is stored in
+  bound to it as additional data. An altered value does not open, and neither does one copied into
+  another row or column.
+- **The master key is a file, never a database row.** `init-secrets` creates it once, 0600 and owned
+  by the user siphon-pbx runs as, so the other containers that mount the secrets volume cannot read
+  it. A dump of the database alone opens no sealed secret.
+- **Losing the key loses what was sealed under it.** Nothing opens a sealed secret without its key.
+  Back the key up with the database, but keep the two copies apart: together they are as good as the
+  secrets in plain text.
+- **No key, no sealed secrets.** siphon-pbx starts without a master key and says so in its log; what
+  would be sealed is refused rather than stored in the clear.
+
 ## Supply chain
 
 Dependencies are gated on every pull request with `cargo-deny` (bans, licences,
