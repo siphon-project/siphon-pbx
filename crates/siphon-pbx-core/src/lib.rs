@@ -9,9 +9,12 @@
 pub mod accounts;
 pub mod api_tokens;
 pub mod audit;
+pub mod base64url;
 pub mod calls;
 pub mod capture;
+pub mod cbor;
 pub mod config;
+pub mod cose;
 pub mod counts;
 pub mod db;
 pub mod directory;
@@ -26,6 +29,7 @@ pub mod mailboxes;
 pub mod migrate;
 pub mod operators;
 pub mod organisation;
+pub mod passkeys;
 pub mod password;
 pub mod prompts;
 pub mod queues;
@@ -44,6 +48,7 @@ pub mod time;
 pub mod toggles;
 pub mod totp;
 pub mod wav;
+pub mod webauthn;
 
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +100,10 @@ uuid_id!(
 uuid_id!(
     /// An API token of an organisation.
     ApiTokenId
+);
+uuid_id!(
+    /// A passkey of a user or an operator.
+    PasskeyId
 );
 
 /// Whether `text` is a UUID in its canonical hyphenated form. Identifiers in URLs are checked with

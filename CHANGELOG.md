@@ -213,6 +213,24 @@ All notable changes to siphon-pbx are documented here. The format follows
   for the app, the recovery codes once after confirming, new codes, and turning it off. siphon-pbx now
   hands the master key to the API; without one, turning it on and finishing a second step answer 503
   (`master_key`). There is no QR code yet: no independent QR decoder was at hand to check one against.
+- Passkeys, in storage, for an organisation's users and operators alike (`siphon_pbx_core::passkeys`).
+  WebAuthn is checked by siphon-pbx itself (`siphon_pbx_core::webauthn`, with a bounded CBOR reader in
+  `cbor` and COSE keys in `cose`), held to the test vectors of the W3C Web Authentication Level 3
+  recommendation and to RFC 8949 appendix A. A passkey signs with ES256, EdDSA on Ed25519, or RS256 with
+  a key of at least 2048 bits, is added only without an attestation statement, and is always used with
+  the user present and verified, so it counts as both factors and signs in without the authenticator
+  app's code. Adding one takes the account's password, both before the browser is asked to make it and
+  when it is stored, so a session alone cannot add one. Adding one and signing in are ceremonies of five
+  minutes whose challenges are kept only as SHA-256 and work once, and a refused answer uses its ceremony
+  up. At most 1000 sign-ins wait at once on an organisation's hostnames, and 1000 at the operator
+  address; past that, starting one is refused without writing anything until one expires. A passkey
+  works only on the hostname it was added on: an organisation's on its own hostnames, an operator's at
+  the operator address. Signing in names no account; the passkey's credential id finds it, the user
+  handle has to match it, and a signature counter that does not go up refuses the sign-in and is
+  recorded as a possibly copied
+  authenticator. Renaming takes nothing more, deleting takes the password. Adding, renaming, deleting,
+  signing in and a possible copy are in the audit log under the passkey's name. Not reachable from the
+  API yet.
 
 ### Changed
 

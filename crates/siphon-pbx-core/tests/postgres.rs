@@ -7,20 +7,23 @@
 // Test helpers unwrap: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use serde_json::{Value, json};
 use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
 use siphon_pbx_core::audit::{self, Actor, AuditScope};
 use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture::{self, CaptureScope, Packet};
+use siphon_pbx_core::cose::Algorithm;
 use siphon_pbx_core::error::Error;
 use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate};
 use siphon_pbx_core::flows::{self, PublishOutcome};
-use siphon_pbx_core::hostnames::{self, Hostname};
+use siphon_pbx_core::hostnames::{self, Hostname, PublicAddress};
 use siphon_pbx_core::invites;
 use siphon_pbx_core::mailboxes::{self, MailboxSettings};
 use siphon_pbx_core::migrate::{MIGRATIONS, Migration, MigrationError, latest_version, migrate};
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
+use siphon_pbx_core::passkeys::{self, Finished, PasskeyRefusal, RelyingParty};
 use siphon_pbx_core::references::{self, FlowUse};
 use siphon_pbx_core::schedules::{self, OverrideRequest};
 use siphon_pbx_core::seal::{self, Context, MasterKey};
@@ -30,11 +33,12 @@ use siphon_pbx_core::second_factor::{
 use siphon_pbx_core::sessions::NewSession;
 use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
 use siphon_pbx_core::tenants;
-use siphon_pbx_core::testing::TestDatabase;
+use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::toggles::{self, ToggleSettings};
+use siphon_pbx_core::webauthn::Refusal;
 use siphon_pbx_core::{
-    ApiTokenId, FlowId, TenantId, UserId, directory, instances, password, prompts, queues,
-    sessions, sip_credentials, totp,
+    ApiTokenId, FlowId, PasskeyId, TenantId, UserId, base64url, directory, instances, password,
+    prompts, queues, sessions, sip_credentials, totp,
 };
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
@@ -5569,5 +5573,1206 @@ async fn a_right_code_before_the_tenth_wrong_one_starts_the_count_over() {
             "locked"
         ]
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// The siphon-pbx the passkey tests run: its operator address is pbx.test, over plain HTTP.
+fn public_address() -> PublicAddress {
+    PublicAddress::parse("http://pbx.test").unwrap()
+}
+
+/// The relying party at `host` of that siphon-pbx.
+fn relying_party(host: &str) -> RelyingParty {
+    RelyingParty::at(&public_address(), &Hostname::parse(host).unwrap()).unwrap()
+}
+
+/// What a finished ceremony that should have succeeded came to.
+fn done<T>(finished: Finished<T>) -> T {
+    match finished {
+        Finished::Done(value) => value,
+        Finished::Refused(refusal) => panic!("refused: {refusal}"),
+    }
+}
+
+/// Why a finished ceremony that should have been refused was.
+fn refused<T>(finished: Finished<T>) -> PasskeyRefusal {
+    match finished {
+        Finished::Done(_) => panic!("not refused"),
+        Finished::Refused(refusal) => refusal,
+    }
+}
+
+/// A new session of `account`, to add a passkey in: adding one is proven by a session of the account and its
+/// password.
+async fn session_token(test: &TestDatabase, account: Actor<'_>) -> String {
+    match account {
+        Actor::User(user) => sessions::start(&test.database, &user.user_id).await,
+        Actor::Operator(operator) => {
+            operators::start_session(&test.database, &operator.operator_id).await
+        }
+    }
+    .expect("a session")
+    .token
+}
+
+/// The options of adding a passkey to `account` at `host`, started at `now` with the account's password, as
+/// the browser gets them.
+async fn registration_options(test: &TestDatabase, account: Actor<'_>, host: &str) -> Value {
+    let token = session_token(test, account).await;
+    match passkeys::start_registration(
+        &test.database,
+        &relying_party(host),
+        account,
+        &token,
+        PASSWORD,
+        now(),
+    )
+    .await
+    .expect("options")
+    {
+        PasswordChecked::Done(options) => serde_json::to_value(options).unwrap(),
+        PasswordChecked::WrongPassword => panic!("the password was refused"),
+    }
+}
+
+/// The passkey named `name` that the browser's `answer` adds, sent with `password`.
+fn new_passkey(name: &str, password: &str, answer: &Value) -> passkeys::NewPasskey {
+    passkeys::NewPasskey {
+        name: name.to_owned(),
+        password: password.to_owned(),
+        credential: serde_json::from_value(answer.clone()).unwrap(),
+    }
+}
+
+/// Finish adding a passkey named `name` to `account` at `host` with `answer` and the account's password, at
+/// `at`.
+async fn finish_registration_at(
+    test: &TestDatabase,
+    account: Actor<'_>,
+    host: &str,
+    name: &str,
+    answer: &Value,
+    at: jiff::Timestamp,
+) -> Finished<passkeys::Passkey> {
+    let token = session_token(test, account).await;
+    match passkeys::finish_registration(
+        &test.database,
+        &relying_party(host),
+        account,
+        &token,
+        &new_passkey(name, PASSWORD, answer),
+        at,
+    )
+    .await
+    .expect("finished")
+    {
+        PasswordChecked::Done(finished) => finished,
+        PasswordChecked::WrongPassword => panic!("the password was refused"),
+    }
+}
+
+/// The options of a sign-in that started, as the browser gets them.
+fn options_of(start: passkeys::SignInStart) -> Value {
+    match start {
+        passkeys::SignInStart::Started(options) => serde_json::to_value(options).unwrap(),
+        passkeys::SignInStart::TooMany => panic!("too many sign-ins are waiting"),
+    }
+}
+
+/// Add a passkey named `name`, signing with `algorithm`, to `account` at `host`, made by `authenticator`.
+async fn add_passkey(
+    test: &TestDatabase,
+    authenticator: &mut SoftwareAuthenticator,
+    account: Actor<'_>,
+    host: &str,
+    name: &str,
+    algorithm: Algorithm,
+) -> passkeys::Passkey {
+    let options = registration_options(test, account, host).await;
+    let answer = authenticator
+        .register(&options, relying_party(host).origin(), algorithm)
+        .expect("an answer");
+    done(finish_registration_at(test, account, host, name, &answer, now()).await)
+}
+
+/// The options of a user's sign-in to `tenant` at `host`, started at `at`.
+async fn user_sign_in_options(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    host: &str,
+    at: jiff::Timestamp,
+) -> Value {
+    options_of(
+        passkeys::start_user_sign_in(
+            &test.database,
+            tenant,
+            &relying_party(host),
+            passkeys::SIGN_IN_CEREMONY_LIMIT,
+            at,
+        )
+        .await
+        .expect("options"),
+    )
+}
+
+/// Finish a user's sign-in to `tenant` at `host` with `answer`, at `at`.
+async fn finish_user_sign_in_at(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    host: &str,
+    answer: &Value,
+    at: jiff::Timestamp,
+) -> Finished<NewSession> {
+    passkeys::finish_user_sign_in(
+        &test.database,
+        tenant,
+        &relying_party(host),
+        &serde_json::from_value(answer.clone()).unwrap(),
+        at,
+    )
+    .await
+    .expect("finished")
+}
+
+/// A user's whole sign-in to `tenant` at `host` with `authenticator`'s passkey `index`, at `now`.
+async fn passkey_sign_in(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    host: &str,
+    authenticator: &mut SoftwareAuthenticator,
+    index: usize,
+) -> Finished<NewSession> {
+    let options = user_sign_in_options(test, tenant, host, now()).await;
+    let answer = authenticator
+        .sign_in_with(index, &options, relying_party(host).origin())
+        .expect("an answer");
+    finish_user_sign_in_at(test, tenant, host, &answer, now()).await
+}
+
+/// An operator's whole sign-in at `host` with `authenticator`'s passkey `index`, at `now`.
+async fn operator_passkey_sign_in(
+    test: &TestDatabase,
+    host: &str,
+    authenticator: &mut SoftwareAuthenticator,
+    index: usize,
+) -> Finished<NewSession> {
+    let party = relying_party(host);
+    let options = options_of(
+        passkeys::start_operator_sign_in(
+            &test.database,
+            &party,
+            passkeys::SIGN_IN_CEREMONY_LIMIT,
+            now(),
+        )
+        .await
+        .expect("options"),
+    );
+    let answer = authenticator
+        .sign_in_with(index, &options, party.origin())
+        .expect("an answer");
+    passkeys::finish_operator_sign_in(
+        &test.database,
+        &party,
+        &serde_json::from_value(answer).unwrap(),
+        now(),
+    )
+    .await
+    .expect("finished")
+}
+
+/// The signature counter stored for the passkey named `name` in `table`.
+async fn stored_count(test: &TestDatabase, table: &str, name: &str) -> i64 {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            &format!("SELECT sign_count FROM {table} WHERE name = $1"),
+            &[&name],
+        )
+        .await
+        .expect("the passkey")
+        .get(0)
+}
+
+/// How many rows `table` has.
+async fn rows_in(test: &TestDatabase, table: &str) -> i64 {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+        .await
+        .expect("count")
+        .get(0)
+}
+
+/// Other Office on other.test, its administrator invited with the same address and password as the
+/// office's.
+async fn other_organisation(test: &TestDatabase, issuer: &SessionOperator) -> TenantId {
+    let database = &test.database;
+    let other = tenants::create(database, issuer, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    hostnames::add(
+        database,
+        issuer,
+        &other,
+        &Hostname::parse("other.test").unwrap(),
+        &Hostname::parse("pbx.test").unwrap(),
+    )
+    .await
+    .expect("hostname");
+    let invite = invites::issue(database, &other, "admin@example.com", issuer)
+        .await
+        .expect("invite");
+    invites::accept(
+        database,
+        &other,
+        &invite.token,
+        &TenantSetup {
+            organisation: amsterdam("Other Office"),
+            administrator: InvitedAdministrator {
+                name: "Alex Morgan".to_owned(),
+                password: PASSWORD.to_owned(),
+            },
+            extensions: None,
+        },
+    )
+    .await
+    .expect("accept");
+    other
+}
+
+#[tokio::test]
+async fn a_user_adds_passkeys_and_signs_in_with_one_without_a_password_or_an_authenticator_code() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    // The account has an authenticator app too, which a passkey does not ask for.
+    turn_on(&test, account, &session.token).await;
+
+    let party = relying_party("office.test");
+    assert_eq!(party.origin(), "http://office.test");
+    let options = registration_options(&test, account, "office.test").await;
+    assert_eq!(
+        options["rp"],
+        json!({ "id": "office.test", "name": "Example Office" })
+    );
+    assert_eq!(options["user"]["name"], "admin@example.com");
+    assert_eq!(options["user"]["displayName"], "Alex Morgan");
+    // The user handle is the sixteen bytes of the account's UUID.
+    let uuid = user.as_str().replace('-', "");
+    let uuid_bytes: Vec<u8> = (0..uuid.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&uuid[index..index + 2], 16).unwrap())
+        .collect();
+    assert_eq!(
+        base64url::decode(options["user"]["id"].as_str().unwrap()),
+        Some(uuid_bytes)
+    );
+    assert_eq!(
+        base64url::decode(options["challenge"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        32
+    );
+    assert_eq!(
+        options["pubKeyCredParams"],
+        json!([
+            { "type": "public-key", "alg": -7 },
+            { "type": "public-key", "alg": -8 },
+            { "type": "public-key", "alg": -257 }
+        ])
+    );
+    assert_eq!(
+        options["authenticatorSelection"],
+        json!({ "residentKey": "required", "requireResidentKey": true, "userVerification": "required" })
+    );
+    assert_eq!(options["attestation"], "none");
+    assert_eq!(options["timeout"], 300000);
+    assert_eq!(options["excludeCredentials"], json!([]));
+
+    let mut authenticator = SoftwareAuthenticator::default();
+    let answer = authenticator
+        .register(&options, party.origin(), Algorithm::Es256)
+        .expect("an answer");
+    let laptop = done(
+        finish_registration_at(&test, account, "office.test", " Laptop ", &answer, now()).await,
+    );
+    assert_eq!(laptop.name, "Laptop");
+    assert_eq!(laptop.hostname, "office.test");
+    assert_eq!(laptop.created_at, now());
+    assert_eq!(laptop.last_used_at, None);
+
+    // Adding another tells the browser to leave out the one the account has.
+    let options = registration_options(&test, account, "office.test").await;
+    assert_eq!(
+        options["excludeCredentials"],
+        json!([{
+            "type": "public-key",
+            "id": base64url::encode(&authenticator.credentials[0].credential_id),
+            "transports": ["internal"]
+        }])
+    );
+    // The authenticator that holds it makes no second one; another device does.
+    assert!(
+        authenticator
+            .register(&options, party.origin(), Algorithm::Ed25519)
+            .is_err()
+    );
+    let mut phone_authenticator = SoftwareAuthenticator::default();
+    let answer = phone_authenticator
+        .register(&options, party.origin(), Algorithm::Ed25519)
+        .expect("an answer");
+    // Added a second later, so oldest first puts it after the laptop's.
+    let phone = done(
+        finish_registration_at(&test, account, "office.test", "Phone", &answer, later(1)).await,
+    );
+    assert_eq!(phone.created_at, later(1));
+    assert_eq!(
+        passkeys::list(database, account).await.expect("passkeys"),
+        vec![laptop.clone(), phone.clone()]
+    );
+
+    // Signing in names no passkey: the browser offers the ones it holds for the hostname. Each passkey
+    // signs in on its own, with no second step.
+    let options = user_sign_in_options(&test, &tenant, "office.test", now()).await;
+    assert_eq!(
+        options,
+        json!({
+            "challenge": options["challenge"],
+            "timeout": 300000,
+            "rpId": "office.test",
+            "allowCredentials": [],
+            "userVerification": "required"
+        })
+    );
+    for device in [&mut authenticator, &mut phone_authenticator] {
+        let options = user_sign_in_options(&test, &tenant, "office.test", later(60)).await;
+        let answer = device.sign_in(&options, party.origin()).expect("an answer");
+        let signed_in =
+            done(finish_user_sign_in_at(&test, &tenant, "office.test", &answer, later(60)).await);
+        assert!(user_signed_in(&test, &tenant, &signed_in.token).await);
+    }
+    let listed = passkeys::list(database, account).await.expect("passkeys");
+    assert!(
+        listed
+            .iter()
+            .all(|passkey| passkey.last_used_at == Some(later(60)))
+    );
+    assert_eq!(stored_count(&test, "passkeys", "Laptop").await, 1);
+
+    // Every answered ceremony is gone; the one started and never answered waits out its five minutes.
+    assert_eq!(rows_in(&test, "passkey_ceremonies").await, 1);
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 4)
+        .await
+        .expect("audit log");
+    let recorded: Vec<(&str, &str)> = log
+        .iter()
+        .map(|entry| (entry.action.as_str(), entry.subject.as_str()))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            ("passkey.signed_in", "Phone"),
+            ("passkey.signed_in", "Laptop"),
+            ("passkey.added", "Phone"),
+            ("passkey.added", "Laptop"),
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_passkey_ceremony_is_answered_once_within_five_minutes_and_a_refusal_uses_it_up() {
+    let (test, tenant, _user) = set_up().await;
+    let (administrator, _) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    let party = relying_party("office.test");
+    let mut authenticator = SoftwareAuthenticator::default();
+
+    // A registration's answer counts once, however soon it comes again.
+    let options = registration_options(&test, account, "office.test").await;
+    let answer = authenticator
+        .register(&options, party.origin(), Algorithm::Es256)
+        .expect("an answer");
+    done(
+        finish_registration_at(&test, account, "office.test", "Laptop", &answer, later(299)).await,
+    );
+    assert_eq!(
+        refused(
+            finish_registration_at(&test, account, "office.test", "Laptop", &answer, now()).await
+        ),
+        PasskeyRefusal::CeremonyNotFound
+    );
+    // Five minutes on, a registration's ceremony has expired, and it is gone.
+    let options = registration_options(&test, account, "office.test").await;
+    let late = SoftwareAuthenticator::default()
+        .register(&options, party.origin(), Algorithm::Es256)
+        .expect("an answer");
+    for at in [later(300), now()] {
+        assert_eq!(
+            refused(finish_registration_at(&test, account, "office.test", "Late", &late, at).await),
+            PasskeyRefusal::CeremonyNotFound
+        );
+    }
+    assert_eq!(
+        passkeys::list(&test.database, account)
+            .await
+            .expect("passkeys")
+            .len(),
+        1
+    );
+
+    // The same for signing in.
+    let options = user_sign_in_options(&test, &tenant, "office.test", now()).await;
+    let answer = authenticator
+        .sign_in_with(0, &options, party.origin())
+        .expect("an answer");
+    done(finish_user_sign_in_at(&test, &tenant, "office.test", &answer, now()).await);
+    assert_eq!(
+        refused(finish_user_sign_in_at(&test, &tenant, "office.test", &answer, now()).await),
+        PasskeyRefusal::CeremonyNotFound
+    );
+    let options = user_sign_in_options(&test, &tenant, "office.test", now()).await;
+    let answer = authenticator
+        .sign_in_with(0, &options, party.origin())
+        .expect("an answer");
+    assert_eq!(
+        refused(finish_user_sign_in_at(&test, &tenant, "office.test", &answer, later(300)).await),
+        PasskeyRefusal::CeremonyNotFound
+    );
+
+    // An answer refused for its origin uses the ceremony up: the right answer after it finds none.
+    let options = user_sign_in_options(&test, &tenant, "office.test", now()).await;
+    for (origin, refusal) in [
+        (
+            "https://office.test",
+            PasskeyRefusal::Verification(Refusal::WrongOrigin),
+        ),
+        ("http://office.test", PasskeyRefusal::CeremonyNotFound),
+    ] {
+        let answer = authenticator
+            .sign_in_with(0, &options, origin)
+            .expect("an answer");
+        assert_eq!(
+            refused(finish_user_sign_in_at(&test, &tenant, "office.test", &answer, now()).await),
+            refusal,
+            "{origin}"
+        );
+    }
+    // A port the public URL does not have is another origin too.
+    let options = user_sign_in_options(&test, &tenant, "office.test", now()).await;
+    let answer = authenticator
+        .sign_in_with(0, &options, "http://office.test:8080")
+        .expect("an answer");
+    assert_eq!(
+        refused(finish_user_sign_in_at(&test, &tenant, "office.test", &answer, now()).await),
+        PasskeyRefusal::Verification(Refusal::WrongOrigin)
+    );
+
+    // A registration's challenge does not finish a sign-in.
+    let options = registration_options(&test, account, "office.test").await;
+    let answer = authenticator
+        .sign_in_with(
+            0,
+            &json!({ "challenge": options["challenge"], "rpId": "office.test" }),
+            party.origin(),
+        )
+        .expect("an answer");
+    assert_eq!(
+        refused(finish_user_sign_in_at(&test, &tenant, "office.test", &answer, now()).await),
+        PasskeyRefusal::CeremonyNotFound
+    );
+    // Nothing was signed in by any of it but the one right answer, and no challenge is kept in the clear.
+    let challenge = base64url::decode(options["challenge"].as_str().unwrap()).unwrap();
+    let kept: Vec<Vec<u8>> = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query("SELECT challenge_hash FROM passkey_ceremonies", &[])
+        .await
+        .expect("ceremonies")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let challenge_hash = ring::digest::digest(&ring::digest::SHA256, &challenge);
+    assert!(kept.contains(&challenge_hash.as_ref().to_vec()));
+    assert!(!kept.contains(&challenge));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisations_passkey_is_not_found_on_another_organisation_or_at_the_operator_address_and_the_reverse()
+ {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let issuer = the_operator(&test).await;
+    let other = other_organisation(&test, &issuer).await;
+    let (administrator, _) = administrator_session(&test, &tenant).await;
+    let mut office_authenticator = SoftwareAuthenticator::default();
+    add_passkey(
+        &test,
+        &mut office_authenticator,
+        Actor::User(&administrator),
+        "office.test",
+        "Laptop",
+        Algorithm::Es256,
+    )
+    .await;
+    assert!(matches!(
+        passkey_sign_in(&test, &tenant, "office.test", &mut office_authenticator, 0).await,
+        Finished::Done(_)
+    ));
+
+    // Signed for the other organisation's hostname, the office's passkey is not among its accounts, though
+    // the same address and password have one there; nor among the operators'.
+    assert_eq!(
+        refused(passkey_sign_in(&test, &other, "other.test", &mut office_authenticator, 0).await),
+        PasskeyRefusal::UnknownCredential
+    );
+    assert_eq!(
+        refused(operator_passkey_sign_in(&test, "pbx.test", &mut office_authenticator, 0).await),
+        PasskeyRefusal::UnknownCredential
+    );
+    // Nor on another hostname of its own organisation: it was registered on office.test.
+    hostnames::add(
+        database,
+        &issuer,
+        &tenant,
+        &Hostname::parse("branch.test").unwrap(),
+        &Hostname::parse("pbx.test").unwrap(),
+    )
+    .await
+    .expect("hostname");
+    assert_eq!(
+        refused(passkey_sign_in(&test, &tenant, "branch.test", &mut office_authenticator, 0).await),
+        PasskeyRefusal::UnknownCredential
+    );
+
+    // A ceremony is started only on its own site.
+    for (tenant, host) in [
+        (&tenant, "other.test"),
+        (&tenant, "pbx.test"),
+        (&other, "office.test"),
+    ] {
+        assert!(
+            matches!(
+                passkeys::start_user_sign_in(
+                    database,
+                    tenant,
+                    &relying_party(host),
+                    passkeys::SIGN_IN_CEREMONY_LIMIT,
+                    now()
+                )
+                .await,
+                Err(Error::Invalid(_))
+            ),
+            "{host}"
+        );
+    }
+    let administrator_token = session_token(&test, Actor::User(&administrator)).await;
+    assert!(matches!(
+        passkeys::start_registration(
+            database,
+            &relying_party("other.test"),
+            Actor::User(&administrator),
+            &administrator_token,
+            PASSWORD,
+            now()
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        passkeys::start_operator_sign_in(
+            database,
+            &relying_party("office.test"),
+            passkeys::SIGN_IN_CEREMONY_LIMIT,
+            now()
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        RelyingParty::at(&public_address(), &Hostname::parse("192.0.2.10").unwrap()),
+        Err(Error::Invalid(_))
+    ));
+
+    // The user handle has to be the passkey's account's.
+    for handle in [json!(base64url::encode(&[0; 16])), Value::Null] {
+        let options = user_sign_in_options(&test, &tenant, "office.test", now()).await;
+        let mut answer = office_authenticator
+            .sign_in_with(0, &options, "http://office.test")
+            .expect("an answer");
+        answer["response"]["userHandle"] = handle;
+        assert_eq!(
+            refused(finish_user_sign_in_at(&test, &tenant, "office.test", &answer, now()).await),
+            PasskeyRefusal::WrongUser
+        );
+    }
+
+    // An operator's passkey signs in at the operator address, and is not found on an organisation's
+    // hostname, nor added there.
+    let mut operator_authenticator = SoftwareAuthenticator::default();
+    add_passkey(
+        &test,
+        &mut operator_authenticator,
+        Actor::Operator(&issuer),
+        "pbx.test",
+        "Console key",
+        Algorithm::Ed25519,
+    )
+    .await;
+    let signed_in =
+        done(operator_passkey_sign_in(&test, "pbx.test", &mut operator_authenticator, 0).await);
+    assert!(operator_signed_in(&test, &signed_in.token).await);
+    assert_eq!(
+        refused(
+            passkey_sign_in(
+                &test,
+                &tenant,
+                "office.test",
+                &mut operator_authenticator,
+                0
+            )
+            .await
+        ),
+        PasskeyRefusal::UnknownCredential
+    );
+    let issuer_token = session_token(&test, Actor::Operator(&issuer)).await;
+    assert!(matches!(
+        passkeys::start_registration(
+            database,
+            &relying_party("office.test"),
+            Actor::Operator(&issuer),
+            &issuer_token,
+            PASSWORD,
+            now()
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_signature_counter_that_does_not_go_up_refuses_the_sign_in_and_is_recorded() {
+    let (test, tenant, _user) = set_up().await;
+    let (administrator, _) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    let mut authenticator = SoftwareAuthenticator::default();
+    add_passkey(
+        &test,
+        &mut authenticator,
+        account,
+        "office.test",
+        "Laptop",
+        Algorithm::Es256,
+    )
+    .await;
+    for count in [1, 2] {
+        done(passkey_sign_in(&test, &tenant, "office.test", &mut authenticator, 0).await);
+        assert_eq!(stored_count(&test, "passkeys", "Laptop").await, count);
+    }
+
+    // A copy of the authenticator that missed the last sign-in sends a counter that is no higher, then one
+    // that is lower: both are refused, recorded, and change nothing stored.
+    for sent in [2, 1] {
+        authenticator.credentials[0].sign_count = sent - 1;
+        assert_eq!(
+            refused(passkey_sign_in(&test, &tenant, "office.test", &mut authenticator, 0).await),
+            PasskeyRefusal::PossibleClone,
+            "{sent}"
+        );
+        let entry = latest_entry(&test, AuditScope::Tenant(&tenant)).await;
+        assert_eq!(
+            (entry.action.as_str(), entry.subject.as_str()),
+            ("passkey.possible_clone", "Laptop")
+        );
+        assert_eq!(stored_count(&test, "passkeys", "Laptop").await, 2);
+    }
+    // The next count up signs in again.
+    authenticator.credentials[0].sign_count = 2;
+    done(passkey_sign_in(&test, &tenant, "office.test", &mut authenticator, 0).await);
+    assert_eq!(stored_count(&test, "passkeys", "Laptop").await, 3);
+
+    // An authenticator that keeps no counter sends zero every time, and signs in every time.
+    let mut counterless = SoftwareAuthenticator::default();
+    add_passkey(
+        &test,
+        &mut counterless,
+        account,
+        "office.test",
+        "Security key",
+        Algorithm::Ed25519,
+    )
+    .await;
+    counterless.credentials[0].counts = false;
+    for _ in 0..2 {
+        done(passkey_sign_in(&test, &tenant, "office.test", &mut counterless, 0).await);
+    }
+    assert_eq!(stored_count(&test, "passkeys", "Security key").await, 0);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn renaming_a_passkey_is_recorded_and_deleting_one_takes_the_password() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    let mut authenticator = SoftwareAuthenticator::default();
+    let laptop = add_passkey(
+        &test,
+        &mut authenticator,
+        account,
+        "office.test",
+        "Laptop",
+        Algorithm::Es256,
+    )
+    .await;
+
+    let renamed = passkeys::rename(database, account, &laptop.id, " Work laptop ")
+        .await
+        .expect("renamed");
+    assert_eq!(
+        renamed,
+        passkeys::Passkey {
+            name: "Work laptop".to_owned(),
+            ..laptop.clone()
+        }
+    );
+    let entry = latest_entry(&test, AuditScope::Tenant(&tenant)).await;
+    assert_eq!(
+        (entry.action.as_str(), entry.subject.as_str()),
+        ("passkey.renamed", "Work laptop")
+    );
+    assert!(matches!(
+        passkeys::rename(database, account, &laptop.id, "  ").await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        passkeys::rename(database, account, &PasskeyId::new("../laptop"), "Laptop").await,
+        Err(Error::NotFound("passkey"))
+    ));
+    // Another account's passkey is not found: not the operator's to rename, nor to delete with the
+    // operator's own password.
+    let operator_session = operators::sign_in(database, "operator@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    let operator = operators::session_operator(database, &operator_session.token)
+        .await
+        .expect("session")
+        .expect("an operator");
+    assert!(matches!(
+        passkeys::rename(database, Actor::Operator(&operator), &laptop.id, "Mine").await,
+        Err(Error::NotFound("passkey"))
+    ));
+    assert!(matches!(
+        passkeys::delete(
+            database,
+            Actor::Operator(&operator),
+            &operator_session.token,
+            &laptop.id,
+            PASSWORD
+        )
+        .await,
+        Err(Error::NotFound("passkey"))
+    ));
+    assert!(
+        passkeys::list(database, Actor::Operator(&operator))
+            .await
+            .expect("passkeys")
+            .is_empty()
+    );
+
+    // Deleting takes the password of the account whose session it is sent in.
+    assert!(matches!(
+        passkeys::delete(
+            database,
+            account,
+            &session.token,
+            &laptop.id,
+            "not the password"
+        )
+        .await
+        .expect("checked"),
+        PasswordChecked::WrongPassword
+    ));
+    assert!(matches!(
+        passkeys::delete(
+            database,
+            account,
+            &operator_session.token,
+            &laptop.id,
+            PASSWORD
+        )
+        .await
+        .expect("checked"),
+        PasswordChecked::WrongPassword
+    ));
+    assert_eq!(
+        passkeys::list(database, account)
+            .await
+            .expect("passkeys")
+            .len(),
+        1
+    );
+    assert!(matches!(
+        passkeys::delete(database, account, &session.token, &laptop.id, PASSWORD)
+            .await
+            .expect("deleted"),
+        PasswordChecked::Done(())
+    ));
+    assert!(
+        passkeys::list(database, account)
+            .await
+            .expect("passkeys")
+            .is_empty()
+    );
+    let entry = latest_entry(&test, AuditScope::Tenant(&tenant)).await;
+    assert_eq!(
+        (entry.action.as_str(), entry.subject.as_str()),
+        ("passkey.deleted", "Work laptop")
+    );
+    assert!(matches!(
+        passkeys::delete(database, account, &session.token, &laptop.id, PASSWORD).await,
+        Err(Error::NotFound("passkey"))
+    ));
+    // A deleted passkey signs nobody in.
+    assert_eq!(
+        refused(passkey_sign_in(&test, &tenant, "office.test", &mut authenticator, 0).await),
+        PasskeyRefusal::UnknownCredential
+    );
+    // What the log says about passkeys is their names, never a credential.
+    let credential = base64url::encode(&authenticator.credentials[0].credential_id);
+    assert!(none_is_logged(&test, &[credential.as_str()]).await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operators_passkey_signs_the_operator_in_and_its_changes_belong_to_no_organisation() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let current = operators::sign_in(database, "operator@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    let operator = operators::session_operator(database, &current.token)
+        .await
+        .expect("session")
+        .expect("an operator");
+    let account = Actor::Operator(&operator);
+    // With an authenticator app on, the passkey still signs in on its own.
+    turn_on(&test, account, &current.token).await;
+
+    let options = registration_options(&test, account, "pbx.test").await;
+    assert_eq!(
+        options["rp"],
+        json!({ "id": "pbx.test", "name": "siphon-pbx" })
+    );
+    assert_eq!(options["user"]["name"], "operator@example.com");
+    assert_eq!(options["user"]["displayName"], "Robin Hale");
+    let mut authenticator = SoftwareAuthenticator::default();
+    let answer = authenticator
+        .register(&options, "http://pbx.test", Algorithm::Ed25519)
+        .expect("an answer");
+    let key = done(
+        finish_registration_at(&test, account, "pbx.test", "Console key", &answer, now()).await,
+    );
+    assert_eq!(key.hostname, "pbx.test");
+    assert_eq!(
+        passkeys::list(database, account).await.expect("passkeys"),
+        vec![key]
+    );
+    let signed_in = done(operator_passkey_sign_in(&test, "pbx.test", &mut authenticator, 0).await);
+    assert!(operator_signed_in(&test, &signed_in.token).await);
+    assert_eq!(
+        stored_count(&test, "operator_passkeys", "Console key").await,
+        1
+    );
+
+    let log = audit::list(database, AuditScope::Everything, None, 3)
+        .await
+        .expect("audit log");
+    let recorded: Vec<(&str, &str, Option<&TenantId>, audit::ActorKind)> = log
+        .iter()
+        .map(|entry| {
+            (
+                entry.action.as_str(),
+                entry.subject.as_str(),
+                entry.organisation_id.as_ref(),
+                entry.actor_kind,
+            )
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            (
+                "passkey.signed_in",
+                "Console key",
+                None,
+                audit::ActorKind::Operator
+            ),
+            (
+                "passkey.added",
+                "Console key",
+                None,
+                audit::ActorKind::Operator
+            ),
+            (
+                "second_factor.enabled",
+                "operator@example.com",
+                None,
+                audit::ActorKind::Operator
+            ),
+        ]
+    );
+    assert!(
+        audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+            .await
+            .expect("audit log")
+            .iter()
+            .all(|entry| !entry.action.starts_with("passkey."))
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn adding_a_passkey_takes_the_password_and_a_wrong_one_stores_nothing() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    let party = relying_party("office.test");
+    let operator_session = operators::sign_in(database, "operator@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    let operator = operators::session_operator(database, &operator_session.token)
+        .await
+        .expect("session")
+        .expect("an operator");
+
+    // Asking for the options takes the password, so a wrong one never reaches the authenticator. Neither a
+    // wrong password nor the right one sent in another account's session starts a ceremony.
+    let wrong: [(&str, &str); 2] = [
+        (session.token.as_str(), "not the password"),
+        (operator_session.token.as_str(), PASSWORD),
+    ];
+    for (token, secret) in wrong {
+        assert!(matches!(
+            passkeys::start_registration(database, &party, account, token, secret, now())
+                .await
+                .expect("checked"),
+            PasswordChecked::WrongPassword
+        ));
+    }
+    assert_eq!(rows_in(&test, "passkey_ceremonies").await, 0);
+
+    // Finishing takes it again. A wrong one stores nothing and leaves the ceremony for the right one.
+    let options = registration_options(&test, account, "office.test").await;
+    let mut authenticator = SoftwareAuthenticator::default();
+    let answer = authenticator
+        .register(&options, party.origin(), Algorithm::Es256)
+        .expect("an answer");
+    for (token, secret) in wrong {
+        assert!(matches!(
+            passkeys::finish_registration(
+                database,
+                &party,
+                account,
+                token,
+                &new_passkey("Laptop", secret, &answer),
+                now()
+            )
+            .await
+            .expect("checked"),
+            PasswordChecked::WrongPassword
+        ));
+    }
+    assert_eq!(rows_in(&test, "passkeys").await, 0);
+    assert_eq!(rows_in(&test, "passkey_ceremonies").await, 1);
+    assert!(
+        audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+            .await
+            .expect("audit log")
+            .iter()
+            .all(|entry| entry.action != "passkey.added")
+    );
+    let laptop =
+        done(finish_registration_at(&test, account, "office.test", "Laptop", &answer, now()).await);
+    assert_eq!(
+        passkeys::list(database, account).await.expect("passkeys"),
+        vec![laptop]
+    );
+
+    // An operator's the same, at the operator address.
+    let operator_account = Actor::Operator(&operator);
+    let pbx = relying_party("pbx.test");
+    assert!(matches!(
+        passkeys::start_registration(
+            database,
+            &pbx,
+            operator_account,
+            &operator_session.token,
+            "not the password",
+            now()
+        )
+        .await
+        .expect("checked"),
+        PasswordChecked::WrongPassword
+    ));
+    assert_eq!(rows_in(&test, "operator_passkey_ceremonies").await, 0);
+    let options = registration_options(&test, operator_account, "pbx.test").await;
+    let answer = SoftwareAuthenticator::default()
+        .register(&options, pbx.origin(), Algorithm::Ed25519)
+        .expect("an answer");
+    assert!(matches!(
+        passkeys::finish_registration(
+            database,
+            &pbx,
+            operator_account,
+            &operator_session.token,
+            &new_passkey("Console key", "not the password", &answer),
+            now()
+        )
+        .await
+        .expect("checked"),
+        PasswordChecked::WrongPassword
+    ));
+    assert_eq!(rows_in(&test, "operator_passkeys").await, 0);
+    done(
+        finish_registration_at(
+            &test,
+            operator_account,
+            "pbx.test",
+            "Console key",
+            &answer,
+            now(),
+        )
+        .await,
+    );
+    assert_eq!(rows_in(&test, "operator_passkeys").await, 1);
+    test.finish().await.expect("cleanup");
+}
+
+/// Whether a user's sign-in to `tenant` at `host`, with at most `limit` waiting, starts at `at`.
+async fn user_sign_in_starts(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    host: &str,
+    limit: usize,
+    at: jiff::Timestamp,
+) -> bool {
+    matches!(
+        passkeys::start_user_sign_in(&test.database, tenant, &relying_party(host), limit, at)
+            .await
+            .expect("checked"),
+        passkeys::SignInStart::Started(_)
+    )
+}
+
+/// Whether an operator's sign-in at `host`, with at most `limit` waiting, starts at `at`.
+async fn operator_sign_in_starts(
+    test: &TestDatabase,
+    host: &str,
+    limit: usize,
+    at: jiff::Timestamp,
+) -> bool {
+    matches!(
+        passkeys::start_operator_sign_in(&test.database, &relying_party(host), limit, at)
+            .await
+            .expect("checked"),
+        passkeys::SignInStart::Started(_)
+    )
+}
+
+/// How many sign-in ceremonies wait: `tenant`'s, or with none the operators'.
+async fn sign_ins_waiting(test: &TestDatabase, tenant: Option<&TenantId>) -> i64 {
+    let connection = test.database.get().await.expect("connection");
+    match tenant {
+        Some(tenant) => {
+            connection
+                .query_one(
+                    "SELECT count(*) FROM passkey_ceremonies
+                     WHERE purpose = 'sign_in' AND tenant_id = $1::text::uuid",
+                    &[&tenant.as_str()],
+                )
+                .await
+        }
+        None => {
+            connection
+                .query_one(
+                    "SELECT count(*) FROM operator_passkey_ceremonies WHERE purpose = 'sign_in'",
+                    &[],
+                )
+                .await
+        }
+    }
+    .expect("count")
+    .get(0)
+}
+
+#[tokio::test]
+async fn sign_ins_wait_up_to_a_limit_on_each_site_and_expired_ones_do_not_count() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let issuer = the_operator(&test).await;
+    let other = other_organisation(&test, &issuer).await;
+    hostnames::add(
+        database,
+        &issuer,
+        &tenant,
+        &Hostname::parse("branch.test").unwrap(),
+        &Hostname::parse("pbx.test").unwrap(),
+    )
+    .await
+    .expect("hostname");
+    let limit = 3;
+
+    // As many sign-ins as the limit allows wait on the office. The next is refused and writes nothing, on
+    // any of its hostnames, for as long as they wait.
+    for _ in 0..limit {
+        assert!(user_sign_in_starts(&test, &tenant, "office.test", limit, now()).await);
+    }
+    for (host, at) in [("office.test", now()), ("branch.test", later(299))] {
+        assert!(
+            !user_sign_in_starts(&test, &tenant, host, limit, at).await,
+            "{host}"
+        );
+    }
+    assert_eq!(sign_ins_waiting(&test, Some(&tenant)).await, 3);
+
+    // Another organisation and the operator address each have a limit of their own.
+    assert!(user_sign_in_starts(&test, &other, "other.test", limit, now()).await);
+    for _ in 0..limit {
+        assert!(operator_sign_in_starts(&test, "pbx.test", limit, now()).await);
+    }
+    assert!(!operator_sign_in_starts(&test, "pbx.test", limit, now()).await);
+    assert_eq!(sign_ins_waiting(&test, None).await, 3);
+    assert_eq!(sign_ins_waiting(&test, Some(&other)).await, 1);
+
+    // Adding a passkey is behind a session and the password: it is not held back by the sign-ins waiting,
+    // nor counted with them.
+    let (administrator, _) = administrator_session(&test, &tenant).await;
+    registration_options(&test, Actor::User(&administrator), "office.test").await;
+    assert!(user_sign_in_starts(&test, &tenant, "office.test", limit + 1, now()).await);
+    assert_eq!(sign_ins_waiting(&test, Some(&tenant)).await, 4);
+
+    // Five minutes on, every one of them has expired: they are cleared before the count, and a sign-in
+    // starts again.
+    assert!(user_sign_in_starts(&test, &tenant, "office.test", limit, later(300)).await);
+    assert_eq!(sign_ins_waiting(&test, Some(&tenant)).await, 1);
+    assert_eq!(rows_in(&test, "passkey_ceremonies").await, 1);
     test.finish().await.expect("cleanup");
 }

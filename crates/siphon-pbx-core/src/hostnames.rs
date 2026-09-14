@@ -283,6 +283,16 @@ impl PublicAddress {
             None => format!("{}://{host}{path}", self.scheme),
         }
     }
+
+    /// The origin a browser reports for a page on `host` reached the way this address is: the scheme,
+    /// the host, and the port unless it is the scheme's default, which a browser leaves out of an origin.
+    pub fn origin(&self, host: &Hostname) -> String {
+        let default_port = if self.scheme == "https" { 443 } else { 80 };
+        match self.port {
+            Some(port) if port != default_port => format!("{}://{host}:{port}", self.scheme),
+            _ => format!("{}://{host}", self.scheme),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +417,33 @@ mod tests {
         );
         let by_address = PublicAddress::parse("http://[2001:db8::1]:8080").expect("public URL");
         assert_eq!(by_address.host().as_str(), "[2001:db8::1]");
+    }
+
+    #[test]
+    fn an_origin_has_the_public_urls_scheme_and_port_but_never_a_default_port() {
+        let office = Hostname::parse("office.example.com").unwrap();
+        for (url, origin) in [
+            ("https://pbx.example.com", "https://office.example.com"),
+            ("https://pbx.example.com:443/", "https://office.example.com"),
+            (
+                "https://pbx.example.com:8443",
+                "https://office.example.com:8443",
+            ),
+            ("http://pbx.example.com:80", "http://office.example.com"),
+            (
+                "http://pbx.example.com:443",
+                "http://office.example.com:443",
+            ),
+            ("http://localhost:5173", "http://office.example.com:5173"),
+        ] {
+            assert_eq!(
+                PublicAddress::parse(url)
+                    .expect("public URL")
+                    .origin(&office),
+                origin,
+                "{url}"
+            );
+        }
     }
 
     #[test]

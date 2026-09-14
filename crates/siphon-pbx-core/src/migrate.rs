@@ -138,6 +138,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0013_second_factors.sql"),
     },
+    // Expanding: it only adds the passkeys and their ceremonies, and a release that knows nothing of them
+    // signs nobody in with one.
+    Migration {
+        version: 14,
+        name: "passkeys",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0014_passkeys.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

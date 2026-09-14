@@ -45,17 +45,36 @@ impl Actor<'_> {
         }
     }
 
-    fn id(&self) -> &str {
+    fn name(&self) -> &str {
+        match self {
+            Self::User(user) => &user.name,
+            Self::Operator(operator) => &operator.name,
+        }
+    }
+}
+
+impl<'a> Actor<'a> {
+    /// The account's id: a user's or an operator's.
+    pub(crate) fn id(self) -> &'a str {
         match self {
             Self::User(user) => user.user_id.as_str(),
             Self::Operator(operator) => operator.operator_id.as_str(),
         }
     }
 
-    fn name(&self) -> &str {
+    /// The account's e-mail address.
+    pub(crate) fn email(self) -> &'a str {
         match self {
-            Self::User(user) => &user.name,
-            Self::Operator(operator) => &operator.name,
+            Self::User(user) => &user.email,
+            Self::Operator(operator) => &operator.email,
+        }
+    }
+
+    /// The organisation the account's changes are recorded for: a user's own, none for an operator.
+    pub(crate) fn organisation(self) -> Option<&'a TenantId> {
+        match self {
+            Self::User(user) => Some(&user.tenant_id),
+            Self::Operator(_) => None,
         }
     }
 }

@@ -103,7 +103,7 @@ pub fn verify(
 }
 
 /// Whether two byte strings are equal, comparing every byte whatever the first difference.
-fn equal_in_constant_time(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn equal_in_constant_time(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len()
         && left
             .iter()
