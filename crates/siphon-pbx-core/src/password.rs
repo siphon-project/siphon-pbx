@@ -113,14 +113,15 @@ pub fn verify_nothing(password: &str) {
     let _ = derive(iterations, &[0u8; SALT_LEN], password);
 }
 
-/// A new session token: the value for the browser and the hash to store.
-pub fn new_session_token() -> Result<(String, Vec<u8>)> {
+/// A new random token (a user's or an operator's session, an invite): the value to hand out and the
+/// hash to store.
+pub fn new_token() -> Result<(String, Vec<u8>)> {
     let token = to_hex(&random::<32>()?);
     let hash = token_hash(&token);
     Ok((token, hash))
 }
 
-/// The stored form of a session token.
+/// The stored form of a token.
 pub fn token_hash(token: &str) -> Vec<u8> {
     digest::digest(&digest::SHA256, token.as_bytes())
         .as_ref()
@@ -185,8 +186,8 @@ mod tests {
 
     #[test]
     fn session_tokens_are_random_and_stored_hashed() {
-        let (token, hash) = new_session_token().expect("token");
-        let (other, _) = new_session_token().expect("token");
+        let (token, hash) = new_token().expect("token");
+        let (other, _) = new_token().expect("token");
         assert_eq!(token.len(), 64);
         assert_ne!(token, other);
         assert_eq!(hash, token_hash(&token));

@@ -15,10 +15,13 @@ pub mod directory;
 pub mod error;
 pub mod extensions;
 pub mod flows;
+pub mod hostnames;
 pub mod instances;
+pub mod invites;
 pub mod live_calls;
 pub mod mailboxes;
 pub mod migrate;
+pub mod operators;
 pub mod organisation;
 pub mod password;
 pub mod prompts;
@@ -28,6 +31,7 @@ pub mod schedules;
 pub mod sessions;
 pub mod setup;
 pub mod siphon_sip;
+pub mod tenants;
 #[cfg(feature = "postgres-tests")]
 pub mod testing;
 pub mod time;
@@ -76,6 +80,10 @@ uuid_id!(
 uuid_id!(
     /// A call flow (all its versions share it).
     FlowId
+);
+uuid_id!(
+    /// An operator account: it runs the system, not one organisation on it.
+    OperatorId
 );
 
 /// Whether `text` is a UUID in its canonical hyphenated form. Identifiers in URLs are checked with

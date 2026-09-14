@@ -65,6 +65,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 1,
         sql: include_str!("../migrations/0004_tenant_references.sql"),
     },
+    // Expanding: it only adds the operator, hostname and invite tables and a per-organisation e-mail
+    // index. The index unique across every organisation stays until a later migration drops it.
+    Migration {
+        version: 5,
+        name: "tenancy",
+        compatible_from: 1,
+        sql: include_str!("../migrations/0005_tenancy.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

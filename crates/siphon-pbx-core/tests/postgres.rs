@@ -12,11 +12,17 @@ use siphon_pbx_core::capture::{self, Packet};
 use siphon_pbx_core::error::Error;
 use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate};
 use siphon_pbx_core::flows::{self, PublishOutcome};
+use siphon_pbx_core::hostnames::{self, Hostname};
+use siphon_pbx_core::invites;
 use siphon_pbx_core::mailboxes::{self, MailboxSettings};
 use siphon_pbx_core::migrate::{MIGRATIONS, Migration, MigrationError, latest_version, migrate};
+use siphon_pbx_core::operators::{self, NewOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::schedules::{self, OverrideRequest};
-use siphon_pbx_core::setup::{self, ExtensionRange, NewAdministrator, Setup};
+use siphon_pbx_core::setup::{
+    self, ExtensionRange, InvitedAdministrator, NewAdministrator, Setup, TenantSetup,
+};
+use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::TestDatabase;
 use siphon_pbx_core::toggles::{self, ToggleSettings};
 use siphon_pbx_core::{TenantId, UserId, directory, instances, prompts, queues, sessions};
@@ -1194,5 +1200,351 @@ async fn references_between_rows_never_cross_organisations() {
     assert_eq!(published.get::<_, String>(1), tenant.as_str());
 
     drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+fn operator(name: &str, email: &str, password: &str) -> NewOperator {
+    NewOperator {
+        name: name.to_owned(),
+        email: email.to_owned(),
+        password: password.to_owned(),
+    }
+}
+
+fn amsterdam(name: &str) -> Organisation {
+    Organisation {
+        name: name.to_owned(),
+        time_zone: ZoneName::new("Europe/Amsterdam").unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn the_first_operator_is_created_once_even_when_two_arrive_together() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    assert!(!operators::exist(database).await.expect("exist"));
+    assert!(matches!(
+        operators::create_first(
+            database,
+            &operator("Robin Hale", "operator@example.com", "short")
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+
+    let first = operator("Robin Hale", "operator@example.com", PASSWORD);
+    let second = operator("Sam Carter", "second@example.com", PASSWORD);
+    let (one, two) = tokio::join!(
+        operators::create_first(database, &first),
+        operators::create_first(database, &second)
+    );
+    assert_eq!(
+        [one.is_ok(), two.is_ok()]
+            .into_iter()
+            .filter(|created| *created)
+            .count(),
+        1,
+        "exactly one of them becomes the first operator"
+    );
+    let refused = if one.is_err() { one } else { two };
+    assert!(matches!(refused, Err(Error::Conflict(_))));
+    assert!(operators::exist(database).await.expect("exist"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operators_session_and_a_users_session_are_never_taken_for_each_other() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let created = operators::create_first(
+        database,
+        &operator("Robin Hale", "operator@example.com", PASSWORD),
+    )
+    .await
+    .expect("operator");
+
+    assert!(
+        operators::sign_in(database, "operator@example.com", "not the password at all")
+            .await
+            .expect("sign in")
+            .is_none()
+    );
+    let operator_session = operators::sign_in(database, " OPERATOR@example.com ", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    let signed_in = operators::session_operator(database, &operator_session.token)
+        .await
+        .expect("session")
+        .expect("an operator");
+    assert_eq!(signed_in.operator_id, created);
+    assert_eq!(signed_in.email, "operator@example.com");
+
+    // An administrator's address and password do not make an operator, and neither token is taken
+    // for the other kind.
+    assert!(
+        operators::sign_in(database, "admin@example.com", PASSWORD)
+            .await
+            .expect("sign in")
+            .is_none()
+    );
+    let user_session = sessions::sign_in(database, "admin@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    assert!(
+        sessions::user(database, &operator_session.token)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    assert!(
+        operators::session_operator(database, &user_session.token)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+
+    operators::end_session(database, &operator_session.token)
+        .await
+        .expect("sign out");
+    assert!(
+        operators::session_operator(database, &operator_session.token)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_hostname_is_stored_in_one_form_and_serves_one_organisation() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let other = tenants::create(database, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    let operator_host = Hostname::parse("pbx.test").unwrap();
+    let office = Hostname::parse("Office.Example.test.").unwrap();
+
+    hostnames::add(database, &tenant, &office, &operator_host)
+        .await
+        .expect("add");
+    assert_eq!(
+        hostnames::tenant_for(database, &Hostname::parse("office.example.test").unwrap())
+            .await
+            .expect("lookup"),
+        Some(tenant.clone())
+    );
+    assert_eq!(
+        hostnames::list(database, &tenant).await.expect("list"),
+        vec![office.clone()]
+    );
+    assert_eq!(
+        hostnames::tenant_for(database, &Hostname::parse("elsewhere.test").unwrap())
+            .await
+            .expect("lookup"),
+        None
+    );
+
+    // The operator's own address, an IP address, and a hostname another organisation holds.
+    assert!(matches!(
+        hostnames::add(database, &other, &operator_host, &operator_host).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        hostnames::add(
+            database,
+            &other,
+            &Hostname::parse("192.0.2.10").unwrap(),
+            &operator_host
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        hostnames::add(database, &other, &office, &operator_host).await,
+        Err(Error::Conflict(_))
+    ));
+
+    // Only the organisation that holds a hostname removes it; then another may take it.
+    assert!(matches!(
+        hostnames::remove(database, &other, &office).await,
+        Err(Error::NotFound(_))
+    ));
+    hostnames::remove(database, &tenant, &office)
+        .await
+        .expect("remove");
+    hostnames::add(database, &other, &office, &operator_host)
+        .await
+        .expect("moved");
+    assert_eq!(
+        hostnames::tenant_for(database, &office)
+            .await
+            .expect("lookup"),
+        Some(other.clone())
+    );
+    assert!(
+        hostnames::list(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_invite_is_accepted_once_before_it_expires_and_only_for_its_organisation() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let issuer = operators::create_first(
+        database,
+        &operator("Robin Hale", "operator@example.com", PASSWORD),
+    )
+    .await
+    .expect("operator");
+    let organisation = amsterdam("Example Office");
+    let tenant = tenants::create(database, &organisation)
+        .await
+        .expect("organisation");
+    let other = tenants::create(database, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    let operator_host = Hostname::parse("pbx.test").unwrap();
+
+    // No invite before the organisation has a hostname to accept it on.
+    assert!(matches!(
+        invites::issue(database, &tenant, "admin@example.com", &issuer).await,
+        Err(Error::Conflict(_))
+    ));
+    hostnames::add(
+        database,
+        &tenant,
+        &Hostname::parse("office.test").unwrap(),
+        &operator_host,
+    )
+    .await
+    .expect("hostname");
+
+    // Issuing again voids the first invite.
+    let voided = invites::issue(database, &tenant, "admin@example.com", &issuer)
+        .await
+        .expect("invite");
+    let invite = invites::issue(database, &tenant, " admin@example.com ", &issuer)
+        .await
+        .expect("reissued invite");
+    assert_eq!(invite.email, "admin@example.com");
+    assert!(matches!(
+        invites::peek(database, &tenant, &voided.token).await,
+        Err(Error::NotFound(_))
+    ));
+    let details = invites::peek(database, &tenant, &invite.token)
+        .await
+        .expect("peek");
+    assert_eq!(details.email, "admin@example.com");
+    assert_eq!(details.organisation, organisation);
+    // Another organisation's hostname cannot use it.
+    assert!(matches!(
+        invites::peek(database, &other, &invite.token).await,
+        Err(Error::NotFound(_))
+    ));
+
+    let setup = |password: &str| TenantSetup {
+        organisation: Organisation {
+            name: "Example Office B.V.".to_owned(),
+            time_zone: ZoneName::new("Europe/London").unwrap(),
+        },
+        administrator: InvitedAdministrator {
+            name: "Alex Morgan".to_owned(),
+            password: password.to_owned(),
+        },
+        extensions: Some(ExtensionRange {
+            first: "201".to_owned(),
+            count: 2,
+            names: Vec::new(),
+        }),
+    };
+    // A weak password is refused before the invite is touched, so it stays usable.
+    assert!(matches!(
+        invites::accept(database, &tenant, &invite.token, &setup("short")).await,
+        Err(Error::Invalid(_))
+    ));
+    let administrator = invites::accept(database, &tenant, &invite.token, &setup(PASSWORD))
+        .await
+        .expect("accept");
+    // It works once.
+    assert!(matches!(
+        invites::accept(database, &tenant, &invite.token, &setup(PASSWORD)).await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Accepting set the organisation up and created its administrator with the invite's address.
+    let set_up_as = organisation::get(database, &tenant)
+        .await
+        .expect("organisation");
+    assert_eq!(set_up_as.name, "Example Office B.V.");
+    assert_eq!(set_up_as.time_zone.as_str(), "Europe/London");
+    let session = sessions::sign_in(database, "admin@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    assert_eq!(
+        sessions::user(database, &session.token)
+            .await
+            .expect("lookup")
+            .expect("user")
+            .user_id,
+        administrator
+    );
+    let extensions: i64 = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT count(*) FROM extensions WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(extensions, 2);
+    // With an administrator, the organisation takes no further invite.
+    assert!(matches!(
+        invites::issue(database, &tenant, "second@example.com", &issuer).await,
+        Err(Error::Conflict(_))
+    ));
+
+    // An invite past its expiry is gone.
+    hostnames::add(
+        database,
+        &other,
+        &Hostname::parse("other.test").unwrap(),
+        &operator_host,
+    )
+    .await
+    .expect("hostname");
+    let expiring = invites::issue(database, &other, "other@example.com", &issuer)
+        .await
+        .expect("invite");
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE tenant_invites
+             SET issued_at = now() - interval '9 days', expires_at = now() - interval '1 day'
+             WHERE tenant_id = $1::text::uuid",
+            &[&other.as_str()],
+        )
+        .await
+        .expect("expire the invite");
+    assert!(matches!(
+        invites::peek(database, &other, &expiring.token).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        invites::accept(database, &other, &expiring.token, &setup(PASSWORD)).await,
+        Err(Error::NotFound(_))
+    ));
     test.finish().await.expect("cleanup");
 }

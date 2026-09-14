@@ -49,3 +49,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   session and a call record can only name rows of their own organisation, enforced by the database,
   so a bug that mixed two organisations fails instead of linking their data. First step towards
   several organisations on one siphon-pbx.
+- Storage for several organisations on one siphon-pbx: operator accounts that run the system (the
+  first created exactly once), the hostnames each organisation answers on (one organisation per
+  hostname, never an IP address or the operator's own address), and one-time invites that bring in
+  an organisation's first administrator, expiring after seven days. Not reachable from the API yet.

@@ -30,7 +30,7 @@ pub struct NewSession {
 
 /// Start a session for a user who has just proven who they are (setup, sign-in).
 pub async fn start(database: &Database, user: &UserId) -> Result<NewSession> {
-    let (token, token_hash) = password::new_session_token()?;
+    let (token, token_hash) = password::new_token()?;
     let expires_at = SystemTime::now() + SESSION_LIFETIME;
     let connection = database.get().await?;
     connection
@@ -64,20 +64,29 @@ pub async fn sign_in(database: &Database, email: &str, secret: &str) -> Result<O
                 )
             })
     };
+    match check_password(stored, secret).await? {
+        Some(user) => Ok(Some(start(database, &user).await?)),
+        None => Ok(None),
+    }
+}
+
+/// Check a password against a stored account, taking as long whether or not the account exists, so
+/// timing tells neither which addresses have an account nor which part was wrong. The account's id
+/// when the password matches.
+pub(crate) async fn check_password<I: Send + 'static>(
+    stored: Option<(I, String)>,
+    secret: &str,
+) -> Result<Option<I>> {
     let secret = secret.to_owned();
-    let user = tokio::task::spawn_blocking(move || match stored {
-        Some((user, hash)) => password::verify(&secret, &hash).then_some(user),
+    tokio::task::spawn_blocking(move || match stored {
+        Some((account, hash)) => password::verify(&secret, &hash).then_some(account),
         None => {
             password::verify_nothing(&secret);
             None
         }
     })
     .await
-    .map_err(|_| Error::Invalid("checking the password was interrupted".to_owned()))?;
-    match user {
-        Some(user) => Ok(Some(start(database, &user).await?)),
-        None => Ok(None),
-    }
+    .map_err(|_| Error::Invalid("checking the password was interrupted".to_owned()))
 }
 
 /// The user a session token belongs to, if the session exists and has not expired.

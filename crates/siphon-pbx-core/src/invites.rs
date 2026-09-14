@@ -1,0 +1,207 @@
+//! Invites: how an organisation gets its first administrator. The operator issues one for an address,
+//! and the link carries a token that works once, before it expires, on one of the organisation's own
+//! hostnames. Only a hash of the token is stored.
+
+use std::time::{Duration, SystemTime};
+
+use serde::Serialize;
+
+use crate::db::Database;
+use crate::error::{Error, Result, conflict_on_duplicate};
+use crate::organisation::{Organisation, zone};
+use crate::setup::{TenantSetup, clean_email};
+use crate::{OperatorId, TenantId, UserId, clean_name, password, time};
+
+/// How long an invite stays usable.
+pub const INVITE_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// An invite just issued. The token is for the link and is shown once; no `Debug`, so it cannot end
+/// up in a log.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IssuedInvite {
+    pub token: String,
+    pub email: String,
+    pub expires_at: jiff::Timestamp,
+}
+
+/// What an open invite says, for the page that accepts it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InviteDetails {
+    pub email: String,
+    pub organisation: Organisation,
+    pub expires_at: jiff::Timestamp,
+}
+
+/// Issue an invite for an organisation's first administrator. Refused while the organisation already
+/// has an administrator, or has no hostname to accept the invite on. An open invite issued before is
+/// void from now on.
+pub async fn issue(
+    database: &Database,
+    tenant: &TenantId,
+    email: &str,
+    operator: &OperatorId,
+) -> Result<IssuedInvite> {
+    let email = clean_email(email)?;
+    let (token, token_hash) = password::new_token()?;
+    let expires_at = SystemTime::now() + INVITE_LIFETIME;
+
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    // The organisation's row is locked first, here and in `accept`, so the two never wait on each other.
+    let row = transaction
+        .query_opt(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = tenants.id),
+                    EXISTS (SELECT 1 FROM tenant_hostnames WHERE tenant_id = tenants.id)
+             FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    if row.get::<_, bool>(0) {
+        return Err(Error::Conflict(
+            "this organisation already has an administrator".to_owned(),
+        ));
+    }
+    if !row.get::<_, bool>(1) {
+        return Err(Error::Conflict(
+            "give the organisation a hostname first: the invite is accepted there".to_owned(),
+        ));
+    }
+    transaction
+        .execute(
+            "DELETE FROM tenant_invites WHERE tenant_id = $1::text::uuid AND accepted_at IS NULL",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO tenant_invites (token_hash, tenant_id, email, issued_by, expires_at)
+             VALUES ($1, $2::text::uuid, $3, $4::text::uuid, $5)",
+            &[
+                &token_hash,
+                &tenant.as_str(),
+                &email,
+                &operator.as_str(),
+                &expires_at,
+            ],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(IssuedInvite {
+        token,
+        email,
+        expires_at: time::timestamp(expires_at)?,
+    })
+}
+
+/// What an open invite says. The same `NotFound` whether the token is wrong, used, expired or another
+/// organisation's, so the answer tells nothing about which.
+pub async fn peek(database: &Database, tenant: &TenantId, token: &str) -> Result<InviteDetails> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT tenant_invites.email, tenants.name, tenants.time_zone, tenant_invites.expires_at
+             FROM tenant_invites JOIN tenants ON tenants.id = tenant_invites.tenant_id
+             WHERE tenant_invites.token_hash = $1 AND tenant_invites.tenant_id = $2::text::uuid
+               AND tenant_invites.accepted_at IS NULL AND tenant_invites.expires_at > now()",
+            &[&password::token_hash(token), &tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("invitation"))?;
+    Ok(InviteDetails {
+        email: row.get(0),
+        organisation: Organisation {
+            name: row.get(1),
+            time_zone: zone(row.get(2))?,
+        },
+        expires_at: time::timestamp(row.get::<_, SystemTime>(3))?,
+    })
+}
+
+/// Accept an invite: set the organisation up and create its first administrator, with the invite's
+/// address, in one transaction. Everything the administrator typed is checked before the invite is
+/// touched, so a mistake does not use it up.
+pub async fn accept(
+    database: &Database,
+    tenant: &TenantId,
+    token: &str,
+    setup: &TenantSetup,
+) -> Result<UserId> {
+    let organisation = setup.organisation.cleaned()?;
+    let name = clean_name("administrator", &setup.administrator.name)?;
+    password::check_strength(&setup.administrator.password).map_err(Error::Invalid)?;
+    let extensions = match &setup.extensions {
+        Some(range) => range.extensions()?,
+        None => Vec::new(),
+    };
+    let secret = setup.administrator.password.clone();
+    let password_hash = tokio::task::spawn_blocking(move || password::hash(&secret))
+        .await
+        .map_err(|_| Error::Invalid("hashing the password was interrupted".to_owned()))??;
+    let token_hash = password::token_hash(token);
+
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let has_administrator: bool = transaction
+        .query_opt(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE tenant_id = tenants.id)
+             FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("invitation"))?
+        .get(0);
+    let email: String = transaction
+        .query_opt(
+            "SELECT email FROM tenant_invites
+             WHERE token_hash = $1 AND tenant_id = $2::text::uuid
+               AND accepted_at IS NULL AND expires_at > now()
+             FOR UPDATE",
+            &[&token_hash, &tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("invitation"))?
+        .get(0);
+    if has_administrator {
+        return Err(Error::Conflict(
+            "this organisation already has an administrator".to_owned(),
+        ));
+    }
+    transaction
+        .execute(
+            "UPDATE tenants SET name = $2, time_zone = $3 WHERE id = $1::text::uuid",
+            &[
+                &tenant.as_str(),
+                &organisation.name,
+                &organisation.time_zone.as_str(),
+            ],
+        )
+        .await?;
+    let user: String = transaction
+        .query_one(
+            "INSERT INTO users (tenant_id, email, name, password_hash)
+             VALUES ($1::text::uuid, $2, $3, $4) RETURNING id::text",
+            &[&tenant.as_str(), &email, &name, &password_hash],
+        )
+        .await
+        .map_err(conflict_on_duplicate(|| {
+            format!("{email} already has an administrator account")
+        }))?
+        .get(0);
+    for (number, name) in &extensions {
+        transaction
+            .execute(
+                "INSERT INTO extensions (tenant_id, number, name) VALUES ($1::text::uuid, $2, $3)",
+                &[&tenant.as_str(), &number.as_str(), name],
+            )
+            .await?;
+    }
+    transaction
+        .execute(
+            "UPDATE tenant_invites SET accepted_at = now() WHERE token_hash = $1",
+            &[&token_hash],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(UserId::new(user))
+}

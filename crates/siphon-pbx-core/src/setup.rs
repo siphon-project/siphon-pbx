@@ -34,6 +34,26 @@ pub struct NewAdministrator {
     pub password: String,
 }
 
+/// What the first administrator of an invited organisation sends: the organisation's name and time
+/// zone (prefilled from what the operator entered), their own name and password, and optionally a
+/// range of extensions. Their e-mail address is the one the invite was issued for.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantSetup {
+    pub organisation: Organisation,
+    pub administrator: InvitedAdministrator,
+    #[serde(default)]
+    pub extensions: Option<ExtensionRange>,
+}
+
+/// An invited administrator; the address comes from the invite.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvitedAdministrator {
+    pub name: String,
+    pub password: String,
+}
+
 /// Consecutive extensions to create: `count` numbers from `first`, named in order by `names`
 /// (numbers beyond the names are created unnamed, shown by number).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
