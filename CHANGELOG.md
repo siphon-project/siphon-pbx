@@ -165,3 +165,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   override's state reads "normal" in green or "override" in red wherever it shows, the block on the
   canvas included. Every override the API answers with lists those flows in `used_in`, found in one
   pass over the organisation's flows however many overrides there are.
+
+### Fixed
+
+- Dragging a block in the flow editor no longer makes the blocks and their cables blink out, which in
+  Firefox left the block to be dragged blind. The editor keeps the size each block was measured at,
+  so a block that moves, or is selected or lit by the simulator, stays drawn instead of waiting to be
+  measured again. A block whose ports change is still measured again, so its cables follow.

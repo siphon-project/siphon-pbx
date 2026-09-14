@@ -30,13 +30,11 @@ import { makeOverride } from "../overrides";
 import { Link, navigate } from "../router";
 import { BlockForm } from "./BlockForm";
 import { BlockNode, type BlockNodeData } from "./BlockNode";
+import { canvasNodes, rememberSizes, type Size } from "./canvas";
 import { tidy } from "./layout";
 import { SimulationPanel } from "./SimulationPanel";
-import { nodeSummary } from "./summary";
 
 const AUTOSAVE_MS = 900;
-/// Matches .block-node in editor.css.
-const BLOCK_WIDTH = 156;
 const nodeTypes = { block: BlockNode };
 
 export function FlowEditor({ id }: { id: string }) {
@@ -70,6 +68,9 @@ function Editor({ id }: { id: string }) {
   const [deleting, setDeleting] = useState(false);
   const undo = useRef<Flow[]>([]);
   const redo = useRef<Flow[]>([]);
+  // The size React Flow measured for each block, handed back on every node built so a moved block is
+  // not hidden to be measured again. React Flow already draws with it, so a new size needs no render.
+  const sizes = useRef(new Map<string, Size>());
   // Undo and redo live in refs; this counter only makes the toolbar re-read how deep they are.
   const [, setHistoryTick] = useState(0);
   // The flow as last drawn. Work that finishes after an await, such as adding an override block once
@@ -207,25 +208,11 @@ function Editor({ id }: { id: string }) {
     return { steps: stepOf, edges, ports: takenPorts };
   }, [simulation]);
 
-  const rfNodes: RfNode<BlockNodeData>[] = useMemo(() => {
-    if (!flow) return [];
-    return flow.nodes.map((node) => ({
-      id: node.id,
-      type: "block",
-      position: node.position,
-      // The card's own width, so the minimap can draw a block before it has been measured.
-      width: BLOCK_WIDTH,
-      selected: node.id === selected,
-      data: {
-        node,
-        summary: nodeSummary(node, directory),
-        issues: issuesByNode.get(node.id) ?? [],
-        step: path.steps.get(node.id),
-        takenPorts: path.ports.get(node.id) ?? [],
-        connected: flow.edges.filter((edge) => edge.from === node.id).map((edge) => edge.port),
-      },
-    }));
-  }, [flow, directory, issuesByNode, selected, path]);
+  const rfNodes = useMemo(
+    () =>
+      flow ? canvasNodes(flow, { directory, issues: issuesByNode, selected, path, sizes: sizes.current }) : [],
+    [flow, directory, issuesByNode, selected, path],
+  );
 
   const rfEdges: FlowEdge[] = useMemo(() => {
     if (!flow) return [];
@@ -243,6 +230,7 @@ function Editor({ id }: { id: string }) {
 
   const onNodesChange = useCallback(
     (changes: NodeChange<RfNode<BlockNodeData>>[]) => {
+      rememberSizes(sizes.current, changes);
       if (!flow) return;
       let moved = false;
       let next = flow;

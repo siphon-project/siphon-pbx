@@ -1,8 +1,8 @@
 // A block on the canvas: a card with the family's tint, its settings in mono, and one jack per
 // output port on the right. Cables plug into the jack, not the card.
 
-import { Handle, Position } from "@xyflow/react";
-import { memo } from "react";
+import { Handle, Position, useUpdateNodeInternals } from "@xyflow/react";
+import { memo, useEffect } from "react";
 import type { Issue } from "../api/types";
 import { Icon } from "../components/Icon";
 import { OverrideState } from "../components/OverrideState";
@@ -20,9 +20,25 @@ export interface BlockNodeData extends Record<string, unknown> {
   connected: string[];
 }
 
-export const BlockNode = memo(function BlockNode({ data, selected }: { data: BlockNodeData; selected?: boolean }) {
+export const BlockNode = memo(function BlockNode({
+  id,
+  data,
+  selected,
+}: {
+  id: string;
+  data: BlockNodeData;
+  selected?: boolean;
+}) {
   const { node, summary, issues, step, takenPorts, connected } = data;
   const list = ports(node.block);
+  // The canvas hands React Flow the size it measured (see canvas.ts), so React Flow only looks for
+  // the jacks again when the card changes size. A port renamed leaves the size alone; tell React
+  // Flow, or a cable into the renamed port has no jack to draw to.
+  const jacks = list.join(" ");
+  const updateNodeInternals = useUpdateNodeInternals();
+  useEffect(() => {
+    updateNodeInternals(id);
+  }, [id, jacks, updateNodeInternals]);
   const errors = issues.filter((issue) => issue.severity === "error");
   const classes = ["block-node", `family-${summary.family}`];
   if (selected) classes.push("selected");
