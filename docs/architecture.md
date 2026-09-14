@@ -131,6 +131,10 @@ continuously, filed under its call. Nothing has to be turned on before a call go
 - Packets live in a table partitioned by month, so retention costs a dropped partition rather than a
   delete of millions of rows. Office volume fits Postgres comfortably; a carrier-scale deployment
   would put the same rows in a column store, which is a change to one module.
+- A call's traffic belongs to the organisation whose flow took it: the call claims its Call-ID as it
+  enters the flow, and the first claim wins. An organisation reads only its own calls, from a minute
+  before each claim (the INVITE is captured before the call reaches its flow); the operator reads
+  everything, traffic no flow took included.
 - A call's page shows its ladder, what the far end heard from its RTCP (loss, jitter, round trip, a
   score from the G.107 impairment factors) and a pcap of the whole call, with the frames rebuilt
   around each payload. siphon-rtp scores the leg it carries itself; the reports are the other end's
@@ -222,23 +226,48 @@ answer "what happens if" questions exactly.
 ## Data
 
 - **Postgres** holds configuration, flows and their versions, CDRs with path traces, voicemail
-  metadata and the audit log. Every table carries a tenant identifier from the first migration; the
-  product is single-tenant for now, and adding tenancy later would otherwise be the most invasive
-  migration a PBX can have.
+  metadata and the audit log. Every table carries the organisation a row belongs to, and references
+  between rows are composite keys that include it, so the database itself refuses a row that names
+  another organisation's data.
 - **Redis** holds live, reconstructible state: registrations as last seen, queue positions, agent
   states, and the fan-out of events to connected UI sessions.
 - Migrations are numbered SQL files embedded in the binary and applied in a transaction at start.
+
+## Organisations
+
+One siphon-pbx serves several organisations, each with its own configuration, flows, calls and people,
+and its own hostnames.
+
+- **Sites.** Every API request is served for the site its host names: the **operator address** (the
+  host of `SIPHON_PBX_PUBLIC_URL`), where operators create organisations and give them hostnames; one
+  of an organisation's **hostnames**, where its people work; or neither, which is told nothing but that.
+  The host is looked up on every request, so a hostname given or taken away counts at once on every
+  instance. A reverse proxy must pass the Host header through.
+- **Accounts and sessions.** Operators and an organisation's users are separate accounts, with separate
+  sessions and cookies. An e-mail address is one account within an organisation and can have another
+  in a second one. A user's session is found only on its own organisation's hostnames, an operator's
+  only at the operator address. The Host header is not what enforces this: the session lookup filters
+  on the organisation the host belongs to, so a session carried to another host is simply not there.
+- **Onboarding.** An operator creates an organisation, gives it a hostname and issues an invite for its
+  first administrator. The invite works once, for seven days, on the organisation's own hostname; only
+  a hash of it is stored, and issuing another voids it.
+- **Numbers.** An inbound number leads to one flow on the whole system, so the number decides which
+  organisation a call from a trunk belongs to, whatever hostnames the organisation has.
+- **Capture.** A call's captured traffic belongs to the organisation whose flow took it (see capture
+  above).
 
 ## First start
 
 1. A one-shot `init` container generates the Postgres and Redis passwords and the master key into a
    named volume. Secrets are never passed on a command line.
-2. siphon-pbx starts in **setup mode** and logs a one-time setup URL with a token, so a freshly started
-   box on a public address cannot be claimed by whoever reaches it first.
-3. The browser wizard collects the administrator account, the public address or domain (detected where
-   possible), TLS, time zone and locale, an extension range with generated SIP passwords, and
-   optionally a first trunk and an AI provider.
-4. siphon-pbx renders siphon-sip's configuration from that and starts siphon-sip with it.
+2. While no operator exists, siphon-pbx logs a one-time link to the operator address with a code, so a
+   freshly started box on a public address cannot be claimed by whoever reaches it first. The link
+   creates the first operator.
+3. The operator creates an organisation, gives it a hostname and invites its first administrator.
+4. The invite opens setup on the organisation's hostname: the organisation's name and time zone, the
+   administrator's name and password, and optionally a range of extensions. TLS, SIP passwords, a
+   first trunk and an AI provider join that wizard as each of them lands.
+5. siphon-pbx renders siphon-sip's configuration and siphon-sip starts with it.
 
 `.env` exists only for optional overrides; a working system needs none.
 
@@ -250,6 +279,9 @@ answer "what happens if" questions exactly.
   limits.
 - TLS and SRTP wherever the peer supports them.
 - The UI uses the same public, authenticated API as any integration; there are no private endpoints.
+- A session works only for the organisation it was started for, or only at the operator address; over
+  HTTPS its cookie carries the `__Host-` prefix. `SECURITY.md` says what the Host header decides and
+  what it does not.
 
 ## Crates
 

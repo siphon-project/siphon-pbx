@@ -33,9 +33,10 @@ image with no routing script.
 
 ## Status
 
-Pre-alpha. What runs today: setup, sign-in, extensions, prompts, schedules with holidays and manual
-overrides, voicemail boxes, queues, and the flow editor with validation, versioned publishing and the
-simulator.
+Pre-alpha. What runs today: several organisations on one siphon-pbx, each on its own hostnames and
+brought on by an operator; per organisation, sign-in, extensions, prompts, schedules with holidays and
+manual overrides, voicemail boxes, queues, and the flow editor with validation, versioned publishing
+and the simulator.
 
 **No call reaches a phone yet.** siphon-pbx's only interface to siphon-sip is the control plane, and the
 pieces a PBX needs there (taking calls and registrations with no script, ringing a phone while the
@@ -50,12 +51,21 @@ that stack is a temporary handover that goes as soon as siphon-sip no longer nee
 ```sh
 cd deploy
 docker compose up -d --build
-docker compose logs siphon-pbx | grep setup    # the one-time setup link
+docker compose logs siphon-pbx | grep setup    # the one-time link to create the operator account
 ```
 
 Open the link. It carries a code that works once, so a freshly started box on a public address cannot
-be claimed by whoever reaches it first. Set `SIPHON_PBX_PUBLIC_URL` to the address people will use
-(`https://` also marks the session cookie secure) and `SIPHON_PBX_PORT` to publish another port.
+be claimed by whoever reaches it first. It opens the operator console, at the address in
+`SIPHON_PBX_PUBLIC_URL`: set that to the address you run siphon-pbx at (`https://` also makes the
+session cookies secure), and `SIPHON_PBX_PORT` to publish another port.
+
+In the console, create an organisation, give it a hostname and invite its first administrator. The
+invite link opens setup on that hostname, and from then on the organisation's people sign in there and
+nowhere else. A hostname is a DNS name pointing at siphon-pbx; the operator's own address and IP
+addresses cannot be one, and any address that is neither shows nothing.
+
+Behind a reverse proxy, pass the Host header through unchanged (`proxy_set_header Host $host;` in
+nginx): it is how siphon-pbx tells the operator console and each organisation apart.
 
 From source, against a Postgres of your own:
 
@@ -91,9 +101,11 @@ SIPp.
 ### Capture
 
 siphon-pbx is also the capture collector: siphon-sip and siphon-rtp send every SIP message and RTCP
-report to it over HEP, continuously, so nothing has to be turned on before a call goes wrong. The
-Calls page shows a call's SIP ladder, what the RTCP says about how it sounded (loss, jitter, round
-trip and an E-model score), and offers the whole call as a pcap. Packets are kept for
+report to it over HEP, continuously, so nothing has to be turned on before a call goes wrong. An
+organisation's Calls page shows the calls its own flows took; the operator's shows every call, traffic
+no flow took included, with the organisation that took each. Both show a call's SIP ladder, what the
+RTCP says about how it sounded (loss, jitter, round trip and an E-model score), and offer the whole
+call as a pcap. Packets are kept for
 `SIPHON_PBX_CAPTURE_RETENTION_DAYS` days (30 by default) in a table partitioned by month, so
 retention costs a `DROP TABLE` rather than a delete.
 
