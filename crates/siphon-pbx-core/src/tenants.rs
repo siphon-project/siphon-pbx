@@ -6,9 +6,11 @@ use std::time::SystemTime;
 use serde::Serialize;
 use tokio_postgres::Row;
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::hostnames::Hostname;
+use crate::operators::SessionOperator;
 use crate::organisation::{Organisation, zone};
 use crate::{TenantId, is_uuid, time};
 
@@ -47,17 +49,32 @@ const SELECT_TENANTS: &str = "SELECT tenants.id::text, tenants.name, tenants.tim
 
 /// Create an organisation with no administrator and no hostname yet. The operator gives it a
 /// hostname, then invites its first administrator.
-pub async fn create(database: &Database, organisation: &Organisation) -> Result<TenantId> {
+pub async fn create(
+    database: &Database,
+    by: &SessionOperator,
+    organisation: &Organisation,
+) -> Result<TenantId> {
     let organisation = organisation.cleaned()?;
-    let connection = database.get().await?;
-    let id: String = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let id: String = transaction
         .query_one(
             "INSERT INTO tenants (name, time_zone) VALUES ($1, $2) RETURNING id::text",
             &[&organisation.name, &organisation.time_zone.as_str()],
         )
         .await?
         .get(0);
-    Ok(TenantId::new(id))
+    let tenant = TenantId::new(id);
+    audit::record(
+        &transaction,
+        Some(&tenant),
+        Actor::Operator(by),
+        "organisation.created",
+        &organisation.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(tenant)
 }
 
 /// Every organisation, in order of name.
@@ -93,6 +110,7 @@ pub async fn get(database: &Database, id: &TenantId) -> Result<Tenant> {
 /// domain stop being served, since their digests were made for that domain.
 pub async fn set_sip_domain(
     database: &Database,
+    by: &SessionOperator,
     id: &TenantId,
     domain: Option<&Hostname>,
 ) -> Result<()> {
@@ -106,22 +124,39 @@ pub async fn set_sip_domain(
     if !is_uuid(id.as_str()) {
         return Err(Error::NotFound("organisation"));
     }
-    let connection = database.get().await?;
-    let updated = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let previous: Option<String> = transaction
+        .query_opt(
+            "SELECT sip_domain FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
+            &[&id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?
+        .get(0);
+    let next = domain.map(Hostname::as_str);
+    if previous.as_deref() == next {
+        return Ok(());
+    }
+    transaction
         .execute(
             "UPDATE tenants SET sip_domain = $2 WHERE id = $1::text::uuid",
-            &[&id.as_str(), &domain.map(Hostname::as_str)],
+            &[&id.as_str(), &next],
         )
         .await
         .map_err(conflict_on_duplicate(|| {
             format!(
                 "{} is already another organisation's SIP domain",
-                domain.map_or("", Hostname::as_str)
+                next.unwrap_or_default()
             )
         }))?;
-    if updated == 0 {
-        return Err(Error::NotFound("organisation"));
-    }
+    let (action, subject) = match (next, previous.as_deref()) {
+        (Some(domain), _) => ("sip_domain.set", domain),
+        (None, Some(previous)) => ("sip_domain.cleared", previous),
+        (None, None) => ("sip_domain.cleared", ""),
+    };
+    audit::record(&transaction, Some(id), Actor::Operator(by), action, subject).await?;
+    transaction.commit().await?;
     Ok(())
 }
 

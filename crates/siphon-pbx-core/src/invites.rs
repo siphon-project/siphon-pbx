@@ -6,11 +6,14 @@ use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
+use crate::operators::SessionOperator;
 use crate::organisation::{Organisation, zone};
+use crate::sessions::SessionUser;
 use crate::setup::{TenantSetup, clean_email};
-use crate::{OperatorId, TenantId, UserId, clean_name, password, time};
+use crate::{TenantId, UserId, clean_name, password, time};
 
 /// How long an invite stays usable.
 pub const INVITE_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -39,7 +42,7 @@ pub async fn issue(
     database: &Database,
     tenant: &TenantId,
     email: &str,
-    operator: &OperatorId,
+    by: &SessionOperator,
 ) -> Result<IssuedInvite> {
     let email = clean_email(email)?;
     let (token, token_hash) = password::new_token()?;
@@ -81,11 +84,19 @@ pub async fn issue(
                 &token_hash,
                 &tenant.as_str(),
                 &email,
-                &operator.as_str(),
+                &by.operator_id.as_str(),
                 &expires_at,
             ],
         )
         .await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        Actor::Operator(by),
+        "invite.issued",
+        &email,
+    )
+    .await?;
     transaction.commit().await?;
     Ok(IssuedInvite {
         token,
@@ -202,6 +213,21 @@ pub async fn accept(
             &[&token_hash],
         )
         .await?;
+    // The administrator the invite has just created is the one who set the organisation up.
+    let administrator = SessionUser {
+        user_id: UserId::new(user),
+        tenant_id: tenant.clone(),
+        name,
+        email,
+    };
+    audit::record(
+        &transaction,
+        Some(tenant),
+        Actor::User(&administrator),
+        "invite.accepted",
+        &administrator.email,
+    )
+    .await?;
     transaction.commit().await?;
-    Ok(UserId::new(user))
+    Ok(administrator.user_id)
 }

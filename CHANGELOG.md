@@ -104,3 +104,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   `siphon_pbx_flow::schema`), for tools that build flows without the editor: what each block is, its
   output ports, its settings, and the limits the validator holds them to. Tests keep both to the model,
   and the editor's catalogue to the Rust one.
+- An audit log of who changed what. It records the operator's changes (an organisation created or
+  renamed, a hostname added or removed, an invite issued, a SIP domain set or cleared, the first
+  operator created) and an organisation's own (its invite accepted, the organisation renamed), each
+  under the name of whoever made it. An entry is written in the same transaction as its change, so a
+  refused change leaves none. `GET /api/v1/audit` lists an organisation's changes and
+  `GET /api/v1/operator/audit` every change, newest first, a page at a time with `before`. Changes to
+  extensions, phone passwords, prompts, schedules, overrides, queues, voicemail boxes and flows are not
+  in it yet.

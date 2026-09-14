@@ -1,5 +1,6 @@
 //! Handlers, one module per kind of thing.
 
+pub mod audit;
 pub mod calls;
 pub mod captures;
 pub mod extensions;

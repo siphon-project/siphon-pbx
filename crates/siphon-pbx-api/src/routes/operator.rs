@@ -7,6 +7,7 @@ use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::hostnames::{self, Hostname};
 use siphon_pbx_core::operators::{self, NewOperator, OPERATOR_SESSION_LIFETIME, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
@@ -136,7 +137,7 @@ pub async fn create(
     CurrentOperator(operator): CurrentOperator,
     ApiJson(body): ApiJson<Organisation>,
 ) -> ApiResult<impl IntoResponse> {
-    let tenant = tenants::create(&state.database, &body).await?;
+    let tenant = tenants::create(&state.database, &operator, &body).await?;
     tracing::info!(organisation = %tenant, operator = %operator.operator_id, "organisation created");
     Ok((
         StatusCode::CREATED,
@@ -158,12 +159,12 @@ pub async fn get(
 /// Rename an organisation or change its time zone.
 pub async fn update(
     State(state): State<AppState>,
-    CurrentOperator(_): CurrentOperator,
+    CurrentOperator(operator): CurrentOperator,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<Organisation>,
 ) -> ApiResult<Json<Tenant>> {
     let tenant = organisation_id(&id)?;
-    organisation::update(&state.database, &tenant, &body).await?;
+    organisation::update(&state.database, Actor::Operator(&operator), &tenant, &body).await?;
     Ok(Json(tenants::get(&state.database, &tenant).await?))
 }
 
@@ -184,6 +185,7 @@ pub async fn add_hostname(
     let hostname = Hostname::parse(&body.hostname)?;
     hostnames::add(
         &state.database,
+        &operator,
         &tenant,
         &hostname,
         state.public_address.host(),
@@ -205,7 +207,7 @@ pub async fn remove_hostname(
 ) -> ApiResult<StatusCode> {
     let tenant = organisation_id(&id)?;
     let hostname = Hostname::parse(&hostname).map_err(|_| Error::NotFound("hostname"))?;
-    hostnames::remove(&state.database, &tenant, &hostname).await?;
+    hostnames::remove(&state.database, &operator, &tenant, &hostname).await?;
     tracing::info!(organisation = %tenant, %hostname, operator = %operator.operator_id, "hostname removed");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -230,7 +232,7 @@ pub async fn set_sip_domain(
         .as_deref()
         .map(Hostname::parse)
         .transpose()?;
-    tenants::set_sip_domain(&state.database, &tenant, domain.as_ref()).await?;
+    tenants::set_sip_domain(&state.database, &operator, &tenant, domain.as_ref()).await?;
     tracing::info!(organisation = %tenant, sip_domain = ?domain.as_ref().map(Hostname::as_str), operator = %operator.operator_id, "SIP domain set");
     Ok(Json(tenants::get(&state.database, &tenant).await?))
 }
@@ -259,8 +261,7 @@ pub async fn invite(
     ApiJson(body): ApiJson<InviteRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let tenant = organisation_id(&id)?;
-    let issued =
-        invites::issue(&state.database, &tenant, &body.email, &operator.operator_id).await?;
+    let issued = invites::issue(&state.database, &tenant, &body.email, &operator).await?;
     let hostname = hostnames::list(&state.database, &tenant)
         .await?
         .into_iter()

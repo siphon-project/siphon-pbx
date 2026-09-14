@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::sessions::{NewSession, check_password};
@@ -76,8 +77,22 @@ pub async fn create_first(database: &Database, operator: &NewOperator) -> Result
         )
         .await?
         .get(0);
+    // The first operator creates themselves.
+    let created = SessionOperator {
+        operator_id: OperatorId::new(id),
+        name,
+        email,
+    };
+    audit::record(
+        &transaction,
+        None,
+        Actor::Operator(&created),
+        "operator.created",
+        &created.email,
+    )
+    .await?;
     transaction.commit().await?;
-    Ok(OperatorId::new(id))
+    Ok(created.operator_id)
 }
 
 /// Sign an operator in. `None` when the address or the password is wrong; which one is not revealed,

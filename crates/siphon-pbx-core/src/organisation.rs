@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::schedule::ZoneName;
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::{TenantId, clean_name};
@@ -51,12 +52,14 @@ pub async fn get(database: &Database, tenant: &TenantId) -> Result<Organisation>
 /// Change the organisation's settings.
 pub async fn update(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     organisation: &Organisation,
 ) -> Result<Organisation> {
     let organisation = organisation.cleaned()?;
-    let connection = database.get().await?;
-    let updated = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let updated = transaction
         .execute(
             "UPDATE tenants SET name = $2, time_zone = $3 WHERE id = $1::text::uuid",
             &[
@@ -69,5 +72,14 @@ pub async fn update(
     if updated == 0 {
         return Err(Error::NotFound("organisation"));
     }
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "organisation.updated",
+        &organisation.name,
+    )
+    .await?;
+    transaction.commit().await?;
     Ok(organisation)
 }

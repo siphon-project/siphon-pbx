@@ -97,6 +97,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 7,
         sql: include_str!("../migrations/0008_sip_credentials.sql"),
     },
+    // Expanding: it only adds the audit log.
+    Migration {
+        version: 9,
+        name: "audit log",
+        compatible_from: 7,
+        sql: include_str!("../migrations/0009_audit_log.sql"),
+    },
 ];
 
 /// The schema version this release is written against.
