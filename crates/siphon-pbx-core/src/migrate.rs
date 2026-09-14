@@ -73,6 +73,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 1,
         sql: include_str!("../migrations/0005_tenancy.sql"),
     },
+    // Expanding: it only adds the capture claims, filled from the call history there already is.
+    Migration {
+        version: 6,
+        name: "capture claims",
+        compatible_from: 1,
+        sql: include_str!("../migrations/0006_capture_claims.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

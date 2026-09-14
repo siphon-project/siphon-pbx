@@ -53,3 +53,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   first created exactly once), the hostnames each organisation answers on (one organisation per
   hostname, never an IP address or the operator's own address), and one-time invites that bring in
   an organisation's first administrator, expiring after seven days. Not reachable from the API yet.
+- An organisation's Calls page and pcaps show only the calls its own flows took: a call claims its
+  captured traffic by Call-ID as it enters a flow (the first claim wins), and traffic no flow took
+  stays out of every organisation's view. Before this, any signed-in user could read all captured
+  traffic.

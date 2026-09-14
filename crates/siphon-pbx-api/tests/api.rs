@@ -538,3 +538,150 @@ async fn a_finished_call_is_read_back_by_its_call_id() {
     );
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn an_organisation_lists_and_reads_only_the_captured_calls_it_claimed() {
+    use siphon_pbx_core::{capture, hostnames, invites, operators, organisation, setup, tenants};
+
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut office = App::new(&test);
+    assert_eq!(
+        office
+            .json("POST", "/api/v1/setup", setup_body(CODE))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    let database = &test.database;
+    let office_tenant: String = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT id::text FROM tenants", &[])
+        .await
+        .expect("the one organisation so far")
+        .get(0);
+
+    // A second organisation, set up in storage, whose administrator signs in over the API.
+    let issuer = operators::create_first(
+        database,
+        &operators::NewOperator {
+            name: "Robin Hale".to_owned(),
+            email: "operator@example.com".to_owned(),
+            password: "correct horse battery staple".to_owned(),
+        },
+    )
+    .await
+    .expect("operator");
+    let other_organisation = organisation::Organisation {
+        name: "Other Office".to_owned(),
+        time_zone: siphon_pbx_flow::schedule::ZoneName::new("Europe/Amsterdam").expect("zone"),
+    };
+    let other = tenants::create(database, &other_organisation)
+        .await
+        .expect("second organisation");
+    hostnames::add(
+        database,
+        &other,
+        &hostnames::Hostname::parse("other.test").expect("hostname"),
+        &hostnames::Hostname::parse("pbx.test").expect("hostname"),
+    )
+    .await
+    .expect("hostname");
+    let invite = invites::issue(database, &other, "other@example.com", &issuer)
+        .await
+        .expect("invite");
+    invites::accept(
+        database,
+        &other,
+        &invite.token,
+        &setup::TenantSetup {
+            organisation: other_organisation,
+            administrator: setup::InvitedAdministrator {
+                name: "Sam Carter".to_owned(),
+                password: "correct horse battery staple".to_owned(),
+            },
+            extensions: None,
+        },
+    )
+    .await
+    .expect("accept");
+    let mut other_office = App::new(&test);
+    assert!(
+        other_office
+            .json(
+                "POST",
+                "/api/v1/session",
+                json!({ "email": "other@example.com", "password": "correct horse battery staple" }),
+            )
+            .await
+            .status
+            .is_success()
+    );
+
+    // One call, captured and claimed by the first organisation.
+    let now = jiff::Timestamp::now();
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("partitions");
+    capture::store(
+        database,
+        &[capture::Packet {
+            captured_at: now,
+            call_id: "office-call@192.0.2.10".to_owned(),
+            protocol: 1,
+            transport: 17,
+            source_address: "192.0.2.10".to_owned(),
+            source_port: 5060,
+            destination_address: "192.0.2.20".to_owned(),
+            destination_port: 5060,
+            capture_id: 2001,
+            node: Some("siphon-sip".to_owned()),
+            summary: Some("INVITE sip:+15550100@pbx.example".to_owned()),
+            payload: b"INVITE sip:+15550100@pbx.example SIP/2.0\r\n\r\n".to_vec(),
+        }],
+    )
+    .await
+    .expect("store");
+    assert!(
+        capture::claim(
+            database,
+            &siphon_pbx_core::TenantId::new(office_tenant),
+            "office-call@192.0.2.10",
+            now,
+        )
+        .await
+        .expect("claim")
+    );
+
+    let listed = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .expect("a list")
+            .iter()
+            .map(|call| call["call_id"].as_str().expect("an id").to_owned())
+            .collect()
+    };
+    assert_eq!(
+        listed(&office.get("/api/v1/captures").await.body),
+        vec!["office-call@192.0.2.10".to_owned()]
+    );
+    assert!(listed(&other_office.get("/api/v1/captures").await.body).is_empty());
+    assert_eq!(
+        office
+            .get("/api/v1/captures/call?id=office-call%40192.0.2.10")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    for path in [
+        "/api/v1/captures/call?id=office-call%40192.0.2.10",
+        "/api/v1/captures/call.pcap?id=office-call%40192.0.2.10",
+    ] {
+        assert_eq!(
+            other_office.get(path).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}

@@ -20,6 +20,7 @@ use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp, ToSpan};
 use serde::Serialize;
 
+use crate::TenantId;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::time;
@@ -30,6 +31,57 @@ pub const DEFAULT_RETENTION_DAYS: u16 = 30;
 const CLOCK_RATE: u32 = 8000;
 /// The most packets one call's page or pcap reads.
 pub const MAX_CALL_PACKETS: i64 = 5000;
+/// How long before its claim a claimed call's packets still count as the call's: the INVITE is
+/// captured before the call reaches its flow, and the senders' clocks are not exactly siphon-pbx's.
+pub const CLAIM_LEAD: SignedDuration = SignedDuration::from_secs(60);
+
+/// Whose captured traffic a read sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureScope<'a> {
+    /// One organisation: only the calls it claimed, from shortly before each claim.
+    Tenant(&'a TenantId),
+    /// Everything, including traffic no organisation claimed: the operator's view.
+    Everything,
+}
+
+impl CaptureScope<'_> {
+    /// The organisation to keep to, for the query; `None` for everything.
+    fn tenant(&self) -> Option<&str> {
+        match self {
+            Self::Tenant(tenant) => Some(tenant.as_str()),
+            Self::Everything => None,
+        }
+    }
+}
+
+/// Keeps a packet only when the scope may see it. `$3` is the organisation (NULL for everything) and
+/// `$4` the seconds before a claim that still count as the call's.
+const SCOPE_CONDITION: &str = "($3::text IS NULL OR EXISTS (
+        SELECT 1 FROM capture_claims
+        WHERE capture_claims.call_id = capture_packets.call_id
+          AND capture_claims.tenant_id = $3::text::uuid
+          AND capture_packets.captured_at >= capture_claims.claimed_at - make_interval(secs => $4)))";
+
+/// Claim a call's captured traffic for the organisation whose flow took it. The first claim for a
+/// Call-ID wins, so a later call reusing it (by chance or on purpose) cannot expose the first call's
+/// packets: `false` when a claim was already there.
+pub async fn claim(
+    database: &Database,
+    tenant: &TenantId,
+    call_id: &str,
+    at: Timestamp,
+) -> Result<bool> {
+    let connection = database.get().await?;
+    let claimed = connection
+        .execute(
+            "INSERT INTO capture_claims (call_id, tenant_id, claimed_at)
+             VALUES ($1, $2::text::uuid, $3)
+             ON CONFLICT (call_id) DO NOTHING",
+            &[&call_id, &tenant.as_str(), &time::system_time(at)],
+        )
+        .await?;
+    Ok(claimed == 1)
+}
 
 /// A packet on its way into storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +284,14 @@ pub async fn prune(
             dropped.push(name);
         }
     }
+    // Claims go with the months they point into, a day later, so a call that crossed midnight at the
+    // month's turn keeps its claim while its later packets are still there.
+    connection
+        .execute(
+            "DELETE FROM capture_claims WHERE claimed_at < $1::text::date - interval '1 day'",
+            &[&month_start(cutoff)?.to_string()],
+        )
+        .await?;
     Ok(dropped)
 }
 
@@ -258,31 +318,40 @@ pub struct CallSummary {
     pub nodes: Vec<String>,
 }
 
-/// Calls captured since `since`, most recent first.
+/// Calls the scope may see, captured since `since`, most recent first.
 pub async fn recent_calls(
     database: &Database,
+    scope: CaptureScope<'_>,
     since: Timestamp,
     limit: i64,
 ) -> Result<Vec<CallSummary>> {
+    let sql = format!(
+        "SELECT call_id,
+                min(captured_at) AS started_at,
+                max(captured_at) AS ended_at,
+                count(*) AS packets,
+                count(*) FILTER (WHERE protocol = 1) AS sip_packets,
+                count(*) FILTER (WHERE protocol = 5) AS rtcp_packets,
+                (array_remove(array_agg(summary ORDER BY captured_at), NULL))[1] AS first_line,
+                (array_agg(source_address ORDER BY captured_at))[1] AS source_address,
+                (array_agg(destination_address ORDER BY captured_at))[1] AS destination_address,
+                array_remove(array_agg(DISTINCT node), NULL) AS nodes
+         FROM capture_packets
+         WHERE captured_at >= $1 AND {SCOPE_CONDITION}
+         GROUP BY call_id
+         ORDER BY started_at DESC
+         LIMIT $2"
+    );
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT call_id,
-                    min(captured_at) AS started_at,
-                    max(captured_at) AS ended_at,
-                    count(*) AS packets,
-                    count(*) FILTER (WHERE protocol = 1) AS sip_packets,
-                    count(*) FILTER (WHERE protocol = 5) AS rtcp_packets,
-                    (array_remove(array_agg(summary ORDER BY captured_at), NULL))[1] AS first_line,
-                    (array_agg(source_address ORDER BY captured_at))[1] AS source_address,
-                    (array_agg(destination_address ORDER BY captured_at))[1] AS destination_address,
-                    array_remove(array_agg(DISTINCT node), NULL) AS nodes
-             FROM capture_packets
-             WHERE captured_at >= $1
-             GROUP BY call_id
-             ORDER BY started_at DESC
-             LIMIT $2",
-            &[&time::system_time(since), &limit],
+            sql.as_str(),
+            &[
+                &time::system_time(since),
+                &limit,
+                &scope.tenant(),
+                &CLAIM_LEAD.as_secs_f64(),
+            ],
         )
         .await?;
     rows.iter()
@@ -328,19 +397,28 @@ impl StoredPacket {
     }
 }
 
-/// Every packet of a call, in the order they were captured.
+/// Every packet of a call the scope may see, in the order they were captured. The same `NotFound`
+/// for a call that is not there and for one the scope may not see, so the answer tells nothing about
+/// another organisation's calls.
 pub async fn call_packets(
     database: &Database,
+    scope: CaptureScope<'_>,
     call_id: &str,
     limit: i64,
 ) -> Result<Vec<StoredPacket>> {
+    let sql = format!(
+        "SELECT captured_at, protocol, transport, source_address, source_port,
+                destination_address, destination_port, node, summary, payload
+         FROM capture_packets
+         WHERE call_id = $1 AND {SCOPE_CONDITION}
+         ORDER BY captured_at, id
+         LIMIT $2"
+    );
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT captured_at, protocol, transport, source_address, source_port,
-                    destination_address, destination_port, node, summary, payload
-             FROM capture_packets WHERE call_id = $1 ORDER BY captured_at, id LIMIT $2",
-            &[&call_id, &limit],
+            sql.as_str(),
+            &[&call_id, &limit, &scope.tenant(), &CLAIM_LEAD.as_secs_f64()],
         )
         .await?;
     if rows.is_empty() {

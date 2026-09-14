@@ -161,6 +161,27 @@ pub async fn run(
         }
     };
 
+    // Claimed before the flow runs, so the capture of a call still in progress can already be read,
+    // and so can that of a call whose record fails to be written at its end.
+    match services
+        .history
+        .claim(&tenant, sip_call_id, started_at)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            sip_call_id,
+            %number,
+            "this Call-ID's capture was already claimed by an earlier call; it stays with that call"
+        ),
+        Err(error) => tracing::error!(
+            sip_call_id,
+            %number,
+            %error,
+            "cannot claim the call's capture; only the operator will see it"
+        ),
+    }
+
     let info = CallInfo {
         caller_number: handover.call.caller_number.clone(),
         caller_name: handover.call.caller_name.clone(),
@@ -494,11 +515,29 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeHistory(Mutex<Vec<CallRecord>>);
+    struct FakeHistory {
+        records: Mutex<Vec<CallRecord>>,
+        claims: Mutex<Vec<(TenantId, String, jiff::Timestamp)>>,
+        claims_fail: bool,
+    }
 
     impl FakeHistory {
+        fn failing_claims() -> Self {
+            Self {
+                claims_fail: true,
+                ..Self::default()
+            }
+        }
+
         fn records(&self) -> Vec<CallRecord> {
-            self.0
+            self.records
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn claims(&self) -> Vec<(TenantId, String, jiff::Timestamp)> {
+            self.claims
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
@@ -507,11 +546,31 @@ mod tests {
 
     impl CallHistory for FakeHistory {
         fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a> {
-            self.0
+            self.records
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(call.clone());
             Box::pin(async { Ok(()) })
+        }
+
+        fn claim<'a>(
+            &'a self,
+            tenant: &'a TenantId,
+            sip_call_id: &'a str,
+            at: jiff::Timestamp,
+        ) -> crate::history::ClaimFuture<'a> {
+            if self.claims_fail {
+                return Box::pin(async {
+                    Err(siphon_pbx_core::Error::Invalid(
+                        "no database to claim the capture in".to_owned(),
+                    ))
+                });
+            }
+            self.claims
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((tenant.clone(), sip_call_id.to_owned(), at));
+            Box::pin(async { Ok(true) })
         }
     }
 
@@ -624,11 +683,21 @@ mod tests {
         summary: CallSummary,
         rejects: Vec<(u16, &'static str)>,
         records: Vec<CallRecord>,
+        claims: Vec<(TenantId, String, jiff::Timestamp)>,
     }
 
     async fn call(lookup: Lookup, handover: Handover, answer: Result<(), VerbError>) -> Finished {
+        call_with(lookup, handover, answer, FakeHistory::default()).await
+    }
+
+    async fn call_with(
+        lookup: Lookup,
+        handover: Handover,
+        answer: Result<(), VerbError>,
+        history: FakeHistory,
+    ) -> Finished {
         let control = FakeControl::answering(answer);
-        let history = Arc::new(FakeHistory::default());
+        let history = Arc::new(history);
         let services = Services {
             resolver: Arc::new(FakeResolver(lookup)),
             history: Arc::clone(&history) as Arc<dyn CallHistory>,
@@ -642,7 +711,40 @@ mod tests {
             summary,
             rejects: control.rejects(),
             records: history.records(),
+            claims: history.claims(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_enters_a_flow_claims_its_capture_for_its_organisation() {
+        let finished = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER)), Ok(())).await;
+        assert_eq!(
+            finished.claims,
+            vec![(
+                TenantId::new(TENANT),
+                "e2e-1@example.invalid".to_owned(),
+                FixedClock.now()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_number_no_flow_owns_claims_no_capture() {
+        let finished = call(Lookup::Unknown, handover(Some(NUMBER)), Ok(())).await;
+        assert!(finished.claims.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_fails_leaves_the_call_answered_and_recorded_as_before() {
+        let finished = call_with(
+            Lookup::Live(hang_up_flow()),
+            handover(Some(NUMBER)),
+            Ok(()),
+            FakeHistory::failing_claims(),
+        )
+        .await;
+        assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);
+        assert_eq!(finished.records.len(), 1);
     }
 
     fn visited(record: &CallRecord) -> Vec<String> {

@@ -8,7 +8,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use siphon_pbx_core::calls::{self, CallRecord};
-use siphon_pbx_core::capture::{self, Packet};
+use siphon_pbx_core::capture::{self, CaptureScope, Packet};
 use siphon_pbx_core::error::Error;
 use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate};
 use siphon_pbx_core::flows::{self, PublishOutcome};
@@ -741,6 +741,7 @@ async fn captured_traffic_is_kept_per_call_and_read_back_as_quality_and_a_pcap()
 
     let calls = capture::recent_calls(
         database,
+        CaptureScope::Everything,
         now.checked_sub(jiff::SignedDuration::from_hours(1))
             .expect("in range"),
         10,
@@ -763,7 +764,7 @@ async fn captured_traffic_is_kept_per_call_and_read_back_as_quality_and_a_pcap()
     assert!(summary.nodes.contains(&"siphon-sip".to_owned()));
     assert!(summary.nodes.contains(&"siphon-rtp".to_owned()));
 
-    let stored = capture::call_packets(database, call, 100)
+    let stored = capture::call_packets(database, CaptureScope::Everything, call, 100)
         .await
         .expect("packets");
     assert_eq!(stored.len(), 4);
@@ -789,7 +790,7 @@ async fn captured_traffic_is_kept_per_call_and_read_back_as_quality_and_a_pcap()
     );
 
     assert!(matches!(
-        capture::call_packets(database, "never-happened", 10).await,
+        capture::call_packets(database, CaptureScope::Everything, "never-happened", 10).await,
         Err(Error::NotFound("call"))
     ));
     test.finish().await.expect("cleanup");
@@ -1546,5 +1547,118 @@ async fn an_invite_is_accepted_once_before_it_expires_and_only_for_its_organisat
         invites::accept(database, &other, &expiring.token, &setup(PASSWORD)).await,
         Err(Error::NotFound(_))
     ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_reads_only_the_captured_calls_it_claimed() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let other = tenants::create(database, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    let now = jiff::Timestamp::now();
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("partitions");
+    let at = |seconds: i64| {
+        now.checked_add(jiff::SignedDuration::from_secs(seconds))
+            .expect("in range")
+    };
+
+    let ours = "ours@192.0.2.10";
+    let theirs = "theirs@192.0.2.10";
+    let unclaimed = "scan@198.51.100.7";
+    capture::store(
+        database,
+        &[
+            // A REGISTER that used the same Call-ID ten minutes earlier is not part of the call.
+            sip_packet(ours, at(-600), "REGISTER sip:pbx.example"),
+            sip_packet(ours, at(-1), "INVITE sip:+15550100@pbx.example"),
+            sip_packet(ours, at(1), "SIP/2.0 480 Temporarily Unavailable"),
+            sip_packet(theirs, at(0), "INVITE sip:+15550101@pbx.example"),
+            sip_packet(unclaimed, at(0), "INVITE sip:+15550199@pbx.example"),
+        ],
+    )
+    .await
+    .expect("store");
+
+    assert!(
+        capture::claim(database, &tenant, ours, now)
+            .await
+            .expect("claim")
+    );
+    assert!(
+        capture::claim(database, &other, theirs, now)
+            .await
+            .expect("claim")
+    );
+    // The first claim wins: another organisation cannot take a Call-ID over.
+    assert!(
+        !capture::claim(database, &other, ours, now)
+            .await
+            .expect("claim")
+    );
+
+    let since = at(-3600);
+    let mine = capture::recent_calls(database, CaptureScope::Tenant(&tenant), since, 10)
+        .await
+        .expect("calls");
+    assert_eq!(
+        mine.iter()
+            .map(|call| call.call_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![ours]
+    );
+    assert_eq!(mine[0].packets, 2, "the earlier REGISTER is not the call's");
+    let everything = capture::recent_calls(database, CaptureScope::Everything, since, 10)
+        .await
+        .expect("calls");
+    assert_eq!(everything.len(), 3);
+
+    assert_eq!(
+        capture::call_packets(database, CaptureScope::Tenant(&tenant), ours, 100)
+            .await
+            .expect("packets")
+            .len(),
+        2
+    );
+    for foreign in [theirs, unclaimed] {
+        assert!(
+            matches!(
+                capture::call_packets(database, CaptureScope::Tenant(&tenant), foreign, 100).await,
+                Err(Error::NotFound("call"))
+            ),
+            "{foreign}"
+        );
+    }
+    assert_eq!(
+        capture::call_packets(database, CaptureScope::Everything, ours, 100)
+            .await
+            .expect("packets")
+            .len(),
+        3
+    );
+    assert_eq!(
+        capture::call_packets(database, CaptureScope::Everything, unclaimed, 100)
+            .await
+            .expect("packets")
+            .len(),
+        1
+    );
+
+    // Claims are pruned with the packets they point at.
+    let long_after = now
+        .checked_add(jiff::SignedDuration::from_hours(24 * 120))
+        .expect("in range");
+    capture::prune(database, 30, long_after)
+        .await
+        .expect("prune");
+    assert!(
+        capture::claim(database, &other, ours, long_after)
+            .await
+            .expect("claim again"),
+        "the old claim went with its month"
+    );
     test.finish().await.expect("cleanup");
 }
