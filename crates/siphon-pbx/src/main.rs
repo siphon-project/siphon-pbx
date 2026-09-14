@@ -287,6 +287,10 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         simulations: Arc::new(tokio::sync::Semaphore::new(
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
         )),
+        token_limits: Arc::new(siphon_pbx_api::TokenLimits::new(
+            siphon_pbx_api::TOKEN_REQUESTS_PER_MINUTE,
+            std::time::Duration::from_secs(60),
+        )),
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),

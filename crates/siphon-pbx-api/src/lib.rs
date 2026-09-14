@@ -15,6 +15,7 @@ mod certificates;
 mod error;
 mod mcp;
 mod metrics;
+mod rate_limit;
 mod routes;
 mod session;
 mod simulation;
@@ -36,6 +37,7 @@ use siphon_pbx_core::prompts::MAX_PROMPT_BYTES;
 
 pub use error::ApiError;
 pub use metrics::{Metrics, router as metrics_router};
+pub use rate_limit::{TOKEN_REQUESTS_PER_MINUTE, TokenLimits};
 pub use session::{OPERATOR_COOKIE, SESSION_COOKIE};
 pub use ui::ui_is_built;
 
@@ -109,6 +111,8 @@ pub struct AppState {
     /// How many simulations may run at once on this instance. The simulate endpoint and the MCP
     /// `simulate_flow` tool share them.
     pub simulations: Arc<tokio::sync::Semaphore>,
+    /// How many requests each API token may still send to `/mcp` on this instance.
+    pub token_limits: Arc<TokenLimits>,
 }
 
 /// The whole application: API, UI and the middleware around them.

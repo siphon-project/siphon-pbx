@@ -36,6 +36,7 @@ pub struct Metrics {
     sign_ins_refused: AtomicU64,
     flows_published: AtomicU64,
     simulations_total: AtomicU64,
+    mcp_rate_limited: AtomicU64,
     captured_total: AtomicU64,
     capture_refused: AtomicU64,
     capture_dropped: AtomicU64,
@@ -73,6 +74,11 @@ impl Metrics {
     /// A call was simulated.
     pub fn simulated(&self) {
         self.simulations_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An MCP request was refused because its token had sent its limit.
+    pub fn mcp_rate_limited(&self) {
+        self.mcp_rate_limited.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A HEP packet arrived; `kept` says whether it was one this can file under a call.
@@ -178,6 +184,13 @@ pub async fn render(state: &AppState) -> String {
         "counter",
         "Calls run through the simulator.",
         load(&metrics.simulations_total),
+    );
+    metric(
+        &mut out,
+        "siphon_pbx_mcp_rate_limited_total",
+        "counter",
+        "MCP requests refused because their API token had sent its limit.",
+        load(&metrics.mcp_rate_limited),
     );
 
     metric(
@@ -468,6 +481,14 @@ mod tests {
         assert_eq!(metrics.request_micros.load(Ordering::Relaxed), 4_000);
         assert_eq!(metrics.sign_ins_total.load(Ordering::Relaxed), 2);
         assert_eq!(metrics.sign_ins_refused.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn refused_mcp_requests_are_counted() {
+        let metrics = Metrics::default();
+        metrics.mcp_rate_limited();
+        metrics.mcp_rate_limited();
+        assert_eq!(metrics.mcp_rate_limited.load(Ordering::Relaxed), 2);
     }
 
     #[test]

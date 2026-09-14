@@ -141,3 +141,6 @@ All notable changes to siphon-pbx are documented here. The format follows
   and the MCP `simulate_flow` tool. When every slot is in use the endpoint answers 503 `busy` and the
   tool says so, rather than queueing the work. A simulation that stalls, which is a bug, now answers
   500 instead of 422.
+- An API token may send 120 requests a minute to `/mcp` on each instance. Past that its requests are
+  answered 429 with `Retry-After` until its minute is over, other tokens carry on, and each refusal
+  counts in `siphon_pbx_mcp_rate_limited_total`.

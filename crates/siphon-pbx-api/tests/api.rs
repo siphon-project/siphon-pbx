@@ -26,6 +26,9 @@ const PASSWORD: &str = "correct horse battery staple";
 const OPERATOR_URL: &str = "http://pbx.test";
 /// How many simulations the servers in these tests run at once.
 const SIMULATIONS: u32 = 2;
+/// How many MCP requests a token may send a minute to the servers in these tests: more than any
+/// test sends with one token, except the one that goes past it.
+const TOKEN_REQUESTS: u32 = 50;
 
 /// One browser: the host it sends requests to and the cookie it holds there. Browsers made with `at`
 /// talk to the same server.
@@ -63,6 +66,10 @@ impl App {
             live_calls: Arc::new(siphon_pbx_core::live_calls::LiveCalls::default()),
             simulations: Arc::new(tokio::sync::Semaphore::new(
                 usize::try_from(SIMULATIONS).unwrap(),
+            )),
+            token_limits: Arc::new(siphon_pbx_api::TokenLimits::new(
+                TOKEN_REQUESTS,
+                std::time::Duration::from_secs(60),
             )),
         };
         Self {
@@ -1190,6 +1197,50 @@ async fn a_token_validates_and_simulates_a_flow_through_the_mcp_tools() {
             .status,
         StatusCode::OK
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_that_sends_too_many_requests_waits_and_other_tokens_do_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let (busy, _) = mcp_token(&mut office, "Busy assistant").await;
+    let (quiet, _) = mcp_token(&mut office, "Quiet assistant").await;
+    let discover = discover_body();
+    let send = |office: &App, token: &str| {
+        let bearer = format!("Bearer {token}");
+        mcp_request(
+            office,
+            &[
+                ("authorization", bearer.as_str()),
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "server/discover"),
+            ],
+            &discover,
+        )
+    };
+
+    for sent in 1..=TOKEN_REQUESTS {
+        let request = send(&office, &busy);
+        let answered = office.send(request).await;
+        assert_eq!(answered.status, StatusCode::OK, "request {sent}");
+    }
+
+    // One more within the minute is refused with how long to wait, before anything is read.
+    let request = send(&office, &busy);
+    let refused = office.send(request).await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    let wait: u64 = refused.headers[header::RETRY_AFTER]
+        .to_str()
+        .expect("ascii")
+        .parse()
+        .expect("whole seconds");
+    assert!((1..=60).contains(&wait), "{wait}");
+    assert_eq!(refused.body, Value::Null);
+
+    // Each token has a limit of its own.
+    let request = send(&office, &quiet);
+    assert_eq!(office.send(request).await.status, StatusCode::OK);
     test.finish().await.expect("cleanup");
 }
 

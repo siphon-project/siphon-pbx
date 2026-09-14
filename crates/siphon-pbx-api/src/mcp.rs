@@ -17,6 +17,8 @@
 //! The version in a request's `_meta` decides which rules serve it: 2026-07-28 the first, no version or
 //! an earlier revision the second. A notification needs no answer and gets 202.
 
+use std::time::{Duration, Instant};
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -120,6 +122,11 @@ pub async fn handle(
             Err(error) => return ApiError::from(error).into_response(),
         },
     };
+    if let Err(wait) = state.token_limits.admit(&grant.id, Instant::now()) {
+        state.metrics.mcp_rate_limited();
+        tracing::info!(organisation = %tenant, token = %grant.id, "an API token went past its request limit");
+        return too_many_requests(wait);
+    }
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -194,6 +201,20 @@ fn error_response(status: StatusCode, id: Option<&Value>, failure: &Failure) -> 
     }
     body.insert("error".to_owned(), Value::Object(error));
     (status, Json(Value::Object(body))).into_response()
+}
+
+/// 429 (RFC 6585 section 4) with `Retry-After` in whole seconds (RFC 9110 section 10.2.3), rounded up
+/// so a client that waits that long is let in.
+fn too_many_requests(wait: Duration) -> Response {
+    let seconds = wait
+        .as_secs()
+        .saturating_add(u64::from(wait.subsec_nanos() > 0))
+        .max(1);
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, HeaderValue::from(seconds))],
+    )
+        .into_response()
 }
 
 /// 401 with the challenge of RFC 6750 section 3, naming the error only when a token was presented.
