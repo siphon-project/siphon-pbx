@@ -129,6 +129,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 12,
         sql: include_str!("../migrations/0012_holiday_ranges.sql"),
     },
+    // Contracting, though it only adds tables: a release that knows nothing of second factors signs an
+    // account in with its password alone, and would let an account with one on in without it, so every
+    // running instance must be at this schema or newer first.
+    Migration {
+        version: 13,
+        name: "second factors",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0013_second_factors.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

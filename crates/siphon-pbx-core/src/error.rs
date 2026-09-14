@@ -22,6 +22,11 @@ pub enum Error {
     /// The operating system's random number generator failed.
     #[error("the system random number generator failed")]
     Random,
+    /// Something sealed under the master key has to be stored or read, and no master key is configured.
+    #[error(
+        "the master key is missing: without it an authenticator app's secret can be neither stored nor checked; configure master_key_file (init-secrets creates the key)"
+    )]
+    MasterKeyMissing,
 }
 
 /// A core result.

@@ -23,13 +23,18 @@ use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::references::{self, FlowUse};
 use siphon_pbx_core::schedules::{self, OverrideRequest};
+use siphon_pbx_core::seal::{self, Context, MasterKey};
+use siphon_pbx_core::second_factor::{
+    self, Completion, Confirmation, PasswordChecked, SecondStep, SignedIn, Status,
+};
+use siphon_pbx_core::sessions::NewSession;
 use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
 use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::TestDatabase;
 use siphon_pbx_core::toggles::{self, ToggleSettings};
 use siphon_pbx_core::{
     ApiTokenId, FlowId, TenantId, UserId, directory, instances, password, prompts, queues,
-    sessions, sip_credentials,
+    sessions, sip_credentials, totp,
 };
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
@@ -46,6 +51,27 @@ use siphon_pbx_flow::validate::validate;
 use tokio_postgres::error::SqlState;
 
 const PASSWORD: &str = "correct horse battery staple";
+
+/// The time these tests sign in at. Core functions are handed the time rather than reading the clock,
+/// so a second factor's codes and expiries are checked at times the tests choose.
+fn now() -> jiff::Timestamp {
+    "2026-09-14T09:00:00Z".parse().unwrap()
+}
+
+/// `now` moved on by `seconds`.
+fn later(seconds: i64) -> jiff::Timestamp {
+    now()
+        .checked_add(jiff::SignedDuration::from_secs(seconds))
+        .unwrap()
+}
+
+/// The session a right password starts for an account without a second factor.
+fn session_of(signed_in: SignedIn) -> NewSession {
+    match signed_in {
+        SignedIn::Session(session) => session,
+        SignedIn::SecondFactor(_) => panic!("a second factor was asked for"),
+    }
+}
 
 /// An organisation onboarded the way an operator does it: created, given a hostname, and set up by
 /// its first administrator through an invite, with four extensions.
@@ -353,6 +379,65 @@ async fn an_older_release_runs_against_expanded_schemas_but_not_contracted_ones(
 }
 
 #[tokio::test]
+async fn second_factors_wait_for_older_releases_to_stop_and_older_releases_refuse_them() {
+    // A release before second factors signs every account in with its password alone, so none may run
+    // against a schema that has them.
+    let test = TestDatabase::empty().await.expect("test database");
+    let position = MIGRATIONS
+        .iter()
+        .position(|migration| migration.name == "second factors")
+        .expect("the second factors migration");
+    let second_factors = MIGRATIONS[position];
+    let before = &MIGRATIONS[..position];
+    let with = &MIGRATIONS[..=position];
+    let known_before = before.last().expect("migrations before it").version;
+    let mut connection = test.database.get().await.expect("connection");
+    migrate(&mut connection, before)
+        .await
+        .expect("the older release migrates");
+    let old = instances::register(&test.database, "0.1.0", known_before)
+        .await
+        .expect("register");
+
+    let blocked = migrate(&mut connection, with)
+        .await
+        .expect_err("the older release is still running");
+    assert!(
+        matches!(
+            &blocked,
+            MigrationError::OlderInstancesRunning { version, oldest, needs, .. }
+                if *version == second_factors.version
+                    && *oldest == known_before
+                    && *needs == second_factors.version
+        ),
+        "{blocked}"
+    );
+    instances::deregister(&test.database, &old)
+        .await
+        .expect("the older release stops");
+    let report = migrate(&mut connection, with)
+        .await
+        .expect("nothing in the way any more");
+    assert_eq!(report.applied, vec![second_factors.version]);
+
+    let refused = migrate(&mut connection, before)
+        .await
+        .expect_err("the older release starts again");
+    assert!(
+        matches!(
+            refused,
+            MigrationError::TooNew { applied, needs, known }
+                if applied == second_factors.version
+                    && needs == second_factors.version
+                    && known == known_before
+        ),
+        "{refused}"
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_contracting_migration_waits_for_older_instances_to_stop() {
     let test = TestDatabase::migrated().await.expect("test database");
     // A release from before the next migrations, still running: it knows this release's schema and
@@ -633,7 +718,11 @@ async fn stored_holidays_on_one_date_become_ranges_of_that_one_day() {
     let always_closed_before = stored_definition(&test, &always_closed, "{}").await;
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-    assert_eq!(report.applied, vec![12]);
+    assert_eq!(
+        report.applied.first(),
+        Some(&12),
+        "the holiday migration is the first applied past schema 11"
+    );
     drop(connection);
 
     // Each holiday becomes a range of its one day, in its place.
@@ -728,23 +817,30 @@ async fn an_invited_administrator_signs_in_only_for_their_own_organisation() {
     .await
     .expect("second organisation");
 
-    let wrong = sessions::sign_in(database, &tenant, "admin@example.com", "not the password")
-        .await
-        .expect("sign in");
+    let wrong = sessions::sign_in(
+        database,
+        &tenant,
+        "admin@example.com",
+        "not the password",
+        now(),
+    )
+    .await
+    .expect("sign in");
     assert!(wrong.is_none());
-    let unknown = sessions::sign_in(database, &tenant, "nobody@example.com", PASSWORD)
+    let unknown = sessions::sign_in(database, &tenant, "nobody@example.com", PASSWORD, now())
         .await
         .expect("sign in");
     assert!(unknown.is_none());
     // The right address and password sign nobody in at another organisation.
-    let elsewhere = sessions::sign_in(database, &other, "admin@example.com", PASSWORD)
+    let elsewhere = sessions::sign_in(database, &other, "admin@example.com", PASSWORD, now())
         .await
         .expect("sign in");
     assert!(elsewhere.is_none());
 
-    let session = sessions::sign_in(database, &tenant, " Admin@Example.com", PASSWORD)
+    let session = sessions::sign_in(database, &tenant, " Admin@Example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
     let signed_in = sessions::user(database, &tenant, &session.token)
         .await
@@ -2329,14 +2425,20 @@ async fn an_operators_session_and_a_users_session_are_never_taken_for_each_other
     let database = &test.database;
 
     assert!(
-        operators::sign_in(database, "operator@example.com", "not the password at all")
-            .await
-            .expect("sign in")
-            .is_none()
-    );
-    let operator_session = operators::sign_in(database, " OPERATOR@example.com ", PASSWORD)
+        operators::sign_in(
+            database,
+            "operator@example.com",
+            "not the password at all",
+            now()
+        )
         .await
         .expect("sign in")
+        .is_none()
+    );
+    let operator_session = operators::sign_in(database, " OPERATOR@example.com ", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
         .expect("signed in");
     let signed_in = operators::session_operator(database, &operator_session.token)
         .await
@@ -2348,14 +2450,15 @@ async fn an_operators_session_and_a_users_session_are_never_taken_for_each_other
     // An administrator's address and password do not make an operator, and neither token is taken
     // for the other kind.
     assert!(
-        operators::sign_in(database, "admin@example.com", PASSWORD)
+        operators::sign_in(database, "admin@example.com", PASSWORD, now())
             .await
             .expect("sign in")
             .is_none()
     );
-    let user_session = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
+    let user_session = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
     assert!(
         sessions::user(database, &tenant, &operator_session.token)
@@ -2502,10 +2605,12 @@ async fn an_address_has_an_account_in_each_organisation_that_invites_it() {
         (&tenant, PASSWORD, &user),
         (&other, other_password, &other_user),
     ] {
-        let signed_in = sessions::sign_in(database, organisation, "admin@example.com", password)
-            .await
-            .expect("sign in")
-            .expect("signed in");
+        let signed_in =
+            sessions::sign_in(database, organisation, "admin@example.com", password, now())
+                .await
+                .expect("sign in")
+                .map(session_of)
+                .expect("signed in");
         assert_eq!(
             &sessions::user(database, organisation, &signed_in.token)
                 .await
@@ -2517,7 +2622,7 @@ async fn an_address_has_an_account_in_each_organisation_that_invites_it() {
     }
     for (organisation, password) in [(&tenant, other_password), (&other, PASSWORD)] {
         assert!(
-            sessions::sign_in(database, organisation, "admin@example.com", password)
+            sessions::sign_in(database, organisation, "admin@example.com", password, now())
                 .await
                 .expect("sign in")
                 .is_none()
@@ -2695,9 +2800,10 @@ async fn an_invite_is_accepted_once_before_it_expires_and_only_for_its_organisat
         .expect("organisation");
     assert_eq!(set_up_as.name, "Example Office B.V.");
     assert_eq!(set_up_as.time_zone.as_str(), "Europe/London");
-    let session = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
+    let session = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
     assert_eq!(
         sessions::user(database, &tenant, &session.token)
@@ -3161,9 +3267,10 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
 
 /// The operator `set_up` created, as their session names them.
 async fn the_operator(test: &TestDatabase) -> SessionOperator {
-    let session = operators::sign_in(&test.database, "operator@example.com", PASSWORD)
+    let session = operators::sign_in(&test.database, "operator@example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
     operators::session_operator(&test.database, &session.token)
         .await
@@ -3554,9 +3661,10 @@ async fn a_token_works_only_for_its_organisation_until_it_expires_or_is_revoked(
 
 /// The administrator `set_up` invited, as their session names them.
 async fn the_administrator(test: &TestDatabase, tenant: &TenantId) -> sessions::SessionUser {
-    let session = sessions::sign_in(&test.database, tenant, "admin@example.com", PASSWORD)
+    let session = sessions::sign_in(&test.database, tenant, "admin@example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
     sessions::user(&test.database, tenant, &session.token)
         .await
@@ -3851,13 +3959,15 @@ async fn a_user_changes_their_own_password_and_only_their_other_sessions_end() {
 
     // The administrator signed in on two devices, a colleague in the same organisation, and the same
     // address's account in another organisation, with the same password there.
-    let current = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
+    let current = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
-    let laptop = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
+    let laptop = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
     let administrator = sessions::user(database, &tenant, &current.token)
         .await
@@ -3909,9 +4019,10 @@ async fn a_user_changes_their_own_password_and_only_their_other_sessions_end() {
     )
     .await
     .expect("accept");
-    let elsewhere = sessions::sign_in(database, &other, "admin@example.com", PASSWORD)
+    let elsewhere = sessions::sign_in(database, &other, "admin@example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
     let by = Actor::User(&administrator);
 
@@ -3951,7 +4062,7 @@ async fn a_user_changes_their_own_password_and_only_their_other_sessions_end() {
     );
     assert!(user_signed_in(&test, &tenant, &laptop.token).await);
     assert!(
-        sessions::sign_in(database, &tenant, "admin@example.com", NEW_PASSWORD)
+        sessions::sign_in(database, &tenant, "admin@example.com", NEW_PASSWORD, now())
             .await
             .expect("sign in")
             .is_none()
@@ -3982,20 +4093,20 @@ async fn a_user_changes_their_own_password_and_only_their_other_sessions_end() {
     assert!(user_signed_in(&test, &tenant, &colleague.token).await);
     assert!(user_signed_in(&test, &other, &elsewhere.token).await);
     assert!(
-        sessions::sign_in(database, &other, "admin@example.com", PASSWORD)
+        sessions::sign_in(database, &other, "admin@example.com", PASSWORD, now())
             .await
             .expect("sign in")
             .is_some()
     );
     // The old password no longer signs in; the new one does.
     assert!(
-        sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
+        sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
             .await
             .expect("sign in")
             .is_none()
     );
     assert!(
-        sessions::sign_in(database, &tenant, "admin@example.com", NEW_PASSWORD)
+        sessions::sign_in(database, &tenant, "admin@example.com", NEW_PASSWORD, now())
             .await
             .expect("sign in")
             .is_some()
@@ -4026,13 +4137,15 @@ async fn an_operator_changes_their_own_password_and_only_their_other_sessions_en
     let database = &test.database;
 
     // The operator signed in on two devices, a second operator, and the organisation's administrator.
-    let current = operators::sign_in(database, "operator@example.com", PASSWORD)
+    let current = operators::sign_in(database, "operator@example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
-    let laptop = operators::sign_in(database, "operator@example.com", PASSWORD)
+    let laptop = operators::sign_in(database, "operator@example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
     let operator = operators::session_operator(database, &current.token)
         .await
@@ -4049,13 +4162,15 @@ async fn an_operator_changes_their_own_password_and_only_their_other_sessions_en
         )
         .await
         .expect("a second operator");
-    let second = operators::sign_in(database, "second@example.com", PASSWORD)
+    let second = operators::sign_in(database, "second@example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
-    let administrator = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
+    let administrator = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
         .await
         .expect("sign in")
+        .map(session_of)
         .expect("signed in");
     let by = Actor::Operator(&operator);
 
@@ -4113,19 +4228,19 @@ async fn an_operator_changes_their_own_password_and_only_their_other_sessions_en
     assert!(operator_signed_in(&test, &second.token).await);
     assert!(user_signed_in(&test, &tenant, &administrator.token).await);
     assert!(
-        operators::sign_in(database, "operator@example.com", PASSWORD)
+        operators::sign_in(database, "operator@example.com", PASSWORD, now())
             .await
             .expect("sign in")
             .is_none()
     );
     assert!(
-        operators::sign_in(database, "operator@example.com", NEW_PASSWORD)
+        operators::sign_in(database, "operator@example.com", NEW_PASSWORD, now())
             .await
             .expect("sign in")
             .is_some()
     );
     assert!(
-        operators::sign_in(database, "second@example.com", PASSWORD)
+        operators::sign_in(database, "second@example.com", PASSWORD, now())
             .await
             .expect("sign in")
             .is_some()
@@ -4144,5 +4259,1315 @@ async fn an_operator_changes_their_own_password_and_only_their_other_sessions_en
     assert_eq!(entry.actor_kind, audit::ActorKind::Operator);
     assert_eq!(entry.organisation_id, None);
     assert!(no_password_is_logged(&test).await);
+    test.finish().await.expect("cleanup");
+}
+
+/// The master key these tests seal authenticator apps' secrets under.
+fn master_key() -> MasterKey {
+    MasterKey::new([0x5a; 32])
+}
+
+/// A secret as an authenticator app reads it from base32 text: RFC 4648's alphabet, five bits a
+/// character.
+fn from_base32(text: &str) -> Vec<u8> {
+    let mut bits = 0u32;
+    let mut held = 0;
+    let mut bytes = Vec::new();
+    for character in text.trim_end_matches('=').bytes() {
+        let value = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+            .iter()
+            .position(|letter| *letter == character)
+            .expect("a base32 character");
+        bits = (bits << 5) | u32::try_from(value).unwrap();
+        held += 5;
+        if held >= 8 {
+            held -= 8;
+            bytes.push(u8::try_from((bits >> held) & 0xff).unwrap());
+        }
+    }
+    bytes
+}
+
+/// The code an authenticator app holding `secret` shows at `at`.
+fn code_at(secret: &[u8], at: jiff::Timestamp) -> String {
+    totp::code(secret, totp::step_at(at).unwrap())
+}
+
+/// The session a completed second step started.
+fn completed(completion: Completion) -> NewSession {
+    match completion {
+        Completion::SignedIn(session) => session,
+        Completion::WrongCode => panic!("the code was refused"),
+        Completion::SignInAgain => panic!("the pending sign-in was gone"),
+        Completion::Locked { .. } => panic!("the second factor was locked"),
+    }
+}
+
+/// The pending sign-in's token a right password starts for an account with a second factor on.
+fn pending_of(signed_in: Option<SignedIn>) -> String {
+    match signed_in {
+        Some(SignedIn::SecondFactor(pending)) => pending.pending,
+        Some(SignedIn::Session(_)) => panic!("signed in without the second factor"),
+        None => panic!("the password was refused"),
+    }
+}
+
+/// A pending sign-in of the administrator `set_up` invited, started at `now`.
+async fn pending_administrator(test: &TestDatabase, tenant: &TenantId) -> String {
+    pending_administrator_at(test, tenant, now()).await
+}
+
+/// A pending sign-in of the administrator `set_up` invited, started at `at`.
+async fn pending_administrator_at(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    at: jiff::Timestamp,
+) -> String {
+    pending_of(
+        sessions::sign_in(&test.database, tenant, "admin@example.com", PASSWORD, at)
+            .await
+            .expect("sign in"),
+    )
+}
+
+/// The administrator `set_up` invited, and the session they signed in with.
+async fn administrator_session(
+    test: &TestDatabase,
+    tenant: &TenantId,
+) -> (sessions::SessionUser, NewSession) {
+    let session = sessions::sign_in(&test.database, tenant, "admin@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    let user = sessions::user(&test.database, tenant, &session.token)
+        .await
+        .expect("session")
+        .expect("a user");
+    (user, session)
+}
+
+/// Complete a user's pending sign-in with the tests' master key.
+async fn complete_user(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    pending: &str,
+    step: SecondStep<'_>,
+    at: jiff::Timestamp,
+) -> Completion {
+    second_factor::complete_user_sign_in(
+        &test.database,
+        Some(&master_key()),
+        tenant,
+        pending,
+        step,
+        at,
+    )
+    .await
+    .expect("completion")
+}
+
+/// Complete an operator's pending sign-in with the tests' master key.
+async fn complete_operator(
+    test: &TestDatabase,
+    pending: &str,
+    step: SecondStep<'_>,
+    at: jiff::Timestamp,
+) -> Completion {
+    second_factor::complete_operator_sign_in(&test.database, Some(&master_key()), pending, step, at)
+        .await
+        .expect("completion")
+}
+
+/// Turn `account`'s second factor on at `now`, from its session `token`, as its owner does with an app:
+/// the secret the app holds and the recovery codes.
+async fn turn_on(test: &TestDatabase, account: Actor<'_>, token: &str) -> (Vec<u8>, Vec<String>) {
+    let key = master_key();
+    let enrolment = second_factor::start_enrolment(&test.database, Some(&key), account, now())
+        .await
+        .expect("enrolment");
+    let secret = from_base32(&enrolment.secret);
+    match second_factor::confirm_enrolment(
+        &test.database,
+        Some(&key),
+        account,
+        token,
+        &code_at(&secret, now()),
+        now(),
+    )
+    .await
+    .expect("confirmation")
+    {
+        Confirmation::Confirmed(codes) => (secret, codes.recovery_codes),
+        Confirmation::WrongCode => panic!("the app's own code was refused"),
+    }
+}
+
+async fn status_of(test: &TestDatabase, account: Actor<'_>) -> Status {
+    second_factor::status(&test.database, account)
+        .await
+        .expect("status")
+}
+
+/// How many rows of `table` belong to the account with `id` in `column`.
+async fn rows_of(test: &TestDatabase, table: &str, column: &str, id: &str) -> i64 {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            &format!("SELECT count(*) FROM {table} WHERE {column} = $1::text::uuid"),
+            &[&id],
+        )
+        .await
+        .expect("count")
+        .get(0)
+}
+
+/// Whether no entry anywhere in the audit log carries any of `secrets`, a recovery code with or without
+/// its dashes included.
+async fn none_is_logged(test: &TestDatabase, secrets: &[&str]) -> bool {
+    let entries: Vec<String> = audit::list(&test.database, AuditScope::Everything, None, 100)
+        .await
+        .expect("audit log")
+        .iter()
+        .map(|entry| format!("{entry:?}"))
+        .collect();
+    secrets.iter().all(|secret| {
+        let bare = secret.replace('-', "");
+        entries
+            .iter()
+            .all(|entry| !entry.contains(secret) && !entry.contains(&bare))
+    })
+}
+
+#[tokio::test]
+async fn a_user_turns_a_second_factor_on_with_a_code_from_the_app_and_off_with_the_password() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let key = master_key();
+    let (administrator, current) = administrator_session(&test, &tenant).await;
+    let (_, laptop) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    assert_eq!(
+        status_of(&test, account).await,
+        Status {
+            enabled: false,
+            recovery_codes_left: 0
+        }
+    );
+
+    // Enrolment shows the secret as base32 and as a link naming the organisation and the address.
+    let first = second_factor::start_enrolment(database, Some(&key), account, now())
+        .await
+        .expect("enrolment");
+    assert_eq!(first.secret.len(), 32);
+    assert_eq!(
+        first.uri,
+        format!(
+            "otpauth://totp/Example%20Office:admin%40example.com?secret={}&issuer=Example%20Office&algorithm=SHA1&digits=6&period=30",
+            first.secret
+        )
+    );
+    let first_secret = from_base32(&first.secret);
+    assert_eq!(first_secret.len(), 20);
+
+    // Starting again replaces the unconfirmed secret. What is stored is sealed for its row alone.
+    let enrolment = second_factor::start_enrolment(database, Some(&key), account, now())
+        .await
+        .expect("enrolment");
+    assert_ne!(enrolment.secret, first.secret);
+    let secret = from_base32(&enrolment.secret);
+    let row = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT secret, confirmed_at IS NULL, (SELECT count(*) FROM second_factors)
+             FROM second_factors WHERE user_id = $1::text::uuid",
+            &[&user.as_str()],
+        )
+        .await
+        .expect("the stored factor");
+    let sealed: Vec<u8> = row.get(0);
+    assert!(row.get::<_, bool>(1), "not confirmed yet");
+    assert_eq!(row.get::<_, i64>(2), 1);
+    assert!(!sealed.windows(secret.len()).any(|window| window == secret));
+    assert_eq!(
+        seal::open(
+            &key,
+            &Context::new("second_factors", "secret", user.as_str()),
+            &sealed
+        )
+        .expect("opens where it is stored"),
+        secret
+    );
+    assert!(
+        seal::open(
+            &key,
+            &Context::new("operator_second_factors", "secret", user.as_str()),
+            &sealed
+        )
+        .is_err()
+    );
+
+    // Until a code confirms it the factor is off, and the password alone signs in.
+    assert!(!status_of(&test, account).await.enabled);
+    assert!(matches!(
+        sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
+            .await
+            .expect("sign in"),
+        Some(SignedIn::Session(_))
+    ));
+    for wrong in [code_at(&first_secret, now()), "12345".to_owned()] {
+        assert!(matches!(
+            second_factor::confirm_enrolment(
+                database,
+                Some(&key),
+                account,
+                &current.token,
+                &wrong,
+                now()
+            )
+            .await
+            .expect("checked"),
+            Confirmation::WrongCode
+        ));
+    }
+    let Confirmation::Confirmed(codes) = second_factor::confirm_enrolment(
+        database,
+        Some(&key),
+        account,
+        &current.token,
+        &code_at(&secret, now()),
+        now(),
+    )
+    .await
+    .expect("confirmed") else {
+        panic!("the app's code was refused");
+    };
+    let codes = codes.recovery_codes;
+    assert_eq!(codes.len(), 10);
+    assert_eq!(
+        codes
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        10
+    );
+
+    // The session it was confirmed in goes on; the account's other sessions end.
+    assert!(user_signed_in(&test, &tenant, &current.token).await);
+    assert!(!user_signed_in(&test, &tenant, &laptop.token).await);
+    assert_eq!(
+        status_of(&test, account).await,
+        Status {
+            enabled: true,
+            recovery_codes_left: 10
+        }
+    );
+    assert!(matches!(
+        second_factor::start_enrolment(database, Some(&key), account, now()).await,
+        Err(Error::Conflict(_))
+    ));
+
+    // A right password now starts a pending sign-in for five minutes, not a session.
+    let pending = match sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+    {
+        Some(SignedIn::SecondFactor(pending)) => pending,
+        _ => panic!("no second step was asked for"),
+    };
+    assert_eq!(pending.pending.len(), 64);
+    assert_eq!(pending.expires_at, later(300));
+
+    // Turning it off takes the password, and takes the codes and the pending sign-in with it.
+    assert!(matches!(
+        second_factor::disable(database, account, &current.token, "not the password")
+            .await
+            .expect("checked"),
+        PasswordChecked::WrongPassword
+    ));
+    assert!(status_of(&test, account).await.enabled);
+    assert!(matches!(
+        second_factor::disable(database, account, &current.token, PASSWORD)
+            .await
+            .expect("turned off"),
+        PasswordChecked::Done(())
+    ));
+    assert_eq!(
+        status_of(&test, account).await,
+        Status {
+            enabled: false,
+            recovery_codes_left: 0
+        }
+    );
+    for table in ["second_factors", "recovery_codes", "pending_sign_ins"] {
+        assert_eq!(
+            rows_of(&test, table, "user_id", user.as_str()).await,
+            0,
+            "{table}"
+        );
+    }
+    assert!(matches!(
+        complete_user(
+            &test,
+            &tenant,
+            &pending.pending,
+            SecondStep::Code(&code_at(&secret, later(30))),
+            now()
+        )
+        .await,
+        Completion::SignInAgain
+    ));
+    assert!(matches!(
+        sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
+            .await
+            .expect("sign in"),
+        Some(SignedIn::Session(_))
+    ));
+    assert!(matches!(
+        second_factor::disable(database, account, &current.token, PASSWORD).await,
+        Err(Error::Conflict(_))
+    ));
+
+    // Both changes are in the organisation's log under the administrator, and no secret or code is.
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 2)
+        .await
+        .expect("audit log");
+    let recorded: Vec<(&str, &str, &str)> = log
+        .iter()
+        .map(|entry| {
+            (
+                entry.action.as_str(),
+                entry.subject.as_str(),
+                entry.actor.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            ("second_factor.disabled", "admin@example.com", "Alex Morgan"),
+            ("second_factor.enabled", "admin@example.com", "Alex Morgan"),
+        ]
+    );
+    let mut secrets = vec![first.secret.as_str(), enrolment.secret.as_str()];
+    secrets.extend(codes.iter().map(String::as_str));
+    assert!(none_is_logged(&test, &secrets).await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_code_signs_in_once_and_only_from_the_step_before_to_the_step_after() {
+    let (test, tenant, _user) = set_up().await;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let (secret, _) = turn_on(&test, Actor::User(&administrator), &session.token).await;
+    // `now` starts a step: later(30) is the next one, later(-60) two before.
+
+    // The code that confirmed the app has been used, and a code two steps away is too far.
+    let pending = pending_administrator(&test, &tenant).await;
+    for wrong in [
+        code_at(&secret, now()),
+        code_at(&secret, later(60)),
+        code_at(&secret, later(-60)),
+    ] {
+        assert!(matches!(
+            complete_user(&test, &tenant, &pending, SecondStep::Code(&wrong), now()).await,
+            Completion::WrongCode
+        ));
+    }
+    // The next step's code signs in.
+    let signed_in = completed(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::Code(&code_at(&secret, later(30))),
+            now(),
+        )
+        .await,
+    );
+    assert!(user_signed_in(&test, &tenant, &signed_in.token).await);
+
+    // That step is used now, and so is every step before it.
+    let pending = pending_administrator(&test, &tenant).await;
+    for wrong in [code_at(&secret, later(30)), code_at(&secret, now())] {
+        assert!(matches!(
+            complete_user(
+                &test,
+                &tenant,
+                &pending,
+                SecondStep::Code(&wrong),
+                later(30)
+            )
+            .await,
+            Completion::WrongCode
+        ));
+    }
+    // A step later, the current step's code signs in.
+    completed(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::Code(&code_at(&secret, later(60))),
+            later(60),
+        )
+        .await,
+    );
+    // And the step before the current one does too.
+    let pending = pending_administrator(&test, &tenant).await;
+    completed(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::Code(&code_at(&secret, later(120))),
+            later(150),
+        )
+        .await,
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_recovery_code_signs_in_once_and_new_codes_replace_the_old_ones() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    let (secret, codes) = turn_on(&test, account, &session.token).await;
+
+    let pending = pending_administrator(&test, &tenant).await;
+    let signed_in = completed(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::RecoveryCode(&codes[0]),
+            now(),
+        )
+        .await,
+    );
+    assert_eq!(status_of(&test, account).await.recovery_codes_left, 9);
+    let entry = latest_entry(&test, AuditScope::Tenant(&tenant)).await;
+    assert_eq!(
+        (entry.action.as_str(), entry.subject.as_str()),
+        ("recovery_code.used", "admin@example.com")
+    );
+
+    // Once used, a code is wrong. Without its dashes, in capitals and with spaces, another still works.
+    let pending = pending_administrator(&test, &tenant).await;
+    assert!(matches!(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::RecoveryCode(&codes[0]),
+            now()
+        )
+        .await,
+        Completion::WrongCode
+    ));
+    let typed = codes[1].replace('-', " ").to_uppercase();
+    completed(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::RecoveryCode(&typed),
+            now(),
+        )
+        .await,
+    );
+    assert_eq!(status_of(&test, account).await.recovery_codes_left, 8);
+
+    // Only each code's SHA-256 is kept.
+    let connection = database.get().await.expect("connection");
+    let stored: Vec<Vec<u8>> = connection
+        .query(
+            "SELECT code_hash FROM recovery_codes WHERE user_id = $1::text::uuid",
+            &[&user.as_str()],
+        )
+        .await
+        .expect("codes")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(stored.len(), 10);
+    for code in &codes {
+        let digits = code.replace('-', "");
+        assert!(stored.contains(&password::token_hash(&digits)), "{code}");
+        let found: i64 = connection
+            .query_one(
+                "SELECT count(*) FROM recovery_codes
+                 WHERE strpos(encode(code_hash, 'hex'), $1) > 0 OR strpos(encode(code_hash, 'escape'), $1) > 0",
+                &[&digits],
+            )
+            .await
+            .expect("search")
+            .get(0);
+        assert_eq!(found, 0, "{code} is kept as it is");
+    }
+    drop(connection);
+
+    // New codes take the password, and the old ones stop working.
+    assert!(matches!(
+        second_factor::regenerate_recovery_codes(
+            database,
+            account,
+            &signed_in.token,
+            "not the password"
+        )
+        .await
+        .expect("checked"),
+        PasswordChecked::WrongPassword
+    ));
+    let PasswordChecked::Done(renewed) =
+        second_factor::regenerate_recovery_codes(database, account, &signed_in.token, PASSWORD)
+            .await
+            .expect("regenerated")
+    else {
+        panic!("the password was refused");
+    };
+    let renewed = renewed.recovery_codes;
+    assert_eq!(renewed.len(), 10);
+    assert!(renewed.iter().all(|code| !codes.contains(code)));
+    assert_eq!(status_of(&test, account).await.recovery_codes_left, 10);
+    let pending = pending_administrator(&test, &tenant).await;
+    assert!(matches!(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::RecoveryCode(&codes[2]),
+            now()
+        )
+        .await,
+        Completion::WrongCode
+    ));
+    completed(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::RecoveryCode(&renewed[0]),
+            now(),
+        )
+        .await,
+    );
+
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 5)
+        .await
+        .expect("audit log");
+    let actions: Vec<&str> = log.iter().map(|entry| entry.action.as_str()).collect();
+    assert_eq!(
+        actions,
+        vec![
+            "recovery_code.used",
+            "recovery_codes.regenerated",
+            "recovery_code.used",
+            "recovery_code.used",
+            "second_factor.enabled",
+        ]
+    );
+    let secret = totp::base32(&secret);
+    let mut secrets = vec![secret.as_str()];
+    secrets.extend(codes.iter().chain(&renewed).map(String::as_str));
+    assert!(none_is_logged(&test, &secrets).await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_pending_sign_in_ends_after_five_minutes_or_five_wrong_codes() {
+    let (test, tenant, user) = set_up().await;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    let (_, codes) = turn_on(&test, account, &session.token).await;
+
+    // Five minutes after the password, a right code is too late and the pending sign-in is gone. The
+    // code is not used up by it.
+    let pending = pending_administrator(&test, &tenant).await;
+    assert!(matches!(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::RecoveryCode(&codes[0]),
+            later(300)
+        )
+        .await,
+        Completion::SignInAgain
+    ));
+    assert!(matches!(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::RecoveryCode(&codes[0]),
+            now()
+        )
+        .await,
+        Completion::SignInAgain
+    ));
+    assert_eq!(status_of(&test, account).await.recovery_codes_left, 10);
+    // A moment before, it completes.
+    let pending = pending_administrator(&test, &tenant).await;
+    completed(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::RecoveryCode(&codes[0]),
+            later(299),
+        )
+        .await,
+    );
+
+    // Four wrong codes are each answered as wrong. The fifth ends the pending sign-in, and after it
+    // even a right code is refused, and not used up.
+    let pending = pending_administrator(&test, &tenant).await;
+    for attempt in 1..=4 {
+        let wrong = if attempt % 2 == 0 {
+            SecondStep::Code("not a code")
+        } else {
+            SecondStep::RecoveryCode("0000-0000-0000-0000")
+        };
+        assert!(
+            matches!(
+                complete_user(&test, &tenant, &pending, wrong, now()).await,
+                Completion::WrongCode
+            ),
+            "attempt {attempt}"
+        );
+    }
+    assert!(matches!(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::Code("not a code"),
+            now()
+        )
+        .await,
+        Completion::SignInAgain
+    ));
+    assert!(matches!(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::RecoveryCode(&codes[1]),
+            now()
+        )
+        .await,
+        Completion::SignInAgain
+    ));
+    assert_eq!(status_of(&test, account).await.recovery_codes_left, 9);
+    assert_eq!(
+        rows_of(&test, "pending_sign_ins", "user_id", user.as_str()).await,
+        0
+    );
+
+    // An expired pending sign-in left behind is cleared when the next one starts.
+    pending_administrator(&test, &tenant).await;
+    pending_of(
+        sessions::sign_in(
+            &test.database,
+            &tenant,
+            "admin@example.com",
+            PASSWORD,
+            later(600),
+        )
+        .await
+        .expect("sign in"),
+    );
+    assert_eq!(
+        rows_of(&test, "pending_sign_ins", "user_id", user.as_str()).await,
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn without_the_master_key_nothing_is_enrolled_and_an_enrolled_account_cannot_finish_signing_in()
+ {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+
+    let refused = second_factor::start_enrolment(database, None, account, now()).await;
+    let Err(error @ Error::MasterKeyMissing) = refused else {
+        panic!("enrolled without a master key");
+    };
+    assert!(
+        error.to_string().contains("the master key is missing"),
+        "{error}"
+    );
+    assert_eq!(
+        rows_of(&test, "second_factors", "user_id", user.as_str()).await,
+        0
+    );
+
+    // Signing in to an enrolled account needs no key until the second step, and that step fails closed:
+    // neither a code nor a recovery code gets in, and neither is counted or used up.
+    let (secret, codes) = turn_on(&test, account, &session.token).await;
+    let pending = pending_administrator(&test, &tenant).await;
+    let code = code_at(&secret, later(30));
+    for step in [SecondStep::Code(&code), SecondStep::RecoveryCode(&codes[0])] {
+        assert!(matches!(
+            second_factor::complete_user_sign_in(database, None, &tenant, &pending, step, now())
+                .await,
+            Err(Error::MasterKeyMissing)
+        ));
+    }
+    assert!(matches!(
+        second_factor::confirm_enrolment(database, None, account, &session.token, &code, now())
+            .await,
+        Err(Error::MasterKeyMissing)
+    ));
+    let failed: i32 = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT failed_attempts FROM pending_sign_ins WHERE user_id = $1::text::uuid",
+            &[&user.as_str()],
+        )
+        .await
+        .expect("still pending")
+        .get(0);
+    assert_eq!(failed, 0);
+    assert_eq!(status_of(&test, account).await.recovery_codes_left, 10);
+
+    // Under another key the secret does not open, and the error names both keys.
+    let other = MasterKey::new([0xa5; 32]);
+    match second_factor::complete_user_sign_in(
+        database,
+        Some(&other),
+        &tenant,
+        &pending,
+        SecondStep::Code(&code),
+        now(),
+    )
+    .await
+    {
+        Err(Error::Corrupt { reason, .. }) => {
+            assert!(reason.contains(&master_key().id().to_string()), "{reason}");
+            assert!(reason.contains(&other.id().to_string()), "{reason}");
+        }
+        _ => panic!("a secret opened under another key"),
+    }
+
+    // With the key back, the same pending sign-in completes.
+    completed(complete_user(&test, &tenant, &pending, SecondStep::Code(&code), now()).await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operators_second_factor_signs_the_operator_in_and_belongs_to_no_organisation() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let key = master_key();
+    let current = operators::sign_in(database, "operator@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    let operator = operators::session_operator(database, &current.token)
+        .await
+        .expect("session")
+        .expect("an operator");
+    let account = Actor::Operator(&operator);
+
+    let enrolment = second_factor::start_enrolment(database, Some(&key), account, now())
+        .await
+        .expect("enrolment");
+    assert!(
+        enrolment
+            .uri
+            .starts_with("otpauth://totp/siphon-pbx:operator%40example.com?secret="),
+        "{}",
+        enrolment.uri
+    );
+    let secret = from_base32(&enrolment.secret);
+    let Confirmation::Confirmed(codes) = second_factor::confirm_enrolment(
+        database,
+        Some(&key),
+        account,
+        &current.token,
+        &code_at(&secret, now()),
+        now(),
+    )
+    .await
+    .expect("confirmed") else {
+        panic!("the app's code was refused");
+    };
+    let codes = codes.recovery_codes;
+    let sealed: Vec<u8> = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT secret FROM operator_second_factors WHERE operator_id = $1::text::uuid",
+            &[&operator.operator_id.as_str()],
+        )
+        .await
+        .expect("the stored factor")
+        .get(0);
+    assert_eq!(
+        seal::open(
+            &key,
+            &Context::new(
+                "operator_second_factors",
+                "secret",
+                operator.operator_id.as_str()
+            ),
+            &sealed
+        )
+        .expect("opens where it is stored"),
+        secret
+    );
+
+    // The administrator, whose password is the same text, still signs in with the password alone.
+    assert!(matches!(
+        sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
+            .await
+            .expect("sign in"),
+        Some(SignedIn::Session(_))
+    ));
+
+    // An operator's pending sign-in is no organisation's, and a code completes it at the operator's.
+    let pending = pending_of(
+        operators::sign_in(database, "operator@example.com", PASSWORD, now())
+            .await
+            .expect("sign in"),
+    );
+    let code = code_at(&secret, later(30));
+    assert!(matches!(
+        complete_user(&test, &tenant, &pending, SecondStep::Code(&code), now()).await,
+        Completion::SignInAgain
+    ));
+    let signed_in =
+        completed(complete_operator(&test, &pending, SecondStep::Code(&code), now()).await);
+    assert!(operator_signed_in(&test, &signed_in.token).await);
+    // Nor is a user's pending sign-in an operator's.
+    let (administrator, administrator_session) = administrator_session(&test, &tenant).await;
+    turn_on(
+        &test,
+        Actor::User(&administrator),
+        &administrator_session.token,
+    )
+    .await;
+    let users_pending = pending_administrator(&test, &tenant).await;
+    assert!(matches!(
+        complete_operator(
+            &test,
+            &users_pending,
+            SecondStep::RecoveryCode(&codes[0]),
+            now()
+        )
+        .await,
+        Completion::SignInAgain
+    ));
+
+    let pending = pending_of(
+        operators::sign_in(database, "operator@example.com", PASSWORD, now())
+            .await
+            .expect("sign in"),
+    );
+    completed(complete_operator(&test, &pending, SecondStep::RecoveryCode(&codes[0]), now()).await);
+    assert!(matches!(
+        second_factor::regenerate_recovery_codes(database, account, &signed_in.token, PASSWORD)
+            .await
+            .expect("regenerated"),
+        PasswordChecked::Done(_)
+    ));
+    assert!(matches!(
+        second_factor::disable(database, account, &signed_in.token, PASSWORD)
+            .await
+            .expect("turned off"),
+        PasswordChecked::Done(())
+    ));
+    assert!(matches!(
+        operators::sign_in(database, "operator@example.com", PASSWORD, now())
+            .await
+            .expect("sign in"),
+        Some(SignedIn::Session(_))
+    ));
+
+    // The operator's changes belong to the system: in the whole log, in no organisation's.
+    let log = audit::list(database, AuditScope::Everything, None, 5)
+        .await
+        .expect("audit log");
+    let operators_entries: Vec<(&str, Option<&TenantId>, audit::ActorKind)> = log
+        .iter()
+        .filter(|entry| entry.actor == "Robin Hale")
+        .map(|entry| {
+            (
+                entry.action.as_str(),
+                entry.organisation_id.as_ref(),
+                entry.actor_kind,
+            )
+        })
+        .collect();
+    assert_eq!(
+        operators_entries,
+        vec![
+            ("second_factor.disabled", None, audit::ActorKind::Operator),
+            (
+                "recovery_codes.regenerated",
+                None,
+                audit::ActorKind::Operator
+            ),
+            ("recovery_code.used", None, audit::ActorKind::Operator),
+            ("second_factor.enabled", None, audit::ActorKind::Operator),
+        ]
+    );
+    assert!(
+        audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+            .await
+            .expect("audit log")
+            .iter()
+            .all(|entry| entry.actor_kind == audit::ActorKind::User
+                || !entry.action.contains("second_factor"))
+    );
+    let mut secrets = vec![enrolment.secret.as_str()];
+    secrets.extend(codes.iter().map(String::as_str));
+    assert!(none_is_logged(&test, &secrets).await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn another_organisations_account_and_its_sign_ins_are_untouched_by_a_second_factor() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let issuer = the_operator(&test).await;
+    // The same address has an account with the same password in a second organisation.
+    let other = tenants::create(database, &issuer, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    hostnames::add(
+        database,
+        &issuer,
+        &other,
+        &Hostname::parse("other.test").unwrap(),
+        &Hostname::parse("pbx.test").unwrap(),
+    )
+    .await
+    .expect("hostname");
+    let invite = invites::issue(database, &other, "admin@example.com", &issuer)
+        .await
+        .expect("invite");
+    invites::accept(
+        database,
+        &other,
+        &invite.token,
+        &TenantSetup {
+            organisation: amsterdam("Other Office"),
+            administrator: InvitedAdministrator {
+                name: "Alex Morgan".to_owned(),
+                password: PASSWORD.to_owned(),
+            },
+            extensions: None,
+        },
+    )
+    .await
+    .expect("accept");
+
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let (secret, _) = turn_on(&test, Actor::User(&administrator), &session.token).await;
+    let (elsewhere, elsewhere_session) = administrator_session(&test, &other).await;
+    assert!(!status_of(&test, Actor::User(&elsewhere)).await.enabled);
+    assert!(user_signed_in(&test, &other, &elsewhere_session.token).await);
+
+    // The office's pending sign-in is not found on the other organisation's behalf, and trying it there
+    // counts nothing against it.
+    let pending = pending_administrator(&test, &tenant).await;
+    let code = code_at(&secret, later(30));
+    for _ in 0..5 {
+        assert!(matches!(
+            complete_user(
+                &test,
+                &other,
+                &pending,
+                SecondStep::Code("not a code"),
+                now()
+            )
+            .await,
+            Completion::SignInAgain
+        ));
+    }
+    assert!(matches!(
+        complete_user(&test, &other, &pending, SecondStep::Code(&code), now()).await,
+        Completion::SignInAgain
+    ));
+    completed(complete_user(&test, &tenant, &pending, SecondStep::Code(&code), now()).await);
+
+    // The other account's factor is its own: turning it on there and off here leaves the other on.
+    let (other_secret, _) = turn_on(&test, Actor::User(&elsewhere), &elsewhere_session.token).await;
+    assert_ne!(other_secret, secret);
+    let pending = pending_administrator(&test, &tenant).await;
+    let fresh = completed(
+        complete_user(
+            &test,
+            &tenant,
+            &pending,
+            SecondStep::Code(&code_at(&secret, later(60))),
+            later(60),
+        )
+        .await,
+    );
+    assert!(matches!(
+        second_factor::disable(
+            database,
+            Actor::User(&administrator),
+            &fresh.token,
+            PASSWORD
+        )
+        .await
+        .expect("turned off"),
+        PasswordChecked::Done(())
+    ));
+    assert!(!status_of(&test, Actor::User(&administrator)).await.enabled);
+    assert!(status_of(&test, Actor::User(&elsewhere)).await.enabled);
+    let other_pending = pending_of(
+        sessions::sign_in(database, &other, "admin@example.com", PASSWORD, now())
+            .await
+            .expect("sign in"),
+    );
+    assert!(matches!(
+        complete_user(
+            &test,
+            &tenant,
+            &other_pending,
+            SecondStep::Code(&code_at(&other_secret, later(30))),
+            now()
+        )
+        .await,
+        Completion::SignInAgain
+    ));
+    completed(
+        complete_user(
+            &test,
+            &other,
+            &other_pending,
+            SecondStep::Code(&code_at(&other_secret, later(30))),
+            now(),
+        )
+        .await,
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// What a completion came to, in words a test can compare.
+fn outcome(completion: &Completion) -> &'static str {
+    match completion {
+        Completion::SignedIn(_) => "signed in",
+        Completion::WrongCode => "wrong code",
+        Completion::SignInAgain => "sign in again",
+        Completion::Locked { .. } => "locked",
+    }
+}
+
+fn outcomes(completions: &[Completion]) -> Vec<&'static str> {
+    completions.iter().map(outcome).collect()
+}
+
+/// Send `count` wrong codes for the administrator's pending sign-in at `at`, the app's code for an hour
+/// later and a recovery code the account never had taking turns; what each came to.
+async fn wrong_codes(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    secret: &[u8],
+    pending: &str,
+    count: usize,
+    at: jiff::Timestamp,
+) -> Vec<Completion> {
+    let far = code_at(
+        secret,
+        at.checked_add(jiff::SignedDuration::from_secs(3600))
+            .unwrap(),
+    );
+    let mut completions = Vec::new();
+    for attempt in 0..count {
+        let step = if attempt % 2 == 0 {
+            SecondStep::Code(&far)
+        } else {
+            SecondStep::RecoveryCode("0000-0000-0000-0000")
+        };
+        completions.push(complete_user(test, tenant, pending, step, at).await);
+    }
+    completions
+}
+
+#[tokio::test]
+async fn ten_wrong_codes_in_a_row_lock_the_second_factor_for_fifteen_minutes() {
+    let (test, tenant, user) = set_up().await;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    let (secret, codes) = turn_on(&test, account, &session.token).await;
+
+    // Ten wrong codes over two pending sign-ins, the most five wrong codes each allow: the first ends
+    // after five, and the tenth locks the factor for fifteen minutes and ends the second.
+    let first = pending_administrator(&test, &tenant).await;
+    assert_eq!(
+        outcomes(&wrong_codes(&test, &tenant, &secret, &first, 5, now()).await),
+        [
+            "wrong code",
+            "wrong code",
+            "wrong code",
+            "wrong code",
+            "sign in again"
+        ]
+    );
+    let second = pending_administrator(&test, &tenant).await;
+    let answers = wrong_codes(&test, &tenant, &secret, &second, 5, now()).await;
+    assert_eq!(
+        outcomes(&answers),
+        [
+            "wrong code",
+            "wrong code",
+            "wrong code",
+            "wrong code",
+            "locked"
+        ]
+    );
+    let Some(Completion::Locked { until }) = answers.last() else {
+        panic!("not locked");
+    };
+    assert_eq!(*until, later(900));
+    assert_eq!(
+        rows_of(&test, "pending_sign_ins", "user_id", user.as_str()).await,
+        0
+    );
+    let entry = latest_entry(&test, AuditScope::Tenant(&tenant)).await;
+    assert_eq!(
+        (entry.action.as_str(), entry.subject.as_str()),
+        ("second_factor.locked", "admin@example.com")
+    );
+
+    // While it is locked, neither the app's right code nor a recovery code is checked: each ends its
+    // pending sign-in, and the recovery code is not used up.
+    let right_code = code_at(&secret, later(60));
+    for (at, step) in [
+        (later(60), SecondStep::Code(&right_code)),
+        (later(899), SecondStep::RecoveryCode(&codes[0])),
+    ] {
+        let pending = pending_administrator_at(&test, &tenant, at).await;
+        match complete_user(&test, &tenant, &pending, step, at).await {
+            Completion::Locked { until } => assert_eq!(until, later(900)),
+            other => panic!("{} while locked", outcome(&other)),
+        }
+        assert_eq!(
+            rows_of(&test, "pending_sign_ins", "user_id", user.as_str()).await,
+            0
+        );
+    }
+    assert_eq!(status_of(&test, account).await.recovery_codes_left, 10);
+
+    // Fifteen minutes on, the count has started over: nine wrong codes lock nothing, and the app's code
+    // signs in.
+    let third = pending_administrator_at(&test, &tenant, later(900)).await;
+    assert_eq!(
+        outcomes(&wrong_codes(&test, &tenant, &secret, &third, 5, later(900)).await),
+        [
+            "wrong code",
+            "wrong code",
+            "wrong code",
+            "wrong code",
+            "sign in again"
+        ]
+    );
+    let fourth = pending_administrator_at(&test, &tenant, later(900)).await;
+    assert_eq!(
+        outcomes(&wrong_codes(&test, &tenant, &secret, &fourth, 4, later(900)).await),
+        ["wrong code", "wrong code", "wrong code", "wrong code"]
+    );
+    completed(
+        complete_user(
+            &test,
+            &tenant,
+            &fourth,
+            SecondStep::Code(&code_at(&secret, later(900))),
+            later(900),
+        )
+        .await,
+    );
+
+    // The lock is in the log once, and no code is anywhere in it.
+    let locks = audit::list(&test.database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log")
+        .iter()
+        .filter(|entry| entry.action == "second_factor.locked")
+        .count();
+    assert_eq!(locks, 1);
+    let secret = totp::base32(&secret);
+    let mut secrets = vec![secret.as_str(), right_code.as_str()];
+    secrets.extend(codes.iter().map(String::as_str));
+    assert!(none_is_logged(&test, &secrets).await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_right_code_before_the_tenth_wrong_one_starts_the_count_over() {
+    let (test, tenant, _user) = set_up().await;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let (secret, _) = turn_on(&test, Actor::User(&administrator), &session.token).await;
+
+    // Nine wrong codes, then the app's right one.
+    let first = pending_administrator(&test, &tenant).await;
+    assert_eq!(
+        outcome(
+            wrong_codes(&test, &tenant, &secret, &first, 5, now())
+                .await
+                .last()
+                .unwrap()
+        ),
+        "sign in again"
+    );
+    let second = pending_administrator(&test, &tenant).await;
+    assert_eq!(
+        outcomes(&wrong_codes(&test, &tenant, &secret, &second, 4, now()).await),
+        ["wrong code", "wrong code", "wrong code", "wrong code"]
+    );
+    completed(
+        complete_user(
+            &test,
+            &tenant,
+            &second,
+            SecondStep::Code(&code_at(&secret, later(30))),
+            now(),
+        )
+        .await,
+    );
+
+    // The count starts over from there: nine more wrong codes lock nothing, and the tenth does.
+    let third = pending_administrator(&test, &tenant).await;
+    assert_eq!(
+        outcomes(&wrong_codes(&test, &tenant, &secret, &third, 5, now()).await),
+        [
+            "wrong code",
+            "wrong code",
+            "wrong code",
+            "wrong code",
+            "sign in again"
+        ]
+    );
+    let fourth = pending_administrator(&test, &tenant).await;
+    assert_eq!(
+        outcomes(&wrong_codes(&test, &tenant, &secret, &fourth, 5, now()).await),
+        [
+            "wrong code",
+            "wrong code",
+            "wrong code",
+            "wrong code",
+            "locked"
+        ]
+    );
     test.finish().await.expect("cleanup");
 }

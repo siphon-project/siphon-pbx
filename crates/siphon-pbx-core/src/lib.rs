@@ -32,6 +32,7 @@ pub mod queues;
 pub mod references;
 pub mod schedules;
 pub mod seal;
+pub mod second_factor;
 pub mod sessions;
 pub mod setup;
 pub mod sip_credentials;
@@ -41,6 +42,7 @@ pub mod tenants;
 pub mod testing;
 pub mod time;
 pub mod toggles;
+pub mod totp;
 pub mod wav;
 
 use serde::{Deserialize, Serialize};

@@ -183,6 +183,21 @@ All notable changes to siphon-pbx are documented here. The format follows
   or parse; without one it starts and warns that such secrets cannot be stored. The compose stack sets
   it. Back the key up with the database: without it, what was sealed cannot be recovered. Nothing is
   sealed yet.
+- A second sign-in factor from an authenticator app, in storage, for an organisation's users and
+  operators alike (`siphon_pbx_core::second_factor`, with the codes in `siphon_pbx_core::totp`, checked
+  against the test values of RFC 4226, RFC 6238 and RFC 4648). Turning it on makes a 20-byte secret,
+  sealed under the master key for its row and shown once, as base32 and as an `otpauth://` link. A
+  code from the app confirms it, makes ten recovery codes kept only as SHA-256 and shown once, and ends
+  the account's other sessions. From then on a right password starts a pending sign-in instead of a
+  session, which a six-digit code (30-second steps, one step either way, never a step already used)
+  or an unused recovery code completes within five minutes and five wrong codes. Ten wrong codes in a
+  row, over however many pending sign-ins, lock the factor for fifteen minutes, during which no code is
+  checked; a right code starts the count over. Turning it off and making new recovery codes take the
+  password. Without a master key nothing is enrolled, and an account with a factor on cannot finish
+  signing in. Turning it on or off, a lock, new recovery codes and every recovery code used are in the
+  audit log, with no code in it. A release before this one would sign such an account in with its
+  password alone, so the migration waits until instances of older releases have stopped, and an older
+  release refuses to start against it. Not reachable from the API yet.
 
 ### Changed
 

@@ -3,8 +3,9 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
 use siphon_pbx_core::audit::Actor;
@@ -12,6 +13,7 @@ use siphon_pbx_core::instances::{self, Instance};
 use siphon_pbx_core::invites::{self, InviteDetails};
 use siphon_pbx_core::migrate::latest_version;
 use siphon_pbx_core::organisation::{self, Organisation};
+use siphon_pbx_core::second_factor::{PendingSignIn, SignedIn};
 use siphon_pbx_core::sessions::{self, SESSION_LIFETIME, SessionUser};
 use siphon_pbx_core::setup::TenantSetup;
 use siphon_pbx_core::{TenantId, operators};
@@ -130,24 +132,51 @@ pub async fn sign_in(
     State(state): State<AppState>,
     TenantSite(tenant): TenantSite,
     ApiJson(body): ApiJson<SignIn>,
-) -> ApiResult<impl IntoResponse> {
-    let attempt = sessions::sign_in(&state.database, &tenant, &body.email, &body.password).await?;
+) -> ApiResult<Response> {
+    let attempt = sessions::sign_in(
+        &state.database,
+        &tenant,
+        &body.email,
+        &body.password,
+        jiff::Timestamp::now(),
+    )
+    .await?;
     state.metrics.sign_in(attempt.is_some());
-    let session = attempt.ok_or_else(|| {
+    match attempt.ok_or_else(|| {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
             "sign_in",
             "the e-mail address or the password is not right",
         )
-    })?;
-    let me = me(&state, &tenant, &session.token).await?;
-    let cookie = start_cookie(
-        session_cookie(state.secure_cookies),
-        &session.token,
-        SESSION_LIFETIME,
-        state.secure_cookies,
-    )?;
-    Ok((with_cookie(cookie), Json(me)))
+    })? {
+        SignedIn::Session(session) => {
+            let me = me(&state, &tenant, &session.token).await?;
+            let cookie = start_cookie(
+                session_cookie(state.secure_cookies),
+                &session.token,
+                SESSION_LIFETIME,
+                state.secure_cookies,
+            )?;
+            Ok((with_cookie(cookie), Json(me)).into_response())
+        }
+        SignedIn::SecondFactor(pending) => Ok(second_factor_asked(pending)),
+    }
+}
+
+/// A right password for an account with a second factor on: no session yet, only the pending sign-in
+/// its code completes. Its token is in this answer alone, so the answer must not be cached.
+pub fn second_factor_asked(pending: PendingSignIn) -> Response {
+    #[derive(Serialize)]
+    struct Asked {
+        second_factor: PendingSignIn,
+    }
+    (
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(Asked {
+            second_factor: pending,
+        }),
+    )
+        .into_response()
 }
 
 /// Sign out: end the session, if it is this organisation's, and clear the cookie.

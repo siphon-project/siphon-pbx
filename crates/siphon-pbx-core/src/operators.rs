@@ -5,10 +5,12 @@
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::second_factor::{self, SignedIn, SigningIn};
 use crate::sessions::{NewSession, check_password, hash_password};
 use crate::setup::clean_email;
 use crate::{OperatorId, clean_name, password};
@@ -92,9 +94,15 @@ pub async fn create_first(database: &Database, operator: &NewOperator) -> Result
     Ok(created.operator_id)
 }
 
-/// Sign an operator in. `None` when the address or the password is wrong; which one is not revealed,
-/// not even through timing.
-pub async fn sign_in(database: &Database, email: &str, secret: &str) -> Result<Option<NewSession>> {
+/// Sign an operator in at `now`: a session, or, with a second factor on, a pending sign-in that its code
+/// completes ([`second_factor::complete_operator_sign_in`]). `None` when the address or the password is
+/// wrong; which one is not revealed, not even through timing.
+pub async fn sign_in(
+    database: &Database,
+    email: &str,
+    secret: &str,
+    now: jiff::Timestamp,
+) -> Result<Option<SignedIn>> {
     let stored = {
         let connection = database.get().await?;
         connection
@@ -111,24 +119,34 @@ pub async fn sign_in(database: &Database, email: &str, secret: &str) -> Result<O
             })
     };
     match check_password(stored, secret).await? {
-        Some(operator) => Ok(Some(start_session(database, &operator).await?)),
+        Some(operator) => Ok(Some(
+            second_factor::after_password(database, SigningIn::Operator(&operator), now).await?,
+        )),
         None => Ok(None),
     }
 }
 
 /// Start a session for an operator who has just proven who they are.
 pub async fn start_session(database: &Database, operator: &OperatorId) -> Result<NewSession> {
+    let connection = database.get().await?;
+    start_session_in(&*connection, operator).await
+}
+
+/// Start an operator's session through `client`, such as in the transaction that proved who they are.
+pub(crate) async fn start_session_in(
+    client: &impl GenericClient,
+    operator: &OperatorId,
+) -> Result<NewSession> {
     let (token, token_hash) = password::new_token()?;
     let expires_at = SystemTime::now() + OPERATOR_SESSION_LIFETIME;
-    let connection = database.get().await?;
-    connection
+    client
         .execute(
             "INSERT INTO operator_sessions (token_hash, operator_id, expires_at)
              VALUES ($1, $2::text::uuid, $3)",
             &[&token_hash, &operator.as_str(), &expires_at],
         )
         .await?;
-    connection
+    client
         .execute(
             "DELETE FROM operator_sessions WHERE expires_at < now()",
             &[],

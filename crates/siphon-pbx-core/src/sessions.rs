@@ -5,9 +5,11 @@
 use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
+use tokio_postgres::GenericClient;
 
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::second_factor::{self, SignedIn, SigningIn};
 use crate::{TenantId, UserId, password};
 
 /// How long a session lasts after signing in.
@@ -32,30 +34,38 @@ pub struct NewSession {
 
 /// Start a session for a user who has just proven who they are (setup, sign-in).
 pub async fn start(database: &Database, user: &UserId) -> Result<NewSession> {
+    let connection = database.get().await?;
+    start_in(&*connection, user).await
+}
+
+/// Start a user's session through `client`, such as in the transaction that proved who they are.
+pub(crate) async fn start_in(client: &impl GenericClient, user: &UserId) -> Result<NewSession> {
     let (token, token_hash) = password::new_token()?;
     let expires_at = SystemTime::now() + SESSION_LIFETIME;
-    let connection = database.get().await?;
-    connection
+    client
         .execute(
             "INSERT INTO sessions (token_hash, user_id, tenant_id, expires_at)
              SELECT $1, id, tenant_id, $3 FROM users WHERE id = $2::text::uuid",
             &[&token_hash, &user.as_str(), &expires_at],
         )
         .await?;
-    connection
+    client
         .execute("DELETE FROM sessions WHERE expires_at < now()", &[])
         .await?;
     Ok(NewSession { token, expires_at })
 }
 
-/// Sign in to an organisation with an e-mail address and password. `None` when either is wrong, or
+/// Sign in to an organisation with an e-mail address and password, at `now`: a session, or, for an
+/// account with a second factor on, a pending sign-in that its code completes
+/// ([`second_factor::complete_user_sign_in`]). `None` when the address or the password is wrong, or
 /// the account is another organisation's; which one is not revealed, not even through timing.
 pub async fn sign_in(
     database: &Database,
     tenant: &TenantId,
     email: &str,
     secret: &str,
-) -> Result<Option<NewSession>> {
+    now: jiff::Timestamp,
+) -> Result<Option<SignedIn>> {
     let stored = {
         let connection = database.get().await?;
         connection
@@ -73,7 +83,17 @@ pub async fn sign_in(
             })
     };
     match check_password(stored, secret).await? {
-        Some(user) => Ok(Some(start(database, &user).await?)),
+        Some(user) => Ok(Some(
+            second_factor::after_password(
+                database,
+                SigningIn::User {
+                    user: &user,
+                    tenant,
+                },
+                now,
+            )
+            .await?,
+        )),
         None => Ok(None),
     }
 }

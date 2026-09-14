@@ -3,6 +3,7 @@
 //! whoever changes a password because it leaked wants every device that used it signed out.
 
 use serde::Deserialize;
+use tokio_postgres::Transaction;
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
@@ -43,37 +44,9 @@ pub async fn change_password(
 
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    // The account is found only through the session the change is made in, and its row stays locked
-    // until the change commits, so two changes at once take turns and the second is checked against
-    // the password the first stored.
-    let row = match account {
-        Actor::User(user) => {
-            transaction
-                .query_opt(
-                    "SELECT users.password_hash
-                     FROM sessions JOIN users ON users.id = sessions.user_id
-                     WHERE sessions.token_hash = $1 AND sessions.user_id = $2::text::uuid
-                       AND sessions.tenant_id = $3::text::uuid AND sessions.expires_at > now()
-                     FOR UPDATE OF users",
-                    &[&token_hash, &user.user_id.as_str(), &user.tenant_id.as_str()],
-                )
-                .await?
-        }
-        Actor::Operator(operator) => {
-            transaction
-                .query_opt(
-                    "SELECT operators.password_hash
-                     FROM operator_sessions JOIN operators ON operators.id = operator_sessions.operator_id
-                     WHERE operator_sessions.token_hash = $1
-                       AND operator_sessions.operator_id = $2::text::uuid
-                       AND operator_sessions.expires_at > now()
-                     FOR UPDATE OF operators",
-                    &[&token_hash, &operator.operator_id.as_str()],
-                )
-                .await?
-        }
-    };
-    let stored = row.map(|row| ((), row.get::<_, String>(0)));
+    let stored = locked_password_hash(&transaction, account, &token_hash)
+        .await?
+        .map(|hash| ((), hash));
     if check_password(stored, &change.current_password)
         .await?
         .is_none()
@@ -118,4 +91,43 @@ pub async fn change_password(
     audit::record(&transaction, tenant, account, "password.changed", email).await?;
     transaction.commit().await?;
     Ok(PasswordChanged::Changed)
+}
+
+/// The password hash of `account`, found only through the session with `token_hash` it makes a change
+/// in; `None` when that session is not the account's (any more). The account's row stays locked until
+/// `transaction` ends, so two changes at once take turns and the second is checked against the
+/// password the first stored.
+pub(crate) async fn locked_password_hash(
+    transaction: &Transaction<'_>,
+    account: Actor<'_>,
+    token_hash: &[u8],
+) -> Result<Option<String>> {
+    let row = match account {
+        Actor::User(user) => {
+            transaction
+                .query_opt(
+                    "SELECT users.password_hash
+                     FROM sessions JOIN users ON users.id = sessions.user_id
+                     WHERE sessions.token_hash = $1 AND sessions.user_id = $2::text::uuid
+                       AND sessions.tenant_id = $3::text::uuid AND sessions.expires_at > now()
+                     FOR UPDATE OF users",
+                    &[&token_hash, &user.user_id.as_str(), &user.tenant_id.as_str()],
+                )
+                .await?
+        }
+        Actor::Operator(operator) => {
+            transaction
+                .query_opt(
+                    "SELECT operators.password_hash
+                     FROM operator_sessions JOIN operators ON operators.id = operator_sessions.operator_id
+                     WHERE operator_sessions.token_hash = $1
+                       AND operator_sessions.operator_id = $2::text::uuid
+                       AND operator_sessions.expires_at > now()
+                     FOR UPDATE OF operators",
+                    &[&token_hash, &operator.operator_id.as_str()],
+                )
+                .await?
+        }
+    };
+    Ok(row.map(|row| row.get::<_, String>(0)))
 }

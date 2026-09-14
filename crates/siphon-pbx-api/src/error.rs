@@ -94,6 +94,16 @@ impl From<Error> for ApiError {
                     "the server could not complete the request",
                 )
             }
+            // How this siphon-pbx is set up, not the request: said as it is, since only whoever runs it
+            // can fix it.
+            error @ Error::MasterKeyMissing => {
+                tracing::error!(%error, "a request needed the master key");
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "master_key",
+                    error.to_string(),
+                )
+            }
         }
     }
 }
