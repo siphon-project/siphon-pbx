@@ -1,25 +1,33 @@
-import { type FormEvent, useState } from "react";
+// Overrides at a glance: which are set to override, the flows each is used in, and a switch to flip
+// it. An override is made by adding an override block to a flow, and renamed in the flow editor.
+
+import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Toggle } from "../api/types";
-import { Field, Switch } from "../components/Fields";
+import type { FlowUse, Toggle } from "../api/types";
+import { Switch } from "../components/Fields";
 import { Icon } from "../components/Icon";
-import { Confirm, Modal } from "../components/Modal";
+import { Confirm } from "../components/Modal";
+import { OverrideState } from "../components/OverrideState";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
 import { ago } from "../format";
+import { flipOverride } from "../overrides";
+import { Link } from "../router";
 
 export function Toggles() {
   const directory = useDirectory();
-  const [adding, setAdding] = useState(false);
-  const [renaming, setRenaming] = useState<Toggle | null>(null);
   const [removing, setRemoving] = useState<Toggle | null>(null);
+
+  // The flows an override is used in change whenever a flow is saved, so overrides loaded earlier are
+  // read again on opening the page. A directory still loading brings them fresh anyway.
+  useEffect(() => {
+    if (directory.loaded) void refresh("toggles");
+  }, []);
 
   const flip = async (toggle: Toggle, on: boolean) => {
     try {
-      await api.toggles.update(toggle.id, toggle.name, on);
-      await refresh("toggles");
-      toast(`${toggle.name} is ${on ? "on" : "off"}`);
+      await flipOverride(toggle, on);
     } catch (error) {
       toastError(error);
     }
@@ -35,24 +43,20 @@ export function Toggles() {
     }
   };
 
+  const overridden = directory.toggles.filter((toggle) => toggle.on).length;
   return (
     <>
       <Topbar
         title="Overrides"
-        note={directory.loaded ? `${directory.toggles.filter((toggle) => toggle.on).length} of ${directory.toggles.length} on` : undefined}
-        actions={
-          <button className="btn primary" type="button" onClick={() => setAdding(true)}>
-            <Icon name="plus" size={14} strokeWidth={1.8} />
-            New override
-          </button>
-        }
+        note={directory.loaded ? `${overridden} of ${directory.toggles.length} set to override` : undefined}
       />
       <div className="page stack">
         <div className="notice info">
           <Icon name="toggle" />
           <span>
-            An override is a switch you flip by hand, such as night service or an early close. An override block in a
-            flow sends the call a different way while it is on.
+            An override is a switch you flip by hand, such as night service or an early close. Adding an override block to
+            a flow makes one. Flip it here or in the flow editor: while it is set to override, every flow that uses it sends
+            new calls the override way at once, without publishing.
           </span>
         </div>
         <div className="card" style={{ overflow: "hidden" }}>
@@ -60,7 +64,7 @@ export function Toggles() {
             <div className="loading">Loading…</div>
           ) : directory.toggles.length === 0 ? (
             <Empty title="No overrides yet">
-              <span>Make one, then branch on it with an override block.</span>
+              <span>Add an override block to a flow and its override shows up here, ready to flip.</span>
             </Empty>
           ) : (
             <table className="table">
@@ -68,8 +72,9 @@ export function Toggles() {
                 <tr>
                   <th style={{ width: 60 }} />
                   <th>Override</th>
-                  <th style={{ width: 150 }}>State</th>
-                  <th style={{ width: 160 }}>Changed</th>
+                  <th style={{ width: 130 }}>State</th>
+                  <th>Used in</th>
+                  <th style={{ width: 150 }}>Changed</th>
                   <th />
                 </tr>
               </thead>
@@ -77,27 +82,22 @@ export function Toggles() {
                 {directory.toggles.map((toggle) => (
                   <tr key={toggle.id}>
                     <td>
-                      <Switch on={toggle.on} label={toggle.name} onChange={(on) => void flip(toggle, on)} />
+                      <Switch on={toggle.on} label={`Set ${toggle.name} to override`} onChange={(on) => void flip(toggle, on)} />
                     </td>
                     <td style={{ fontWeight: 500 }}>{toggle.name}</td>
                     <td>
-                      {toggle.on ? (
-                        <span className="pill live">
-                          <span className="dot" style={{ background: "var(--accent)" }} />
-                          on
-                        </span>
-                      ) : (
-                        <span className="pill idle">off</span>
-                      )}
+                      <OverrideState on={toggle.on} />
+                    </td>
+                    <td>
+                      <UsedIn uses={toggle.used_in} />
                     </td>
                     <td className="faint">{ago(toggle.changed_at)}</td>
                     <td className="actions">
-                      <button className="link" type="button" onClick={() => setRenaming(toggle)}>
-                        Rename
-                      </button>
-                      <button className="link danger" style={{ marginLeft: 14 }} type="button" onClick={() => setRemoving(toggle)}>
-                        Delete
-                      </button>
+                      {toggle.used_in.length === 0 ? (
+                        <button className="link danger" type="button" onClick={() => setRemoving(toggle)}>
+                          Delete
+                        </button>
+                      ) : null}
                     </td>
                   </tr>
                 ))}
@@ -106,12 +106,10 @@ export function Toggles() {
           )}
         </div>
       </div>
-      {adding ? <ToggleForm onClose={() => setAdding(false)} /> : null}
-      {renaming ? <ToggleForm toggle={renaming} onClose={() => setRenaming(null)} /> : null}
       {removing ? (
         <Confirm
           title={`Delete “${removing.name}”?`}
-          message="A flow that branches on it keeps it."
+          message="No flow uses it any more, so no call notices."
           confirm="Delete"
           onConfirm={() => void remove(removing)}
           onClose={() => setRemoving(null)}
@@ -121,37 +119,19 @@ export function Toggles() {
   );
 }
 
-function ToggleForm({ toggle, onClose }: { toggle?: Toggle; onClose: () => void }) {
-  const [name, setName] = useState(toggle?.name ?? "");
-  const [busy, setBusy] = useState(false);
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy(true);
-    try {
-      if (toggle) await api.toggles.update(toggle.id, name, toggle.on);
-      else await api.toggles.create(name, false);
-      await refresh("toggles");
-      onClose();
-    } catch (error) {
-      toastError(error);
-      setBusy(false);
-    }
-  };
+/** The flows an override is used in, each a link, marked where only the draft or only the live version uses it. */
+function UsedIn({ uses }: { uses: FlowUse[] }) {
+  if (uses.length === 0) return <span className="faint">no flow</span>;
   return (
-    <Modal title={toggle ? "Rename override" : "New override"} onClose={onClose}>
-      <form className="stack" onSubmit={submit}>
-        <Field label="Name" hint="What it means when it is on, such as “Night service”.">
-          <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus />
-        </Field>
-        <div className="panel-foot" style={{ marginTop: 4 }}>
-          <button className="btn" type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="btn primary" type="submit" disabled={busy || !name.trim()}>
-            Save
-          </button>
-        </div>
-      </form>
-    </Modal>
+    <span>
+      {uses.map((use, index) => (
+        <span key={use.flow_id}>
+          {index > 0 ? ", " : null}
+          <Link to={`/flows/${use.flow_id}`}>{use.flow}</Link>
+          {use.draft && !use.live ? <span className="faint"> · draft only</span> : null}
+          {use.live && !use.draft ? <span className="faint"> · live version only</span> : null}
+        </span>
+      ))}
+    </span>
   );
 }

@@ -5,6 +5,7 @@ import { Handle, Position } from "@xyflow/react";
 import { memo } from "react";
 import type { Issue } from "../api/types";
 import { Icon } from "../components/Icon";
+import { OverrideState } from "../components/OverrideState";
 import { type FlowNode, hasInput, portLabel, ports } from "../flow/model";
 import type { NodeSummary } from "./summary";
 
@@ -42,8 +43,13 @@ export const BlockNode = memo(function BlockNode({ data, selected }: { data: Blo
           </span>
         </span>
       </div>
-      {summary.params.length ? (
+      {summary.params.length || summary.overrideOn !== undefined ? (
         <div className="block-params mono">
+          {summary.overrideOn !== undefined ? (
+            <div>
+              <OverrideState on={summary.overrideOn} />
+            </div>
+          ) : null}
           {summary.params.map((line) => (
             <div key={line}>{line}</div>
           ))}

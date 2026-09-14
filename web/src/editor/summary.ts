@@ -56,10 +56,9 @@ export function blockParams(block: Block, directory: Directory): string[] {
       if (!schedule) return [];
       return [schedule.summary[0] ?? "no opening hours", `${schedule.holidays.length} holidays`];
     }
-    case "override": {
-      const toggle = directory.toggles.find((candidate) => candidate.id === block.toggle);
-      return toggle ? [toggle.on ? "on right now" : "off right now"] : [];
-    }
+    case "override":
+      // Its state shows as a pill instead: see overrideIsOn.
+      return [];
     case "set_variable":
       return [block.value.from === "static" ? `= ${block.value.value || "empty"}` : `= ${block.value.name}`];
     case "match_variable":
@@ -93,12 +92,23 @@ export function blockParams(block: Block, directory: Directory): string[] {
   }
 }
 
+/**
+ * Whether the override an override block branches on is set to override. Undefined for any other
+ * block, and when the block's override does not exist.
+ */
+export function overrideIsOn(block: Block, directory: Directory): boolean | undefined {
+  if (block.type !== "override") return undefined;
+  return directory.toggles.find((toggle) => toggle.id === block.toggle)?.on;
+}
+
 export interface NodeSummary {
   family: ReturnType<typeof blockInfo>["family"];
   icon: ReturnType<typeof blockInfo>["icon"];
   kind: string;
   title: string;
   params: string[];
+  /** For an override block whose override exists, whether it is set to override. */
+  overrideOn?: boolean;
 }
 
 export function nodeSummary(node: FlowNode, directory: Directory): NodeSummary {
@@ -109,5 +119,6 @@ export function nodeSummary(node: FlowNode, directory: Directory): NodeSummary {
     kind: info.name,
     title: node.label?.trim() || blockTitle(node.block, directory),
     params: blockParams(node.block, directory),
+    overrideOn: overrideIsOn(node.block, directory),
   };
 }

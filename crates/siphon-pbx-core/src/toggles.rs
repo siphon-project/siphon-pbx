@@ -5,11 +5,12 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::ToggleId;
 use siphon_pbx_flow::model::Reference;
+use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
-use crate::references::ensure_unused;
+use crate::references::{FlowUse, ensure_unused, flows_using};
 use crate::{TenantId, clean_name, is_uuid, time};
 
 /// A toggle.
@@ -19,6 +20,8 @@ pub struct Toggle {
     pub name: String,
     pub on: bool,
     pub changed_at: jiff::Timestamp,
+    /// The flows whose draft or live version branches on it, by name.
+    pub used_in: Vec<FlowUse>,
 }
 
 /// A toggle as created or changed.
@@ -38,13 +41,32 @@ fn check_id(id: &ToggleId) -> Result<()> {
     }
 }
 
+/// A toggle as stored; [`with_uses`] fills in the flows that use it.
 fn from_row(row: &tokio_postgres::Row) -> Result<Toggle> {
     Ok(Toggle {
         id: ToggleId::from(row.get::<_, String>(0)),
         name: row.get(1),
         on: row.get(2),
         changed_at: time::timestamp(row.get::<_, SystemTime>(3))?,
+        used_in: Vec::new(),
     })
+}
+
+/// Fill in which flows use each toggle, reading the flows once for all of them.
+async fn with_uses(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    toggles: &mut [Toggle],
+) -> Result<()> {
+    let references: Vec<Reference<'_>> = toggles
+        .iter()
+        .map(|toggle| Reference::Toggle(&toggle.id))
+        .collect();
+    let uses = flows_using(client, tenant, &references).await?;
+    for (toggle, used_in) in toggles.iter_mut().zip(uses) {
+        toggle.used_in = used_in;
+    }
+    Ok(())
 }
 
 const COLUMNS: &str = "id::text, name, is_on, changed_at";
@@ -60,7 +82,9 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Toggle>>
             &[&tenant.as_str()],
         )
         .await?;
-    rows.iter().map(from_row).collect()
+    let mut toggles = rows.iter().map(from_row).collect::<Result<Vec<_>>>()?;
+    with_uses(&*connection, tenant, &mut toggles).await?;
+    Ok(toggles)
 }
 
 /// Create a toggle.
@@ -85,7 +109,8 @@ pub async fn create(
         .map_err(conflict_on_duplicate(|| {
             format!("a toggle named \u{201c}{name}\u{201d} already exists")
         }))?;
-    let toggle = from_row(&row)?;
+    let mut toggle = from_row(&row)?;
+    with_uses(&transaction, tenant, std::slice::from_mut(&mut toggle)).await?;
     audit::record(&transaction, Some(tenant), by, "toggle.created", &name).await?;
     transaction.commit().await?;
     Ok(toggle)
@@ -117,7 +142,8 @@ pub async fn update(
             format!("a toggle named \u{201c}{name}\u{201d} already exists")
         }))?
         .ok_or(Error::NotFound("toggle"))?;
-    let toggle = from_row(&row)?;
+    let mut toggle = from_row(&row)?;
+    with_uses(&transaction, tenant, std::slice::from_mut(&mut toggle)).await?;
     audit::record(&transaction, Some(tenant), by, "toggle.updated", &name).await?;
     transaction.commit().await?;
     Ok(toggle)

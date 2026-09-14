@@ -2407,6 +2407,127 @@ async fn publish_closed_line(app: &mut App) -> String {
     id
 }
 
+/// A flow answering +15550100 whose override block branches on `toggle`, both ways to a hang-up.
+fn override_line(toggle: &str) -> Value {
+    json!({
+        "name": "Main line",
+        "nodes": [
+            { "id": "inbound", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": ["+15550100"] } },
+            { "id": "night", "position": { "x": 200, "y": 0 }, "block": { "type": "override", "toggle": toggle } },
+            { "id": "bye", "position": { "x": 400, "y": 0 }, "block": { "type": "hang_up" } }
+        ],
+        "edges": [
+            { "from": "inbound", "port": "next", "to": "night" },
+            { "from": "night", "port": "normal", "to": "bye" },
+            { "from": "night", "port": "override", "to": "bye" }
+        ]
+    })
+}
+
+#[tokio::test]
+async fn every_toggle_names_the_flows_of_its_own_organisation_that_use_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/toggles",
+            json!({ "name": "Night service", "on": false }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["used_in"], json!([]));
+    let toggle = created.body["id"].as_str().expect("id").to_owned();
+
+    let flow = office
+        .json("POST", "/api/v1/flows", json!({ "name": "Main line" }))
+        .await
+        .body["id"]
+        .as_str()
+        .expect("flow id")
+        .to_owned();
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": 1, "flow": override_line(&toggle) }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(
+        office.get("/api/v1/toggles").await.body[0]["used_in"],
+        json!([{ "flow_id": flow, "flow": "Main line", "draft": true, "live": false }])
+    );
+
+    // Published, the live version uses it too, and flipping it answers with the same uses.
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow}/publish"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    let flipped = office
+        .json(
+            "PUT",
+            &format!("/api/v1/toggles/{toggle}"),
+            json!({ "name": "Night service", "on": true }),
+        )
+        .await;
+    assert_eq!(flipped.status, StatusCode::OK, "{}", flipped.body);
+    assert_eq!(flipped.body["on"], true);
+    assert_eq!(
+        flipped.body["used_in"],
+        json!([{ "flow_id": flow, "flow": "Main line", "draft": true, "live": true }])
+    );
+    let log = office.get("/api/v1/audit?limit=1").await;
+    assert_eq!(log.body[0]["action"], "toggle.updated", "{}", log.body);
+    assert_eq!(log.body[0]["subject"], "Night service");
+
+    // Another organisation's draft may name the office's toggle: the office never sees that flow, and
+    // the other organisation never sees the toggle.
+    let theirs = other
+        .json("POST", "/api/v1/flows", json!({ "name": "Main line" }))
+        .await
+        .body["id"]
+        .as_str()
+        .expect("flow id")
+        .to_owned();
+    let saved = other
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{theirs}/draft"),
+            json!({ "revision": 1, "flow": override_line(&toggle) }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(other.get("/api/v1/toggles").await.body, json!([]));
+
+    // The office's draft moves on without it; its live version still uses it, so it stays.
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": 2, "flow": closed_line() }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(
+        office.get("/api/v1/toggles").await.body[0]["used_in"],
+        json!([{ "flow_id": flow, "flow": "Main line", "draft": false, "live": true }])
+    );
+    let refused = office.delete(&format!("/api/v1/toggles/{toggle}")).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(
+        refused.body["error"]["message"],
+        "the toggle is still used by the live version of flow \u{201c}Main line\u{201d}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn one_address_signs_in_to_a_different_account_on_each_organisations_hostname() {
     let test = TestDatabase::migrated().await.expect("test database");

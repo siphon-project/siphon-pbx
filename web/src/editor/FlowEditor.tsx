@@ -16,7 +16,7 @@ import {
   ReactFlowProvider,
   useReactFlow,
 } from "@xyflow/react";
-import { type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type DragEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api } from "../api/client";
 import type { FlowRecord, FlowVersion, Issue, Simulation, Validation } from "../api/types";
 import { Icon } from "../components/Icon";
@@ -26,6 +26,7 @@ import { useDirectory } from "../directory";
 import { CATALOGUE, FAMILY_NAMES, type Family, newBlock } from "../flow/catalogue";
 import { type BlockType, type Flow, type FlowNode, newNodeId, ports } from "../flow/model";
 import { ago } from "../format";
+import { makeOverride } from "../overrides";
 import { Link, navigate } from "../router";
 import { BlockForm } from "./BlockForm";
 import { BlockNode, type BlockNodeData } from "./BlockNode";
@@ -71,6 +72,14 @@ function Editor({ id }: { id: string }) {
   const redo = useRef<Flow[]>([]);
   // Undo and redo live in refs; this counter only makes the toolbar re-read how deep they are.
   const [, setHistoryTick] = useState(0);
+  // The flow as last drawn. Work that finishes after an await, such as adding an override block once
+  // its override exists, builds on this: the flow its callback closed over may be older by then.
+  const drawn = useRef<Flow | null>(null);
+  useLayoutEffect(() => {
+    drawn.current = flow;
+  }, [flow]);
+  // Set while an override block waits for its override, so a double click makes one, not two.
+  const makingOverride = useRef(false);
 
   useEffect(() => {
     api.flows.get(id).then(
@@ -280,18 +289,33 @@ function Editor({ id }: { id: string }) {
   );
 
   const addBlock = useCallback(
-    (type: BlockType, at?: { x: number; y: number }) => {
+    async (type: BlockType, at?: { x: number; y: number }) => {
       if (!flow) return;
+      // An override block makes its own override first; if that fails, no block is added without one.
+      let toggle: string | undefined;
+      if (type === "override") {
+        if (makingOverride.current) return;
+        makingOverride.current = true;
+        try {
+          toggle = (await makeOverride(directory.toggles)).id;
+        } catch (error) {
+          toastError(error);
+          return;
+        } finally {
+          makingOverride.current = false;
+        }
+      }
+      const current = drawn.current ?? flow;
       const block = newBlock(type, {
         schedule: directory.schedules[0]?.id,
-        toggle: directory.toggles[0]?.id,
+        toggle,
         prompt: directory.prompts[0]?.id,
         extension: directory.extensions[0]?.number,
         queue: directory.queues[0]?.id,
         mailbox: directory.mailboxes[0]?.id,
       });
-      const node: FlowNode = { id: newNodeId(flow, type), position: at ?? { x: 160, y: 160 }, block };
-      change({ ...flow, nodes: [...flow.nodes, node] });
+      const node: FlowNode = { id: newNodeId(current, type), position: at ?? { x: 160, y: 160 }, block };
+      change({ ...current, nodes: [...current.nodes, node] });
       setSelected(node.id);
       setTab("block");
     },
@@ -303,7 +327,7 @@ function Editor({ id }: { id: string }) {
       event.preventDefault();
       const type = event.dataTransfer.getData("application/siphon-pbx-block") as BlockType;
       if (!type) return;
-      addBlock(type, screenToFlowPosition({ x: event.clientX - 78, y: event.clientY - 30 }));
+      void addBlock(type, screenToFlowPosition({ x: event.clientX - 78, y: event.clientY - 30 }));
     },
     [addBlock, screenToFlowPosition],
   );
@@ -445,7 +469,7 @@ function Editor({ id }: { id: string }) {
                   title={entry.description}
                   draggable
                   onDragStart={(event) => event.dataTransfer.setData("application/siphon-pbx-block", entry.type)}
-                  onClick={() => addBlock(entry.type)}
+                  onClick={() => void addBlock(entry.type)}
                 >
                   <span className={`tile t-${entry.family}`}>
                     <Icon name={entry.icon} size={14} />
@@ -533,9 +557,11 @@ function Editor({ id }: { id: string }) {
                 node={selectedNode}
                 flow={flow}
                 directory={directory}
-                onChange={(updated) =>
-                  change({ ...flow, nodes: flow.nodes.map((node) => (node.id === updated.id ? updated : node)) })
-                }
+                onChange={(updated) => {
+                  // The inspector can change a block after an await (making a new override for it).
+                  const current = drawn.current ?? flow;
+                  change({ ...current, nodes: current.nodes.map((node) => (node.id === updated.id ? updated : node)) });
+                }}
               />
             ) : (
               <div className="hint">Pick a block on the canvas, or add one from the left.</div>

@@ -20,19 +20,24 @@ use siphon_pbx_core::mailboxes::{self, MailboxSettings};
 use siphon_pbx_core::migrate::{MIGRATIONS, Migration, MigrationError, latest_version, migrate};
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
+use siphon_pbx_core::references::{self, FlowUse};
 use siphon_pbx_core::schedules::{self, OverrideRequest};
 use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
 use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::TestDatabase;
 use siphon_pbx_core::toggles::{self, ToggleSettings};
 use siphon_pbx_core::{
-    ApiTokenId, TenantId, UserId, directory, instances, password, prompts, queues, sessions,
-    sip_credentials,
+    ApiTokenId, FlowId, TenantId, UserId, directory, instances, password, prompts, queues,
+    sessions, sip_credentials,
 };
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
-use siphon_pbx_flow::ids::{ExtensionId, MailboxId, NodeId, PromptId, QueueId, ScheduleId};
-use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, RingExtension, port};
+use siphon_pbx_flow::ids::{
+    ExtensionId, MailboxId, NodeId, PromptId, QueueId, ScheduleId, ToggleId,
+};
+use siphon_pbx_flow::model::{
+    Block, Edge, Flow, Inbound, Node, Override, Position, Reference, RingExtension, port,
+};
 use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{OverrideReset, Schedule, ScheduleOutcome, ZoneName};
 use tokio_postgres::error::SqlState;
@@ -143,6 +148,49 @@ fn ring_flow(name: &str, number: &str, extension: &str) -> Flow {
             ("ring", port::NO_ANSWER, "bye"),
             ("ring", port::BUSY, "bye"),
             ("ring", port::UNAVAILABLE, "bye"),
+        ]
+        .into_iter()
+        .map(|(from, port, to)| Edge {
+            from: NodeId::from(from),
+            port: port.into(),
+            to: NodeId::from(to),
+        })
+        .collect(),
+    }
+}
+
+/// A flow whose override block branches on `toggle`, both ways to a hang-up.
+fn override_flow(name: &str, number: &str, toggle: &ToggleId) -> Flow {
+    Flow {
+        name: name.to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("inbound"),
+                position: Position::default(),
+                label: None,
+                block: Block::Inbound(Inbound {
+                    numbers: vec![number.to_owned()],
+                }),
+            },
+            Node {
+                id: NodeId::from("night"),
+                position: Position::default(),
+                label: None,
+                block: Block::Override(Override {
+                    toggle: toggle.clone(),
+                }),
+            },
+            Node {
+                id: NodeId::from("bye"),
+                position: Position::default(),
+                label: None,
+                block: Block::HangUp,
+            },
+        ],
+        edges: [
+            ("inbound", port::NEXT, "night"),
+            ("night", port::NORMAL, "bye"),
+            ("night", port::OVERRIDE, "bye"),
         ]
         .into_iter()
         .map(|(from, port, to)| Edge {
@@ -772,6 +820,220 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
             .take(recorded.len())
             .all(|entry| entry.actor == "Alex Morgan")
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_toggle_lists_the_flows_whose_draft_or_live_version_branches_on_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let night = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+    assert!(night.used_in.is_empty());
+    toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Lunch break".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+    let seen = directory::load(database, &tenant).await.expect("directory");
+    let published = |outcome: PublishOutcome| matches!(outcome, PublishOutcome::Published { .. });
+
+    // One flow for each way of naming it: in the draft only, in the live version only, in both, and
+    // in neither.
+    let draft_only = flows::create(database, by, &tenant, "Night line")
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &draft_only,
+        1,
+        &override_flow("Night line", "+15550101", &night.id),
+    )
+    .await
+    .expect("save");
+    let live_only = flows::create(database, by, &tenant, "Support line")
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &live_only,
+        1,
+        &override_flow("Support line", "+15550102", &night.id),
+    )
+    .await
+    .expect("save");
+    assert!(published(
+        flows::publish(database, by, &tenant, &live_only, 2, &seen)
+            .await
+            .expect("publish")
+    ));
+    flows::save_draft(
+        database,
+        &tenant,
+        &live_only,
+        2,
+        &ring_flow("Support line", "+15550102", "201"),
+    )
+    .await
+    .expect("save");
+    let both = flows::create(database, by, &tenant, "Main line")
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &both,
+        1,
+        &override_flow("Main line", "+15550100", &night.id),
+    )
+    .await
+    .expect("save");
+    assert!(published(
+        flows::publish(database, by, &tenant, &both, 2, &seen)
+            .await
+            .expect("publish")
+    ));
+    let neither = flows::create(database, by, &tenant, "Sales line")
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &neither,
+        1,
+        &ring_flow("Sales line", "+15550103", "202"),
+    )
+    .await
+    .expect("save");
+    assert!(published(
+        flows::publish(database, by, &tenant, &neither, 2, &seen)
+            .await
+            .expect("publish")
+    ));
+
+    // Another organisation's draft names the same toggle.
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    let stranger = flows::create(database, Actor::Operator(&operator), &other, "Main line")
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &other,
+        &stranger,
+        1,
+        &override_flow("Main line", "+15550199", &night.id),
+    )
+    .await
+    .expect("save");
+
+    let use_of = |flow: &FlowId, name: &str, draft: bool, live: bool| FlowUse {
+        flow_id: flow.clone(),
+        flow: name.to_owned(),
+        draft,
+        live,
+    };
+    let everywhere = vec![
+        use_of(&both, "Main line", true, true),
+        use_of(&draft_only, "Night line", true, false),
+        use_of(&live_only, "Support line", false, true),
+    ];
+    let listed = toggles::list(database, &tenant).await.expect("list");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|toggle| toggle.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Lunch break", "Night service"]
+    );
+    assert!(listed[0].used_in.is_empty());
+    assert_eq!(listed[1].used_in, everywhere);
+    let connection = database.get().await.expect("connection");
+    assert_eq!(
+        references::flows_using(&*connection, &other, &[Reference::Toggle(&night.id)])
+            .await
+            .expect("the other organisation's uses"),
+        vec![vec![use_of(&stranger, "Main line", true, false)]]
+    );
+    drop(connection);
+
+    // Flipping it answers with its uses, and while a flow uses it, it stays.
+    let flipped = toggles::update(
+        database,
+        by,
+        &tenant,
+        &night.id,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: true,
+        },
+    )
+    .await
+    .expect("flipped");
+    assert!(flipped.on);
+    assert_eq!(flipped.used_in, everywhere);
+    match toggles::delete(database, by, &tenant, &night.id).await {
+        Err(Error::Conflict(message)) => assert_eq!(
+            message,
+            "the toggle is still used by flow \u{201c}Main line\u{201d}, the draft of flow \
+             \u{201c}Night line\u{201d}, the live version of flow \u{201c}Support line\u{201d}"
+        ),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+
+    // A deleted flow uses nothing; once none of its own organisation's flows do, the toggle goes.
+    flows::delete(database, by, &tenant, &both)
+        .await
+        .expect("delete");
+    assert_eq!(
+        toggles::list(database, &tenant).await.expect("list")[1].used_in,
+        everywhere[1..]
+    );
+    flows::delete(database, by, &tenant, &draft_only)
+        .await
+        .expect("delete");
+    flows::delete(database, by, &tenant, &live_only)
+        .await
+        .expect("delete");
+    assert!(
+        toggles::list(database, &tenant).await.expect("list")[1]
+            .used_in
+            .is_empty()
+    );
+    toggles::delete(database, by, &tenant, &night.id)
+        .await
+        .expect("an unused toggle goes");
     test.finish().await.expect("cleanup");
 }
 

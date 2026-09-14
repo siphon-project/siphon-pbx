@@ -182,11 +182,22 @@ export interface ScheduleStatus {
   next_change: string | null;
 }
 
+/** A flow that names something, and which of its documents do. */
+export interface FlowUse {
+  flow_id: string;
+  /** The flow's name. */
+  flow: string;
+  draft: boolean;
+  live: boolean;
+}
+
 export interface Toggle {
   id: string;
   name: string;
   on: boolean;
   changed_at: string;
+  /** The flows whose draft or live version branches on it, by name. */
+  used_in: FlowUse[];
 }
 
 export type QueueStrategy = "ring_all" | "linear" | "least_recent" | "fewest_calls";

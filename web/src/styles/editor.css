@@ -278,6 +278,20 @@
   text-overflow: ellipsis;
 }
 
+/* An override's state, shrunk to one line of the card. */
+.block-params .pill {
+  height: 16px;
+  padding: 0 7px;
+  gap: 4px;
+  font-family: var(--sans);
+  font-size: 10.5px;
+}
+
+.block-params .pill .dot {
+  width: 6px;
+  height: 6px;
+}
+
 .block-ports {
   margin: 8px -10px 0;
   border-top: 1px solid #edf1f7;

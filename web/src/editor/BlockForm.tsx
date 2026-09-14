@@ -1,11 +1,18 @@
-// The inspector's form for the selected block. Every field writes straight into the flow document.
+// The inspector's form for the selected block. Every field writes straight into the flow document,
+// except an override's own name and state, which are saved to the override at once.
 
-import { Field, NumberInput, SwitchRow } from "../components/Fields";
+import { useState } from "react";
+import { api } from "../api/client";
+import type { Toggle } from "../api/types";
+import { Field, NumberInput, Switch, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
-import type { Directory } from "../directory";
+import { OverrideState, stateName } from "../components/OverrideState";
+import { toastError } from "../components/Toasts";
+import { type Directory, refresh } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
 import type { Block, Flow, FlowNode, IvrOption, MatchCase, Matcher } from "../flow/model";
 import { portId, variablesIn } from "../flow/model";
+import { flipOverride, makeOverride } from "../overrides";
 import { Link } from "../router";
 
 const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "#"];
@@ -72,6 +79,137 @@ function Missing({ what, to }: { what: string; to: string }) {
   );
 }
 
+/**
+ * The override an override block branches on. Its name and state belong to the override, so they are
+ * saved at once and shared by every flow that uses it; the block itself only says which one.
+ */
+function OverrideSettings({
+  block,
+  directory,
+  onChange,
+}: {
+  block: Extract<Block, { type: "override" }>;
+  directory: Directory;
+  onChange: (block: Block) => void;
+}) {
+  const toggle = directory.toggles.find((candidate) => candidate.id === block.toggle);
+  const others = directory.toggles.filter((candidate) => candidate.id !== block.toggle);
+  const [making, setMaking] = useState(false);
+
+  const makeNew = async () => {
+    setMaking(true);
+    try {
+      const created = await makeOverride(directory.toggles);
+      onChange({ ...block, toggle: created.id });
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setMaking(false);
+    }
+  };
+
+  return (
+    <>
+      {toggle ? (
+        <OverrideControls key={toggle.id} toggle={toggle} />
+      ) : (
+        <div className="stack-tight">
+          <div className="notice warn">
+            <Icon name="warning" />
+            <span>{block.toggle ? "The override this block branched on no longer exists." : "This block has no override yet."}</span>
+          </div>
+          <button className="btn small" type="button" disabled={making} onClick={() => void makeNew()}>
+            <Icon name="plus" size={13} strokeWidth={1.8} />
+            Make a new override
+          </button>
+        </div>
+      )}
+      {others.length ? (
+        <Field label="Share an override" hint="Several flows can follow one override, such as night service.">
+          <select
+            className="select"
+            value=""
+            onChange={(event) => {
+              if (event.target.value) onChange({ ...block, toggle: event.target.value });
+            }}
+          >
+            <option value="">Use another override…</option>
+            {others.map((other) => (
+              <option key={other.id} value={other.id}>
+                {`${other.name} · ${stateName(other.on)}`}
+              </option>
+            ))}
+          </select>
+        </Field>
+      ) : null}
+    </>
+  );
+}
+
+/** An override's name and state, each saved as soon as it changes. */
+function OverrideControls({ toggle }: { toggle: Toggle }) {
+  const [name, setName] = useState(toggle.name);
+  const [flipping, setFlipping] = useState(false);
+
+  const rename = async () => {
+    const wanted = name.trim();
+    if (wanted === toggle.name) {
+      setName(toggle.name);
+      return;
+    }
+    try {
+      await api.toggles.update(toggle.id, wanted, toggle.on);
+      await refresh("toggles");
+      setName(wanted);
+    } catch (error) {
+      toastError(error);
+      setName(toggle.name);
+    }
+  };
+
+  const flip = async (on: boolean) => {
+    setFlipping(true);
+    try {
+      await flipOverride(toggle, on);
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setFlipping(false);
+    }
+  };
+
+  return (
+    <>
+      <Field label="Override name" hint="The override's own name, the same in every flow that uses it.">
+        <input
+          className="input"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          onBlur={() => void rename()}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.currentTarget.blur();
+          }}
+        />
+      </Field>
+      {/* Not a Field: a label around the switch would flip it on a click anywhere in the label. */}
+      <div className="field">
+        <span className="label">State</span>
+        <div className="switch-row">
+          <OverrideState on={toggle.on} />
+          <span className="row">
+            <span className={toggle.on ? "faint" : undefined}>Normal</span>
+            <Switch on={toggle.on} label={`Set ${toggle.name} to override`} disabled={flipping} onChange={(on) => void flip(on)} />
+            <span className={toggle.on ? undefined : "faint"}>Override</span>
+          </span>
+        </div>
+        <span className="hint">
+          Flipping it applies at once, without publishing, to every flow that uses this override.
+        </span>
+      </div>
+    </>
+  );
+}
+
 function Settings({
   block,
   directory,
@@ -124,22 +262,7 @@ function Settings({
       );
 
     case "override":
-      return (
-        <Field label="Override" hint="While it is on, calls take the override port.">
-          {directory.toggles.length ? (
-            <select className="select" value={block.toggle} onChange={(event) => onChange({ ...block, toggle: event.target.value })}>
-              <option value="">Choose an override…</option>
-              {directory.toggles.map((toggle) => (
-                <option key={toggle.id} value={toggle.id}>
-                  {toggle.name} {toggle.on ? "(on)" : ""}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <Missing what="overrides" to="/overrides" />
-          )}
-        </Field>
-      );
+      return <OverrideSettings block={block} directory={directory} onChange={onChange} />;
 
     case "set_variable":
       return (

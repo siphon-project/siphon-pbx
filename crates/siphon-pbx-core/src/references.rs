@@ -2,23 +2,40 @@
 //! a flow (its draft or its live version), a queue or a mailbox still names it, and the refusal says
 //! which ones.
 
+use serde::Serialize;
 use siphon_pbx_flow::model::{Flow, Reference};
 use siphon_pbx_flow::queue::QueueSettings;
 use tokio_postgres::GenericClient;
 
-use crate::TenantId;
 use crate::error::{Error, Result, parse_stored};
+use crate::{FlowId, TenantId};
 
-/// The names of everything that uses `reference`, for an error message.
-pub async fn users_of(
+/// A flow that names something, and which of its documents do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FlowUse {
+    pub flow_id: FlowId,
+    /// The flow's name.
+    pub flow: String,
+    /// Whether its draft names it.
+    pub draft: bool,
+    /// Whether its live version names it.
+    pub live: bool,
+}
+
+/// The flows of `tenant` that name each of `references`: one list per reference, in the same order,
+/// each by flow name. The flows are read once, however many references are asked about.
+pub async fn flows_using(
     client: &impl GenericClient,
     tenant: &TenantId,
-    reference: Reference<'_>,
-) -> Result<Vec<String>> {
-    let mut users = Vec::new();
+    references: &[Reference<'_>],
+) -> Result<Vec<Vec<FlowUse>>> {
+    let mut uses = vec![Vec::new(); references.len()];
+    if references.is_empty() {
+        return Ok(uses);
+    }
     let flows = client
         .query(
-            "SELECT flows.name, flows.draft::text, flow_versions.document::text
+            "SELECT flows.id::text, flows.name, flows.draft::text, flow_versions.document::text
              FROM flows LEFT JOIN flow_versions
                ON flow_versions.flow_id = flows.id AND flow_versions.version = flows.live_version
              WHERE flows.tenant_id = $1::text::uuid
@@ -27,22 +44,49 @@ pub async fn users_of(
         )
         .await?;
     for row in &flows {
-        let name: String = row.get(0);
-        let draft: Flow = parse_stored("flow", row.get(1))?;
+        let draft: Flow = parse_stored("flow", row.get(2))?;
         let live: Option<Flow> = row
-            .get::<_, Option<&str>>(2)
+            .get::<_, Option<&str>>(3)
             .map(|document| parse_stored("flow version", document))
             .transpose()?;
-        let in_draft = draft.references().contains(&reference);
-        let in_live = live
-            .as_ref()
-            .is_some_and(|live| live.references().contains(&reference));
-        match (in_live, in_draft) {
-            (true, true) => users.push(format!("flow \u{201c}{name}\u{201d}")),
-            (true, false) => users.push(format!("the live version of flow \u{201c}{name}\u{201d}")),
-            (false, true) => users.push(format!("the draft of flow \u{201c}{name}\u{201d}")),
-            (false, false) => {}
+        let in_draft = draft.references();
+        let in_live = live.as_ref().map(Flow::references).unwrap_or_default();
+        for (reference, users) in references.iter().zip(&mut uses) {
+            let draft = in_draft.contains(reference);
+            let live = in_live.contains(reference);
+            if draft || live {
+                users.push(FlowUse {
+                    flow_id: FlowId::new(row.get::<_, String>(0)),
+                    flow: row.get(1),
+                    draft,
+                    live,
+                });
+            }
         }
+    }
+    Ok(uses)
+}
+
+/// The names of everything that uses `reference`, for an error message.
+pub async fn users_of(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    reference: Reference<'_>,
+) -> Result<Vec<String>> {
+    let mut users = Vec::new();
+    for flow in flows_using(client, tenant, &[reference])
+        .await?
+        .into_iter()
+        .flatten()
+    {
+        let name = &flow.flow;
+        users.push(if flow.draft && flow.live {
+            format!("flow \u{201c}{name}\u{201d}")
+        } else if flow.live {
+            format!("the live version of flow \u{201c}{name}\u{201d}")
+        } else {
+            format!("the draft of flow \u{201c}{name}\u{201d}")
+        });
     }
     if matches!(reference, Reference::Extension(_) | Reference::Prompt(_)) {
         let queues = client

@@ -156,3 +156,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   case now reads as what it matches, then the port it leaves by, named as that port is on the canvas.
   The Block tab no longer repeats the validator's issues; they stay in the Flow tab and as the badge
   on the block.
+- Overrides are made and flipped in the flow editor. Adding an override block makes its own override,
+  off and named "Override" (or "Override 2", "Override 3" and on, the first free name), and the block
+  inspector renames it, flips it between normal and override, or points the block at another override
+  so several flows share one, such as night service. The Overrides page is the quick view: it flips
+  each override, links the flows it is used in (marking where only the draft or only the live version
+  uses it), and deletes one only while no flow uses it; it no longer makes or renames them. An
+  override's state reads "normal" in green or "override" in red wherever it shows, the block on the
+  canvas included. Every override the API answers with lists those flows in `used_in`, found in one
+  pass over the organisation's flows however many overrides there are.
