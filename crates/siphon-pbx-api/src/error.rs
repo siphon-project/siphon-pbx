@@ -2,7 +2,8 @@
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use siphon_pbx_core::Error;
@@ -13,6 +14,8 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    /// How many seconds to wait before trying again, sent as `Retry-After`.
+    retry_after: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -32,6 +35,7 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -47,6 +51,54 @@ impl ApiError {
             StatusCode::FORBIDDEN,
             "current_password",
             "the current password is not right",
+        )
+    }
+
+    /// A code sent for a second step, or to confirm an enrolment, is not right. 403 for the same reason
+    /// as a wrong current password.
+    pub fn wrong_code() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "second_factor",
+            "the code is not right",
+        )
+    }
+
+    /// A pending sign-in is gone: it expired, had too many wrong codes, or is not this site's. Only
+    /// the password starts another.
+    pub fn sign_in_again() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "sign_in_again",
+            "this sign-in has expired or had too many wrong codes; sign in again",
+        )
+    }
+
+    /// Too many wrong codes in a row have locked the account's second factor for `retry_after` more
+    /// seconds. 429 rather than 401 or 403: nothing sent is checked until the lock ends, `Retry-After`
+    /// says when that is, and the UI signs nobody out on it.
+    pub fn second_factor_locked(retry_after: u64) -> Self {
+        let minutes = retry_after.div_ceil(60).max(1);
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        Self {
+            retry_after: Some(retry_after),
+            ..Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "second_factor_locked",
+                format!(
+                    "too many wrong codes in a row have locked two-step sign-in for this account; try again in {minutes} {unit}"
+                ),
+            )
+        }
+    }
+
+    /// The password sent to confirm a change is not right. 403 for the same reason as a wrong current
+    /// password.
+    pub fn wrong_password() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "password",
+            "the password is not right",
         )
     }
 
@@ -122,7 +174,13 @@ impl IntoResponse for ApiError {
                 message: &self.message,
             },
         };
-        (self.status, Json(body)).into_response()
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(seconds) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        response
     }
 }
 

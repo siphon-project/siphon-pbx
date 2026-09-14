@@ -34,6 +34,7 @@ use axum::routing::{delete, get, post, put};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::hostnames::PublicAddress;
 use siphon_pbx_core::prompts::MAX_PROMPT_BYTES;
+use siphon_pbx_core::seal::MasterKey;
 
 pub use error::ApiError;
 pub use metrics::{Metrics, router as metrics_router};
@@ -117,6 +118,9 @@ pub struct AppState {
     pub simulations: Arc<tokio::sync::Semaphore>,
     /// How many requests each API token may still send to `/mcp` on this instance.
     pub token_limits: Arc<TokenLimits>,
+    /// The key authenticator apps' secrets are sealed under, when one is configured. Without it no
+    /// second factor is turned on, and an account that has one cannot finish signing in.
+    pub master_key: Option<Arc<MasterKey>>,
 }
 
 /// The whole application: API, UI and the middleware around them.
@@ -132,6 +136,24 @@ pub fn router(state: AppState) -> Router {
                 .delete(routes::system::sign_out),
         )
         .route("/session/password", put(routes::system::change_password))
+        .route(
+            "/session/second-factor",
+            get(routes::second_factor::status)
+                .post(routes::second_factor::complete_sign_in)
+                .delete(routes::second_factor::disable),
+        )
+        .route(
+            "/session/second-factor/enrolment",
+            post(routes::second_factor::start_enrolment),
+        )
+        .route(
+            "/session/second-factor/enrolment/confirm",
+            post(routes::second_factor::confirm_enrolment),
+        )
+        .route(
+            "/session/second-factor/recovery-codes",
+            post(routes::second_factor::regenerate_recovery_codes),
+        )
         .route("/operator/setup", post(routes::operator::setup))
         .route(
             "/operator/session",
@@ -142,6 +164,24 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/operator/session/password",
             put(routes::operator::change_password),
+        )
+        .route(
+            "/operator/session/second-factor",
+            get(routes::second_factor::operator_status)
+                .post(routes::second_factor::operator_complete_sign_in)
+                .delete(routes::second_factor::operator_disable),
+        )
+        .route(
+            "/operator/session/second-factor/enrolment",
+            post(routes::second_factor::operator_start_enrolment),
+        )
+        .route(
+            "/operator/session/second-factor/enrolment/confirm",
+            post(routes::second_factor::operator_confirm_enrolment),
+        )
+        .route(
+            "/operator/session/second-factor/recovery-codes",
+            post(routes::second_factor::operator_regenerate_recovery_codes),
         )
         .route(
             "/operator/organisations",

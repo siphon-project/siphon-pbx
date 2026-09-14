@@ -198,6 +198,21 @@ All notable changes to siphon-pbx are documented here. The format follows
   audit log, with no code in it. A release before this one would sign such an account in with its
   password alone, so the migration waits until instances of older releases have stopped, and an older
   release refuses to start against it. Not reachable from the API yet.
+- Two-step sign-in with an authenticator app, for an organisation's users and operators alike. Signing
+  in to an account without it answers as before. For an account with it on, `POST /api/v1/session`
+  sets no cookie and answers with a pending sign-in (`{"second_factor": {"pending", "expires_at"}}`,
+  not cached), and `POST /api/v1/session/second-factor` with a code or a recovery code completes it
+  and signs in. A wrong code answers 403 (`second_factor`), and an expired pending sign-in or one with
+  five wrong codes 403 (`sign_in_again`). Once ten wrong codes in a row have locked an account's second
+  factor, every second step answers 429 (`second_factor_locked`) with `Retry-After` in seconds until
+  the lock ends, and the sign-in page says in how many minutes to try again. The signed-in account turns it on and off under
+  `/api/v1/session/second-factor` (`enrolment`, `enrolment/confirm`, `recovery-codes`, `DELETE` with
+  the password), and an operator the same under `/api/v1/operator/session/second-factor`. The sign-in
+  page asks for the code after the password, with a recovery code as the other way in, and Settings
+  and the sidebar open a Two-step sign-in dialog: the secret key in groups of four and an otpauth link
+  for the app, the recovery codes once after confirming, new codes, and turning it off. siphon-pbx now
+  hands the master key to the API; without one, turning it on and finishing a second step answer 503
+  (`master_key`). There is no QR code yet: no independent QR decoder was at hand to check one against.
 
 ### Changed
 

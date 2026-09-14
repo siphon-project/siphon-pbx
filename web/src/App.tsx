@@ -27,6 +27,7 @@ import { SignIn } from "./pages/SignIn";
 import { Toggles } from "./pages/Toggles";
 import { UnknownSite } from "./pages/UnknownSite";
 import { Link, match, navigate, useLocation } from "./router";
+import { isSecondFactorAsked } from "./secondFactor";
 
 type Boot =
   | { state: "loading" }
@@ -134,7 +135,13 @@ export function App() {
           title="Operator sign-in"
           note="With the operator account of this siphon-pbx."
           signIn={async (email, password) => {
-            const { operator } = await api.operator.signIn(email, password);
+            const answer = await api.operator.signIn(email, password);
+            if (isSecondFactorAsked(answer)) return answer.second_factor;
+            setBoot({ state: "operator", operator: answer.operator });
+            return null;
+          }}
+          completeSignIn={async (pending, step) => {
+            const { operator } = await api.operator.completeSignIn(pending, step);
             setBoot({ state: "operator", operator });
           }}
         />
@@ -151,7 +158,13 @@ export function App() {
         <SignIn
           title="Sign in"
           note="With your account for this organisation."
-          signIn={async (email, password) => signedIn(await api.signIn(email, password))}
+          signIn={async (email, password) => {
+            const answer = await api.signIn(email, password);
+            if (isSecondFactorAsked(answer)) return answer.second_factor;
+            signedIn(answer);
+            return null;
+          }}
+          completeSignIn={async (pending, step) => signedIn(await api.completeSignIn(pending, step))}
         />
       );
       break;
@@ -266,6 +279,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
             email={me.user.email}
             signOut={api.signOut}
             changePassword={api.changePassword}
+            secondFactor={api.secondFactor}
             onSignedOut={onSignedOut}
           />
           <LiveStatus />

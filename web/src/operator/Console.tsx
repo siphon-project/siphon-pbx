@@ -57,6 +57,7 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
             email={operator.email}
             signOut={api.operator.signOut}
             changePassword={api.operator.changePassword}
+            secondFactor={api.operator.secondFactor}
             onSignedOut={onSignedOut}
           />
           <span>siphon-pbx {release}</span>

@@ -10,6 +10,7 @@ pub mod operator;
 pub mod prompts;
 pub mod queues;
 pub mod schedules;
+pub mod second_factor;
 pub mod system;
 pub mod toggles;
 pub mod tokens;

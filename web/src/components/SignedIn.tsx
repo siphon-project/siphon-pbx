@@ -1,12 +1,15 @@
-// Who is signed in, and the ways to change the password or leave, at the foot of the sidebar. An
-// organisation's app and the operator console both show it, so both work the same in each.
+// Who is signed in, and the ways to change the password, set up two-step sign-in or leave, at the foot of
+// the sidebar. An organisation's app and the operator console both show it, so each works the same in
+// both.
 
 import { useState } from "react";
 import { createPortal } from "react-dom";
+import type { SecondFactorApi } from "../api/client";
 import { avatarTint, initials } from "../format";
 import { ChangePassword } from "./ChangePassword";
 import { Icon } from "./Icon";
 import { toastError } from "./Toasts";
+import { TwoStepSignIn } from "./TwoStepSignIn";
 
 /** Ends the session on the server, then signs the browser out whatever it answered: a session the
  *  server could not end is reported, never a reason to stay signed in here. */
@@ -24,16 +27,19 @@ export function SignedIn({
   email,
   signOut,
   changePassword,
+  secondFactor,
   onSignedOut,
 }: {
   name: string;
   email: string;
   signOut: () => Promise<unknown>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<unknown>;
+  secondFactor: SecondFactorApi;
   onSignedOut: () => void;
 }) {
   const [leaving, setLeaving] = useState(false);
   const [changing, setChanging] = useState(false);
+  const [twoStep, setTwoStep] = useState(false);
 
   return (
     <div className="signed-in">
@@ -62,6 +68,16 @@ export function SignedIn({
         <button
           className="ghost"
           type="button"
+          title="Two-step sign-in"
+          aria-label="Two-step sign-in"
+          disabled={leaving}
+          onClick={() => setTwoStep(true)}
+        >
+          <Icon name="shield" />
+        </button>
+        <button
+          className="ghost"
+          type="button"
           title="Sign out"
           aria-label="Sign out"
           disabled={leaving}
@@ -75,6 +91,7 @@ export function SignedIn({
       </span>
       {/* On the page itself, not in the sidebar's small monospaced type. */}
       {changing ? createPortal(<ChangePassword change={changePassword} onClose={() => setChanging(false)} />, document.body) : null}
+      {twoStep ? createPortal(<TwoStepSignIn secondFactor={secondFactor} onClose={() => setTwoStep(false)} />, document.body) : null}
     </div>
   );
 }

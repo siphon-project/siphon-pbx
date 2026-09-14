@@ -35,6 +35,37 @@ export interface OperatorMe {
   operator: Operator;
 }
 
+/** A right password for an account with two-step sign-in on: no session yet, only the pending sign-in a
+ *  code completes before it expires. */
+export interface PendingSignIn {
+  pending: string;
+  expires_at: string;
+}
+
+export interface SecondFactorAsked {
+  second_factor: PendingSignIn;
+}
+
+/** What completes a pending sign-in: a code from the authenticator app, or a recovery code. */
+export type SecondStep = { code: string } | { recovery_code: string };
+
+/** Whether an account's two-step sign-in is on, and how many of its recovery codes are unused. */
+export interface SecondFactorStatus {
+  enabled: boolean;
+  recovery_codes_left: number;
+}
+
+/** An authenticator app's secret just made, as text and as an otpauth link. Shown this once. */
+export interface Enrolment {
+  secret: string;
+  uri: string;
+}
+
+/** Recovery codes just made. Shown this once. */
+export interface RecoveryCodes {
+  recovery_codes: string[];
+}
+
 /** An invite neither accepted nor expired. Its link was shown once, when it was issued. */
 export interface OpenInvite {
   email: string;

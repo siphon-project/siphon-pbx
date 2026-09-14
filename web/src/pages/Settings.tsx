@@ -6,6 +6,7 @@ import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
+import { TwoStepSignIn } from "../components/TwoStepSignIn";
 import { avatarTint, initials } from "../format";
 import { timeZones } from "../timezones";
 
@@ -15,6 +16,7 @@ export function Settings({ me }: { me: Me }) {
   const [system, setSystem] = useState<OrganisationSystem | null>(null);
   const [busy, setBusy] = useState(false);
   const [changingPassword, setChangingPassword] = useState(false);
+  const [twoStep, setTwoStep] = useState(false);
 
   useEffect(() => {
     api.system().then(setSystem, toastError);
@@ -103,12 +105,17 @@ export function Settings({ me }: { me: Me }) {
                   <Icon name="key" />
                   Change password
                 </button>
+                <button className="btn" type="button" onClick={() => setTwoStep(true)}>
+                  <Icon name="shield" />
+                  Two-step sign-in
+                </button>
               </div>
             </div>
           </div>
         </div>
       </div>
       {changingPassword ? <ChangePassword change={api.changePassword} onClose={() => setChangingPassword(false)} /> : null}
+      {twoStep ? <TwoStepSignIn secondFactor={api.secondFactor} onClose={() => setTwoStep(false)} /> : null}
     </>
   );
 }

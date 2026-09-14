@@ -18,7 +18,7 @@ use siphon_pbx_core::{Error, TenantId, invites, is_uuid};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::routes::system::second_factor_asked;
+use crate::routes::second_factor;
 use crate::session::{
     ApiJson, CurrentOperator, end_cookie, operator_cookie, start_cookie, token, with_cookie,
 };
@@ -57,7 +57,11 @@ pub async fn setup(
 }
 
 /// The response signing an operator in: who they are, and their session's cookie.
-async fn signed_in(state: &AppState, token: &str, status: StatusCode) -> ApiResult<Response> {
+pub(crate) async fn signed_in(
+    state: &AppState,
+    token: &str,
+    status: StatusCode,
+) -> ApiResult<Response> {
     let operator = operators::session_operator(&state.database, token)
         .await?
         .ok_or_else(ApiError::unauthorized)?;
@@ -90,16 +94,21 @@ pub async fn sign_in(
         jiff::Timestamp::now(),
     )
     .await?;
-    state.metrics.sign_in(attempt.is_some());
-    match attempt.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "sign_in",
-            "the e-mail address or the password is not right",
-        )
-    })? {
-        SignedIn::Session(session) => signed_in(&state, &session.token, StatusCode::OK).await,
-        SignedIn::SecondFactor(pending) => Ok(second_factor_asked(pending)),
+    match attempt {
+        Some(SignedIn::Session(session)) => {
+            state.metrics.sign_in(true);
+            signed_in(&state, &session.token, StatusCode::OK).await
+        }
+        // Counted as a sign-in once its second step is done or refused.
+        Some(SignedIn::SecondFactor(pending)) => Ok(second_factor::asked(pending)),
+        None => {
+            state.metrics.sign_in(false);
+            Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "sign_in",
+                "the e-mail address or the password is not right",
+            ))
+        }
     }
 }
 

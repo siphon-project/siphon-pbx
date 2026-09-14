@@ -6,6 +6,7 @@ import type {
   CallSummary,
   CallView,
   CredentialState,
+  Enrolment,
   Extension,
   FlowRecord,
   FlowSummary,
@@ -26,10 +27,14 @@ import type {
   PublishOutcome,
   QueueRecord,
   QueueSettings,
+  RecoveryCodes,
   Schedule,
   ScheduleOutcome,
   ScheduleRecord,
   ScheduleStatus,
+  SecondFactorAsked,
+  SecondFactorStatus,
+  SecondStep,
   SimulateRequest,
   Simulation,
   Status,
@@ -43,13 +48,22 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly body: unknown;
+  /** How many seconds the answer's `Retry-After` says to wait before trying again, if it said. */
+  readonly retryAfterSeconds: number | null;
 
-  constructor(status: number, code: string, message: string, body: unknown) {
+  constructor(status: number, code: string, message: string, body: unknown, retryAfterSeconds: number | null = null) {
     super(message);
     this.status = status;
     this.code = code;
     this.body = body;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+/** `Retry-After` in whole seconds, as siphon-pbx sends it; null when it is missing or a date. */
+function retryAfterSeconds(response: Response): number | null {
+  const value = response.headers.get("Retry-After")?.trim();
+  return value && /^[0-9]+$/.test(value) ? Number(value) : null;
 }
 
 /** Whoever wants to know when a session ends (the app shows the sign-in page). */
@@ -103,6 +117,7 @@ async function request<T>(method: string, path: string, options: RequestOptions 
     detail?.code ?? "http",
     detail?.message ?? `the request failed (${response.status})`,
     parsed,
+    retryAfterSeconds(response),
   );
 }
 
@@ -111,6 +126,24 @@ const post = <T>(path: string, body?: unknown) => request<T>("POST", path, { bod
 const put = <T>(path: string, body?: unknown) => request<T>("PUT", path, { body });
 const remove = (path: string) => request<null>("DELETE", path);
 const segment = encodeURIComponent;
+
+/** Two-step sign-in for the account the session under `prefix` is signed in as. A wrong code or password
+ *  is a 403, so the page stays signed in. */
+function secondFactor(prefix: "/session" | "/operator/session") {
+  return {
+    status: () => get<SecondFactorStatus>(`${prefix}/second-factor`),
+    /** A new secret for the app, shown this once. */
+    enrol: () => post<Enrolment>(`${prefix}/second-factor/enrolment`),
+    /** Turns it on with a code from the app and ends the account's other sessions. */
+    confirm: (code: string) => post<RecoveryCodes>(`${prefix}/second-factor/enrolment/confirm`, { code }),
+    disable: (password: string) => request<null>("DELETE", `${prefix}/second-factor`, { body: { password } }),
+    /** New recovery codes; the old ones stop working. */
+    regenerate: (password: string) => post<RecoveryCodes>(`${prefix}/second-factor/recovery-codes`, { password }),
+  };
+}
+
+/** Two-step sign-in of an organisation's user or of an operator: the same calls under another path. */
+export type SecondFactorApi = ReturnType<typeof secondFactor>;
 
 /** Setting an organisation up with its invite; the administrator's address is the invite's. */
 export interface SetupRequest {
@@ -128,8 +161,12 @@ export const api = {
   invite: (invite: string) => post<InviteDetails>("/setup/invite", { invite }),
   setup: (body: SetupRequest) => post<Me>("/setup", body),
   me: () => get<Me>("/session"),
-  signIn: (email: string, password: string) => post<Me>("/session", { email, password }),
+  /** Who signed in, or for an account with two-step sign-in on, the pending sign-in `completeSignIn` finishes. */
+  signIn: (email: string, password: string) => post<Me | SecondFactorAsked>("/session", { email, password }),
+  /** A wrong code is a 403; one with the code `sign_in_again` means the password has to be given again. */
+  completeSignIn: (pending: string, step: SecondStep) => post<Me>("/session/second-factor", { pending, ...step }),
   signOut: () => remove("/session"),
+  secondFactor: secondFactor("/session"),
   /** Ends every other session of the account; this one goes on. A wrong current password is a 403. */
   changePassword: (currentPassword: string, newPassword: string) =>
     put<null>("/session/password", { current_password: currentPassword, new_password: newPassword }),
@@ -151,8 +188,11 @@ export const api = {
     setup: (code: string, operator: { name: string; email: string; password: string }) =>
       post<OperatorMe>("/operator/setup", { code, operator }),
     me: () => get<OperatorMe>("/operator/session"),
-    signIn: (email: string, password: string) => post<OperatorMe>("/operator/session", { email, password }),
+    signIn: (email: string, password: string) => post<OperatorMe | SecondFactorAsked>("/operator/session", { email, password }),
+    completeSignIn: (pending: string, step: SecondStep) =>
+      post<OperatorMe>("/operator/session/second-factor", { pending, ...step }),
     signOut: () => remove("/operator/session"),
+    secondFactor: secondFactor("/operator/session"),
     changePassword: (currentPassword: string, newPassword: string) =>
       put<null>("/operator/session/password", { current_password: currentPassword, new_password: newPassword }),
     organisations: {

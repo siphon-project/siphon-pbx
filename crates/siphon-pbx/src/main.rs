@@ -229,16 +229,22 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
     };
     // The master key likewise: a key file that is configured but unreadable or malformed stops the
     // process now, not when someone first stores a secret.
-    match config
+    let master_key = match config
         .master_key()
         .map_err(|error| format!("cannot load the master key: {error}"))?
     {
-        Some(key) => tracing::info!(key_id = %key.id(), "master key loaded"),
-        None => tracing::warn!(
-            "no master key is configured ({}), so trunk passwords and authenticator-app secrets cannot be stored",
-            environment::MASTER_KEY_FILE
-        ),
-    }
+        Some(key) => {
+            tracing::info!(key_id = %key.id(), "master key loaded");
+            Some(Arc::new(key))
+        }
+        None => {
+            tracing::warn!(
+                "no master key is configured ({}), so trunk passwords and authenticator-app secrets cannot be stored, and an account with two-step sign-in on cannot finish signing in",
+                environment::MASTER_KEY_FILE
+            );
+            None
+        }
+    };
 
     let database = Database::new(&config.database).map_err(|error| error.to_string())?;
     database
@@ -321,6 +327,7 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
             siphon_pbx_api::TOKEN_REQUESTS_PER_MINUTE,
             std::time::Duration::from_secs(60),
         )),
+        master_key,
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),

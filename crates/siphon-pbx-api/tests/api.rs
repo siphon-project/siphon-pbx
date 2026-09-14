@@ -20,7 +20,9 @@ use siphon_pbx_api::{
     router,
 };
 use siphon_pbx_core::hostnames::PublicAddress;
+use siphon_pbx_core::seal::MasterKey;
 use siphon_pbx_core::testing::TestDatabase;
+use siphon_pbx_core::totp;
 use tower::ServiceExt;
 
 const CODE: &str = "0123456789abcdef";
@@ -57,8 +59,19 @@ impl App {
         Self::serving(test, OPERATOR_URL, "pbx.test")
     }
 
-    /// A browser at `host` of a new server whose public URL is `public_url`.
+    /// A browser at `host` of a new server whose public URL is `public_url`, with a master key.
     fn serving(test: &TestDatabase, public_url: &str, host: &str) -> Self {
+        Self::serving_with(test, public_url, host, Some(master_key()))
+    }
+
+    /// A browser at `host` of a new server whose public URL is `public_url`, with `master_key` or
+    /// without one.
+    fn serving_with(
+        test: &TestDatabase,
+        public_url: &str,
+        host: &str,
+        master_key: Option<Arc<MasterKey>>,
+    ) -> Self {
         let state = AppState {
             database: test.database.clone(),
             setup: Arc::new(SetupGate::open(CODE.to_owned())),
@@ -74,6 +87,7 @@ impl App {
                 TOKEN_REQUESTS,
                 std::time::Duration::from_secs(60),
             )),
+            master_key,
         };
         Self {
             router: router(state.clone()),
@@ -168,6 +182,17 @@ impl App {
         let request = self.builder("DELETE", path).body(Body::empty()).unwrap();
         self.send(request).await
     }
+
+    /// A POST with no body.
+    async fn post(&mut self, path: &str) -> Reply {
+        let request = self.builder("POST", path).body(Body::empty()).unwrap();
+        self.send(request).await
+    }
+}
+
+/// The master key of the servers in these tests.
+fn master_key() -> Arc<MasterKey> {
+    Arc::new(MasterKey::new([0x5a; 32]))
 }
 
 #[tokio::test]
@@ -4056,5 +4081,754 @@ async fn an_operator_changes_their_own_password_and_their_other_sessions_are_sig
     assert_eq!(log.body[0]["subject"], "operator@example.com");
     assert_eq!(log.body[0]["actor_kind"], "operator");
     assert_eq!(log.body[0]["organisation"], Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
+/// A secret as an authenticator app reads it from base32 text: RFC 4648's alphabet, five bits a
+/// character.
+fn from_base32(text: &str) -> Vec<u8> {
+    let mut bits = 0u32;
+    let mut held = 0;
+    let mut bytes = Vec::new();
+    for character in text.trim_end_matches('=').bytes() {
+        let value = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+            .iter()
+            .position(|letter| *letter == character)
+            .expect("a base32 character");
+        bits = (bits << 5) | u32::try_from(value).unwrap();
+        held += 5;
+        if held >= 8 {
+            held -= 8;
+            bytes.push(u8::try_from((bits >> held) & 0xff).unwrap());
+        }
+    }
+    bytes
+}
+
+/// The code an authenticator app holding `secret` shows `seconds` from now. The API reads the clock, so
+/// these tests do too.
+fn code_in(secret: &[u8], seconds: i64) -> String {
+    let at = jiff::Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_secs(seconds))
+        .unwrap();
+    totp::code(secret, totp::step_at(at).unwrap())
+}
+
+/// Turn a second factor on through `prefix` (`/api/v1/session` or `/api/v1/operator/session`) as the
+/// browser `app` is signed in: the secret, the link and the recovery codes.
+async fn turn_on(app: &mut App, prefix: &str) -> (Vec<u8>, String, Vec<String>) {
+    let enrolment = app.post(&format!("{prefix}/second-factor/enrolment")).await;
+    assert_eq!(enrolment.status, StatusCode::OK, "{}", enrolment.body);
+    assert_eq!(enrolment.cache_control.as_deref(), Some("no-store"));
+    let secret = from_base32(enrolment.body["secret"].as_str().expect("secret"));
+    let uri = enrolment.body["uri"].as_str().expect("uri").to_owned();
+    let confirmed = app
+        .json(
+            "POST",
+            &format!("{prefix}/second-factor/enrolment/confirm"),
+            json!({ "code": code_in(&secret, 0) }),
+        )
+        .await;
+    assert_eq!(confirmed.status, StatusCode::OK, "{}", confirmed.body);
+    assert_eq!(confirmed.cache_control.as_deref(), Some("no-store"));
+    let codes: Vec<String> = confirmed.body["recovery_codes"]
+        .as_array()
+        .expect("recovery codes")
+        .iter()
+        .map(|code| code.as_str().expect("a code").to_owned())
+        .collect();
+    assert_eq!(codes.len(), 10);
+    (secret, uri, codes)
+}
+
+/// The pending sign-in's token a right password answers with, checking the answer starts no session
+/// and is not cached.
+fn pending_from(asked: &Reply) -> String {
+    assert_eq!(asked.status, StatusCode::OK, "{}", asked.body);
+    assert_eq!(asked.set_cookie, None, "no session before the second step");
+    assert_eq!(asked.cache_control.as_deref(), Some("no-store"));
+    assert!(
+        asked.body["second_factor"]["expires_at"].is_string(),
+        "{}",
+        asked.body
+    );
+    assert!(asked.body.get("user").is_none() && asked.body.get("operator").is_none());
+    let pending = asked.body["second_factor"]["pending"]
+        .as_str()
+        .expect("a pending sign-in")
+        .to_owned();
+    assert_eq!(pending.len(), 64);
+    pending
+}
+
+/// The error code of a refused request.
+fn error_code(reply: &Reply) -> &str {
+    reply.body["error"]["code"].as_str().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_user_signs_in_in_two_steps_once_a_second_factor_is_on() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let credentials = json!({ "email": "admin@example.com", "password": PASSWORD });
+
+    // Without a second factor, signing in answers as it always has.
+    let mut laptop = operator.at("office.test");
+    let plain = laptop
+        .json("POST", "/api/v1/session", credentials.clone())
+        .await;
+    assert_eq!(plain.status, StatusCode::OK, "{}", plain.body);
+    assert!(plain.set_cookie.is_some());
+    assert_eq!(plain.body["user"]["email"], "admin@example.com");
+    assert!(plain.body.get("second_factor").is_none());
+    assert_eq!(
+        office.get("/api/v1/session/second-factor").await.body,
+        json!({ "enabled": false, "recovery_codes_left": 0 })
+    );
+
+    // A wrong code does not turn it on and answers 403, so the page stays signed in.
+    let enrolment = office.post("/api/v1/session/second-factor/enrolment").await;
+    assert_eq!(enrolment.status, StatusCode::OK, "{}", enrolment.body);
+    assert_eq!(enrolment.cache_control.as_deref(), Some("no-store"));
+    let abandoned = from_base32(enrolment.body["secret"].as_str().expect("secret"));
+    let wrong = office
+        .json(
+            "POST",
+            "/api/v1/session/second-factor/enrolment/confirm",
+            json!({ "code": code_in(&abandoned, 600) }),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{}", wrong.body);
+    assert_eq!(error_code(&wrong), "second_factor");
+    let (secret, uri, codes) = turn_on(&mut office, "/api/v1/session").await;
+    assert!(
+        uri.starts_with("otpauth://totp/Example%20Office:admin%40example.com?secret="),
+        "{uri}"
+    );
+    // The browser that turned it on stays signed in; the account's other session is signed out.
+    assert_eq!(
+        office.get("/api/v1/extensions").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        laptop.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        office.get("/api/v1/session/second-factor").await.body,
+        json!({ "enabled": true, "recovery_codes_left": 10 })
+    );
+    assert_eq!(
+        office
+            .post("/api/v1/session/second-factor/enrolment")
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+
+    // A right password now starts no session: no cookie until the second step.
+    let mut phone = operator.at("office.test");
+    let pending = pending_from(
+        &phone
+            .json("POST", "/api/v1/session", credentials.clone())
+            .await,
+    );
+    assert_eq!(
+        phone.get("/api/v1/session").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // A wrong code, and the code that turned it on, are 403 and set no cookie.
+    for wrong in [code_in(&secret, 600), code_in(&secret, 0)] {
+        let refused = phone
+            .json(
+                "POST",
+                "/api/v1/session/second-factor",
+                json!({ "pending": pending, "code": wrong }),
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        assert_eq!(error_code(&refused), "second_factor");
+        assert_eq!(refused.set_cookie, None);
+    }
+    // One kind of code at a time.
+    for body in [
+        json!({ "pending": pending }),
+        json!({ "pending": pending, "code": code_in(&secret, 30), "recovery_code": codes[0] }),
+    ] {
+        assert_eq!(
+            phone
+                .json("POST", "/api/v1/session/second-factor", body)
+                .await
+                .status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    // Another organisation's hostname does not know this pending sign-in, and the operator address has
+    // no such route.
+    let elsewhere = other
+        .json(
+            "POST",
+            "/api/v1/session/second-factor",
+            json!({ "pending": pending, "code": code_in(&secret, 30) }),
+        )
+        .await;
+    assert_eq!(
+        elsewhere.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        elsewhere.body
+    );
+    assert_eq!(error_code(&elsewhere), "sign_in_again");
+    assert_eq!(
+        operator
+            .json(
+                "POST",
+                "/api/v1/session/second-factor",
+                json!({ "pending": pending, "code": code_in(&secret, 30) }),
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // The next step's code signs in, answered like a sign-in.
+    let signed_in = phone
+        .json(
+            "POST",
+            "/api/v1/session/second-factor",
+            json!({ "pending": pending, "code": code_in(&secret, 30) }),
+        )
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    assert!(
+        signed_in
+            .set_cookie
+            .as_deref()
+            .is_some_and(|cookie| cookie.starts_with("siphon_pbx_session="))
+    );
+    assert_eq!(signed_in.body["user"]["email"], "admin@example.com");
+    assert_eq!(signed_in.body["organisation"]["name"], "Example Office");
+    assert_eq!(phone.get("/api/v1/extensions").await.status, StatusCode::OK);
+
+    // A recovery code works once.
+    let mut tablet = operator.at("office.test");
+    let pending = pending_from(
+        &tablet
+            .json("POST", "/api/v1/session", credentials.clone())
+            .await,
+    );
+    let recovered = tablet
+        .json(
+            "POST",
+            "/api/v1/session/second-factor",
+            json!({ "pending": pending, "recovery_code": codes[0] }),
+        )
+        .await;
+    assert_eq!(recovered.status, StatusCode::OK, "{}", recovered.body);
+    assert!(recovered.set_cookie.is_some());
+    let mut again = operator.at("office.test");
+    let pending = pending_from(
+        &again
+            .json("POST", "/api/v1/session", credentials.clone())
+            .await,
+    );
+    let second_step = json!({ "pending": pending, "recovery_code": codes[0] });
+    let reused = again
+        .json("POST", "/api/v1/session/second-factor", second_step.clone())
+        .await;
+    assert_eq!(reused.status, StatusCode::FORBIDDEN, "{}", reused.body);
+    assert_eq!(error_code(&reused), "second_factor");
+
+    // Five wrong codes end the pending sign-in: the fifth, and any code after it, says to sign in again.
+    for attempt in 2..=4 {
+        let refused = again
+            .json("POST", "/api/v1/session/second-factor", second_step.clone())
+            .await;
+        assert_eq!(error_code(&refused), "second_factor", "attempt {attempt}");
+    }
+    let ended = again
+        .json("POST", "/api/v1/session/second-factor", second_step)
+        .await;
+    assert_eq!(ended.status, StatusCode::FORBIDDEN, "{}", ended.body);
+    assert_eq!(error_code(&ended), "sign_in_again");
+    let late = again
+        .json(
+            "POST",
+            "/api/v1/session/second-factor",
+            json!({ "pending": pending, "recovery_code": codes[1] }),
+        )
+        .await;
+    assert_eq!(error_code(&late), "sign_in_again");
+    assert_eq!(late.set_cookie, None);
+    assert_eq!(
+        office.get("/api/v1/session/second-factor").await.body["recovery_codes_left"],
+        9
+    );
+
+    // New recovery codes and turning it off take the password; a wrong one is 403.
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/session/second-factor/recovery-codes",
+            json!({ "password": "not the password" }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "password");
+    let renewed = office
+        .json(
+            "POST",
+            "/api/v1/session/second-factor/recovery-codes",
+            json!({ "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
+    assert_eq!(renewed.cache_control.as_deref(), Some("no-store"));
+    let renewed: Vec<String> = renewed.body["recovery_codes"]
+        .as_array()
+        .expect("recovery codes")
+        .iter()
+        .map(|code| code.as_str().expect("a code").to_owned())
+        .collect();
+    assert_eq!(renewed.len(), 10);
+    let refused = office
+        .json(
+            "DELETE",
+            "/api/v1/session/second-factor",
+            json!({ "password": "not the password" }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "password");
+    let off = office
+        .json(
+            "DELETE",
+            "/api/v1/session/second-factor",
+            json!({ "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(off.status, StatusCode::NO_CONTENT, "{}", off.body);
+    assert_eq!(
+        office.get("/api/v1/session/second-factor").await.body,
+        json!({ "enabled": false, "recovery_codes_left": 0 })
+    );
+    let plain = operator
+        .at("office.test")
+        .json("POST", "/api/v1/session", credentials)
+        .await;
+    assert_eq!(plain.status, StatusCode::OK, "{}", plain.body);
+    assert!(plain.set_cookie.is_some());
+
+    // What happened is in the organisation's log, and no secret or code is anywhere in the log.
+    let log = office.get("/api/v1/audit?limit=4").await;
+    let actions: Vec<&str> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["action"].as_str().expect("action"))
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            "second_factor.disabled",
+            "recovery_codes.regenerated",
+            "recovery_code.used",
+            "second_factor.enabled",
+        ]
+    );
+    let everything = operator
+        .get("/api/v1/operator/audit")
+        .await
+        .body
+        .to_string();
+    assert!(!everything.contains(&totp::base32(&secret)));
+    for code in codes.iter().chain(&renewed) {
+        assert!(
+            !everything.contains(code.as_str()) && !everything.contains(&code.replace('-', ""))
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_signs_in_in_two_steps_once_a_second_factor_is_on() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let credentials = json!({ "email": "operator@example.com", "password": PASSWORD });
+    assert_eq!(
+        operator
+            .get("/api/v1/operator/session/second-factor")
+            .await
+            .body,
+        json!({ "enabled": false, "recovery_codes_left": 0 })
+    );
+    // Each site has its own routes: an operator's are not on an organisation's hostname, nor the other
+    // way round.
+    assert_eq!(
+        office
+            .post("/api/v1/operator/session/second-factor/enrolment")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator
+            .post("/api/v1/session/second-factor/enrolment")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    let (secret, uri, codes) = turn_on(&mut operator, "/api/v1/operator/session").await;
+    assert!(
+        uri.starts_with("otpauth://totp/siphon-pbx:operator%40example.com?secret="),
+        "{uri}"
+    );
+    let mut laptop = operator.at("pbx.test");
+    let pending = pending_from(
+        &laptop
+            .json("POST", "/api/v1/operator/session", credentials.clone())
+            .await,
+    );
+    assert_eq!(
+        laptop.get("/api/v1/operator/organisations").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // An operator's pending sign-in is not an organisation's.
+    let elsewhere = office
+        .json(
+            "POST",
+            "/api/v1/session/second-factor",
+            json!({ "pending": pending, "code": code_in(&secret, 30) }),
+        )
+        .await;
+    assert_eq!(error_code(&elsewhere), "sign_in_again");
+    let wrong = laptop
+        .json(
+            "POST",
+            "/api/v1/operator/session/second-factor",
+            json!({ "pending": pending, "code": code_in(&secret, 600) }),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{}", wrong.body);
+    assert_eq!(error_code(&wrong), "second_factor");
+    let signed_in = laptop
+        .json(
+            "POST",
+            "/api/v1/operator/session/second-factor",
+            json!({ "pending": pending, "code": code_in(&secret, 30) }),
+        )
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    assert!(
+        signed_in
+            .set_cookie
+            .as_deref()
+            .is_some_and(|cookie| cookie.starts_with("siphon_pbx_operator="))
+    );
+    assert_eq!(signed_in.body["operator"]["email"], "operator@example.com");
+    assert_eq!(
+        laptop.get("/api/v1/operator/organisations").await.status,
+        StatusCode::OK
+    );
+
+    let mut tablet = operator.at("pbx.test");
+    let pending = pending_from(
+        &tablet
+            .json("POST", "/api/v1/operator/session", credentials.clone())
+            .await,
+    );
+    let recovered = tablet
+        .json(
+            "POST",
+            "/api/v1/operator/session/second-factor",
+            json!({ "pending": pending, "recovery_code": codes[0] }),
+        )
+        .await;
+    assert_eq!(recovered.status, StatusCode::OK, "{}", recovered.body);
+    assert_eq!(
+        operator
+            .get("/api/v1/operator/session/second-factor")
+            .await
+            .body,
+        json!({ "enabled": true, "recovery_codes_left": 9 })
+    );
+
+    let refused = operator
+        .json(
+            "POST",
+            "/api/v1/operator/session/second-factor/recovery-codes",
+            json!({ "password": "not the password" }),
+        )
+        .await;
+    assert_eq!(error_code(&refused), "password");
+    let renewed = operator
+        .json(
+            "POST",
+            "/api/v1/operator/session/second-factor/recovery-codes",
+            json!({ "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
+    assert_eq!(renewed.cache_control.as_deref(), Some("no-store"));
+    let refused = operator
+        .json(
+            "DELETE",
+            "/api/v1/operator/session/second-factor",
+            json!({ "password": "not the password" }),
+        )
+        .await;
+    assert_eq!(error_code(&refused), "password");
+    assert_eq!(
+        operator
+            .json(
+                "DELETE",
+                "/api/v1/operator/session/second-factor",
+                json!({ "password": PASSWORD }),
+            )
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    let plain = operator
+        .at("pbx.test")
+        .json("POST", "/api/v1/operator/session", credentials)
+        .await;
+    assert_eq!(plain.status, StatusCode::OK, "{}", plain.body);
+    assert!(plain.set_cookie.is_some());
+    // The organisation's administrator, whose password is the same text, never had a second step.
+    let administrator = operator
+        .at("office.test")
+        .json(
+            "POST",
+            "/api/v1/session",
+            json!({ "email": "admin@example.com", "password": PASSWORD }),
+        )
+        .await;
+    assert!(administrator.set_cookie.is_some(), "{}", administrator.body);
+
+    let log = operator.get("/api/v1/operator/audit?limit=4").await;
+    let entries: Vec<(&str, &Value)> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| {
+            (
+                entry["action"].as_str().expect("action"),
+                &entry["organisation"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            ("second_factor.disabled", &Value::Null),
+            ("recovery_codes.regenerated", &Value::Null),
+            ("recovery_code.used", &Value::Null),
+            ("second_factor.enabled", &Value::Null),
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn without_a_master_key_nothing_is_enrolled_and_a_second_step_says_the_key_is_missing() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, mut office) = onboard(&test).await;
+    // Another server on the same database, started without the master key.
+    let keyless = App::serving_with(&test, OPERATOR_URL, "office.test", None);
+    let mut keyless_office = keyless.at("office.test");
+    keyless_office.cookie = office.cookie.clone();
+    let mut keyless_operator = keyless.at("pbx.test");
+    keyless_operator.cookie = operator.cookie.clone();
+
+    for (app, path) in [
+        (
+            &mut keyless_office,
+            "/api/v1/session/second-factor/enrolment",
+        ),
+        (
+            &mut keyless_operator,
+            "/api/v1/operator/session/second-factor/enrolment",
+        ),
+    ] {
+        let refused = app.post(path).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "master_key");
+        assert!(
+            refused.body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("the master key is missing")),
+            "{}",
+            refused.body
+        );
+    }
+    assert_eq!(
+        office.get("/api/v1/session/second-factor").await.body["enabled"],
+        false
+    );
+
+    // Turned on where the key is, the account signs in no further than its password where it is not.
+    let (secret, _, codes) = turn_on(&mut office, "/api/v1/session").await;
+    let mut browser = keyless.at("office.test");
+    let pending = pending_from(
+        &browser
+            .json(
+                "POST",
+                "/api/v1/session",
+                json!({ "email": "admin@example.com", "password": PASSWORD }),
+            )
+            .await,
+    );
+    for second_step in [
+        json!({ "pending": pending, "code": code_in(&secret, 30) }),
+        json!({ "pending": pending, "recovery_code": codes[0] }),
+    ] {
+        let refused = browser
+            .json("POST", "/api/v1/session/second-factor", second_step)
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "master_key");
+        assert_eq!(refused.set_cookie, None);
+    }
+    // Nothing was counted against it: the same pending sign-in completes where the key is.
+    let completed = operator
+        .at("office.test")
+        .json(
+            "POST",
+            "/api/v1/session/second-factor",
+            json!({ "pending": pending, "code": code_in(&secret, 30) }),
+        )
+        .await;
+    assert_eq!(completed.status, StatusCode::OK, "{}", completed.body);
+    assert!(completed.set_cookie.is_some());
+    test.finish().await.expect("cleanup");
+}
+
+/// The seconds a reply's `Retry-After` says to wait.
+fn retry_after(reply: &Reply) -> u64 {
+    reply
+        .headers
+        .get(header::RETRY_AFTER)
+        .expect("a Retry-After header")
+        .to_str()
+        .expect("ascii")
+        .parse()
+        .expect("whole seconds")
+}
+
+#[tokio::test]
+async fn ten_wrong_codes_in_a_row_answer_429_with_when_to_try_again_and_sign_nobody_out() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+
+    for (app, prefix, email, audit) in [
+        (
+            &mut office,
+            "/api/v1/session",
+            "admin@example.com",
+            "/api/v1/audit?limit=1",
+        ),
+        (
+            &mut operator,
+            "/api/v1/operator/session",
+            "operator@example.com",
+            "/api/v1/operator/audit?limit=1",
+        ),
+    ] {
+        let (secret, _, codes) = turn_on(app, prefix).await;
+        let credentials = json!({ "email": email, "password": PASSWORD });
+        let second_step = format!("{prefix}/second-factor");
+        let mut browser = app.at(&app.host);
+
+        // Ten wrong codes over two pending sign-ins: nine answer 403, the tenth 429.
+        let mut answers = Vec::new();
+        let mut last = None;
+        for _ in 0..2 {
+            let pending = pending_from(&browser.json("POST", prefix, credentials.clone()).await);
+            for _ in 0..5 {
+                let reply = browser
+                    .json(
+                        "POST",
+                        &second_step,
+                        json!({ "pending": pending, "recovery_code": "0000-0000-0000-0000" }),
+                    )
+                    .await;
+                answers.push((reply.status.as_u16(), error_code(&reply).to_owned()));
+                last = Some(reply);
+            }
+        }
+        let expected: Vec<(u16, String)> = [
+            (403, "second_factor"),
+            (403, "second_factor"),
+            (403, "second_factor"),
+            (403, "second_factor"),
+            (403, "sign_in_again"),
+            (403, "second_factor"),
+            (403, "second_factor"),
+            (403, "second_factor"),
+            (403, "second_factor"),
+            (429, "second_factor_locked"),
+        ]
+        .into_iter()
+        .map(|(status, code)| (status, code.to_owned()))
+        .collect();
+        assert_eq!(answers, expected, "{prefix}");
+        let locked = last.expect("an answer");
+        assert_eq!(locked.set_cookie, None);
+        let seconds = retry_after(&locked);
+        assert!((840..=900).contains(&seconds), "Retry-After: {seconds}");
+        assert!(
+            locked.body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("try again in 15 minutes")),
+            "{}",
+            locked.body
+        );
+
+        // While it is locked, the app's right code and an unused recovery code are refused the same way.
+        for right in [
+            json!({ "code": code_in(&secret, 30) }),
+            json!({ "recovery_code": codes[0] }),
+        ] {
+            let pending = pending_from(&browser.json("POST", prefix, credentials.clone()).await);
+            let mut body = right;
+            body["pending"] = json!(pending);
+            let refused = browser.json("POST", &second_step, body).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "{}",
+                refused.body
+            );
+            assert_eq!(error_code(&refused), "second_factor_locked");
+            assert!(retry_after(&refused) <= 900);
+            assert_eq!(refused.set_cookie, None);
+        }
+
+        // The browser that turned it on is still signed in, and the lock is in the log.
+        let status = app.get(&second_step).await;
+        assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+        assert_eq!(status.body["recovery_codes_left"], 10);
+        let log = app.get(audit).await;
+        assert_eq!(
+            log.body[0]["action"], "second_factor.locked",
+            "{}",
+            log.body
+        );
+        assert_eq!(log.body[0]["subject"], email);
+    }
     test.finish().await.expect("cleanup");
 }

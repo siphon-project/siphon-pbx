@@ -816,7 +816,8 @@ button.chip:hover {
   gap: 4px;
 }
 
-/* Who is signed in, and the ways to change the password or leave, at the foot of every sidebar. */
+/* Who is signed in, and the ways to change the password, set up two-step sign-in or leave, at the foot of
+   every sidebar. */
 .signed-in {
   display: flex;
   align-items: center;
@@ -849,8 +850,8 @@ button.chip:hover {
   font-size: 11.5px;
 }
 
-/* Two buttons beside the name in a 232px sidebar: a little smaller than elsewhere, so the name and
-   address keep room. */
+/* Three buttons beside the name in a 232px sidebar: smaller than elsewhere, so the name and address
+   keep room. */
 .signed-in .actions {
   flex: none;
   display: flex;
@@ -858,8 +859,27 @@ button.chip:hover {
 }
 
 .signed-in .ghost {
-  width: 28px;
+  width: 26px;
   height: 28px;
+}
+
+/* Two-step sign-in: the secret key to type into an app, and the recovery codes shown once. */
+.secret-key {
+  letter-spacing: 0.04em;
+}
+
+.recovery-codes {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px 18px;
+  margin: 0;
+  padding: 12px 16px;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-size: 13px;
+  user-select: all;
 }
 
 .content {
