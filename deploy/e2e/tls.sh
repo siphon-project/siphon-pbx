@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# HTTPS in front of siphon-pbx end to end: docker-compose.tls.yml on top of the telephony stack, the
+# shape a machine on a public address runs, with nothing mocked. Caddy issues from its own certificate
+# authority rather than Let's Encrypt, through the same on-demand gate siphon-pbx answers.
+#
+# Creates the first operator at https://pbx.test and an organisation on office.test through the API,
+# then asserts:
+#
+#   the setup and invite links are https, and both session cookies are Secure __Host- cookies
+#   pbx.test and office.test are served with certificates Caddy issued on their first visit
+#   a name siphon-pbx does not serve fails the TLS handshake, and no certificate is issued for it
+#   plain HTTP is redirected to HTTPS
+#
+# A certificate from Let's Encrypt itself needs a name the internet resolves to the machine, so that is
+# checked where siphon-pbx is deployed, not here.
+#
+# Needs Docker with Compose 2.24 or newer, curl and jq. Everything the stack publishes goes to free
+# ports on loopback. KEEP=1 leaves the stack running afterwards.
+
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+deploy="$(dirname "$here")"
+project=siphon-pbx-tls-e2e
+
+export SIPHON_PBX_SIP_ADDRESS=127.0.0.1
+# "127.0.0.1:" as the port publishes on a free loopback port Docker picks (see telephony.sh).
+export SIPHON_PBX_PORT=127.0.0.1:
+export SIPHON_PBX_SIP_PORT=127.0.0.1:
+export SIPHON_PBX_HEP_PORT=127.0.0.1:
+export PROMETHEUS_PORT=127.0.0.1:
+export SIPHON_PBX_HTTP_PORT=127.0.0.1:
+export SIPHON_PBX_HTTPS_PORT=127.0.0.1:
+export SIPHON_PBX_PUBLIC_URL=https://pbx.test
+export SIPHON_PBX_CERTIFICATE_ISSUER=internal
+https_port=""
+http_port=""
+
+work="$(mktemp -d)"
+root="$work/root.crt"
+operator_cookies="$work/operator-cookies"
+office_cookies="$work/office-cookies"
+
+compose() {
+  docker compose --project-name "$project" -f "$deploy/docker-compose.yml" \
+    -f "$deploy/docker-compose.telephony.yml" -f "$deploy/docker-compose.tls.yml" "$@"
+}
+
+step() { printf '== %s\n' "$*"; }
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+finish() {
+  local status=$?
+  if [ "$status" -ne 0 ]; then
+    compose logs --no-color >"$work/stack.log" 2>&1 || true
+    printf 'logs of the stack are in %s\n' "$work" >&2
+  fi
+  if [ "${KEEP:-0}" != 1 ]; then
+    compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+  fi
+  if [ "$status" -eq 0 ]; then
+    rm -rf "$work"
+  fi
+  exit "$status"
+}
+trap finish EXIT
+
+# request <host> <cookie jar> <method> <path> [json body]: over HTTPS, trusting Caddy's root alone.
+request() {
+  local host="$1" jar="$2" method="$3" path="$4" body="${5:-}"
+  local arguments=(--silent --show-error --fail-with-body --cacert "$root" --cookie "$jar"
+    --cookie-jar "$jar" --resolve "$host:$https_port:127.0.0.1" --request "$method"
+    --header "x-requested-with: siphon-pbx")
+  if [ -n "$body" ]; then
+    arguments+=(--header "content-type: application/json" --data "$body")
+  fi
+  curl "${arguments[@]}" "https://$host:$https_port/api/v1$path"
+}
+
+# api_call <method> <path> [json body]: as the organisation's administrator, on its hostname.
+api_call() { request office.test "$office_cookies" "$@"; }
+
+# operator_call <method> <path> [json body]: as the operator, at the operator address.
+operator_call() { request pbx.test "$operator_cookies" "$@"; }
+
+# handshake <host>: curl's exit status for an HTTPS request to the host, trusting Caddy's root alone.
+handshake() {
+  local status=0
+  curl --silent --output /dev/null --cacert "$root" --resolve "$1:$https_port:127.0.0.1" \
+    "https://$1:$https_port/api/v1/status" || status=$?
+  printf '%s' "$status"
+}
+
+# certificate_names: the names Caddy holds a certificate for, one per line.
+certificate_names() {
+  compose exec -T caddy find /data/caddy/certificates -name '*.crt' -exec basename {} .crt ';' \
+    2>/dev/null || true
+}
+
+# secure_cookie <cookie jar> <name>: whether the jar holds the named cookie, marked Secure.
+secure_cookie() {
+  awk -F '\t' -v name="$2" '$6 == name && $4 == "TRUE" { found = 1 } END { exit !found }' "$1"
+}
+
+step "starting the telephony stack behind the TLS proxy"
+compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+compose up --detach --build --quiet-pull
+compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
+published="$(compose port caddy 443)"
+https_port="${published##*:}"
+published="$(compose port caddy 80)"
+http_port="${published##*:}"
+
+step "trusting the certificate authority Caddy issues from"
+for _ in $(seq 60); do
+  if compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$root" 2>/dev/null &&
+    [ -s "$root" ]; then
+    break
+  fi
+  sleep 1
+done
+[ -s "$root" ] || fail "Caddy has no certificate authority to issue from"
+
+step "setting siphon-pbx up over HTTPS: the first operator, then an organisation on office.test by invite"
+code=""
+for _ in $(seq 60); do
+  code="$(compose logs --no-color siphon-pbx |
+    grep -o 'https://pbx.test/setup?code=[0-9a-f]\{16\}' | tail -n 1 | cut -d= -f2)" || true
+  if [ -n "$code" ]; then
+    break
+  fi
+  sleep 1
+done
+[ -n "$code" ] || fail "siphon-pbx printed no setup link at https://pbx.test"
+operator_call POST /operator/setup "$(jq -cn --arg code "$code" '{code: $code, operator:
+  {name: "Robin Hale", email: "operator@example.com", password: "correct horse battery staple"}}')" >/dev/null
+organisation="$(operator_call POST /operator/organisations \
+  '{"name": "Example Office", "time_zone": "Europe/Amsterdam"}' | jq -r .id)"
+operator_call POST "/operator/organisations/$organisation/hostnames" '{"hostname": "office.test"}' >/dev/null
+link="$(operator_call POST "/operator/organisations/$organisation/invite" \
+  '{"email": "admin@example.com"}' | jq -r .link)"
+case "$link" in
+  "https://office.test/setup?invite="*) ;;
+  *) fail "the invite link is $link" ;;
+esac
+api_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invite, setup: {
+  organisation: {name: "Example Office", time_zone: "Europe/Amsterdam"},
+  administrator: {name: "Alex Morgan", password: "correct horse battery staple"},
+  extensions: {first: "201", count: 3, names: ["Alex Morgan", "Sam Carter", "Reception"]}}}')" >/dev/null
+secure_cookie "$operator_cookies" __Host-siphon_pbx_operator ||
+  fail "the operator's session cookie is not a Secure __Host- cookie"
+secure_cookie "$office_cookies" __Host-siphon_pbx_session ||
+  fail "the administrator's session cookie is not a Secure __Host- cookie"
+
+step "both names are served with the certificates Caddy issued on their first visit"
+api_call GET /organisation | jq -e '.name == "Example Office"' >/dev/null ||
+  fail "office.test did not serve its organisation over HTTPS"
+names="$(certificate_names)"
+for name in pbx.test office.test; do
+  grep -qxF "$name" <<<"$names" || fail "Caddy holds no certificate for $name, only: $names"
+done
+
+step "a name siphon-pbx does not serve fails the handshake and gets no certificate"
+status="$(handshake unknown.test)"
+[ "$status" = 35 ] || fail "HTTPS to unknown.test ended with curl status $status, not a failed handshake (35)"
+if grep -qxF unknown.test <<<"$(certificate_names)"; then
+  fail "Caddy issued a certificate for unknown.test"
+fi
+
+step "plain HTTP is redirected to HTTPS"
+redirect="$(curl --silent --output /dev/null --write-out '%{http_code} %{redirect_url}' \
+  --resolve "office.test:$http_port:127.0.0.1" "http://office.test:$http_port/")"
+case "$redirect" in
+  "308 https://office.test/") ;;
+  *) fail "plain HTTP to office.test answered: $redirect" ;;
+esac
+
+step "passed"

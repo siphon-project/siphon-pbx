@@ -1,0 +1,42 @@
+# HTTPS in front of siphon-pbx: Caddy on ports 80 and 443, proxying to siphon-pbx, with a certificate
+# issued on first visit for the operator address and for each organisation's hostnames, and for no
+# other name (caddy/Caddyfile says how). It goes on top of the plain stack or the telephony stack:
+#
+#   export SIPHON_PBX_PUBLIC_URL=https://pbx.example.com   # the operator address
+#   export SIPHON_PBX_PORT=127.0.0.1:8080                  # plain HTTP on loopback only
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+#
+# Point every name at this machine before opening it, and keep ports 80 and 443 open to everyone: Let's
+# Encrypt checks a name from several networks it does not announce, over either port. Publish siphon-pbx's
+# own port on loopback only, as above, or a password typed at that plain HTTP port crosses the network
+# in the clear. SIPHON_PBX_CERTIFICATE_ISSUER=internal issues from Caddy's own authority instead, for a
+# closed network and for deploy/e2e/tls.sh.
+
+services:
+  caddy:
+    image: caddy:2.11.4@sha256:13ba145cba2f3e28fa801994876e4c086d1b95d5aa2a520a734765ffb6b12017
+    environment:
+      SIPHON_PBX_CERTIFICATE_ISSUER: ${SIPHON_PBX_CERTIFICATE_ISSUER:-acme}
+    ports:
+      - "${SIPHON_PBX_HTTP_PORT:-80}:80"
+      - "${SIPHON_PBX_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates, their keys and the ACME account. Kept across restarts: issuing again on every
+      # start would soon run into Let's Encrypt's rate limits.
+      - caddy-data:/data
+      - caddy-config:/config
+    # Binding ports 80 and 443 is the one privilege it needs.
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    depends_on:
+      - siphon-pbx
+    restart: unless-stopped
+
+  siphon-pbx:
+    environment:
+      SIPHON_PBX_PUBLIC_URL: ${SIPHON_PBX_PUBLIC_URL:?set SIPHON_PBX_PUBLIC_URL to https:// and the operator address, such as https://pbx.example.com}
+
+volumes:
+  caddy-data:
+  caddy-config:

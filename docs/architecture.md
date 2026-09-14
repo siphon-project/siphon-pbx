@@ -243,6 +243,11 @@ and its own hostnames.
   of an organisation's **hostnames**, where its people work; or neither, which is told nothing but that.
   The host is looked up on every request, so a hostname given or taken away counts at once on every
   instance. A reverse proxy must pass the Host header through.
+- **Certificates.** The TLS overlay's Caddy issues a certificate on demand, on a name's first visit,
+  and asks siphon-pbx before each issuance, on the internal listener next to `/metrics`
+  (`/tls/allowed`). Only the operator address and a hostname some organisation has are allowed, looked
+  up live like the site, so a hostname given in the console is served over HTTPS without touching the
+  proxy, and a name pointed at the machine by anyone else gets no certificate.
 - **Accounts and sessions.** Operators and an organisation's users are separate accounts, with separate
   sessions and cookies. An e-mail address is one account within an organisation and can have another
   in a second one. A user's session is found only on its own organisation's hostnames, an operator's

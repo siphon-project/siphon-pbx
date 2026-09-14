@@ -11,6 +11,7 @@
 //! where its users work. A route belongs to one kind of site and is not found on the other, and a
 //! host that is neither is answered only with its status.
 
+mod certificates;
 mod error;
 mod metrics;
 mod routes;

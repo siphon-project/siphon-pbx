@@ -80,6 +80,27 @@ Configuration is a small YAML file, or environment variables on top of it: `SIPH
 `SIPHON_PBX_CONTROL_APP` and `SIPHON_PBX_CONTROL_TOKEN_FILE`. Everything about the PBX itself lives in
 the database and is edited in the UI.
 
+### HTTPS
+
+`deploy/docker-compose.tls.yml` puts Caddy in front of siphon-pbx, on ports 80 and 443:
+
+```sh
+cd deploy
+export SIPHON_PBX_PUBLIC_URL=https://pbx.example.com   # the operator address
+export SIPHON_PBX_PORT=127.0.0.1:8080                  # plain HTTP on loopback only
+docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+```
+
+Point each name at the machine, keep ports 80 and 443 open to everyone, and a name gets its certificate
+from Let's Encrypt the first time a browser opens it. Only the operator address and the hostnames
+organisations have get one: Caddy asks siphon-pbx before every issuance, so a hostname added in the
+console needs nothing else, and a name someone else points at the machine gets nothing. Keep
+siphon-pbx's own port on loopback as above, so no password is ever typed over plain HTTP. On a closed
+network, `SIPHON_PBX_CERTIFICATE_ISSUER=internal` issues from Caddy's own authority instead; its root is
+`caddy/pki/authorities/local/root.crt` in the `caddy-data` volume, for the browsers that should trust
+it. The overlay goes on top of the telephony stack below as well, and `deploy/e2e/tls.sh` runs the two
+together.
+
 ### Taking calls
 
 `deploy/docker-compose.telephony.yml` adds siphon-sip 1.8.7 and siphon-rtp 0.6.0, both pinned by

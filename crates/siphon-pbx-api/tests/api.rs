@@ -1030,6 +1030,63 @@ async fn metrics_report_the_size_of_the_configuration_and_what_the_api_did() {
     test.finish().await.expect("cleanup");
 }
 
+/// What the internal listener answers the TLS proxy when it asks whether a certificate may be issued,
+/// for the query string `query`.
+async fn certificate_allowed(app: &App, query: &str) -> StatusCode {
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/tls/allowed{query}"))
+        .body(Body::empty())
+        .unwrap();
+    siphon_pbx_api::metrics_router(app.state.clone())
+        .oneshot(request)
+        .await
+        .expect("response")
+        .status()
+}
+
+#[tokio::test]
+async fn a_certificate_is_allowed_only_for_the_operator_address_and_an_organisations_hostnames() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+
+    for (query, expected) in [
+        ("?domain=pbx.test", StatusCode::OK),
+        ("?domain=office.test", StatusCode::OK),
+        // A name is compared in its one stored form, whatever its case or trailing dot.
+        ("?domain=Office.Test.", StatusCode::OK),
+        ("?domain=unknown.test", StatusCode::NOT_FOUND),
+        ("?domain=www.office.test", StatusCode::NOT_FOUND),
+        // Nothing is served on an address alone, so no certificate is issued for one.
+        ("?domain=192.0.2.10", StatusCode::NOT_FOUND),
+        ("?domain=%5B2001:db8::1%5D", StatusCode::NOT_FOUND),
+        ("?domain=office.test:443", StatusCode::BAD_REQUEST),
+        ("?domain=", StatusCode::BAD_REQUEST),
+        ("", StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            certificate_allowed(&operator, query).await,
+            expected,
+            "{query:?}"
+        );
+    }
+
+    // Looked up live: a hostname taken away from its organisation gets no new certificate.
+    let organisation = tenant_of(&test, "office.test").await;
+    let removed = operator
+        .delete(&format!(
+            "/api/v1/operator/organisations/{}/hostnames/office.test",
+            organisation.as_str()
+        ))
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    assert_eq!(
+        certificate_allowed(&operator, "?domain=office.test").await,
+        StatusCode::NOT_FOUND
+    );
+    test.finish().await.expect("cleanup");
+}
+
 /// The id of the organisation a hostname serves.
 async fn tenant_of(test: &TestDatabase, hostname: &str) -> siphon_pbx_core::TenantId {
     let id: String = test

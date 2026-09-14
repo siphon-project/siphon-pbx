@@ -165,12 +165,23 @@ jobs:
       - uses: actions/checkout@v7
       - run: deploy/e2e/telephony.sh
 
+  # HTTPS in front of the telephony stack: Caddy from its digest-pinned official image, issuing from
+  # its own authority through the gate siphon-pbx answers, so a certificate goes only to a name
+  # siphon-pbx serves. The script asserts the handshakes, the cookies and the redirect.
+  tls:
+    name: tls proxy (Caddy, on-demand certificates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: deploy/e2e/tls.sh
+
   # Single required status check: branch protection points at this one job, so adding or renaming
   # a job above never silently drops it from the gate.
   ci:
     name: CI passed
     if: always()
-    needs: [fmt, clippy, test, docs, deny, web, sbom, telephony]
+    needs: [fmt, clippy, test, docs, deny, web, sbom, telephony, tls]
     runs-on: ubuntu-latest
     steps:
       - name: All jobs succeeded

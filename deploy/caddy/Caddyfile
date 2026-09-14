@@ -1,0 +1,29 @@
+# The TLS proxy in front of siphon-pbx (docker-compose.tls.yml).
+#
+# Certificates are issued on demand, the first time a browser opens a name, and only for a name
+# siphon-pbx serves: the operator address or one of an organisation's hostnames. Caddy asks
+# siphon-pbx's internal listener before every issuance, so a hostname given to an organisation in the
+# console is served over HTTPS on its first visit, and a name someone else points at this machine gets
+# no certificate.
+#
+# SIPHON_PBX_CERTIFICATE_ISSUER says where certificates come from: acme, the default, is Let's Encrypt,
+# which checks a name over port 80 or 443; internal is Caddy's own certificate authority, for a closed
+# network, whose root is caddy/pki/authorities/local/root.crt in the caddy-data volume.
+{
+	cert_issuer {$SIPHON_PBX_CERTIFICATE_ISSUER:acme}
+	on_demand_tls {
+		ask http://siphon-pbx:9109/tls/allowed
+	}
+	# HTTP/1.1 and HTTP/2 only, so there is no UDP port to publish for HTTP/3.
+	servers {
+		protocols h1 h2
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+	# The Host header goes through unchanged: it is how siphon-pbx tells its sites apart.
+	reverse_proxy siphon-pbx:8080
+}

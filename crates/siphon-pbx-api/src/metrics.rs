@@ -2,7 +2,9 @@
 //!
 //! Kept on a separate address from the API so the numbers are not on the public side of the system:
 //! the compose stack gives Prometheus a network path to it and publishes nothing to the host. The
-//! text format is small and stable enough to write by hand, so this adds no dependency.
+//! text format is small and stable enough to write by hand, so this adds no dependency. The same
+//! listener answers the container health check and the TLS proxy's certificate gate
+//! (`certificates.rs`).
 //!
 //! Counters come from the HTTP layer as requests are served; gauges are read from the database when
 //! a scrape asks, which is a handful of counts.
@@ -422,11 +424,14 @@ async fn healthy() -> &'static str {
     "ok\n"
 }
 
-/// The metrics listener: `/metrics` for Prometheus and `/healthz` for a container check.
+/// The internal listener: `/metrics` for Prometheus, `/healthz` for a container check, and
+/// `/tls/allowed` for the TLS proxy to ask before it issues a certificate (`certificates.rs`). None of
+/// it is published or proxied.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/metrics", get(serve))
         .route("/healthz", get(healthy))
+        .route("/tls/allowed", get(crate::certificates::allowed))
         .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(state)
 }
