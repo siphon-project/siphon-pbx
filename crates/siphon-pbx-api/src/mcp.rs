@@ -23,13 +23,16 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
-use siphon_pbx_core::api_tokens;
+use siphon_pbx_core::TenantId;
+use siphon_pbx_core::api_tokens::{self, TokenGrant};
 use siphon_pbx_flow::catalogue::CATALOGUE;
 use siphon_pbx_flow::schema::FLOW_SCHEMA;
 
 use crate::AppState;
 use crate::error::ApiError;
 use crate::site::TenantSite;
+
+mod tools;
 
 /// The revision whose requests each stand on their own.
 const MODERN: &str = "2026-07-28";
@@ -162,10 +165,13 @@ pub async fn handle(
     };
     tracing::debug!(organisation = %tenant, token = %grant.id, method, "MCP request");
     let params = object.get("params");
-    let outcome = era(params).and_then(|era| match era {
-        Era::Modern(version) => modern(&state, &headers, method, params, version),
-        Era::Legacy => legacy(&state, &headers, method, params),
-    });
+    let outcome = match era(params) {
+        Ok(Era::Modern(version)) => {
+            modern(&state, &tenant, &grant, &headers, method, params, version).await
+        }
+        Ok(Era::Legacy) => legacy(&state, &tenant, &grant, &headers, method, params).await,
+        Err(failure) => Err(failure),
+    };
     match outcome {
         Ok(result) => Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response(),
         Err(failure) => error_response(failure.status, Some(id), &failure),
@@ -267,7 +273,7 @@ fn server_info(state: &AppState) -> Value {
 }
 
 fn capabilities() -> Value {
-    json!({ "resources": {} })
+    json!({ "resources": {}, "tools": {} })
 }
 
 /// The text an `Mcp-Name` header carries: as sent, or decoded from the `=?base64?…?=` form used for a
@@ -341,8 +347,10 @@ fn mirrored(headers: &HeaderMap, name: &str, expected: &str) -> Result<(), Failu
 
 /// A 2026-07-28 request: its headers mirror its body, its `_meta` names the client's capabilities, and
 /// the result names the server in its own `_meta`.
-fn modern(
+async fn modern(
     state: &AppState,
+    tenant: &TenantId,
+    grant: &TokenGrant,
     headers: &HeaderMap,
     method: &str,
     params: Option<&Value>,
@@ -389,6 +397,8 @@ fn modern(
         "resources/list" => resource_list(params)?,
         "resources/templates/list" => resource_templates(params)?,
         "resources/read" => read(params)?,
+        "tools/list" => tools::list(params, &grant.scopes)?,
+        "tools/call" => tools::call(state, tenant, grant, params).await?,
         _ => {
             return Err(Failure::new(
                 StatusCode::NOT_FOUND,
@@ -402,17 +412,31 @@ fn modern(
         server.insert(SERVER_INFO.to_owned(), server_info(state));
         object.insert("resultType".to_owned(), json!("complete"));
         object.insert("_meta".to_owned(), Value::Object(server));
-        // Everything served so far is the same for every caller and changes only with a release.
-        object.insert("ttlMs".to_owned(), json!(RESOURCE_TTL_MS));
-        object.insert("cacheScope".to_owned(), json!("public"));
+        if let Some(scope) = cache_scope(method) {
+            object.insert("ttlMs".to_owned(), json!(RESOURCE_TTL_MS));
+            object.insert("cacheScope".to_owned(), json!(scope));
+        }
     }
     Ok(result)
 }
 
 /// A request of the revisions that begin with `initialize`. `initialize` is answered and nothing is
 /// kept: every later request names its version in the header.
-fn legacy(
+/// The cache hint a 2026-07-28 result carries ("Caching"), or `None` for one that is not cached. What
+/// is served changes only with a release; the tool list also depends on the token's scopes, so only
+/// that token's client may keep it.
+fn cache_scope(method: &str) -> Option<&'static str> {
+    match method {
+        "tools/call" => None,
+        "tools/list" => Some("private"),
+        _ => Some("public"),
+    }
+}
+
+async fn legacy(
     state: &AppState,
+    tenant: &TenantId,
+    grant: &TokenGrant,
     headers: &HeaderMap,
     method: &str,
     params: Option<&Value>,
@@ -454,6 +478,8 @@ fn legacy(
         "resources/list" => resource_list(params),
         "resources/templates/list" => resource_templates(params),
         "resources/read" => read(params),
+        "tools/list" => tools::list(params, &grant.scopes),
+        "tools/call" => tools::call(state, tenant, grant, params).await,
         _ => Err(Failure::new(
             StatusCode::OK,
             METHOD_NOT_FOUND,

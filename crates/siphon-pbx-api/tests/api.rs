@@ -310,8 +310,8 @@ async fn the_mcp_endpoint_takes_an_organisations_bearer_token_on_its_hostnames_a
     );
     assert_eq!(result["capabilities"]["resources"], json!({}));
     assert!(
-        result["capabilities"].get("tools").is_none(),
-        "no tools yet"
+        result["capabilities"]["tools"] == json!({}),
+        "tools are offered"
     );
     assert_eq!(
         result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
@@ -595,9 +595,9 @@ async fn a_2026_07_28_request_is_served_on_its_own_and_its_headers_must_match_it
         &office,
         &[
             ("mcp-protocol-version", "2026-07-28"),
-            ("mcp-method", "tools/list"),
+            ("mcp-method", "prompts/list"),
         ],
-        &modern("tools/list", 9, json!({})),
+        &modern("prompts/list", 9, json!({})),
     );
     let unknown = office.send(request).await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
@@ -681,7 +681,7 @@ async fn an_initialize_based_client_is_served_without_a_session() {
         let result = &initialized.body["result"];
         assert_eq!(result["protocolVersion"], answered, "{asked}");
         assert_eq!(result["capabilities"]["resources"], json!({}));
-        assert!(result["capabilities"].get("tools").is_none());
+        assert_eq!(result["capabilities"]["tools"], json!({}));
         assert_eq!(result["serverInfo"]["name"], "siphon-pbx");
         assert!(
             result.get("resultType").is_none(),
@@ -751,7 +751,7 @@ async fn an_initialize_based_client_is_served_without_a_session() {
     let request = post(
         &office,
         Some("2025-06-18"),
-        &json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list" }),
+        &json!({ "jsonrpc": "2.0", "id": 6, "method": "prompts/list" }),
     );
     let unknown = office.send(request).await;
     assert_eq!(unknown.body["id"], 6);
@@ -764,6 +764,247 @@ fn operator_setup(code: &str) -> Value {
         "code": code,
         "operator": { "name": "Robin Hale", "email": "operator@example.com", "password": PASSWORD }
     })
+}
+
+#[tokio::test]
+async fn a_token_reads_its_organisations_flows_through_the_mcp_tools() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let flow_id = publish_closed_line(&mut office).await;
+    let theirs = other
+        .json("POST", "/api/v1/flows", json!({ "name": "Their line" }))
+        .await;
+    assert_eq!(theirs.status, StatusCode::CREATED, "{}", theirs.body);
+    let their_flow = theirs.body["id"].as_str().expect("id").to_owned();
+    let (token, _) = mcp_token(&mut office, "Assistant").await;
+    let bearer = format!("Bearer {token}");
+    let call = |office: &App, id: i64, name: &str, arguments: Value| {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments, "_meta": modern_meta() }
+        });
+        mcp_request(
+            office,
+            &[
+                ("authorization", bearer.as_str()),
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "tools/call"),
+                ("mcp-name", name),
+            ],
+            &body.to_string(),
+        )
+    };
+
+    // The tools a flows:read token may use, in a fixed order, each with its input schema.
+    let request = mcp_request(
+        &office,
+        &[
+            ("authorization", bearer.as_str()),
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/list"),
+        ],
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": { "_meta": modern_meta() } })
+            .to_string(),
+    );
+    let listed = office.send(request).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let result = &listed.body["result"];
+    assert_eq!(result["resultType"], "complete");
+    let tools = result["tools"].as_array().expect("tools");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "list_flows",
+            "get_flow",
+            "get_flow_version",
+            "get_flow_schema",
+            "list_directory"
+        ]
+    );
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
+        assert!(
+            tool["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{tool}"
+        );
+    }
+    assert_eq!(
+        result["cacheScope"], "private",
+        "the list depends on the token's scopes"
+    );
+    assert!(result["ttlMs"].as_u64().is_some());
+
+    // The organisation's flows, as structured content and as the same JSON in text.
+    let request = call(&office, 2, "list_flows", json!({}));
+    let flows = office.send(request).await;
+    assert_eq!(flows.status, StatusCode::OK, "{}", flows.body);
+    let result = &flows.body["result"];
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(result["isError"], false);
+    assert!(
+        result.get("ttlMs").is_none(),
+        "a call's result is not cached"
+    );
+    let listed_flows = result["structuredContent"]["flows"]
+        .as_array()
+        .expect("flows");
+    assert_eq!(listed_flows.len(), 1, "only this organisation's flows");
+    assert_eq!(listed_flows[0]["id"], flow_id.as_str());
+    assert_eq!(listed_flows[0]["name"], "Main line");
+    assert_eq!(listed_flows[0]["live_version"], 1);
+    assert_eq!(result["content"][0]["type"], "text");
+    let text: Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().expect("text")).unwrap();
+    assert_eq!(text, result["structuredContent"]);
+
+    let request = call(&office, 3, "get_flow", json!({ "flow_id": flow_id }));
+    let flow = office.send(request).await;
+    assert_eq!(flow.body["result"]["isError"], false, "{}", flow.body);
+    let content = &flow.body["result"]["structuredContent"];
+    assert_eq!(content["name"], "Main line");
+    assert_eq!(content["draft"]["nodes"][0]["id"], "inbound");
+    assert!(content["validation"]["issues"].is_array());
+
+    let request = call(
+        &office,
+        4,
+        "get_flow_version",
+        json!({ "flow_id": flow_id, "version": 1 }),
+    );
+    let version = office.send(request).await;
+    assert_eq!(version.body["result"]["isError"], false, "{}", version.body);
+    let content = &version.body["result"]["structuredContent"];
+    assert_eq!(content["version"], 1);
+    assert_eq!(content["flow"]["name"], "Main line");
+
+    let request = call(&office, 5, "get_flow_schema", json!({}));
+    let schema = office.send(request).await;
+    assert_eq!(
+        schema.body["result"]["structuredContent"],
+        serde_json::from_str::<Value>(siphon_pbx_flow::schema::FLOW_SCHEMA).unwrap()
+    );
+
+    let request = call(&office, 6, "list_directory", json!({}));
+    let directory = office.send(request).await;
+    assert_eq!(
+        directory.body["result"]["isError"], false,
+        "{}",
+        directory.body
+    );
+    let content = &directory.body["result"]["structuredContent"];
+    let numbers: Vec<&str> = content["extensions"]
+        .as_array()
+        .expect("extensions")
+        .iter()
+        .map(|extension| extension["number"].as_str().expect("number"))
+        .collect();
+    assert_eq!(numbers, vec!["201", "202", "203"]);
+    for kind in ["prompts", "mailboxes", "schedules", "toggles", "queues"] {
+        assert!(content[kind].is_array(), "{kind}");
+    }
+
+    // What a model can put right is a tool error it reads, not a protocol error.
+    for (id, name, arguments, why) in [
+        (7, "get_flow", json!({}), "no flow_id"),
+        (
+            8,
+            "get_flow",
+            json!({ "flow_id": 42 }),
+            "a flow_id that is not text",
+        ),
+        (
+            9,
+            "get_flow",
+            json!({ "flow_id": flow_id, "colour": "red" }),
+            "an argument it does not take",
+        ),
+        (
+            10,
+            "get_flow_version",
+            json!({ "flow_id": flow_id, "version": 0 }),
+            "no version 0",
+        ),
+        (
+            11,
+            "get_flow",
+            json!({ "flow_id": "00000000-0000-0000-0000-000000000000" }),
+            "no such flow",
+        ),
+        (
+            12,
+            "get_flow",
+            json!({ "flow_id": their_flow }),
+            "another organisation's flow",
+        ),
+    ] {
+        let request = call(&office, id, name, arguments);
+        let refused = office.send(request).await;
+        assert_eq!(refused.status, StatusCode::OK, "{why}");
+        assert_eq!(
+            refused.body["result"]["isError"], true,
+            "{why}: {}",
+            refused.body
+        );
+        assert!(
+            refused.body["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{why}"
+        );
+    }
+
+    // A tool that does not exist is a protocol error.
+    let request = call(&office, 13, "delete_everything", json!({}));
+    let unknown = office.send(request).await;
+    assert_eq!(unknown.body["id"], 13);
+    assert_eq!(unknown.body["error"]["code"], -32602);
+
+    // The same tools for a client that began with initialize.
+    let legacy = |office: &App, id: i64, method: &str, params: Value| {
+        mcp_request(
+            office,
+            &[
+                ("authorization", bearer.as_str()),
+                ("mcp-protocol-version", "2025-06-18"),
+            ],
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string(),
+        )
+    };
+    let request = legacy(&office, 14, "tools/list", json!({}));
+    let listed = office.send(request).await;
+    assert_eq!(
+        listed.body["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .len(),
+        5,
+        "{}",
+        listed.body
+    );
+    assert!(listed.body["result"].get("resultType").is_none());
+    let request = legacy(
+        &office,
+        15,
+        "tools/call",
+        json!({ "name": "list_flows", "arguments": {} }),
+    );
+    let called = office.send(request).await;
+    assert_eq!(called.body["result"]["isError"], false, "{}", called.body);
+    assert_eq!(
+        called.body["result"]["structuredContent"]["flows"][0]["name"],
+        "Main line"
+    );
+    assert!(called.body["result"].get("resultType").is_none());
+    test.finish().await.expect("cleanup");
 }
 
 fn organisation_setup(invite: &str) -> Value {

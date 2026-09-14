@@ -132,4 +132,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   sends, is refused. It speaks revision 2026-07-28 of the protocol, where every request stands on its
   own and mirrors its version, method and name in headers that must match the body, and revisions
   2025-11-25 and 2025-06-18, which begin with `initialize`, without keeping a session for them. For now
-  it serves the flow document's JSON Schema and the block catalogue as resources; it has no tools yet.
+  it serves the flow document's JSON Schema and the block catalogue as resources, and a token with `flows:read` can read the organisation's flows through
+  tools: `list_flows`, `get_flow` (with what the validator says about its draft), `get_flow_version`,
+  `get_flow_schema` and `list_directory`. A mistake the caller can put right, such as a missing
+  argument or a flow that does not exist, comes back as a tool error it can read.

@@ -6,8 +6,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::db::Database;
 use siphon_pbx_core::flows::{self, FlowRecord, FlowSummary, FlowVersion, PublishOutcome};
-use siphon_pbx_core::{FlowId, directory};
+use siphon_pbx_core::{FlowId, TenantId, directory};
 use siphon_pbx_flow::model::Flow;
 use siphon_pbx_flow::validate::{Validation, validate as validate_flow};
 
@@ -30,12 +31,14 @@ pub struct FlowWithValidation {
     validation: Validation,
 }
 
-async fn with_validation(
-    state: &AppState,
-    user: &siphon_pbx_core::sessions::SessionUser,
+/// `flow` with what the validator says about its draft against the organisation's directory now. The
+/// flow routes and the MCP tools answer with this.
+pub(crate) async fn with_validation(
+    database: &Database,
+    tenant: &TenantId,
     flow: FlowRecord,
-) -> ApiResult<FlowWithValidation> {
-    let seen = directory::load(&state.database, &user.tenant_id).await?;
+) -> siphon_pbx_core::Result<FlowWithValidation> {
+    let seen = directory::load(database, tenant).await?;
     let validation = validate_flow(&flow.draft, &seen);
     Ok(FlowWithValidation { flow, validation })
 }
@@ -46,7 +49,9 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> ApiResult<Json<FlowWithValidation>> {
     let flow = flows::get(&state.database, &user.tenant_id, &FlowId::new(id)).await?;
-    Ok(Json(with_validation(&state, &user, flow).await?))
+    Ok(Json(
+        with_validation(&state.database, &user.tenant_id, flow).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -69,7 +74,7 @@ pub async fn create(
     .await?;
     Ok((
         StatusCode::CREATED,
-        Json(with_validation(&state, &user, flow).await?),
+        Json(with_validation(&state.database, &user.tenant_id, flow).await?),
     ))
 }
 
@@ -95,7 +100,9 @@ pub async fn save_draft(
         &body.flow,
     )
     .await?;
-    Ok(Json(with_validation(&state, &user, flow).await?))
+    Ok(Json(
+        with_validation(&state.database, &user.tenant_id, flow).await?,
+    ))
 }
 
 #[derive(Deserialize)]
