@@ -10,11 +10,13 @@
 //! siphon-sip's control plane, the simulator plays them against a scripted world on a logical
 //! clock, so schedules, timeouts and queue behaviour are deterministic under test.
 
+pub mod catalogue;
 pub mod directory;
 pub mod executor;
 pub mod ids;
 pub mod model;
 pub mod queue;
 pub mod schedule;
+pub mod schema;
 pub mod sim;
 pub mod validate;

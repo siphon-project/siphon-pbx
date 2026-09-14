@@ -1,0 +1,442 @@
+//! The flow document as a client outside the editor sees it: the JSON Schema a tool writes flows
+//! against (the MCP server, an integration) and the block catalogue that says what each block is. Both
+//! are held to the model itself:
+//!
+//! - every block and flow the model accepts, the schema accepts; a shape the model refuses (an unknown
+//!   field, a missing one, a wrong type or value) the schema refuses too;
+//! - each block's properties in the schema are exactly the fields the model writes;
+//! - the catalogue lists every kind of block once, its port rules give the ports the model gives, and
+//!   the web editor's catalogue agrees with it through `web/src/flow/catalogue.fixture.json`.
+//!
+//! The schema is stricter than the model where the validator is (ranges, the characters of a number or
+//! a key), so a tool learns those limits before it saves.
+
+// Test code unwraps: a failure here is the test failing, which is what should happen.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+use siphon_pbx_flow::catalogue::{CATALOGUE, PortRule};
+use siphon_pbx_flow::model::{Block, BlockKind, Flow};
+use siphon_pbx_flow::schema::FLOW_SCHEMA;
+
+/// One of every kind of block, as a client would write it.
+fn samples() -> Vec<Value> {
+    vec![
+        json!({ "type": "inbound", "numbers": ["+15550100", "15550101"] }),
+        json!({ "type": "time_schedule", "schedule": "office" }),
+        json!({ "type": "override", "toggle": "night" }),
+        json!({ "type": "set_variable", "name": "language", "value": { "from": "static", "value": "nl" } }),
+        json!({ "type": "set_variable", "name": "who", "value": { "from": "variable", "name": "caller.number" } }),
+        json!({ "type": "match_variable", "name": "language", "cases": [
+            { "port": "dutch", "matcher": { "kind": "equals", "value": "nl" } },
+            { "port": "belgian", "matcher": { "kind": "starts_with", "prefix": "+32" } },
+            { "port": "gold", "matcher": { "kind": "one_of", "values": ["gold", "silver"] } }
+        ] }),
+        json!({ "type": "extension_status", "extensions": ["201", "202"], "threshold_percent": 50 }),
+        json!({ "type": "announcement", "prompt": "closed" }),
+        json!({ "type": "ivr_menu", "prompt": "menu", "attempts": 3, "response_timeout_ms": 5000,
+                "digit_timeout_ms": 3000, "invalid_prompt": "sorry",
+                "options": [ { "port": "sales", "digits": "1" }, { "port": "support", "digits": "*2#" } ] }),
+        json!({ "type": "ring_extension", "extension": "204", "timeout_secs": 20 }),
+        json!({ "type": "ring_group", "extensions": ["201", "202"], "strategy": "sequential", "timeout_secs": 15 }),
+        json!({ "type": "queue", "queue": "sales", "breakout_key": null }),
+        json!({ "type": "queue", "queue": "sales", "breakout_key": "0" }),
+        json!({ "type": "voicemail", "mailbox": "general" }),
+        json!({ "type": "hang_up" }),
+    ]
+}
+
+fn schema() -> Value {
+    serde_json::from_str(FLOW_SCHEMA).expect("the flow schema is JSON")
+}
+
+fn block_schema() -> Value {
+    json!({ "$ref": "#/$defs/Block" })
+}
+
+/// The keywords the schema may use: the ones `check` knows how to apply.
+const KEYWORDS: &[&str] = &[
+    "$schema",
+    "$id",
+    "$ref",
+    "$defs",
+    "title",
+    "description",
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "enum",
+    "const",
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "pattern",
+    "oneOf",
+];
+
+/// The schema a `$ref` to `#/$defs/<name>` names, or the schema itself.
+fn resolve<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+    match schema.get("$ref").and_then(Value::as_str) {
+        Some(reference) => {
+            let name = reference.strip_prefix("#/$defs/").unwrap_or_else(|| {
+                panic!("only local definitions are referenced, not {reference}")
+            });
+            let definition = &root["$defs"][name];
+            assert!(definition.is_object(), "{reference} is not defined");
+            definition
+        }
+        None => schema,
+    }
+}
+
+fn has_type(value: &Value, kind: &str) -> bool {
+    match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        other => panic!("{other} is not a JSON Schema type"),
+    }
+}
+
+/// Whether `text` matches `pattern`. The schema's patterns are few; each is checked by hand here, and a
+/// pattern this does not know fails the test rather than passing unchecked.
+fn pattern_holds(pattern: &str, text: &str) -> bool {
+    let key = |byte: u8| byte.is_ascii_digit() || byte == b'*' || byte == b'#';
+    match pattern {
+        "^\\+?[0-9]{1,32}$" => {
+            let digits = text.strip_prefix('+').unwrap_or(text);
+            (1..=32).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+        }
+        "^[0-9*#]+$" => !text.is_empty() && text.bytes().all(key),
+        "^[0-9*#]$" => text.len() == 1 && text.bytes().all(key),
+        "^[A-Za-z0-9_.-]{1,64}$" => {
+            (1..=64).contains(&text.len())
+                && text.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.' || byte == b'-'
+                })
+        }
+        other => panic!("this test has no check for the pattern {other}"),
+    }
+}
+
+/// Apply `schema` to `value`, for the keywords in [`KEYWORDS`]. The reason when it does not hold.
+fn check(root: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), String> {
+    let schema = resolve(root, schema);
+    let keywords = schema
+        .as_object()
+        .unwrap_or_else(|| panic!("{at}: a schema is an object"));
+    for keyword in keywords.keys() {
+        assert!(
+            KEYWORDS.contains(&keyword.as_str()),
+            "{at}: this test does not apply the keyword {keyword}"
+        );
+    }
+    if let Some(expected) = schema.get("const")
+        && value != expected
+    {
+        return Err(format!("{at}: {value} is not {expected}"));
+    }
+    if let Some(options) = schema.get("enum").and_then(Value::as_array)
+        && !options.contains(value)
+    {
+        return Err(format!("{at}: {value} is not one of {options:?}"));
+    }
+    if let Some(kind) = schema.get("type") {
+        let kinds: Vec<&str> = match kind {
+            Value::String(one) => vec![one.as_str()],
+            Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+            other => panic!("{at}: type is {other}"),
+        };
+        if !kinds.iter().any(|kind| has_type(value, kind)) {
+            return Err(format!("{at}: {value} is not {kinds:?}"));
+        }
+    }
+    if let Some(options) = schema.get("oneOf").and_then(Value::as_array) {
+        let holding = options
+            .iter()
+            .filter(|option| check(root, option, value, at).is_ok())
+            .count();
+        if holding != 1 {
+            return Err(format!(
+                "{at}: {value} matches {holding} of the oneOf options"
+            ));
+        }
+    }
+    match value {
+        Value::Object(object) => {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            for name in schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !object.contains_key(name) {
+                    return Err(format!("{at}: {name} is missing"));
+                }
+            }
+            for (name, item) in object {
+                match properties.and_then(|properties| properties.get(name)) {
+                    Some(property) => check(root, property, item, &format!("{at}.{name}"))?,
+                    None if schema.get("additionalProperties") == Some(&Value::Bool(false)) => {
+                        return Err(format!("{at}: {name} is not allowed"));
+                    }
+                    None => {}
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(minimum) = schema.get("minItems").and_then(Value::as_u64)
+                && (items.len() as u64) < minimum
+            {
+                return Err(format!("{at}: fewer than {minimum} items"));
+            }
+            if let Some(item) = schema.get("items") {
+                for (index, element) in items.iter().enumerate() {
+                    check(root, item, element, &format!("{at}[{index}]"))?;
+                }
+            }
+        }
+        Value::String(text) => {
+            let length = text.chars().count() as u64;
+            if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64)
+                && length < minimum
+            {
+                return Err(format!("{at}: shorter than {minimum}"));
+            }
+            if let Some(maximum) = schema.get("maxLength").and_then(Value::as_u64)
+                && length > maximum
+            {
+                return Err(format!("{at}: longer than {maximum}"));
+            }
+            if let Some(pattern) = schema.get("pattern").and_then(Value::as_str)
+                && !pattern_holds(pattern, text)
+            {
+                return Err(format!("{at}: {text:?} does not match {pattern}"));
+            }
+        }
+        Value::Number(number) => {
+            let number = number.as_f64().expect("a JSON number");
+            if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64)
+                && number < minimum
+            {
+                return Err(format!("{at}: below {minimum}"));
+            }
+            if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64)
+                && number > maximum
+            {
+                return Err(format!("{at}: above {maximum}"));
+            }
+        }
+        Value::Null | Value::Bool(_) => {}
+    }
+    Ok(())
+}
+
+#[test]
+fn every_block_and_flow_the_model_accepts_the_schema_accepts() {
+    let root = schema();
+    assert_eq!(
+        root["$schema"], "https://json-schema.org/draft/2020-12/schema",
+        "the schema says which draft it follows"
+    );
+    for sample in samples() {
+        serde_json::from_value::<Block>(sample.clone())
+            .unwrap_or_else(|error| panic!("the model refuses {sample}: {error}"));
+        check(&root, &block_schema(), &sample, "block")
+            .unwrap_or_else(|error| panic!("the schema refuses {sample}: {error}"));
+    }
+    let flow = json!({
+        "name": "Main line",
+        "nodes": [
+            { "id": "in", "position": { "x": 16.5, "y": 250 }, "label": "Main number",
+              "block": { "type": "inbound", "numbers": ["+15550100"] } },
+            { "id": "bye", "block": { "type": "hang_up" } }
+        ],
+        "edges": [ { "from": "in", "port": "next", "to": "bye" } ]
+    });
+    serde_json::from_value::<Flow>(flow.clone()).expect("the model accepts the flow");
+    check(&root, &root, &flow, "flow").expect("the schema accepts the flow");
+    // Edges may be left out, as the model allows.
+    let lone =
+        json!({ "name": "Lone", "nodes": [ { "id": "bye", "block": { "type": "hang_up" } } ] });
+    serde_json::from_value::<Flow>(lone.clone()).expect("the model accepts a flow without edges");
+    check(&root, &root, &lone, "flow").expect("the schema accepts a flow without edges");
+}
+
+#[test]
+fn a_shape_the_model_refuses_the_schema_refuses_too() {
+    let root = schema();
+    for refused in [
+        json!({ "type": "ring_extension", "extension": "204", "timeout_sec": 20 }),
+        json!({ "type": "ring_extension", "extension": "204" }),
+        json!({ "type": "teleport" }),
+        json!({ "type": "ring_group", "extensions": ["201"], "strategy": "random", "timeout_secs": 20 }),
+        json!({ "type": "ivr_menu", "prompt": "menu", "attempts": "3", "response_timeout_ms": 5000,
+                "digit_timeout_ms": 3000, "options": [] }),
+        json!({ "type": "set_variable", "name": "x", "value": { "from": "somewhere", "value": "y" } }),
+        json!({ "type": "match_variable", "name": "x", "cases": [ { "port": "a", "matcher": { "kind": "equals" } } ] }),
+        json!({ "type": "extension_status", "extensions": "201", "threshold_percent": 50 }),
+        json!({ "type": "voicemail" }),
+    ] {
+        assert!(
+            serde_json::from_value::<Block>(refused.clone()).is_err(),
+            "the model accepts {refused}"
+        );
+        assert!(
+            check(&root, &block_schema(), &refused, "block").is_err(),
+            "the schema accepts {refused}"
+        );
+    }
+    for refused in [
+        json!({ "name": "Main line", "nodes": [], "extra": true }),
+        json!({ "nodes": [] }),
+        json!({ "name": "Main line", "nodes": [], "edges": [ { "from": "in", "port": "next" } ] }),
+        json!({ "name": "Main line", "nodes": [ { "id": "bye", "block": { "type": "hang_up" }, "colour": "red" } ] }),
+    ] {
+        assert!(
+            serde_json::from_value::<Flow>(refused.clone()).is_err(),
+            "the model accepts {refused}"
+        );
+        assert!(
+            check(&root, &root, &refused, "flow").is_err(),
+            "the schema accepts {refused}"
+        );
+    }
+}
+
+#[test]
+fn the_schema_holds_the_limits_the_validator_holds() {
+    let root = schema();
+    for refused in [
+        json!({ "type": "inbound", "numbers": ["+1555abc"] }),
+        json!({ "type": "extension_status", "extensions": ["201"], "threshold_percent": 100 }),
+        json!({ "type": "ivr_menu", "prompt": "menu", "attempts": 0, "response_timeout_ms": 5000,
+                "digit_timeout_ms": 3000, "invalid_prompt": null, "options": [] }),
+        json!({ "type": "ivr_menu", "prompt": "menu", "attempts": 3, "response_timeout_ms": 60001,
+                "digit_timeout_ms": 3000, "invalid_prompt": null, "options": [] }),
+        json!({ "type": "ivr_menu", "prompt": "menu", "attempts": 3, "response_timeout_ms": 5000,
+                "digit_timeout_ms": 3000, "invalid_prompt": null,
+                "options": [ { "port": "sales", "digits": "1a" } ] }),
+        json!({ "type": "ring_extension", "extension": "204", "timeout_secs": 601 }),
+        json!({ "type": "ring_group", "extensions": ["201"], "strategy": "all", "timeout_secs": 0 }),
+        json!({ "type": "queue", "queue": "sales", "breakout_key": "x" }),
+        json!({ "type": "set_variable", "name": "has space", "value": { "from": "static", "value": "y" } }),
+    ] {
+        assert!(
+            check(&root, &block_schema(), &refused, "block").is_err(),
+            "the schema accepts {refused}"
+        );
+    }
+}
+
+#[test]
+fn each_blocks_properties_in_the_schema_are_the_fields_the_model_writes() {
+    let root = schema();
+    let options = root["$defs"]["Block"]["oneOf"]
+        .as_array()
+        .expect("a block is one of its kinds");
+    let mut tags = BTreeSet::new();
+    for sample in samples() {
+        let block: Block = serde_json::from_value(sample).expect("sample");
+        let written = serde_json::to_value(&block).expect("serialize");
+        let tag = written["type"].as_str().expect("a type tag").to_owned();
+        let definition = options
+            .iter()
+            .map(|option| resolve(&root, option))
+            .find(|definition| definition["properties"]["type"]["const"] == tag.as_str())
+            .unwrap_or_else(|| panic!("the schema has no definition for {tag}"));
+        let in_schema: BTreeSet<&String> = definition["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .collect();
+        let in_model: BTreeSet<&String> = written.as_object().expect("an object").keys().collect();
+        assert_eq!(in_schema, in_model, "{tag}");
+        tags.insert(tag);
+    }
+    let every_kind: BTreeSet<String> = BlockKind::ALL
+        .iter()
+        .map(|kind| kind.as_str().to_owned())
+        .collect();
+    assert_eq!(tags, every_kind, "the samples cover every kind of block");
+    assert_eq!(options.len(), BlockKind::ALL.len());
+}
+
+/// The ports a catalogue rule gives a block written as JSON.
+fn ports_by_rule(rule: &PortRule, block: &Value) -> Vec<String> {
+    let named = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    };
+    match rule {
+        PortRule::Fixed { ports } => named(ports),
+        PortRule::PerEntry { field, then } => block[*field]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["port"].as_str().expect("an entry's port").to_owned())
+            .chain(named(then))
+            .collect(),
+        PortRule::Optional { ports, port, field } => named(ports)
+            .into_iter()
+            .chain((!block[*field].is_null()).then(|| (*port).to_owned()))
+            .collect(),
+    }
+}
+
+#[test]
+fn the_catalogue_lists_every_block_once_with_the_ports_the_model_gives() {
+    let kinds: Vec<BlockKind> = CATALOGUE.iter().map(|info| info.kind).collect();
+    assert_eq!(kinds, BlockKind::ALL.to_vec());
+    for info in &CATALOGUE {
+        assert!(!info.name.is_empty() && !info.description.is_empty());
+    }
+    for sample in samples() {
+        let block: Block = serde_json::from_value(sample.clone()).expect("sample");
+        let info = CATALOGUE
+            .iter()
+            .find(|info| info.kind == block.kind())
+            .expect("catalogued");
+        let from_model: Vec<String> = block
+            .ports()
+            .iter()
+            .map(|port| port.as_str().to_owned())
+            .collect();
+        assert_eq!(ports_by_rule(&info.ports, &sample), from_model, "{sample}");
+    }
+}
+
+#[test]
+fn the_web_editors_catalogue_fixture_matches_the_catalogue() {
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&serde_json::to_value(CATALOGUE).expect("serialize"))
+            .expect("json")
+    );
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/src/flow/catalogue.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "{} is out of date; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1 cargo test -p siphon-pbx-flow --test flow_contract",
+        path.display()
+    );
+}

@@ -1,0 +1,304 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:siphon-pbx:flow",
+  "title": "Call flow",
+  "description": "A siphon-pbx call flow: blocks placed as nodes, and edges from a block's output port to the next node. A flow that satisfies this schema can still fail validation, for instance when a block names a prompt that does not exist or an edge leaves a port its block does not have. A draft does not have to satisfy it yet.",
+  "type": "object",
+  "required": ["name", "nodes"],
+  "additionalProperties": false,
+  "properties": {
+    "name": { "type": "string", "minLength": 1, "description": "The flow's name, unique within its organisation." },
+    "nodes": { "type": "array", "items": { "$ref": "#/$defs/Node" } },
+    "edges": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Edge" },
+      "description": "Cables from a node's output port to the next node. A port carries at most one; a node takes any number."
+    }
+  },
+  "$defs": {
+    "Id": { "type": "string", "minLength": 1 },
+    "VariableName": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,64}$",
+      "description": "A call variable: letters, digits, _, . and -. caller.number, caller.name and dialled.number are built in and read-only."
+    },
+    "Node": {
+      "type": "object",
+      "required": ["id", "block"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/Id", "description": "Unique within the flow." },
+        "position": { "$ref": "#/$defs/Position" },
+        "label": { "type": ["string", "null"], "description": "What the editor calls the node." },
+        "block": { "$ref": "#/$defs/Block" }
+      }
+    },
+    "Position": {
+      "type": "object",
+      "required": ["x", "y"],
+      "additionalProperties": false,
+      "description": "Where the editor draws the node. It does not change what the flow does.",
+      "properties": { "x": { "type": "number" }, "y": { "type": "number" } }
+    },
+    "Edge": {
+      "type": "object",
+      "required": ["from", "port", "to"],
+      "additionalProperties": false,
+      "properties": {
+        "from": { "$ref": "#/$defs/Id" },
+        "port": { "$ref": "#/$defs/Id", "description": "One of the from node's output ports." },
+        "to": { "$ref": "#/$defs/Id" }
+      }
+    },
+    "Block": {
+      "description": "What a node does. Its type decides its settings and its output ports.",
+      "oneOf": [
+        { "$ref": "#/$defs/Inbound" },
+        { "$ref": "#/$defs/TimeSchedule" },
+        { "$ref": "#/$defs/Override" },
+        { "$ref": "#/$defs/SetVariable" },
+        { "$ref": "#/$defs/MatchVariable" },
+        { "$ref": "#/$defs/ExtensionStatus" },
+        { "$ref": "#/$defs/Announcement" },
+        { "$ref": "#/$defs/IvrMenu" },
+        { "$ref": "#/$defs/RingExtension" },
+        { "$ref": "#/$defs/RingGroup" },
+        { "$ref": "#/$defs/Queue" },
+        { "$ref": "#/$defs/Voicemail" },
+        { "$ref": "#/$defs/HangUp" }
+      ]
+    },
+    "Inbound": {
+      "type": "object",
+      "description": "Where calls to these numbers start. Output port: next.",
+      "required": ["type", "numbers"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "inbound" },
+        "numbers": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^\\+?[0-9]{1,32}$" },
+          "description": "Dialled numbers, digits with an optional leading +. A number leads to one flow on the whole system."
+        }
+      }
+    },
+    "TimeSchedule": {
+      "type": "object",
+      "description": "Branch on a time schedule. Output ports: inside, outside, holiday.",
+      "required": ["type", "schedule"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "time_schedule" },
+        "schedule": { "$ref": "#/$defs/Id", "description": "The id of a schedule." }
+      }
+    },
+    "Override": {
+      "type": "object",
+      "description": "Branch on a toggle someone switches, such as night service. Output ports: normal, override.",
+      "required": ["type", "toggle"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "override" },
+        "toggle": { "$ref": "#/$defs/Id", "description": "The id of a toggle." }
+      }
+    },
+    "SetVariable": {
+      "type": "object",
+      "description": "Store a value in a call variable for the rest of the call. Output port: next.",
+      "required": ["type", "name", "value"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "set_variable" },
+        "name": { "$ref": "#/$defs/VariableName" },
+        "value": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["from", "value"],
+              "additionalProperties": false,
+              "properties": { "from": { "const": "static" }, "value": { "type": "string" } }
+            },
+            {
+              "type": "object",
+              "required": ["from", "name"],
+              "additionalProperties": false,
+              "properties": { "from": { "const": "variable" }, "name": { "$ref": "#/$defs/VariableName" } }
+            }
+          ]
+        }
+      }
+    },
+    "MatchVariable": {
+      "type": "object",
+      "description": "Branch on a call variable. Cases are tried in order and the first that matches takes its own port; otherwise no_match. Output ports: one per case, named by its port, then no_match.",
+      "required": ["type", "name", "cases"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "match_variable" },
+        "name": { "$ref": "#/$defs/VariableName" },
+        "cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["port", "matcher"],
+            "additionalProperties": false,
+            "properties": {
+              "port": { "$ref": "#/$defs/Id" },
+              "matcher": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": ["kind", "value"],
+                    "additionalProperties": false,
+                    "properties": { "kind": { "const": "equals" }, "value": { "type": "string" } }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["kind", "prefix"],
+                    "additionalProperties": false,
+                    "properties": { "kind": { "const": "starts_with" }, "prefix": { "type": "string" } }
+                  },
+                  {
+                    "type": "object",
+                    "required": ["kind", "values"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": { "const": "one_of" },
+                      "values": { "type": "array", "items": { "type": "string" } }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "ExtensionStatus": {
+      "type": "object",
+      "description": "Branch on how many of these extensions are available: all of them, at least threshold_percent of them, or fewer. Output ports: all_available, some_available, none_available.",
+      "required": ["type", "extensions", "threshold_percent"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "extension_status" },
+        "extensions": { "type": "array", "items": { "$ref": "#/$defs/Id" }, "description": "Extension numbers." },
+        "threshold_percent": { "type": "integer", "minimum": 1, "maximum": 99 }
+      }
+    },
+    "Announcement": {
+      "type": "object",
+      "description": "Play a prompt, then carry on. Output port: next.",
+      "required": ["type", "prompt"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "announcement" },
+        "prompt": { "$ref": "#/$defs/Id", "description": "The id of a prompt." }
+      }
+    },
+    "IvrMenu": {
+      "type": "object",
+      "description": "Play a menu and branch on the keys pressed. Output ports: one per option, named by its port, then no_input and invalid.",
+      "required": ["type", "prompt", "attempts", "response_timeout_ms", "digit_timeout_ms", "options"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "ivr_menu" },
+        "prompt": { "$ref": "#/$defs/Id", "description": "The id of the menu's prompt." },
+        "attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "description": "How many times the caller hears the menu before no_input or invalid is taken."
+        },
+        "response_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60000,
+          "description": "How long to wait for the first key after the prompt ends."
+        },
+        "digit_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60000,
+          "description": "How long to wait between the keys of an option with several."
+        },
+        "invalid_prompt": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "The id of a prompt played after a wrong key, before the menu repeats."
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["port", "digits"],
+            "additionalProperties": false,
+            "properties": {
+              "port": { "$ref": "#/$defs/Id" },
+              "digits": { "type": "string", "pattern": "^[0-9*#]+$" }
+            }
+          }
+        }
+      }
+    },
+    "RingExtension": {
+      "type": "object",
+      "description": "Ring one extension. An answered call leaves the flow. Output ports: no_answer, busy, unavailable.",
+      "required": ["type", "extension", "timeout_secs"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "ring_extension" },
+        "extension": { "$ref": "#/$defs/Id", "description": "An extension number." },
+        "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 }
+      }
+    },
+    "RingGroup": {
+      "type": "object",
+      "description": "Ring several extensions, all at once or one after another. An answered call leaves the flow. Output ports: no_answer, busy, unavailable.",
+      "required": ["type", "extensions", "strategy", "timeout_secs"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "ring_group" },
+        "extensions": { "type": "array", "items": { "$ref": "#/$defs/Id" }, "description": "Extension numbers." },
+        "strategy": { "enum": ["all", "sequential"] },
+        "timeout_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "For all, how long the group rings; for sequential, how long each member rings."
+        }
+      }
+    },
+    "Queue": {
+      "type": "object",
+      "description": "Wait in a queue for the next free agent. An answered call leaves the flow. Output ports: failover, and breakout while a breakout key is set.",
+      "required": ["type", "queue"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "queue" },
+        "queue": { "$ref": "#/$defs/Id", "description": "The id of a queue." },
+        "breakout_key": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9*#]$",
+          "description": "A key a waiting caller presses to leave the queue through breakout."
+        }
+      }
+    },
+    "Voicemail": {
+      "type": "object",
+      "description": "Let the caller leave a message. The call ends there; no output ports.",
+      "required": ["type", "mailbox"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "voicemail" },
+        "mailbox": { "$ref": "#/$defs/Id", "description": "The id of a mailbox." }
+      }
+    },
+    "HangUp": {
+      "type": "object",
+      "description": "End the call. No output ports.",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": { "type": { "const": "hang_up" } }
+    }
+  }
+}
