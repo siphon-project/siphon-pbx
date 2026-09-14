@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "../api/client";
 import type { QueueRecord, QueueSettings, QueueStrategy } from "../api/types";
+import { EditorPanel } from "../components/EditorPanel";
 import { Field, NumberInput, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
@@ -16,9 +17,10 @@ export const STRATEGIES: { value: QueueStrategy; label: string; hint: string }[]
   { value: "fewest_calls", label: "Fewest calls", hint: "The agent who has answered the fewest queue calls." },
 ];
 
-function blankQueue(): QueueSettings {
+/** A queue not saved yet: the usual timings, no agents, and no name. */
+function newQueue(): QueueSettings {
   return {
-    name: "Sales",
+    name: "",
     strategy: "least_recent",
     max_wait_secs: 180,
     join_when_empty: true,
@@ -32,33 +34,23 @@ function blankQueue(): QueueSettings {
   };
 }
 
+/** What the panel beside the list shows: nothing, a new queue not saved yet, or a saved one. */
+type Opened = null | "new" | { id: string };
+
 export function Queues() {
   const directory = useDirectory();
-  const [selected, setSelected] = useState<string | null>(null);
+  const [opened, setOpened] = useState<Opened>(null);
 
-  useEffect(() => {
-    if (!selected && directory.queues[0]) setSelected(directory.queues[0].id);
-  }, [directory.queues, selected]);
-
-  const create = async () => {
-    try {
-      const created = await api.queues.create(blankQueue());
-      await refresh("queues");
-      setSelected(created.id);
-      toast("Queue created");
-    } catch (error) {
-      toastError(error);
-    }
-  };
-
-  const record = directory.queues.find((queue) => queue.id === selected) ?? null;
+  const openedId = opened !== null && opened !== "new" ? opened.id : null;
+  const record = directory.queues.find((queue) => queue.id === openedId) ?? null;
+  const close = () => setOpened(null);
   return (
     <>
       <Topbar
         title="Queues"
         note={directory.loaded ? `${directory.queues.length} queues` : undefined}
         actions={
-          <button className="btn primary" type="button" onClick={() => void create()}>
+          <button className="btn primary" type="button" onClick={() => setOpened("new")}>
             <Icon name="plus" size={14} strokeWidth={1.8} />
             New queue
           </button>
@@ -67,24 +59,31 @@ export function Queues() {
       <div className="page">
         {!directory.loaded ? (
           <div className="loading">Loading…</div>
-        ) : directory.queues.length === 0 ? (
+        ) : directory.queues.length === 0 && opened !== "new" ? (
           <div className="card">
             <Empty title="No queues yet">
               <span>A queue holds callers in line and offers them to the agents you list, by the rule you pick.</span>
-              <button className="btn primary" type="button" onClick={() => void create()}>
-                Create a queue
+              <button className="btn primary" type="button" onClick={() => setOpened("new")}>
+                New queue
               </button>
             </Empty>
           </div>
         ) : (
           <div className="split">
             <div className="stack-tight">
+              {directory.queues.length === 0 ? (
+                <div className="card">
+                  <Empty title="No queues yet">
+                    <span>A queue holds callers in line and offers them to the agents you list, by the rule you pick.</span>
+                  </Empty>
+                </div>
+              ) : null}
               {directory.queues.map((queue) => (
                 <button
                   key={queue.id}
                   type="button"
-                  className={queue.id === selected ? "card panel card-choice selected" : "card panel card-choice"}
-                  onClick={() => setSelected(queue.id)}
+                  className={queue.id === openedId ? "card panel card-choice selected" : "card panel card-choice"}
+                  onClick={() => setOpened({ id: queue.id })}
                 >
                   <div className="row">
                     <span className="tile t-people">
@@ -99,7 +98,13 @@ export function Queues() {
                 </button>
               ))}
             </div>
-            {record ? <QueueEditor key={record.id} record={record} onDeleted={() => setSelected(null)} /> : null}
+            {opened === "new" ? (
+              <QueueEditor key="new" record={null} onClose={close} />
+            ) : record ? (
+              <QueueEditor key={record.id} record={record} onClose={close} />
+            ) : (
+              <div className="card panel hint">Pick a queue to see or change it, or make a new one.</div>
+            )}
           </div>
         )}
       </div>
@@ -107,33 +112,37 @@ export function Queues() {
   );
 }
 
-function QueueEditor({ record, onDeleted }: { record: QueueRecord; onDeleted: () => void }) {
+/** Edits a saved queue, or a new one (`record` null) that Save creates. */
+function QueueEditor({ record, onClose }: { record: QueueRecord | null; onClose: () => void }) {
   const directory = useDirectory();
-  const [settings, setSettings] = useState<QueueSettings>(strip(record));
+  const [settings, setSettings] = useState<QueueSettings>(() => (record ? strip(record) : newQueue()));
   const [removing, setRemoving] = useState(false);
   const [busy, setBusy] = useState(false);
-  const changed = JSON.stringify(settings) !== JSON.stringify(strip(record));
+  const changed = record === null || JSON.stringify(settings) !== JSON.stringify(strip(record));
+  const ready = settings.name.trim() !== "";
 
   const update = (patch: Partial<QueueSettings>) => setSettings({ ...settings, ...patch });
 
   const save = async () => {
     setBusy(true);
     try {
-      await api.queues.update(record.id, settings);
+      if (record) await api.queues.update(record.id, settings);
+      else await api.queues.create(settings);
       await refresh("queues");
-      toast("Queue saved");
+      toast(record ? "Queue saved" : "Queue created");
+      onClose();
     } catch (error) {
       toastError(error);
-    } finally {
       setBusy(false);
     }
   };
 
   const remove = async () => {
+    if (!record) return;
     try {
       await api.queues.remove(record.id);
       await refresh("queues");
-      onDeleted();
+      onClose();
       toast(`“${record.name}” deleted`);
     } catch (error) {
       toastError(error);
@@ -143,10 +152,34 @@ function QueueEditor({ record, onDeleted }: { record: QueueRecord; onDeleted: ()
   const free = directory.extensions.filter((extension) => !settings.members.some((member) => member.extension === extension.number));
 
   return (
-    <div className="card panel stack">
+    <EditorPanel
+      title={record ? record.name : "New queue"}
+      onClose={onClose}
+      footer={
+        <>
+          {record ? (
+            <button className="btn danger" type="button" style={{ marginRight: "auto" }} onClick={() => setRemoving(true)}>
+              Delete
+            </button>
+          ) : null}
+          <button className="btn" type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn primary" type="button" disabled={!changed || !ready || busy} onClick={() => void save()}>
+            {busy ? "Saving…" : !record ? "Save queue" : changed ? "Save changes" : "Saved"}
+          </button>
+        </>
+      }
+    >
       <div className="grid-2">
         <Field label="Name">
-          <input className="input" value={settings.name} onChange={(event) => update({ name: event.target.value })} />
+          <input
+            className="input"
+            value={settings.name}
+            placeholder="Sales"
+            autoFocus={!record}
+            onChange={(event) => update({ name: event.target.value })}
+          />
         </Field>
         <Field label="Who rings first" hint={STRATEGIES.find((entry) => entry.value === settings.strategy)?.hint}>
           <select className="select" value={settings.strategy} onChange={(event) => update({ strategy: event.target.value as QueueStrategy })}>
@@ -166,7 +199,10 @@ function QueueEditor({ record, onDeleted }: { record: QueueRecord; onDeleted: ()
         <Field label="Ring each agent for">
           <NumberInput value={settings.agent_ring_secs} min={5} max={300} suffix="s" onChange={(value) => update({ agent_ring_secs: value ?? 5 })} />
         </Field>
-        <Field label="Leave an agent alone after no answer">
+        <Field
+          label="Retry an agent after"
+          hint="An agent who lets an offered call ring out, or is busy or unreachable when offered one, gets no call from this queue for this long. Other free agents are tried meanwhile."
+        >
           <NumberInput value={settings.agent_retry_secs} min={0} max={300} suffix="s" onChange={(value) => update({ agent_retry_secs: value ?? 0 })} />
         </Field>
         <Field label="Wrap-up after a call">
@@ -332,24 +368,16 @@ function QueueEditor({ record, onDeleted }: { record: QueueRecord; onDeleted: ()
         <span className="hint">An agent who logs in takes queue calls only while logged in; the others always do.</span>
       </div>
 
-      <div className="panel-foot">
-        <button className="btn danger" type="button" onClick={() => setRemoving(true)}>
-          Delete
-        </button>
-        <button className="btn primary" type="button" disabled={!changed || busy} onClick={() => void save()}>
-          {busy ? "Saving…" : changed ? "Save changes" : "Saved"}
-        </button>
-      </div>
-      {removing ? (
+      {record && removing ? (
         <Confirm
           title={`Delete “${record.name}”?`}
-          message="A flow that sends callers into it keeps it."
+          message="Are you sure you want to delete this queue?"
           confirm="Delete"
           onConfirm={() => void remove()}
           onClose={() => setRemoving(false)}
         />
       ) : null}
-    </div>
+    </EditorPanel>
   );
 }
 

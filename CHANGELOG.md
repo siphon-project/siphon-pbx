@@ -184,3 +184,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   becomes `09:30`), a time that cannot be read is marked and keeps Save off, and the time the hours
   next change reads 24-hour too. Forcing a schedule by hand can last until the hours next change or
   until it is set back.
+- On the Queues page, New opens an unsaved queue (the usual timings, no agents) instead of creating
+  one named Sales straight away, which made a second New fail on the name and let a rename land on
+  the queue that was open before. Save creates or saves the queue and closes the panel, Cancel drops
+  the edits, and nothing is open until a queue or New is picked. The retry pause reads "Retry an
+  agent after" and says what it does: an agent who lets an offered call ring out, or is busy or
+  unreachable, gets no call from that queue for that long. Deleting a queue no longer claims a flow
+  that sends callers into it keeps it: a queue a flow still uses cannot be deleted.
