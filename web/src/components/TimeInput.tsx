@@ -7,22 +7,26 @@ import { parseClock } from "../clock";
 /**
  * The value is whatever was typed, so a half-typed time is not rewritten under the cursor. Leaving
  * the field puts a time it can read in HH:MM form (`930` becomes `09:30`); one it cannot read stays
- * as typed and is marked, and the page holding it does not save it.
+ * as typed and is marked, and the page holding it does not save it. The page can mark a time it can
+ * read too, when it cannot take it (an end that is not after its start).
  */
 export function TimeInput({
   value,
   onChange,
   allowEndOfDay = false,
+  refused = false,
   label,
 }: {
   value: string;
   onChange: (text: string) => void;
   /** Accept `24:00`, which only the end of a range may be. */
   allowEndOfDay?: boolean;
+  /** Mark the time although it can be read, because the page cannot take it. */
+  refused?: boolean;
   label?: string;
 }) {
   const [editing, setEditing] = useState(false);
-  const invalid = !editing && parseClock(value, { allowEndOfDay }) === null;
+  const invalid = !editing && (refused || parseClock(value, { allowEndOfDay }) === null);
   return (
     <input
       className={invalid ? "input mono time-input invalid" : "input mono time-input"}

@@ -169,6 +169,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   override's state reads "normal" in green or "override" in red wherever it shows, the block on the
   canvas included. Every override the API answers with lists those flows in `used_in`, found in one
   pass over the organisation's flows however many overrides there are.
+- Opening hours end on the day they start: a rule's end has to be after its start, `24:00` is the
+  end of the day, and a night shift is two rules, the second from `00:00`. A rule whose end was at or
+  before its start used to run past midnight. The migration to schema 11 rewrites each one as two
+  (Fri 22:00 to 06:00 becomes Fri 22:00 to 24:00 and Sat 00:00 to 06:00; one ending at 00:00 just
+  ends at 24:00), so stored schedules say what they said before, and it waits until instances of
+  older releases have stopped, since those could still save such a rule. The API refuses one with
+  422, and the schedule editor marks its end and keeps Save off.
 
 ### Fixed
 

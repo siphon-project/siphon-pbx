@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normaliseHours, parseClock } from "./clock";
+import { endNotAfterStart, normaliseHours, parseClock } from "./clock";
 
 describe("a clock time as someone types it", () => {
   it("becomes the 24-hour HH:MM the API takes", () => {
@@ -45,5 +45,43 @@ describe("opening hours as the schedule editor holds them", () => {
   it("cannot be sent while any time cannot be read", () => {
     expect(normaliseHours([{ days: ["mon"], start: "09:00", end: "17:3" }])).toBeNull();
     expect(normaliseHours([{ days: ["mon"], start: "24:00", end: "08:00" }])).toBeNull();
+  });
+
+  it("cannot be sent while a rule does not end after it starts", () => {
+    expect(normaliseHours([{ days: ["fri"], start: "22:00", end: "06:00" }])).toBeNull();
+    expect(normaliseHours([{ days: ["mon"], start: "18:00", end: "00:00" }])).toBeNull();
+    expect(normaliseHours([{ days: ["mon"], start: "9", end: "0900" }])).toBeNull();
+  });
+
+  it("send a night shift as two rules, the second from 00:00", () => {
+    expect(
+      normaliseHours([
+        { days: ["fri"], start: "22", end: "24" },
+        { days: ["sat"], start: "0", end: "6" },
+      ]),
+    ).toEqual([
+      { days: ["fri"], start: "22:00", end: "24:00" },
+      { days: ["sat"], start: "00:00", end: "06:00" },
+    ]);
+  });
+});
+
+describe("a rule's end against its start", () => {
+  it("is wrong at or before the start, since a rule ends on the day it starts", () => {
+    expect(endNotAfterStart({ start: "22:00", end: "06:00" })).toBe(true);
+    expect(endNotAfterStart({ start: "18:00", end: "00:00" })).toBe(true);
+    expect(endNotAfterStart({ start: "9", end: "09:00" })).toBe(true);
+  });
+
+  it("is fine later the same day, up to 24:00", () => {
+    expect(endNotAfterStart({ start: "22:00", end: "24" })).toBe(false);
+    expect(endNotAfterStart({ start: "00:00", end: "06:00" })).toBe(false);
+    expect(endNotAfterStart({ start: "08:59", end: "0900" })).toBe(false);
+  });
+
+  it("is not judged while either time cannot be read, which is marked on its own", () => {
+    expect(endNotAfterStart({ start: "22:0", end: "06:00" })).toBe(false);
+    expect(endNotAfterStart({ start: "22:00", end: "" })).toBe(false);
+    expect(endNotAfterStart({ start: "24:00", end: "08:00" })).toBe(false);
   });
 });

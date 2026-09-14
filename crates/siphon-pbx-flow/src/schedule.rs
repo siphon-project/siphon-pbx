@@ -2,8 +2,8 @@
 //!
 //! A schedule answers one question for an instant: is it inside hours, outside hours, or a holiday.
 //! Holidays win over opening hours for their whole local date. Opening hours are weekly rules with a
-//! start and an end in local wall-clock time; a rule whose end is not after its start runs past
-//! midnight into the next day.
+//! start and an end in local wall-clock time. A rule ends on the day it starts, at `24:00` at the
+//! latest, so a night shift is two rules: one to `24:00` and one from `00:00` on the following day.
 //!
 //! A schedule can be overridden by hand (a "we are closed today" switch). The override either stays
 //! until someone clears it, or lapses by itself at the schedule's next natural change, so a manual
@@ -35,9 +35,12 @@ pub enum ScheduleError {
     /// A weekly rule names no days.
     #[error("a weekly rule must apply to at least one day")]
     NoDays,
-    /// A weekly rule starts at `24:00`, or starts and ends at the same time.
-    #[error("a weekly rule must start before 24:00 and must not start and end at the same time")]
-    EmptyRule,
+    /// A weekly rule's end is not after its start. That includes a start of `24:00`, which nothing
+    /// can end after.
+    #[error(
+        "a weekly rule ends on the day it starts, so it cannot run from {start} to {end}: 24:00 is the end of the day, and a night shift is two rules, the second from 00:00"
+    )]
+    EndNotAfterStart { start: ClockTime, end: ClockTime },
 }
 
 /// What a schedule says about an instant.
@@ -76,22 +79,8 @@ pub enum Day {
 }
 
 impl Day {
-    const ALL: [Day; 7] = [
-        Day::Mon,
-        Day::Tue,
-        Day::Wed,
-        Day::Thu,
-        Day::Fri,
-        Day::Sat,
-        Day::Sun,
-    ];
-
     fn index(self) -> usize {
         self as usize
-    }
-
-    fn previous(self) -> Day {
-        Day::ALL[(self.index() + 6) % 7]
     }
 
     fn short_name(self) -> &'static str {
@@ -187,8 +176,9 @@ impl fmt::Display for ClockTime {
     }
 }
 
-/// Opening hours on some days of the week. The end is exclusive; an end at or before the start means
-/// the rule runs past midnight into the following day (a night shift, `22:00`-`06:00`).
+/// Opening hours on some days of the week, ending later on the day they start. The end is exclusive,
+/// and `24:00` runs to the end of the day. A night shift is two rules: Fri `22:00`-`24:00` and Sat
+/// `00:00`-`06:00`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "WeeklyRuleSpec", into = "WeeklyRuleSpec")]
 pub struct WeeklyRule {
@@ -206,13 +196,13 @@ struct WeeklyRuleSpec {
 }
 
 impl WeeklyRule {
-    /// A rule for `days` from `start` to `end`.
+    /// A rule for `days` from `start` to a later `end` on the same day.
     pub fn new(days: Vec<Day>, start: ClockTime, end: ClockTime) -> Result<Self, ScheduleError> {
         if days.is_empty() {
             return Err(ScheduleError::NoDays);
         }
-        if start.minute_of_day() >= MINUTES_PER_DAY || start == end {
-            return Err(ScheduleError::EmptyRule);
+        if end <= start {
+            return Err(ScheduleError::EndNotAfterStart { start, end });
         }
         let mut days = days;
         days.sort();
@@ -220,24 +210,11 @@ impl WeeklyRule {
         Ok(Self { days, start, end })
     }
 
-    fn crosses_midnight(&self) -> bool {
-        self.end <= self.start
-    }
-
-    fn applies_on(&self, day: Day) -> bool {
-        self.days.contains(&day)
-    }
-
     /// Whether this rule covers local `minute` on `day`.
     fn covers(&self, day: Day, minute: u16) -> bool {
-        let start = self.start.minute_of_day();
-        let end = self.end.minute_of_day();
-        if self.crosses_midnight() {
-            (self.applies_on(day) && minute >= start)
-                || (self.applies_on(day.previous()) && minute < end)
-        } else {
-            self.applies_on(day) && minute >= start && minute < end
-        }
+        self.days.contains(&day)
+            && minute >= self.start.minute_of_day()
+            && minute < self.end.minute_of_day()
     }
 
     /// `"Mon–Fri 08:30–17:30"`: consecutive days collapse into a range.
@@ -689,33 +666,34 @@ mod tests {
     }
 
     #[test]
-    fn an_overnight_rule_covers_the_small_hours_of_the_next_day() {
+    fn a_night_shift_is_two_rules_either_side_of_midnight() {
         let schedule = Schedule {
             name: "Night desk".to_owned(),
             time_zone: ZoneName::new("UTC").expect("zone"),
             weekly: vec![
-                WeeklyRule::new(vec![Day::Fri], time("22:00"), time("06:00")).expect("rule"),
+                WeeklyRule::new(vec![Day::Fri], time("22:00"), time("24:00")).expect("rule"),
+                WeeklyRule::new(vec![Day::Sat], time("00:00"), time("06:00")).expect("rule"),
             ],
             holidays: vec![],
         };
+        use ScheduleOutcome::{Inside, Outside};
+        // 2026-09-18 is a Friday.
+        for (instant, outcome, what) in [
+            ("2026-09-18T21:59:00Z", Outside, "Friday before the shift"),
+            ("2026-09-18T23:00:00Z", Inside, "Friday 23:00"),
+            ("2026-09-18T23:59:00Z", Inside, "Friday 23:59"),
+            ("2026-09-19T00:00:00Z", Inside, "Saturday 00:00"),
+            ("2026-09-19T05:59:00Z", Inside, "Saturday 05:59"),
+            ("2026-09-19T06:00:00Z", Outside, "Saturday 06:00"),
+            ("2026-09-17T23:00:00Z", Outside, "Thursday night"),
+            ("2026-09-18T01:00:00Z", Outside, "Friday 01:00"),
+        ] {
+            assert_eq!(schedule.evaluate(at(instant)).outcome, outcome, "{what}");
+        }
         assert_eq!(
-            schedule.evaluate(at("2026-09-18T23:00:00Z")).outcome,
-            ScheduleOutcome::Inside,
-            "Friday 23:00"
-        );
-        assert_eq!(
-            schedule.evaluate(at("2026-09-19T05:59:00Z")).outcome,
-            ScheduleOutcome::Inside,
-            "Saturday 05:59 belongs to Friday's shift"
-        );
-        assert_eq!(
-            schedule.evaluate(at("2026-09-19T06:00:00Z")).outcome,
-            ScheduleOutcome::Outside
-        );
-        assert_eq!(
-            schedule.evaluate(at("2026-09-17T23:00:00Z")).outcome,
-            ScheduleOutcome::Outside,
-            "Thursday night is not covered"
+            schedule.next_change_after(at("2026-09-18T23:00:00Z")),
+            Some(at("2026-09-19T06:00:00Z")),
+            "the shift does not change at midnight"
         );
     }
 
@@ -876,19 +854,33 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_needs_days_and_a_non_empty_span() {
+    fn a_rule_needs_days_and_an_end_after_its_start() {
         assert_eq!(
             WeeklyRule::new(vec![], time("08:00"), time("09:00")),
             Err(ScheduleError::NoDays)
         );
-        assert_eq!(
-            WeeklyRule::new(vec![Day::Mon], time("08:00"), time("08:00")),
-            Err(ScheduleError::EmptyRule)
-        );
-        assert_eq!(
-            WeeklyRule::new(vec![Day::Mon], time("24:00"), time("08:00")),
-            Err(ScheduleError::EmptyRule)
-        );
+        for (start, end) in [
+            ("08:00", "08:00"),
+            ("22:00", "06:00"),
+            ("18:00", "00:00"),
+            ("24:00", "08:00"),
+            ("24:00", "24:00"),
+        ] {
+            assert_eq!(
+                WeeklyRule::new(vec![Day::Mon], time(start), time(end)),
+                Err(ScheduleError::EndNotAfterStart {
+                    start: time(start),
+                    end: time(end)
+                }),
+                "{start} to {end}"
+            );
+        }
+        let message = WeeklyRule::new(vec![Day::Fri], time("22:00"), time("06:00"))
+            .expect_err("a rule past midnight")
+            .to_string();
+        assert!(message.contains("ends on the day it starts"), "{message}");
+        assert!(message.contains("a night shift is two rules"), "{message}");
+        assert!(WeeklyRule::new(vec![Day::Mon], time("00:00"), time("24:00")).is_ok());
     }
 
     #[test]
@@ -921,5 +913,15 @@ mod tests {
         assert!(serde_json::from_str::<Schedule>(empty_rule).is_err());
         let bad_time = r#"{ "name": "x", "time_zone": "UTC", "weekly": [{ "days": ["mon"], "start": "25:00", "end": "26:00" }] }"#;
         assert!(serde_json::from_str::<Schedule>(bad_time).is_err());
+    }
+
+    #[test]
+    fn json_with_a_rule_running_past_midnight_is_refused() {
+        let night = r#"{ "name": "x", "time_zone": "UTC", "weekly": [{ "days": ["fri"], "start": "22:00", "end": "06:00" }] }"#;
+        let refused = serde_json::from_str::<Schedule>(night).expect_err("refused");
+        assert!(
+            refused.to_string().contains("ends on the day it starts"),
+            "{refused}"
+        );
     }
 }

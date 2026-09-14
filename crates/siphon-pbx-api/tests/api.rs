@@ -2058,6 +2058,65 @@ async fn a_flow_is_built_published_and_simulated_over_the_api() {
 }
 
 #[tokio::test]
+async fn a_schedule_rule_running_past_midnight_is_refused_with_the_reason() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let past_midnight = json!({ "name": "Night desk", "time_zone": "Europe/Amsterdam",
+        "weekly": [ { "days": ["fri"], "start": "22:00", "end": "06:00" } ] });
+    let refused_reason = |reply: &Reply| {
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.body
+        );
+        let message = reply.body["error"]["message"].as_str().expect("message");
+        assert!(
+            message.contains("a weekly rule ends on the day it starts")
+                && message.contains("a night shift is two rules"),
+            "{message}"
+        );
+    };
+
+    refused_reason(
+        &office
+            .json("POST", "/api/v1/schedules", past_midnight.clone())
+            .await,
+    );
+
+    // Written as two rules, the same shift is saved; changing it back is refused and changes nothing.
+    let two_rules = json!({ "name": "Night desk", "time_zone": "Europe/Amsterdam",
+        "weekly": [ { "days": ["fri"], "start": "22:00", "end": "24:00" },
+                    { "days": ["sat"], "start": "00:00", "end": "06:00" } ] });
+    let created = office
+        .json("POST", "/api/v1/schedules", two_rules.clone())
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(
+        created.body["summary"],
+        json!(["Fri 22:00–24:00", "Sat 00:00–06:00"])
+    );
+    let schedule = created.body["id"].as_str().expect("id").to_owned();
+    refused_reason(
+        &office
+            .json(
+                "PUT",
+                &format!("/api/v1/schedules/{schedule}"),
+                past_midnight,
+            )
+            .await,
+    );
+    assert_eq!(
+        office
+            .get(&format!("/api/v1/schedules/{schedule}"))
+            .await
+            .body["weekly"],
+        two_rules["weekly"]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn metrics_report_the_size_of_the_configuration_and_what_the_api_did() {
     let test = TestDatabase::migrated().await.expect("test database");
     let (_operator, mut app) = onboard(&test).await;

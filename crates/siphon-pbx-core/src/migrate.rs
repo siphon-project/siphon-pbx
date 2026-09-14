@@ -111,6 +111,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 7,
         sql: include_str!("../migrations/0010_api_tokens.sql"),
     },
+    // Contracting: an older release reads a rule ending at or before its start as running past
+    // midnight and can still save one, which this release refuses to read, so every running instance
+    // must be at schema 11 or newer first.
+    Migration {
+        version: 11,
+        name: "opening hours within a day",
+        compatible_from: 11,
+        sql: include_str!("../migrations/0011_opening_hours_within_a_day.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -5,7 +5,7 @@
 //! `SIPHON_PBX_TEST_DATABASE_URL`, a URL for a role allowed to create databases.
 
 use crate::db::Database;
-use crate::migrate::{MIGRATIONS, migrate};
+use crate::migrate::{MIGRATIONS, Migration, latest_version, migrate};
 use crate::password::random_hex;
 
 /// The variable naming the test server.
@@ -60,13 +60,24 @@ impl TestDatabase {
 
     /// Create a database with this release's migrations applied.
     pub async fn migrated() -> Result<Self, String> {
+        Self::migrated_to(latest_version()).await
+    }
+
+    /// Create a database with this release's migrations applied up to schema `version`, as an older
+    /// release left it, so a test can store what that release wrote before the later migrations run.
+    pub async fn migrated_to(version: i32) -> Result<Self, String> {
         let test = Self::empty().await?;
         let mut connection = test
             .database
             .get()
             .await
             .map_err(|error| error.to_string())?;
-        migrate(&mut connection, MIGRATIONS)
+        let migrations: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .take_while(|migration| migration.version <= version)
+            .collect();
+        migrate(&mut connection, &migrations)
             .await
             .map_err(|error| error.to_string())?;
         drop(connection);

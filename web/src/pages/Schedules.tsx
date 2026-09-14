@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { Day, Holiday, OverrideReset, Schedule, ScheduleOutcome, ScheduleRecord, ScheduleStatus, WeeklyRule } from "../api/types";
-import { normaliseHours } from "../clock";
+import { endNotAfterStart, normaliseHours } from "../clock";
 import { EditorPanel } from "../components/EditorPanel";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
@@ -166,7 +166,8 @@ function ScheduleEditor({
     api.schedules.status(id).then(setStatus, toastError);
   }, [id, updatedAt]);
 
-  // The hours as they would be saved: null while a time cannot be read, which keeps Save off.
+  // The hours as they would be saved: null while a time cannot be read or a rule does not end after
+  // it starts, which keeps Save off.
   const hours = normaliseHours(weekly);
   const changed =
     record === null ||
@@ -322,6 +323,7 @@ function ScheduleEditor({
                 value={rule.end}
                 label="End"
                 allowEndOfDay
+                refused={endNotAfterStart(rule)}
                 onChange={(end) => setWeekly(weekly.map((candidate, other) => (other === index ? { ...candidate, end } : candidate)))}
               />
               <button className="ghost" type="button" aria-label="Remove rule" onClick={() => setWeekly(weekly.filter((_, other) => other !== index))}>
@@ -334,7 +336,9 @@ function ScheduleEditor({
           <Icon name="plus" size={13} strokeWidth={1.8} />
           Add hours
         </button>
-        <span className="hint">An end at or before the start runs past midnight, for a night shift.</span>
+        <span className="hint">
+          A rule ends on the day it starts, and 24:00 is the end of the day. A night shift is two rules, the second from 00:00.
+        </span>
       </div>
 
       <div className="stack-tight">

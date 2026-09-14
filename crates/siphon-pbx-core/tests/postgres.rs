@@ -342,6 +342,166 @@ async fn a_contracting_migration_waits_for_older_instances_to_stop() {
     test.finish().await.expect("cleanup");
 }
 
+/// A schedule's stored definition, or a part of it, as the database holds it.
+async fn stored_definition(test: &TestDatabase, id: &ScheduleId, path: &str) -> serde_json::Value {
+    let connection = test.database.get().await.expect("connection");
+    let text: String = connection
+        .query_one(
+            "SELECT (definition #> $2::text::text[])::text FROM schedules WHERE id = $1::text::uuid",
+            &[&id.as_str(), &path],
+        )
+        .await
+        .expect("schedule")
+        .get(0);
+    serde_json::from_str(&text).expect("json")
+}
+
+#[tokio::test]
+async fn stored_rules_running_past_midnight_become_two_rules_that_say_the_same() {
+    // Schema 10 is the last whose release read an end at or before the start as running past
+    // midnight, and wrote such rules.
+    let test = TestDatabase::migrated_to(10).await.expect("test database");
+    let database = &test.database;
+    let mut connection = database.get().await.expect("connection");
+    let tenant = TenantId::new(
+        connection
+            .query_one(
+                "INSERT INTO tenants (name, time_zone) VALUES ('Example Office', 'UTC')
+                 RETURNING id::text",
+                &[],
+            )
+            .await
+            .expect("organisation")
+            .get::<_, String>(0),
+    );
+    let mut stored = Vec::new();
+    for definition in [
+        r#"{ "name": "Night desk", "time_zone": "UTC", "holidays": [], "weekly": [
+               { "days": ["fri"], "start": "22:00", "end": "06:00" },
+               { "days": ["mon","tue","wed","thu","fri"], "start": "08:30", "end": "17:30" },
+               { "days": ["sat","sun"], "start": "23:00", "end": "01:30" } ] }"#,
+        r#"{ "name": "Evening line", "time_zone": "UTC", "holidays": [], "weekly": [
+               { "days": ["mon","tue","wed","thu","fri"], "start": "18:00", "end": "00:00" } ] }"#,
+        r#"{ "name": "Office hours", "time_zone": "Europe/Amsterdam",
+             "holidays": [ { "name": "Christmas", "date": "2026-12-25", "annual": true } ], "weekly": [
+               { "days": ["mon","tue","wed","thu","fri"], "start": "08:30", "end": "17:30" } ] }"#,
+    ] {
+        let row = connection
+            .query_one(
+                "INSERT INTO schedules (tenant_id, definition) VALUES ($1::text::uuid, $2::text::jsonb)
+                 RETURNING id::text",
+                &[&tenant.as_str(), &definition],
+            )
+            .await
+            .expect("schedule as an older release stored it");
+        stored.push(ScheduleId::from(row.get::<_, String>(0)));
+    }
+    let [night_desk, evening_line, office_hours] = stored.try_into().expect("three schedules");
+    assert!(
+        matches!(
+            schedules::get(database, &tenant, &night_desk).await,
+            Err(Error::Corrupt { .. })
+        ),
+        "this release cannot read a rule running past midnight"
+    );
+    let office_before = stored_definition(&test, &office_hours, "{}").await;
+
+    let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    assert_eq!(report.applied, vec![11]);
+    drop(connection);
+
+    // An overnight rule becomes its days up to 24:00 and the following days from 00:00, in its place.
+    let night_desk_rules = serde_json::json!([
+        { "days": ["fri"], "start": "22:00", "end": "24:00" },
+        { "days": ["sat"], "start": "00:00", "end": "06:00" },
+        { "days": ["mon", "tue", "wed", "thu", "fri"], "start": "08:30", "end": "17:30" },
+        { "days": ["sat", "sun"], "start": "23:00", "end": "24:00" },
+        { "days": ["mon", "sun"], "start": "00:00", "end": "01:30" },
+    ]);
+    // One that ended at 00:00 had nothing after midnight: it just ends at 24:00.
+    let evening_line_rules = serde_json::json!([
+        { "days": ["mon", "tue", "wed", "thu", "fri"], "start": "18:00", "end": "24:00" },
+    ]);
+    assert_eq!(
+        stored_definition(&test, &night_desk, "{weekly}").await,
+        night_desk_rules
+    );
+    assert_eq!(
+        stored_definition(&test, &evening_line, "{weekly}").await,
+        evening_line_rules
+    );
+    assert_eq!(
+        stored_definition(&test, &office_hours, "{}").await,
+        office_before,
+        "a schedule without such a rule is left as it was"
+    );
+
+    let night_desk = schedules::get(database, &tenant, &night_desk)
+        .await
+        .expect("night desk reads");
+    let evening_line = schedules::get(database, &tenant, &evening_line)
+        .await
+        .expect("evening line reads");
+    schedules::get(database, &tenant, &office_hours)
+        .await
+        .expect("office hours reads");
+    assert_eq!(night_desk.schedule.name, "Night desk");
+    assert_eq!(
+        serde_json::to_value(&night_desk.schedule.weekly).unwrap(),
+        night_desk_rules
+    );
+    assert_eq!(
+        serde_json::to_value(&evening_line.schedule.weekly).unwrap(),
+        evening_line_rules
+    );
+
+    // What the hours say is what they said before, in UTC; 2026-09-18 is a Friday.
+    use ScheduleOutcome::{Inside, Outside};
+    for (record, instant, expected) in [
+        (&night_desk, "2026-09-18T17:29:00Z", Inside),
+        (&night_desk, "2026-09-18T21:59:00Z", Outside),
+        (&night_desk, "2026-09-18T22:00:00Z", Inside),
+        (&night_desk, "2026-09-18T23:59:00Z", Inside),
+        (&night_desk, "2026-09-19T00:00:00Z", Inside),
+        (&night_desk, "2026-09-19T05:59:00Z", Inside),
+        (&night_desk, "2026-09-19T06:00:00Z", Outside),
+        (&night_desk, "2026-09-18T00:30:00Z", Outside),
+        (&night_desk, "2026-09-19T23:30:00Z", Inside),
+        (&night_desk, "2026-09-20T01:29:00Z", Inside),
+        (&night_desk, "2026-09-20T01:30:00Z", Outside),
+        (&night_desk, "2026-09-20T23:00:00Z", Inside),
+        (&night_desk, "2026-09-21T00:00:00Z", Inside),
+        (&night_desk, "2026-09-21T01:30:00Z", Outside),
+        (&night_desk, "2026-09-22T00:30:00Z", Outside),
+        (&evening_line, "2026-09-16T17:59:00Z", Outside),
+        (&evening_line, "2026-09-16T18:00:00Z", Inside),
+        (&evening_line, "2026-09-16T23:59:00Z", Inside),
+        (&evening_line, "2026-09-17T00:00:00Z", Outside),
+        (&evening_line, "2026-09-19T00:30:00Z", Outside),
+    ] {
+        assert_eq!(
+            record.schedule.evaluate(instant.parse().unwrap()).outcome,
+            expected,
+            "{} at {instant}",
+            record.schedule.name
+        );
+    }
+    assert_eq!(
+        night_desk
+            .schedule
+            .next_change_after("2026-09-18T23:00:00Z".parse().unwrap()),
+        Some("2026-09-19T06:00:00Z".parse().unwrap()),
+        "Friday's shift still runs to 06:00 without a change at midnight"
+    );
+    assert_eq!(
+        evening_line
+            .schedule
+            .next_change_after("2026-09-16T23:00:00Z".parse().unwrap()),
+        Some("2026-09-17T00:00:00Z".parse().unwrap())
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_invited_administrator_signs_in_only_for_their_own_organisation() {
     let (test, tenant, user) = set_up().await;

@@ -18,13 +18,27 @@ export function parseClock(text: string, { allowEndOfDay = false }: { allowEndOf
   return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
 }
 
-/** Weekly rules with every time in its `HH:MM` form, or null while any time cannot be read. */
+/**
+ * Whether a rule's end is at or before its start, once both times can be read. A rule ends on the day
+ * it starts, so such a rule cannot be saved; a time that cannot be read is marked on its own instead.
+ */
+export function endNotAfterStart(rule: Pick<WeeklyRule, "start" | "end">): boolean {
+  const start = parseClock(rule.start);
+  const end = parseClock(rule.end, { allowEndOfDay: true });
+  // Both are HH:MM, so they compare as text.
+  return start !== null && end !== null && end <= start;
+}
+
+/**
+ * Weekly rules with every time in its `HH:MM` form, or null while any time cannot be read or a rule
+ * does not end after it starts.
+ */
 export function normaliseHours(weekly: WeeklyRule[]): WeeklyRule[] | null {
   const rules: WeeklyRule[] = [];
   for (const rule of weekly) {
     const start = parseClock(rule.start);
     const end = parseClock(rule.end, { allowEndOfDay: true });
-    if (start === null || end === null) return null;
+    if (start === null || end === null || end <= start) return null;
     rules.push({ ...rule, start, end });
   }
   return rules;
