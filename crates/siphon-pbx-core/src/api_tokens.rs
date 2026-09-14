@@ -1,0 +1,334 @@
+//! API tokens: how a program works with an organisation's setup without a browser session. A token is
+//! shown once, when it is issued; what is kept is its SHA-256, and its last four characters so an
+//! administrator can tell tokens apart. A token belongs to one organisation, carries the scopes it was
+//! issued with, and expires.
+
+use std::collections::BTreeSet;
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+use tokio_postgres::GenericClient;
+
+use crate::audit::{self, Actor};
+use crate::db::Database;
+use crate::error::{Error, Result, conflict_on_duplicate};
+use crate::{ApiTokenId, TenantId, clean_name, is_uuid, password, time};
+
+/// What every token starts with, so one pasted where it should not be is easy to recognise.
+pub const PREFIX: &str = "spbx_";
+/// How long a token lasts unless the administrator says otherwise.
+pub const DEFAULT_LIFETIME_DAYS: u32 = 90;
+/// The shortest and longest lifetime a token may be given, in days.
+pub const LIFETIME_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
+/// How many of a token's last characters are kept to tell it apart.
+const HINT_CHARS: usize = 4;
+/// The random bytes in a token, written as hex after the prefix.
+const TOKEN_BYTES: usize = 32;
+
+/// What a token may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Scope {
+    /// Read flows, their versions, and what a flow can name.
+    #[serde(rename = "flows:read")]
+    FlowsRead,
+}
+
+impl Scope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FlowsRead => "flows:read",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "flows:read" => Some(Self::FlowsRead),
+            _ => None,
+        }
+    }
+}
+
+/// A token as the list shows it: never the token itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApiToken {
+    pub id: ApiTokenId,
+    pub name: String,
+    /// The token's last characters.
+    pub hint: String,
+    pub scopes: Vec<Scope>,
+    /// The name of whoever issued it, if their account still exists.
+    pub created_by: Option<String>,
+    pub created_at: jiff::Timestamp,
+    pub expires_at: jiff::Timestamp,
+    pub last_used_at: Option<jiff::Timestamp>,
+}
+
+/// A token to issue.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewToken {
+    pub name: String,
+    pub scopes: Vec<Scope>,
+    /// Days until it expires; [`DEFAULT_LIFETIME_DAYS`] if not given.
+    #[serde(default)]
+    pub expires_in_days: Option<u32>,
+}
+
+/// A token just issued. The token is in this and nowhere else; no `Debug`, so it cannot end up in a
+/// log.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct IssuedToken {
+    pub token: String,
+    #[serde(flatten)]
+    pub details: ApiToken,
+}
+
+/// A new token and the hash to keep of it.
+fn generate() -> Result<(String, Vec<u8>)> {
+    let token = format!("{PREFIX}{}", password::random_hex(TOKEN_BYTES)?);
+    let hash = password::token_hash(&token);
+    Ok((token, hash))
+}
+
+/// The last characters of a token, kept to tell it apart.
+fn hint(token: &str) -> &str {
+    token
+        .get(token.len().saturating_sub(HINT_CHARS)..)
+        .unwrap_or_default()
+}
+
+/// The cleaned name, the scopes (each once) and the lifetime in hours, or why the token is refused.
+fn checked(new: &NewToken) -> Result<(String, Vec<&'static str>, i32)> {
+    let name = clean_name("token", &new.name)?;
+    if new.scopes.is_empty() {
+        return Err(Error::Invalid(
+            "a token needs at least one scope".to_owned(),
+        ));
+    }
+    let days = new.expires_in_days.unwrap_or(DEFAULT_LIFETIME_DAYS);
+    if !LIFETIME_DAYS.contains(&days) {
+        return Err(Error::Invalid(format!(
+            "a token lasts between {} and {} days",
+            LIFETIME_DAYS.start(),
+            LIFETIME_DAYS.end()
+        )));
+    }
+    // Hours rather than days: a day in timestamp arithmetic follows the session's time zone, and an
+    // expiry should not move by an hour because a daylight saving change falls in between.
+    let hours = i32::try_from(days.saturating_mul(24))
+        .map_err(|_| Error::Invalid("the lifetime is out of range".to_owned()))?;
+    let scopes = new
+        .scopes
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Scope::as_str)
+        .collect();
+    Ok((name, scopes, hours))
+}
+
+const COLUMNS: &str = "api_tokens.id::text, api_tokens.name, api_tokens.hint, api_tokens.scopes,
+    users.name, api_tokens.created_at, api_tokens.expires_at, api_tokens.last_used_at";
+
+const FROM: &str = "FROM api_tokens LEFT JOIN users ON users.id = api_tokens.created_by";
+
+fn from_row(row: &tokio_postgres::Row) -> Result<ApiToken> {
+    let scopes = row
+        .get::<_, Vec<String>>(3)
+        .iter()
+        .map(|scope| {
+            Scope::parse(scope).ok_or_else(|| Error::Corrupt {
+                what: "API token",
+                reason: format!("{scope} is not a scope this release knows"),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ApiToken {
+        id: ApiTokenId::new(row.get::<_, String>(0)),
+        name: row.get(1),
+        hint: row.get(2),
+        scopes,
+        created_by: row.get(4),
+        created_at: time::timestamp(row.get::<_, SystemTime>(5))?,
+        expires_at: time::timestamp(row.get::<_, SystemTime>(6))?,
+        last_used_at: row
+            .get::<_, Option<SystemTime>>(7)
+            .map(time::timestamp)
+            .transpose()?,
+    })
+}
+
+async fn fetch(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &ApiTokenId,
+) -> Result<ApiToken> {
+    let row = client
+        .query_opt(
+            &format!(
+                "SELECT {COLUMNS} {FROM}
+                 WHERE api_tokens.tenant_id = $1::text::uuid AND api_tokens.id = $2::text::uuid"
+            ),
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("API token"))?;
+    from_row(&row)
+}
+
+/// The organisation's tokens, by name.
+pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<ApiToken>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT {COLUMNS} {FROM} WHERE api_tokens.tenant_id = $1::text::uuid
+                 ORDER BY api_tokens.name"
+            ),
+            &[&tenant.as_str()],
+        )
+        .await?;
+    rows.iter().map(from_row).collect()
+}
+
+/// Issue a token for the organisation.
+pub async fn issue(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    new: &NewToken,
+) -> Result<IssuedToken> {
+    let (name, scopes, hours) = checked(new)?;
+    let (token, token_hash) = generate()?;
+    // A token names the organisation's account that issued it; an operator has none there.
+    let created_by = match by {
+        Actor::User(user) => Some(user.user_id.as_str()),
+        Actor::Operator(_) => None,
+    };
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let id: String = transaction
+        .query_one(
+            "INSERT INTO api_tokens (tenant_id, name, token_hash, hint, scopes, created_by, expires_at)
+             VALUES ($1::text::uuid, $2, $3, $4, $5, $6::text::uuid, now() + make_interval(hours => $7))
+             RETURNING id::text",
+            &[
+                &tenant.as_str(),
+                &name,
+                &token_hash,
+                &hint(&token),
+                &scopes,
+                &created_by,
+                &hours,
+            ],
+        )
+        .await
+        .map_err(conflict_on_duplicate(|| {
+            format!("a token named \u{201c}{name}\u{201d} already exists")
+        }))?
+        .get(0);
+    let details = fetch(&transaction, tenant, &ApiTokenId::new(id)).await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "token.issued",
+        &details.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(IssuedToken { token, details })
+}
+
+/// Revoke a token: it stops working at once.
+pub async fn revoke(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &ApiTokenId,
+) -> Result<()> {
+    if !is_uuid(id.as_str()) {
+        return Err(Error::NotFound("API token"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let name: String = transaction
+        .query_opt(
+            "DELETE FROM api_tokens WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             RETURNING name",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("API token"))?
+        .get(0);
+    audit::record(&transaction, Some(tenant), by, "token.revoked", &name).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new(scopes: Vec<Scope>, expires_in_days: Option<u32>) -> NewToken {
+        NewToken {
+            name: " Flow builder ".to_owned(),
+            scopes,
+            expires_in_days,
+        }
+    }
+
+    #[test]
+    fn a_token_is_the_prefix_and_random_hex_and_its_whole_text_is_hashed() {
+        let (token, hash) = generate().expect("token");
+        let (other, _) = generate().expect("token");
+        assert_ne!(token, other);
+        let random = token.strip_prefix(PREFIX).expect("prefix");
+        assert_eq!(random.len(), 2 * TOKEN_BYTES);
+        assert!(random.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(hash, password::token_hash(&token));
+        assert_eq!(hint(&token).len(), HINT_CHARS);
+        assert!(token.ends_with(hint(&token)));
+        assert_eq!(hint("abc"), "abc");
+    }
+
+    #[test]
+    fn a_token_needs_a_name_a_scope_and_a_lifetime_within_bounds() {
+        let (name, scopes, hours) =
+            checked(&new(vec![Scope::FlowsRead, Scope::FlowsRead], None)).expect("valid");
+        assert_eq!(name, "Flow builder");
+        assert_eq!(scopes, vec!["flows:read"], "each scope once");
+        assert_eq!(hours, 90 * 24);
+        assert_eq!(
+            checked(&new(vec![Scope::FlowsRead], Some(365)))
+                .expect("valid")
+                .2,
+            365 * 24
+        );
+        assert!(checked(&new(vec![], None)).is_err());
+        assert!(checked(&new(vec![Scope::FlowsRead], Some(0))).is_err());
+        assert!(checked(&new(vec![Scope::FlowsRead], Some(366))).is_err());
+        let mut unnamed = new(vec![Scope::FlowsRead], None);
+        unnamed.name = "  ".to_owned();
+        assert!(checked(&unnamed).is_err());
+    }
+
+    #[test]
+    fn scopes_are_written_as_the_api_names_them_and_unknown_ones_are_refused() {
+        assert_eq!(
+            serde_json::to_string(&Scope::FlowsRead).expect("json"),
+            "\"flows:read\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Scope>("\"flows:read\"").expect("scope"),
+            Scope::FlowsRead
+        );
+        assert!(serde_json::from_str::<Scope>("\"flows:write\"").is_err());
+        assert_eq!(
+            Scope::parse(Scope::FlowsRead.as_str()),
+            Some(Scope::FlowsRead)
+        );
+        assert_eq!(Scope::parse("flows:write"), None);
+    }
+}

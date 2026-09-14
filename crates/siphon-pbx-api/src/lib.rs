@@ -168,6 +168,11 @@ pub fn router(state: AppState) -> Router {
         .route("/system", get(routes::system::system))
         .route("/audit", get(routes::audit::list))
         .route(
+            "/tokens",
+            get(routes::tokens::list).post(routes::tokens::issue),
+        )
+        .route("/tokens/{id}", delete(routes::tokens::revoke))
+        .route(
             "/extensions",
             get(routes::extensions::list).post(routes::extensions::create),
         )

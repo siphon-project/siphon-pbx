@@ -7,6 +7,7 @@
 // Test helpers unwrap: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
 use siphon_pbx_core::audit::{self, Actor, AuditScope};
 use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture::{self, CaptureScope, Packet};
@@ -25,7 +26,8 @@ use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::TestDatabase;
 use siphon_pbx_core::toggles::{self, ToggleSettings};
 use siphon_pbx_core::{
-    TenantId, UserId, directory, instances, prompts, queues, sessions, sip_credentials,
+    ApiTokenId, TenantId, UserId, directory, instances, password, prompts, queues, sessions,
+    sip_credentials,
 };
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
@@ -2342,6 +2344,155 @@ async fn what_an_operator_changes_is_in_the_audit_log_under_their_name() {
         .expect("audit log");
     let paged: Vec<&str> = page.iter().map(|entry| entry.action.as_str()).collect();
     assert_eq!(paged, vec!["invite.accepted", "invite.issued"]);
+    test.finish().await.expect("cleanup");
+}
+
+fn new_token(name: &str, scopes: Vec<Scope>, expires_in_days: Option<u32>) -> NewToken {
+    NewToken {
+        name: name.to_owned(),
+        scopes,
+        expires_in_days,
+    }
+}
+
+#[tokio::test]
+async fn an_api_token_is_shown_once_kept_as_a_hash_and_revoked_by_its_organisation() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    let issued = api_tokens::issue(
+        database,
+        by,
+        &tenant,
+        &new_token(" Flow builder ", vec![Scope::FlowsRead], None),
+    )
+    .await
+    .expect("token");
+    assert!(issued.token.starts_with("spbx_"), "a recognisable prefix");
+    assert_eq!(issued.token.len(), "spbx_".len() + 64);
+    let token = &issued.details;
+    assert_eq!(token.name, "Flow builder");
+    assert_eq!(token.hint, issued.token[issued.token.len() - 4..]);
+    assert_eq!(token.scopes, vec![Scope::FlowsRead]);
+    assert_eq!(token.created_by.as_deref(), Some("Alex Morgan"));
+    assert_eq!(token.last_used_at, None);
+    assert_eq!(
+        token.expires_at.as_second() - token.created_at.as_second(),
+        90 * 24 * 60 * 60,
+        "90 days unless asked otherwise"
+    );
+
+    // Only its hash is kept: the token itself is nowhere in the row.
+    let connection = database.get().await.expect("connection");
+    let row = connection
+        .query_one(
+            "SELECT token_hash, strpos(api_tokens::text, $2) FROM api_tokens WHERE id = $1::text::uuid",
+            &[&token.id.as_str(), &&issued.token["spbx_".len()..]],
+        )
+        .await
+        .expect("row");
+    assert_eq!(
+        row.get::<_, Vec<u8>>(0),
+        password::token_hash(&issued.token)
+    );
+    assert_eq!(row.get::<_, i32>(1), 0);
+    drop(connection);
+
+    // A name is used once per organisation; a token needs a scope and a lifetime of 1 to 365 days.
+    assert!(matches!(
+        api_tokens::issue(
+            database,
+            by,
+            &tenant,
+            &new_token("Flow builder", vec![Scope::FlowsRead], None)
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    for refused in [
+        new_token("No scope", vec![], None),
+        new_token("Never lasts", vec![Scope::FlowsRead], Some(0)),
+        new_token("Lasts too long", vec![Scope::FlowsRead], Some(366)),
+    ] {
+        assert!(
+            matches!(
+                api_tokens::issue(database, by, &tenant, &refused).await,
+                Err(Error::Invalid(_))
+            ),
+            "{}",
+            refused.name
+        );
+    }
+    let short = api_tokens::issue(
+        database,
+        by,
+        &tenant,
+        &new_token("A day", vec![Scope::FlowsRead], Some(1)),
+    )
+    .await
+    .expect("token");
+    assert_eq!(
+        short.details.expires_at.as_second() - short.details.created_at.as_second(),
+        24 * 60 * 60
+    );
+    let names = |tokens: Vec<api_tokens::ApiToken>| -> Vec<String> {
+        tokens.into_iter().map(|token| token.name).collect()
+    };
+    assert_eq!(
+        names(api_tokens::list(database, &tenant).await.expect("list")),
+        vec!["A day", "Flow builder"]
+    );
+
+    // Another organisation sees none of them and cannot revoke one.
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("organisation");
+    assert!(
+        api_tokens::list(database, &other)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert!(matches!(
+        api_tokens::revoke(database, Actor::Operator(&operator), &other, &token.id).await,
+        Err(Error::NotFound(_))
+    ));
+
+    api_tokens::revoke(database, by, &tenant, &token.id)
+        .await
+        .expect("revoke");
+    assert!(matches!(
+        api_tokens::revoke(database, by, &tenant, &token.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        api_tokens::revoke(database, by, &tenant, &ApiTokenId::new("not-a-uuid")).await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(
+        names(api_tokens::list(database, &tenant).await.expect("list")),
+        vec!["A day"]
+    );
+
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log");
+    let recorded: Vec<(&str, &str)> = log
+        .iter()
+        .take_while(|entry| entry.action.starts_with("token."))
+        .map(|entry| (entry.action.as_str(), entry.subject.as_str()))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            ("token.revoked", "Flow builder"),
+            ("token.issued", "A day"),
+            ("token.issued", "Flow builder"),
+        ]
+    );
     test.finish().await.expect("cleanup");
 }
 

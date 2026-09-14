@@ -12,3 +12,4 @@ pub mod queues;
 pub mod schedules;
 pub mod system;
 pub mod toggles;
+pub mod tokens;

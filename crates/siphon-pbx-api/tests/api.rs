@@ -151,6 +151,65 @@ impl App {
     }
 }
 
+#[tokio::test]
+async fn an_organisation_issues_lists_and_revokes_its_api_tokens() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    let issued = office
+        .json(
+            "POST",
+            "/api/v1/tokens",
+            json!({ "name": "Flow builder", "scopes": ["flows:read"] }),
+        )
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    assert_eq!(issued.cache_control.as_deref(), Some("no-store"));
+    let token = issued.body["token"].as_str().expect("token").to_owned();
+    assert!(token.starts_with("spbx_"), "{token}");
+    assert_eq!(issued.body["name"], "Flow builder");
+    assert_eq!(issued.body["scopes"], json!(["flows:read"]));
+    assert_eq!(issued.body["created_by"], "Alex Morgan");
+    let id = issued.body["id"].as_str().expect("id").to_owned();
+
+    // A scope that nothing honours yet is refused rather than stored.
+    let writer = office
+        .json(
+            "POST",
+            "/api/v1/tokens",
+            json!({ "name": "Writer", "scopes": ["flows:write"] }),
+        )
+        .await;
+    assert!(writer.status.is_client_error(), "{}", writer.body);
+
+    // The list names a token by its last characters and never carries it.
+    let listed = office.get("/api/v1/tokens").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body.as_array().expect("tokens").len(), 1);
+    assert_eq!(listed.body[0]["hint"], token[token.len() - 4..]);
+    assert!(listed.body[0].get("token").is_none());
+    assert!(!listed.body.to_string().contains(&token["spbx_".len()..]));
+
+    // Another organisation neither sees it nor revokes it, and the operator address has no tokens.
+    assert_eq!(other.get("/api/v1/tokens").await.body, json!([]));
+    assert_eq!(
+        other.delete(&format!("/api/v1/tokens/{id}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator.get("/api/v1/tokens").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    assert_eq!(
+        office.delete(&format!("/api/v1/tokens/{id}")).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(office.get("/api/v1/tokens").await.body, json!([]));
+    test.finish().await.expect("cleanup");
+}
+
 fn operator_setup(code: &str) -> Value {
     json!({
         "code": code,

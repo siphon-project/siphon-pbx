@@ -6,6 +6,7 @@
 //! the API exchanges and read back through the same serde definitions, so there is one shape for
 //! each.
 
+pub mod api_tokens;
 pub mod audit;
 pub mod calls;
 pub mod capture;
@@ -86,6 +87,10 @@ uuid_id!(
 uuid_id!(
     /// An operator account: it runs the system, not one organisation on it.
     OperatorId
+);
+uuid_id!(
+    /// An API token of an organisation.
+    ApiTokenId
 );
 
 /// Whether `text` is a UUID in its canonical hyphenated form. Identifiers in URLs are checked with

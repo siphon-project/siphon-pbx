@@ -121,3 +121,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   name pointed at the machine by anyone else gets no certificate. `SIPHON_PBX_CERTIFICATE_ISSUER=internal`
   issues from Caddy's own authority on a closed network. `deploy/e2e/tls.sh` runs the overlay on the
   telephony stack.
+- API tokens for an organisation (`GET`/`POST /api/v1/tokens`, `DELETE /api/v1/tokens/{id}`): an
+  administrator names a token, gives it scopes and a lifetime of 1 to 365 days (90 unless set), and
+  sees it once, in an answer marked not to be cached. Only its SHA-256 is kept, with its last four
+  characters to tell tokens apart, and issuing or revoking one is in the audit log. The only scope so
+  far is `flows:read`. Nothing accepts a token yet.
