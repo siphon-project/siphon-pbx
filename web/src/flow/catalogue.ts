@@ -1,5 +1,6 @@
 // What the editor knows about each kind of block: its family (and tint), icon, name, and the block
-// a new node starts as. Only blocks the engine runs are listed; nothing here is a placeholder.
+// a new node starts as. Only blocks the engine runs are listed; nothing here is a placeholder. Also
+// the variables every call starts with. Both are held to the Rust catalogue by catalogue.fixture.json.
 
 import type { IconName } from "../components/Icon";
 import type { Block, BlockType } from "./model";
@@ -37,6 +38,18 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "queue", name: "Queue", family: "people", icon: "queue", description: "Wait in line for the next free agent." },
   { type: "voicemail", name: "Voicemail", family: "message", icon: "voicemail", description: "Let the caller leave a message." },
   { type: "hang_up", name: "Hang up", family: "end", icon: "hangup", description: "End the call." },
+];
+
+/** A variable every call starts with. A flow reads it, but cannot set it. */
+export interface CallVariable {
+  name: string;
+  description: string;
+}
+
+export const CALL_VARIABLES: CallVariable[] = [
+  { name: "caller.number", description: "The caller's number." },
+  { name: "caller.name", description: "The caller's display name, if they sent one." },
+  { name: "dialled.number", description: "The number the caller dialled." },
 ];
 
 export function blockInfo(type: BlockType): BlockInfo {

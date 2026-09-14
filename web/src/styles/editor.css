@@ -473,6 +473,16 @@
   min-width: 0;
 }
 
+/* One case of a match: what it matches first, then the port it leaves by. */
+.match-case {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
 .picker {
   max-height: 190px;
   overflow-y: auto;

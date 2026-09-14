@@ -126,6 +126,15 @@ export function portLabel(block: Block, port: string): string {
   return PORT_LABELS[port] ?? port.replaceAll("_", " ");
 }
 
+/** The names the flow's set variable blocks set: each once, sorted, blocks without a name left out. */
+export function variablesIn(flow: Flow): string[] {
+  const names = new Set<string>();
+  for (const node of flow.nodes) {
+    if (node.block.type === "set_variable" && node.block.name.trim() !== "") names.add(node.block.name);
+  }
+  return [...names].sort();
+}
+
 /** A port id from a name someone typed: lower case, words joined by underscores. */
 export function portId(name: string): string {
   return name

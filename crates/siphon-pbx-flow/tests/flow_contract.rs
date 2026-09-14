@@ -5,8 +5,9 @@
 //! - every block and flow the model accepts, the schema accepts; a shape the model refuses (an unknown
 //!   field, a missing one, a wrong type or value) the schema refuses too;
 //! - each block's properties in the schema are exactly the fields the model writes;
-//! - the catalogue lists every kind of block once, its port rules give the ports the model gives, and
-//!   the web editor's catalogue agrees with it through `web/src/flow/catalogue.fixture.json`.
+//! - the catalogue lists every kind of block once, its port rules give the ports the model gives, it
+//!   lists every call variable `model::variable` declares, and the web editor's catalogue agrees with
+//!   it through `web/src/flow/catalogue.fixture.json`.
 //!
 //! The schema is stricter than the model where the validator is (ranges, the characters of a number or
 //! a key), so a tool learns those limits before it saves.
@@ -18,8 +19,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use siphon_pbx_flow::catalogue::{CATALOGUE, PortRule};
-use siphon_pbx_flow::model::{Block, BlockKind, Flow};
+use siphon_pbx_flow::catalogue::{CALL_VARIABLES, CATALOGUE, PortRule};
+use siphon_pbx_flow::model::{Block, BlockKind, Flow, variable};
 use siphon_pbx_flow::schema::FLOW_SCHEMA;
 
 /// One of every kind of block, as a client would write it.
@@ -421,12 +422,79 @@ fn the_catalogue_lists_every_block_once_with_the_ports_the_model_gives() {
     }
 }
 
+/// The names `model::variable` declares, read from its source: Rust cannot list a module's constants,
+/// and a built-in variable declared there must fail the test until the catalogue lists it. A
+/// declaration this does not know how to read fails the test rather than being skipped.
+fn declared_variables() -> Vec<String> {
+    let source = include_str!("../src/model.rs");
+    let (_, module) = source
+        .split_once("pub mod variable {")
+        .expect("model.rs declares the variable module");
+    let (module, _) = module.split_once("\n}").expect("the variable module ends");
+    module
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("pub const "))
+        .filter(|line| !line.starts_with("pub const RESERVED_PREFIXES:"))
+        .map(|line| {
+            line.split_once(": &str = \"")
+                .and_then(|(_, rest)| rest.strip_suffix("\";"))
+                .unwrap_or_else(|| panic!("this test cannot read the declaration {line}"))
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn the_catalogue_lists_every_built_in_call_variable_once() {
+    let declared = declared_variables();
+    for name in [
+        variable::CALLER_NUMBER,
+        variable::CALLER_NAME,
+        variable::DIALLED_NUMBER,
+    ] {
+        assert!(
+            declared.iter().any(|candidate| candidate == name),
+            "the declaration of {name} is read"
+        );
+    }
+    let listed: Vec<&str> = CALL_VARIABLES.iter().map(|entry| entry.name).collect();
+    for name in &declared {
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|candidate| **candidate == name)
+                .count(),
+            1,
+            "the catalogue lists {name} once"
+        );
+    }
+    assert_eq!(
+        listed.len(),
+        declared.len(),
+        "the catalogue lists no others"
+    );
+    for entry in &CALL_VARIABLES {
+        assert!(!entry.description.is_empty(), "{} is described", entry.name);
+        assert!(
+            variable::RESERVED_PREFIXES
+                .iter()
+                .any(|prefix| entry.name.starts_with(prefix)),
+            "{} is under a prefix a flow cannot set",
+            entry.name
+        );
+    }
+}
+
 #[test]
 fn the_web_editors_catalogue_fixture_matches_the_catalogue() {
+    let catalogue = json!({
+        "blocks": serde_json::to_value(CATALOGUE).expect("serialize the blocks"),
+        "variables": serde_json::to_value(CALL_VARIABLES).expect("serialize the variables"),
+    });
     let expected = format!(
         "{}\n",
-        serde_json::to_string_pretty(&serde_json::to_value(CATALOGUE).expect("serialize"))
-            .expect("json")
+        serde_json::to_string_pretty(&catalogue).expect("json")
     );
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/src/flow/catalogue.fixture.json");

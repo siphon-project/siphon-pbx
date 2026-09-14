@@ -1,11 +1,12 @@
 //! What each kind of block is, for a client that builds flows without the editor (the MCP server, an
 //! integration): its name, the family the editor files it under, what it does, and which output ports
-//! it has. The web editor keeps its own copy with icons, held to this one by
-//! `web/src/flow/catalogue.fixture.json`; the flow contract test holds this one to the model.
+//! it has; and the variables every call starts with. The web editor keeps its own copy with icons,
+//! held to this one by `web/src/flow/catalogue.fixture.json`; the flow contract test holds this one to
+//! the model.
 
 use serde::{Serialize, Serializer};
 
-use crate::model::{BlockKind, port};
+use crate::model::{BlockKind, port, variable};
 
 /// The group the editor files a block under, each with a tint of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -185,3 +186,28 @@ pub const CATALOGUE: [BlockInfo; BlockKind::ALL.len()] = {
     }
     entries
 };
+
+/// A variable every call starts with. A flow reads it, to match on or to copy into a variable of its
+/// own, but cannot set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CallVariable {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// The call's own variables, in the order the editor lists them. The flow contract test fails when
+/// [`variable`] declares one this does not list.
+pub const CALL_VARIABLES: [CallVariable; 3] = [
+    CallVariable {
+        name: variable::CALLER_NUMBER,
+        description: "The caller's number.",
+    },
+    CallVariable {
+        name: variable::CALLER_NAME,
+        description: "The caller's display name, if they sent one.",
+    },
+    CallVariable {
+        name: variable::DIALLED_NUMBER,
+        description: "The number the caller dialled.",
+    },
+];

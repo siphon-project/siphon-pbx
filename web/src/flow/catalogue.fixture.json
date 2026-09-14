@@ -1,168 +1,184 @@
-[
-  {
-    "description": "Where calls to your numbers start.",
-    "family": "start",
-    "name": "Inbound number",
-    "ports": {
-      "ports": [
-        "next"
-      ],
-      "rule": "fixed"
+{
+  "blocks": [
+    {
+      "description": "Where calls to your numbers start.",
+      "family": "start",
+      "name": "Inbound number",
+      "ports": {
+        "ports": [
+          "next"
+        ],
+        "rule": "fixed"
+      },
+      "type": "inbound"
     },
-    "type": "inbound"
-  },
-  {
-    "description": "Inside hours, outside hours or a holiday.",
-    "family": "route",
-    "name": "Time schedule",
-    "ports": {
-      "ports": [
-        "inside",
-        "outside",
-        "holiday"
-      ],
-      "rule": "fixed"
+    {
+      "description": "Inside hours, outside hours or a holiday.",
+      "family": "route",
+      "name": "Time schedule",
+      "ports": {
+        "ports": [
+          "inside",
+          "outside",
+          "holiday"
+        ],
+        "rule": "fixed"
+      },
+      "type": "time_schedule"
     },
-    "type": "time_schedule"
-  },
-  {
-    "description": "A switch you flip, such as night service.",
-    "family": "route",
-    "name": "Override",
-    "ports": {
-      "ports": [
-        "normal",
-        "override"
-      ],
-      "rule": "fixed"
+    {
+      "description": "A switch you flip, such as night service.",
+      "family": "route",
+      "name": "Override",
+      "ports": {
+        "ports": [
+          "normal",
+          "override"
+        ],
+        "rule": "fixed"
+      },
+      "type": "override"
     },
-    "type": "override"
-  },
-  {
-    "description": "Remember a value for later in the call.",
-    "family": "route",
-    "name": "Set variable",
-    "ports": {
-      "ports": [
-        "next"
-      ],
-      "rule": "fixed"
+    {
+      "description": "Remember a value for later in the call.",
+      "family": "route",
+      "name": "Set variable",
+      "ports": {
+        "ports": [
+          "next"
+        ],
+        "rule": "fixed"
+      },
+      "type": "set_variable"
     },
-    "type": "set_variable"
-  },
-  {
-    "description": "Branch on a variable, such as the caller's number.",
-    "family": "route",
-    "name": "Match variable",
-    "ports": {
-      "field": "cases",
-      "rule": "per_entry",
-      "then": [
-        "no_match"
-      ]
+    {
+      "description": "Branch on a variable, such as the caller's number.",
+      "family": "route",
+      "name": "Match variable",
+      "ports": {
+        "field": "cases",
+        "rule": "per_entry",
+        "then": [
+          "no_match"
+        ]
+      },
+      "type": "match_variable"
     },
-    "type": "match_variable"
-  },
-  {
-    "description": "Branch on how many people are free.",
-    "family": "route",
-    "name": "Extension status",
-    "ports": {
-      "ports": [
-        "all_available",
-        "some_available",
-        "none_available"
-      ],
-      "rule": "fixed"
+    {
+      "description": "Branch on how many people are free.",
+      "family": "route",
+      "name": "Extension status",
+      "ports": {
+        "ports": [
+          "all_available",
+          "some_available",
+          "none_available"
+        ],
+        "rule": "fixed"
+      },
+      "type": "extension_status"
     },
-    "type": "extension_status"
-  },
-  {
-    "description": "Play a prompt, then carry on.",
-    "family": "prompt",
-    "name": "Announcement",
-    "ports": {
-      "ports": [
-        "next"
-      ],
-      "rule": "fixed"
+    {
+      "description": "Play a prompt, then carry on.",
+      "family": "prompt",
+      "name": "Announcement",
+      "ports": {
+        "ports": [
+          "next"
+        ],
+        "rule": "fixed"
+      },
+      "type": "announcement"
     },
-    "type": "announcement"
-  },
-  {
-    "description": "Play a menu and branch on the key pressed.",
-    "family": "prompt",
-    "name": "IVR menu",
-    "ports": {
-      "field": "options",
-      "rule": "per_entry",
-      "then": [
-        "no_input",
-        "invalid"
-      ]
+    {
+      "description": "Play a menu and branch on the key pressed.",
+      "family": "prompt",
+      "name": "IVR menu",
+      "ports": {
+        "field": "options",
+        "rule": "per_entry",
+        "then": [
+          "no_input",
+          "invalid"
+        ]
+      },
+      "type": "ivr_menu"
     },
-    "type": "ivr_menu"
-  },
-  {
-    "description": "Ring one person.",
-    "family": "people",
-    "name": "Ring extension",
-    "ports": {
-      "ports": [
-        "no_answer",
-        "busy",
-        "unavailable"
-      ],
-      "rule": "fixed"
+    {
+      "description": "Ring one person.",
+      "family": "people",
+      "name": "Ring extension",
+      "ports": {
+        "ports": [
+          "no_answer",
+          "busy",
+          "unavailable"
+        ],
+        "rule": "fixed"
+      },
+      "type": "ring_extension"
     },
-    "type": "ring_extension"
-  },
-  {
-    "description": "Ring several people, together or in turn.",
-    "family": "people",
-    "name": "Ring group",
-    "ports": {
-      "ports": [
-        "no_answer",
-        "busy",
-        "unavailable"
-      ],
-      "rule": "fixed"
+    {
+      "description": "Ring several people, together or in turn.",
+      "family": "people",
+      "name": "Ring group",
+      "ports": {
+        "ports": [
+          "no_answer",
+          "busy",
+          "unavailable"
+        ],
+        "rule": "fixed"
+      },
+      "type": "ring_group"
     },
-    "type": "ring_group"
-  },
-  {
-    "description": "Wait in line for the next free agent.",
-    "family": "people",
-    "name": "Queue",
-    "ports": {
-      "field": "breakout_key",
-      "port": "breakout",
-      "ports": [
-        "failover"
-      ],
-      "rule": "optional"
+    {
+      "description": "Wait in line for the next free agent.",
+      "family": "people",
+      "name": "Queue",
+      "ports": {
+        "field": "breakout_key",
+        "port": "breakout",
+        "ports": [
+          "failover"
+        ],
+        "rule": "optional"
+      },
+      "type": "queue"
     },
-    "type": "queue"
-  },
-  {
-    "description": "Let the caller leave a message.",
-    "family": "message",
-    "name": "Voicemail",
-    "ports": {
-      "ports": [],
-      "rule": "fixed"
+    {
+      "description": "Let the caller leave a message.",
+      "family": "message",
+      "name": "Voicemail",
+      "ports": {
+        "ports": [],
+        "rule": "fixed"
+      },
+      "type": "voicemail"
     },
-    "type": "voicemail"
-  },
-  {
-    "description": "End the call.",
-    "family": "end",
-    "name": "Hang up",
-    "ports": {
-      "ports": [],
-      "rule": "fixed"
+    {
+      "description": "End the call.",
+      "family": "end",
+      "name": "Hang up",
+      "ports": {
+        "ports": [],
+        "rule": "fixed"
+      },
+      "type": "hang_up"
+    }
+  ],
+  "variables": [
+    {
+      "description": "The caller's number.",
+      "name": "caller.number"
     },
-    "type": "hang_up"
-  }
-]
+    {
+      "description": "The caller's display name, if they sent one.",
+      "name": "caller.name"
+    },
+    {
+      "description": "The number the caller dialled.",
+      "name": "dialled.number"
+    }
+  ]
+}

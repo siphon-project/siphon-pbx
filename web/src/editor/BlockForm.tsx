@@ -1,29 +1,40 @@
 // The inspector's form for the selected block. Every field writes straight into the flow document.
 
-import type { Issue } from "../api/types";
 import { Field, NumberInput, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import type { Directory } from "../directory";
-import { blockInfo } from "../flow/catalogue";
-import type { Block, FlowNode, IvrOption, MatchCase, Matcher } from "../flow/model";
-import { portId } from "../flow/model";
+import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
+import type { Block, Flow, FlowNode, IvrOption, MatchCase, Matcher } from "../flow/model";
+import { portId, variablesIn } from "../flow/model";
 import { Link } from "../router";
 
 const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "#"];
 
+/** The variables the flow sets, for the variable pickers. */
+interface FlowVariables {
+  /** Set by any set variable block in the flow. */
+  inFlow: string[];
+  /** Set by a set variable block other than the one being edited. */
+  elsewhere: string[];
+}
+
 export function BlockForm({
   node,
+  flow,
   directory,
-  issues,
   onChange,
 }: {
   node: FlowNode;
+  flow: Flow;
   directory: Directory;
-  issues: Issue[];
   onChange: (node: FlowNode) => void;
 }) {
   const info = blockInfo(node.block.type);
   const setBlock = (block: Block) => onChange({ ...node, block });
+  const variables: FlowVariables = {
+    inFlow: variablesIn(flow),
+    elsewhere: variablesIn({ ...flow, nodes: flow.nodes.filter((other) => other.id !== node.id) }),
+  };
 
   return (
     <div className="stack">
@@ -48,18 +59,7 @@ export function BlockForm({
         />
       </Field>
 
-      <Settings block={node.block} directory={directory} onChange={setBlock} />
-
-      {issues.length ? (
-        <div className="stack-tight">
-          {issues.map((issue, index) => (
-            <div key={index} className={issue.severity === "error" ? "notice crit" : "notice warn"}>
-              <Icon name="warning" />
-              <span>{issue.message}</span>
-            </div>
-          ))}
-        </div>
-      ) : null}
+      <Settings block={node.block} directory={directory} variables={variables} onChange={setBlock} />
     </div>
   );
 }
@@ -72,7 +72,17 @@ function Missing({ what, to }: { what: string; to: string }) {
   );
 }
 
-function Settings({ block, directory, onChange }: { block: Block; directory: Directory; onChange: (block: Block) => void }) {
+function Settings({
+  block,
+  directory,
+  variables,
+  onChange,
+}: {
+  block: Block;
+  directory: Directory;
+  variables: FlowVariables;
+  onChange: (block: Block) => void;
+}) {
   switch (block.type) {
     case "inbound":
       return (
@@ -151,7 +161,7 @@ function Settings({ block, directory, onChange }: { block: Block; directory: Dir
                 className={block.value.from === "variable" ? "on" : ""}
                 onClick={() => onChange({ ...block, value: { from: "variable", name: "caller.number" } })}
               >
-                Another variable
+                System variable
               </button>
             </div>
             {block.value.from === "static" ? (
@@ -161,10 +171,10 @@ function Settings({ block, directory, onChange }: { block: Block; directory: Dir
                 onChange={(event) => onChange({ ...block, value: { from: "static", value: event.target.value } })}
               />
             ) : (
-              <input
-                className="input mono"
+              <VariableSelect
                 value={block.value.name}
-                onChange={(event) => onChange({ ...block, value: { from: "variable", name: event.target.value } })}
+                groups={[SYSTEM_VARIABLES, setInFlow("Set earlier in this flow", variables.elsewhere)]}
+                onChange={(name) => onChange({ ...block, value: { from: "variable", name } })}
               />
             )}
           </Field>
@@ -177,43 +187,51 @@ function Settings({ block, directory, onChange }: { block: Block; directory: Dir
       return (
         <>
           <Field label="Variable">
-            <input className="input mono" value={block.name} onChange={(event) => onChange({ ...block, name: event.target.value })} />
+            <VariableSelect
+              value={block.name}
+              groups={[setInFlow("Set in this flow", variables.inFlow), SYSTEM_VARIABLES]}
+              onChange={(name) => onChange({ ...block, name })}
+            />
           </Field>
           <div className="stack-tight">
             <span className="section-title">Cases</span>
             <span className="hint">Tried in order; the first that matches wins, otherwise the call takes “no match”.</span>
             {block.cases.map((entry, index) => (
-              <div key={index} className="case-row">
-                <input
-                  className="input"
-                  style={{ width: 96 }}
-                  value={entry.port}
-                  aria-label="Port name"
-                  onChange={(event) => setCase(index, { ...entry, port: portId(event.target.value) })}
-                />
-                <select
-                  className="select"
-                  style={{ width: 106 }}
-                  value={entry.matcher.kind}
-                  onChange={(event) => setCase(index, { ...entry, matcher: emptyMatcher(event.target.value as Matcher["kind"]) })}
-                >
-                  <option value="equals">is</option>
-                  <option value="starts_with">starts with</option>
-                  <option value="one_of">is one of</option>
-                </select>
-                <input
-                  className="input mono"
-                  value={matcherText(entry.matcher)}
-                  onChange={(event) => setCase(index, { ...entry, matcher: withText(entry.matcher, event.target.value) })}
-                />
-                <button
-                  className="ghost"
-                  type="button"
-                  aria-label="Remove case"
-                  onClick={() => onChange({ ...block, cases: block.cases.filter((_, other) => other !== index) })}
-                >
-                  <Icon name="trash" size={14} />
-                </button>
+              <div key={index} className="match-case">
+                <div className="case-row">
+                  <select
+                    className="select"
+                    style={{ width: 106 }}
+                    value={entry.matcher.kind}
+                    aria-label="How it matches"
+                    onChange={(event) => setCase(index, { ...entry, matcher: emptyMatcher(event.target.value as Matcher["kind"]) })}
+                  >
+                    <option value="equals">is</option>
+                    <option value="starts_with">starts with</option>
+                    <option value="one_of">is one of</option>
+                  </select>
+                  <input
+                    className="input mono"
+                    value={matcherText(entry.matcher)}
+                    aria-label="Value"
+                    onChange={(event) => setCase(index, { ...entry, matcher: withText(entry.matcher, event.target.value) })}
+                  />
+                  <button
+                    className="ghost"
+                    type="button"
+                    aria-label="Remove case"
+                    onClick={() => onChange({ ...block, cases: block.cases.filter((_, other) => other !== index) })}
+                  >
+                    <Icon name="trash" size={14} />
+                  </button>
+                </div>
+                <Field label="Leaves by port" hint="The name this case's port shows on the canvas.">
+                  <input
+                    className="input"
+                    value={entry.port}
+                    onChange={(event) => setCase(index, { ...entry, port: portId(event.target.value) })}
+                  />
+                </Field>
               </div>
             ))}
             <button
@@ -453,6 +471,57 @@ function Settings({ block, directory, onChange }: { block: Block; directory: Dir
     case "hang_up":
       return <span className="hint">The call ends here. Nothing to set.</span>;
   }
+}
+
+/** One group of a variable picker. */
+interface VariableGroup {
+  label: string;
+  variables: { name: string; description?: string }[];
+}
+
+const SYSTEM_VARIABLES: VariableGroup = { label: "System", variables: CALL_VARIABLES };
+
+/** Names the flow sets, as a group of a picker. A name of the call's own is listed under System only. */
+function setInFlow(label: string, names: string[]): VariableGroup {
+  return {
+    label,
+    variables: names
+      .filter((name) => !CALL_VARIABLES.some((variable) => variable.name === name))
+      .map((name) => ({ name })),
+  };
+}
+
+/**
+ * A variable picked from lists. A stored name that is in none of them stays chosen, marked as not
+ * known, so opening a block never changes the variable it reads.
+ */
+function VariableSelect({
+  value,
+  groups,
+  onChange,
+}: {
+  value: string;
+  groups: VariableGroup[];
+  onChange: (name: string) => void;
+}) {
+  const known = value === "" || groups.some((group) => group.variables.some((variable) => variable.name === value));
+  return (
+    <select className="select" value={value} onChange={(event) => onChange(event.target.value)}>
+      <option value="">Choose a variable…</option>
+      {known ? null : <option value={value}>{`${value} · not known`}</option>}
+      {groups.map((group) =>
+        group.variables.length ? (
+          <optgroup key={group.label} label={group.label}>
+            {group.variables.map((variable) => (
+              <option key={variable.name} value={variable.name}>
+                {variable.description ? `${variable.name} · ${variable.description}` : variable.name}
+              </option>
+            ))}
+          </optgroup>
+        ) : null,
+      )}
+    </select>
+  );
 }
 
 function PromptSelect({

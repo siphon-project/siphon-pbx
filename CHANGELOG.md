@@ -144,3 +144,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 - An API token may send 120 requests a minute to `/mcp` on each instance. Past that its requests are
   answered 429 with `Retry-After` until its minute is over, other tokens carry on, and each refusal
   counts in `siphon_pbx_mcp_rate_limited_total`.
+
+### Changed
+
+- The call's own variables (`caller.number`, `caller.name`, `dialled.number`) are in the block
+  catalogue with what each holds (`siphon_pbx_flow::catalogue::CALL_VARIABLES`), and a test fails when
+  the model declares one the catalogue does not list. The block inspector picks variables from lists
+  instead of free text: a set variable block copies a system variable or one another block in the flow
+  sets, and a match variable block branches on one the flow sets or a system one. A name that is in
+  neither list stays chosen and is marked as not known, so opening a block never changes it. A match
+  case now reads as what it matches, then the port it leaves by, named as that port is on the canvas.
+  The Block tab no longer repeats the validator's issues; they stay in the Flow tab and as the badge
+  on the block.

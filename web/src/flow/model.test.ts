@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fixture from "./ports.fixture.json";
-import { type Block, type Flow, newNodeId, portId, portLabel, ports } from "./model";
+import { type Block, type Flow, type FlowNode, newNodeId, portId, portLabel, ports, variablesIn } from "./model";
 
 describe("port rules", () => {
   it("match the Rust model for every block in the shared fixture", () => {
@@ -36,5 +36,39 @@ describe("names", () => {
     };
     expect(newNodeId(flow, "ivr_menu")).toBe("ivr-menu-3");
     expect(newNodeId(flow, "hang_up")).toBe("hang-up");
+  });
+});
+
+describe("variables in a flow", () => {
+  const setting = (id: string, name: string): FlowNode => ({
+    id,
+    position: { x: 0, y: 0 },
+    block: { type: "set_variable", name, value: { from: "static", value: "nl" } },
+  });
+
+  it("lists each name a set variable block sets once, sorted, leaving out blocks without a name", () => {
+    const flow: Flow = {
+      name: "Main line",
+      nodes: [
+        setting("language", "language"),
+        setting("tier", "customer_tier"),
+        setting("language-again", "language"),
+        setting("unnamed", ""),
+        setting("blank", "  "),
+        { id: "match", position: { x: 0, y: 0 }, block: { type: "match_variable", name: "department", cases: [] } },
+        { id: "bye", position: { x: 0, y: 0 }, block: { type: "hang_up" } },
+      ],
+      edges: [],
+    };
+    expect(variablesIn(flow)).toEqual(["customer_tier", "language"]);
+  });
+
+  it("is empty for a flow that sets none", () => {
+    const flow: Flow = {
+      name: "Main line",
+      nodes: [{ id: "bye", position: { x: 0, y: 0 }, block: { type: "hang_up" } }],
+      edges: [],
+    };
+    expect(variablesIn(flow)).toEqual([]);
   });
 });

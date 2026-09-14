@@ -531,8 +531,8 @@ function Editor({ id }: { id: string }) {
             selectedNode ? (
               <BlockForm
                 node={selectedNode}
+                flow={flow}
                 directory={directory}
-                issues={issuesByNode.get(selectedNode.id) ?? []}
                 onChange={(updated) =>
                   change({ ...flow, nodes: flow.nodes.map((node) => (node.id === updated.id ? updated : node)) })
                 }
