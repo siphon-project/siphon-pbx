@@ -35,10 +35,13 @@ use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
 use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::toggles::{self, ToggleSettings};
+use siphon_pbx_core::trunks::{
+    self, Authentication, Direction, Password, Transport, Trunk, TrunkSettings,
+};
 use siphon_pbx_core::webauthn::Refusal;
 use siphon_pbx_core::{
-    ApiTokenId, FlowId, PasskeyId, TenantId, UserId, base64url, directory, instances, password,
-    prompts, queues, sessions, sip_credentials, totp,
+    ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId, base64url, directory, instances,
+    password, prompts, queues, sessions, sip_credentials, totp,
 };
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
@@ -6774,5 +6777,854 @@ async fn sign_ins_wait_up_to_a_limit_on_each_site_and_expired_ones_do_not_count(
     assert!(user_sign_in_starts(&test, &tenant, "office.test", limit, later(300)).await);
     assert_eq!(sign_ins_waiting(&test, Some(&tenant)).await, 1);
     assert_eq!(rows_in(&test, "passkey_ceremonies").await, 1);
+    test.finish().await.expect("cleanup");
+}
+
+/// A trunk that knows siphon-pbx by the addresses it sends from.
+fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
+    TrunkSettings {
+        name: name.to_owned(),
+        direction: Direction::Both,
+        host: "sip.example.com".to_owned(),
+        port: None,
+        transport: Transport::Udp,
+        authentication: Authentication::Ip,
+        username: None,
+        password: None,
+        realm: None,
+        registers: false,
+        registration_interval_secs: None,
+        source_networks: networks
+            .iter()
+            .map(|network| (*network).to_owned())
+            .collect(),
+    }
+}
+
+/// A trunk siphon-pbx registers with, by username and password.
+fn digest_trunk(name: &str, password: Option<&str>) -> TrunkSettings {
+    TrunkSettings {
+        host: "registrar.example.com".to_owned(),
+        transport: Transport::Tls,
+        authentication: Authentication::Digest,
+        username: Some("office@pbx.example.com".to_owned()),
+        password: password.map(Password::new),
+        realm: Some("registrar.example.com".to_owned()),
+        registers: true,
+        ..ip_trunk(name, &[])
+    }
+}
+
+/// A trunk's password as it is stored, sealed.
+async fn stored_password(test: &TestDatabase, id: &TrunkId) -> Option<Vec<u8>> {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT password FROM trunks WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await
+        .expect("trunk")
+        .get(0)
+}
+
+/// What a sealed password opens to under `key` in the row of trunk `id`, if it opens there.
+fn opened(key: &MasterKey, id: &TrunkId, sealed: &[u8]) -> Option<Vec<u8>> {
+    seal::open(
+        key,
+        &Context::new("trunks", "password", id.as_str()),
+        sealed,
+    )
+    .ok()
+}
+
+fn network_texts(trunk: &Trunk) -> Vec<String> {
+    trunk
+        .source_networks
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    // No master key: a trunk that knows siphon-pbx by its address has no secret to seal.
+    let created = trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &TrunkSettings {
+            host: "SIP.Example.com.".to_owned(),
+            ..ip_trunk(
+                " Carrier ",
+                &["2001:db8:10::/48", "203.0.113.7", "198.51.100.0/24"],
+            )
+        },
+    )
+    .await
+    .expect("trunk");
+    assert_eq!(created.name, "Carrier");
+    assert_eq!(created.direction, Direction::Both);
+    assert_eq!(created.host.as_str(), "sip.example.com");
+    assert_eq!(created.port, 5060);
+    assert_eq!(created.transport, Transport::Udp);
+    assert_eq!(created.authentication, Authentication::Ip);
+    assert_eq!(created.username, None);
+    assert!(!created.has_password);
+    assert_eq!(created.realm, None);
+    assert!(!created.registers);
+    assert_eq!(created.registration_interval_secs, 3600);
+    assert_eq!(
+        network_texts(&created),
+        vec!["198.51.100.0/24", "203.0.113.7/32", "2001:db8:10::/48"]
+    );
+    assert_eq!(created.contact_user.len(), 32);
+    assert!(
+        created
+            .contact_user
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    );
+    assert_eq!(
+        trunks::get(database, &tenant, &created.id)
+            .await
+            .expect("get"),
+        created
+    );
+
+    // A second trunk, on an IPv6 host over TCP, has a contact user of its own.
+    let second = trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &TrunkSettings {
+            direction: Direction::Inbound,
+            host: "2001:DB8::10".to_owned(),
+            port: Some(5080),
+            transport: Transport::Tcp,
+            ..ip_trunk("Backup", &["2001:db8:20::/48"])
+        },
+    )
+    .await
+    .expect("second trunk");
+    assert_eq!(second.host.as_str(), "[2001:db8::10]");
+    assert_eq!(second.port, 5080);
+    assert_eq!(second.direction, Direction::Inbound);
+    assert_ne!(second.contact_user, created.contact_user);
+    let names: Vec<String> = trunks::list(database, &tenant)
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|trunk| trunk.name)
+        .collect();
+    assert_eq!(names, vec!["Backup", "Carrier"]);
+
+    // A name is used once per organisation, and settings that are not a trunk store nothing.
+    assert!(matches!(
+        trunks::create(database, by, &tenant, None, &ip_trunk("Carrier", &[])).await,
+        Err(Error::Conflict(_))
+    ));
+    for refused in [
+        TrunkSettings {
+            host: "sip.example.com:5060".to_owned(),
+            ..ip_trunk("A port in the host", &[])
+        },
+        TrunkSettings {
+            port: Some(0),
+            ..ip_trunk("Port zero", &[])
+        },
+        TrunkSettings {
+            registration_interval_secs: Some(59),
+            ..ip_trunk("Registers too often", &[])
+        },
+        TrunkSettings {
+            registers: true,
+            ..ip_trunk("Registers by address", &[])
+        },
+        TrunkSettings {
+            username: Some("office-pbx".to_owned()),
+            ..ip_trunk("A username by address", &[])
+        },
+        ip_trunk("Host bits", &["198.51.100.7/24"]),
+        ip_trunk("The whole of IPv4", &["0.0.0.0/0"]),
+        ip_trunk("Wider than a /16", &["198.50.0.0/15"]),
+        ip_trunk("Wider than a /32", &["2001:db8::/31"]),
+        TrunkSettings {
+            username: Some("${USER}".to_owned()),
+            ..digest_trunk("Expanded by siphon-sip", Some("carrier secret"))
+        },
+    ] {
+        assert!(
+            matches!(
+                trunks::create(database, by, &tenant, None, &refused).await,
+                Err(Error::Invalid(_))
+            ),
+            "{}",
+            refused.name
+        );
+    }
+    assert_eq!(
+        trunks::list(database, &tenant).await.expect("list").len(),
+        2
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_digest_trunks_password_is_sealed_to_its_row_and_kept_until_replaced_or_cleared() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([7; 32]);
+    let secret = "carrier secret for the office";
+    let new_secret = "a new carrier secret";
+
+    // Without a master key the password has nowhere safe to go.
+    match trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &digest_trunk("Registrar", Some(secret)),
+    )
+    .await
+    {
+        Err(Error::Conflict(message)) => assert!(message.contains("master key"), "{message}"),
+        other => panic!("expected a refusal for want of a master key, got {other:?}"),
+    }
+    assert!(matches!(
+        trunks::create(
+            database,
+            by,
+            &tenant,
+            Some(&key),
+            &digest_trunk("Registrar", None)
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+
+    let trunk = trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &digest_trunk("Registrar", Some(secret)),
+    )
+    .await
+    .expect("trunk");
+    assert!(trunk.has_password);
+    assert_eq!(trunk.port, 5061, "TLS on its own default port");
+    assert_eq!(trunk.username.as_deref(), Some("office@pbx.example.com"));
+    assert_eq!(trunk.realm.as_deref(), Some("registrar.example.com"));
+    assert!(trunk.registers);
+    for shown in [
+        format!("{trunk:?}"),
+        serde_json::to_string(&trunk).expect("json"),
+        format!("{:?}", digest_trunk("Registrar", Some(secret))),
+    ] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+
+    // Stored sealed: not the plaintext, opening under the key in this trunk's row and nowhere else.
+    let sealed = stored_password(&test, &trunk.id)
+        .await
+        .expect("a sealed password");
+    assert!(
+        !sealed
+            .windows(secret.len())
+            .any(|window| window == secret.as_bytes())
+    );
+    assert_eq!(
+        opened(&key, &trunk.id, &sealed).as_deref(),
+        Some(secret.as_bytes())
+    );
+    let other = trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &digest_trunk("Second registrar", Some(secret)),
+    )
+    .await
+    .expect("second trunk");
+    assert_eq!(
+        opened(&key, &other.id, &sealed),
+        None,
+        "another trunk's row"
+    );
+    assert_eq!(
+        opened(&MasterKey::new([8; 32]), &trunk.id, &sealed),
+        None,
+        "another key"
+    );
+    assert_ne!(
+        stored_password(&test, &other.id).await.expect("sealed"),
+        sealed
+    );
+
+    // An update without a password keeps the stored one exactly as it was sealed.
+    let renamed = trunks::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &TrunkSettings {
+            registration_interval_secs: Some(600),
+            ..digest_trunk("Main registrar", None)
+        },
+    )
+    .await
+    .expect("renamed");
+    assert_eq!(renamed.name, "Main registrar");
+    assert_eq!(renamed.registration_interval_secs, 600);
+    assert!(renamed.has_password);
+    assert_eq!(
+        stored_password(&test, &trunk.id).await.as_deref(),
+        Some(sealed.as_slice())
+    );
+
+    // A new password replaces it.
+    trunks::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &digest_trunk("Main registrar", Some(new_secret)),
+    )
+    .await
+    .expect("new password");
+    let replaced = stored_password(&test, &trunk.id).await.expect("sealed");
+    assert_eq!(
+        opened(&key, &trunk.id, &replaced).as_deref(),
+        Some(new_secret.as_bytes())
+    );
+
+    // Without the key a digest trunk cannot be changed either.
+    assert!(matches!(
+        trunks::update(
+            database,
+            by,
+            &tenant,
+            None,
+            &trunk.id,
+            &digest_trunk("Main registrar", None)
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+
+    // Switching to authentication by address clears the username, the realm and the password.
+    let by_address = trunks::update(
+        database,
+        by,
+        &tenant,
+        None,
+        &trunk.id,
+        &ip_trunk("Main registrar", &["203.0.113.0/24"]),
+    )
+    .await
+    .expect("by address");
+    assert_eq!(by_address.authentication, Authentication::Ip);
+    assert!(!by_address.has_password);
+    assert_eq!(by_address.username, None);
+    assert_eq!(by_address.realm, None);
+    assert!(!by_address.registers);
+    assert_eq!(stored_password(&test, &trunk.id).await, None);
+    // Back to digest takes a password again: there is none left to keep.
+    assert!(matches!(
+        trunks::update(
+            database,
+            by,
+            &tenant,
+            Some(&key),
+            &trunk.id,
+            &digest_trunk("Main registrar", None)
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Every change is in the audit log under the trunk's name, and no entry holds a password.
+    trunks::delete(database, by, &tenant, &other.id)
+        .await
+        .expect("delete");
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log");
+    let recorded: Vec<(&str, &str)> = log
+        .iter()
+        .take_while(|entry| entry.action.starts_with("trunk."))
+        .map(|entry| (entry.action.as_str(), entry.subject.as_str()))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            ("trunk.deleted", "Second registrar"),
+            ("trunk.updated", "Main registrar"),
+            ("trunk.updated", "Main registrar"),
+            ("trunk.updated", "Main registrar"),
+            ("trunk.created", "Second registrar"),
+            ("trunk.created", "Registrar"),
+        ]
+    );
+    assert!(
+        log.iter()
+            .take(recorded.len())
+            .all(|entry| entry.actor == "Alex Morgan" && entry.actor_kind == audit::ActorKind::User)
+    );
+    assert!(
+        log.iter()
+            .map(|entry| format!("{entry:?}"))
+            .all(|entry| !entry.contains(secret) && !entry.contains(new_secret))
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn source_networks_never_overlap_and_a_clash_across_organisations_names_nothing_of_the_other()
+{
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let by_operator = Actor::Operator(&operator);
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+
+    let carrier = trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &ip_trunk("Carrier", &["198.51.100.0/24", "2001:db8:10::/48"]),
+    )
+    .await
+    .expect("trunk");
+
+    // Within the organisation, the clash names the trunk that has the network.
+    match trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &ip_trunk("Backup", &["198.51.100.128/25"]),
+    )
+    .await
+    {
+        Err(Error::Conflict(message)) => {
+            assert!(message.contains("198.51.100.128/25"), "{message}");
+            assert!(message.contains("198.51.100.0/24"), "{message}");
+            assert!(message.contains("Carrier"), "{message}");
+        }
+        other => panic!("expected a clash naming the trunk, got {other:?}"),
+    }
+    // Two networks of one trunk that overlap each other are refused as they are.
+    assert!(matches!(
+        trunks::create(
+            database,
+            by,
+            &tenant,
+            None,
+            &ip_trunk("Backup", &["203.0.113.0/24", "203.0.113.64/26"])
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    // A trunk does not clash with its own networks when it is changed.
+    let carrier = trunks::update(
+        database,
+        by,
+        &tenant,
+        None,
+        &carrier.id,
+        &ip_trunk(
+            "Carrier",
+            &["198.51.100.0/24", "2001:db8:10::/48", "203.0.113.0/25"],
+        ),
+    )
+    .await
+    .expect("its own networks and one more");
+    assert_eq!(network_texts(&carrier).len(), 3);
+
+    // A change that clashes leaves the trunk as it was.
+    let backup = trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &ip_trunk("Backup", &["192.0.2.0/24"]),
+    )
+    .await
+    .expect("backup");
+    assert!(matches!(
+        trunks::update(
+            database,
+            by,
+            &tenant,
+            None,
+            &backup.id,
+            &ip_trunk("Renamed backup", &["192.0.2.0/24", "203.0.113.64/26"])
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        trunks::get(database, &tenant, &backup.id)
+            .await
+            .expect("backup"),
+        backup
+    );
+
+    // Across organisations the clash is refused too, and says nothing of the organisation that has
+    // the network.
+    match trunks::create(
+        database,
+        by_operator,
+        &other,
+        None,
+        &ip_trunk("Their carrier", &["2001:db8:10:ff::/64"]),
+    )
+    .await
+    {
+        Err(Error::Conflict(message)) => {
+            assert!(message.contains("2001:db8:10:ff::/64"), "{message}");
+            for leaked in ["Carrier", "2001:db8:10::/48", "Example Office"] {
+                assert!(!message.contains(leaked), "{leaked} in {message}");
+            }
+        }
+        other => panic!("expected a clash, got {other:?}"),
+    }
+
+    // Deleting a trunk deletes its networks, and they are free for anyone again.
+    trunks::delete(database, by, &tenant, &carrier.id)
+        .await
+        .expect("delete");
+    let connection = database.get().await.expect("connection");
+    let left: i64 = connection
+        .query_one(
+            "SELECT count(*) FROM trunk_source_networks WHERE trunk_id = $1::text::uuid",
+            &[&carrier.id.as_str()],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(left, 0);
+    drop(connection);
+    trunks::create(
+        database,
+        by_operator,
+        &other,
+        None,
+        &ip_trunk("Their carrier", &["2001:db8:10:ff::/64"]),
+    )
+    .await
+    .expect("the network is free again");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn another_organisation_cannot_read_change_or_delete_a_trunk() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let by_operator = Actor::Operator(&operator);
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    let key = MasterKey::new([7; 32]);
+    let trunk = trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            source_networks: vec!["198.51.100.0/24".to_owned()],
+            ..digest_trunk("Registrar", Some("carrier secret for the office"))
+        },
+    )
+    .await
+    .expect("trunk");
+
+    assert!(
+        trunks::list(database, &other)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert!(matches!(
+        trunks::get(database, &other, &trunk.id).await,
+        Err(Error::NotFound("trunk"))
+    ));
+    assert!(matches!(
+        trunks::update(
+            database,
+            by_operator,
+            &other,
+            Some(&key),
+            &trunk.id,
+            &ip_trunk("Taken over", &[])
+        )
+        .await,
+        Err(Error::NotFound("trunk"))
+    ));
+    assert!(matches!(
+        trunks::delete(database, by_operator, &other, &trunk.id).await,
+        Err(Error::NotFound("trunk"))
+    ));
+    let malformed = TrunkId::new("not-a-uuid");
+    assert!(matches!(
+        trunks::get(database, &tenant, &malformed).await,
+        Err(Error::NotFound("trunk"))
+    ));
+    assert!(matches!(
+        trunks::update(
+            database,
+            by,
+            &tenant,
+            None,
+            &malformed,
+            &ip_trunk("Registrar", &[])
+        )
+        .await,
+        Err(Error::NotFound("trunk"))
+    ));
+    assert!(matches!(
+        trunks::delete(database, by, &tenant, &malformed).await,
+        Err(Error::NotFound("trunk"))
+    ));
+
+    assert_eq!(
+        trunks::get(database, &tenant, &trunk.id)
+            .await
+            .expect("still there"),
+        trunk
+    );
+    assert!(
+        audit::list(database, AuditScope::Tenant(&other), None, 50)
+            .await
+            .expect("audit log")
+            .iter()
+            .all(|entry| !entry.action.starts_with("trunk."))
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// An INSERT of a trunk authenticated by address, with `overrides` replacing or adding columns as SQL
+/// literals, the way a buggy write would reach the table.
+fn raw_trunk(overrides: &[(&str, &str)]) -> String {
+    let mut columns = vec![
+        ("name", "'Raw'"),
+        ("direction", "'both'"),
+        ("host", "'sip.example.com'"),
+        ("port", "5060"),
+        ("transport", "'udp'"),
+        ("authentication", "'ip'"),
+        ("username", "NULL"),
+        ("password", "NULL"),
+        ("realm", "NULL"),
+        ("registers", "false"),
+        ("registration_interval", "3600"),
+    ];
+    for (column, value) in overrides {
+        match columns.iter_mut().find(|(name, _)| name == column) {
+            Some(existing) => existing.1 = value,
+            None => columns.push((column, value)),
+        }
+    }
+    let names: Vec<&str> = columns.iter().map(|(name, _)| *name).collect();
+    let values: Vec<&str> = columns.iter().map(|(_, value)| *value).collect();
+    format!(
+        "INSERT INTO trunks (tenant_id, {}) VALUES ($1::text::uuid, {})",
+        names.join(", "),
+        values.join(", ")
+    )
+}
+
+#[tokio::test]
+async fn the_database_refuses_a_trunk_whose_settings_contradict_each_other() {
+    let (test, tenant, _) = set_up().await;
+    let connection = test.database.get().await.expect("connection");
+    const DIGEST: (&str, &str) = ("authentication", "'digest'");
+    const USERNAME: (&str, &str) = ("username", "'office@pbx.example.com'");
+    const SEALED: (&str, &str) = ("password", "'\\x01'::bytea");
+
+    for (what, overrides) in [
+        ("digest without a username", vec![DIGEST, SEALED]),
+        ("digest without a password", vec![DIGEST, USERNAME]),
+        ("an address trunk with a username", vec![USERNAME]),
+        ("an address trunk with a password", vec![SEALED]),
+        (
+            "an address trunk with a realm",
+            vec![("realm", "'sip.example.com'")],
+        ),
+        ("registering by address", vec![("registers", "true")]),
+        ("port 0", vec![("port", "0")]),
+        ("port 65536", vec![("port", "65536")]),
+        (
+            "an interval under a minute",
+            vec![("registration_interval", "59")],
+        ),
+        (
+            "an interval over a day",
+            vec![("registration_interval", "86401")],
+        ),
+        ("an unknown direction", vec![("direction", "'sideways'")]),
+        ("an unknown transport", vec![("transport", "'sctp'")]),
+        (
+            "an unknown authentication",
+            vec![("authentication", "'none'")],
+        ),
+        (
+            "a host with a port",
+            vec![("host", "'sip.example.com:5060'")],
+        ),
+        ("a host in upper case", vec![("host", "'SIP.example.com'")]),
+        ("an IPv4 host out of range", vec![("host", "'192.0.2.256'")]),
+        (
+            "a username with a space",
+            vec![DIGEST, SEALED, ("username", "'office pbx'")],
+        ),
+        (
+            "a username with a quote",
+            vec![DIGEST, SEALED, ("username", "'a\"b'")],
+        ),
+        (
+            "a username with a backslash",
+            vec![DIGEST, SEALED, ("username", "'a\\b'")],
+        ),
+        (
+            "a username that is not ASCII",
+            vec![DIGEST, SEALED, ("username", "'bü'")],
+        ),
+        (
+            "a username siphon-sip would expand",
+            vec![DIGEST, SEALED, ("username", "'a${b}'")],
+        ),
+        (
+            "a realm with a quote",
+            vec![DIGEST, SEALED, USERNAME, ("realm", "'a\"b'")],
+        ),
+        (
+            "a realm siphon-sip would expand",
+            vec![DIGEST, SEALED, USERNAME, ("realm", "'a${b}'")],
+        ),
+        (
+            "a contact user that is not hex",
+            vec![("contact_user", "'abc'")],
+        ),
+    ] {
+        let refused = connection
+            .execute(&raw_trunk(&overrides), &[&tenant.as_str()])
+            .await
+            .expect_err(what);
+        assert_eq!(
+            refused.code(),
+            Some(&SqlState::CHECK_VIOLATION),
+            "{what}: {refused}"
+        );
+    }
+
+    for (name, overrides) in [
+        ("'By address'", vec![("host", "'192.0.2.10'")]),
+        (
+            "'By digest'",
+            vec![
+                DIGEST,
+                USERNAME,
+                SEALED,
+                ("realm", "'sip.example.com'"),
+                ("registers", "true"),
+                ("host", "'[2001:db8::10]'"),
+            ],
+        ),
+    ] {
+        let mut overrides = overrides;
+        overrides.push(("name", name));
+        connection
+            .execute(&raw_trunk(&overrides), &[&tenant.as_str()])
+            .await
+            .expect(name);
+    }
+
+    // A source network names a trunk of its own organisation, and overlaps no other network.
+    let trunk: String = connection
+        .query_one("SELECT id::text FROM trunks WHERE name = 'By address'", &[])
+        .await
+        .expect("trunk")
+        .get(0);
+    let other: String = connection
+        .query_one(
+            "INSERT INTO tenants (name, time_zone) VALUES ('Other Office', 'Europe/Amsterdam')
+             RETURNING id::text",
+            &[],
+        )
+        .await
+        .expect("second organisation")
+        .get(0);
+    let add_network = "INSERT INTO trunk_source_networks (tenant_id, trunk_id, network)
+                       VALUES ($1::text::uuid, $2::text::uuid, $3::text::cidr)";
+    assert!(refused_as_foreign(
+        connection
+            .execute(add_network, &[&other, &trunk, &"198.51.100.0/24"])
+            .await
+    ));
+    connection
+        .execute(add_network, &[&tenant.as_str(), &trunk, &"198.51.100.0/24"])
+        .await
+        .expect("network");
+    let overlapping = connection
+        .execute(
+            add_network,
+            &[&tenant.as_str(), &trunk, &"198.51.100.128/25"],
+        )
+        .await
+        .expect_err("overlapping network");
+    assert_eq!(overlapping.code(), Some(&SqlState::EXCLUSION_VIOLATION));
+    let mapped = connection
+        .execute(
+            add_network,
+            &[&tenant.as_str(), &trunk, &"::ffff:203.0.113.0/120"],
+        )
+        .await
+        .expect_err("an IPv4 network written as IPv6");
+    assert_eq!(mapped.code(), Some(&SqlState::CHECK_VIOLATION));
+
+    // Nothing wider than a /16 for IPv4 or a /32 for IPv6, so no organisation holds a range that
+    // keeps every other out.
+    for too_wide in ["0.0.0.0/0", "203.0.0.0/15", "2001:db8::/31"] {
+        let refused = connection
+            .execute(add_network, &[&tenant.as_str(), &trunk, &too_wide])
+            .await
+            .expect_err(too_wide);
+        assert_eq!(
+            refused.code(),
+            Some(&SqlState::CHECK_VIOLATION),
+            "{too_wide}: {refused}"
+        );
+    }
+    for widest in ["203.0.0.0/16", "2001:db8::/32"] {
+        connection
+            .execute(add_network, &[&tenant.as_str(), &trunk, &widest])
+            .await
+            .expect(widest);
+    }
+    drop(connection);
     test.finish().await.expect("cleanup");
 }

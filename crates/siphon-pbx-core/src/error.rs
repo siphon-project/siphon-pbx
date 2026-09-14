@@ -36,6 +36,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 const UNIQUE_VIOLATION: &str = "23505";
 /// The SQLSTATE Postgres reports for a foreign key violation.
 const FOREIGN_KEY_VIOLATION: &str = "23503";
+/// The SQLSTATE Postgres reports for an exclusion constraint violation.
+const EXCLUSION_VIOLATION: &str = "23P01";
 
 /// Whether `error` is a unique constraint violation.
 pub(crate) fn is_unique_violation(error: &tokio_postgres::Error) -> bool {
@@ -49,6 +51,13 @@ pub(crate) fn is_foreign_key_violation(error: &tokio_postgres::Error) -> bool {
     error
         .code()
         .is_some_and(|code| code.code() == FOREIGN_KEY_VIOLATION)
+}
+
+/// Whether `error` is an exclusion constraint violation.
+pub(crate) fn is_exclusion_violation(error: &tokio_postgres::Error) -> bool {
+    error
+        .code()
+        .is_some_and(|code| code.code() == EXCLUSION_VIOLATION)
 }
 
 /// Turn a unique violation into a [`Error::Conflict`] with `message`; pass anything else through.

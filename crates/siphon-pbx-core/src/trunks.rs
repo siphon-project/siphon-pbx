@@ -1,0 +1,1301 @@
+//! Trunks: the SIP connections an organisation's calls come in and go out through. A trunk knows
+//! siphon-pbx either by the addresses it sends from (authentication by IP) or by a username and
+//! password (digest), and siphon-pbx may register with a digest trunk.
+//!
+//! The password is write-only. It is sealed under the master key ([`crate::seal`]) with the table,
+//! the column and the trunk's id bound to it, and a trunk as read back says only whether it has one.
+//! The source networks decide which trunk, and so which organisation, a call from an address belongs
+//! to, so no two of them overlap anywhere on the system. The database holds that rule; a clash with
+//! another organisation's network is refused without saying anything about that organisation.
+//!
+//! Trunks are stored here only: siphon-sip does not use them until its configuration is rendered
+//! from them.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+use tokio_postgres::{GenericClient, Row, Transaction};
+
+use crate::audit::{self, Actor};
+use crate::config::environment;
+use crate::db::Database;
+use crate::error::{Error, Result, conflict_on_duplicate, is_exclusion_violation};
+use crate::hostnames::Hostname;
+use crate::seal::{self, Context, MasterKey, SealError};
+use crate::{TenantId, TrunkId, clean_name, is_uuid, time};
+
+/// The port a trunk is reached on unless given one (RFC 3261 section 19.1.2).
+pub const DEFAULT_PORT: u16 = 5060;
+/// The port a trunk is reached on over TLS unless given one.
+pub const DEFAULT_TLS_PORT: u16 = 5061;
+/// How often a registration may be renewed, in seconds.
+pub const REGISTRATION_INTERVAL_SECS: std::ops::RangeInclusive<u32> = 60..=86_400;
+/// How often a registration is renewed unless the trunk says otherwise, in seconds.
+pub const DEFAULT_REGISTRATION_INTERVAL_SECS: u32 = 3600;
+/// The longest username accepted.
+const MAX_USERNAME: usize = 128;
+/// The longest realm accepted.
+const MAX_REALM: usize = 253;
+/// The longest password accepted, in characters.
+const MAX_PASSWORD_CHARS: usize = 256;
+/// The widest source network, as its shortest prefix, for IPv4 and for IPv6. Networks are exclusive on
+/// the whole system, so one organisation holding a wider one would keep every other out of it.
+const SHORTEST_IPV4_PREFIX: u8 = 16;
+const SHORTEST_IPV6_PREFIX: u8 = 32;
+/// What siphon-sip expands in its configuration, where trunks are rendered: it reads every `${NAME}`
+/// as an environment variable and has no escape.
+const EXPANSION: &str = "${";
+/// Where a trunk's password is sealed: the table and column, with the trunk's id as the row.
+const SEALED_TABLE: &str = "trunks";
+const SEALED_COLUMN: &str = "password";
+/// IPv4 addresses written as IPv6. A network in it is refused, so an IPv4 source address is only
+/// ever in an IPv4 network, where the database compares it with every other.
+const IPV4_MAPPED: SourceNetwork = SourceNetwork {
+    address: IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0)),
+    prefix: 96,
+};
+
+/// A setting that is one of a few words, the same word in the database and in JSON.
+macro_rules! word_setting {
+    ($(#[$meta:meta])* $name:ident, $what:literal {
+        $($(#[$variant_meta:meta])* $variant:ident = $word:literal,)+
+    }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name {
+            $($(#[$variant_meta])* #[serde(rename = $word)] $variant,)+
+        }
+
+        impl $name {
+            fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $word,)+
+                }
+            }
+
+            fn from_stored(word: &str) -> Result<Self> {
+                match word {
+                    $($word => Ok(Self::$variant),)+
+                    other => Err(Error::Corrupt {
+                        what: "trunk",
+                        reason: format!("{other:?} is not a {}", $what),
+                    }),
+                }
+            }
+        }
+    };
+}
+
+word_setting!(
+    /// Which calls a trunk carries.
+    Direction, "direction" {
+        Inbound = "inbound",
+        Outbound = "outbound",
+        Both = "both",
+    }
+);
+
+word_setting!(
+    /// What a trunk's SIP travels over.
+    Transport, "transport" {
+        Udp = "udp",
+        Tcp = "tcp",
+        Tls = "tls",
+    }
+);
+
+word_setting!(
+    /// How a trunk and siphon-pbx know each other.
+    Authentication, "authentication" {
+        /// By the addresses the trunk sends from: no username, password or realm.
+        Ip = "ip",
+        /// By a username and password (RFC 3261 section 22), with which siphon-pbx may register.
+        Digest = "digest",
+    }
+);
+
+/// A trunk's password as submitted. It is never shown: its `Debug` says nothing of it, and it cannot
+/// be serialized.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Password(String);
+
+impl Password {
+    pub fn new(password: impl Into<String>) -> Self {
+        Self(password.into())
+    }
+}
+
+impl fmt::Debug for Password {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Password(..)")
+    }
+}
+
+/// A network a trunk's calls come from: an address and a prefix length, with no bits set after the
+/// prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SourceNetwork {
+    address: IpAddr,
+    prefix: u8,
+}
+
+impl SourceNetwork {
+    /// A network in CIDR form, such as `198.51.100.0/24` or `2001:db8::/32`, or one address, which is
+    /// the network of that address alone. A network with bits set after its prefix is refused rather
+    /// than rounded down, since rounding would trust addresses nobody typed; the refusal names the
+    /// network that was probably meant.
+    fn parse(text: &str) -> Result<Self> {
+        let trimmed = text.trim();
+        let refused = || {
+            Error::Invalid(format!(
+                "{trimmed:?} is not a network: give one such as 198.51.100.0/24 or 2001:db8::/32"
+            ))
+        };
+        let (address, prefix) = match trimmed.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (trimmed, None),
+        };
+        let address: IpAddr = address.parse().map_err(|_| refused())?;
+        let (longest, shortest, family) = match address {
+            IpAddr::V4(_) => (32, SHORTEST_IPV4_PREFIX, "IPv4"),
+            IpAddr::V6(_) => (128, SHORTEST_IPV6_PREFIX, "IPv6"),
+        };
+        let prefix = match prefix {
+            None => longest,
+            // Digits only: a prefix parsed as a number would also take "+24".
+            Some(digits)
+                if (1..=3).contains(&digits.len())
+                    && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                digits
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|prefix| *prefix <= longest)
+                    .ok_or_else(refused)?
+            }
+            Some(_) => return Err(refused()),
+        };
+        if prefix < shortest {
+            return Err(Error::Invalid(format!(
+                "{trimmed} is too wide: an {family} source network is at most a /{shortest}, since no other organisation's trunk could have an address in it"
+            )));
+        }
+        let network = Self {
+            address: masked(address, prefix),
+            prefix,
+        };
+        if network.address != address {
+            return Err(Error::Invalid(format!(
+                "{trimmed} has bits set after its /{prefix} prefix: the network is {network}"
+            )));
+        }
+        if network.overlaps(&IPV4_MAPPED) {
+            return Err(Error::Invalid(format!(
+                "{trimmed} reaches into {IPV4_MAPPED}, where IPv4 addresses are written as IPv6: give an IPv4 network as IPv4"
+            )));
+        }
+        Ok(network)
+    }
+
+    /// Whether some address is in both networks.
+    fn overlaps(&self, other: &Self) -> bool {
+        let shorter = self.prefix.min(other.prefix);
+        match (self.address, other.address) {
+            (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_)) => {
+                masked(self.address, shorter) == masked(other.address, shorter)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// `address` with every bit after the first `prefix` cleared.
+fn masked(address: IpAddr, prefix: u8) -> IpAddr {
+    match address {
+        IpAddr::V4(address) => {
+            let mask = u32::MAX
+                .checked_shl(32u32.saturating_sub(u32::from(prefix)))
+                .unwrap_or(0);
+            IpAddr::V4(Ipv4Addr::from(u32::from(address) & mask))
+        }
+        IpAddr::V6(address) => {
+            let mask = u128::MAX
+                .checked_shl(128u32.saturating_sub(u32::from(prefix)))
+                .unwrap_or(0);
+            IpAddr::V6(Ipv6Addr::from(u128::from(address) & mask))
+        }
+    }
+}
+
+impl fmt::Display for SourceNetwork {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.address, self.prefix)
+    }
+}
+
+impl Serialize for SourceNetwork {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// A trunk as read back: whether it has a password, never the password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Trunk {
+    pub id: TrunkId,
+    pub name: String,
+    pub direction: Direction,
+    pub host: Hostname,
+    pub port: u16,
+    pub transport: Transport,
+    pub authentication: Authentication,
+    pub username: Option<String>,
+    pub has_password: bool,
+    pub realm: Option<String>,
+    pub registers: bool,
+    pub registration_interval_secs: u32,
+    /// The user part of the Contact siphon-pbx registers, unique on the whole system, so a call the
+    /// trunk sends to it finds this trunk.
+    pub contact_user: String,
+    /// In order: IPv4 before IPv6, then by address.
+    pub source_networks: Vec<SourceNetwork>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+}
+
+/// A trunk as created or changed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrunkSettings {
+    pub name: String,
+    pub direction: Direction,
+    /// A DNS name or an IP address.
+    pub host: String,
+    /// [`DEFAULT_PORT`], or [`DEFAULT_TLS_PORT`] over TLS, if not given.
+    #[serde(default)]
+    pub port: Option<u16>,
+    pub transport: Transport,
+    pub authentication: Authentication,
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Write-only. On an update, none (or an empty one) keeps the stored password; authentication by
+    /// IP clears it.
+    #[serde(default)]
+    pub password: Option<Password>,
+    /// The realm to answer a challenge in; any the trunk challenges with, if not given.
+    #[serde(default)]
+    pub realm: Option<String>,
+    #[serde(default)]
+    pub registers: bool,
+    /// [`DEFAULT_REGISTRATION_INTERVAL_SECS`] if not given.
+    #[serde(default)]
+    pub registration_interval_secs: Option<u32>,
+    /// In CIDR form, or single addresses.
+    #[serde(default)]
+    pub source_networks: Vec<String>,
+}
+
+/// A host as typed: a DNS name or an IPv4 address, kept as [`Hostname`] keeps them, or an IPv6
+/// address with or without its brackets, kept in brackets.
+fn checked_host(text: &str) -> Result<Hostname> {
+    let trimmed = text.trim();
+    let bracketed = match trimmed.parse::<Ipv6Addr>() {
+        Ok(address) => format!("[{address}]"),
+        Err(_) => trimmed.to_owned(),
+    };
+    Hostname::parse(&bracketed).map_err(|_| {
+        Error::Invalid(format!(
+            "{trimmed:?} is not a host: give a DNS name or an IP address, and the port on its own"
+        ))
+    })
+}
+
+/// The port, or the transport's default when none is given.
+fn checked_port(port: Option<u16>, transport: Transport) -> Result<u16> {
+    match port {
+        None => Ok(match transport {
+            Transport::Udp | Transport::Tcp => DEFAULT_PORT,
+            Transport::Tls => DEFAULT_TLS_PORT,
+        }),
+        Some(0) => Err(Error::Invalid(
+            "a trunk's port is between 1 and 65535".to_owned(),
+        )),
+        Some(port) => Ok(port),
+    }
+}
+
+/// The registration interval, or the default when none is given.
+fn checked_registration_interval(secs: Option<u32>) -> Result<u32> {
+    let secs = secs.unwrap_or(DEFAULT_REGISTRATION_INTERVAL_SECS);
+    if REGISTRATION_INTERVAL_SECS.contains(&secs) {
+        Ok(secs)
+    } else {
+        Err(Error::Invalid(format!(
+            "a registration is renewed every {} to {} seconds",
+            REGISTRATION_INTERVAL_SECS.start(),
+            REGISTRATION_INTERVAL_SECS.end()
+        )))
+    }
+}
+
+/// Text as typed into an optional field: trimmed, and none if nothing is left.
+fn filled(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// Whether `text` is printable ASCII a digest header can quote as it is: no double quote and no
+/// backslash, and a space only if `spaces` allows one.
+fn is_quotable(text: &str, spaces: bool) -> bool {
+    text.bytes().all(|byte| match byte {
+        b'"' | b'\\' => false,
+        b' ' => spaces,
+        _ => (b'!'..=b'~').contains(&byte),
+    })
+}
+
+/// Refuse text holding [`EXPANSION`], which siphon-sip would expand once the trunk is rendered into
+/// its configuration. The message never repeats the text, so it serves for a password too.
+fn refuse_expansion(field: &str, text: &str) -> Result<()> {
+    if text.contains(EXPANSION) {
+        return Err(Error::Invalid(format!(
+            "a trunk's {field} cannot contain {EXPANSION}: siphon-sip's configuration reads it as the start of an environment variable"
+        )));
+    }
+    Ok(())
+}
+
+/// A username as typed; none if left blank. A digest username is sent quoted in the Authorization
+/// header (`username-value`, RFC 3261 section 25.1), not in a URI, so a login such as user@domain is
+/// one: printable ASCII without whitespace, a double quote or a backslash.
+fn checked_username(text: Option<&str>) -> Result<Option<String>> {
+    let Some(username) = filled(text) else {
+        return Ok(None);
+    };
+    if !is_quotable(username, false) {
+        return Err(Error::Invalid(format!(
+            "{username:?} is not a username: use printable ASCII without spaces, double quotes or backslashes"
+        )));
+    }
+    refuse_expansion("username", username)?;
+    if username.len() > MAX_USERNAME {
+        return Err(Error::Invalid(format!(
+            "a trunk's username may have at most {MAX_USERNAME} characters"
+        )));
+    }
+    Ok(Some(username.to_owned()))
+}
+
+/// A realm as typed; none if left blank. A digest challenge quotes it, so a quote or a backslash is
+/// refused, as is anything but printable ASCII.
+fn checked_realm(text: Option<&str>) -> Result<Option<String>> {
+    let Some(realm) = filled(text) else {
+        return Ok(None);
+    };
+    if !is_quotable(realm, true) {
+        return Err(Error::Invalid(format!(
+            "{realm:?} is not a realm: use printable ASCII without double quotes or backslashes"
+        )));
+    }
+    refuse_expansion("realm", realm)?;
+    if realm.len() > MAX_REALM {
+        return Err(Error::Invalid(format!(
+            "a trunk's realm may have at most {MAX_REALM} characters"
+        )));
+    }
+    Ok(Some(realm.to_owned()))
+}
+
+/// A password as submitted; none if empty. No message names it.
+fn checked_password(password: Option<&Password>) -> Result<Option<&Password>> {
+    let Some(password) = password.filter(|password| !password.0.is_empty()) else {
+        return Ok(None);
+    };
+    if password.0.chars().count() > MAX_PASSWORD_CHARS {
+        return Err(Error::Invalid(format!(
+            "a trunk's password may have at most {MAX_PASSWORD_CHARS} characters"
+        )));
+    }
+    if password.0.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "a trunk's password cannot hold control characters such as a line break".to_owned(),
+        ));
+    }
+    refuse_expansion("password", &password.0)?;
+    Ok(Some(password))
+}
+
+/// A trunk's networks, in order, refusing two that overlap: each address is in one network only.
+fn checked_source_networks(texts: &[String]) -> Result<Vec<SourceNetwork>> {
+    let mut networks = texts
+        .iter()
+        .map(|text| SourceNetwork::parse(text))
+        .collect::<Result<Vec<_>>>()?;
+    networks.sort();
+    // In address order, a network that overlaps any later one overlaps the next: everything between
+    // them starts inside it.
+    for pair in networks.windows(2) {
+        if let [first, second] = pair
+            && first.overlaps(second)
+        {
+            return Err(Error::Invalid(format!(
+                "{first} and {second} overlap: give each address in one network only"
+            )));
+        }
+    }
+    Ok(networks)
+}
+
+/// Settings that passed every check.
+struct Checked<'a> {
+    name: String,
+    direction: Direction,
+    host: Hostname,
+    port: i32,
+    transport: Transport,
+    authentication: Authentication,
+    username: Option<String>,
+    password: Option<&'a Password>,
+    realm: Option<String>,
+    registers: bool,
+    registration_interval_secs: i32,
+    source_networks: Vec<String>,
+}
+
+/// Check every setting on its own, then that they fit together: a trunk by IP has no credentials, a
+/// digest trunk has a username, and only a digest trunk registers. Whether a digest trunk has a
+/// password depends on what is stored, so the caller checks that.
+fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
+    let name = clean_name("trunk", &settings.name)?;
+    let host = checked_host(&settings.host)?;
+    let port = checked_port(settings.port, settings.transport)?;
+    let registration_interval_secs =
+        checked_registration_interval(settings.registration_interval_secs)?;
+    let username = checked_username(settings.username.as_deref())?;
+    let password = checked_password(settings.password.as_ref())?;
+    let realm = checked_realm(settings.realm.as_deref())?;
+    let source_networks = checked_source_networks(&settings.source_networks)?;
+    match settings.authentication {
+        Authentication::Ip if settings.registers => {
+            return Err(Error::Invalid(
+                "only a trunk with digest authentication registers: registering takes a username and password"
+                    .to_owned(),
+            ));
+        }
+        Authentication::Ip if username.is_some() || password.is_some() || realm.is_some() => {
+            return Err(Error::Invalid(
+                "a trunk authenticated by IP address has no username, password or realm".to_owned(),
+            ));
+        }
+        Authentication::Digest if username.is_none() => {
+            return Err(Error::Invalid(
+                "a trunk with digest authentication needs a username".to_owned(),
+            ));
+        }
+        Authentication::Ip | Authentication::Digest => {}
+    }
+    let out_of_range = || Error::Invalid("the setting is out of range".to_owned());
+    Ok(Checked {
+        name,
+        direction: settings.direction,
+        host,
+        port: i32::from(port),
+        transport: settings.transport,
+        authentication: settings.authentication,
+        username,
+        password,
+        realm,
+        registers: settings.registers,
+        registration_interval_secs: i32::try_from(registration_interval_secs)
+            .map_err(|_| out_of_range())?,
+        source_networks: source_networks.iter().map(ToString::to_string).collect(),
+    })
+}
+
+fn needs_password() -> Error {
+    Error::Invalid("a trunk with digest authentication needs a password".to_owned())
+}
+
+/// The key a digest trunk's password is sealed under, or why there is none.
+fn sealing_key(key: Option<&MasterKey>) -> Result<&MasterKey> {
+    key.ok_or_else(|| {
+        Error::Conflict(format!(
+            "no master key is configured ({}), so a trunk with digest authentication cannot be stored: its password is sealed under that key",
+            environment::MASTER_KEY_FILE
+        ))
+    })
+}
+
+/// Seal a trunk's password to its row.
+fn seal_password(key: &MasterKey, id: &TrunkId, password: &Password) -> Result<Vec<u8>> {
+    seal::seal(
+        key,
+        &Context::new(SEALED_TABLE, SEALED_COLUMN, id.as_str()),
+        password.0.as_bytes(),
+    )
+    .map_err(|error| match error {
+        SealError::Random => Error::Random,
+        other => Error::Corrupt {
+            what: "master key",
+            reason: other.to_string(),
+        },
+    })
+}
+
+fn check_id(id: &TrunkId) -> Result<()> {
+    if is_uuid(id.as_str()) {
+        Ok(())
+    } else {
+        Err(Error::NotFound("trunk"))
+    }
+}
+
+/// Every column a [`Trunk`] is read from. The password itself is never selected. The networks are
+/// ordered by the stored `cidr`, IPv4 before IPv6: a bare `network` in that ORDER BY would name the
+/// text the subquery selects, and order them as strings.
+const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.host, trunks.port,
+    trunks.transport, trunks.authentication, trunks.username, trunks.password IS NOT NULL,
+    trunks.realm, trunks.registers, trunks.registration_interval, trunks.contact_user,
+    ARRAY(SELECT network::text FROM trunk_source_networks
+          WHERE trunk_source_networks.tenant_id = trunks.tenant_id
+            AND trunk_source_networks.trunk_id = trunks.id
+          ORDER BY trunk_source_networks.network),
+    trunks.created_at, trunks.updated_at";
+
+fn from_row(row: &Row) -> Result<Trunk> {
+    let corrupt = |reason: String| Error::Corrupt {
+        what: "trunk",
+        reason,
+    };
+    Ok(Trunk {
+        id: TrunkId::new(row.get::<_, String>(0)),
+        name: row.get(1),
+        direction: Direction::from_stored(row.get(2))?,
+        host: Hostname::from_stored(row.get(3)),
+        port: u16::try_from(row.get::<_, i32>(4))
+            .map_err(|_| corrupt("the port is out of range".to_owned()))?,
+        transport: Transport::from_stored(row.get(5))?,
+        authentication: Authentication::from_stored(row.get(6))?,
+        username: row.get(7),
+        has_password: row.get(8),
+        realm: row.get(9),
+        registers: row.get(10),
+        registration_interval_secs: u32::try_from(row.get::<_, i32>(11))
+            .map_err(|_| corrupt("the registration interval is out of range".to_owned()))?,
+        contact_user: row.get(12),
+        source_networks: row
+            .get::<_, Vec<String>>(13)
+            .iter()
+            .map(|text| SourceNetwork::parse(text).map_err(|error| corrupt(error.to_string())))
+            .collect::<Result<_>>()?,
+        created_at: time::timestamp(row.get::<_, SystemTime>(14))?,
+        updated_at: time::timestamp(row.get::<_, SystemTime>(15))?,
+    })
+}
+
+async fn fetch(client: &impl GenericClient, tenant: &TenantId, id: &TrunkId) -> Result<Trunk> {
+    let row = client
+        .query_opt(
+            &format!(
+                "SELECT {COLUMNS} FROM trunks
+                 WHERE trunks.tenant_id = $1::text::uuid AND trunks.id = $2::text::uuid"
+            ),
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("trunk"))?;
+    from_row(&row)
+}
+
+/// Give a trunk its source networks. The exclusion constraint decides whether one overlaps a network
+/// already stored; only once it has refused is the network it overlaps looked up, to say which.
+async fn add_source_networks(
+    transaction: &mut Transaction<'_>,
+    tenant: &TenantId,
+    id: &TrunkId,
+    networks: &[String],
+) -> Result<()> {
+    if networks.is_empty() {
+        return Ok(());
+    }
+    let savepoint = transaction.savepoint("source_networks").await?;
+    let added = savepoint
+        .execute(
+            "INSERT INTO trunk_source_networks (tenant_id, trunk_id, network)
+             SELECT $1::text::uuid, $2::text::uuid, submitted::cidr FROM unnest($3::text[]) AS submitted",
+            &[&tenant.as_str(), &id.as_str(), &networks],
+        )
+        .await;
+    match added {
+        Ok(_) => {
+            savepoint.commit().await?;
+            Ok(())
+        }
+        Err(error) if is_exclusion_violation(&error) => {
+            savepoint.rollback().await?;
+            Err(overlap(&*transaction, tenant, networks).await?)
+        }
+        Err(error) => Err(Error::Database(error)),
+    }
+}
+
+/// The conflict for submitted networks that overlap one stored: naming that network and its trunk
+/// when the trunk is the organisation's own, and nothing of it when it is another organisation's.
+/// Another organisation's network and trunk name never leave the database.
+async fn overlap(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    networks: &[String],
+) -> Result<Error> {
+    let row = client
+        .query_opt(
+            "SELECT submitted,
+                    CASE WHEN existing.tenant_id = $1::text::uuid THEN existing.network::text END,
+                    CASE WHEN existing.tenant_id = $1::text::uuid THEN trunks.name END
+             FROM unnest($2::text[]) AS submitted
+             JOIN trunk_source_networks AS existing ON existing.network && submitted::cidr
+             JOIN trunks ON trunks.tenant_id = existing.tenant_id AND trunks.id = existing.trunk_id
+             ORDER BY existing.tenant_id = $1::text::uuid DESC
+             LIMIT 1",
+            &[&tenant.as_str(), &networks],
+        )
+        .await?;
+    let Some(row) = row else {
+        // What it overlapped was deleted in the meantime.
+        return Ok(Error::Conflict(
+            "a source network overlapped one in use on this system; try again".to_owned(),
+        ));
+    };
+    let submitted: String = row.get(0);
+    Ok(
+        match (
+            row.get::<_, Option<String>>(1),
+            row.get::<_, Option<String>>(2),
+        ) {
+            (Some(network), Some(name)) => Error::Conflict(format!(
+                "{submitted} overlaps {network}, a source network of the trunk \u{201c}{name}\u{201d}"
+            )),
+            _ => Error::Conflict(format!(
+                "{submitted} overlaps a source network already in use on this system"
+            )),
+        },
+    )
+}
+
+fn name_taken(name: &str) -> impl FnOnce(tokio_postgres::Error) -> Error {
+    let name = name.to_owned();
+    conflict_on_duplicate(move || format!("a trunk named \u{201c}{name}\u{201d} already exists"))
+}
+
+/// The organisation's trunks, by name.
+pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Trunk>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT {COLUMNS} FROM trunks WHERE trunks.tenant_id = $1::text::uuid
+                 ORDER BY trunks.name"
+            ),
+            &[&tenant.as_str()],
+        )
+        .await?;
+    rows.iter().map(from_row).collect()
+}
+
+/// One of the organisation's trunks.
+pub async fn get(database: &Database, tenant: &TenantId, id: &TrunkId) -> Result<Trunk> {
+    check_id(id)?;
+    let connection = database.get().await?;
+    fetch(&*connection, tenant, id).await
+}
+
+/// Create a trunk. A digest trunk needs a password and the master key to seal it under.
+pub async fn create(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    key: Option<&MasterKey>,
+    settings: &TrunkSettings,
+) -> Result<Trunk> {
+    let checked = checked(settings)?;
+    let password = match checked.authentication {
+        Authentication::Ip => None,
+        Authentication::Digest => {
+            let password = checked.password.ok_or_else(needs_password)?;
+            Some((sealing_key(key)?, password))
+        }
+    };
+    let mut connection = database.get().await?;
+    let mut transaction = connection.transaction().await?;
+    // The id comes first: the password is sealed to the row it is stored in.
+    let id = TrunkId::new(
+        transaction
+            .query_one("SELECT gen_random_uuid()::text", &[])
+            .await?
+            .get::<_, String>(0),
+    );
+    let sealed = password
+        .map(|(key, password)| seal_password(key, &id, password))
+        .transpose()?;
+    transaction
+        .execute(
+            "INSERT INTO trunks (id, tenant_id, name, direction, host, port, transport,
+                                 authentication, username, password, realm, registers,
+                                 registration_interval)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            &[
+                &id.as_str(),
+                &tenant.as_str(),
+                &checked.name,
+                &checked.direction.as_str(),
+                &checked.host.as_str(),
+                &checked.port,
+                &checked.transport.as_str(),
+                &checked.authentication.as_str(),
+                &checked.username,
+                &sealed,
+                &checked.realm,
+                &checked.registers,
+                &checked.registration_interval_secs,
+            ],
+        )
+        .await
+        .map_err(name_taken(&checked.name))?;
+    add_source_networks(&mut transaction, tenant, &id, &checked.source_networks).await?;
+    let trunk = fetch(&transaction, tenant, &id).await?;
+    audit::record(&transaction, Some(tenant), by, "trunk.created", &trunk.name).await?;
+    transaction.commit().await?;
+    Ok(trunk)
+}
+
+/// Change a trunk. A digest trunk given no password keeps the one stored; a trunk switched to
+/// authentication by IP loses it.
+pub async fn update(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    key: Option<&MasterKey>,
+    id: &TrunkId,
+    settings: &TrunkSettings,
+) -> Result<Trunk> {
+    check_id(id)?;
+    let checked = checked(settings)?;
+    let key = match checked.authentication {
+        Authentication::Ip => None,
+        Authentication::Digest => Some(sealing_key(key)?),
+    };
+    let mut connection = database.get().await?;
+    let mut transaction = connection.transaction().await?;
+    let has_password: bool = transaction
+        .query_opt(
+            "SELECT password IS NOT NULL FROM trunks
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("trunk"))?
+        .get(0);
+    // Whether the stored password stays, and what replaces it otherwise: a new one sealed, or none.
+    let (keep, sealed) = match (key, checked.password) {
+        (Some(key), Some(password)) => (false, Some(seal_password(key, id, password)?)),
+        (Some(_), None) if has_password => (true, None),
+        (Some(_), None) => return Err(needs_password()),
+        (None, _) => (false, None),
+    };
+    transaction
+        .execute(
+            "UPDATE trunks SET name = $3, direction = $4, host = $5, port = $6, transport = $7,
+                 authentication = $8, username = $9,
+                 password = CASE WHEN $10::boolean THEN password ELSE $11::bytea END,
+                 realm = $12, registers = $13, registration_interval = $14, updated_at = now()
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[
+                &tenant.as_str(),
+                &id.as_str(),
+                &checked.name,
+                &checked.direction.as_str(),
+                &checked.host.as_str(),
+                &checked.port,
+                &checked.transport.as_str(),
+                &checked.authentication.as_str(),
+                &checked.username,
+                &keep,
+                &sealed,
+                &checked.realm,
+                &checked.registers,
+                &checked.registration_interval_secs,
+            ],
+        )
+        .await
+        .map_err(name_taken(&checked.name))?;
+    transaction
+        .execute(
+            "DELETE FROM trunk_source_networks
+             WHERE tenant_id = $1::text::uuid AND trunk_id = $2::text::uuid",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?;
+    add_source_networks(&mut transaction, tenant, id, &checked.source_networks).await?;
+    let trunk = fetch(&transaction, tenant, id).await?;
+    audit::record(&transaction, Some(tenant), by, "trunk.updated", &trunk.name).await?;
+    transaction.commit().await?;
+    Ok(trunk)
+}
+
+/// Delete a trunk, and its source networks with it.
+pub async fn delete(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &TrunkId,
+) -> Result<()> {
+    check_id(id)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let name: String = transaction
+        .query_opt(
+            "DELETE FROM trunks WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             RETURNING name",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("trunk"))?
+        .get(0);
+    audit::record(&transaction, Some(tenant), by, "trunk.deleted", &name).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invalid_message<T: fmt::Debug>(result: Result<T>) -> String {
+        match result {
+            Err(Error::Invalid(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn settings(authentication: Authentication) -> TrunkSettings {
+        TrunkSettings {
+            name: "Carrier".to_owned(),
+            direction: Direction::Both,
+            host: "sip.example.com".to_owned(),
+            port: None,
+            transport: Transport::Udp,
+            authentication,
+            username: None,
+            password: None,
+            realm: None,
+            registers: false,
+            registration_interval_secs: None,
+            source_networks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_host_is_a_dns_name_or_an_ip_address_with_ipv6_in_brackets() {
+        for (typed, kept) in [
+            ("SIP.Example.com.", "sip.example.com"),
+            (" carrier ", "carrier"),
+            ("192.0.2.10", "192.0.2.10"),
+            ("2001:DB8:0::10", "[2001:db8::10]"),
+            ("[2001:db8::10]", "[2001:db8::10]"),
+        ] {
+            let host = checked_host(typed).unwrap_or_else(|error| panic!("{typed:?}: {error}"));
+            assert_eq!(host.as_str(), kept);
+        }
+        for refused in [
+            "",
+            "sip.example.com:5060",
+            "192.0.2.10:5060",
+            "[2001:db8::10]:5060",
+            "sip_trunk.example.com",
+            "sip.example.com/trunk",
+            "office@sip.example.com",
+            "fe80::1%eth0",
+            "192.0.2",
+            "192.0.2.256",
+        ] {
+            assert!(checked_host(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_port_defaults_to_the_transports_and_zero_is_refused() {
+        assert_eq!(checked_port(None, Transport::Udp).expect("port"), 5060);
+        assert_eq!(checked_port(None, Transport::Tcp).expect("port"), 5060);
+        assert_eq!(checked_port(None, Transport::Tls).expect("port"), 5061);
+        assert_eq!(checked_port(Some(1), Transport::Udp).expect("port"), 1);
+        assert_eq!(
+            checked_port(Some(65535), Transport::Tls).expect("port"),
+            65535
+        );
+        assert!(checked_port(Some(0), Transport::Udp).is_err());
+    }
+
+    #[test]
+    fn a_registration_is_renewed_every_minute_to_every_day_and_hourly_unless_told() {
+        assert_eq!(checked_registration_interval(None).expect("default"), 3600);
+        assert_eq!(checked_registration_interval(Some(60)).expect("minute"), 60);
+        assert_eq!(
+            checked_registration_interval(Some(86_400)).expect("day"),
+            86_400
+        );
+        assert!(checked_registration_interval(Some(59)).is_err());
+        assert!(checked_registration_interval(Some(86_401)).is_err());
+        assert!(checked_registration_interval(Some(0)).is_err());
+    }
+
+    #[test]
+    fn a_source_network_is_cidr_or_one_address_with_no_bits_after_its_prefix() {
+        for (typed, kept) in [
+            ("198.51.100.0/24", "198.51.100.0/24"),
+            (" 203.0.113.7 ", "203.0.113.7/32"),
+            ("203.0.113.7/32", "203.0.113.7/32"),
+            ("198.51.0.0/16", "198.51.0.0/16"),
+            ("2001:DB8::/32", "2001:db8::/32"),
+            ("2001:db8:0:0::1", "2001:db8::1/128"),
+            ("2001:db8:10::/048", "2001:db8:10::/48"),
+        ] {
+            let network =
+                SourceNetwork::parse(typed).unwrap_or_else(|error| panic!("{typed:?}: {error}"));
+            assert_eq!(network.to_string(), kept);
+            assert_eq!(
+                serde_json::to_string(&network).expect("json"),
+                format!("\"{kept}\"")
+            );
+        }
+
+        // Bits after the prefix are refused, not rounded away, and the refusal names the network.
+        let message = invalid_message(SourceNetwork::parse("198.51.100.7/24"));
+        assert!(message.contains("198.51.100.0/24"), "{message}");
+        let message = invalid_message(SourceNetwork::parse("2001:db8::1/32"));
+        assert!(message.contains("2001:db8::/32"), "{message}");
+
+        // Nothing wider than a /16 or a /32: networks are exclusive on the whole system, so a wider one
+        // would keep every other organisation out of it. The refusal says the limit.
+        for (refused, limit) in [
+            ("0.0.0.0/0", "at most a /16"),
+            ("198.50.0.0/15", "at most a /16"),
+            ("::/0", "at most a /32"),
+            ("2001:db8::/31", "at most a /32"),
+        ] {
+            let message = invalid_message(SourceNetwork::parse(refused));
+            assert!(message.contains(limit), "{refused}: {message}");
+        }
+
+        for refused in [
+            "",
+            "/24",
+            "198.51.100.0/",
+            "198.51.100.0/33",
+            "198.51.100.0/+24",
+            "198.51.100.0/-1",
+            "198.51.100.0/0024",
+            "198.51.100.0/24/1",
+            "198.51.100/24",
+            "2001:db8::/129",
+            "[2001:db8::]/32",
+            "2001:db8::%eth0/64",
+            "sip.example.com/24",
+            // An IPv4 network written as IPv6, and every network holding one.
+            "::ffff:198.51.100.0/120",
+            "::/32",
+        ] {
+            assert!(SourceNetwork::parse(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn networks_overlap_when_one_holds_an_address_of_the_other() {
+        let network = |text: &str| SourceNetwork::parse(text).expect("network");
+        for (first, second) in [
+            ("198.51.100.0/24", "198.51.100.0/24"),
+            ("198.51.100.0/24", "198.51.100.128/25"),
+            ("198.51.100.0/24", "198.51.100.255"),
+            ("203.0.0.0/16", "203.0.113.0/24"),
+            ("2001:db8::/32", "2001:db8:ffff::/48"),
+        ] {
+            assert!(
+                network(first).overlaps(&network(second)),
+                "{first} {second}"
+            );
+            assert!(
+                network(second).overlaps(&network(first)),
+                "{second} {first}"
+            );
+        }
+        for (first, second) in [
+            ("198.51.100.0/25", "198.51.100.128/25"),
+            ("198.51.100.0/24", "203.0.113.0/24"),
+            ("2001:db8::/32", "2001:db9::/32"),
+            ("198.51.0.0/16", "2001:db8::/32"),
+        ] {
+            assert!(
+                !network(first).overlaps(&network(second)),
+                "{first} {second}"
+            );
+            assert!(
+                !network(second).overlaps(&network(first)),
+                "{second} {first}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_networks_of_one_trunk_do_not_overlap_each_other() {
+        let texts = |texts: &[&str]| -> Vec<String> {
+            texts.iter().map(|text| (*text).to_owned()).collect()
+        };
+        let networks =
+            checked_source_networks(&texts(&["2001:db8::/32", "203.0.113.0/24", "192.0.2.0/24"]))
+                .expect("networks");
+        let kept: Vec<String> = networks.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            kept,
+            vec!["192.0.2.0/24", "203.0.113.0/24", "2001:db8::/32"]
+        );
+
+        let message = invalid_message(checked_source_networks(&texts(&[
+            "203.0.113.64/26",
+            "192.0.2.0/24",
+            "203.0.113.0/24",
+        ])));
+        assert!(
+            message.contains("203.0.113.0/24") && message.contains("203.0.113.64/26"),
+            "{message}"
+        );
+        // A network further on than the next one still counts.
+        assert!(
+            checked_source_networks(&texts(&[
+                "198.51.100.0/24",
+                "198.51.100.0/26",
+                "198.51.100.200"
+            ]))
+            .is_err()
+        );
+        assert!(checked_source_networks(&texts(&["192.0.2.1", "192.0.2.1/32"])).is_err());
+        assert!(checked_source_networks(&[]).expect("none").is_empty());
+    }
+
+    #[test]
+    fn a_username_and_a_realm_are_printable_ascii_a_digest_header_can_quote() {
+        // A digest username is sent quoted in the Authorization header, not in a URI, so a login such
+        // as user@domain is a username.
+        for (typed, kept) in [
+            (" office-pbx ", "office-pbx"),
+            ("office@pbx.example.com", "office@pbx.example.com"),
+            ("trunk_7.main", "trunk_7.main"),
+            ("office:pbx", "office:pbx"),
+            ("a%2Fb%zz", "a%2Fb%zz"),
+            (
+                "x&y=z+1$,;?/!~*'(){}<>[]|^`#",
+                "x&y=z+1$,;?/!~*'(){}<>[]|^`#",
+            ),
+        ] {
+            assert_eq!(
+                checked_username(Some(typed)).expect("username").as_deref(),
+                Some(kept)
+            );
+        }
+        assert_eq!(checked_username(None).expect("none"), None);
+        assert_eq!(checked_username(Some("   ")).expect("blank"), None);
+        let longest = "u".repeat(MAX_USERNAME);
+        assert!(checked_username(Some(&longest)).is_ok());
+        for refused in [
+            "office pbx",
+            "office\tpbx",
+            "a\"b",
+            "a\\b",
+            "bü",
+            &"u".repeat(MAX_USERNAME + 1),
+        ] {
+            assert!(checked_username(Some(refused)).is_err(), "{refused:?}");
+        }
+
+        for (typed, kept) in [
+            (" sip.example.com ", "sip.example.com"),
+            ("Office Realm", "Office Realm"),
+            ("it's~{here}", "it's~{here}"),
+        ] {
+            assert_eq!(
+                checked_realm(Some(typed)).expect("realm").as_deref(),
+                Some(kept)
+            );
+        }
+        assert_eq!(checked_realm(Some("")).expect("blank"), None);
+        for refused in [
+            "a\"b",
+            "a\\b",
+            "tab\there",
+            "bü",
+            &"r".repeat(MAX_REALM + 1),
+        ] {
+            assert!(checked_realm(Some(refused)).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_siphon_sips_configuration_would_expand_is_accepted() {
+        // siphon-sip expands every ${NAME} in its configuration and has no escape, and a trunk's
+        // credentials are rendered into it.
+        for expanding in ["${HOME}", "office${", "a$${b}"] {
+            let message = invalid_message(checked_username(Some(expanding)));
+            assert!(message.contains("${"), "{message}");
+            let message = invalid_message(checked_realm(Some(expanding)));
+            assert!(message.contains("${"), "{message}");
+        }
+        let secret = "carrier ${SECRET} for the office";
+        let message = invalid_message(checked_password(Some(&Password::new(secret))));
+        assert!(message.contains("${"), "{message}");
+        for part in [secret, "carrier", "SECRET", "office"] {
+            assert!(!message.contains(part), "{part} in {message}");
+        }
+
+        // A dollar or a brace on its own is only a character.
+        for harmless in ["$office{pbx}", "{$}", "$", "}$"] {
+            assert!(checked_username(Some(harmless)).is_ok(), "{harmless:?}");
+            assert!(checked_realm(Some(harmless)).is_ok(), "{harmless:?}");
+            assert!(
+                checked_password(Some(&Password::new(harmless))).is_ok(),
+                "{harmless:?}"
+            );
+        }
+        assert!(checked_realm(Some("$ {office}")).is_ok());
+        assert!(checked_password(Some(&Password::new("$ {office}"))).is_ok());
+    }
+
+    #[test]
+    fn a_trunk_by_ip_has_no_credentials_and_only_a_digest_trunk_registers() {
+        assert!(checked(&settings(Authentication::Ip)).is_ok());
+        let blank = TrunkSettings {
+            username: Some(" ".to_owned()),
+            password: Some(Password::new("")),
+            realm: Some(String::new()),
+            ..settings(Authentication::Ip)
+        };
+        assert!(checked(&blank).is_ok(), "blank fields are no credentials");
+        for refused in [
+            TrunkSettings {
+                username: Some("office-pbx".to_owned()),
+                ..settings(Authentication::Ip)
+            },
+            TrunkSettings {
+                password: Some(Password::new("carrier secret")),
+                ..settings(Authentication::Ip)
+            },
+            TrunkSettings {
+                realm: Some("sip.example.com".to_owned()),
+                ..settings(Authentication::Ip)
+            },
+            TrunkSettings {
+                registers: true,
+                ..settings(Authentication::Ip)
+            },
+            settings(Authentication::Digest),
+            TrunkSettings {
+                username: Some("  ".to_owned()),
+                ..settings(Authentication::Digest)
+            },
+        ] {
+            assert!(checked(&refused).is_err(), "{refused:?}");
+        }
+        let digest = TrunkSettings {
+            username: Some("office-pbx".to_owned()),
+            registers: true,
+            ..settings(Authentication::Digest)
+        };
+        let checked = checked(&digest).expect("a digest trunk");
+        assert!(
+            checked.password.is_none(),
+            "whether one is needed is the caller's to say"
+        );
+        assert_eq!(checked.port, 5060);
+        assert_eq!(checked.registration_interval_secs, 3600);
+    }
+
+    #[test]
+    fn a_password_is_write_only_and_named_in_no_refusal() {
+        let secret = "carrier secret for the office";
+        let settings: TrunkSettings = serde_json::from_value(serde_json::json!({
+            "name": "Registrar",
+            "direction": "outbound",
+            "host": "registrar.example.com",
+            "transport": "tls",
+            "authentication": "digest",
+            "username": "office-pbx",
+            "password": secret,
+            "registers": true
+        }))
+        .expect("settings");
+        assert_eq!(settings.password, Some(Password::new(secret)));
+        assert!(!format!("{settings:?}").contains(secret));
+
+        assert_eq!(
+            checked_password(Some(&Password::new(""))).expect("empty"),
+            None
+        );
+        let longest = Password::new("p".repeat(MAX_PASSWORD_CHARS));
+        assert!(checked_password(Some(&longest)).is_ok());
+        for refused in [
+            format!("{secret}\n"),
+            format!("{secret}\u{0}"),
+            "p".repeat(MAX_PASSWORD_CHARS + 1),
+        ] {
+            let message = invalid_message(checked_password(Some(&Password::new(refused))));
+            assert!(!message.contains(secret), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_digest_trunk_without_a_master_key_is_refused_saying_so() {
+        match sealing_key(None) {
+            Err(Error::Conflict(message)) => {
+                assert!(message.contains("master key"), "{message}");
+                assert!(message.contains(environment::MASTER_KEY_FILE), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let key = MasterKey::new([7; 32]);
+        assert_eq!(sealing_key(Some(&key)).expect("key").id(), key.id());
+    }
+
+    #[test]
+    fn every_setting_word_reads_back_as_it_is_written() {
+        for direction in [Direction::Inbound, Direction::Outbound, Direction::Both] {
+            assert_eq!(
+                Direction::from_stored(direction.as_str()).expect("word"),
+                direction
+            );
+            assert_eq!(
+                serde_json::to_string(&direction).expect("json"),
+                format!("\"{}\"", direction.as_str())
+            );
+        }
+        for transport in [Transport::Udp, Transport::Tcp, Transport::Tls] {
+            assert_eq!(
+                Transport::from_stored(transport.as_str()).expect("word"),
+                transport
+            );
+        }
+        for authentication in [Authentication::Ip, Authentication::Digest] {
+            assert_eq!(
+                Authentication::from_stored(authentication.as_str()).expect("word"),
+                authentication
+            );
+        }
+        assert_eq!(Direction::Both.as_str(), "both");
+        assert_eq!(Transport::Tls.as_str(), "tls");
+        assert_eq!(Authentication::Digest.as_str(), "digest");
+        assert!(Direction::from_stored("sideways").is_err());
+        assert!(Transport::from_stored("sctp").is_err());
+        assert!(Authentication::from_stored("none").is_err());
+    }
+}

@@ -47,6 +47,7 @@ pub mod testing;
 pub mod time;
 pub mod toggles;
 pub mod totp;
+pub mod trunks;
 pub mod wav;
 pub mod webauthn;
 
@@ -104,6 +105,10 @@ uuid_id!(
 uuid_id!(
     /// A passkey of a user or an operator.
     PasskeyId
+);
+uuid_id!(
+    /// A trunk of an organisation.
+    TrunkId
 );
 
 /// Whether `text` is a UUID in its canonical hyphenated form. Identifiers in URLs are checked with

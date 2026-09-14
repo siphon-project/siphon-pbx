@@ -78,7 +78,8 @@ impl Hostname {
         &self.0
     }
 
-    /// A hostname read back from `tenant_hostnames`, whose CHECK only admits the normalised form.
+    /// A hostname read back from a column whose CHECK only admits the normalised form, such as
+    /// `tenant_hostnames.hostname` or `trunks.host`.
     pub(crate) fn from_stored(stored: String) -> Self {
         Self(stored)
     }

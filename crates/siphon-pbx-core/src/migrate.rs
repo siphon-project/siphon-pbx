@@ -146,6 +146,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0014_passkeys.sql"),
     },
+    // Expanding: it only adds the trunks and their source networks.
+    Migration {
+        version: 15,
+        name: "trunks",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0015_trunks.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

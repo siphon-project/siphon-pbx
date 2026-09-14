@@ -181,8 +181,22 @@ All notable changes to siphon-pbx are documented here. The format follows
   readable only by the user siphon-pbx runs as (uid 10001 in the image, `--key-owner` for another), and
   siphon-pbx reads it from `SIPHON_PBX_MASTER_KEY_FILE`, refusing to start on a key file it cannot read
   or parse; without one it starts and warns that such secrets cannot be stored. The compose stack sets
-  it. Back the key up with the database: without it, what was sealed cannot be recovered. Nothing is
-  sealed yet.
+  it. Back the key up with the database: without it, what was sealed cannot be recovered.
+  Authenticator apps' secrets and trunk passwords are sealed under it.
+- Trunks in storage: an organisation's trunks, each inbound, outbound or both, with a host (a DNS
+  name or an IP address), a port (5060 unless given, 5061 over TLS), UDP, TCP or TLS, and
+  authentication either by the addresses the trunk sends from or by digest, with a username, an
+  optional realm and a password. siphon-pbx can register with a digest trunk every 60 to 86400
+  seconds (3600 unless given). The password is write-only: it is sealed under the master key to its
+  own row, an update without one keeps it, and switching to authentication by address clears it.
+  Without a master key a digest trunk is refused, and so is a username, realm or password holding
+  `${`, which siphon-sip's configuration would expand. The source networks a trunk's calls come from
+  decide which organisation a call belongs to, so no two overlap anywhere on the system and none is
+  wider than a /16 for IPv4 or a /32 for IPv6, since a wider one would keep every other
+  organisation out of it. One with bits set after its prefix is refused rather than rounded down. A
+  clash within the organisation names the trunk that has the network; a clash with another
+  organisation's says nothing about it. Every change is in the audit log. Not reachable from the API yet, and trunks
+  do not reach siphon-sip until its configuration is rendered from them.
 - A second sign-in factor from an authenticator app, in storage, for an organisation's users and
   operators alike (`siphon_pbx_core::second_factor`, with the codes in `siphon_pbx_core::totp`, checked
   against the test values of RFC 4226, RFC 6238 and RFC 4648). Turning it on makes a 20-byte secret,
