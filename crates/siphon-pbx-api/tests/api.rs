@@ -1,5 +1,7 @@
-//! The API as a browser uses it: setup with the one-time code, a session cookie, the changing-request
-//! header, configuration, and a flow from draft to a simulated call.
+//! The API as browsers use it on several hostnames: the first operator with the one-time code,
+//! organisations onboarded on their own hostnames through invites, sessions that work only where
+//! they belong, the changing-request header, configuration, and a flow from draft to a simulated
+//! call.
 //!
 //! Needs the `postgres-tests` feature and SIPHON_PBX_TEST_DATABASE_URL.
 
@@ -14,28 +16,43 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use siphon_pbx_api::{AppState, Metrics, REQUESTED_WITH, REQUESTED_WITH_VALUE, SetupGate, router};
+use siphon_pbx_core::hostnames::PublicAddress;
 use siphon_pbx_core::testing::TestDatabase;
 use tower::ServiceExt;
 
 const CODE: &str = "0123456789abcdef";
+const PASSWORD: &str = "correct horse battery staple";
+/// The operator address of the servers in these tests.
+const OPERATOR_URL: &str = "http://pbx.test";
 
+/// One browser: the host it sends requests to and the cookie it holds there. Browsers made with `at`
+/// talk to the same server.
 struct App {
     router: Router,
     state: AppState,
+    host: String,
     cookie: Option<String>,
 }
 
 struct Reply {
     status: StatusCode,
     set_cookie: Option<String>,
+    cache_control: Option<String>,
     body: Value,
 }
 
 impl App {
+    /// A browser at the operator address of a new server.
     fn new(test: &TestDatabase) -> Self {
+        Self::serving(test, OPERATOR_URL, "pbx.test")
+    }
+
+    /// A browser at `host` of a new server whose public URL is `public_url`.
+    fn serving(test: &TestDatabase, public_url: &str, host: &str) -> Self {
         let state = AppState {
             database: test.database.clone(),
             setup: Arc::new(SetupGate::open(CODE.to_owned())),
+            public_address: PublicAddress::parse(public_url).expect("public URL"),
             secure_cookies: false,
             release: "test",
             metrics: Arc::new(Metrics::default()),
@@ -44,6 +61,17 @@ impl App {
         Self {
             router: router(state.clone()),
             state,
+            host: host.to_owned(),
+            cookie: None,
+        }
+    }
+
+    /// Another browser, holding no cookie, at `host` of the same server.
+    fn at(&self, host: &str) -> Self {
+        Self {
+            router: self.router.clone(),
+            state: self.state.clone(),
+            host: host.to_owned(),
             cookie: None,
         }
     }
@@ -56,10 +84,14 @@ impl App {
             .await
             .expect("response");
         let status = response.status();
-        let set_cookie = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .map(|value| value.to_str().expect("ascii").to_owned());
+        let header_text = |name| {
+            response
+                .headers()
+                .get(name)
+                .map(|value: &header::HeaderValue| value.to_str().expect("ascii").to_owned())
+        };
+        let set_cookie = header_text(header::SET_COOKIE);
+        let cache_control = header_text(header::CACHE_CONTROL);
         let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
             .await
             .expect("body");
@@ -80,12 +112,16 @@ impl App {
         Reply {
             status,
             set_cookie,
+            cache_control,
             body,
         }
     }
 
     fn builder(&self, method: &str, path: &str) -> axum::http::request::Builder {
-        let mut builder = Request::builder().method(method).uri(path);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, &self.host);
         if let Some(cookie) = &self.cookie {
             builder = builder.header(header::COOKIE, cookie);
         }
@@ -115,15 +151,93 @@ impl App {
     }
 }
 
-fn setup_body(code: &str) -> Value {
+fn operator_setup(code: &str) -> Value {
     json!({
         "code": code,
+        "operator": { "name": "Robin Hale", "email": "operator@example.com", "password": PASSWORD }
+    })
+}
+
+fn organisation_setup(invite: &str) -> Value {
+    json!({
+        "invite": invite,
         "setup": {
             "organisation": { "name": "Example Office", "time_zone": "Europe/Amsterdam" },
-            "administrator": { "name": "Alex Morgan", "email": "admin@example.com", "password": "correct horse battery staple" },
+            "administrator": { "name": "Alex Morgan", "password": PASSWORD },
             "extensions": { "first": "201", "count": 3, "names": ["Alex Morgan", "Sam Carter", "Reception"] }
         }
     })
+}
+
+/// The token an invite link carries.
+fn invite_token(link: &str) -> String {
+    link.rsplit_once("invite=")
+        .expect("an invite link")
+        .1
+        .to_owned()
+}
+
+/// As a signed-in operator: create an organisation, give it `hostname` and invite `email` to set it
+/// up. The organisation's id and the invite link.
+async fn create_organisation(
+    operator: &mut App,
+    name: &str,
+    hostname: &str,
+    email: &str,
+) -> (String, String) {
+    let created = operator
+        .json(
+            "POST",
+            "/api/v1/operator/organisations",
+            json!({ "name": name, "time_zone": "Europe/Amsterdam" }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    let added = operator
+        .json(
+            "POST",
+            &format!("/api/v1/operator/organisations/{id}/hostnames"),
+            json!({ "hostname": hostname }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    let invited = operator
+        .json(
+            "POST",
+            &format!("/api/v1/operator/organisations/{id}/invite"),
+            json!({ "email": email }),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED, "{}", invited.body);
+    (id, invited.body["link"].as_str().expect("link").to_owned())
+}
+
+/// A server with its first operator signed in at pbx.test, and Example Office onboarded on
+/// office.test, its administrator signed in there.
+async fn onboard(test: &TestDatabase) -> (App, App) {
+    let mut operator = App::new(test);
+    let created = operator
+        .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let (_, link) = create_organisation(
+        &mut operator,
+        "Example Office",
+        "office.test",
+        "admin@example.com",
+    )
+    .await;
+    let mut office = operator.at("office.test");
+    let accepted = office
+        .json(
+            "POST",
+            "/api/v1/setup",
+            organisation_setup(&invite_token(&link)),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    (operator, office)
 }
 
 /// 1.5 s of silence, 8 kHz mono 16-bit PCM.
@@ -146,51 +260,391 @@ fn wav() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn setup_needs_the_code_and_the_header_and_happens_once() {
+async fn the_first_operator_is_created_once_with_the_code_and_works_only_at_the_operator_address() {
     let test = TestDatabase::migrated().await.expect("test database");
-    let mut app = App::new(&test);
-    let status = app.get("/api/v1/status").await;
+    let mut operator = App::new(&test);
+    let status = operator.get("/api/v1/status").await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.body["site"], "operator");
     assert_eq!(status.body["setup_required"], true);
 
     let no_header = Request::builder()
         .method("POST")
-        .uri("/api/v1/setup")
+        .uri("/api/v1/operator/setup")
+        .header(header::HOST, "pbx.test")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(setup_body(CODE).to_string()))
+        .body(Body::from(operator_setup(CODE).to_string()))
         .unwrap();
-    assert_eq!(app.send(no_header).await.status, StatusCode::FORBIDDEN);
-
-    let wrong = app
-        .json("POST", "/api/v1/setup", setup_body("ffffffffffffffff"))
+    assert_eq!(operator.send(no_header).await.status, StatusCode::FORBIDDEN);
+    let wrong = operator
+        .json(
+            "POST",
+            "/api/v1/operator/setup",
+            operator_setup("ffffffffffffffff"),
+        )
         .await;
     assert_eq!(wrong.status, StatusCode::FORBIDDEN);
     assert_eq!(wrong.body["error"]["code"], "setup_code");
+    // Any other host is no site yet: no organisation has a hostname.
+    let elsewhere = operator
+        .at("office.test")
+        .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
+        .await;
+    assert_eq!(elsewhere.status, StatusCode::NOT_FOUND);
+    assert_eq!(elsewhere.body["error"]["code"], "unknown_site");
 
-    let done = app.json("POST", "/api/v1/setup", setup_body(CODE)).await;
+    let done = operator
+        .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
+        .await;
     assert_eq!(done.status, StatusCode::CREATED, "{}", done.body);
-    let cookie = done.set_cookie.expect("session cookie");
+    let cookie = done.set_cookie.expect("operator cookie");
+    assert!(cookie.starts_with("siphon_pbx_operator="), "{cookie}");
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
-    assert_eq!(done.body["user"]["name"], "Alex Morgan");
-    assert_eq!(done.body["organisation"]["time_zone"], "Europe/Amsterdam");
-
-    let again = app.json("POST", "/api/v1/setup", setup_body(CODE)).await;
+    assert_eq!(done.body["operator"]["name"], "Robin Hale");
+    let again = operator
+        .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
+        .await;
     assert_eq!(again.status, StatusCode::FORBIDDEN, "the code works once");
     assert_eq!(
-        app.get("/api/v1/status").await.body["setup_required"],
+        operator.get("/api/v1/status").await.body["setup_required"],
         false
     );
-
-    let extensions = app.get("/api/v1/extensions").await;
-    assert_eq!(extensions.status, StatusCode::OK);
-    assert_eq!(extensions.body.as_array().expect("list").len(), 3);
-
-    let out = app.delete("/api/v1/session").await;
-    assert_eq!(out.status, StatusCode::NO_CONTENT);
     assert_eq!(
-        app.get("/api/v1/extensions").await.status,
+        operator.get("/api/v1/operator/session").await.body["operator"]["email"],
+        "operator@example.com"
+    );
+
+    // An organisation's endpoints are not served at the operator address.
+    assert_eq!(
+        operator.get("/api/v1/extensions").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator
+            .json(
+                "POST",
+                "/api/v1/session",
+                json!({ "email": "operator@example.com", "password": PASSWORD }),
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    assert_eq!(
+        operator.delete("/api/v1/operator/session").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        operator.get("/api/v1/operator/session").await.status,
         StatusCode::UNAUTHORIZED
     );
-    let wrong_password = app
+    assert_eq!(
+        operator.get("/api/v1/operator/organisations").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let wrong_password = operator
+        .json(
+            "POST",
+            "/api/v1/operator/session",
+            json!({ "email": "operator@example.com", "password": "nope" }),
+        )
+        .await;
+    assert_eq!(wrong_password.status, StatusCode::UNAUTHORIZED);
+    let back = operator
+        .json(
+            "POST",
+            "/api/v1/operator/session",
+            json!({ "email": "operator@example.com", "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(back.status, StatusCode::OK, "{}", back.body);
+    let organisations = operator.get("/api/v1/operator/organisations").await;
+    assert_eq!(organisations.status, StatusCode::OK);
+    assert_eq!(organisations.body, json!([]));
+
+    // The operator address is a host: any case, a trailing dot and any port are the same site, and
+    // an absolute request URI names the host rather than the Host header.
+    for host in ["PBX.test:8080", "pbx.test."] {
+        assert_eq!(
+            operator.at(host).get("/api/v1/status").await.body["site"],
+            "operator",
+            "{host}"
+        );
+    }
+    let absolute = Request::builder()
+        .method("GET")
+        .uri("http://pbx.test/api/v1/status")
+        .header(header::HOST, "elsewhere.test")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(operator.send(absolute).await.body["site"], "operator");
+    assert_eq!(
+        operator.at("pbx.test/x").get("/api/v1/status").await.body,
+        json!({ "site": "unknown" })
+    );
+    let mut by_address = App::serving(&test, "http://[2001:db8::1]:8080", "[2001:DB8:0::1]:8080");
+    assert_eq!(
+        by_address.get("/api/v1/status").await.body["site"],
+        "operator"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_is_onboarded_on_its_own_hostname_through_an_invite() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut operator = App::new(&test);
+    assert_eq!(
+        operator
+            .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    let created = operator
+        .json(
+            "POST",
+            "/api/v1/operator/organisations",
+            json!({ "name": "Example Office", "time_zone": "Europe/Amsterdam" }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["hostnames"], json!([]));
+    assert_eq!(created.body["has_administrator"], false);
+    assert_eq!(created.body["open_invite"], Value::Null);
+    let id = created.body["id"].as_str().expect("id").to_owned();
+    let organisation = format!("/api/v1/operator/organisations/{id}");
+
+    // No invite before there is a hostname to accept it on.
+    assert_eq!(
+        operator
+            .json(
+                "POST",
+                &format!("{organisation}/invite"),
+                json!({ "email": "admin@example.com" }),
+            )
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    // A hostname is kept in one form; the operator's own address and an IP address are refused.
+    let added = operator
+        .json(
+            "POST",
+            &format!("{organisation}/hostnames"),
+            json!({ "hostname": "Office.Test." }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    assert_eq!(added.body["hostnames"], json!(["office.test"]));
+    for (hostname, refused) in [
+        ("pbx.test", StatusCode::CONFLICT),
+        ("192.0.2.10", StatusCode::UNPROCESSABLE_ENTITY),
+        ("office.test", StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            operator
+                .json(
+                    "POST",
+                    &format!("{organisation}/hostnames"),
+                    json!({ "hostname": hostname }),
+                )
+                .await
+                .status,
+            refused,
+            "{hostname}"
+        );
+    }
+    // A second hostname serves the organisation until it is taken away.
+    assert_eq!(
+        operator
+            .json(
+                "POST",
+                &format!("{organisation}/hostnames"),
+                json!({ "hostname": "reception.test" }),
+            )
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    let mut reception = operator.at("reception.test");
+    assert_eq!(
+        reception.get("/api/v1/status").await.body["site"],
+        "organisation"
+    );
+    assert_eq!(
+        operator
+            .delete(&format!("{organisation}/hostnames/reception.test"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        reception.get("/api/v1/status").await.body["site"],
+        "unknown"
+    );
+    let no_site = reception
+        .json("POST", "/api/v1/setup/invite", json!({ "invite": "0f" }))
+        .await;
+    assert_eq!(no_site.status, StatusCode::NOT_FOUND);
+    assert_eq!(no_site.body["error"]["code"], "unknown_site");
+    for missing in ["0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "not-an-id"] {
+        assert_eq!(
+            operator
+                .get(&format!("/api/v1/operator/organisations/{missing}"))
+                .await
+                .status,
+            StatusCode::NOT_FOUND,
+            "{missing}"
+        );
+        assert_eq!(
+            operator
+                .json(
+                    "POST",
+                    &format!("/api/v1/operator/organisations/{missing}/hostnames"),
+                    json!({ "hostname": "spare.test" }),
+                )
+                .await
+                .status,
+            StatusCode::NOT_FOUND,
+            "{missing}"
+        );
+    }
+
+    let invited = operator
+        .json(
+            "POST",
+            &format!("{organisation}/invite"),
+            json!({ "email": " admin@example.com" }),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED, "{}", invited.body);
+    assert_eq!(invited.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(invited.body["email"], "admin@example.com");
+    let link = invited.body["link"].as_str().expect("link");
+    assert!(
+        link.starts_with("http://office.test/setup?invite="),
+        "{link}"
+    );
+    let token = invite_token(link);
+    assert_eq!(
+        operator.get(&organisation).await.body["open_invite"]["email"],
+        "admin@example.com"
+    );
+
+    // The invite is read and accepted on the organisation's hostname, and nowhere else.
+    let mut office = operator.at("office.test");
+    let status = office.get("/api/v1/status").await;
+    assert_eq!(status.body["site"], "organisation");
+    assert!(status.body.get("setup_required").is_none());
+    let details = office
+        .json("POST", "/api/v1/setup/invite", json!({ "invite": token }))
+        .await;
+    assert_eq!(details.status, StatusCode::OK, "{}", details.body);
+    assert_eq!(details.body["email"], "admin@example.com");
+    assert_eq!(details.body["organisation"]["name"], "Example Office");
+    assert_eq!(
+        office
+            .json(
+                "POST",
+                "/api/v1/setup/invite",
+                json!({ "invite": "0f".repeat(32) }),
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator
+            .json("POST", "/api/v1/setup", organisation_setup(&token))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // A weak password is refused and leaves the invite usable.
+    let mut weak = organisation_setup(&token);
+    weak["setup"]["administrator"]["password"] = json!("short");
+    assert_eq!(
+        office.json("POST", "/api/v1/setup", weak).await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let accepted = office
+        .json("POST", "/api/v1/setup", organisation_setup(&token))
+        .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    let cookie = accepted.set_cookie.expect("session cookie");
+    assert!(cookie.starts_with("siphon_pbx_session="), "{cookie}");
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    assert_eq!(accepted.body["user"]["name"], "Alex Morgan");
+    assert_eq!(accepted.body["user"]["email"], "admin@example.com");
+    assert_eq!(
+        accepted.body["organisation"]["time_zone"],
+        "Europe/Amsterdam"
+    );
+    assert_eq!(
+        office
+            .at("office.test")
+            .json("POST", "/api/v1/setup", organisation_setup(&token))
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "an invite works once"
+    );
+    assert_eq!(
+        office
+            .get("/api/v1/extensions")
+            .await
+            .body
+            .as_array()
+            .expect("list")
+            .len(),
+        3
+    );
+
+    let set_up = operator.get(&organisation).await;
+    assert_eq!(set_up.body["has_administrator"], true);
+    assert_eq!(set_up.body["open_invite"], Value::Null);
+    assert_eq!(
+        operator
+            .json(
+                "POST",
+                &format!("{organisation}/invite"),
+                json!({ "email": "second@example.com" }),
+            )
+            .await
+            .status,
+        StatusCode::CONFLICT,
+        "an organisation with an administrator takes no invite"
+    );
+    let renamed = operator
+        .json(
+            "PUT",
+            &organisation,
+            json!({ "name": "Example Office B.V.", "time_zone": "Europe/Amsterdam" }),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(renamed.body["name"], "Example Office B.V.");
+    assert_eq!(
+        office.get("/api/v1/organisation").await.body["name"],
+        "Example Office B.V."
+    );
+    assert_eq!(
+        operator.get("/api/v1/operator/organisations").await.body[0]["hostnames"],
+        json!(["office.test"])
+    );
+
+    // Signing out and in again, on the organisation's hostname.
+    assert_eq!(
+        office.delete("/api/v1/session").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let wrong_password = office
         .json(
             "POST",
             "/api/v1/session",
@@ -198,16 +652,20 @@ async fn setup_needs_the_code_and_the_header_and_happens_once() {
         )
         .await;
     assert_eq!(wrong_password.status, StatusCode::UNAUTHORIZED);
-    let back = app
+    let back = office
         .json(
             "POST",
             "/api/v1/session",
-            json!({ "email": "admin@example.com", "password": "correct horse battery staple" }),
+            json!({ "email": "admin@example.com", "password": PASSWORD }),
         )
         .await;
     assert_eq!(back.status, StatusCode::OK);
     assert_eq!(
-        app.get("/api/v1/system").await.body["schema_version"],
+        office.get("/api/v1/session").await.body["user"]["name"],
+        "Alex Morgan"
+    );
+    assert_eq!(
+        office.get("/api/v1/system").await.body["schema_version"],
         siphon_pbx_core::migrate::latest_version(),
         "the API reports the schema this release is at"
     );
@@ -215,15 +673,120 @@ async fn setup_needs_the_code_and_the_header_and_happens_once() {
 }
 
 #[tokio::test]
-async fn a_flow_is_built_published_and_simulated_over_the_api() {
+async fn a_session_works_only_on_the_hostnames_of_its_own_organisation() {
     let test = TestDatabase::migrated().await.expect("test database");
-    let mut app = App::new(&test);
+    let (mut operator, mut office) = onboard(&test).await;
+    let (_, link) = create_organisation(
+        &mut operator,
+        "Other Office",
+        "other.test",
+        "other@example.com",
+    )
+    .await;
+    let mut other = operator.at("other.test");
+    let mut other_setup = organisation_setup(&invite_token(&link));
+    other_setup["setup"]["organisation"]["name"] = json!("Other Office");
+    other_setup["setup"]["extensions"] = Value::Null;
     assert_eq!(
-        app.json("POST", "/api/v1/setup", setup_body(CODE))
+        other
+            .json("POST", "/api/v1/setup", other_setup)
             .await
             .status,
         StatusCode::CREATED
     );
+    let office_cookie = office.cookie.clone().expect("office session");
+    let operator_cookie = operator.cookie.clone().expect("operator session");
+
+    // Each organisation sees its own configuration.
+    assert_eq!(
+        office
+            .get("/api/v1/extensions")
+            .await
+            .body
+            .as_array()
+            .expect("list")
+            .len(),
+        3
+    );
+    assert_eq!(other.get("/api/v1/extensions").await.body, json!([]));
+
+    // The office's session, sent to the other organisation's hostname by a client that ignores
+    // cookie scoping, is no session there, and signing out there does not end it.
+    let mut carried = office.at("other.test");
+    carried.cookie = Some(office_cookie.clone());
+    assert_eq!(
+        carried.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        carried.get("/api/v1/session").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    carried.cookie = Some(office_cookie.clone());
+    assert_eq!(
+        carried.delete("/api/v1/session").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office.get("/api/v1/extensions").await.status,
+        StatusCode::OK
+    );
+    // The office's address and password do not sign in at the other organisation.
+    assert_eq!(
+        other
+            .at("other.test")
+            .json(
+                "POST",
+                "/api/v1/session",
+                json!({ "email": "admin@example.com", "password": PASSWORD }),
+            )
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // At the operator address the office's token is neither an organisation's session nor an
+    // operator's.
+    let mut at_operator = office.at("pbx.test");
+    at_operator.cookie = Some(office_cookie.clone());
+    assert_eq!(
+        at_operator.get("/api/v1/extensions").await.status,
+        StatusCode::NOT_FOUND
+    );
+    at_operator.cookie =
+        Some(office_cookie.replacen("siphon_pbx_session=", "siphon_pbx_operator=", 1));
+    assert_eq!(
+        at_operator.get("/api/v1/operator/session").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // And the operator's token is no organisation's session, nor an operator's on a hostname.
+    let mut operator_at_office = office.at("office.test");
+    operator_at_office.cookie =
+        Some(operator_cookie.replacen("siphon_pbx_operator=", "siphon_pbx_session=", 1));
+    assert_eq!(
+        operator_at_office.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    operator_at_office.cookie = Some(operator_cookie);
+    assert_eq!(
+        operator_at_office
+            .get("/api/v1/operator/organisations")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // The office's hostname in another case and with a port is the same site.
+    let mut same = office.at("OFFICE.test:8080");
+    same.cookie = Some(office_cookie);
+    assert_eq!(same.get("/api/v1/extensions").await.status, StatusCode::OK);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_flow_is_built_published_and_simulated_over_the_api() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut app) = onboard(&test).await;
 
     let upload = app
         .builder("POST", "/api/v1/prompts?name=Main%20menu")
@@ -391,13 +954,7 @@ async fn a_flow_is_built_published_and_simulated_over_the_api() {
 #[tokio::test]
 async fn metrics_report_the_size_of_the_configuration_and_what_the_api_did() {
     let test = TestDatabase::migrated().await.expect("test database");
-    let mut app = App::new(&test);
-    assert_eq!(
-        app.json("POST", "/api/v1/setup", setup_body(CODE))
-            .await
-            .status,
-        StatusCode::CREATED
-    );
+    let (_operator, mut app) = onboard(&test).await;
     // One refused sign-in and one accepted, so both counters have something to say.
     app.json(
         "POST",
@@ -408,7 +965,7 @@ async fn metrics_report_the_size_of_the_configuration_and_what_the_api_did() {
     app.json(
         "POST",
         "/api/v1/session",
-        json!({ "email": "admin@example.com", "password": "correct horse battery staple" }),
+        json!({ "email": "admin@example.com", "password": PASSWORD }),
     )
     .await;
 
@@ -465,16 +1022,27 @@ async fn metrics_report_the_size_of_the_configuration_and_what_the_api_did() {
     test.finish().await.expect("cleanup");
 }
 
+/// The id of the organisation a hostname serves.
+async fn tenant_of(test: &TestDatabase, hostname: &str) -> siphon_pbx_core::TenantId {
+    let id: String = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT tenant_id::text FROM tenant_hostnames WHERE hostname = $1",
+            &[&hostname],
+        )
+        .await
+        .expect("the organisation")
+        .get(0);
+    siphon_pbx_core::TenantId::new(id)
+}
+
 #[tokio::test]
 async fn a_finished_call_is_read_back_by_its_call_id() {
     let test = TestDatabase::migrated().await.expect("test database");
-    let mut app = App::new(&test);
-    assert_eq!(
-        app.json("POST", "/api/v1/setup", setup_body(CODE))
-            .await
-            .status,
-        StatusCode::CREATED
-    );
+    let (_operator, mut app) = onboard(&test).await;
     assert_eq!(
         app.get("/api/v1/system").await.body["live_calls"],
         json!({ "configured": false, "connected": false })
@@ -485,20 +1053,11 @@ async fn a_finished_call_is_read_back_by_its_call_id() {
         .await;
     assert!(created.status.is_success(), "{}", created.body);
     let flow_id = created.body["id"].as_str().expect("flow id").to_owned();
-    let tenant: String = test
-        .database
-        .get()
-        .await
-        .expect("connection")
-        .query_one("SELECT id::text FROM tenants", &[])
-        .await
-        .expect("tenant")
-        .get(0);
     let at: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
     siphon_pbx_core::calls::record(
         &test.database,
         &siphon_pbx_core::calls::CallRecord {
-            tenant: siphon_pbx_core::TenantId::new(tenant),
+            tenant: tenant_of(&test, "office.test").await,
             sip_call_id: "e2e-480-1@example.invalid".to_owned(),
             dialled_number: "+15550100".to_owned(),
             caller_number: "+15550142".to_owned(),
@@ -541,85 +1100,30 @@ async fn a_finished_call_is_read_back_by_its_call_id() {
 
 #[tokio::test]
 async fn an_organisation_lists_and_reads_only_the_captured_calls_it_claimed() {
-    use siphon_pbx_core::{capture, hostnames, invites, operators, organisation, setup, tenants};
+    use siphon_pbx_core::capture;
 
     let test = TestDatabase::migrated().await.expect("test database");
-    let mut office = App::new(&test);
+    let (mut operator, mut office) = onboard(&test).await;
+    let (_, link) = create_organisation(
+        &mut operator,
+        "Other Office",
+        "other.test",
+        "other@example.com",
+    )
+    .await;
+    let mut other_office = operator.at("other.test");
+    let mut other_setup = organisation_setup(&invite_token(&link));
+    other_setup["setup"]["extensions"] = Value::Null;
     assert_eq!(
-        office
-            .json("POST", "/api/v1/setup", setup_body(CODE))
+        other_office
+            .json("POST", "/api/v1/setup", other_setup)
             .await
             .status,
         StatusCode::CREATED
     );
-    let database = &test.database;
-    let office_tenant: String = database
-        .get()
-        .await
-        .expect("connection")
-        .query_one("SELECT id::text FROM tenants", &[])
-        .await
-        .expect("the one organisation so far")
-        .get(0);
-
-    // A second organisation, set up in storage, whose administrator signs in over the API.
-    let issuer = operators::create_first(
-        database,
-        &operators::NewOperator {
-            name: "Robin Hale".to_owned(),
-            email: "operator@example.com".to_owned(),
-            password: "correct horse battery staple".to_owned(),
-        },
-    )
-    .await
-    .expect("operator");
-    let other_organisation = organisation::Organisation {
-        name: "Other Office".to_owned(),
-        time_zone: siphon_pbx_flow::schedule::ZoneName::new("Europe/Amsterdam").expect("zone"),
-    };
-    let other = tenants::create(database, &other_organisation)
-        .await
-        .expect("second organisation");
-    hostnames::add(
-        database,
-        &other,
-        &hostnames::Hostname::parse("other.test").expect("hostname"),
-        &hostnames::Hostname::parse("pbx.test").expect("hostname"),
-    )
-    .await
-    .expect("hostname");
-    let invite = invites::issue(database, &other, "other@example.com", &issuer)
-        .await
-        .expect("invite");
-    invites::accept(
-        database,
-        &other,
-        &invite.token,
-        &setup::TenantSetup {
-            organisation: other_organisation,
-            administrator: setup::InvitedAdministrator {
-                name: "Sam Carter".to_owned(),
-                password: "correct horse battery staple".to_owned(),
-            },
-            extensions: None,
-        },
-    )
-    .await
-    .expect("accept");
-    let mut other_office = App::new(&test);
-    assert!(
-        other_office
-            .json(
-                "POST",
-                "/api/v1/session",
-                json!({ "email": "other@example.com", "password": "correct horse battery staple" }),
-            )
-            .await
-            .status
-            .is_success()
-    );
 
     // One call, captured and claimed by the first organisation.
+    let database = &test.database;
     let now = jiff::Timestamp::now();
     capture::ensure_partitions(database, now)
         .await
@@ -646,7 +1150,7 @@ async fn an_organisation_lists_and_reads_only_the_captured_calls_it_claimed() {
     assert!(
         capture::claim(
             database,
-            &siphon_pbx_core::TenantId::new(office_tenant),
+            &tenant_of(&test, "office.test").await,
             "office-call@192.0.2.10",
             now,
         )

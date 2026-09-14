@@ -1,38 +1,16 @@
-//! First start: creating the organisation, its first administrator and, optionally, a range of
-//! extensions, in one transaction. Until that has happened the API only offers setup.
+//! Setting an organisation up: what its first administrator sends when accepting the operator's
+//! invite ([`crate::invites::accept`]), including an optional range of extensions.
 
 use serde::Deserialize;
 use siphon_pbx_flow::ids::ExtensionId;
 
-use crate::db::Database;
+use crate::clean_name;
 use crate::error::{Error, Result};
 use crate::extensions::check_number;
 use crate::organisation::Organisation;
-use crate::{TenantId, UserId, clean_name, password};
 
-/// Serialises setup between concurrent requests and processes.
-const SETUP_LOCK: i64 = 0x5349_5048_4f4e_5053;
 /// The most extensions setup creates in one go.
 pub const MAX_SETUP_EXTENSIONS: u16 = 500;
-
-/// Everything the setup page collects.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Setup {
-    pub organisation: Organisation,
-    pub administrator: NewAdministrator,
-    #[serde(default)]
-    pub extensions: Option<ExtensionRange>,
-}
-
-/// The first administrator account.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NewAdministrator {
-    pub name: String,
-    pub email: String,
-    pub password: String,
-}
 
 /// What the first administrator of an invited organisation sends: the organisation's name and time
 /// zone (prefilled from what the operator entered), their own name and password, and optionally a
@@ -111,15 +89,6 @@ impl ExtensionRange {
     }
 }
 
-/// Whether setup has been completed: an administrator exists.
-pub async fn is_complete(database: &Database) -> Result<bool> {
-    let connection = database.get().await?;
-    let row = connection
-        .query_one("SELECT EXISTS (SELECT 1 FROM users)", &[])
-        .await?;
-    Ok(row.get(0))
-}
-
 /// An e-mail address as an account name: trimmed, one `@` with something on both sides.
 pub(crate) fn clean_email(email: &str) -> Result<String> {
     let email = email.trim();
@@ -134,62 +103,6 @@ pub(crate) fn clean_email(email: &str) -> Result<String> {
             "{email:?} is not an e-mail address"
         )))
     }
-}
-
-/// Complete setup. Refused once an administrator exists.
-pub async fn complete(database: &Database, setup: &Setup) -> Result<(TenantId, UserId)> {
-    let organisation = setup.organisation.cleaned()?;
-    let name = clean_name("administrator", &setup.administrator.name)?;
-    let email = clean_email(&setup.administrator.email)?;
-    password::check_strength(&setup.administrator.password).map_err(Error::Invalid)?;
-    let extensions = match &setup.extensions {
-        Some(range) => range.extensions()?,
-        None => Vec::new(),
-    };
-    let secret = setup.administrator.password.clone();
-    let password_hash = tokio::task::spawn_blocking(move || password::hash(&secret))
-        .await
-        .map_err(|_| Error::Invalid("hashing the password was interrupted".to_owned()))??;
-
-    let mut connection = database.get().await?;
-    let transaction = connection.transaction().await?;
-    transaction
-        .execute("SELECT pg_advisory_xact_lock($1)", &[&SETUP_LOCK])
-        .await?;
-    let done: bool = transaction
-        .query_one("SELECT EXISTS (SELECT 1 FROM users)", &[])
-        .await?
-        .get(0);
-    if done {
-        return Err(Error::Conflict(
-            "setup has already been completed".to_owned(),
-        ));
-    }
-    let tenant: String = transaction
-        .query_one(
-            "INSERT INTO tenants (name, time_zone) VALUES ($1, $2) RETURNING id::text",
-            &[&organisation.name, &organisation.time_zone.as_str()],
-        )
-        .await?
-        .get(0);
-    let user: String = transaction
-        .query_one(
-            "INSERT INTO users (tenant_id, email, name, password_hash)
-             VALUES ($1::text::uuid, $2, $3, $4) RETURNING id::text",
-            &[&tenant, &email, &name, &password_hash],
-        )
-        .await?
-        .get(0);
-    for (number, name) in &extensions {
-        transaction
-            .execute(
-                "INSERT INTO extensions (tenant_id, number, name) VALUES ($1::text::uuid, $2, $3)",
-                &[&tenant, &number.as_str(), name],
-            )
-            .await?;
-    }
-    transaction.commit().await?;
-    Ok((TenantId::new(tenant), UserId::new(user)))
 }
 
 #[cfg(test)]

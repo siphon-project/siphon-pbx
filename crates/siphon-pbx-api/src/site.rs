@@ -1,0 +1,147 @@
+//! Which site a request is for, from the host it was sent to: the operator address (the host of the
+//! public URL), one of an organisation's hostnames, or neither.
+//!
+//! The host is not a security boundary: any client can send any Host. What it decides is which kind
+//! of session a request can use and whose, and a session is only valid on the site it belongs to.
+//! A reverse proxy in front of siphon-pbx must pass the Host header on unchanged.
+
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::StatusCode;
+use axum::http::header::HOST;
+use axum::http::request::Parts;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use siphon_pbx_core::TenantId;
+use siphon_pbx_core::hostnames::{self, Hostname};
+
+use crate::AppState;
+use crate::error::ApiError;
+
+/// The one path a host that is no site is answered on: the UI asks it what to show.
+const STATUS_PATH: &str = "/status";
+
+/// The site a request is served for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Site {
+    /// The operator address.
+    Operator,
+    /// One of an organisation's hostnames.
+    Tenant(TenantId),
+    /// Any other host.
+    Unknown,
+}
+
+/// Decide the site of an API request and keep it with the request. Every request looks its host up
+/// afresh, so a hostname given to or taken from an organisation counts at once on every instance. A
+/// host that is no site gets 404 on everything but the status.
+pub async fn resolve(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+    let site = match request_host(&request) {
+        Some(host) if &host == state.public_address.host() => Site::Operator,
+        Some(host) => match hostnames::tenant_for(&state.database, &host).await {
+            Ok(Some(tenant)) => Site::Tenant(tenant),
+            Ok(None) => Site::Unknown,
+            Err(error) => return ApiError::from(error).into_response(),
+        },
+        None => Site::Unknown,
+    };
+    if site == Site::Unknown && request.uri().path() != STATUS_PATH {
+        return ApiError::new(
+            StatusCode::NOT_FOUND,
+            "unknown_site",
+            "siphon-pbx serves nothing at this address",
+        )
+        .into_response();
+    }
+    request.extensions_mut().insert(site);
+    next.run(request).await
+}
+
+/// The host a request was sent to: the authority of an absolute request URI (which HTTP/2 always
+/// has), else the one Host header. `None` when neither names a host, or there are several Host
+/// headers to choose from.
+fn request_host<B>(request: &axum::http::Request<B>) -> Option<Hostname> {
+    if let Some(authority) = request.uri().authority() {
+        return Hostname::from_authority(authority.as_str());
+    }
+    let mut hosts = request.headers().get_all(HOST).iter();
+    let host = hosts.next()?;
+    if hosts.next().is_some() {
+        return None;
+    }
+    Hostname::from_authority(host.to_str().ok()?)
+}
+
+/// What a route answers on a site it does not belong to: the same as a route that does not exist.
+fn not_here() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such endpoint")
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Site {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, ApiError> {
+        parts.extensions.get::<Site>().cloned().ok_or_else(not_here)
+    }
+}
+
+/// The organisation whose hostname a request was sent to. Handlers that take it answer 404 on any
+/// other site.
+pub struct TenantSite(pub TenantId);
+
+impl<S: Send + Sync> FromRequestParts<S> for TenantSite {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, ApiError> {
+        match parts.extensions.get::<Site>() {
+            Some(Site::Tenant(tenant)) => Ok(Self(tenant.clone())),
+            _ => Err(not_here()),
+        }
+    }
+}
+
+/// A request to the operator address. Handlers that take it answer 404 on any other site.
+pub struct OperatorSite;
+
+impl<S: Send + Sync> FromRequestParts<S> for OperatorSite {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, ApiError> {
+        match parts.extensions.get::<Site>() {
+            Some(Site::Operator) => Ok(Self),
+            _ => Err(not_here()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    fn host_of(uri: &str, hosts: &[&str]) -> Option<String> {
+        let mut builder = axum::http::Request::builder().uri(uri);
+        for host in hosts {
+            builder = builder.header(HOST, *host);
+        }
+        request_host(&builder.body(Body::empty()).expect("request")).map(|host| host.to_string())
+    }
+
+    #[test]
+    fn the_host_is_the_absolute_uris_authority_or_the_one_host_header() {
+        assert_eq!(
+            host_of("/api/v1/status", &["Office.Test:8080"]),
+            Some("office.test".to_owned())
+        );
+        assert_eq!(
+            host_of("http://pbx.test/api/v1/status", &["office.test"]),
+            Some("pbx.test".to_owned())
+        );
+        assert_eq!(host_of("/api/v1/status", &[]), None);
+        assert_eq!(
+            host_of("/api/v1/status", &["office.test", "pbx.test"]),
+            None
+        );
+        assert_eq!(host_of("/api/v1/status", &["office.test/x"]), None);
+        assert_eq!(host_of("http://admin@pbx.test/api/v1/status", &[]), None);
+    }
+}

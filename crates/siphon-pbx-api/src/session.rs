@@ -1,4 +1,10 @@
-//! Who is asking: the session cookie, the signed-in user, and JSON bodies with API-shaped errors.
+//! Who is asking: the session cookies, the signed-in user or operator, and JSON bodies with API-shaped
+//! errors.
+//!
+//! A user's session and an operator's are held in different cookies and each is checked only on its
+//! own site: a user's on its organisation's hostnames, an operator's at the operator address.
+
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Request};
@@ -6,33 +12,43 @@ use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
 use serde::de::DeserializeOwned;
-use siphon_pbx_core::sessions::{self, SESSION_LIFETIME, SessionUser};
+use siphon_pbx_core::operators::{self, SessionOperator};
+use siphon_pbx_core::sessions::{self, SessionUser};
 
 use crate::AppState;
 use crate::error::ApiError;
+use crate::site::{OperatorSite, TenantSite};
 
-/// The session cookie's name.
+/// The cookie of a user's session, on an organisation's hostname.
 pub const SESSION_COOKIE: &str = "siphon_pbx_session";
+/// The cookie of an operator's session, at the operator address.
+pub const OPERATOR_COOKIE: &str = "siphon_pbx_operator";
 
-/// The session token from a request's cookies, if it carries one.
-pub fn token(headers: &HeaderMap) -> Option<String> {
+/// The token in a request's cookie called `name`, if it carries one.
+pub fn token(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|header| header.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == SESSION_COOKIE)
+        .find(|(cookie, _)| *cookie == name)
         .map(|(_, value)| value.to_owned())
         .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-/// A `Set-Cookie` header starting a session. HttpOnly so page scripts cannot read it, SameSite
-/// Strict so no other site can make the browser send it.
-pub fn start_cookie(token: &str, secure: bool) -> Result<HeaderValue, ApiError> {
+/// A `Set-Cookie` header starting a session that lasts `lifetime`. HttpOnly so page scripts cannot
+/// read it, SameSite Strict so no other site can make the browser send it, and with no Domain, so the
+/// browser sends it back only to the host that set it.
+pub fn start_cookie(
+    name: &str,
+    token: &str,
+    lifetime: Duration,
+    secure: bool,
+) -> Result<HeaderValue, ApiError> {
     let mut cookie = format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
-        SESSION_LIFETIME.as_secs()
+        "{name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
+        lifetime.as_secs()
     );
     if secure {
         cookie.push_str("; Secure");
@@ -41,17 +57,13 @@ pub fn start_cookie(token: &str, secure: bool) -> Result<HeaderValue, ApiError> 
         .map_err(|_| ApiError::invalid("the session token cannot be sent as a cookie"))
 }
 
-/// A `Set-Cookie` header ending the session in the browser.
-pub fn end_cookie(secure: bool) -> HeaderValue {
+/// A `Set-Cookie` header ending the session in the cookie called `name` in the browser.
+pub fn end_cookie(name: &str, secure: bool) -> Result<HeaderValue, ApiError> {
+    let mut cookie = format!("{name}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
     if secure {
-        HeaderValue::from_static(
-            "siphon_pbx_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure",
-        )
-    } else {
-        HeaderValue::from_static(
-            "siphon_pbx_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
-        )
+        cookie.push_str("; Secure");
     }
+    HeaderValue::from_str(&cookie).map_err(|_| ApiError::invalid("the cookie cannot be cleared"))
 }
 
 /// Add a cookie header to a response's headers.
@@ -59,18 +71,37 @@ pub fn with_cookie(value: HeaderValue) -> [(axum::http::HeaderName, HeaderValue)
     [(SET_COOKIE, value)]
 }
 
-/// The signed-in user. Handlers that take it answer 401 without a valid session.
+/// The signed-in user of the organisation whose hostname the request was sent to. Handlers that take
+/// it answer 404 on any other site, and 401 without a valid session of that organisation.
 pub struct CurrentUser(pub SessionUser);
 
 impl FromRequestParts<AppState> for CurrentUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let token = token(&parts.headers).ok_or_else(ApiError::unauthorized)?;
-        let user = sessions::user(&state.database, &token)
+        let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
+        let token = token(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
+        let user = sessions::user(&state.database, &tenant, &token)
             .await?
             .ok_or_else(ApiError::unauthorized)?;
         Ok(Self(user))
+    }
+}
+
+/// The signed-in operator. Handlers that take it answer 404 anywhere but the operator address, and 401
+/// without a valid operator session.
+pub struct CurrentOperator(pub SessionOperator);
+
+impl FromRequestParts<AppState> for CurrentOperator {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        OperatorSite::from_request_parts(parts, state).await?;
+        let token = token(&parts.headers, OPERATOR_COOKIE).ok_or_else(ApiError::unauthorized)?;
+        let operator = operators::session_operator(&state.database, &token)
+            .await?
+            .ok_or_else(ApiError::unauthorized)?;
+        Ok(Self(operator))
     }
 }
 
@@ -89,6 +120,8 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for ApiJson<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use siphon_pbx_core::operators::OPERATOR_SESSION_LIFETIME;
+    use siphon_pbx_core::sessions::SESSION_LIFETIME;
 
     fn cookies(values: &[&str]) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -101,36 +134,64 @@ mod tests {
     #[test]
     fn the_session_token_is_found_among_other_cookies() {
         assert_eq!(
-            token(&cookies(&["theme=dark; siphon_pbx_session=00ff; lang=nl"])),
+            token(
+                &cookies(&["theme=dark; siphon_pbx_session=00ff; lang=nl"]),
+                SESSION_COOKIE
+            ),
             Some("00ff".to_owned())
         );
         assert_eq!(
-            token(&cookies(&["theme=dark", "siphon_pbx_session=abc123"])),
+            token(
+                &cookies(&["theme=dark", "siphon_pbx_session=abc123"]),
+                SESSION_COOKIE
+            ),
             Some("abc123".to_owned())
         );
-        assert_eq!(token(&cookies(&["theme=dark"])), None);
-        assert_eq!(token(&cookies(&["siphon_pbx_session="])), None);
-        assert_eq!(token(&cookies(&["siphon_pbx_session=../x"])), None);
+        assert_eq!(token(&cookies(&["theme=dark"]), SESSION_COOKIE), None);
+        assert_eq!(
+            token(&cookies(&["siphon_pbx_session="]), SESSION_COOKIE),
+            None
+        );
+        assert_eq!(
+            token(&cookies(&["siphon_pbx_session=../x"]), SESSION_COOKIE),
+            None
+        );
+    }
+
+    #[test]
+    fn a_users_cookie_and_an_operators_cookie_are_never_read_for_each_other() {
+        let operator = cookies(&["siphon_pbx_operator=00ff"]);
+        assert_eq!(token(&operator, SESSION_COOKIE), None);
+        assert_eq!(token(&operator, OPERATOR_COOKIE), Some("00ff".to_owned()));
+        assert_eq!(
+            token(&cookies(&["siphon_pbx_session=00ff"]), OPERATOR_COOKIE),
+            None
+        );
     }
 
     #[test]
     fn cookies_are_http_only_and_same_site_strict() {
-        let cookie = start_cookie("00ff", true).expect("cookie");
+        let cookie = start_cookie(SESSION_COOKIE, "00ff", SESSION_LIFETIME, true).expect("cookie");
         let text = cookie.to_str().expect("ascii");
         assert!(text.starts_with("siphon_pbx_session=00ff; Path=/; HttpOnly; SameSite=Strict"));
         assert!(text.ends_with("; Secure"));
         assert!(
-            !start_cookie("00ff", false)
+            !start_cookie(SESSION_COOKIE, "00ff", SESSION_LIFETIME, false)
                 .expect("cookie")
                 .to_str()
                 .expect("ascii")
                 .contains("Secure")
         );
+        let operator = start_cookie(OPERATOR_COOKIE, "00ff", OPERATOR_SESSION_LIFETIME, false)
+            .expect("cookie");
         assert!(
-            end_cookie(false)
+            operator
                 .to_str()
                 .expect("ascii")
-                .contains("Max-Age=0")
+                .contains(&format!("Max-Age={}", OPERATOR_SESSION_LIFETIME.as_secs()))
         );
+        let ended = end_cookie(OPERATOR_COOKIE, false).expect("cookie");
+        let ended = ended.to_str().expect("ascii");
+        assert!(ended.starts_with("siphon_pbx_operator=; ") && ended.contains("Max-Age=0"));
     }
 }

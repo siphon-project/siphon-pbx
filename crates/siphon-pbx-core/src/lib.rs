@@ -1,7 +1,7 @@
 //! Configuration, domain and Postgres storage for siphon-pbx.
 //!
-//! Every function that touches the PBX's configuration takes the [`TenantId`] it acts for; the
-//! product is single-tenant for now, but nothing in storage assumes it. Documents the flow crate
+//! Every function that touches the PBX's configuration takes the [`TenantId`] it acts for: one
+//! siphon-pbx serves several organisations, each on its own hostnames. Documents the flow crate
 //! defines (a [`siphon_pbx_flow::model::Flow`], a schedule, queue settings) are stored as the JSON
 //! the API exchanges and read back through the same serde definitions, so there is one shape for
 //! each.

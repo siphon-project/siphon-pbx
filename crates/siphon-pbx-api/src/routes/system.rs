@@ -1,4 +1,5 @@
-//! Status, setup, signing in and out, the organisation, and the running instances.
+//! Status, setting an organisation up by its invite, signing in and out on its hostname, its
+//! settings, and the running instances.
 
 use axum::Json;
 use axum::extract::State;
@@ -6,36 +7,79 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::instances::{self, Instance};
+use siphon_pbx_core::invites::{self, InviteDetails};
 use siphon_pbx_core::migrate::latest_version;
 use siphon_pbx_core::organisation::{self, Organisation};
-use siphon_pbx_core::sessions::{self, SessionUser};
-use siphon_pbx_core::setup::{self, Setup};
+use siphon_pbx_core::sessions::{self, SESSION_LIFETIME, SessionUser};
+use siphon_pbx_core::setup::TenantSetup;
+use siphon_pbx_core::{TenantId, operators};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::session::{ApiJson, CurrentUser, end_cookie, start_cookie, token, with_cookie};
+use crate::session::{
+    ApiJson, CurrentUser, SESSION_COOKIE, end_cookie, start_cookie, token, with_cookie,
+};
+use crate::site::{Site, TenantSite};
 
+/// What the UI needs before anyone signs in: which site it is on and, at the operator address,
+/// whether the first operator is still to be created.
 #[derive(Serialize)]
-pub struct Status {
-    setup_required: bool,
-    release: &'static str,
-    schema_version: i32,
+#[serde(tag = "site", rename_all = "snake_case")]
+pub enum Status {
+    Operator {
+        setup_required: bool,
+        release: &'static str,
+        schema_version: i32,
+    },
+    /// An organisation's hostname. Whether the organisation has an administrator yet is not said:
+    /// the invite link is what sets it up.
+    Organisation {
+        release: &'static str,
+        schema_version: i32,
+    },
+    /// A host siphon-pbx does not serve is told nothing more.
+    Unknown,
 }
 
-/// Whether setup is still to be done, and what is running. Needs no session.
-pub async fn status(State(state): State<AppState>) -> ApiResult<Json<Status>> {
-    Ok(Json(Status {
-        setup_required: !setup::is_complete(&state.database).await?,
-        release: state.release,
-        schema_version: latest_version(),
+/// Which site this is, and what is running. Needs no session, and is answered on any host.
+pub async fn status(State(state): State<AppState>, site: Site) -> ApiResult<Json<Status>> {
+    Ok(Json(match site {
+        Site::Operator => Status::Operator {
+            setup_required: !operators::exist(&state.database).await?,
+            release: state.release,
+            schema_version: latest_version(),
+        },
+        Site::Tenant(_) => Status::Organisation {
+            release: state.release,
+            schema_version: latest_version(),
+        },
+        Site::Unknown => Status::Unknown,
     }))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct InviteBody {
+    invite: String,
+}
+
+/// What an invite says, for the setup page on the organisation's hostname. The token travels in the
+/// body rather than the URL, so it stays out of access logs.
+pub async fn invite(
+    State(state): State<AppState>,
+    TenantSite(tenant): TenantSite,
+    ApiJson(body): ApiJson<InviteBody>,
+) -> ApiResult<Json<InviteDetails>> {
+    Ok(Json(
+        invites::peek(&state.database, &tenant, body.invite.trim()).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetupBody {
-    code: String,
-    setup: Setup,
+    invite: String,
+    setup: TenantSetup,
 }
 
 #[derive(Serialize)]
@@ -44,29 +88,27 @@ pub struct Me {
     organisation: Organisation,
 }
 
-/// Complete setup with the one-time code from the log, and sign the new administrator in.
+/// Set the organisation up by accepting its invite, and sign its new administrator in.
 pub async fn setup(
     State(state): State<AppState>,
+    TenantSite(tenant): TenantSite,
     ApiJson(body): ApiJson<SetupBody>,
 ) -> ApiResult<impl IntoResponse> {
-    if !state.setup.accepts(body.code.trim()) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "setup_code",
-            "the setup code is not right; it is printed in the siphon-pbx log",
-        ));
-    }
-    let (_, user) = setup::complete(&state.database, &body.setup).await?;
-    state.setup.close();
-    tracing::info!("setup completed");
+    let user = invites::accept(&state.database, &tenant, body.invite.trim(), &body.setup).await?;
+    tracing::info!(organisation = %tenant, "an organisation was set up through its invite");
     let session = sessions::start(&state.database, &user).await?;
-    let me = me(&state, &session.token).await?;
-    let cookie = start_cookie(&session.token, state.secure_cookies)?;
+    let me = me(&state, &tenant, &session.token).await?;
+    let cookie = start_cookie(
+        SESSION_COOKIE,
+        &session.token,
+        SESSION_LIFETIME,
+        state.secure_cookies,
+    )?;
     Ok((StatusCode::CREATED, with_cookie(cookie), Json(me)))
 }
 
-async fn me(state: &AppState, token: &str) -> ApiResult<Me> {
-    let user = sessions::user(&state.database, token)
+async fn me(state: &AppState, tenant: &TenantId, token: &str) -> ApiResult<Me> {
+    let user = sessions::user(&state.database, tenant, token)
         .await?
         .ok_or_else(ApiError::unauthorized)?;
     let organisation = organisation::get(&state.database, &user.tenant_id).await?;
@@ -80,12 +122,13 @@ pub struct SignIn {
     password: String,
 }
 
-/// Sign in.
+/// Sign in to the organisation whose hostname this is.
 pub async fn sign_in(
     State(state): State<AppState>,
+    TenantSite(tenant): TenantSite,
     ApiJson(body): ApiJson<SignIn>,
 ) -> ApiResult<impl IntoResponse> {
-    let attempt = sessions::sign_in(&state.database, &body.email, &body.password).await?;
+    let attempt = sessions::sign_in(&state.database, &tenant, &body.email, &body.password).await?;
     state.metrics.sign_in(attempt.is_some());
     let session = attempt.ok_or_else(|| {
         ApiError::new(
@@ -94,29 +137,39 @@ pub async fn sign_in(
             "the e-mail address or the password is not right",
         )
     })?;
-    let me = me(&state, &session.token).await?;
-    let cookie = start_cookie(&session.token, state.secure_cookies)?;
+    let me = me(&state, &tenant, &session.token).await?;
+    let cookie = start_cookie(
+        SESSION_COOKIE,
+        &session.token,
+        SESSION_LIFETIME,
+        state.secure_cookies,
+    )?;
     Ok((with_cookie(cookie), Json(me)))
 }
 
-/// Sign out: end the session and clear the cookie.
+/// Sign out: end the session, if it is this organisation's, and clear the cookie.
 pub async fn sign_out(
     State(state): State<AppState>,
+    TenantSite(tenant): TenantSite,
     headers: HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
-    if let Some(token) = token(&headers) {
-        sessions::end(&state.database, &token).await?;
+    if let Some(token) = token(&headers, SESSION_COOKIE) {
+        sessions::end(&state.database, &tenant, &token).await?;
     }
     Ok((
         StatusCode::NO_CONTENT,
-        with_cookie(end_cookie(state.secure_cookies)),
+        with_cookie(end_cookie(SESSION_COOKIE, state.secure_cookies)?),
     ))
 }
 
 /// The signed-in user and their organisation.
-pub async fn session(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Me>> {
-    let token = token(&headers).ok_or_else(ApiError::unauthorized)?;
-    Ok(Json(me(&state, &token).await?))
+pub async fn session(
+    State(state): State<AppState>,
+    TenantSite(tenant): TenantSite,
+    headers: HeaderMap,
+) -> ApiResult<Json<Me>> {
+    let token = token(&headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
+    Ok(Json(me(&state, &tenant, &token).await?))
 }
 
 /// The organisation's settings.

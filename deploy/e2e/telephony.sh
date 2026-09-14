@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # The telephony stack end to end, on siphon-sip 1.8.7 and siphon-rtp 0.6.0, with nothing mocked.
 #
-# Brings up docker-compose.yml with docker-compose.telephony.yml under a project name of its own, sets
-# siphon-pbx up through its API, publishes two flows and places calls with SIPp from inside
-# siphon-sip's network namespace. It asserts what siphon-sip 1.8.7 can carry:
+# Brings up docker-compose.yml with docker-compose.telephony.yml under a project name of its own,
+# creates the first operator at the operator address, an organisation on its own hostname and that
+# organisation's administrator through an invite, all through the API, publishes two flows as the
+# administrator and places calls with SIPp from inside siphon-sip's network namespace. It asserts what
+# siphon-sip 1.8.7 can carry:
 #
 #   a number no flow owns            404
 #   a flow that hangs up             480, kept in the call history with its path, its SIP captured
@@ -38,11 +40,15 @@ export SIPHON_PBX_PORT=127.0.0.1:
 export SIPHON_PBX_SIP_PORT=127.0.0.1:
 export SIPHON_PBX_HEP_PORT=127.0.0.1:
 export PROMETHEUS_PORT=127.0.0.1:
-api=""
+# The operator address. The organisation answers on office.test; curl sends both names to the port
+# the stack is published on, so no name has to resolve.
+export SIPHON_PBX_PUBLIC_URL=http://pbx.test:8080
+port=""
 
 work="$(mktemp -d)"
 mkdir "$work/scenarios"
-cookies="$work/cookies"
+operator_cookies="$work/operator-cookies"
+office_cookies="$work/office-cookies"
 
 compose() {
   docker compose --project-name "$project" \
@@ -71,16 +77,22 @@ finish() {
 }
 trap finish EXIT
 
-# api_call <method> <path> [json body]
-api_call() {
-  local method="$1" path="$2" body="${3:-}"
-  local arguments=(--silent --show-error --fail-with-body --cookie "$cookies" --cookie-jar "$cookies"
-    --request "$method" --header "x-requested-with: siphon-pbx")
+# request <host> <cookie jar> <method> <path> [json body]
+request() {
+  local host="$1" jar="$2" method="$3" path="$4" body="${5:-}"
+  local arguments=(--silent --show-error --fail-with-body --cookie "$jar" --cookie-jar "$jar"
+    --resolve "$host:$port:127.0.0.1" --request "$method" --header "x-requested-with: siphon-pbx")
   if [ -n "$body" ]; then
     arguments+=(--header "content-type: application/json" --data "$body")
   fi
-  curl "${arguments[@]}" "$api$path"
+  curl "${arguments[@]}" "http://$host:$port/api/v1$path"
 }
+
+# api_call <method> <path> [json body]: as the organisation's administrator, on its hostname.
+api_call() { request office.test "$office_cookies" "$@"; }
+
+# operator_call <method> <path> [json body]: as the operator, at the operator address.
+operator_call() { request pbx.test "$operator_cookies" "$@"; }
 
 uri_encoded() { jq -rn --arg value "$1" '$value | @uri'; }
 
@@ -166,9 +178,10 @@ step "starting the telephony stack"
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 compose up --detach --build --quiet-pull
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
-api="http://$(compose port telephony-net 8080)/api/v1"
+published="$(compose port telephony-net 8080)"
+port="${published##*:}"
 
-step "setting siphon-pbx up through its API"
+step "setting siphon-pbx up through its API: the first operator, then an organisation on its hostname and its administrator by invite"
 code=""
 for _ in $(seq 60); do
   code="$(compose logs --no-color siphon-pbx | grep -o 'setup?code=[0-9a-f]\{16\}' | tail -n 1 | cut -d= -f2)" || true
@@ -178,9 +191,20 @@ for _ in $(seq 60); do
   sleep 1
 done
 [ -n "$code" ] || fail "siphon-pbx printed no setup link"
-api_call POST /setup "$(jq -cn --arg code "$code" '{code: $code, setup: {
+operator_call POST /operator/setup "$(jq -cn --arg code "$code" '{code: $code, operator:
+  {name: "Robin Hale", email: "operator@example.com", password: "correct horse battery staple"}}')" >/dev/null
+organisation="$(operator_call POST /operator/organisations \
+  '{"name": "Example Office", "time_zone": "Europe/Amsterdam"}' | jq -r .id)"
+operator_call POST "/operator/organisations/$organisation/hostnames" '{"hostname": "office.test"}' >/dev/null
+link="$(operator_call POST "/operator/organisations/$organisation/invite" \
+  '{"email": "admin@example.com"}' | jq -r .link)"
+case "$link" in
+  "http://office.test:8080/setup?invite="*) ;;
+  *) fail "the invite link is $link" ;;
+esac
+api_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invite, setup: {
   organisation: {name: "Example Office", time_zone: "Europe/Amsterdam"},
-  administrator: {name: "Alex Morgan", email: "admin@example.com", password: "correct horse battery staple"},
+  administrator: {name: "Alex Morgan", password: "correct horse battery staple"},
   extensions: {first: "201", count: 3, names: ["Alex Morgan", "Sam Carter", "Reception"]}}}')" >/dev/null
 
 step "publishing a flow that hangs up and a flow that rings an extension"

@@ -1,0 +1,261 @@
+//! The operator address: the first operator, operators signing in and out, and the organisations they
+//! run, with their hostnames and the invites for their first administrators.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use siphon_pbx_core::hostnames::{self, Hostname};
+use siphon_pbx_core::operators::{self, NewOperator, OPERATOR_SESSION_LIFETIME, SessionOperator};
+use siphon_pbx_core::organisation::{self, Organisation};
+use siphon_pbx_core::tenants::{self, Tenant};
+use siphon_pbx_core::{Error, TenantId, invites, is_uuid};
+
+use crate::AppState;
+use crate::error::{ApiError, ApiResult};
+use crate::session::{
+    ApiJson, CurrentOperator, OPERATOR_COOKIE, end_cookie, start_cookie, token, with_cookie,
+};
+use crate::site::OperatorSite;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupBody {
+    code: String,
+    operator: NewOperator,
+}
+
+#[derive(Serialize)]
+pub struct Me {
+    operator: SessionOperator,
+}
+
+/// Create the first operator with the one-time code from the log, and sign them in.
+pub async fn setup(
+    State(state): State<AppState>,
+    _site: OperatorSite,
+    ApiJson(body): ApiJson<SetupBody>,
+) -> ApiResult<impl IntoResponse> {
+    if !state.setup.accepts(body.code.trim()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "setup_code",
+            "the setup code is not right; it is printed in the siphon-pbx log",
+        ));
+    }
+    let operator = operators::create_first(&state.database, &body.operator).await?;
+    state.setup.close();
+    tracing::info!(operator = %operator, "the first operator was created");
+    let session = operators::start_session(&state.database, &operator).await?;
+    signed_in(&state, &session.token, StatusCode::CREATED).await
+}
+
+/// The response signing an operator in: who they are, and their session's cookie.
+async fn signed_in(state: &AppState, token: &str, status: StatusCode) -> ApiResult<Response> {
+    let operator = operators::session_operator(&state.database, token)
+        .await?
+        .ok_or_else(ApiError::unauthorized)?;
+    let cookie = start_cookie(
+        OPERATOR_COOKIE,
+        token,
+        OPERATOR_SESSION_LIFETIME,
+        state.secure_cookies,
+    )?;
+    Ok((status, with_cookie(cookie), Json(Me { operator })).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignIn {
+    email: String,
+    password: String,
+}
+
+/// Sign an operator in.
+pub async fn sign_in(
+    State(state): State<AppState>,
+    _site: OperatorSite,
+    ApiJson(body): ApiJson<SignIn>,
+) -> ApiResult<impl IntoResponse> {
+    let attempt = operators::sign_in(&state.database, &body.email, &body.password).await?;
+    state.metrics.sign_in(attempt.is_some());
+    let session = attempt.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "sign_in",
+            "the e-mail address or the password is not right",
+        )
+    })?;
+    signed_in(&state, &session.token, StatusCode::OK).await
+}
+
+/// Sign the operator out: end the session and clear the cookie.
+pub async fn sign_out(
+    State(state): State<AppState>,
+    _site: OperatorSite,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    if let Some(token) = token(&headers, OPERATOR_COOKIE) {
+        operators::end_session(&state.database, &token).await?;
+    }
+    Ok((
+        StatusCode::NO_CONTENT,
+        with_cookie(end_cookie(OPERATOR_COOKIE, state.secure_cookies)?),
+    ))
+}
+
+/// The signed-in operator.
+pub async fn session(CurrentOperator(operator): CurrentOperator) -> Json<Me> {
+    Json(Me { operator })
+}
+
+/// An organisation's id from a URL. One that is not a UUID is not found, rather than a database
+/// error.
+fn organisation_id(id: &str) -> ApiResult<TenantId> {
+    if is_uuid(id) {
+        Ok(TenantId::new(id))
+    } else {
+        Err(Error::NotFound("organisation").into())
+    }
+}
+
+/// Every organisation.
+pub async fn list(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+) -> ApiResult<Json<Vec<Tenant>>> {
+    Ok(Json(tenants::list(&state.database).await?))
+}
+
+/// Create an organisation. It has no hostname and no administrator yet.
+pub async fn create(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ApiJson(body): ApiJson<Organisation>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = tenants::create(&state.database, &body).await?;
+    tracing::info!(organisation = %tenant, operator = %operator.operator_id, "organisation created");
+    Ok((
+        StatusCode::CREATED,
+        Json(tenants::get(&state.database, &tenant).await?),
+    ))
+}
+
+/// One organisation.
+pub async fn get(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Tenant>> {
+    Ok(Json(
+        tenants::get(&state.database, &organisation_id(&id)?).await?,
+    ))
+}
+
+/// Rename an organisation or change its time zone.
+pub async fn update(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<Organisation>,
+) -> ApiResult<Json<Tenant>> {
+    let tenant = organisation_id(&id)?;
+    organisation::update(&state.database, &tenant, &body).await?;
+    Ok(Json(tenants::get(&state.database, &tenant).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewHostname {
+    hostname: String,
+}
+
+/// Give an organisation a hostname: requests to it are that organisation's from now on.
+pub async fn add_hostname(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<NewHostname>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation_id(&id)?;
+    let hostname = Hostname::parse(&body.hostname)?;
+    hostnames::add(
+        &state.database,
+        &tenant,
+        &hostname,
+        state.public_address.host(),
+    )
+    .await?;
+    tracing::info!(organisation = %tenant, %hostname, operator = %operator.operator_id, "hostname added");
+    Ok((
+        StatusCode::CREATED,
+        Json(tenants::get(&state.database, &tenant).await?),
+    ))
+}
+
+/// Take a hostname away from an organisation: requests to it are no organisation's from now on, and
+/// sessions started there stop working there.
+pub async fn remove_hostname(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path((id, hostname)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let tenant = organisation_id(&id)?;
+    let hostname = Hostname::parse(&hostname).map_err(|_| Error::NotFound("hostname"))?;
+    hostnames::remove(&state.database, &tenant, &hostname).await?;
+    tracing::info!(organisation = %tenant, %hostname, operator = %operator.operator_id, "hostname removed");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InviteRequest {
+    email: String,
+}
+
+/// An invite just issued. The link carries its token, which is not kept, so this is the only time it
+/// is shown.
+#[derive(Serialize)]
+pub struct Invitation {
+    email: String,
+    expires_at: jiff::Timestamp,
+    link: String,
+}
+
+/// Invite an organisation's first administrator. The link opens setup on the organisation's first
+/// hostname, with the operator address's scheme and port; an invite issued before is void.
+pub async fn invite(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<InviteRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation_id(&id)?;
+    let issued =
+        invites::issue(&state.database, &tenant, &body.email, &operator.operator_id).await?;
+    let hostname = hostnames::list(&state.database, &tenant)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            Error::Conflict(
+                "the organisation lost its last hostname while the invite was issued; give it one and issue the invite again"
+                    .to_owned(),
+            )
+        })?;
+    tracing::info!(organisation = %tenant, operator = %operator.operator_id, "invite issued");
+    let link = state
+        .public_address
+        .link(&hostname, &format!("/setup?invite={}", issued.token));
+    Ok((
+        StatusCode::CREATED,
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(Invitation {
+            email: issued.email,
+            expires_at: issued.expires_at,
+            link,
+        }),
+    ))
+}

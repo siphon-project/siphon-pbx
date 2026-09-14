@@ -76,6 +76,11 @@ impl Hostname {
         &self.0
     }
 
+    /// A hostname read back from `tenant_hostnames`, whose CHECK only admits the normalised form.
+    pub(crate) fn from_stored(stored: String) -> Self {
+        Self(stored)
+    }
+
     /// Whether this is an IP address rather than a name.
     pub fn is_ip_address(&self) -> bool {
         self.0.starts_with('[') || self.0.parse::<Ipv4Addr>().is_ok()
@@ -142,8 +147,10 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Hostname
             &[&tenant.as_str()],
         )
         .await?;
-    // Read back as stored: the table's CHECK only admits the normalised form.
-    Ok(rows.into_iter().map(|row| Hostname(row.get(0))).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| Hostname::from_stored(row.get(0)))
+        .collect())
 }
 
 /// Give an organisation a hostname. An IP address, the operator's own address and a hostname another

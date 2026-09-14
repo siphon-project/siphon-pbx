@@ -5,6 +5,7 @@ pub mod captures;
 pub mod extensions;
 pub mod flows;
 pub mod mailboxes;
+pub mod operator;
 pub mod prompts;
 pub mod queues;
 pub mod schedules;

@@ -10,8 +10,9 @@
 //!
 //! On start it waits for Postgres, applies migrations (waiting, rather than breaking an older
 //! release still running next to it during a rolling upgrade), registers itself in the instance
-//! registry and serves. Until setup has been done it prints a one-time setup link. When siphon-sip's
-//! control plane is configured it also takes the calls siphon-sip hands over.
+//! registry and serves. Until the first operator exists it prints a one-time link to create one, at
+//! the operator address. When siphon-sip's control plane is configured it also takes the calls
+//! siphon-sip hands over.
 
 mod capture;
 mod probe;
@@ -33,7 +34,7 @@ use siphon_pbx_core::config::Config;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
-use siphon_pbx_core::{instances, password, setup};
+use siphon_pbx_core::{hostnames, instances, operators, password};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
@@ -221,7 +222,18 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         .map_err(|error| format!("cannot register this instance: {error}"))?;
     let heartbeat = tokio::spawn(beat(database.clone(), registration.clone()));
 
-    let setup_gate = if setup::is_complete(&database)
+    let public_address = config.public_address().map_err(|error| error.to_string())?;
+    if hostnames::tenant_for(&database, public_address.host())
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        tracing::warn!(
+            host = %public_address.host(),
+            "the operator address is also an organisation's hostname; requests to it are the operator's, so that organisation cannot be reached there"
+        );
+    }
+    let setup_gate = if operators::exist(&database)
         .await
         .map_err(|error| error.to_string())?
     {
@@ -229,8 +241,8 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
     } else {
         let code = password::random_hex(8).map_err(|error| error.to_string())?;
         tracing::warn!(
-            "setup has not been done yet. Open {}/setup?code={code} to set up this PBX; the code works once",
-            config.base_url()
+            "no operator account exists yet. Open {} to create the first one; the code works once",
+            public_address.link(public_address.host(), &format!("/setup?code={code}"))
         );
         SetupGate::open(code)
     };
@@ -266,6 +278,7 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
     let state = AppState {
         database: database.clone(),
         setup: Arc::new(setup_gate),
+        public_address,
         secure_cookies: config.secure_cookies(),
         release: RELEASE,
         metrics: Arc::new(Metrics::default()),

@@ -1,10 +1,47 @@
-//! Organisations as an operator creates them. An organisation's own settings live in
+//! Organisations as an operator creates and oversees them. An organisation's own settings live in
 //! [`crate::organisation`], its hostnames in [`crate::hostnames`].
 
-use crate::TenantId;
+use std::time::SystemTime;
+
+use serde::Serialize;
+use tokio_postgres::Row;
+
 use crate::db::Database;
-use crate::error::Result;
-use crate::organisation::Organisation;
+use crate::error::{Error, Result};
+use crate::hostnames::Hostname;
+use crate::organisation::{Organisation, zone};
+use crate::{TenantId, is_uuid, time};
+
+/// An organisation as the operator sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Tenant {
+    pub id: TenantId,
+    #[serde(flatten)]
+    pub organisation: Organisation,
+    /// The hostnames it answers on, in order.
+    pub hostnames: Vec<Hostname>,
+    /// Whether its first administrator has an account. Until then it takes an invite.
+    pub has_administrator: bool,
+    pub open_invite: Option<OpenInvite>,
+}
+
+/// An invite that is neither accepted nor expired. Its token is not kept, so it cannot be shown again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpenInvite {
+    pub email: String,
+    pub expires_at: jiff::Timestamp,
+}
+
+/// Every organisation with its hostnames, whether it has an administrator, and its open invite. At
+/// most one invite joins each row: an organisation has one invite not accepted at a time.
+const SELECT_TENANTS: &str = "SELECT tenants.id::text, tenants.name, tenants.time_zone,
+        ARRAY(SELECT hostname FROM tenant_hostnames
+              WHERE tenant_hostnames.tenant_id = tenants.id ORDER BY hostname),
+        EXISTS (SELECT 1 FROM users WHERE users.tenant_id = tenants.id),
+        tenant_invites.email, tenant_invites.expires_at
+    FROM tenants
+    LEFT JOIN tenant_invites ON tenant_invites.tenant_id = tenants.id
+        AND tenant_invites.accepted_at IS NULL AND tenant_invites.expires_at > now()";
 
 /// Create an organisation with no administrator and no hostname yet. The operator gives it a
 /// hostname, then invites its first administrator.
@@ -19,4 +56,59 @@ pub async fn create(database: &Database, organisation: &Organisation) -> Result<
         .await?
         .get(0);
     Ok(TenantId::new(id))
+}
+
+/// Every organisation, in order of name.
+pub async fn list(database: &Database) -> Result<Vec<Tenant>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            &format!("{SELECT_TENANTS} ORDER BY lower(tenants.name), tenants.id"),
+            &[],
+        )
+        .await?;
+    rows.iter().map(tenant).collect()
+}
+
+/// One organisation.
+pub async fn get(database: &Database, id: &TenantId) -> Result<Tenant> {
+    if !is_uuid(id.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            &format!("{SELECT_TENANTS} WHERE tenants.id = $1::text::uuid"),
+            &[&id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    tenant(&row)
+}
+
+fn tenant(row: &Row) -> Result<Tenant> {
+    let open_invite = match (
+        row.get::<_, Option<String>>(5),
+        row.get::<_, Option<SystemTime>>(6),
+    ) {
+        (Some(email), Some(expires_at)) => Some(OpenInvite {
+            email,
+            expires_at: time::timestamp(expires_at)?,
+        }),
+        _ => None,
+    };
+    Ok(Tenant {
+        id: TenantId::new(row.get::<_, String>(0)),
+        organisation: Organisation {
+            name: row.get(1),
+            time_zone: zone(row.get(2))?,
+        },
+        hostnames: row
+            .get::<_, Vec<String>>(3)
+            .into_iter()
+            .map(Hostname::from_stored)
+            .collect(),
+        has_administrator: row.get(4),
+        open_invite,
+    })
 }

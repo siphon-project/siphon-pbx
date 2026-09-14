@@ -1,4 +1,6 @@
-//! Signing in and out.
+//! Signing in and out of an organisation. A session belongs to one organisation and is only found
+//! when asked for on that organisation's behalf (for a request to one of its hostnames), so a session
+//! sent to another organisation is no session there.
 
 use std::time::{Duration, SystemTime};
 
@@ -46,15 +48,21 @@ pub async fn start(database: &Database, user: &UserId) -> Result<NewSession> {
     Ok(NewSession { token, expires_at })
 }
 
-/// Sign in with an e-mail address and password. `None` when either is wrong; which one is not
-/// revealed, not even through timing.
-pub async fn sign_in(database: &Database, email: &str, secret: &str) -> Result<Option<NewSession>> {
+/// Sign in to an organisation with an e-mail address and password. `None` when either is wrong, or
+/// the account is another organisation's; which one is not revealed, not even through timing.
+pub async fn sign_in(
+    database: &Database,
+    tenant: &TenantId,
+    email: &str,
+    secret: &str,
+) -> Result<Option<NewSession>> {
     let stored = {
         let connection = database.get().await?;
         connection
             .query_opt(
-                "SELECT id::text, password_hash FROM users WHERE lower(email) = lower($1)",
-                &[&email.trim()],
+                "SELECT id::text, password_hash FROM users
+                 WHERE tenant_id = $1::text::uuid AND lower(email) = lower($2)",
+                &[&tenant.as_str(), &email.trim()],
             )
             .await?
             .map(|row| {
@@ -89,15 +97,21 @@ pub(crate) async fn check_password<I: Send + 'static>(
     .map_err(|_| Error::Invalid("checking the password was interrupted".to_owned()))
 }
 
-/// The user a session token belongs to, if the session exists and has not expired.
-pub async fn user(database: &Database, token: &str) -> Result<Option<SessionUser>> {
+/// The user a session token belongs to, if the session is the organisation's, exists and has not
+/// expired.
+pub async fn user(
+    database: &Database,
+    tenant: &TenantId,
+    token: &str,
+) -> Result<Option<SessionUser>> {
     let connection = database.get().await?;
     let row = connection
         .query_opt(
             "SELECT users.id::text, users.tenant_id::text, users.name, users.email
              FROM sessions JOIN users ON users.id = sessions.user_id
-             WHERE sessions.token_hash = $1 AND sessions.expires_at > now()",
-            &[&password::token_hash(token)],
+             WHERE sessions.token_hash = $1 AND sessions.tenant_id = $2::text::uuid
+               AND sessions.expires_at > now()",
+            &[&password::token_hash(token), &tenant.as_str()],
         )
         .await?;
     Ok(row.map(|row| SessionUser {
@@ -108,13 +122,13 @@ pub async fn user(database: &Database, token: &str) -> Result<Option<SessionUser
     }))
 }
 
-/// End a session.
-pub async fn end(database: &Database, token: &str) -> Result<()> {
+/// End one of the organisation's sessions. Another organisation's session is left alone.
+pub async fn end(database: &Database, tenant: &TenantId, token: &str) -> Result<()> {
     let connection = database.get().await?;
     connection
         .execute(
-            "DELETE FROM sessions WHERE token_hash = $1",
-            &[&password::token_hash(token)],
+            "DELETE FROM sessions WHERE token_hash = $1 AND tenant_id = $2::text::uuid",
+            &[&password::token_hash(token), &tenant.as_str()],
         )
         .await?;
     Ok(())

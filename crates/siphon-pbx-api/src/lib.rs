@@ -5,12 +5,18 @@
 //! endpoints. Requests that change something must carry the `X-Requested-With` header, which a
 //! page on another site cannot add without the browser asking this server first (and it never
 //! agrees), so a session cookie alone can never make a change.
+//!
+//! Each API request is served for the site its host names (`site.rs`): the operator address, where
+//! operators create organisations and give them hostnames, or one of an organisation's hostnames,
+//! where its users work. A route belongs to one kind of site and is not found on the other, and a
+//! host that is neither is answered only with its status.
 
 mod error;
 mod metrics;
 mod routes;
 mod session;
 mod simulation;
+mod site;
 mod ui;
 
 use std::sync::{Arc, Mutex};
@@ -21,13 +27,14 @@ use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use siphon_pbx_core::db::Database;
+use siphon_pbx_core::hostnames::PublicAddress;
 use siphon_pbx_core::prompts::MAX_PROMPT_BYTES;
 
 pub use error::ApiError;
 pub use metrics::{Metrics, router as metrics_router};
-pub use session::SESSION_COOKIE;
+pub use session::{OPERATOR_COOKIE, SESSION_COOKIE};
 pub use ui::ui_is_built;
 
 /// The header a changing request must carry, and its value.
@@ -86,6 +93,9 @@ impl SetupGate {
 pub struct AppState {
     pub database: Database,
     pub setup: Arc<SetupGate>,
+    /// The operator address: requests to its host are the operator's, and invite links take its
+    /// scheme and port.
+    pub public_address: PublicAddress,
     /// Mark the session cookie Secure (the UI is served over HTTPS).
     pub secure_cookies: bool,
     /// This build's version, shown in the UI and recorded in the instance registry.
@@ -101,11 +111,39 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/status", get(routes::system::status))
         .route("/setup", post(routes::system::setup))
+        .route("/setup/invite", post(routes::system::invite))
         .route(
             "/session",
             get(routes::system::session)
                 .post(routes::system::sign_in)
                 .delete(routes::system::sign_out),
+        )
+        .route("/operator/setup", post(routes::operator::setup))
+        .route(
+            "/operator/session",
+            get(routes::operator::session)
+                .post(routes::operator::sign_in)
+                .delete(routes::operator::sign_out),
+        )
+        .route(
+            "/operator/organisations",
+            get(routes::operator::list).post(routes::operator::create),
+        )
+        .route(
+            "/operator/organisations/{id}",
+            get(routes::operator::get).put(routes::operator::update),
+        )
+        .route(
+            "/operator/organisations/{id}/hostnames",
+            post(routes::operator::add_hostname),
+        )
+        .route(
+            "/operator/organisations/{id}/hostnames/{hostname}",
+            delete(routes::operator::remove_hostname),
+        )
+        .route(
+            "/operator/organisations/{id}/invite",
+            post(routes::operator::invite),
         )
         .route(
             "/organisation",
@@ -199,6 +237,7 @@ pub fn router(state: AppState) -> Router {
         .route("/simulate", post(simulation::simulate))
         .fallback(api_not_found)
         .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
+        .layer(middleware::from_fn_with_state(state.clone(), site::resolve))
         .layer(middleware::from_fn(require_requested_with));
 
     Router::new()

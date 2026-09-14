@@ -61,3 +61,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   most a port, since siphon-pbx answers at the root of its address. Without one, a server that
   listens on every address (`0.0.0.0`) writes its setup link with `localhost` instead of an address
   nobody can open.
+- Several organisations on one siphon-pbx, each on its own hostnames. The address in
+  `SIPHON_PBX_PUBLIC_URL` is the operator's: on first start siphon-pbx logs a one-time link there to
+  create the first operator, who creates organisations, gives each its hostnames and invites its first
+  administrator; the invite link sets the organisation up on its own hostname. This replaces the one
+  setup of the whole system. A session works only on its own organisation's hostnames, an operator's
+  only at the operator address, and any other host is served nothing but its status. The API tells
+  them apart by the Host header, so a reverse proxy in front of siphon-pbx must pass it on unchanged.

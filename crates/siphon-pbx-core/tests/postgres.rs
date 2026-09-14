@@ -19,9 +19,7 @@ use siphon_pbx_core::migrate::{MIGRATIONS, Migration, MigrationError, latest_ver
 use siphon_pbx_core::operators::{self, NewOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::schedules::{self, OverrideRequest};
-use siphon_pbx_core::setup::{
-    self, ExtensionRange, InvitedAdministrator, NewAdministrator, Setup, TenantSetup,
-};
+use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
 use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::TestDatabase;
 use siphon_pbx_core::toggles::{self, ToggleSettings};
@@ -36,30 +34,50 @@ use tokio_postgres::error::SqlState;
 
 const PASSWORD: &str = "correct horse battery staple";
 
-fn setup_request() -> Setup {
-    Setup {
-        organisation: Organisation {
-            name: "Example Office".to_owned(),
-            time_zone: ZoneName::new("Europe/Amsterdam").unwrap(),
-        },
-        administrator: NewAdministrator {
-            name: "Alex Morgan".to_owned(),
-            email: "admin@example.com".to_owned(),
-            password: PASSWORD.to_owned(),
-        },
-        extensions: Some(ExtensionRange {
-            first: "201".to_owned(),
-            count: 4,
-            names: vec!["Alex Morgan".to_owned(), "Sam Carter".to_owned()],
-        }),
-    }
-}
-
+/// An organisation onboarded the way an operator does it: created, given a hostname, and set up by
+/// its first administrator through an invite, with four extensions.
 async fn set_up() -> (TestDatabase, TenantId, UserId) {
     let test = TestDatabase::migrated().await.expect("test database");
-    let (tenant, user) = setup::complete(&test.database, &setup_request())
+    let database = &test.database;
+    let issuer = operators::create_first(
+        database,
+        &operator("Robin Hale", "operator@example.com", PASSWORD),
+    )
+    .await
+    .expect("operator");
+    let tenant = tenants::create(database, &amsterdam("Example Office"))
         .await
-        .expect("setup");
+        .expect("organisation");
+    hostnames::add(
+        database,
+        &tenant,
+        &Hostname::parse("office.test").unwrap(),
+        &Hostname::parse("pbx.test").unwrap(),
+    )
+    .await
+    .expect("hostname");
+    let invite = invites::issue(database, &tenant, "admin@example.com", &issuer)
+        .await
+        .expect("invite");
+    let user = invites::accept(
+        database,
+        &tenant,
+        &invite.token,
+        &TenantSetup {
+            organisation: amsterdam("Example Office"),
+            administrator: InvitedAdministrator {
+                name: "Alex Morgan".to_owned(),
+                password: PASSWORD.to_owned(),
+            },
+            extensions: Some(ExtensionRange {
+                first: "201".to_owned(),
+                count: 4,
+                names: vec!["Alex Morgan".to_owned(), "Sam Carter".to_owned()],
+            }),
+        },
+    )
+    .await
+    .expect("accept");
     (test, tenant, user)
 }
 
@@ -257,21 +275,14 @@ async fn a_contracting_migration_waits_for_older_instances_to_stop() {
 }
 
 #[tokio::test]
-async fn setup_happens_once_and_signs_the_administrator_in() {
-    let test = TestDatabase::migrated().await.expect("test database");
-    assert!(!setup::is_complete(&test.database).await.expect("status"));
-    let (tenant, user) = setup::complete(&test.database, &setup_request())
-        .await
-        .expect("setup");
-    assert!(setup::is_complete(&test.database).await.expect("status"));
-    let again = setup::complete(&test.database, &setup_request()).await;
-    assert!(matches!(again, Err(Error::Conflict(_))));
-
-    let organisation = organisation::get(&test.database, &tenant)
+async fn an_invited_administrator_signs_in_only_for_their_own_organisation() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let organisation = organisation::get(database, &tenant)
         .await
         .expect("organisation");
     assert_eq!(organisation.name, "Example Office");
-    let created = extensions::list(&test.database, &tenant)
+    let created = extensions::list(database, &tenant)
         .await
         .expect("extensions");
     let names: Vec<&str> = created
@@ -287,30 +298,55 @@ async fn setup_happens_once_and_signs_the_administrator_in() {
             "Extension 204"
         ]
     );
+    let other = tenants::create(database, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
 
-    let wrong = sessions::sign_in(&test.database, "admin@example.com", "not the password")
+    let wrong = sessions::sign_in(database, &tenant, "admin@example.com", "not the password")
         .await
         .expect("sign in");
     assert!(wrong.is_none());
-    let unknown = sessions::sign_in(&test.database, "nobody@example.com", PASSWORD)
+    let unknown = sessions::sign_in(database, &tenant, "nobody@example.com", PASSWORD)
         .await
         .expect("sign in");
     assert!(unknown.is_none());
-    let session = sessions::sign_in(&test.database, " Admin@Example.com", PASSWORD)
+    // The right address and password sign nobody in at another organisation.
+    let elsewhere = sessions::sign_in(database, &other, "admin@example.com", PASSWORD)
+        .await
+        .expect("sign in");
+    assert!(elsewhere.is_none());
+
+    let session = sessions::sign_in(database, &tenant, " Admin@Example.com", PASSWORD)
         .await
         .expect("sign in")
         .expect("signed in");
-    let signed_in = sessions::user(&test.database, &session.token)
+    let signed_in = sessions::user(database, &tenant, &session.token)
         .await
         .expect("lookup")
         .expect("valid session");
     assert_eq!(signed_in.user_id, user);
     assert_eq!(signed_in.tenant_id, tenant);
-    sessions::end(&test.database, &session.token)
+    // Another organisation neither finds the session nor ends it.
+    assert!(
+        sessions::user(database, &other, &session.token)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    sessions::end(database, &other, &session.token)
+        .await
+        .expect("sign out elsewhere");
+    assert!(
+        sessions::user(database, &tenant, &session.token)
+            .await
+            .expect("lookup")
+            .is_some()
+    );
+    sessions::end(database, &tenant, &session.token)
         .await
         .expect("sign out");
     assert!(
-        sessions::user(&test.database, &session.token)
+        sessions::user(database, &tenant, &session.token)
             .await
             .expect("lookup")
             .is_none()
@@ -1255,14 +1291,9 @@ async fn the_first_operator_is_created_once_even_when_two_arrive_together() {
 
 #[tokio::test]
 async fn an_operators_session_and_a_users_session_are_never_taken_for_each_other() {
-    let (test, _tenant, _user) = set_up().await;
+    // set_up created the first operator, operator@example.com, before onboarding the organisation.
+    let (test, tenant, _user) = set_up().await;
     let database = &test.database;
-    let created = operators::create_first(
-        database,
-        &operator("Robin Hale", "operator@example.com", PASSWORD),
-    )
-    .await
-    .expect("operator");
 
     assert!(
         operators::sign_in(database, "operator@example.com", "not the password at all")
@@ -1278,8 +1309,8 @@ async fn an_operators_session_and_a_users_session_are_never_taken_for_each_other
         .await
         .expect("session")
         .expect("an operator");
-    assert_eq!(signed_in.operator_id, created);
     assert_eq!(signed_in.email, "operator@example.com");
+    assert_eq!(signed_in.name, "Robin Hale");
 
     // An administrator's address and password do not make an operator, and neither token is taken
     // for the other kind.
@@ -1289,12 +1320,12 @@ async fn an_operators_session_and_a_users_session_are_never_taken_for_each_other
             .expect("sign in")
             .is_none()
     );
-    let user_session = sessions::sign_in(database, "admin@example.com", PASSWORD)
+    let user_session = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
         .await
         .expect("sign in")
         .expect("signed in");
     assert!(
-        sessions::user(database, &operator_session.token)
+        sessions::user(database, &tenant, &operator_session.token)
             .await
             .expect("lookup")
             .is_none()
@@ -1337,9 +1368,10 @@ async fn a_hostname_is_stored_in_one_form_and_serves_one_organisation() {
             .expect("lookup"),
         Some(tenant.clone())
     );
+    // Beside the hostname set_up gave the organisation, in order.
     assert_eq!(
         hostnames::list(database, &tenant).await.expect("list"),
-        vec![office.clone()]
+        vec![office.clone(), Hostname::parse("office.test").unwrap()]
     );
     assert_eq!(
         hostnames::tenant_for(database, &Hostname::parse("elsewhere.test").unwrap())
@@ -1385,12 +1417,76 @@ async fn a_hostname_is_stored_in_one_form_and_serves_one_organisation() {
             .expect("lookup"),
         Some(other.clone())
     );
-    assert!(
-        hostnames::list(database, &tenant)
-            .await
-            .expect("list")
-            .is_empty()
+    assert_eq!(
+        hostnames::list(database, &tenant).await.expect("list"),
+        vec![Hostname::parse("office.test").unwrap()]
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_lists_every_organisation_with_its_hostnames_administrator_and_open_invite() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let other = tenants::create(database, &amsterdam("Another Office"))
+        .await
+        .expect("second organisation");
+    hostnames::add(
+        database,
+        &other,
+        &Hostname::parse("another.test").unwrap(),
+        &Hostname::parse("pbx.test").unwrap(),
+    )
+    .await
+    .expect("hostname");
+    let session = operators::sign_in(database, "operator@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    let issuer = operators::session_operator(database, &session.token)
+        .await
+        .expect("session")
+        .expect("an operator")
+        .operator_id;
+    invites::issue(database, &other, "another@example.com", &issuer)
+        .await
+        .expect("invite");
+
+    // In order of name.
+    let listed = tenants::list(database).await.expect("list");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, other);
+    assert_eq!(listed[0].organisation, amsterdam("Another Office"));
+    assert_eq!(
+        listed[0].hostnames,
+        vec![Hostname::parse("another.test").unwrap()]
+    );
+    assert!(!listed[0].has_administrator);
+    let open = listed[0].open_invite.as_ref().expect("an open invite");
+    assert_eq!(open.email, "another@example.com");
+    assert!(open.expires_at > jiff::Timestamp::now());
+    // set_up's organisation accepted its invite, so none is open.
+    assert_eq!(listed[1].id, tenant);
+    assert_eq!(
+        listed[1].hostnames,
+        vec![Hostname::parse("office.test").unwrap()]
+    );
+    assert!(listed[1].has_administrator);
+    assert_eq!(listed[1].open_invite, None);
+
+    assert_eq!(
+        tenants::get(database, &other).await.expect("get"),
+        listed[0]
+    );
+    for unknown in ["0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "not-an-id"] {
+        assert!(
+            matches!(
+                tenants::get(database, &TenantId::new(unknown)).await,
+                Err(Error::NotFound(_))
+            ),
+            "{unknown}"
+        );
+    }
     test.finish().await.expect("cleanup");
 }
 
@@ -1485,12 +1581,12 @@ async fn an_invite_is_accepted_once_before_it_expires_and_only_for_its_organisat
         .expect("organisation");
     assert_eq!(set_up_as.name, "Example Office B.V.");
     assert_eq!(set_up_as.time_zone.as_str(), "Europe/London");
-    let session = sessions::sign_in(database, "admin@example.com", PASSWORD)
+    let session = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD)
         .await
         .expect("sign in")
         .expect("signed in");
     assert_eq!(
-        sessions::user(database, &session.token)
+        sessions::user(database, &tenant, &session.token)
             .await
             .expect("lookup")
             .expect("user")
