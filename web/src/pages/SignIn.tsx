@@ -1,10 +1,20 @@
+// Signing in, at the operator address or on an organisation's hostname: the same form, a different
+// account behind it.
+
 import { type FormEvent, useState } from "react";
-import { ApiError, api } from "../api/client";
-import type { Me } from "../api/types";
+import { ApiError } from "../api/client";
 import { Field } from "../components/Fields";
 import { Icon, Logo } from "../components/Icon";
 
-export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
+export function SignIn({
+  title,
+  note,
+  signIn,
+}: {
+  title: string;
+  note: string;
+  signIn: (email: string, password: string) => Promise<void>;
+}) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -15,10 +25,9 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
     setBusy(true);
     setError(null);
     try {
-      onSignedIn(await api.signIn(email, password));
+      await signIn(email, password);
     } catch (failure) {
       setError(failure instanceof ApiError ? failure.message : String(failure));
-    } finally {
       setBusy(false);
     }
   };
@@ -33,9 +42,9 @@ export function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
           </div>
         </div>
         <div>
-          <h1 style={{ fontSize: 20 }}>Sign in</h1>
+          <h1 style={{ fontSize: 20 }}>{title}</h1>
           <p className="muted" style={{ margin: "4px 0 0" }}>
-            With the administrator account made during setup.
+            {note}
           </p>
         </div>
         <Field label="E-mail address">

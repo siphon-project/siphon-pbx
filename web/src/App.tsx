@@ -1,13 +1,18 @@
-// Start-up and the shell: setup until it is done, then sign-in, then the app.
+// Start-up and the shells. What a host shows depends on the site siphon-pbx says it is: the operator
+// address (creating the first operator, then sign-in, then the console), an organisation's hostname
+// (its invite, then sign-in, then the app), or neither.
 
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { ApiError, api, whenUnauthorized } from "./api/client";
-import type { Me } from "./api/types";
+import type { Me, Operator } from "./api/types";
+import { startFor } from "./boot";
 import { Icon, type IconName, Logo } from "./components/Icon";
 import { LiveStatus } from "./components/LiveStatus";
 import { Toasts } from "./components/Toasts";
 import { clearDirectory, useDirectory } from "./directory";
 import { FlowEditor } from "./editor/FlowEditor";
+import { Console } from "./operator/Console";
+import { OperatorSetup } from "./operator/OperatorSetup";
 import { Calls } from "./pages/Calls";
 import { Extensions } from "./pages/Extensions";
 import { Flows } from "./pages/Flows";
@@ -19,14 +24,29 @@ import { Settings } from "./pages/Settings";
 import { SetupWizard } from "./pages/Setup";
 import { SignIn } from "./pages/SignIn";
 import { Toggles } from "./pages/Toggles";
+import { UnknownSite } from "./pages/UnknownSite";
 import { Link, match, navigate, useLocation } from "./router";
 
 type Boot =
   | { state: "loading" }
-  | { state: "setup" }
+  | { state: "unreachable"; message: string }
+  | { state: "unknown-site" }
+  | { state: "operator-setup"; code: string }
+  | { state: "operator-signed-out" }
+  | { state: "operator"; operator: Operator }
+  | { state: "invite"; token: string }
   | { state: "signed-out" }
-  | { state: "signed-in"; me: Me; release: string }
-  | { state: "unreachable"; message: string };
+  | { state: "signed-in"; me: Me };
+
+/** Who a session probe finds signed in, or null when there is no valid session. */
+async function signedInAs<T>(load: () => Promise<T>): Promise<T | null> {
+  try {
+    return await load();
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) return null;
+    throw error;
+  }
+}
 
 export function App() {
   const [boot, setBoot] = useState<Boot>({ state: "loading" });
@@ -35,17 +55,31 @@ export function App() {
   const start = useCallback(async () => {
     try {
       const status = await api.status();
-      setRelease(status.release);
-      if (status.setup_required) {
-        setBoot({ state: "setup" });
-        return;
-      }
-      try {
-        const me = await api.me();
-        setBoot({ state: "signed-in", me, release: status.release });
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 401) setBoot({ state: "signed-out" });
-        else throw error;
+      if (status.site !== "unknown") setRelease(status.release);
+      const begin = startFor(status, new URL(window.location.href));
+      switch (begin.kind) {
+        case "unknown-site":
+          setBoot({ state: "unknown-site" });
+          break;
+        case "operator-setup":
+          // Read once: from here on the code stays out of the address bar and the history.
+          if (begin.code) window.history.replaceState(null, "", "/setup");
+          setBoot({ state: "operator-setup", code: begin.code });
+          break;
+        case "invite":
+          window.history.replaceState(null, "", "/setup");
+          setBoot({ state: "invite", token: begin.token });
+          break;
+        case "operator": {
+          const signedIn = await signedInAs(api.operator.me);
+          setBoot(signedIn ? { state: "operator", operator: signedIn.operator } : { state: "operator-signed-out" });
+          break;
+        }
+        case "organisation": {
+          const me = await signedInAs(api.me);
+          setBoot(me ? { state: "signed-in", me } : { state: "signed-out" });
+          break;
+        }
       }
     } catch (error) {
       setBoot({ state: "unreachable", message: error instanceof Error ? error.message : String(error) });
@@ -55,13 +89,13 @@ export function App() {
   useEffect(() => {
     whenUnauthorized(() => {
       clearDirectory();
-      setBoot({ state: "signed-out" });
+      setBoot((current): Boot => (current.state === "operator" ? { state: "operator-signed-out" } : { state: "signed-out" }));
     });
     void start();
   }, [start]);
 
   const signedIn = (me: Me) => {
-    setBoot({ state: "signed-in", me, release });
+    setBoot({ state: "signed-in", me });
     const { pathname } = window.location;
     if (pathname === "/setup" || pathname === "/sign-in") navigate("/flows", { replace: true });
   };
@@ -87,17 +121,44 @@ export function App() {
         </div>
       );
       break;
-    case "setup":
-      body = <SetupWizard onDone={signedIn} />;
+    case "unknown-site":
+      body = <UnknownSite />;
+      break;
+    case "operator-setup":
+      body = <OperatorSetup code={boot.code} onDone={(operator) => setBoot({ state: "operator", operator })} />;
+      break;
+    case "operator-signed-out":
+      body = (
+        <SignIn
+          title="Operator sign-in"
+          note="With the operator account of this siphon-pbx."
+          signIn={async (email, password) => {
+            const { operator } = await api.operator.signIn(email, password);
+            setBoot({ state: "operator", operator });
+          }}
+        />
+      );
+      break;
+    case "operator":
+      body = <Console operator={boot.operator} release={release} onSignedOut={() => setBoot({ state: "operator-signed-out" })} />;
+      break;
+    case "invite":
+      body = <SetupWizard token={boot.token} onDone={signedIn} onSignIn={() => setBoot({ state: "signed-out" })} />;
       break;
     case "signed-out":
-      body = <SignIn onSignedIn={signedIn} />;
+      body = (
+        <SignIn
+          title="Sign in"
+          note="With your account for this organisation."
+          signIn={async (email, password) => signedIn(await api.signIn(email, password))}
+        />
+      );
       break;
     case "signed-in":
       body = (
         <Shell
           me={boot.me}
-          release={boot.release}
+          release={release}
           onSignedOut={() => {
             clearDirectory();
             setBoot({ state: "signed-out" });

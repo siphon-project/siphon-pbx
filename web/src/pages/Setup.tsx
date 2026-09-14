@@ -1,30 +1,54 @@
-// First start: organisation, administrator, extensions, review. The one-time code comes from the
-// link siphon-pbx prints in its log.
+// Setting an organisation up from its invite: organisation, administrator, extensions, review. The
+// invite link carries a token that works once, on this organisation's own hostname; the
+// administrator's e-mail address is the one the invite was issued for.
 
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { ApiError, api } from "../api/client";
-import type { Me } from "../api/types";
+import type { InviteDetails, Me } from "../api/types";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon, Logo } from "../components/Icon";
-import { useLocation } from "../router";
-import { timeZones } from "../timezones";
+import { day } from "../format";
+import { browserZone, timeZones } from "../timezones";
 
 const STEPS = ["Organisation", "Administrator", "Extensions", "Review"] as const;
 
-function browserZone(): string {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-}
+type Invite = { state: "loading" } | { state: "unusable"; message: string } | { state: "open"; details: InviteDetails };
 
-export function SetupWizard({ onDone }: { onDone: (me: Me) => void }) {
-  const { query } = useLocation();
+export function SetupWizard({ token, onDone, onSignIn }: { token: string; onDone: (me: Me) => void; onSignIn: () => void }) {
+  const [invite, setInvite] = useState<Invite>({ state: "loading" });
   const [step, setStep] = useState(0);
-  const [code, setCode] = useState(query.get("code") ?? "");
   const [organisation, setOrganisation] = useState({ name: "", time_zone: browserZone() });
-  const [admin, setAdmin] = useState({ name: "", email: "", password: "", repeat: "" });
+  const [admin, setAdmin] = useState({ name: "", password: "", repeat: "" });
   const [createExtensions, setCreateExtensions] = useState(true);
   const [range, setRange] = useState({ first: "201", count: 12, names: "" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api.invite(token).then(
+      (details) => {
+        if (!active) return;
+        setOrganisation(details.organisation);
+        setInvite({ state: "open", details });
+      },
+      (failure) => {
+        if (!active) return;
+        setInvite({
+          state: "unusable",
+          message:
+            failure instanceof ApiError && failure.status === 404
+              ? "It has been used, it has expired, or it is for another address. Ask whoever sent it for a new one, or sign in if the organisation is already set up."
+              : failure instanceof Error
+                ? failure.message
+                : String(failure),
+        });
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [token]);
 
   const names = useMemo(
     () =>
@@ -40,6 +64,32 @@ export function SetupWizard({ onDone }: { onDone: (me: Me) => void }) {
     return Array.from({ length: Math.max(0, Math.min(range.count, 500)) }, (_, index) => String(first + index));
   }, [range.first, range.count]);
 
+  if (invite.state === "loading") return <div className="loading">Loading…</div>;
+  if (invite.state === "unusable") {
+    return (
+      <div className="center">
+        <div className="card auth-card stack">
+          <div className="row" style={{ gap: 11 }}>
+            <Logo />
+            <div className="wordmark">
+              SIPhon <b>PBX</b>
+            </div>
+          </div>
+          <div>
+            <h1 style={{ fontSize: 20 }}>This invite cannot be used</h1>
+            <p className="muted" style={{ margin: "4px 0 0" }}>
+              {invite.message}
+            </p>
+          </div>
+          <button className="btn primary" type="button" onClick={onSignIn}>
+            Go to sign-in
+          </button>
+        </div>
+      </div>
+    );
+  }
+  const { details } = invite;
+
   const problems: string[][] = [
     [
       ...(organisation.name.trim() ? [] : ["Name the organisation."]),
@@ -47,7 +97,6 @@ export function SetupWizard({ onDone }: { onDone: (me: Me) => void }) {
     ],
     [
       ...(admin.name.trim() ? [] : ["Enter your name."]),
-      ...(/^[^@\s]+@[^@\s]+$/.test(admin.email.trim()) ? [] : ["Enter an e-mail address."]),
       ...(admin.password.length >= 12 ? [] : ["The password needs at least 12 characters."]),
       ...(admin.password === admin.repeat ? [] : ["The passwords differ."]),
     ],
@@ -57,7 +106,7 @@ export function SetupWizard({ onDone }: { onDone: (me: Me) => void }) {
           ...(numbers.every((number) => number.length === range.first.length) ? [] : ["The range runs past its number of digits."]),
         ]
       : [],
-    code.trim() ? [] : ["Enter the setup code from the siphon-pbx log."],
+    [],
   ];
   const current = problems[step] ?? [];
 
@@ -66,10 +115,10 @@ export function SetupWizard({ onDone }: { onDone: (me: Me) => void }) {
     setError(null);
     try {
       const me = await api.setup({
-        code: code.trim(),
+        invite: token,
         setup: {
           organisation: { name: organisation.name.trim(), time_zone: organisation.time_zone },
-          administrator: { name: admin.name.trim(), email: admin.email.trim(), password: admin.password },
+          administrator: { name: admin.name.trim(), password: admin.password },
           extensions: createExtensions ? { first: range.first, count: range.count, names } : null,
         },
       });
@@ -107,8 +156,8 @@ export function SetupWizard({ onDone }: { onDone: (me: Me) => void }) {
           <Field label="Your name">
             <input className="input" value={admin.name} onChange={(event) => setAdmin({ ...admin, name: event.target.value })} autoFocus autoComplete="name" />
           </Field>
-          <Field label="E-mail address" hint="You sign in with this.">
-            <input className="input" type="email" value={admin.email} onChange={(event) => setAdmin({ ...admin, email: event.target.value })} autoComplete="username" />
+          <Field label="E-mail address" hint="The address the invite was sent to. You sign in with this.">
+            <input className="input" type="email" value={details.email} autoComplete="username" readOnly disabled />
           </Field>
           <div className="grid-2">
             <Field label="Password" hint="At least 12 characters.">
@@ -183,23 +232,18 @@ export function SetupWizard({ onDone }: { onDone: (me: Me) => void }) {
       break;
     default:
       body = (
-        <div className="stack">
-          <dl className="review">
-            <dt>Organisation</dt>
-            <dd>
-              {organisation.name} <span className="faint">· {organisation.time_zone}</span>
-            </dd>
-            <dt>Administrator</dt>
-            <dd>
-              {admin.name} <span className="faint">· {admin.email}</span>
-            </dd>
-            <dt>Extensions</dt>
-            <dd>{createExtensions && numbers.length ? `${numbers.length}, ${numbers[0]}–${numbers[numbers.length - 1]}` : "none yet"}</dd>
-          </dl>
-          <Field label="Setup code" hint="Printed in the siphon-pbx log with the setup link. It works once.">
-            <input className="input mono" value={code} onChange={(event) => setCode(event.target.value)} spellCheck={false} />
-          </Field>
-        </div>
+        <dl className="review">
+          <dt>Organisation</dt>
+          <dd>
+            {organisation.name} <span className="faint">· {organisation.time_zone}</span>
+          </dd>
+          <dt>Administrator</dt>
+          <dd>
+            {admin.name} <span className="faint">· {details.email}</span>
+          </dd>
+          <dt>Extensions</dt>
+          <dd>{createExtensions && numbers.length ? `${numbers.length}, ${numbers[0]}–${numbers[numbers.length - 1]}` : "none yet"}</dd>
+        </dl>
       );
   }
 
@@ -229,9 +273,11 @@ export function SetupWizard({ onDone }: { onDone: (me: Me) => void }) {
             </li>
           ))}
         </ol>
-        <div className={code ? "notice ok" : "notice warn"} style={{ marginTop: "auto" }}>
+        <div className="notice info" style={{ marginTop: "auto" }}>
           <Icon name="lock" />
-          <span>{code ? "Setup code found in the link." : "Open the setup link from the siphon-pbx log, or enter its code on the last step."}</span>
+          <span>
+            Invited as {details.email}. The invite works once, until {day(details.expires_at)}.
+          </span>
         </div>
       </aside>
       <main className="setup-main">
@@ -264,7 +310,7 @@ export function SetupWizard({ onDone }: { onDone: (me: Me) => void }) {
                 <Icon name="chevron" size={14} />
               </button>
             ) : (
-              <button className="btn primary" type="button" disabled={current.length > 0 || busy || problems.some((list) => list.length > 0)} onClick={() => void finish()}>
+              <button className="btn primary" type="button" disabled={busy || problems.some((list) => list.length > 0)} onClick={() => void finish()}>
                 {busy ? "Setting up…" : "Finish setup"}
               </button>
             )}

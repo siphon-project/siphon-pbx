@@ -68,3 +68,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   setup of the whole system. A session works only on its own organisation's hostnames, an operator's
   only at the operator address, and any other host is served nothing but its status. The API tells
   them apart by the Host header, so a reverse proxy in front of siphon-pbx must pass it on unchanged.
+- The web UI for several organisations. At the operator address it creates the first operator with
+  the setup code, then opens the operator console: every organisation with its state, and for each
+  one its hostnames, its name and time zone, and the invite for its first administrator, whose link
+  is shown once. On an organisation's hostname the invite link opens setup with the address fixed to
+  the invite's, and sign-in works for that organisation only. Any other address says nothing is set
+  up there. The setup code and invite token are taken out of the address bar as soon as they are
+  read.

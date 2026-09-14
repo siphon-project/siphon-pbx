@@ -29,6 +29,13 @@ export function ago(iso: string, now: number = Date.now()): string {
   if (seconds < 45) return "just now";
   if (seconds < 3600) return `${Math.round(seconds / 60)} min ago`;
   if (seconds < 86_400) return `${Math.round(seconds / 3600)} h ago`;
+  return day(iso);
+}
+
+/** A calendar day in the reader's language, such as `16 Sept 2026`. */
+export function day(iso: string): string {
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return iso;
   return new Date(then).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 }
 

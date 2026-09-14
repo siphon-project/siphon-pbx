@@ -2,11 +2,11 @@
 
 import type { Flow } from "../flow/model";
 
-export interface Status {
-  setup_required: boolean;
-  release: string;
-  schema_version: number;
-}
+/** Which site this host is: the operator address, an organisation's hostname, or neither. */
+export type Status =
+  | { site: "operator"; setup_required: boolean; release: string; schema_version: number }
+  | { site: "organisation"; release: string; schema_version: number }
+  | { site: "unknown" };
 
 export interface Organisation {
   name: string;
@@ -22,6 +22,45 @@ export interface User {
 export interface Me {
   user: User;
   organisation: Organisation;
+}
+
+/** An operator: runs this siphon-pbx and the organisations on it, at the operator address. */
+export interface Operator {
+  operator_id: string;
+  name: string;
+  email: string;
+}
+
+export interface OperatorMe {
+  operator: Operator;
+}
+
+/** An invite neither accepted nor expired. Its link was shown once, when it was issued. */
+export interface OpenInvite {
+  email: string;
+  expires_at: string;
+}
+
+/** An organisation as the operator sees it. */
+export interface OrganisationRecord extends Organisation {
+  id: string;
+  hostnames: string[];
+  has_administrator: boolean;
+  open_invite: OpenInvite | null;
+}
+
+/** An invite just issued. The link carries its token and is shown this once. */
+export interface Invitation {
+  email: string;
+  expires_at: string;
+  link: string;
+}
+
+/** What an invite says, read on the organisation's hostname before it is accepted. */
+export interface InviteDetails {
+  email: string;
+  organisation: Organisation;
+  expires_at: string;
 }
 
 export interface Instance {

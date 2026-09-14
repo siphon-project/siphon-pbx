@@ -3,6 +3,11 @@
 
 const FALLBACK = ["UTC", "Europe/Amsterdam", "Europe/London", "America/New_York", "America/Los_Angeles", "Asia/Tokyo"];
 
+/** The zone the browser is in, as the starting choice for a new organisation. */
+export function browserZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+}
+
 export function timeZones(current?: string): string[] {
   const supported = (Intl as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf;
   const zones = supported ? supported("timeZone") : FALLBACK;

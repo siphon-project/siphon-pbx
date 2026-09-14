@@ -8,11 +8,15 @@ import type {
   FlowRecord,
   FlowSummary,
   FlowVersion,
+  Invitation,
+  InviteDetails,
   Mailbox,
   MailboxSettings,
   MakeLiveOutcome,
   Me,
+  OperatorMe,
   Organisation,
+  OrganisationRecord,
   OverrideReset,
   Prompt,
   PublishOutcome,
@@ -88,7 +92,8 @@ async function request<T>(method: string, path: string, options: RequestOptions 
     return parsed as T;
   }
   const detail = (parsed as { error?: { code?: string; message?: string } } | null)?.error;
-  if (response.status === 401 && path !== "/session") onUnauthorized?.();
+  // Signing in and asking whether anyone is signed in answer 401 as a normal outcome.
+  if (response.status === 401 && path !== "/session" && path !== "/operator/session") onUnauthorized?.();
   throw new ApiError(
     response.status,
     detail?.code ?? "http",
@@ -103,17 +108,20 @@ const put = <T>(path: string, body?: unknown) => request<T>("PUT", path, { body 
 const remove = (path: string) => request<null>("DELETE", path);
 const segment = encodeURIComponent;
 
+/** Setting an organisation up with its invite; the administrator's address is the invite's. */
 export interface SetupRequest {
-  code: string;
+  invite: string;
   setup: {
     organisation: Organisation;
-    administrator: { name: string; email: string; password: string };
+    administrator: { name: string; password: string };
     extensions: { first: string; count: number; names: string[] } | null;
   };
 }
 
 export const api = {
   status: () => get<Status>("/status"),
+  /** The token travels in a body, not the URL, so it stays out of access logs. */
+  invite: (invite: string) => post<InviteDetails>("/setup/invite", { invite }),
   setup: (body: SetupRequest) => post<Me>("/setup", body),
   me: () => get<Me>("/session"),
   signIn: (email: string, password: string) => post<Me>("/session", { email, password }),
@@ -123,6 +131,27 @@ export const api = {
     update: (organisation: Organisation) => put<Organisation>("/organisation", organisation),
   },
   system: () => get<SystemInfo>("/system"),
+
+  /** The operator address only. */
+  operator: {
+    setup: (code: string, operator: { name: string; email: string; password: string }) =>
+      post<OperatorMe>("/operator/setup", { code, operator }),
+    me: () => get<OperatorMe>("/operator/session"),
+    signIn: (email: string, password: string) => post<OperatorMe>("/operator/session", { email, password }),
+    signOut: () => remove("/operator/session"),
+    organisations: {
+      list: () => get<OrganisationRecord[]>("/operator/organisations"),
+      get: (id: string) => get<OrganisationRecord>(`/operator/organisations/${segment(id)}`),
+      create: (organisation: Organisation) => post<OrganisationRecord>("/operator/organisations", organisation),
+      update: (id: string, organisation: Organisation) =>
+        put<OrganisationRecord>(`/operator/organisations/${segment(id)}`, organisation),
+      addHostname: (id: string, hostname: string) =>
+        post<OrganisationRecord>(`/operator/organisations/${segment(id)}/hostnames`, { hostname }),
+      removeHostname: (id: string, hostname: string) =>
+        remove(`/operator/organisations/${segment(id)}/hostnames/${segment(hostname)}`),
+      invite: (id: string, email: string) => post<Invitation>(`/operator/organisations/${segment(id)}/invite`, { email }),
+    },
+  },
 
   extensions: {
     list: () => get<Extension[]>("/extensions"),
