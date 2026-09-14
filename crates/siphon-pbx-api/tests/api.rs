@@ -24,6 +24,8 @@ const CODE: &str = "0123456789abcdef";
 const PASSWORD: &str = "correct horse battery staple";
 /// The operator address of the servers in these tests.
 const OPERATOR_URL: &str = "http://pbx.test";
+/// How many simulations the servers in these tests run at once.
+const SIMULATIONS: u32 = 2;
 
 /// One browser: the host it sends requests to and the cookie it holds there. Browsers made with `at`
 /// talk to the same server.
@@ -59,6 +61,9 @@ impl App {
             release: "test",
             metrics: Arc::new(Metrics::default()),
             live_calls: Arc::new(siphon_pbx_core::live_calls::LiveCalls::default()),
+            simulations: Arc::new(tokio::sync::Semaphore::new(
+                usize::try_from(SIMULATIONS).unwrap(),
+            )),
         };
         Self {
             router: router(state.clone()),
@@ -825,7 +830,9 @@ async fn a_token_reads_its_organisations_flows_through_the_mcp_tools() {
             "get_flow",
             "get_flow_version",
             "get_flow_schema",
-            "list_directory"
+            "list_directory",
+            "validate_flow",
+            "simulate_flow"
         ]
     );
     for tool in tools {
@@ -986,7 +993,7 @@ async fn a_token_reads_its_organisations_flows_through_the_mcp_tools() {
             .as_array()
             .expect("tools")
             .len(),
-        5,
+        7,
         "{}",
         listed.body
     );
@@ -1004,6 +1011,185 @@ async fn a_token_reads_its_organisations_flows_through_the_mcp_tools() {
         "Main line"
     );
     assert!(called.body["result"].get("resultType").is_none());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_token_validates_and_simulates_a_flow_through_the_mcp_tools() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let upload = office
+        .builder("POST", "/api/v1/prompts?name=Main%20menu")
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .body(Body::from(wav()))
+        .unwrap();
+    let prompt = office.send(upload).await;
+    assert_eq!(prompt.status, StatusCode::CREATED, "{}", prompt.body);
+    let prompt_id = prompt.body["id"].as_str().expect("id").to_owned();
+    let schedule = office
+        .json(
+            "POST",
+            "/api/v1/schedules",
+            json!({ "name": "Office hours", "time_zone": "Europe/Amsterdam",
+                    "weekly": [ { "days": ["mon","tue","wed","thu","fri"], "start": "08:30", "end": "17:30" } ] }),
+        )
+        .await;
+    assert_eq!(schedule.status, StatusCode::CREATED, "{}", schedule.body);
+    let schedule_id = schedule.body["id"].as_str().expect("id").to_owned();
+    // The flow the simulate endpoint test builds, ringing `extension` at reception.
+    let flow = |extension: &str| {
+        json!({
+            "name": "Main line",
+            "nodes": [
+                { "id": "inbound", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": ["+15550100"] } },
+                { "id": "hours", "position": { "x": 200, "y": 0 }, "block": { "type": "time_schedule", "schedule": schedule_id } },
+                { "id": "menu", "position": { "x": 400, "y": 0 }, "block": { "type": "ivr_menu", "prompt": prompt_id, "attempts": 2,
+                    "response_timeout_ms": 5000, "digit_timeout_ms": 3000, "options": [ { "port": "sales", "digits": "1" } ] } },
+                { "id": "reception", "position": { "x": 600, "y": 0 }, "block": { "type": "ring_extension", "extension": extension, "timeout_secs": 20 } },
+                { "id": "bye", "position": { "x": 800, "y": 0 }, "block": { "type": "hang_up" } }
+            ],
+            "edges": [
+                { "from": "inbound", "port": "next", "to": "hours" },
+                { "from": "hours", "port": "inside", "to": "menu" },
+                { "from": "hours", "port": "outside", "to": "bye" },
+                { "from": "hours", "port": "holiday", "to": "bye" },
+                { "from": "menu", "port": "sales", "to": "reception" },
+                { "from": "menu", "port": "no_input", "to": "bye" },
+                { "from": "menu", "port": "invalid", "to": "bye" },
+                { "from": "reception", "port": "no_answer", "to": "bye" },
+                { "from": "reception", "port": "busy", "to": "bye" },
+                { "from": "reception", "port": "unavailable", "to": "bye" }
+            ]
+        })
+    };
+    let (token, _) = mcp_token(&mut office, "Assistant").await;
+    let bearer = format!("Bearer {token}");
+    let call = |office: &App, id: i64, name: &str, arguments: Value| {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments, "_meta": modern_meta() }
+        });
+        mcp_request(
+            office,
+            &[
+                ("authorization", bearer.as_str()),
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "tools/call"),
+                ("mcp-name", name),
+            ],
+            &body.to_string(),
+        )
+    };
+
+    // What the validator finds is the answer, not an error.
+    let request = call(&office, 1, "validate_flow", json!({ "flow": flow("203") }));
+    let valid = office.send(request).await;
+    assert_eq!(valid.status, StatusCode::OK, "{}", valid.body);
+    assert_eq!(valid.body["result"]["isError"], false, "{}", valid.body);
+    assert_eq!(
+        valid.body["result"]["structuredContent"],
+        json!({ "issues": [] })
+    );
+    let request = call(&office, 2, "validate_flow", json!({ "flow": flow("999") }));
+    let unknown_extension = office.send(request).await;
+    assert_eq!(
+        unknown_extension.body["result"]["isError"], false,
+        "{}",
+        unknown_extension.body
+    );
+    assert!(
+        !unknown_extension.body["result"]["structuredContent"]["issues"]
+            .as_array()
+            .expect("issues")
+            .is_empty()
+    );
+    let request = call(
+        &office,
+        3,
+        "validate_flow",
+        json!({ "flow": { "name": 5 } }),
+    );
+    let not_a_flow = office.send(request).await;
+    assert_eq!(
+        not_a_flow.body["result"]["isError"], true,
+        "{}",
+        not_a_flow.body
+    );
+
+    // A simulation over MCP answers exactly what the simulate endpoint answers for the same scenario.
+    let scenario = json!({
+        "flow": flow("203"),
+        "local_time": "2026-09-16T10:00:00",
+        "caller_number": "+15550142",
+        "keys": [ { "at_ms": 800, "key": "1" } ],
+        "phones": { "203": { "state": "available", "answer_after_ms": 4000 } }
+    });
+    let over_the_api = office
+        .json("POST", "/api/v1/simulate", scenario.clone())
+        .await;
+    assert_eq!(over_the_api.status, StatusCode::OK, "{}", over_the_api.body);
+    let request = call(&office, 4, "simulate_flow", scenario.clone());
+    let simulated = office.send(request).await;
+    assert_eq!(
+        simulated.body["result"]["isError"], false,
+        "{}",
+        simulated.body
+    );
+    assert_eq!(
+        simulated.body["result"]["structuredContent"],
+        over_the_api.body
+    );
+    assert_eq!(
+        simulated.body["result"]["structuredContent"]["path"],
+        json!(["inbound", "hours", "menu", "reception"])
+    );
+
+    // A scenario the caller can put right is a tool error.
+    let mut no_caller = scenario.clone();
+    no_caller.as_object_mut().unwrap().remove("caller_number");
+    let mut too_many_keys = scenario.clone();
+    too_many_keys["keys"] = json!(vec![json!({ "at_ms": 800, "key": "1" }); 201]);
+    for (id, arguments, why) in [
+        (5, no_caller, "no caller number"),
+        (6, too_many_keys, "more keys than a scenario may press"),
+        (7, json!({ "flow": flow("203") }), "no time for the call"),
+    ] {
+        let request = call(&office, id, "simulate_flow", arguments);
+        let refused = office.send(request).await;
+        assert_eq!(
+            refused.body["result"]["isError"], true,
+            "{why}: {}",
+            refused.body
+        );
+    }
+
+    // Simulations share one limit: while every slot is taken, the endpoint and the tool both say so.
+    let taken = office
+        .state
+        .simulations
+        .clone()
+        .try_acquire_many_owned(SIMULATIONS)
+        .expect("free slots");
+    assert_eq!(
+        office
+            .json("POST", "/api/v1/simulate", scenario.clone())
+            .await
+            .status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let request = call(&office, 8, "simulate_flow", scenario.clone());
+    let busy = office.send(request).await;
+    assert_eq!(busy.body["result"]["isError"], true, "{}", busy.body);
+    drop(taken);
+    assert_eq!(
+        office
+            .json("POST", "/api/v1/simulate", scenario)
+            .await
+            .status,
+        StatusCode::OK
+    );
     test.finish().await.expect("cleanup");
 }
 

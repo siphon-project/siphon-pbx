@@ -31,15 +31,25 @@ pub struct FlowWithValidation {
     validation: Validation,
 }
 
-/// `flow` with what the validator says about its draft against the organisation's directory now. The
-/// flow routes and the MCP tools answer with this.
+/// What the validator says about `flow` against the organisation's directory as it is now. The validate
+/// endpoint, the flow routes and the MCP tools all ask through this.
+pub(crate) async fn validation(
+    database: &Database,
+    tenant: &TenantId,
+    flow: &Flow,
+) -> siphon_pbx_core::Result<Validation> {
+    let seen = directory::load(database, tenant).await?;
+    Ok(validate_flow(flow, &seen))
+}
+
+/// `flow` with what the validator says about its draft. The flow routes and the MCP tools answer with
+/// this.
 pub(crate) async fn with_validation(
     database: &Database,
     tenant: &TenantId,
     flow: FlowRecord,
 ) -> siphon_pbx_core::Result<FlowWithValidation> {
-    let seen = directory::load(database, tenant).await?;
-    let validation = validate_flow(&flow.draft, &seen);
+    let validation = validation(database, tenant, &flow.draft).await?;
     Ok(FlowWithValidation { flow, validation })
 }
 
@@ -223,6 +233,7 @@ pub async fn validate(
     CurrentUser(user): CurrentUser,
     ApiJson(body): ApiJson<ValidateBody>,
 ) -> ApiResult<Json<Validation>> {
-    let seen = directory::load(&state.database, &user.tenant_id).await?;
-    Ok(Json(validate_flow(&body.flow, &seen)))
+    Ok(Json(
+        validation(&state.database, &user.tenant_id, &body.flow).await?,
+    ))
 }

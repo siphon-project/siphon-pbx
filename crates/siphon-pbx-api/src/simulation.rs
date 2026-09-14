@@ -4,28 +4,37 @@
 //! time zone (or another), who calls, which number they dialled, what they press and when, and how
 //! each phone behaves. The response is the simulator's result with every instant also given as an
 //! offset from the start of the call, which is what the editor draws.
+//!
+//! The endpoint and the MCP `simulate_flow` tool both run a scenario through [`run`], within the
+//! instance's simulation slots. A simulation is CPU work any signed-in user or token can ask for, so
+//! when every slot is taken the request is refused rather than queued.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use siphon_pbx_core::{directory, flows, organisation};
+use siphon_pbx_core::db::Database;
+use siphon_pbx_core::{TenantId, directory, flows, organisation};
 use siphon_pbx_flow::executor::{Command, Outcome, TraceEntry};
 use siphon_pbx_flow::ids::{ExtensionId, QueueId};
 use siphon_pbx_flow::model::Flow;
 use siphon_pbx_flow::queue::QueueAction;
 use siphon_pbx_flow::schedule::ZoneName;
-use siphon_pbx_flow::sim::{DEFAULT_MAX_CALL_MS, KeyPress, Phone, Scenario, simulate as run};
+use siphon_pbx_flow::sim::{
+    DEFAULT_MAX_CALL_MS, KeyPress, Phone, Scenario, SimulationError, simulate as simulate_call,
+};
 use siphon_pbx_flow::validate::{Validation, validate};
+use tokio::sync::Semaphore;
 
-use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::session::{ApiJson, CurrentUser};
+use crate::{AppState, Metrics};
 
 /// The most key presses a scenario may script.
-const MAX_KEYS: usize = 200;
+pub(crate) const MAX_KEYS: usize = 200;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,46 +92,71 @@ pub struct SimulateResponse {
     validation: Validation,
 }
 
+/// Why a scenario was not simulated.
+#[derive(Debug)]
+pub(crate) enum SimulationFailure {
+    /// Something the caller can put right: the scenario, or the flow it runs.
+    Refused(String),
+    /// Every simulation slot of this instance is in use.
+    Busy,
+    /// The database could not answer.
+    Server(siphon_pbx_core::Error),
+    /// The simulation broke off; the cause is logged where it happened.
+    Internal,
+}
+
 fn offset(start: jiff::Timestamp, at: jiff::Timestamp) -> u64 {
     u64::try_from(at.duration_since(start).as_millis()).unwrap_or(0)
 }
 
-pub async fn simulate(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-    ApiJson(request): ApiJson<SimulateRequest>,
-) -> ApiResult<Json<SimulateResponse>> {
+/// Run `request` for the organisation, within the instance's simulation `slots`.
+pub(crate) async fn run(
+    database: &Database,
+    tenant: &TenantId,
+    slots: &Arc<Semaphore>,
+    metrics: &Metrics,
+    request: SimulateRequest,
+) -> Result<SimulateResponse, SimulationFailure> {
     if request.keys.len() > MAX_KEYS {
-        return Err(ApiError::invalid(format!(
+        return Err(SimulationFailure::Refused(format!(
             "a scenario may press at most {MAX_KEYS} keys"
         )));
     }
     if request.caller_number.trim().is_empty() {
-        return Err(ApiError::invalid("the scenario needs a caller number"));
+        return Err(SimulationFailure::Refused(
+            "the scenario needs a caller number".to_owned(),
+        ));
     }
+    // Held until the simulator returns, even if the caller has gone by then.
+    let slot = Arc::clone(slots)
+        .try_acquire_owned()
+        .map_err(|_| SimulationFailure::Busy)?;
     let time_zone = match request.time_zone {
         Some(zone) => zone,
         None => {
-            organisation::get(&state.database, &user.tenant_id)
-                .await?
+            organisation::get(database, tenant)
+                .await
+                .map_err(SimulationFailure::Server)?
                 .time_zone
         }
     };
-    let start = time_zone
-        .instant(request.local_time)
-        .map_err(|error| ApiError::invalid(format!("the call time is out of range: {error}")))?;
+    let start = time_zone.instant(request.local_time).map_err(|error| {
+        SimulationFailure::Refused(format!("the call time is out of range: {error}"))
+    })?;
     let dialled_number = match request.dialled_number {
         Some(number) => number,
         None => flows::inbound_numbers(&request.flow)
             .into_iter()
             .next()
             .ok_or_else(|| {
-                ApiError::invalid(
-                    "the flow has no inbound number; give the scenario a dialled number",
+                SimulationFailure::Refused(
+                    "the flow has no inbound number; give the scenario a dialled number".to_owned(),
                 )
             })?,
     };
-    let seen = directory::load(&state.database, &user.tenant_id).await?;
+    let seen = directory::load(database, tenant)
+        .await
+        .map_err(SimulationFailure::Server)?;
     let validation = validate(&request.flow, &seen);
     let scenario = Scenario {
         start,
@@ -136,13 +170,27 @@ pub async fn simulate(
         max_call_ms: DEFAULT_MAX_CALL_MS,
     };
     let flow = Arc::new(request.flow);
-    let simulation = tokio::task::spawn_blocking(move || run(flow, &seen, &scenario))
-        .await
-        .map_err(|_| ApiError::invalid("the simulation was interrupted"))?
-        .map_err(|error| ApiError::invalid(error.to_string()))?;
-    state.metrics.simulated();
+    let simulation = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        simulate_call(flow, &seen, &scenario)
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "a simulation was interrupted");
+        SimulationFailure::Internal
+    })?
+    .map_err(|error| match error {
+        SimulationError::Stalled => {
+            tracing::error!(%error, %dialled_number, "a simulation stalled");
+            SimulationFailure::Internal
+        }
+        SimulationError::UnknownPrompt(_) | SimulationError::TimeOutOfRange => {
+            SimulationFailure::Refused(error.to_string())
+        }
+    })?;
+    metrics.simulated();
     let path = simulation.path().into_iter().map(str::to_owned).collect();
-    Ok(Json(SimulateResponse {
+    Ok(SimulateResponse {
         start,
         time_zone,
         dialled_number,
@@ -177,5 +225,35 @@ pub async fn simulate(
             })
             .collect(),
         validation,
-    }))
+    })
+}
+
+pub async fn simulate(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiJson(request): ApiJson<SimulateRequest>,
+) -> ApiResult<Json<SimulateResponse>> {
+    run(
+        &state.database,
+        &user.tenant_id,
+        &state.simulations,
+        &state.metrics,
+        request,
+    )
+    .await
+    .map(Json)
+    .map_err(|failure| match failure {
+        SimulationFailure::Refused(message) => ApiError::invalid(message),
+        SimulationFailure::Busy => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "every simulation slot is in use; try again in a moment",
+        ),
+        SimulationFailure::Server(error) => ApiError::from(error),
+        SimulationFailure::Internal => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "the simulation could not be completed",
+        ),
+    })
 }

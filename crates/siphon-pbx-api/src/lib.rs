@@ -106,6 +106,9 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     /// What the live adapter is doing, for the metrics endpoint and the system page.
     pub live_calls: Arc<siphon_pbx_core::live_calls::LiveCalls>,
+    /// How many simulations may run at once on this instance. The simulate endpoint and the MCP
+    /// `simulate_flow` tool share them.
+    pub simulations: Arc<tokio::sync::Semaphore>,
 }
 
 /// The whole application: API, UI and the middleware around them.

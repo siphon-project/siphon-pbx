@@ -1,9 +1,9 @@
 //! The tools `/mcp` offers: which a token may use, what arguments each takes, and running a call.
-//! Every tool reads through the same functions the API routes use.
+//! Every tool works through the same functions the API routes use.
 //!
 //! A call that goes wrong in a way the caller can put right (a missing argument, a flow that does not
-//! exist) is answered as a tool result with `isError`, so a model reads why and tries again; a tool the
-//! token may not use is as unknown as one that does not exist.
+//! exist, a scenario the simulator cannot run) is answered as a tool result with `isError`, so a model
+//! reads why and tries again; a tool the token may not use is as unknown as one that does not exist.
 
 use axum::http::StatusCode;
 use serde::Serialize;
@@ -19,10 +19,12 @@ use siphon_pbx_core::toggles::{self, Toggle};
 use siphon_pbx_core::{Error, FlowId, TenantId};
 use siphon_pbx_flow::model::Flow;
 use siphon_pbx_flow::schema::FLOW_SCHEMA;
+use siphon_pbx_flow::validate::Validation;
 
 use super::{Failure, INTERNAL_ERROR, INVALID_PARAMS, no_cursor};
 use crate::AppState;
-use crate::routes::flows::{FlowWithValidation, with_validation};
+use crate::routes::flows::{FlowWithValidation, validation, with_validation};
+use crate::simulation::{self, MAX_KEYS, SimulateRequest, SimulateResponse, SimulationFailure};
 
 /// What a tool does, so running one is an exhaustive match rather than a lookup by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,8 @@ enum Kind {
     GetFlowVersion,
     GetFlowSchema,
     ListDirectory,
+    ValidateFlow,
+    SimulateFlow,
 }
 
 /// What an argument must be.
@@ -39,6 +43,8 @@ enum Kind {
 enum Shape {
     Text,
     PositiveInteger,
+    /// A flow document, as `get_flow_schema` describes it.
+    FlowDocument,
 }
 
 /// An argument a tool requires.
@@ -47,6 +53,15 @@ struct Argument {
     name: &'static str,
     shape: Shape,
     description: &'static str,
+}
+
+/// What a tool takes.
+#[derive(Debug)]
+enum Input {
+    /// These arguments, every one of them required.
+    Arguments(&'static [Argument]),
+    /// A call scenario, as the simulate endpoint takes it.
+    Scenario,
 }
 
 /// A tool as `tools/list` describes it.
@@ -58,8 +73,7 @@ struct Tool {
     description: &'static str,
     /// The scope a token needs to see and call it.
     scope: Scope,
-    /// Every argument it takes; all of them are required.
-    arguments: &'static [Argument],
+    input: Input,
 }
 
 const FLOW_ID: Argument = Argument {
@@ -69,14 +83,14 @@ const FLOW_ID: Argument = Argument {
 };
 
 /// Every tool, in the order `tools/list` gives them.
-const TOOLS: [Tool; 5] = [
+const TOOLS: [Tool; 7] = [
     Tool {
         kind: Kind::ListFlows,
         name: "list_flows",
         title: "List flows",
         description: "Every call flow of the organisation: its id and name, the revision of its draft, its live and newest published versions, the numbers its live version answers, and whether the draft has changes not yet published.",
         scope: Scope::FlowsRead,
-        arguments: &[],
+        input: Input::Arguments(&[]),
     },
     Tool {
         kind: Kind::GetFlow,
@@ -84,7 +98,7 @@ const TOOLS: [Tool; 5] = [
         title: "Get a flow",
         description: "One flow with its draft document, and what the validator says about the draft against the organisation's extensions, prompts, voicemail boxes, schedules, toggles and queues as they are now.",
         scope: Scope::FlowsRead,
-        arguments: &[FLOW_ID],
+        input: Input::Arguments(&[FLOW_ID]),
     },
     Tool {
         kind: Kind::GetFlowVersion,
@@ -92,14 +106,14 @@ const TOOLS: [Tool; 5] = [
         title: "Get a published version",
         description: "The document of one published version of a flow. A published version never changes.",
         scope: Scope::FlowsRead,
-        arguments: &[
+        input: Input::Arguments(&[
             FLOW_ID,
             Argument {
                 name: "version",
                 shape: Shape::PositiveInteger,
                 description: "The version number, such as get_flow's live_version or latest_version.",
             },
-        ],
+        ]),
     },
     Tool {
         kind: Kind::GetFlowSchema,
@@ -107,7 +121,7 @@ const TOOLS: [Tool; 5] = [
         title: "Get the flow document schema",
         description: "The JSON Schema of a flow document, with the limits the validator holds a flow to.",
         scope: Scope::FlowsRead,
-        arguments: &[],
+        input: Input::Arguments(&[]),
     },
     Tool {
         kind: Kind::ListDirectory,
@@ -115,7 +129,27 @@ const TOOLS: [Tool; 5] = [
         title: "List what a flow can name",
         description: "The organisation's extensions, prompts, voicemail boxes, schedules, toggles and queues: what a flow's blocks refer to by number or id.",
         scope: Scope::FlowsRead,
-        arguments: &[],
+        input: Input::Arguments(&[]),
+    },
+    Tool {
+        kind: Kind::ValidateFlow,
+        name: "validate_flow",
+        title: "Validate a flow document",
+        description: "What the validator says about a flow document against the organisation's extensions, prompts, voicemail boxes, schedules, toggles and queues as they are now: each issue with its code, severity and the block it concerns. Nothing is saved.",
+        scope: Scope::FlowsRead,
+        input: Input::Arguments(&[Argument {
+            name: "flow",
+            shape: Shape::FlowDocument,
+            description: "The flow document to check, as get_flow_schema describes it.",
+        }]),
+    },
+    Tool {
+        kind: Kind::SimulateFlow,
+        name: "simulate_flow",
+        title: "Simulate a call through a flow",
+        description: "Run a flow document against one scripted call, at a local time, with the keys the caller presses and how each phone behaves, and get the path the call takes, what happened at each step and how it ended. Nothing is saved and no phone rings.",
+        scope: Scope::FlowsRead,
+        input: Input::Scenario,
     },
 ];
 
@@ -140,6 +174,26 @@ enum Content {
         toggles: Vec<Toggle>,
         queues: Vec<QueueRecord>,
     },
+    Validation(Validation),
+    Simulation(SimulateResponse),
+}
+
+/// Why a call ended without content.
+enum Stop {
+    /// For a reason the caller can put right, which the result tells it.
+    Refused(String),
+    /// For a reason on the server's side.
+    Failed(Failure),
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::NotFound(what) => Self::Refused(format!("{what} not found")),
+            Error::Invalid(message) | Error::Conflict(message) => Self::Refused(message),
+            other => Self::Failed(internal(&other)),
+        }
+    }
 }
 
 /// The tools a token with `scopes` may see and call, in order.
@@ -149,13 +203,13 @@ fn allowed(scopes: &[Scope]) -> impl Iterator<Item = &'static Tool> + '_ {
         .filter(move |tool| scopes.contains(&tool.scope))
 }
 
-/// A tool's input schema: an object of exactly its arguments.
-fn input_schema(tool: &Tool) -> Value {
+/// The input schema of a tool that takes `arguments`: an object of exactly those.
+fn arguments_schema(arguments: &[Argument]) -> Value {
     let mut schema = Map::new();
     schema.insert("type".to_owned(), json!("object"));
-    if !tool.arguments.is_empty() {
+    if !arguments.is_empty() {
         let mut properties = Map::new();
-        for argument in tool.arguments {
+        for argument in arguments {
             let property = match argument.shape {
                 Shape::Text => json!({ "type": "string", "description": argument.description }),
                 Shape::PositiveInteger => json!({
@@ -163,19 +217,95 @@ fn input_schema(tool: &Tool) -> Value {
                     "minimum": 1,
                     "description": argument.description
                 }),
+                Shape::FlowDocument => {
+                    json!({ "type": "object", "description": argument.description })
+                }
             };
             properties.insert(argument.name.to_owned(), property);
         }
-        let required: Vec<&str> = tool
-            .arguments
-            .iter()
-            .map(|argument| argument.name)
-            .collect();
+        let required: Vec<&str> = arguments.iter().map(|argument| argument.name).collect();
         schema.insert("properties".to_owned(), Value::Object(properties));
         schema.insert("required".to_owned(), json!(required));
     }
     schema.insert("additionalProperties".to_owned(), json!(false));
     Value::Object(schema)
+}
+
+/// The input schema of `simulate_flow`: the simulate endpoint's request, field for field.
+fn scenario_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "flow": {
+                "type": "object",
+                "description": "The flow document to run, as get_flow_schema describes it."
+            },
+            "local_time": {
+                "type": "string",
+                "description": "When the call arrives, on the wall clock of time_zone, such as 2026-09-16T10:00:00."
+            },
+            "time_zone": {
+                "type": "string",
+                "description": "An IANA time zone, such as Europe/Amsterdam. The organisation's when left out."
+            },
+            "caller_number": { "type": "string", "description": "The number the call comes from." },
+            "caller_name": { "type": "string", "description": "The name the caller sends, if any." },
+            "dialled_number": {
+                "type": "string",
+                "description": "The number dialled. The flow's first inbound number when left out."
+            },
+            "keys": {
+                "type": "array",
+                "maxItems": MAX_KEYS,
+                "description": "The keys the caller presses, each at a time counted from the start of the call.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "at_ms": { "type": "integer", "minimum": 0 },
+                        "key": { "type": "string", "minLength": 1, "maxLength": 1 }
+                    },
+                    "required": ["at_ms", "key"],
+                    "additionalProperties": false
+                }
+            },
+            "phones": {
+                "type": "object",
+                "description": "How each extension behaves when it rings, by extension number. An extension not listed cannot be reached.",
+                "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                        "state": { "enum": ["available", "busy", "unavailable"] },
+                        "answer_after_ms": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "When an available phone picks up. It rings until the flow gives up when left out."
+                        }
+                    },
+                    "required": ["state"],
+                    "additionalProperties": false
+                }
+            },
+            "caller_hangs_up_at_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "When the caller gives up, counted from the start of the call."
+            },
+            "queue_logins": {
+                "type": "object",
+                "description": "Which extensions are logged in to which queue, by queue id. The organisation's logins when left out.",
+                "additionalProperties": { "type": "array", "items": { "type": "string" } }
+            }
+        },
+        "required": ["flow", "local_time", "caller_number"],
+        "additionalProperties": false
+    })
+}
+
+fn input_schema(tool: &Tool) -> Value {
+    match tool.input {
+        Input::Arguments(arguments) => arguments_schema(arguments),
+        Input::Scenario => scenario_schema(),
+    }
 }
 
 fn definition(tool: &Tool) -> Value {
@@ -194,30 +324,33 @@ pub(super) fn list(params: Option<&Value>, scopes: &[Scope]) -> Result<Value, Fa
     Ok(json!({ "tools": tools }))
 }
 
-/// Why `arguments` do not fit the tool's input schema, in words the caller can act on.
+/// Why `arguments` do not fit a tool that takes named arguments, in words the caller can act on. A
+/// scenario is checked when it is read as one.
 fn check_arguments(tool: &Tool, arguments: &Map<String, Value>) -> Result<(), String> {
+    let Input::Arguments(expected) = tool.input else {
+        return Ok(());
+    };
     if let Some(unknown) = arguments.keys().find(|key| {
-        !tool
-            .arguments
+        !expected
             .iter()
             .any(|argument| argument.name == key.as_str())
     }) {
         return Err(format!("{} takes no argument named {unknown}", tool.name));
     }
-    for argument in tool.arguments {
+    for argument in expected {
         let value = arguments
             .get(argument.name)
             .ok_or_else(|| format!("{} needs the argument {}", tool.name, argument.name))?;
-        let fits = match argument.shape {
-            Shape::Text => value.is_string(),
-            Shape::PositiveInteger => value.as_u64().is_some_and(|number| number >= 1),
+        let (fits, what) = match argument.shape {
+            Shape::Text => (value.is_string(), "text"),
+            Shape::PositiveInteger => (
+                value.as_u64().is_some_and(|number| number >= 1),
+                "a whole number from 1",
+            ),
+            Shape::FlowDocument => (value.is_object(), "a flow document"),
         };
         if !fits {
-            let expected = match argument.shape {
-                Shape::Text => "text",
-                Shape::PositiveInteger => "a whole number from 1",
-            };
-            return Err(format!("{} is {expected}", argument.name));
+            return Err(format!("{} is {what}", argument.name));
         }
     }
     Ok(())
@@ -282,37 +415,37 @@ pub(super) async fn call(
     if let Err(message) = check_arguments(tool, &arguments) {
         return Ok(refused(&message));
     }
-    match run(state, tenant, tool.kind, &arguments).await {
+    match run(state, tenant, tool.kind, arguments).await {
         Ok(content) => serde_json::to_value(&content)
             .map(done)
             .map_err(|error| internal(&error)),
-        Err(Error::NotFound(what)) => Ok(refused(&format!("{what} not found"))),
-        Err(Error::Invalid(message) | Error::Conflict(message)) => Ok(refused(&message)),
-        Err(error) => Err(internal(&error)),
+        Err(Stop::Refused(message)) => Ok(refused(&message)),
+        Err(Stop::Failed(failure)) => Err(failure),
     }
+}
+
+fn flow_id(arguments: &Map<String, Value>) -> FlowId {
+    FlowId::new(
+        arguments
+            .get("flow_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )
 }
 
 async fn run(
     state: &AppState,
     tenant: &TenantId,
     kind: Kind,
-    arguments: &Map<String, Value>,
-) -> siphon_pbx_core::Result<Content> {
+    arguments: Map<String, Value>,
+) -> Result<Content, Stop> {
     let database = &state.database;
-    let flow_id = || {
-        FlowId::new(
-            arguments
-                .get("flow_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        )
-    };
     match kind {
         Kind::ListFlows => Ok(Content::Flows {
             flows: flows::list(database, tenant).await?,
         }),
         Kind::GetFlow => {
-            let flow = flows::get(database, tenant, &flow_id()).await?;
+            let flow = flows::get(database, tenant, &flow_id(&arguments)).await?;
             Ok(Content::Flow(
                 with_validation(database, tenant, flow).await?,
             ))
@@ -325,15 +458,12 @@ async fn run(
                 .ok_or(Error::NotFound("flow version"))?;
             Ok(Content::Version {
                 version,
-                flow: flows::version(database, tenant, &flow_id(), version).await?,
+                flow: flows::version(database, tenant, &flow_id(&arguments), version).await?,
             })
         }
         Kind::GetFlowSchema => serde_json::from_str(FLOW_SCHEMA)
             .map(Content::Schema)
-            .map_err(|error| Error::Corrupt {
-                what: "flow schema",
-                reason: error.to_string(),
-            }),
+            .map_err(|error| Stop::Failed(internal(&error))),
         Kind::ListDirectory => Ok(Content::Directory {
             extensions: extensions::list(database, tenant).await?,
             prompts: prompts::list(database, tenant).await?,
@@ -342,12 +472,57 @@ async fn run(
             toggles: toggles::list(database, tenant).await?,
             queues: queues::list(database, tenant).await?,
         }),
+        Kind::ValidateFlow => {
+            let document = arguments.get("flow").cloned().unwrap_or(Value::Null);
+            let flow: Flow = serde_json::from_value(document)
+                .map_err(|error| Stop::Refused(format!("flow is not a flow document: {error}")))?;
+            Ok(Content::Validation(
+                validation(database, tenant, &flow).await?,
+            ))
+        }
+        Kind::SimulateFlow => {
+            let request: SimulateRequest = serde_json::from_value(Value::Object(arguments))
+                .map_err(|error| {
+                    Stop::Refused(format!(
+                        "the scenario is not one the simulator takes: {error}"
+                    ))
+                })?;
+            simulation::run(
+                database,
+                tenant,
+                &state.simulations,
+                &state.metrics,
+                request,
+            )
+            .await
+            .map(Content::Simulation)
+            .map_err(|failure| match failure {
+                SimulationFailure::Refused(message) => Stop::Refused(message),
+                SimulationFailure::Busy => Stop::Refused(
+                    "every simulation slot is in use; try again in a moment".to_owned(),
+                ),
+                SimulationFailure::Server(error) => Stop::from(error),
+                SimulationFailure::Internal => Stop::Failed(Failure::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    INTERNAL_ERROR,
+                    "Internal error",
+                )),
+            })
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool(kind: Kind) -> &'static Tool {
+        TOOLS.iter().find(|tool| tool.kind == kind).expect("listed")
+    }
+
+    fn object(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().expect("an object")
+    }
 
     #[test]
     fn every_tool_follows_the_2026_07_28_tool_name_and_schema_rules() {
@@ -363,21 +538,14 @@ mod tests {
                 tool.name
             );
             assert!(names.insert(tool.name), "{} is listed twice", tool.name);
+            assert_eq!(input_schema(tool)["type"], "object", "{}", tool.name);
         }
         // "Tool": a tool with no parameters takes the recommended schema for an empty object.
-        let schema_tool = TOOLS
-            .iter()
-            .find(|tool| tool.kind == Kind::GetFlowSchema)
-            .expect("listed");
         assert_eq!(
-            input_schema(schema_tool),
+            input_schema(tool(Kind::GetFlowSchema)),
             json!({ "type": "object", "additionalProperties": false })
         );
-        let version_tool = TOOLS
-            .iter()
-            .find(|tool| tool.kind == Kind::GetFlowVersion)
-            .expect("listed");
-        let schema = input_schema(version_tool);
+        let schema = input_schema(tool(Kind::GetFlowVersion));
         assert_eq!(schema["required"], json!(["flow_id", "version"]));
         assert_eq!(schema["properties"]["version"]["minimum"], 1);
     }
@@ -390,15 +558,11 @@ mod tests {
 
     #[test]
     fn arguments_are_held_to_the_input_schema() {
-        let version_tool = TOOLS
-            .iter()
-            .find(|tool| tool.kind == Kind::GetFlowVersion)
-            .expect("listed");
-        let arguments = |value: Value| value.as_object().cloned().expect("an object");
+        let version_tool = tool(Kind::GetFlowVersion);
         assert!(
             check_arguments(
                 version_tool,
-                &arguments(json!({ "flow_id": "f", "version": 2 }))
+                &object(json!({ "flow_id": "f", "version": 2 }))
             )
             .is_ok()
         );
@@ -412,9 +576,62 @@ mod tests {
             json!({ "flow_id": "f", "version": 2, "extra": true }),
         ] {
             assert!(
-                check_arguments(version_tool, &arguments(wrong.clone())).is_err(),
+                check_arguments(version_tool, &object(wrong.clone())).is_err(),
                 "{wrong}"
             );
         }
+        let validate_tool = tool(Kind::ValidateFlow);
+        assert!(check_arguments(validate_tool, &object(json!({ "flow": {} }))).is_ok());
+        assert!(check_arguments(validate_tool, &object(json!({ "flow": 5 }))).is_err());
+    }
+
+    #[test]
+    fn the_scenario_schema_describes_exactly_what_the_simulate_endpoint_reads() {
+        let schema = scenario_schema();
+        let full = json!({
+            "flow": { "name": "Main line", "nodes": [], "edges": [] },
+            "local_time": "2026-09-16T10:00:00",
+            "time_zone": "Europe/Amsterdam",
+            "caller_number": "+15550142",
+            "caller_name": "Test Caller",
+            "dialled_number": "+15550100",
+            "keys": [ { "at_ms": 800, "key": "1" } ],
+            "phones": { "203": { "state": "available", "answer_after_ms": 4000 } },
+            "caller_hangs_up_at_ms": 60000,
+            "queue_logins": { "sales": ["203"] }
+        });
+        // The document uses every property the schema lists, and nothing else.
+        let properties: Vec<&String> = schema["properties"]
+            .as_object()
+            .expect("properties")
+            .keys()
+            .collect();
+        let used: Vec<&String> = full.as_object().expect("an object").keys().collect();
+        assert_eq!(
+            properties.iter().collect::<std::collections::BTreeSet<_>>(),
+            used.iter().collect::<std::collections::BTreeSet<_>>()
+        );
+        assert!(serde_json::from_value::<SimulateRequest>(full.clone()).is_ok());
+        for required in schema["required"].as_array().expect("required") {
+            let mut without = full.clone();
+            without
+                .as_object_mut()
+                .expect("an object")
+                .remove(required.as_str().expect("a name"));
+            assert!(
+                serde_json::from_value::<SimulateRequest>(without).is_err(),
+                "{required} is required"
+            );
+        }
+        // Every property the schema does not require may be left out.
+        let mut minimal = Map::new();
+        for required in schema["required"].as_array().expect("required") {
+            let name = required.as_str().expect("a name");
+            minimal.insert(name.to_owned(), full[name].clone());
+        }
+        assert!(serde_json::from_value::<SimulateRequest>(Value::Object(minimal)).is_ok());
+        let mut extra = full;
+        extra["colour"] = json!("red");
+        assert!(serde_json::from_value::<SimulateRequest>(extra).is_err());
     }
 }

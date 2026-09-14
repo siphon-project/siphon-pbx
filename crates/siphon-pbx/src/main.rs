@@ -283,6 +283,10 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         release: RELEASE,
         metrics: Arc::new(Metrics::default()),
         live_calls,
+        // One simulation per core: a simulation holds its core until the call it scripts has ended.
+        simulations: Arc::new(tokio::sync::Semaphore::new(
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+        )),
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),

@@ -134,5 +134,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   2025-11-25 and 2025-06-18, which begin with `initialize`, without keeping a session for them. For now
   it serves the flow document's JSON Schema and the block catalogue as resources, and a token with `flows:read` can read the organisation's flows through
   tools: `list_flows`, `get_flow` (with what the validator says about its draft), `get_flow_version`,
-  `get_flow_schema` and `list_directory`. A mistake the caller can put right, such as a missing
-  argument or a flow that does not exist, comes back as a tool error it can read.
+  `get_flow_schema`, `list_directory`, `validate_flow` and `simulate_flow`. A mistake the caller can
+  put right, such as a missing argument or a flow that does not exist, comes back as a tool error it
+  can read.
+- Simulations run within a limit on each instance, one per CPU core, shared by the simulate endpoint
+  and the MCP `simulate_flow` tool. When every slot is in use the endpoint answers 503 `busy` and the
+  tool says so, rather than queueing the work. A simulation that stalls, which is a bug, now answers
+  500 instead of 422.
