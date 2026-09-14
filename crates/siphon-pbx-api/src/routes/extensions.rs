@@ -5,6 +5,7 @@ use axum::extract::{Path, State};
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
+use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate};
 use siphon_pbx_core::sip_credentials::{self, CredentialState};
 use siphon_pbx_flow::ids::ExtensionId;
@@ -27,7 +28,8 @@ pub async fn create(
     CurrentUser(user): CurrentUser,
     ApiJson(body): ApiJson<Extension>,
 ) -> ApiResult<(StatusCode, Json<Extension>)> {
-    let created = extensions::create(&state.database, &user.tenant_id, &body).await?;
+    let created =
+        extensions::create(&state.database, Actor::User(&user), &user.tenant_id, &body).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -39,7 +41,14 @@ pub async fn update(
 ) -> ApiResult<Json<Extension>> {
     let number = ExtensionId::from(number);
     Ok(Json(
-        extensions::update(&state.database, &user.tenant_id, &number, &body).await?,
+        extensions::update(
+            &state.database,
+            Actor::User(&user),
+            &user.tenant_id,
+            &number,
+            &body,
+        )
+        .await?,
     ))
 }
 
@@ -48,7 +57,13 @@ pub async fn delete(
     CurrentUser(user): CurrentUser,
     Path(number): Path<String>,
 ) -> ApiResult<StatusCode> {
-    extensions::delete(&state.database, &user.tenant_id, &ExtensionId::from(number)).await?;
+    extensions::delete(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &ExtensionId::from(number),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -70,9 +85,13 @@ pub async fn issue_credential(
     CurrentUser(user): CurrentUser,
     Path(number): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    let issued =
-        sip_credentials::issue(&state.database, &user.tenant_id, &ExtensionId::from(number))
-            .await?;
+    let issued = sip_credentials::issue(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &ExtensionId::from(number),
+    )
+    .await?;
     tracing::info!(organisation = %user.tenant_id, extension = %issued.username, "SIP credential issued");
     Ok((
         StatusCode::CREATED,
@@ -88,7 +107,13 @@ pub async fn revoke_credential(
     Path(number): Path<String>,
 ) -> ApiResult<StatusCode> {
     let number = ExtensionId::from(number);
-    sip_credentials::revoke(&state.database, &user.tenant_id, &number).await?;
+    sip_credentials::revoke(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &number,
+    )
+    .await?;
     tracing::info!(organisation = %user.tenant_id, extension = %number, "SIP credential revoked");
     Ok(StatusCode::NO_CONTENT)
 }

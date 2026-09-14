@@ -11,6 +11,7 @@ use ring::digest;
 use serde::Serialize;
 use siphon_pbx_flow::ids::ExtensionId;
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, is_foreign_key_violation};
 use crate::password::{fill_random, to_hex};
@@ -99,6 +100,7 @@ pub struct CredentialState {
 /// organisation has no SIP domain, since the digests are made for it.
 pub async fn issue(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     number: &ExtensionId,
 ) -> Result<IssuedCredential> {
@@ -144,6 +146,14 @@ pub async fn issue(
                 Error::Database(error)
             }
         })?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "credential.issued",
+        username,
+    )
+    .await?;
     transaction.commit().await?;
     Ok(IssuedCredential {
         username: username.to_owned(),
@@ -153,9 +163,15 @@ pub async fn issue(
 }
 
 /// Take an extension's credential away: its phone can no longer register.
-pub async fn revoke(database: &Database, tenant: &TenantId, number: &ExtensionId) -> Result<()> {
-    let connection = database.get().await?;
-    let revoked = connection
+pub async fn revoke(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<()> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let revoked = transaction
         .execute(
             "DELETE FROM extension_credentials WHERE tenant_id = $1::text::uuid AND number = $2",
             &[&tenant.as_str(), &number.as_str()],
@@ -164,6 +180,15 @@ pub async fn revoke(database: &Database, tenant: &TenantId, number: &ExtensionId
     if revoked == 0 {
         return Err(Error::NotFound("credential"));
     }
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "credential.revoked",
+        number.as_str(),
+    )
+    .await?;
+    transaction.commit().await?;
     Ok(())
 }
 

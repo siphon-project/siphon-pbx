@@ -3,6 +3,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::toggles::{self, Toggle, ToggleSettings};
 use siphon_pbx_flow::ids::ToggleId;
 
@@ -22,7 +23,8 @@ pub async fn create(
     CurrentUser(user): CurrentUser,
     ApiJson(body): ApiJson<ToggleSettings>,
 ) -> ApiResult<(StatusCode, Json<Toggle>)> {
-    let created = toggles::create(&state.database, &user.tenant_id, &body).await?;
+    let created =
+        toggles::create(&state.database, Actor::User(&user), &user.tenant_id, &body).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -33,7 +35,14 @@ pub async fn update(
     ApiJson(body): ApiJson<ToggleSettings>,
 ) -> ApiResult<Json<Toggle>> {
     Ok(Json(
-        toggles::update(&state.database, &user.tenant_id, &ToggleId::from(id), &body).await?,
+        toggles::update(
+            &state.database,
+            Actor::User(&user),
+            &user.tenant_id,
+            &ToggleId::from(id),
+            &body,
+        )
+        .await?,
     ))
 }
 
@@ -42,6 +51,12 @@ pub async fn delete(
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    toggles::delete(&state.database, &user.tenant_id, &ToggleId::from(id)).await?;
+    toggles::delete(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &ToggleId::from(id),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

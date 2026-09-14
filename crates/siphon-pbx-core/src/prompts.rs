@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::PromptId;
 use siphon_pbx_flow::model::Reference;
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, is_foreign_key_violation};
 use crate::references::ensure_unused;
@@ -84,6 +85,7 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Prompt>>
 /// Add a prompt from an uploaded WAV file.
 pub async fn create(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     name: &str,
     audio: &[u8],
@@ -102,8 +104,9 @@ pub async fn create(
         .map_err(|_| Error::Invalid("the sample rate is out of range".to_owned()))?;
     let channels = i16::try_from(info.channels)
         .map_err(|_| Error::Invalid("the channel count is out of range".to_owned()))?;
-    let connection = database.get().await?;
-    let row = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
         .query_one(
             &format!(
                 "INSERT INTO prompts (tenant_id, name, duration_ms, sample_rate, channels, audio)
@@ -122,7 +125,17 @@ pub async fn create(
         .map_err(conflict_on_duplicate(|| {
             format!("a prompt named \u{201c}{name}\u{201d} already exists")
         }))?;
-    from_row(&row)
+    let prompt = from_row(&row)?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "prompt.created",
+        &prompt.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(prompt)
 }
 
 /// A prompt's WAV file.
@@ -142,14 +155,16 @@ pub async fn audio(database: &Database, tenant: &TenantId, id: &PromptId) -> Res
 /// Rename a prompt.
 pub async fn update(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     id: &PromptId,
     update: &PromptUpdate,
 ) -> Result<Prompt> {
     check_id(id)?;
     let name = clean_name("prompt", &update.name)?;
-    let connection = database.get().await?;
-    let row = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
         .query_opt(
             &format!(
                 "UPDATE prompts SET name = $3 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
@@ -162,18 +177,34 @@ pub async fn update(
             format!("a prompt named \u{201c}{name}\u{201d} already exists")
         }))?
         .ok_or(Error::NotFound("prompt"))?;
-    from_row(&row)
+    let prompt = from_row(&row)?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "prompt.updated",
+        &prompt.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(prompt)
 }
 
 /// Delete a prompt nothing uses.
-pub async fn delete(database: &Database, tenant: &TenantId, id: &PromptId) -> Result<()> {
+pub async fn delete(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &PromptId,
+) -> Result<()> {
     check_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     ensure_unused(&transaction, tenant, Reference::Prompt(id), "prompt").await?;
-    let deleted = transaction
-        .execute(
-            "DELETE FROM prompts WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+    let name: String = transaction
+        .query_opt(
+            "DELETE FROM prompts WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             RETURNING name",
             &[&tenant.as_str(), &id.as_str()],
         )
         .await
@@ -184,10 +215,10 @@ pub async fn delete(database: &Database, tenant: &TenantId, id: &PromptId) -> Re
             } else {
                 Error::Database(error)
             }
-        })?;
-    if deleted == 0 {
-        return Err(Error::NotFound("prompt"));
-    }
+        })?
+        .ok_or(Error::NotFound("prompt"))?
+        .get(0);
+    audit::record(&transaction, Some(tenant), by, "prompt.deleted", &name).await?;
     transaction.commit().await?;
     Ok(())
 }

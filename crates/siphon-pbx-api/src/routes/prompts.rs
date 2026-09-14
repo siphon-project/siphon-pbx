@@ -6,6 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use serde::Deserialize;
+use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::prompts::{self, Prompt, PromptUpdate};
 use siphon_pbx_flow::ids::PromptId;
 
@@ -57,7 +58,14 @@ pub async fn create(
             "upload the prompt as audio/wav",
         ));
     }
-    let created = prompts::create(&state.database, &user.tenant_id, &upload.name, &body).await?;
+    let created = prompts::create(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &upload.name,
+        &body,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -87,7 +95,14 @@ pub async fn update(
     ApiJson(body): ApiJson<PromptUpdate>,
 ) -> ApiResult<Json<Prompt>> {
     Ok(Json(
-        prompts::update(&state.database, &user.tenant_id, &PromptId::from(id), &body).await?,
+        prompts::update(
+            &state.database,
+            Actor::User(&user),
+            &user.tenant_id,
+            &PromptId::from(id),
+            &body,
+        )
+        .await?,
     ))
 }
 
@@ -96,6 +111,12 @@ pub async fn delete(
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    prompts::delete(&state.database, &user.tenant_id, &PromptId::from(id)).await?;
+    prompts::delete(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &PromptId::from(id),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -3,6 +3,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::mailboxes::{self, Mailbox, MailboxSettings};
 use siphon_pbx_flow::ids::MailboxId;
 
@@ -24,7 +25,8 @@ pub async fn create(
     CurrentUser(user): CurrentUser,
     ApiJson(body): ApiJson<MailboxSettings>,
 ) -> ApiResult<(StatusCode, Json<Mailbox>)> {
-    let created = mailboxes::create(&state.database, &user.tenant_id, &body).await?;
+    let created =
+        mailboxes::create(&state.database, Actor::User(&user), &user.tenant_id, &body).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -37,6 +39,7 @@ pub async fn update(
     Ok(Json(
         mailboxes::update(
             &state.database,
+            Actor::User(&user),
             &user.tenant_id,
             &MailboxId::from(id),
             &body,
@@ -50,6 +53,12 @@ pub async fn delete(
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    mailboxes::delete(&state.database, &user.tenant_id, &MailboxId::from(id)).await?;
+    mailboxes::delete(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &MailboxId::from(id),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

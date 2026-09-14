@@ -9,6 +9,7 @@ use siphon_pbx_flow::model::Reference;
 use siphon_pbx_flow::queue::QueueSettings;
 use tokio_postgres::GenericClient;
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, parse_stored, to_stored};
 use crate::references::ensure_unused;
@@ -165,13 +166,15 @@ pub async fn get(database: &Database, tenant: &TenantId, id: &QueueId) -> Result
 /// Create a queue.
 pub async fn create(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     settings: &QueueSettings,
 ) -> Result<QueueRecord> {
-    let connection = database.get().await?;
-    let settings = checked(&*connection, tenant, settings).await?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let settings = checked(&transaction, tenant, settings).await?;
     let json = to_stored("queue", &settings)?;
-    let row = connection
+    let row = transaction
         .query_one(
             &format!(
                 "INSERT INTO queues (tenant_id, settings) VALUES ($1::text::uuid, $2::text::jsonb)
@@ -186,21 +189,33 @@ pub async fn create(
                 settings.name
             )
         }))?;
-    from_row(&row)
+    let record = from_row(&row)?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "queue.created",
+        &settings.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(record)
 }
 
 /// Replace a queue's settings.
 pub async fn update(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     id: &QueueId,
     settings: &QueueSettings,
 ) -> Result<QueueRecord> {
     check_id(id)?;
-    let connection = database.get().await?;
-    let settings = checked(&*connection, tenant, settings).await?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let settings = checked(&transaction, tenant, settings).await?;
     let json = to_stored("queue", &settings)?;
-    let row = connection
+    let row = transaction
         .query_opt(
             &format!(
                 "UPDATE queues SET settings = $3::text::jsonb, updated_at = now()
@@ -216,24 +231,40 @@ pub async fn update(
             )
         }))?
         .ok_or(Error::NotFound("queue"))?;
-    from_row(&row)
+    let record = from_row(&row)?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "queue.updated",
+        &settings.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(record)
 }
 
 /// Delete a queue no flow uses.
-pub async fn delete(database: &Database, tenant: &TenantId, id: &QueueId) -> Result<()> {
+pub async fn delete(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &QueueId,
+) -> Result<()> {
     check_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     ensure_unused(&transaction, tenant, Reference::Queue(id), "queue").await?;
-    let deleted = transaction
-        .execute(
-            "DELETE FROM queues WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+    let name: String = transaction
+        .query_opt(
+            "DELETE FROM queues WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             RETURNING name",
             &[&tenant.as_str(), &id.as_str()],
         )
-        .await?;
-    if deleted == 0 {
-        return Err(Error::NotFound("queue"));
-    }
+        .await?
+        .ok_or(Error::NotFound("queue"))?
+        .get(0);
+    audit::record(&transaction, Some(tenant), by, "queue.deleted", &name).await?;
     transaction.commit().await?;
     Ok(())
 }

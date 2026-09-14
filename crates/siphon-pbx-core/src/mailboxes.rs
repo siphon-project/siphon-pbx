@@ -6,6 +6,7 @@ use siphon_pbx_flow::ids::{MailboxId, PromptId};
 use siphon_pbx_flow::model::Reference;
 use tokio_postgres::GenericClient;
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::references::ensure_unused;
@@ -117,12 +118,14 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Mailbox>
 /// Create a mailbox.
 pub async fn create(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     settings: &MailboxSettings,
 ) -> Result<Mailbox> {
-    let connection = database.get().await?;
-    let (name, greeting, max) = checked(&*connection, tenant, settings).await?;
-    let row = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let (name, greeting, max) = checked(&transaction, tenant, settings).await?;
+    let row = transaction
         .query_one(
             &format!(
                 "INSERT INTO mailboxes (tenant_id, name, greeting_prompt_id, max_message_secs)
@@ -134,20 +137,24 @@ pub async fn create(
         .map_err(conflict_on_duplicate(|| {
             format!("a mailbox named \u{201c}{name}\u{201d} already exists")
         }))?;
+    audit::record(&transaction, Some(tenant), by, "mailbox.created", &name).await?;
+    transaction.commit().await?;
     Ok(from_row(&row))
 }
 
 /// Change a mailbox.
 pub async fn update(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     id: &MailboxId,
     settings: &MailboxSettings,
 ) -> Result<Mailbox> {
     check_id(id)?;
-    let connection = database.get().await?;
-    let (name, greeting, max) = checked(&*connection, tenant, settings).await?;
-    let row = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let (name, greeting, max) = checked(&transaction, tenant, settings).await?;
+    let row = transaction
         .query_opt(
             &format!(
                 "UPDATE mailboxes SET name = $3, greeting_prompt_id = $4::text::uuid, max_message_secs = $5
@@ -160,24 +167,32 @@ pub async fn update(
             format!("a mailbox named \u{201c}{name}\u{201d} already exists")
         }))?
         .ok_or(Error::NotFound("mailbox"))?;
+    audit::record(&transaction, Some(tenant), by, "mailbox.updated", &name).await?;
+    transaction.commit().await?;
     Ok(from_row(&row))
 }
 
 /// Delete a mailbox no flow uses.
-pub async fn delete(database: &Database, tenant: &TenantId, id: &MailboxId) -> Result<()> {
+pub async fn delete(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &MailboxId,
+) -> Result<()> {
     check_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     ensure_unused(&transaction, tenant, Reference::Mailbox(id), "mailbox").await?;
-    let deleted = transaction
-        .execute(
-            "DELETE FROM mailboxes WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+    let name: String = transaction
+        .query_opt(
+            "DELETE FROM mailboxes WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             RETURNING name",
             &[&tenant.as_str(), &id.as_str()],
         )
-        .await?;
-    if deleted == 0 {
-        return Err(Error::NotFound("mailbox"));
-    }
+        .await?
+        .ok_or(Error::NotFound("mailbox"))?
+        .get(0);
+    audit::record(&transaction, Some(tenant), by, "mailbox.deleted", &name).await?;
     transaction.commit().await?;
     Ok(())
 }

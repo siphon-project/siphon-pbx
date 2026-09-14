@@ -2021,3 +2021,85 @@ async fn who_changed_what_is_in_the_audit_log_of_the_organisation_and_of_the_ope
     );
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn an_organisations_changes_to_its_own_setup_are_logged_under_the_signed_in_user() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "4711", "name": "Front desk" }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    // Refused because the number is taken, so nothing is logged for it.
+    assert_eq!(
+        office
+            .json(
+                "POST",
+                "/api/v1/extensions",
+                json!({ "number": "4711", "name": "Again" }),
+            )
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    let renamed = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/4711",
+            json!({ "name": "Reception" }),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    let toggle = office
+        .json(
+            "POST",
+            "/api/v1/toggles",
+            json!({ "name": "Night service" }),
+        )
+        .await;
+    assert_eq!(toggle.status, StatusCode::CREATED, "{}", toggle.body);
+    let toggle_id = toggle.body["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/toggles/{toggle_id}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office.delete("/api/v1/extensions/4711").await.status,
+        StatusCode::NO_CONTENT
+    );
+
+    let log = office.get("/api/v1/audit?limit=5").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    let seen: Vec<(&str, &str, &str)> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| {
+            (
+                entry["action"].as_str().expect("action"),
+                entry["subject"].as_str().expect("subject"),
+                entry["actor"].as_str().expect("actor"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("extension.deleted", "4711", "Alex Morgan"),
+            ("toggle.deleted", "Night service", "Alex Morgan"),
+            ("toggle.created", "Night service", "Alex Morgan"),
+            ("extension.updated", "4711", "Alex Morgan"),
+            ("extension.created", "4711", "Alex Morgan"),
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}

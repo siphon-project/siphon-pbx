@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::ToggleId;
 use siphon_pbx_flow::model::Reference;
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::references::ensure_unused;
@@ -65,12 +66,14 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Toggle>>
 /// Create a toggle.
 pub async fn create(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     settings: &ToggleSettings,
 ) -> Result<Toggle> {
     let name = clean_name("toggle", &settings.name)?;
-    let connection = database.get().await?;
-    let row = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
         .query_one(
             &format!(
                 "INSERT INTO toggles (tenant_id, name, is_on) VALUES ($1::text::uuid, $2, $3)
@@ -82,20 +85,25 @@ pub async fn create(
         .map_err(conflict_on_duplicate(|| {
             format!("a toggle named \u{201c}{name}\u{201d} already exists")
         }))?;
-    from_row(&row)
+    let toggle = from_row(&row)?;
+    audit::record(&transaction, Some(tenant), by, "toggle.created", &name).await?;
+    transaction.commit().await?;
+    Ok(toggle)
 }
 
 /// Rename a toggle or flip it. `changed_at` moves only when it is flipped.
 pub async fn update(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     id: &ToggleId,
     settings: &ToggleSettings,
 ) -> Result<Toggle> {
     check_id(id)?;
     let name = clean_name("toggle", &settings.name)?;
-    let connection = database.get().await?;
-    let row = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
         .query_opt(
             &format!(
                 "UPDATE toggles SET name = $3, is_on = $4,
@@ -109,24 +117,33 @@ pub async fn update(
             format!("a toggle named \u{201c}{name}\u{201d} already exists")
         }))?
         .ok_or(Error::NotFound("toggle"))?;
-    from_row(&row)
+    let toggle = from_row(&row)?;
+    audit::record(&transaction, Some(tenant), by, "toggle.updated", &name).await?;
+    transaction.commit().await?;
+    Ok(toggle)
 }
 
 /// Delete a toggle no flow uses.
-pub async fn delete(database: &Database, tenant: &TenantId, id: &ToggleId) -> Result<()> {
+pub async fn delete(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &ToggleId,
+) -> Result<()> {
     check_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     ensure_unused(&transaction, tenant, Reference::Toggle(id), "toggle").await?;
-    let deleted = transaction
-        .execute(
-            "DELETE FROM toggles WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+    let name: String = transaction
+        .query_opt(
+            "DELETE FROM toggles WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             RETURNING name",
             &[&tenant.as_str(), &id.as_str()],
         )
-        .await?;
-    if deleted == 0 {
-        return Err(Error::NotFound("toggle"));
-    }
+        .await?
+        .ok_or(Error::NotFound("toggle"))?
+        .get(0);
+    audit::record(&transaction, Some(tenant), by, "toggle.deleted", &name).await?;
     transaction.commit().await?;
     Ok(())
 }

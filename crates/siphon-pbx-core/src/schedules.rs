@@ -9,6 +9,7 @@ use siphon_pbx_flow::schedule::{
     Matched, OverrideReset, Schedule, ScheduleOutcome, ScheduleOverride,
 };
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, parse_stored, to_stored};
 use crate::references::ensure_unused;
@@ -136,13 +137,15 @@ pub async fn get(
 /// Create a schedule.
 pub async fn create(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     schedule: &Schedule,
 ) -> Result<ScheduleRecord> {
     let schedule = cleaned(schedule)?;
     let definition = to_stored("schedule", &schedule)?;
-    let connection = database.get().await?;
-    let row = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
         .query_one(
             &format!(
                 "INSERT INTO schedules (tenant_id, definition) VALUES ($1::text::uuid, $2::text::jsonb)
@@ -152,12 +155,23 @@ pub async fn create(
         )
         .await
         .map_err(|error| conflict_on_duplicate(duplicate(&schedule.name))(error))?;
-    from_row(&row)
+    let record = from_row(&row)?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "schedule.created",
+        &record.schedule.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(record)
 }
 
 /// Replace a schedule's hours and holidays. The override stays.
 pub async fn update(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     id: &ScheduleId,
     schedule: &Schedule,
@@ -165,8 +179,9 @@ pub async fn update(
     check_id(id)?;
     let schedule = cleaned(schedule)?;
     let definition = to_stored("schedule", &schedule)?;
-    let connection = database.get().await?;
-    let row = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
         .query_opt(
             &format!(
                 "UPDATE schedules SET definition = $3::text::jsonb, updated_at = now()
@@ -177,12 +192,23 @@ pub async fn update(
         .await
         .map_err(|error| conflict_on_duplicate(duplicate(&schedule.name))(error))?
         .ok_or(Error::NotFound("schedule"))?;
-    from_row(&row)
+    let record = from_row(&row)?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "schedule.updated",
+        &record.schedule.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(record)
 }
 
 /// Force a schedule's outcome from now on, until it is cleared or the hours next change.
 pub async fn set_override(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     id: &ScheduleId,
     request: OverrideRequest,
@@ -195,8 +221,9 @@ pub async fn set_override(
         reset: request.reset,
     };
     let json = to_stored("schedule override", &state)?;
-    let connection = database.get().await?;
-    let row = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
         .query_opt(
             &format!(
                 "UPDATE schedules SET override_state = $3::text::jsonb, updated_at = now()
@@ -206,18 +233,30 @@ pub async fn set_override(
         )
         .await?
         .ok_or(Error::NotFound("schedule"))?;
-    from_row(&row)
+    let record = from_row(&row)?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "schedule.override_set",
+        &record.schedule.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(record)
 }
 
 /// Clear a schedule's override.
 pub async fn clear_override(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     id: &ScheduleId,
 ) -> Result<ScheduleRecord> {
     check_id(id)?;
-    let connection = database.get().await?;
-    let row = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let row = transaction
         .query_opt(
             &format!(
                 "UPDATE schedules SET override_state = NULL, updated_at = now()
@@ -227,7 +266,17 @@ pub async fn clear_override(
         )
         .await?
         .ok_or(Error::NotFound("schedule"))?;
-    from_row(&row)
+    let record = from_row(&row)?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "schedule.override_cleared",
+        &record.schedule.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(record)
 }
 
 /// What a schedule says at `now`, the override included.
@@ -244,20 +293,26 @@ pub fn status(record: &ScheduleRecord, now: jiff::Timestamp) -> ScheduleStatus {
 }
 
 /// Delete a schedule no flow uses.
-pub async fn delete(database: &Database, tenant: &TenantId, id: &ScheduleId) -> Result<()> {
+pub async fn delete(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &ScheduleId,
+) -> Result<()> {
     check_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     ensure_unused(&transaction, tenant, Reference::Schedule(id), "schedule").await?;
-    let deleted = transaction
-        .execute(
-            "DELETE FROM schedules WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+    let name: String = transaction
+        .query_opt(
+            "DELETE FROM schedules WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             RETURNING name",
             &[&tenant.as_str(), &id.as_str()],
         )
-        .await?;
-    if deleted == 0 {
-        return Err(Error::NotFound("schedule"));
-    }
+        .await?
+        .ok_or(Error::NotFound("schedule"))?
+        .get(0);
+    audit::record(&transaction, Some(tenant), by, "schedule.deleted", &name).await?;
     transaction.commit().await?;
     Ok(())
 }

@@ -3,6 +3,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::queues::{self, QueueRecord};
 use siphon_pbx_flow::ids::QueueId;
 use siphon_pbx_flow::queue::QueueSettings;
@@ -33,7 +34,8 @@ pub async fn create(
     CurrentUser(user): CurrentUser,
     ApiJson(body): ApiJson<QueueSettings>,
 ) -> ApiResult<(StatusCode, Json<QueueRecord>)> {
-    let created = queues::create(&state.database, &user.tenant_id, &body).await?;
+    let created =
+        queues::create(&state.database, Actor::User(&user), &user.tenant_id, &body).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -44,7 +46,14 @@ pub async fn update(
     ApiJson(body): ApiJson<QueueSettings>,
 ) -> ApiResult<Json<QueueRecord>> {
     Ok(Json(
-        queues::update(&state.database, &user.tenant_id, &QueueId::from(id), &body).await?,
+        queues::update(
+            &state.database,
+            Actor::User(&user),
+            &user.tenant_id,
+            &QueueId::from(id),
+            &body,
+        )
+        .await?,
     ))
 }
 
@@ -53,6 +62,12 @@ pub async fn delete(
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    queues::delete(&state.database, &user.tenant_id, &QueueId::from(id)).await?;
+    queues::delete(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &QueueId::from(id),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

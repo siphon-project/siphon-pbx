@@ -3,6 +3,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::schedules::{self, OverrideRequest, ScheduleRecord, ScheduleStatus};
 use siphon_pbx_flow::ids::ScheduleId;
 use siphon_pbx_flow::schedule::Schedule;
@@ -35,7 +36,8 @@ pub async fn create(
     CurrentUser(user): CurrentUser,
     ApiJson(body): ApiJson<Schedule>,
 ) -> ApiResult<(StatusCode, Json<ScheduleRecord>)> {
-    let created = schedules::create(&state.database, &user.tenant_id, &body).await?;
+    let created =
+        schedules::create(&state.database, Actor::User(&user), &user.tenant_id, &body).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -48,6 +50,7 @@ pub async fn update(
     Ok(Json(
         schedules::update(
             &state.database,
+            Actor::User(&user),
             &user.tenant_id,
             &ScheduleId::from(id),
             &body,
@@ -65,6 +68,7 @@ pub async fn set_override(
     Ok(Json(
         schedules::set_override(
             &state.database,
+            Actor::User(&user),
             &user.tenant_id,
             &ScheduleId::from(id),
             body,
@@ -80,7 +84,13 @@ pub async fn clear_override(
     Path(id): Path<String>,
 ) -> ApiResult<Json<ScheduleRecord>> {
     Ok(Json(
-        schedules::clear_override(&state.database, &user.tenant_id, &ScheduleId::from(id)).await?,
+        schedules::clear_override(
+            &state.database,
+            Actor::User(&user),
+            &user.tenant_id,
+            &ScheduleId::from(id),
+        )
+        .await?,
     ))
 }
 
@@ -99,6 +109,12 @@ pub async fn delete(
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    schedules::delete(&state.database, &user.tenant_id, &ScheduleId::from(id)).await?;
+    schedules::delete(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &ScheduleId::from(id),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

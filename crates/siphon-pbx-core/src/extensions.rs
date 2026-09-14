@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::ExtensionId;
 use siphon_pbx_flow::model::Reference;
 
+use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::references::ensure_unused;
@@ -64,13 +65,15 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extensio
 /// Create an extension.
 pub async fn create(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     extension: &Extension,
 ) -> Result<Extension> {
     check_number(extension.number.as_str())?;
     let name = clean_name("extension", &extension.name)?;
-    let connection = database.get().await?;
-    connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    transaction
         .execute(
             "INSERT INTO extensions (tenant_id, number, name) VALUES ($1::text::uuid, $2, $3)",
             &[&tenant.as_str(), &extension.number.as_str(), &name],
@@ -79,6 +82,15 @@ pub async fn create(
         .map_err(conflict_on_duplicate(|| {
             format!("extension {} already exists", extension.number)
         }))?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "extension.created",
+        extension.number.as_str(),
+    )
+    .await?;
+    transaction.commit().await?;
     Ok(Extension {
         number: extension.number.clone(),
         name,
@@ -88,13 +100,15 @@ pub async fn create(
 /// Rename an extension.
 pub async fn update(
     database: &Database,
+    by: Actor<'_>,
     tenant: &TenantId,
     number: &ExtensionId,
     update: &ExtensionUpdate,
 ) -> Result<Extension> {
     let name = clean_name("extension", &update.name)?;
-    let connection = database.get().await?;
-    let updated = connection
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let updated = transaction
         .execute(
             "UPDATE extensions SET name = $3 WHERE tenant_id = $1::text::uuid AND number = $2",
             &[&tenant.as_str(), &number.as_str(), &name],
@@ -103,6 +117,15 @@ pub async fn update(
     if updated == 0 {
         return Err(Error::NotFound("extension"));
     }
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "extension.updated",
+        number.as_str(),
+    )
+    .await?;
+    transaction.commit().await?;
     Ok(Extension {
         number: number.clone(),
         name,
@@ -110,7 +133,12 @@ pub async fn update(
 }
 
 /// Delete an extension no flow or queue uses.
-pub async fn delete(database: &Database, tenant: &TenantId, number: &ExtensionId) -> Result<()> {
+pub async fn delete(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<()> {
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     ensure_unused(
@@ -129,6 +157,14 @@ pub async fn delete(database: &Database, tenant: &TenantId, number: &ExtensionId
     if deleted == 0 {
         return Err(Error::NotFound("extension"));
     }
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "extension.deleted",
+        number.as_str(),
+    )
+    .await?;
     transaction.commit().await?;
     Ok(())
 }

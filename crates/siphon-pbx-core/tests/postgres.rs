@@ -7,7 +7,7 @@
 // Test helpers unwrap: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use siphon_pbx_core::audit::{self, AuditScope};
+use siphon_pbx_core::audit::{self, Actor, AuditScope};
 use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture::{self, CaptureScope, Packet};
 use siphon_pbx_core::error::Error;
@@ -380,8 +380,11 @@ async fn an_invited_administrator_signs_in_only_for_their_own_organisation() {
 async fn extensions_are_unique_and_kept_while_a_flow_rings_them() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
     let duplicate = extensions::create(
         database,
+        by,
         &tenant,
         &Extension {
             number: ExtensionId::from("201"),
@@ -392,6 +395,7 @@ async fn extensions_are_unique_and_kept_while_a_flow_rings_them() {
     assert!(matches!(duplicate, Err(Error::Conflict(_))));
     let renamed = extensions::update(
         database,
+        by,
         &tenant,
         &ExtensionId::from("203"),
         &ExtensionUpdate {
@@ -414,7 +418,7 @@ async fn extensions_are_unique_and_kept_while_a_flow_rings_them() {
     )
     .await
     .expect("save");
-    let refused = extensions::delete(database, &tenant, &ExtensionId::from("203")).await;
+    let refused = extensions::delete(database, by, &tenant, &ExtensionId::from("203")).await;
     match refused {
         Err(Error::Conflict(message)) => {
             assert!(
@@ -424,11 +428,11 @@ async fn extensions_are_unique_and_kept_while_a_flow_rings_them() {
         }
         other => panic!("expected a conflict, got {other:?}"),
     }
-    extensions::delete(database, &tenant, &ExtensionId::from("204"))
+    extensions::delete(database, by, &tenant, &ExtensionId::from("204"))
         .await
         .expect("an unused extension goes");
     assert!(matches!(
-        extensions::delete(database, &tenant, &ExtensionId::from("204")).await,
+        extensions::delete(database, by, &tenant, &ExtensionId::from("204")).await,
         Err(Error::NotFound(_))
     ));
     test.finish().await.expect("cleanup");
@@ -438,8 +442,10 @@ async fn extensions_are_unique_and_kept_while_a_flow_rings_them() {
 async fn prompts_keep_their_audio_and_length() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
     let audio = wav(2500);
-    let prompt = prompts::create(database, &tenant, "Welcome", &audio)
+    let prompt = prompts::create(database, by, &tenant, "Welcome", &audio)
         .await
         .expect("upload");
     assert_eq!(prompt.duration_ms, 2500);
@@ -450,13 +456,14 @@ async fn prompts_keep_their_audio_and_length() {
             .expect("audio"),
         audio
     );
-    let not_wav = prompts::create(database, &tenant, "Bad", b"ID3 not a wav").await;
+    let not_wav = prompts::create(database, by, &tenant, "Bad", b"ID3 not a wav").await;
     assert!(matches!(not_wav, Err(Error::Invalid(_))));
-    let same_name = prompts::create(database, &tenant, "Welcome", &audio).await;
+    let same_name = prompts::create(database, by, &tenant, "Welcome", &audio).await;
     assert!(matches!(same_name, Err(Error::Conflict(_))));
 
     let mailbox = mailboxes::create(
         database,
+        by,
         &tenant,
         &MailboxSettings {
             name: "General".to_owned(),
@@ -466,16 +473,16 @@ async fn prompts_keep_their_audio_and_length() {
     )
     .await
     .expect("mailbox");
-    match prompts::delete(database, &tenant, &prompt.id).await {
+    match prompts::delete(database, by, &tenant, &prompt.id).await {
         Err(Error::Conflict(message)) => {
             assert!(message.contains("mailbox \u{201c}General\u{201d}"))
         }
         other => panic!("expected a conflict, got {other:?}"),
     }
-    mailboxes::delete(database, &tenant, &mailbox.id)
+    mailboxes::delete(database, by, &tenant, &mailbox.id)
         .await
         .expect("mailbox goes");
-    prompts::delete(database, &tenant, &prompt.id)
+    prompts::delete(database, by, &tenant, &prompt.id)
         .await
         .expect("prompt goes");
     assert!(matches!(
@@ -489,7 +496,9 @@ async fn prompts_keep_their_audio_and_length() {
 async fn the_directory_sees_everything_a_flow_can_name() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
-    let prompt = prompts::create(database, &tenant, "Hold", &wav(4000))
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let prompt = prompts::create(database, by, &tenant, "Hold", &wav(4000))
         .await
         .expect("prompt");
     let schedule: Schedule = serde_json::from_str(
@@ -497,12 +506,13 @@ async fn the_directory_sees_everything_a_flow_can_name() {
              "weekly": [ { "days": ["mon","tue","wed","thu","fri"], "start": "08:30", "end": "17:30" } ] }"#,
     )
     .unwrap();
-    let schedule = schedules::create(database, &tenant, &schedule)
+    let schedule = schedules::create(database, by, &tenant, &schedule)
         .await
         .expect("schedule");
     let now = "2026-09-16T15:00:00Z".parse().unwrap();
     let forced = schedules::set_override(
         database,
+        by,
         &tenant,
         &schedule.id,
         OverrideRequest {
@@ -519,6 +529,7 @@ async fn the_directory_sees_everything_a_flow_can_name() {
     );
     let toggle = toggles::create(
         database,
+        by,
         &tenant,
         &ToggleSettings {
             name: "Night service".to_owned(),
@@ -529,6 +540,7 @@ async fn the_directory_sees_everything_a_flow_can_name() {
     .expect("toggle");
     let queue = queues::create(
         database,
+        by,
         &tenant,
         &QueueSettings {
             name: "Sales".to_owned(),
@@ -566,14 +578,14 @@ async fn the_directory_sees_everything_a_flow_can_name() {
         Some("Sales")
     );
 
-    match extensions::delete(database, &tenant, &ExtensionId::from("201")).await {
+    match extensions::delete(database, by, &tenant, &ExtensionId::from("201")).await {
         Err(Error::Conflict(message)) => assert!(message.contains("queue \u{201c}Sales\u{201d}")),
         other => panic!("expected a conflict, got {other:?}"),
     }
     let mut stranger = queue.settings.clone();
     stranger.members[0].extension = ExtensionId::from("999");
     assert!(matches!(
-        queues::update(database, &tenant, &queue.id, &stranger).await,
+        queues::update(database, by, &tenant, &queue.id, &stranger).await,
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
@@ -588,6 +600,7 @@ async fn the_directory_sees_everything_a_flow_can_name() {
     assert!(matches!(
         mailboxes::update(
             database,
+            by,
             &tenant,
             &MailboxId::from("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b"),
             &MailboxSettings {
@@ -1929,11 +1942,15 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;
     let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    // The other organisation made below has no administrator yet, so its operator sets it up.
+    let by_operator = Actor::Operator(&operator);
     let number = ExtensionId::from("201");
 
     // No realm, so no credential, until the operator gives the organisation a SIP domain.
     assert!(matches!(
-        sip_credentials::issue(database, &tenant, &number).await,
+        sip_credentials::issue(database, by, &tenant, &number).await,
         Err(Error::Conflict(_))
     ));
     tenants::set_sip_domain(
@@ -1952,7 +1969,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
         Some(Hostname::parse("office.test").unwrap())
     );
 
-    let issued = sip_credentials::issue(database, &tenant, &number)
+    let issued = sip_credentials::issue(database, by, &tenant, &number)
         .await
         .expect("issue");
     assert_eq!(issued.username, "201");
@@ -1962,7 +1979,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
         sip_credentials::PASSWORD_CHARS
     );
     assert!(matches!(
-        sip_credentials::issue(database, &tenant, &ExtensionId::from("299")).await,
+        sip_credentials::issue(database, by, &tenant, &ExtensionId::from("299")).await,
         Err(Error::NotFound("extension"))
     ));
     let digests = |realm: &str, password: &str| {
@@ -2009,7 +2026,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     drop(connection);
 
     // Issuing again rotates: the old password stops working.
-    let rotated = sip_credentials::issue(database, &tenant, &number)
+    let rotated = sip_credentials::issue(database, by, &tenant, &number)
         .await
         .expect("rotate");
     assert_ne!(rotated.password, issued.password);
@@ -2024,6 +2041,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
         .expect("second organisation");
     extensions::create(
         database,
+        by_operator,
         &other,
         &Extension {
             number: number.clone(),
@@ -2060,7 +2078,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     )
     .await
     .expect("SIP domain");
-    let theirs = sip_credentials::issue(database, &other, &number)
+    let theirs = sip_credentials::issue(database, by_operator, &other, &number)
         .await
         .expect("issue");
     assert_eq!(
@@ -2109,11 +2127,11 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
     );
 
     // Revoked, and gone with its extension.
-    sip_credentials::revoke(database, &tenant, &number)
+    sip_credentials::revoke(database, by, &tenant, &number)
         .await
         .expect("revoke");
     assert!(matches!(
-        sip_credentials::revoke(database, &tenant, &number).await,
+        sip_credentials::revoke(database, by, &tenant, &number).await,
         Err(Error::NotFound(_))
     ));
     assert!(
@@ -2122,7 +2140,7 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
             .expect("list")
             .is_empty()
     );
-    extensions::delete(database, &other, &number)
+    extensions::delete(database, by_operator, &other, &number)
         .await
         .expect("delete the extension");
     assert!(
@@ -2284,5 +2302,253 @@ async fn what_an_operator_changes_is_in_the_audit_log_under_their_name() {
         .expect("audit log");
     let paged: Vec<&str> = page.iter().map(|entry| entry.action.as_str()).collect();
     assert_eq!(paged, vec!["invite.accepted", "invite.issued"]);
+    test.finish().await.expect("cleanup");
+}
+
+/// The administrator `set_up` invited, as their session names them.
+async fn the_administrator(test: &TestDatabase, tenant: &TenantId) -> sessions::SessionUser {
+    let session = sessions::sign_in(&test.database, tenant, "admin@example.com", PASSWORD)
+        .await
+        .expect("sign in")
+        .expect("signed in");
+    sessions::user(&test.database, tenant, &session.token)
+        .await
+        .expect("session")
+        .expect("a user")
+}
+
+#[tokio::test]
+async fn what_an_organisation_changes_in_its_own_setup_is_in_its_audit_log() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("office.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+
+    let number = ExtensionId::from("210");
+    extensions::create(
+        database,
+        by,
+        &tenant,
+        &Extension {
+            number: number.clone(),
+            name: "Front desk".to_owned(),
+        },
+    )
+    .await
+    .expect("extension");
+    extensions::update(
+        database,
+        by,
+        &tenant,
+        &number,
+        &ExtensionUpdate {
+            name: "Reception".to_owned(),
+        },
+    )
+    .await
+    .expect("renamed");
+    sip_credentials::issue(database, by, &tenant, &number)
+        .await
+        .expect("password");
+    sip_credentials::revoke(database, by, &tenant, &number)
+        .await
+        .expect("revoked");
+    let prompt = prompts::create(database, by, &tenant, "Welcome", &wav(1000))
+        .await
+        .expect("prompt");
+    prompts::update(
+        database,
+        by,
+        &tenant,
+        &prompt.id,
+        &prompts::PromptUpdate {
+            name: "Greeting".to_owned(),
+        },
+    )
+    .await
+    .expect("renamed");
+    let mailbox = mailboxes::create(
+        database,
+        by,
+        &tenant,
+        &MailboxSettings {
+            name: "General".to_owned(),
+            greeting: None,
+            max_message_secs: None,
+        },
+    )
+    .await
+    .expect("mailbox");
+    mailboxes::update(
+        database,
+        by,
+        &tenant,
+        &mailbox.id,
+        &MailboxSettings {
+            name: "Sales".to_owned(),
+            greeting: None,
+            max_message_secs: None,
+        },
+    )
+    .await
+    .expect("renamed");
+    let hours: Schedule = serde_json::from_str(
+        r#"{ "name": "Office hours", "time_zone": "Europe/Amsterdam",
+             "weekly": [ { "days": ["mon","tue","wed","thu","fri"], "start": "08:30", "end": "17:30" } ] }"#,
+    )
+    .unwrap();
+    let schedule = schedules::create(database, by, &tenant, &hours)
+        .await
+        .expect("schedule");
+    schedules::update(database, by, &tenant, &schedule.id, &hours)
+        .await
+        .expect("schedule changed");
+    schedules::set_override(
+        database,
+        by,
+        &tenant,
+        &schedule.id,
+        OverrideRequest {
+            forced: ScheduleOutcome::Outside,
+            reset: OverrideReset::Manual,
+        },
+        jiff::Timestamp::now(),
+    )
+    .await
+    .expect("override");
+    schedules::clear_override(database, by, &tenant, &schedule.id)
+        .await
+        .expect("override cleared");
+    let toggle = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+    toggles::update(
+        database,
+        by,
+        &tenant,
+        &toggle.id,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: true,
+        },
+    )
+    .await
+    .expect("flipped");
+    let queue = queues::create(
+        database,
+        by,
+        &tenant,
+        &QueueSettings {
+            name: "Sales".to_owned(),
+            strategy: QueueStrategy::LeastRecent,
+            max_wait_secs: 180,
+            join_when_empty: true,
+            leave_when_empty: false,
+            hold_music: None,
+            announcements: None,
+            agent_ring_secs: 20,
+            agent_retry_secs: 5,
+            wrap_up_secs: 15,
+            members: Vec::new(),
+        },
+    )
+    .await
+    .expect("queue");
+    queues::update(database, by, &tenant, &queue.id, &queue.settings)
+        .await
+        .expect("queue changed");
+
+    // A refused change leaves nothing behind.
+    assert!(matches!(
+        extensions::create(
+            database,
+            by,
+            &tenant,
+            &Extension {
+                number: number.clone(),
+                name: "Again".to_owned(),
+            },
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+
+    // What is deleted is named in the log, not only its id.
+    queues::delete(database, by, &tenant, &queue.id)
+        .await
+        .expect("queue goes");
+    toggles::delete(database, by, &tenant, &toggle.id)
+        .await
+        .expect("toggle goes");
+    schedules::delete(database, by, &tenant, &schedule.id)
+        .await
+        .expect("schedule goes");
+    mailboxes::delete(database, by, &tenant, &mailbox.id)
+        .await
+        .expect("mailbox goes");
+    prompts::delete(database, by, &tenant, &prompt.id)
+        .await
+        .expect("prompt goes");
+    extensions::delete(database, by, &tenant, &number)
+        .await
+        .expect("extension goes");
+
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log");
+    let recorded: Vec<(&str, &str)> = log
+        .iter()
+        .take_while(|entry| entry.action != "sip_domain.set")
+        .map(|entry| (entry.action.as_str(), entry.subject.as_str()))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            ("extension.deleted", "210"),
+            ("prompt.deleted", "Greeting"),
+            ("mailbox.deleted", "Sales"),
+            ("schedule.deleted", "Office hours"),
+            ("toggle.deleted", "Night service"),
+            ("queue.deleted", "Sales"),
+            ("queue.updated", "Sales"),
+            ("queue.created", "Sales"),
+            ("toggle.updated", "Night service"),
+            ("toggle.created", "Night service"),
+            ("schedule.override_cleared", "Office hours"),
+            ("schedule.override_set", "Office hours"),
+            ("schedule.updated", "Office hours"),
+            ("schedule.created", "Office hours"),
+            ("mailbox.updated", "Sales"),
+            ("mailbox.created", "General"),
+            ("prompt.updated", "Greeting"),
+            ("prompt.created", "Welcome"),
+            ("credential.revoked", "210"),
+            ("credential.issued", "210"),
+            ("extension.updated", "210"),
+            ("extension.created", "210"),
+        ]
+    );
+    assert!(
+        log.iter()
+            .take(recorded.len())
+            .all(|entry| entry.actor == "Alex Morgan" && entry.actor_kind == audit::ActorKind::User)
+    );
     test.finish().await.expect("cleanup");
 }
