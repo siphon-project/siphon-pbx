@@ -171,6 +171,14 @@ const paths = {
       <path d="M5.8 8.1 7.4 9.7l3-3.2" />
     </>
   ),
+  passkey: (
+    <>
+      <circle cx="6" cy="5" r="2.5" />
+      <path d="M1.8 13.5c.3-2.4 2-3.8 4.2-3.8 1 0 1.9.3 2.6.8" />
+      <circle cx="12" cy="9" r="1.8" />
+      <path d="M12 10.8v3.7M12 12.8h1.4" />
+    </>
+  ),
   server: (
     <>
       <rect x="2" y="2.5" width="12" height="4.5" rx="1.2" />

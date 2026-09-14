@@ -5,6 +5,7 @@ import { ChangePassword } from "../components/ChangePassword";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Topbar } from "../components/Page";
+import { Passkeys } from "../components/Passkeys";
 import { toast, toastError } from "../components/Toasts";
 import { TwoStepSignIn } from "../components/TwoStepSignIn";
 import { avatarTint, initials } from "../format";
@@ -17,6 +18,7 @@ export function Settings({ me }: { me: Me }) {
   const [busy, setBusy] = useState(false);
   const [changingPassword, setChangingPassword] = useState(false);
   const [twoStep, setTwoStep] = useState(false);
+  const [managingPasskeys, setManagingPasskeys] = useState(false);
 
   useEffect(() => {
     api.system().then(setSystem, toastError);
@@ -100,7 +102,7 @@ export function Settings({ me }: { me: Me }) {
                   <span className="faint">{me.user.email}</span>
                 </span>
               </div>
-              <div className="row">
+              <div className="row" style={{ flexWrap: "wrap" }}>
                 <button className="btn" type="button" onClick={() => setChangingPassword(true)}>
                   <Icon name="key" />
                   Change password
@@ -109,6 +111,10 @@ export function Settings({ me }: { me: Me }) {
                   <Icon name="shield" />
                   Two-step sign-in
                 </button>
+                <button className="btn" type="button" onClick={() => setManagingPasskeys(true)}>
+                  <Icon name="passkey" />
+                  Passkeys
+                </button>
               </div>
             </div>
           </div>
@@ -116,6 +122,7 @@ export function Settings({ me }: { me: Me }) {
       </div>
       {changingPassword ? <ChangePassword change={api.changePassword} onClose={() => setChangingPassword(false)} /> : null}
       {twoStep ? <TwoStepSignIn secondFactor={api.secondFactor} onClose={() => setTwoStep(false)} /> : null}
+      {managingPasskeys ? <Passkeys passkeys={api.passkeys} onClose={() => setManagingPasskeys(false)} /> : null}
     </>
   );
 }

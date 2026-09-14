@@ -19,9 +19,11 @@ use siphon_pbx_api::{
     AppState, MAX_PROMPT_UPLOAD_BYTES, Metrics, REQUESTED_WITH, REQUESTED_WITH_VALUE, SetupGate,
     router,
 };
+use siphon_pbx_core::base64url;
+use siphon_pbx_core::cose::Algorithm;
 use siphon_pbx_core::hostnames::PublicAddress;
 use siphon_pbx_core::seal::MasterKey;
-use siphon_pbx_core::testing::TestDatabase;
+use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::totp;
 use tower::ServiceExt;
 
@@ -4714,6 +4716,733 @@ async fn without_a_master_key_nothing_is_enrolled_and_a_second_step_says_the_key
         .await;
     assert_eq!(completed.status, StatusCode::OK, "{}", completed.body);
     assert!(completed.set_cookie.is_some());
+    test.finish().await.expect("cleanup");
+}
+
+/// A passkey ceremony's options, checked to be marked not to be cached.
+fn options_from(reply: &Reply) -> Value {
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
+    reply.body.clone()
+}
+
+/// Add a passkey named `name` through `prefix` (`/api/v1/session` or `/api/v1/operator/session`) as the
+/// browser `app` at `origin` is signed in, made by `authenticator`, with the account's password at both steps:
+/// the passkey as the API answers it.
+async fn add_passkey(
+    app: &mut App,
+    prefix: &str,
+    origin: &str,
+    authenticator: &mut SoftwareAuthenticator,
+    algorithm: Algorithm,
+    name: &str,
+) -> Value {
+    let options = options_from(
+        &app.json(
+            "POST",
+            &format!("{prefix}/passkeys/registration"),
+            json!({ "password": PASSWORD }),
+        )
+        .await,
+    );
+    let credential = authenticator
+        .register(&options, origin, algorithm)
+        .expect("an answer");
+    let added = app
+        .json(
+            "POST",
+            &format!("{prefix}/passkeys"),
+            json!({ "name": name, "password": PASSWORD, "credential": credential }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    assert_eq!(added.cache_control.as_deref(), Some("no-store"));
+    added.body
+}
+
+/// Sign in through `prefix` as the browser `app` at `origin`, with `authenticator`'s passkey `index`.
+async fn passkey_sign_in(
+    app: &mut App,
+    prefix: &str,
+    origin: &str,
+    authenticator: &mut SoftwareAuthenticator,
+    index: usize,
+) -> Reply {
+    let options = options_from(&app.post(&format!("{prefix}/passkey/options")).await);
+    let credential = authenticator
+        .sign_in_with(index, &options, origin)
+        .expect("an answer");
+    app.json("POST", &format!("{prefix}/passkey"), credential)
+        .await
+}
+
+/// The actions of the newest entries of an audit log page.
+fn actions(log: &Reply) -> Vec<String> {
+    log.body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["action"].as_str().expect("action").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_user_adds_a_passkey_and_signs_in_with_it_on_the_organisations_hostname_without_a_second_step()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (operator, mut office) = onboard(&test).await;
+    // With an authenticator app on, a passkey still signs in on its own.
+    turn_on(&mut office, "/api/v1/session").await;
+    let origin = "http://office.test";
+
+    // Asking for the options takes the password: a wrong one is 403 and starts no ceremony.
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/session/passkeys/registration",
+            json!({ "password": "not the password" }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "password");
+    assert_eq!(
+        count(&test, "SELECT count(*) FROM passkey_ceremonies").await,
+        0
+    );
+    let options = options_from(
+        &office
+            .json(
+                "POST",
+                "/api/v1/session/passkeys/registration",
+                json!({ "password": PASSWORD }),
+            )
+            .await,
+    );
+    assert_eq!(
+        options["rp"],
+        json!({ "id": "office.test", "name": "Example Office" })
+    );
+    assert_eq!(options["user"]["name"], "admin@example.com");
+    assert_eq!(options["user"]["displayName"], "Alex Morgan");
+    assert_eq!(options["attestation"], "none");
+    assert_eq!(
+        options["authenticatorSelection"],
+        json!({ "residentKey": "required", "requireResidentKey": true, "userVerification": "required" })
+    );
+    assert_eq!(
+        options["pubKeyCredParams"],
+        json!([
+            { "type": "public-key", "alg": -7 },
+            { "type": "public-key", "alg": -8 },
+            { "type": "public-key", "alg": -257 }
+        ])
+    );
+    assert_eq!(options["excludeCredentials"], json!([]));
+    let mut authenticator = SoftwareAuthenticator::default();
+    let credential = authenticator
+        .register(&options, origin, Algorithm::Es256)
+        .expect("an answer");
+    // Adding it takes the password again: a wrong one is 403 and stores nothing, and the right one still
+    // finds the ceremony.
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/session/passkeys",
+            json!({ "name": "Laptop", "password": "not the password", "credential": credential.clone() }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "password");
+    assert_eq!(office.get("/api/v1/session/passkeys").await.body, json!([]));
+    let added = office
+        .json(
+            "POST",
+            "/api/v1/session/passkeys",
+            json!({ "name": "Laptop", "password": PASSWORD, "credential": credential }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    assert_eq!(added.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(added.body["name"], "Laptop");
+    assert_eq!(added.body["hostname"], "office.test");
+    assert_eq!(added.body["last_used_at"], Value::Null);
+    let id = added.body["id"].as_str().expect("an id").to_owned();
+    let listed = office.get("/api/v1/session/passkeys").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body, json!([added.body]));
+    // Adding another tells the browser to leave this one out.
+    let options = options_from(
+        &office
+            .json(
+                "POST",
+                "/api/v1/session/passkeys/registration",
+                json!({ "password": PASSWORD }),
+            )
+            .await,
+    );
+    assert_eq!(
+        options["excludeCredentials"],
+        json!([{
+            "type": "public-key",
+            "id": base64url::encode(&authenticator.credentials[0].credential_id),
+            "transports": ["internal"]
+        }])
+    );
+
+    // A browser without a session signs in with the passkey alone: no password, no code.
+    let mut phone = operator.at("office.test");
+    let options = options_from(&phone.post("/api/v1/session/passkey/options").await);
+    assert_eq!(options["rpId"], "office.test");
+    assert_eq!(options["allowCredentials"], json!([]));
+    assert_eq!(options["userVerification"], "required");
+    assert_eq!(options["timeout"], 300000);
+    let credential = authenticator.sign_in(&options, origin).expect("an answer");
+    let signed_in = phone
+        .json("POST", "/api/v1/session/passkey", credential)
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    assert_eq!(signed_in.cache_control.as_deref(), Some("no-store"));
+    assert!(
+        signed_in
+            .set_cookie
+            .as_deref()
+            .is_some_and(|cookie| cookie.starts_with("siphon_pbx_session="))
+    );
+    assert_eq!(signed_in.body["user"]["email"], "admin@example.com");
+    assert_eq!(signed_in.body["organisation"]["name"], "Example Office");
+    assert!(signed_in.body.get("second_factor").is_none());
+    assert_eq!(phone.get("/api/v1/extensions").await.status, StatusCode::OK);
+
+    // Renaming takes nothing more; deleting takes the password, and a wrong one keeps the passkey.
+    let renamed = office
+        .json(
+            "PUT",
+            &format!("/api/v1/session/passkeys/{id}"),
+            json!({ "name": "Work laptop" }),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(renamed.body["name"], "Work laptop");
+    let refused = office
+        .json(
+            "DELETE",
+            &format!("/api/v1/session/passkeys/{id}"),
+            json!({ "password": "not the password" }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "password");
+    let deleted = office
+        .json(
+            "DELETE",
+            &format!("/api/v1/session/passkeys/{id}"),
+            json!({ "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(office.get("/api/v1/session/passkeys").await.body, json!([]));
+    let again = office
+        .json(
+            "DELETE",
+            &format!("/api/v1/session/passkeys/{id}"),
+            json!({ "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+
+    assert_eq!(
+        actions(&office.get("/api/v1/audit?limit=4").await),
+        [
+            "passkey.deleted",
+            "passkey.renamed",
+            "passkey.signed_in",
+            "passkey.added"
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_adds_a_passkey_and_signs_in_with_it_at_the_operator_address() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let origin = "http://pbx.test";
+    // A wrong password is 403 when asking for the options and when adding the passkey, and neither starts a
+    // ceremony or stores anything.
+    let refused = operator
+        .json(
+            "POST",
+            "/api/v1/operator/session/passkeys/registration",
+            json!({ "password": "not the password" }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "password");
+    assert_eq!(
+        count(&test, "SELECT count(*) FROM operator_passkey_ceremonies").await,
+        0
+    );
+    let options = options_from(
+        &operator
+            .json(
+                "POST",
+                "/api/v1/operator/session/passkeys/registration",
+                json!({ "password": PASSWORD }),
+            )
+            .await,
+    );
+    assert_eq!(
+        options["rp"],
+        json!({ "id": "pbx.test", "name": "siphon-pbx" })
+    );
+    assert_eq!(options["user"]["name"], "operator@example.com");
+    let mut authenticator = SoftwareAuthenticator::default();
+    let credential = authenticator
+        .register(&options, origin, Algorithm::Ed25519)
+        .expect("an answer");
+    let refused = operator
+        .json(
+            "POST",
+            "/api/v1/operator/session/passkeys",
+            json!({ "name": "Console key", "password": "not the password", "credential": credential.clone() }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "password");
+    assert_eq!(
+        count(&test, "SELECT count(*) FROM operator_passkeys").await,
+        0
+    );
+    let added = operator
+        .json(
+            "POST",
+            "/api/v1/operator/session/passkeys",
+            json!({ "name": "Console key", "password": PASSWORD, "credential": credential }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    let added = added.body;
+    assert_eq!(added["hostname"], "pbx.test");
+    let id = added["id"].as_str().expect("an id").to_owned();
+
+    let mut laptop = operator.at("pbx.test");
+    let signed_in = passkey_sign_in(
+        &mut laptop,
+        "/api/v1/operator/session",
+        origin,
+        &mut authenticator,
+        0,
+    )
+    .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    assert_eq!(signed_in.cache_control.as_deref(), Some("no-store"));
+    assert!(
+        signed_in
+            .set_cookie
+            .as_deref()
+            .is_some_and(|cookie| cookie.starts_with("siphon_pbx_operator="))
+    );
+    assert_eq!(signed_in.body["operator"]["email"], "operator@example.com");
+    assert_eq!(
+        laptop.get("/api/v1/operator/organisations").await.status,
+        StatusCode::OK
+    );
+
+    // Each site has its own routes.
+    for path in [
+        "/api/v1/operator/session/passkey/options",
+        "/api/v1/operator/session/passkeys/registration",
+    ] {
+        assert_eq!(
+            office.post(path).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    for path in [
+        "/api/v1/session/passkey/options",
+        "/api/v1/session/passkeys/registration",
+    ] {
+        assert_eq!(
+            operator.post(path).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+
+    let renamed = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/session/passkeys/{id}"),
+            json!({ "name": "Old console key" }),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    let refused = operator
+        .json(
+            "DELETE",
+            &format!("/api/v1/operator/session/passkeys/{id}"),
+            json!({ "password": "not the password" }),
+        )
+        .await;
+    assert_eq!(error_code(&refused), "password");
+    let deleted = operator
+        .json(
+            "DELETE",
+            &format!("/api/v1/operator/session/passkeys/{id}"),
+            json!({ "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(
+        operator.get("/api/v1/operator/session/passkeys").await.body,
+        json!([])
+    );
+
+    let log = operator.get("/api/v1/operator/audit?limit=4").await;
+    assert_eq!(
+        actions(&log),
+        [
+            "passkey.deleted",
+            "passkey.renamed",
+            "passkey.signed_in",
+            "passkey.added"
+        ]
+    );
+    assert!(
+        log.body
+            .as_array()
+            .expect("entries")
+            .iter()
+            .all(|entry| entry["organisation"] == Value::Null)
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_passkey_refusal_answers_its_own_status_and_signs_nobody_in() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let prefix = "/api/v1/session";
+    let origin = "http://office.test";
+    let mut authenticator = SoftwareAuthenticator::default();
+    let laptop = add_passkey(
+        &mut office,
+        prefix,
+        origin,
+        &mut authenticator,
+        Algorithm::Es256,
+        "Laptop",
+    )
+    .await;
+
+    // Adding a passkey takes a session.
+    let mut browser = operator.at("office.test");
+    assert_eq!(
+        browser
+            .post("/api/v1/session/passkeys/registration")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Signed for another origin: 403. The ceremony is used up, so the right answer after it is 403 too,
+    // saying to start again.
+    let options = options_from(&browser.post("/api/v1/session/passkey/options").await);
+    let wrong_origin = authenticator
+        .sign_in(&options, "https://office.test")
+        .expect("an answer");
+    let refused = browser
+        .json("POST", "/api/v1/session/passkey", wrong_origin)
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "passkey");
+    assert_eq!(refused.set_cookie, None);
+    let right = authenticator.sign_in(&options, origin).expect("an answer");
+    let used = browser.json("POST", "/api/v1/session/passkey", right).await;
+    assert_eq!(used.status, StatusCode::FORBIDDEN, "{}", used.body);
+    assert_eq!(error_code(&used), "passkey_expired");
+    assert_eq!(used.set_cookie, None);
+
+    // Not a public key credential: 422. No credential at all: refused as a body.
+    let options = options_from(&browser.post("/api/v1/session/passkey/options").await);
+    let mut not_a_key = authenticator.sign_in(&options, origin).expect("an answer");
+    not_a_key["type"] = json!("password");
+    let invalid = browser
+        .json("POST", "/api/v1/session/passkey", not_a_key)
+        .await;
+    assert_eq!(
+        invalid.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        invalid.body
+    );
+    let shapeless = browser
+        .json("POST", "/api/v1/session/passkey", json!({ "id": "AQID" }))
+        .await;
+    assert_eq!(
+        shapeless.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        shapeless.body
+    );
+
+    // Another account's user handle: 403.
+    let options = options_from(&browser.post("/api/v1/session/passkey/options").await);
+    let mut someone_else = authenticator.sign_in(&options, origin).expect("an answer");
+    someone_else["response"]["userHandle"] = json!(base64url::encode(&[0u8; 16]));
+    let refused = browser
+        .json("POST", "/api/v1/session/passkey", someone_else)
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "passkey");
+
+    // A copy of the authenticator sends a counter that does not go up: 403, and in the log.
+    let signed_in = passkey_sign_in(&mut browser, prefix, origin, &mut authenticator, 0).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    authenticator.credentials[0].sign_count -= 1;
+    let mut copy = operator.at("office.test");
+    let cloned = passkey_sign_in(&mut copy, prefix, origin, &mut authenticator, 0).await;
+    assert_eq!(cloned.status, StatusCode::FORBIDDEN, "{}", cloned.body);
+    assert_eq!(error_code(&cloned), "passkey");
+    assert_eq!(cloned.set_cookie, None);
+    assert_eq!(
+        actions(&office.get("/api/v1/audit?limit=1").await),
+        ["passkey.possible_clone"]
+    );
+
+    // Another organisation's hostname and the operator address know nothing of the office's passkey.
+    let elsewhere = passkey_sign_in(
+        &mut other,
+        prefix,
+        "http://other.test",
+        &mut authenticator,
+        0,
+    )
+    .await;
+    assert_eq!(
+        elsewhere.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        elsewhere.body
+    );
+    assert_eq!(error_code(&elsewhere), "passkey");
+    let mut console = operator.at("pbx.test");
+    let at_operator = passkey_sign_in(
+        &mut console,
+        "/api/v1/operator/session",
+        "http://pbx.test",
+        &mut authenticator,
+        0,
+    )
+    .await;
+    assert_eq!(
+        at_operator.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        at_operator.body
+    );
+    assert_eq!(error_code(&at_operator), "passkey");
+    assert_eq!(at_operator.set_cookie, None);
+
+    // Adding one: a name it cannot have is 422 and leaves the ceremony, an answer for another origin is
+    // 403 and uses it up.
+    let options = options_from(
+        &office
+            .json(
+                "POST",
+                "/api/v1/session/passkeys/registration",
+                json!({ "password": PASSWORD }),
+            )
+            .await,
+    );
+    let mut second = SoftwareAuthenticator::default();
+    let credential = second
+        .register(&options, origin, Algorithm::Es256)
+        .expect("an answer");
+    let unnamed = office
+        .json(
+            "POST",
+            "/api/v1/session/passkeys",
+            json!({ "name": " ", "password": PASSWORD, "credential": credential.clone() }),
+        )
+        .await;
+    assert_eq!(
+        unnamed.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        unnamed.body
+    );
+    let mut third = SoftwareAuthenticator::default();
+    let wrong_origin = third
+        .register(&options, "http://office.test:8080", Algorithm::Es256)
+        .expect("an answer");
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/session/passkeys",
+            json!({ "name": "Tablet", "password": PASSWORD, "credential": wrong_origin }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "passkey");
+    let late = office
+        .json(
+            "POST",
+            "/api/v1/session/passkeys",
+            json!({ "name": "Tablet", "password": PASSWORD, "credential": credential }),
+        )
+        .await;
+    assert_eq!(error_code(&late), "passkey_expired");
+    // None of it signed the page out.
+    assert_eq!(office.get("/api/v1/session").await.status, StatusCode::OK);
+
+    // A passkey that is not the account's is not found.
+    let laptop_id = laptop["id"].as_str().expect("an id");
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/session/passkeys/not-an-id",
+                json!({ "name": "Mine" })
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator
+            .json(
+                "DELETE",
+                &format!("/api/v1/operator/session/passkeys/{laptop_id}"),
+                json!({ "password": PASSWORD }),
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office.get("/api/v1/session/passkeys").await.body[0]["name"],
+        "Laptop"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// What a `SELECT count(*)` query counts.
+async fn count(test: &TestDatabase, query: &str) -> i64 {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(query, &[])
+        .await
+        .expect("count")
+        .get(0)
+}
+
+/// Make `waiting` passkey sign-ins wait on `hostname` for the next five minutes, as if that many browsers
+/// had asked for options there: on the organisation `tenant`, or with none at the operator address.
+async fn wait_sign_ins(
+    test: &TestDatabase,
+    tenant: Option<&siphon_pbx_core::TenantId>,
+    hostname: &str,
+    waiting: usize,
+) {
+    let waiting = i64::try_from(waiting).unwrap();
+    let connection = test.database.get().await.expect("connection");
+    match tenant {
+        Some(tenant) => {
+            connection
+                .execute(
+                    "INSERT INTO passkey_ceremonies (challenge_hash, purpose, tenant_id, rp_id, expires_at)
+                     SELECT decode(lpad(to_hex(n), 64, '0'), 'hex'), 'sign_in', $1::text::uuid, $2,
+                            now() + interval '5 minutes'
+                     FROM generate_series(1::bigint, $3) AS n",
+                    &[&tenant.as_str(), &hostname, &waiting],
+                )
+                .await
+        }
+        None => {
+            connection
+                .execute(
+                    "INSERT INTO operator_passkey_ceremonies (challenge_hash, purpose, rp_id, expires_at)
+                     SELECT decode(lpad(to_hex(n), 64, '0'), 'hex'), 'sign_in', $1, now() + interval '5 minutes'
+                     FROM generate_series(1::bigint, $2) AS n",
+                    &[&hostname, &waiting],
+                )
+                .await
+        }
+    }
+    .expect("sign-ins waiting");
+}
+
+#[tokio::test]
+async fn passkey_sign_ins_past_the_limit_on_a_site_answer_429_until_the_waiting_ones_expire() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let limit = siphon_pbx_core::passkeys::SIGN_IN_CEREMONY_LIMIT;
+    let lifetime = siphon_pbx_core::passkeys::CEREMONY_LIFETIME.as_secs();
+    let office_id = tenant_of(&test, "office.test").await;
+    wait_sign_ins(&test, Some(&office_id), "office.test", limit).await;
+
+    // The next sign-in there is refused with 429, says to try again once the waiting ones have expired, and
+    // writes nothing.
+    let mut browser = operator.at("office.test");
+    let refused = browser.post("/api/v1/session/passkey/options").await;
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.body
+    );
+    assert_eq!(error_code(&refused), "too_many_passkey_sign_ins");
+    assert_eq!(retry_after(&refused), lifetime);
+    assert_eq!(
+        count(&test, "SELECT count(*) FROM passkey_ceremonies").await,
+        i64::try_from(limit).unwrap()
+    );
+    // Adding a passkey is behind a session and the password, and is not held back; nor is another
+    // organisation's hostname.
+    options_from(
+        &office
+            .json(
+                "POST",
+                "/api/v1/session/passkeys/registration",
+                json!({ "password": PASSWORD }),
+            )
+            .await,
+    );
+    options_from(&other.post("/api/v1/session/passkey/options").await);
+
+    // The operator address has a limit of its own.
+    options_from(
+        &operator
+            .post("/api/v1/operator/session/passkey/options")
+            .await,
+    );
+    wait_sign_ins(&test, None, "pbx.test", limit - 1).await;
+    let mut console = operator.at("pbx.test");
+    let refused = console
+        .post("/api/v1/operator/session/passkey/options")
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        refused.body
+    );
+    assert_eq!(error_code(&refused), "too_many_passkey_sign_ins");
+    assert_eq!(retry_after(&refused), lifetime);
+    assert_eq!(
+        count(
+            &test,
+            "SELECT count(*) FROM operator_passkey_ceremonies WHERE purpose = 'sign_in'"
+        )
+        .await,
+        i64::try_from(limit).unwrap()
+    );
     test.finish().await.expect("cleanup");
 }
 

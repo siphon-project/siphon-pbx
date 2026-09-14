@@ -1,11 +1,13 @@
 // Signing in, at the operator address or on an organisation's hostname: the same form, a different
 // account behind it. For an account with two-step sign-in on, the password is followed by a code from
-// its authenticator app or one of its recovery codes.
+// its authenticator app or one of its recovery codes. Where the browser can use passkeys, a passkey signs
+// in on its own instead of both.
 
 import { type FormEvent, useState } from "react";
-import type { PendingSignIn, SecondStep } from "../api/types";
+import type { AssertionCredentialJSON, PendingSignIn, RequestOptionsJSON, SecondStep } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon, Logo } from "../components/Icon";
+import { answerWithPasskey, passkeyFailure, passkeysAvailable } from "../passkeys";
 import { afterSecondStepFailed, codeProblem, recoveryCodeProblem, type SecondStepMethod, secondStep } from "../secondFactor";
 
 export function SignIn({
@@ -13,12 +15,18 @@ export function SignIn({
   note,
   signIn,
   completeSignIn,
+  passkeyOptions,
+  signInWithPasskey,
 }: {
   title: string;
   note: string;
   /** Signs in with the password: null once signed in, or the pending sign-in a second step completes. */
   signIn: (email: string, password: string) => Promise<PendingSignIn | null>;
   completeSignIn: (pending: string, step: SecondStep) => Promise<void>;
+  /** Options for signing in with a passkey. */
+  passkeyOptions: () => Promise<RequestOptionsJSON>;
+  /** Signs in with a passkey's answer. */
+  signInWithPasskey: (credential: AssertionCredentialJSON) => Promise<void>;
 }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -62,6 +70,18 @@ export function SignIn({
         setCode("");
       }
       setError(next.message);
+      setBusy(false);
+    }
+  };
+
+  const submitPasskey = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      // Signed in, the page moves on.
+      await signInWithPasskey(await answerWithPasskey(await passkeyOptions()));
+    } catch (failure) {
+      setError(passkeyFailure(failure));
       setBusy(false);
     }
   };
@@ -116,7 +136,7 @@ export function SignIn({
         ) : (
           <>
             <Field label="E-mail address">
-              <input className="input" type="email" autoComplete="username" value={email} onChange={(event) => setEmail(event.target.value)} autoFocus required />
+              <input className="input" type="email" autoComplete="username webauthn" value={email} onChange={(event) => setEmail(event.target.value)} autoFocus required />
             </Field>
             <Field label="Password">
               <input className="input" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required />
@@ -132,6 +152,12 @@ export function SignIn({
         <button className="btn primary" type="submit" disabled={busy || (pending !== null && problem !== null)}>
           {busy ? "Signing in…" : pending ? "Continue" : "Sign in"}
         </button>
+        {!pending && passkeysAvailable(window) ? (
+          <button className="btn" type="button" disabled={busy} onClick={() => void submitPasskey()}>
+            <Icon name="passkey" />
+            Sign in with a passkey
+          </button>
+        ) : null}
         {pending ? (
           <div className="row" style={{ justifyContent: "space-between" }}>
             <button className="link" type="button" onClick={switchMethod}>

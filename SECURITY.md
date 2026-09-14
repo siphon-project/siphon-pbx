@@ -60,6 +60,36 @@ until the first tagged release.
 - **No key, no sealed secrets.** siphon-pbx starts without a master key and says so in its log; what
   would be sealed is refused rather than stored in the clear.
 
+## Passkeys
+
+- **A passkey is both factors, so it is held to what makes it one.** Every ceremony requires the
+  authenticator to have verified the user (a fingerprint, a face or a device PIN), not only that someone
+  touched it. A passkey then signs in without the password and without the authenticator app's code.
+- **Adding a passkey takes the password, as deleting one does.** A passkey outlives the session it was
+  added in, so a stolen session cookie alone must not be enough to add one. The password is checked when
+  the browser asks for the options, before it makes a passkey, and again when the passkey is stored; a
+  wrong one answers 403 and stores nothing.
+- **The hostname is the relying party, and the origin comes from the public URL.** A passkey is registered
+  for the hostname the browser was on and signs in only there: an organisation's on its own hostnames, an
+  operator's at the operator address. The origin siphon-pbx expects the browser to report is that hostname
+  with the scheme and port of `SIPHON_PBX_PUBLIC_URL`, since behind a reverse proxy siphon-pbx cannot see
+  how the browser reached it. Reach every hostname the way the public URL says (`https://` on the same
+  port). A hostname reached another way gets passkeys that never verify there, never passkeys that verify
+  for another site.
+- **No attestation is trusted, so none is accepted.** Only registrations without an attestation statement
+  are taken, and no authenticator maker is vouched for.
+- **A challenge works once, for five minutes.** A ceremony's challenge is 32 random bytes kept only as
+  SHA-256, and a refused answer uses it up as surely as a right one.
+- **Sign-ins waiting at once are capped.** Asking for sign-in options needs no session and writes a
+  ceremony, so at most 1000 may wait at once on an organisation's hostnames, and 1000 at the operator
+  address. Past that the request answers 429 without writing anything, with `Retry-After` set to a
+  ceremony's five-minute lifetime.
+- **A counter that does not go up is refused.** When a passkey's signature counter is not zero and does not
+  increase, the sign-in is refused and recorded in the audit log as a possibly copied authenticator.
+- **What an authenticator sends is read with limits.** Its CBOR is decoded by a reader capped in size,
+  nesting and item count, and a length is checked against the bytes that are there before anything is
+  allocated for it.
+
 ## Supply chain
 
 Dependencies are gated on every pull request with `cargo-deny` (bans, licences,

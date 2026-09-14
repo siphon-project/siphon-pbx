@@ -26,7 +26,7 @@ use crate::session::{
 use crate::site::{OperatorSite, TenantSite};
 
 /// An answer that must not be cached: what it carries is shown this once.
-fn not_cached(body: impl IntoResponse) -> Response {
+pub(crate) fn not_cached(body: impl IntoResponse) -> Response {
     (
         [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         body,
@@ -81,7 +81,7 @@ pub struct CodeBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasswordBody {
-    password: String,
+    pub(crate) password: String,
 }
 
 /// The whole seconds from `now` until `until`, rounded up and never less than one, as `Retry-After`

@@ -2,9 +2,11 @@
 
 import type { Flow } from "../flow/model";
 import type {
+  AssertionCredentialJSON,
   CallRecord,
   CallSummary,
   CallView,
+  CreationOptionsJSON,
   CredentialState,
   Enrolment,
   Extension,
@@ -23,11 +25,14 @@ import type {
   OrganisationRecord,
   OrganisationSystem,
   OverrideReset,
+  Passkey,
   Prompt,
   PublishOutcome,
   QueueRecord,
   QueueSettings,
   RecoveryCodes,
+  RegistrationCredentialJSON,
+  RequestOptionsJSON,
   Schedule,
   ScheduleOutcome,
   ScheduleRecord,
@@ -145,6 +150,26 @@ function secondFactor(prefix: "/session" | "/operator/session") {
 /** Two-step sign-in of an organisation's user or of an operator: the same calls under another path. */
 export type SecondFactorApi = ReturnType<typeof secondFactor>;
 
+/** Passkeys of the account the session under `prefix` is signed in as. A refused passkey or a wrong password
+ *  is a 403, so the page stays signed in. */
+function passkeys(prefix: "/session" | "/operator/session") {
+  return {
+    list: () => get<Passkey[]>(`${prefix}/passkeys`),
+    /** Options for the browser to make a new passkey with, for five minutes. The password is checked first, so
+     *  a wrong one is refused before the browser makes a passkey. */
+    registrationOptions: (password: string) => post<CreationOptionsJSON>(`${prefix}/passkeys/registration`, { password }),
+    /** Stores the passkey the browser made; the password is checked again. */
+    add: (name: string, password: string, credential: RegistrationCredentialJSON) =>
+      post<Passkey>(`${prefix}/passkeys`, { name, password, credential }),
+    rename: (id: string, name: string) => put<Passkey>(`${prefix}/passkeys/${segment(id)}`, { name }),
+    remove: (id: string, password: string) =>
+      request<null>("DELETE", `${prefix}/passkeys/${segment(id)}`, { body: { password } }),
+  };
+}
+
+/** Passkeys of an organisation's user or of an operator: the same calls under another path. */
+export type PasskeysApi = ReturnType<typeof passkeys>;
+
 /** Setting an organisation up with its invite; the administrator's address is the invite's. */
 export interface SetupRequest {
   invite: string;
@@ -165,8 +190,13 @@ export const api = {
   signIn: (email: string, password: string) => post<Me | SecondFactorAsked>("/session", { email, password }),
   /** A wrong code is a 403; one with the code `sign_in_again` means the password has to be given again. */
   completeSignIn: (pending: string, step: SecondStep) => post<Me>("/session/second-factor", { pending, ...step }),
+  /** Options for signing in with a passkey; needs no session. */
+  passkeySignInOptions: () => post<RequestOptionsJSON>("/session/passkey/options"),
+  /** A refused passkey is a 403; one with the code `passkey_expired` means the options have to be asked again. */
+  signInWithPasskey: (credential: AssertionCredentialJSON) => post<Me>("/session/passkey", credential),
   signOut: () => remove("/session"),
   secondFactor: secondFactor("/session"),
+  passkeys: passkeys("/session"),
   /** Ends every other session of the account; this one goes on. A wrong current password is a 403. */
   changePassword: (currentPassword: string, newPassword: string) =>
     put<null>("/session/password", { current_password: currentPassword, new_password: newPassword }),
@@ -191,8 +221,11 @@ export const api = {
     signIn: (email: string, password: string) => post<OperatorMe | SecondFactorAsked>("/operator/session", { email, password }),
     completeSignIn: (pending: string, step: SecondStep) =>
       post<OperatorMe>("/operator/session/second-factor", { pending, ...step }),
+    passkeySignInOptions: () => post<RequestOptionsJSON>("/operator/session/passkey/options"),
+    signInWithPasskey: (credential: AssertionCredentialJSON) => post<OperatorMe>("/operator/session/passkey", credential),
     signOut: () => remove("/operator/session"),
     secondFactor: secondFactor("/operator/session"),
+    passkeys: passkeys("/operator/session"),
     changePassword: (currentPassword: string, newPassword: string) =>
       put<null>("/operator/session/password", { current_password: currentPassword, new_password: newPassword }),
     organisations: {

@@ -7,6 +7,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use siphon_pbx_core::Error;
+use siphon_pbx_core::passkeys::PasskeyRefusal;
 
 /// An error on its way to the client.
 #[derive(Debug)]
@@ -102,6 +103,20 @@ impl ApiError {
         )
     }
 
+    /// As many passkey sign-ins as the limit allows already wait on this site, and nothing was written.
+    /// 429 rather than 403: nothing sent was wrong, and `Retry-After` says when every one waiting now has
+    /// expired.
+    pub fn too_many_passkey_sign_ins(retry_after: u64) -> Self {
+        Self {
+            retry_after: Some(retry_after),
+            ..Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_passkey_sign_ins",
+                "too many passkey sign-ins are waiting here; try again in a few minutes",
+            )
+        }
+    }
+
     /// The request is not acceptable as sent.
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", message)
@@ -156,6 +171,25 @@ impl From<Error> for ApiError {
                     error.to_string(),
                 )
             }
+        }
+    }
+}
+
+impl From<PasskeyRefusal> for ApiError {
+    /// A passkey answer that is not a credential at all is 422. Any other refusal is 403 rather than
+    /// 401, like a wrong code, since the UI signs out on a 401: a ceremony that expired or was already
+    /// answered as `passkey_expired`, so the page starts one again, and everything else as `passkey`.
+    fn from(refusal: PasskeyRefusal) -> Self {
+        let message = refusal.to_string();
+        match refusal {
+            PasskeyRefusal::Malformed(_) => Self::invalid(message),
+            PasskeyRefusal::CeremonyNotFound => {
+                Self::new(StatusCode::FORBIDDEN, "passkey_expired", message)
+            }
+            PasskeyRefusal::Verification(_)
+            | PasskeyRefusal::UnknownCredential
+            | PasskeyRefusal::WrongUser
+            | PasskeyRefusal::PossibleClone => Self::new(StatusCode::FORBIDDEN, "passkey", message),
         }
     }
 }

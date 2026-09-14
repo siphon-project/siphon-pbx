@@ -227,10 +227,26 @@ All notable changes to siphon-pbx are documented here. The format follows
   works only on the hostname it was added on: an organisation's on its own hostnames, an operator's at
   the operator address. Signing in names no account; the passkey's credential id finds it, the user
   handle has to match it, and a signature counter that does not go up refuses the sign-in and is
-  recorded as a possibly copied
-  authenticator. Renaming takes nothing more, deleting takes the password. Adding, renaming, deleting,
-  signing in and a possible copy are in the audit log under the passkey's name. Not reachable from the
-  API yet.
+  recorded as a possibly copied authenticator. Renaming takes nothing more, deleting takes the password.
+  Adding, renaming, deleting, signing in and a possible copy are in the audit log under the passkey's
+  name. Not reachable from the API yet.
+- Signing in with a passkey, for an organisation's users and operators alike. Where the browser can use
+  passkeys, the sign-in page offers "Sign in with a passkey" beside the password form, and a passkey signs
+  in on its own, with no code from an authenticator app. `POST /api/v1/session/passkey/options` gives the
+  options and `POST /api/v1/session/passkey` with the browser's answer signs in, answered like a sign-in
+  with a password. Settings and the sidebar open a Passkeys dialog to add one under a name with the
+  account's password, rename one, and delete one with the password (`GET`/`POST /api/v1/session/passkeys`,
+  `POST .../registration`, `PUT`/`DELETE .../{id}`); an operator has the same under
+  `/api/v1/operator/session`. The password goes with both the request for the options and the new
+  passkey, and a wrong one answers 403 (`password`) and stores nothing. The options follow WebAuthn's
+  JSON form, and no ceremony's answer is cached. A refused passkey answers 403 (`passkey`), an answer to a
+  ceremony that expired or was already answered 403 (`passkey_expired`), and an answer that is no
+  credential at all 422. Once 1000 sign-ins wait on an organisation, or at the operator address, asking
+  for sign-in options there answers 429 (`too_many_passkey_sign_ins`) with `Retry-After` set to the five
+  minutes a ceremony lasts. The origin a browser has to report is the hostname with the scheme and port of
+  `SIPHON_PBX_PUBLIC_URL`, so every hostname has to be reached the way the public URL says; `SECURITY.md`
+  says why. Passkeys need a secure page (HTTPS, or localhost), and the dialog says so anywhere else. Tested
+  end to end with a software authenticator, not yet with a real one.
 
 ### Changed
 

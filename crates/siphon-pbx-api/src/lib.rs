@@ -154,6 +154,23 @@ pub fn router(state: AppState) -> Router {
             "/session/second-factor/recovery-codes",
             post(routes::second_factor::regenerate_recovery_codes),
         )
+        .route(
+            "/session/passkeys",
+            get(routes::passkeys::list).post(routes::passkeys::finish_registration),
+        )
+        .route(
+            "/session/passkeys/registration",
+            post(routes::passkeys::start_registration),
+        )
+        .route(
+            "/session/passkeys/{id}",
+            put(routes::passkeys::rename).delete(routes::passkeys::delete),
+        )
+        .route(
+            "/session/passkey/options",
+            post(routes::passkeys::start_sign_in),
+        )
+        .route("/session/passkey", post(routes::passkeys::sign_in))
         .route("/operator/setup", post(routes::operator::setup))
         .route(
             "/operator/session",
@@ -182,6 +199,27 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/operator/session/second-factor/recovery-codes",
             post(routes::second_factor::operator_regenerate_recovery_codes),
+        )
+        .route(
+            "/operator/session/passkeys",
+            get(routes::passkeys::operator_list)
+                .post(routes::passkeys::operator_finish_registration),
+        )
+        .route(
+            "/operator/session/passkeys/registration",
+            post(routes::passkeys::operator_start_registration),
+        )
+        .route(
+            "/operator/session/passkeys/{id}",
+            put(routes::passkeys::operator_rename).delete(routes::passkeys::operator_delete),
+        )
+        .route(
+            "/operator/session/passkey/options",
+            post(routes::passkeys::operator_start_sign_in),
+        )
+        .route(
+            "/operator/session/passkey",
+            post(routes::passkeys::operator_sign_in),
         )
         .route(
             "/operator/organisations",

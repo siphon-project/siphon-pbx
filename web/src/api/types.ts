@@ -66,6 +66,63 @@ export interface RecoveryCodes {
   recovery_codes: string[];
 }
 
+/** A passkey of the signed-in account. It signs in on its hostname only. */
+export interface Passkey {
+  id: string;
+  name: string;
+  hostname: string;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+/** A passkey the browser is told about, its id in base64url. */
+export interface CredentialDescriptorJSON {
+  type: "public-key";
+  id: string;
+  transports: string[];
+}
+
+/** Options for making a passkey, in WebAuthn's JSON form: every byte string in base64url. */
+export interface CreationOptionsJSON {
+  rp: { id: string; name: string };
+  user: { id: string; name: string; displayName: string };
+  challenge: string;
+  pubKeyCredParams: { type: "public-key"; alg: number }[];
+  timeout: number;
+  excludeCredentials: CredentialDescriptorJSON[];
+  authenticatorSelection: { residentKey: "required"; requireResidentKey: boolean; userVerification: "required" };
+  attestation: "none";
+}
+
+/** Options for signing in with a passkey, in WebAuthn's JSON form. */
+export interface RequestOptionsJSON {
+  challenge: string;
+  timeout: number;
+  rpId: string;
+  allowCredentials: CredentialDescriptorJSON[];
+  userVerification: "required";
+}
+
+/** A new passkey, in WebAuthn's JSON form. */
+export interface RegistrationCredentialJSON {
+  id: string;
+  rawId: string;
+  type: string;
+  response: { clientDataJSON: string; attestationObject: string; transports: string[] };
+  clientExtensionResults: Record<string, unknown>;
+  authenticatorAttachment: string | null;
+}
+
+/** A passkey's answer to a sign-in, in WebAuthn's JSON form. */
+export interface AssertionCredentialJSON {
+  id: string;
+  rawId: string;
+  type: string;
+  response: { clientDataJSON: string; authenticatorData: string; signature: string; userHandle: string | null };
+  clientExtensionResults: Record<string, unknown>;
+  authenticatorAttachment: string | null;
+}
+
 /** An invite neither accepted nor expired. Its link was shown once, when it was issued. */
 export interface OpenInvite {
   email: string;

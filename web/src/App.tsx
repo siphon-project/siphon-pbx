@@ -144,6 +144,11 @@ export function App() {
             const { operator } = await api.operator.completeSignIn(pending, step);
             setBoot({ state: "operator", operator });
           }}
+          passkeyOptions={api.operator.passkeySignInOptions}
+          signInWithPasskey={async (credential) => {
+            const { operator } = await api.operator.signInWithPasskey(credential);
+            setBoot({ state: "operator", operator });
+          }}
         />
       );
       break;
@@ -165,6 +170,8 @@ export function App() {
             return null;
           }}
           completeSignIn={async (pending, step) => signedIn(await api.completeSignIn(pending, step))}
+          passkeyOptions={api.passkeySignInOptions}
+          signInWithPasskey={async (credential) => signedIn(await api.signInWithPasskey(credential))}
         />
       );
       break;
@@ -280,6 +287,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
             signOut={api.signOut}
             changePassword={api.changePassword}
             secondFactor={api.secondFactor}
+            passkeys={api.passkeys}
             onSignedOut={onSignedOut}
           />
           <LiveStatus />

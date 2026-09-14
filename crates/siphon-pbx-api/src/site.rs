@@ -35,9 +35,10 @@ pub enum Site {
 /// afresh, so a hostname given to or taken from an organisation counts at once on every instance. A
 /// host that is no site gets 404 on everything but the status.
 pub async fn resolve(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
-    let site = match request_host(&request) {
-        Some(host) if &host == state.public_address.host() => Site::Operator,
-        Some(host) => match hostnames::tenant_for(&state.database, &host).await {
+    let host = request_host(&request);
+    let site = match &host {
+        Some(host) if host == state.public_address.host() => Site::Operator,
+        Some(host) => match hostnames::tenant_for(&state.database, host).await {
             Ok(Some(tenant)) => Site::Tenant(tenant),
             Ok(None) => Site::Unknown,
             Err(error) => return ApiError::from(error).into_response(),
@@ -53,7 +54,27 @@ pub async fn resolve(State(state): State<AppState>, mut request: Request, next: 
         .into_response();
     }
     request.extensions_mut().insert(site);
+    if let Some(host) = host {
+        request.extensions_mut().insert(RequestHost(host));
+    }
     next.run(request).await
+}
+
+/// The hostname a request was sent to, which a passkey ceremony is for. Handlers that take it answer 404
+/// when the request named no hostname, which only a request to no site does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestHost(pub Hostname);
+
+impl<S: Send + Sync> FromRequestParts<S> for RequestHost {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, ApiError> {
+        parts
+            .extensions
+            .get::<RequestHost>()
+            .cloned()
+            .ok_or_else(not_here)
+    }
 }
 
 /// The host a request was sent to: the authority of an absolute request URI (which HTTP/2 always
