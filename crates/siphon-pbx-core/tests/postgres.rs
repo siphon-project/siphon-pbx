@@ -8,7 +8,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use serde_json::{Value, json};
-use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
+use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged, ResetFor};
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
 use siphon_pbx_core::audit::{self, Actor, AuditScope};
 use siphon_pbx_core::calls::{self, CallRecord};
@@ -20,7 +20,9 @@ use siphon_pbx_core::flows::{self, PublishOutcome};
 use siphon_pbx_core::hostnames::{self, Hostname, PublicAddress};
 use siphon_pbx_core::invites;
 use siphon_pbx_core::mailboxes::{self, MailboxSettings};
-use siphon_pbx_core::migrate::{MIGRATIONS, Migration, MigrationError, latest_version, migrate};
+use siphon_pbx_core::migrate::{
+    MIGRATIONS, Migration, MigrationError, latest_version, migrate, schema_version,
+};
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::passkeys::{self, Finished, PasskeyRefusal, RelyingParty};
@@ -339,6 +341,28 @@ async fn migrations_apply_once() {
         .expect("migrate again");
     assert!(second.applied.is_empty());
     assert_eq!(second.schema_version, latest_version());
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_schema_version_is_the_newest_migration_applied_and_zero_before_any() {
+    let test = TestDatabase::empty().await.expect("test database");
+    let mut connection = test.database.get().await.expect("connection");
+    assert_eq!(
+        schema_version(&*connection).await.expect("version"),
+        0,
+        "a database never migrated"
+    );
+    migrate(&mut connection, &MIGRATIONS[..3])
+        .await
+        .expect("migrate part of the way");
+    assert_eq!(schema_version(&*connection).await.expect("version"), 3);
+    migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    assert_eq!(
+        schema_version(&*connection).await.expect("version"),
+        latest_version()
+    );
     drop(connection);
     test.finish().await.expect("cleanup");
 }
@@ -4266,6 +4290,293 @@ async fn an_operator_changes_their_own_password_and_only_their_other_sessions_en
     assert_eq!(entry.actor_kind, audit::ActorKind::Operator);
     assert_eq!(entry.organisation_id, None);
     assert!(no_password_is_logged(&test).await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_forgotten_password_is_reset_for_one_user_and_every_way_in_the_old_one_opened_ends() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let issuer = the_operator(&test).await;
+    let other = other_organisation(&test, &issuer).await;
+
+    // The administrator has two-step sign-in on, is signed in on two devices, is half way through
+    // signing in on a third and is adding a passkey. A colleague in the same organisation and the same
+    // address's account in another organisation are signed in too.
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let enrolled_in = session_token(&test, by).await;
+    turn_on(&test, by, &enrolled_in).await;
+    let phone = sessions::start(database, &user).await.expect("session");
+    let laptop = sessions::start(database, &user).await.expect("session");
+    pending_administrator(&test, &tenant).await;
+    registration_options(&test, by, "office.test").await;
+    let connection = database.get().await.expect("connection");
+    let colleague: String = connection
+        .query_one(
+            "INSERT INTO users (tenant_id, email, name, password_hash)
+             VALUES ($1::text::uuid, 'colleague@example.com', 'Sam Carter', $2) RETURNING id::text",
+            &[&tenant.as_str(), &password::hash(PASSWORD).expect("hash")],
+        )
+        .await
+        .expect("a colleague")
+        .get(0);
+    connection
+        .execute(
+            "INSERT INTO users (tenant_id, email, name, password_hash)
+             VALUES ($1::text::uuid, 'visitor@example.com', 'Kim Lee', $2)",
+            &[&other.as_str(), &password::hash(PASSWORD).expect("hash")],
+        )
+        .await
+        .expect("a user of the other organisation");
+    drop(connection);
+    let colleague = sessions::start(database, &UserId::new(colleague))
+        .await
+        .expect("session");
+    let elsewhere = sessions::sign_in(database, &other, "admin@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    assert_eq!(
+        rows_of(&test, "pending_sign_ins", "user_id", user.as_str()).await,
+        1
+    );
+    assert_eq!(
+        rows_of(&test, "passkey_ceremonies", "user_id", user.as_str()).await,
+        1
+    );
+    let before = latest_entry(&test, AuditScope::Everything).await;
+
+    // An address with no account in the organisation, another organisation's user, an operator's address
+    // asked for as a user's and a user's asked for as an operator's find nobody, and change nothing.
+    for nobody in [
+        ResetFor::User {
+            tenant: &tenant,
+            email: "nobody@example.com",
+        },
+        ResetFor::User {
+            tenant: &tenant,
+            email: "visitor@example.com",
+        },
+        ResetFor::User {
+            tenant: &tenant,
+            email: "operator@example.com",
+        },
+        ResetFor::Operator {
+            email: "admin@example.com",
+        },
+    ] {
+        assert!(
+            accounts::reset_password(database, nobody)
+                .await
+                .expect("looked up")
+                .is_none()
+        );
+    }
+    assert!(user_signed_in(&test, &tenant, &laptop.token).await);
+    assert_eq!(
+        latest_entry(&test, AuditScope::Everything).await.id,
+        before.id
+    );
+
+    // The address is found as sign-in finds it, whatever its case and the spaces around it.
+    let reset = accounts::reset_password(
+        database,
+        ResetFor::User {
+            tenant: &tenant,
+            email: " Admin@Example.com ",
+        },
+    )
+    .await
+    .expect("reset")
+    .expect("the administrator");
+    assert_eq!(reset.email, "admin@example.com");
+    assert!(reset.second_factor);
+    assert_eq!(reset.password.chars().count(), 24);
+    assert!(password::check_strength(&reset.password).is_ok());
+
+    // The reset is logged under the account, in its organisation only, with no password in it.
+    let entry = latest_entry(&test, AuditScope::Tenant(&tenant)).await;
+    assert_eq!(
+        (
+            entry.action.as_str(),
+            entry.subject.as_str(),
+            entry.actor.as_str()
+        ),
+        ("password.reset", "admin@example.com", "Alex Morgan")
+    );
+    assert_eq!(entry.actor_kind, audit::ActorKind::User);
+    assert_ne!(
+        latest_entry(&test, AuditScope::Tenant(&other)).await.action,
+        "password.reset"
+    );
+    assert!(none_is_logged(&test, &[reset.password.as_str()]).await);
+
+    // Every session of the account has ended, and so have its pending sign-in and the passkey it was
+    // adding: each was proven with the password that was forgotten.
+    assert!(!user_signed_in(&test, &tenant, &phone.token).await);
+    assert!(!user_signed_in(&test, &tenant, &laptop.token).await);
+    for table in ["sessions", "pending_sign_ins", "passkey_ceremonies"] {
+        assert_eq!(
+            rows_of(&test, table, "user_id", user.as_str()).await,
+            0,
+            "{table}"
+        );
+    }
+    // Everyone else's are untouched.
+    assert!(user_signed_in(&test, &tenant, &colleague.token).await);
+    assert!(user_signed_in(&test, &other, &elsewhere.token).await);
+    assert!(
+        sessions::sign_in(database, &other, "admin@example.com", PASSWORD, now())
+            .await
+            .expect("sign in")
+            .is_some()
+    );
+    // The forgotten password no longer signs in. The new one does, and the authenticator app is still
+    // asked for.
+    assert!(
+        sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
+            .await
+            .expect("sign in")
+            .is_none()
+    );
+    pending_of(
+        sessions::sign_in(
+            database,
+            &tenant,
+            "admin@example.com",
+            &reset.password,
+            now(),
+        )
+        .await
+        .expect("sign in"),
+    );
+    assert!(status_of(&test, by).await.enabled);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_forgotten_operator_password_is_reset_and_only_that_operators_ways_in_end() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+
+    // The operator is signed in on two devices and is adding a passkey; a second operator and the
+    // organisation's administrator are signed in too.
+    let operator = the_operator(&test).await;
+    let by = Actor::Operator(&operator);
+    let desk = operators::start_session(database, &operator.operator_id)
+        .await
+        .expect("session");
+    let laptop = operators::start_session(database, &operator.operator_id)
+        .await
+        .expect("session");
+    registration_options(&test, by, "pbx.test").await;
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO operators (email, name, password_hash)
+             VALUES ('second@example.com', 'Sam Carter', $1)",
+            &[&password::hash(PASSWORD).expect("hash")],
+        )
+        .await
+        .expect("a second operator");
+    let second = operators::sign_in(database, "second@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    let administrator = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    let operator_id = operator.operator_id.as_str();
+    assert_eq!(
+        rows_of(
+            &test,
+            "operator_passkey_ceremonies",
+            "operator_id",
+            operator_id
+        )
+        .await,
+        1
+    );
+    let before = latest_entry(&test, AuditScope::Everything).await;
+
+    assert!(
+        accounts::reset_password(
+            database,
+            ResetFor::Operator {
+                email: "nobody@example.com"
+            }
+        )
+        .await
+        .expect("looked up")
+        .is_none()
+    );
+    assert_eq!(
+        latest_entry(&test, AuditScope::Everything).await.id,
+        before.id
+    );
+
+    let reset = accounts::reset_password(
+        database,
+        ResetFor::Operator {
+            email: "operator@example.com",
+        },
+    )
+    .await
+    .expect("reset")
+    .expect("the operator");
+    assert_eq!(reset.email, "operator@example.com");
+    assert!(!reset.second_factor);
+
+    // An operator's reset belongs to the system, not to an organisation.
+    let entry = latest_entry(&test, AuditScope::Everything).await;
+    assert_eq!(
+        (
+            entry.action.as_str(),
+            entry.subject.as_str(),
+            entry.actor.as_str()
+        ),
+        ("password.reset", "operator@example.com", "Robin Hale")
+    );
+    assert_eq!(entry.actor_kind, audit::ActorKind::Operator);
+    assert_eq!(entry.organisation_id, None);
+    assert!(none_is_logged(&test, &[reset.password.as_str()]).await);
+
+    assert!(!operator_signed_in(&test, &desk.token).await);
+    assert!(!operator_signed_in(&test, &laptop.token).await);
+    for table in ["operator_sessions", "operator_passkey_ceremonies"] {
+        assert_eq!(
+            rows_of(&test, table, "operator_id", operator_id).await,
+            0,
+            "{table}"
+        );
+    }
+    assert!(operator_signed_in(&test, &second.token).await);
+    assert!(user_signed_in(&test, &tenant, &administrator.token).await);
+    assert!(
+        operators::sign_in(database, "operator@example.com", PASSWORD, now())
+            .await
+            .expect("sign in")
+            .is_none()
+    );
+    assert!(
+        operators::sign_in(database, "operator@example.com", &reset.password, now())
+            .await
+            .expect("sign in")
+            .is_some()
+    );
+    assert!(
+        operators::sign_in(database, "second@example.com", PASSWORD, now())
+            .await
+            .expect("sign in")
+            .is_some()
+    );
     test.finish().await.expect("cleanup");
 }
 

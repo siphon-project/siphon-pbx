@@ -199,6 +199,21 @@ office_status() {
     --resolve "office.test:$port:127.0.0.1" "http://office.test:$port/api/v1$1"
 }
 
+# operator_status <path>: the HTTP status the operator gets for a GET of the path.
+operator_status() {
+  curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$operator_cookies" \
+    --resolve "pbx.test:$port:127.0.0.1" "http://pbx.test:$port/api/v1$1"
+}
+
+# reset_password <reset-password arguments>: resets a forgotten password with the command, as whoever
+# runs the stack does; prints the password it gave out.
+reset_password() {
+  local output
+  output="$(compose run --rm --no-deps -T siphon-pbx reset-password "$@")" ||
+    fail "siphon-pbx reset-password $* failed"
+  grep -m 1 -E '^    [^ ]+$' <<<"$output" | tr -d ' '
+}
+
 step "starting the telephony stack"
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 compose up --detach --build --quiet-pull
@@ -315,5 +330,32 @@ for _ in $(seq 20); do
   sleep 0.5
 done
 [ "$listed" = "$expected" ] || fail "the call log lists $listed, not $expected"
+
+step "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"
+[ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"
+[ "$(operator_status /operator/session)" = 200 ] || fail "the operator was not signed in before the reset"
+office_password="$(reset_password --organisation office.test admin@example.com)"
+[ "${#office_password}" -eq 24 ] || fail "reset-password printed no new password for the administrator"
+[ "$(office_status /session)" = 401 ] || fail "the administrator's session outlived the reset"
+[ "$(operator_status /operator/session)" = 200 ] || fail "resetting the administrator's password ended the operator's session"
+if api_call POST /session '{"email": "admin@example.com", "password": "correct horse battery staple"}' >/dev/null 2>&1; then
+  fail "the forgotten password still signs the administrator in"
+fi
+api_call POST /session "$(jq -cn --arg password "$office_password" \
+  '{email: "admin@example.com", password: $password}')" >/dev/null
+[ "$(office_status /session)" = 200 ] || fail "the new password did not sign the administrator in"
+api_call GET '/audit?limit=20' |
+  jq -e 'any(.[]; .action == "password.reset" and .subject == "admin@example.com")' >/dev/null ||
+  fail "the organisation's audit log does not show the reset"
+operator_password="$(reset_password --operator operator@example.com)"
+[ "${#operator_password}" -eq 24 ] || fail "reset-password printed no new password for the operator"
+[ "$(operator_status /operator/session)" = 401 ] || fail "the operator's session outlived the reset"
+[ "$(office_status /session)" = 200 ] || fail "resetting the operator's password ended the administrator's session"
+operator_call POST /operator/session "$(jq -cn --arg password "$operator_password" \
+  '{email: "operator@example.com", password: $password}')" >/dev/null
+[ "$(operator_status /operator/session)" = 200 ] || fail "the new password did not sign the operator in"
+operator_call GET '/operator/audit?limit=20' |
+  jq -e 'any(.[]; .action == "password.reset" and .subject == "operator@example.com")' >/dev/null ||
+  fail "the audit log does not show the operator's reset"
 
 step "passed"

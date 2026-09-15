@@ -67,6 +67,15 @@ addresses cannot be one, and any address that is neither shows nothing.
 Behind a reverse proxy, pass the Host header through unchanged (`proxy_set_header Host $host;` in
 nginx): it is how siphon-pbx tells the operator console and each organisation apart.
 
+A forgotten password is reset where siphon-pbx runs, by whoever can run it there:
+
+```sh
+docker compose run --rm --no-deps siphon-pbx reset-password --operator operator@example.com
+docker compose run --rm --no-deps siphon-pbx reset-password --organisation office.example.com admin@example.com
+```
+
+It prints a new password once and ends every session of the account. Two-step sign-in and passkeys stay.
+
 From source, against a Postgres of your own:
 
 ```sh

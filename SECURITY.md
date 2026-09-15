@@ -43,6 +43,18 @@ until the first tagged release.
 - **Behind a reverse proxy, pass Host through unchanged.** A proxy that rewrites Host to one name makes
   every request look like that one site.
 
+## Forgotten passwords
+
+- **Reset only where siphon-pbx runs.** There is no reset link and no reset by e-mail.
+  `siphon-pbx reset-password` runs with the server's own configuration, so only someone who can already
+  read the database and the secrets can reset a password, and the new password gives them nothing they
+  did not have.
+- **A reset ends every way in that the old password opened.** The account's sessions, its pending
+  sign-ins and any passkey it was part way through adding end with it. Its two-step sign-in and its
+  passkeys stay: forgetting a password is not losing an authenticator.
+- **A reset is logged.** It is in the audit log as `password.reset`, under the account itself, with no
+  password in it. The new password is printed once and kept nowhere but as its hash.
+
 ## Secrets at rest
 
 - **Hashed where they only have to be checked.** Sign-in passwords are PBKDF2 hashes, phone passwords

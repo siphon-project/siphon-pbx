@@ -276,6 +276,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   pages: a new prompt is an upload, converted in the browser first when it is not WAV, and changing a
   prompt renames it or replaces its audio in place. Escape or the close button closes it, and whatever
   was not saved is dropped.
+- `siphon-pbx reset-password`, for a forgotten password: `--operator <email>` for an operator, and
+  `--organisation <hostname> <email>` for a user of the organisation on that hostname. It runs where
+  siphon-pbx runs, with the server's configuration (in the compose stack, `docker compose run --rm
+  --no-deps siphon-pbx reset-password ...`), and prints a new 24-character password once. Every session
+  of the account ends, with its pending sign-ins and any passkey it was part way through adding, while
+  its two-step sign-in and its passkeys stay. The reset is in the audit log as `password.reset` under
+  the account itself. It never migrates: against a database at another schema than its release's, it
+  says so and changes nothing.
 
 ### Changed
 

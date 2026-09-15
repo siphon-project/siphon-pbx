@@ -6,6 +6,9 @@
 //!                                            create the secrets a compose stack needs, if missing
 //! siphon-pbx init-telephony <secrets> <dir>  write siphon-sip's configuration for the telephony stack
 //! siphon-pbx probe [--wait <secs>] <url>...  wait until every http URL answers 200
+//! siphon-pbx reset-password --operator <email>
+//! siphon-pbx reset-password --organisation <hostname> <email>
+//!                                            reset a forgotten password and end the account's sessions
 //! siphon-pbx --version
 //! ```
 //!
@@ -17,6 +20,7 @@
 
 mod capture;
 mod probe;
+mod reset;
 mod secrets;
 mod telephony;
 
@@ -53,6 +57,11 @@ usage:
                                              the master key owned by <uid> (default 10001)
   siphon-pbx init-telephony <secrets> <dir>  write siphon-sip's siphon.yaml into <dir>
   siphon-pbx probe [--wait <secs>] <url>...  wait until every http://<ip>:<port>/ URL answers 200
+  siphon-pbx reset-password --operator <email>
+  siphon-pbx reset-password --organisation <hostname> <email>
+                                             give a forgotten password up for a new one, shown once,
+                                             and end the account's sessions; reads the server's
+                                             configuration
   siphon-pbx --version
 
 The configuration file is optional (YAML); SIPHON_PBX_CONFIG names one too. Environment variables
@@ -68,6 +77,7 @@ enum Command {
     InitSecrets { directory: PathBuf, key_owner: u32 },
     InitTelephony { secrets: PathBuf, config: PathBuf },
     Probe { wait: Duration, urls: Vec<String> },
+    ResetPassword(reset::Account),
     Version,
     Help,
 }
@@ -114,6 +124,25 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
                 wait,
                 urls: urls.to_vec(),
             })
+        }
+        [command, flag, email]
+            if command == "reset-password" && flag == "--operator" && !email.starts_with('-') =>
+        {
+            Ok(Command::ResetPassword(reset::Account::Operator {
+                email: email.clone(),
+            }))
+        }
+        [command, flag, hostname, email]
+            if command == "reset-password"
+                && flag == "--organisation"
+                && !email.starts_with('-') =>
+        {
+            Ok(Command::ResetPassword(reset::Account::User {
+                hostname: hostnames::Hostname::parse(hostname).map_err(|error| {
+                    format!("--organisation takes one of the organisation's hostnames: {error}")
+                })?,
+                email: email.clone(),
+            }))
         }
         [flag] if flag == "--version" || flag == "-V" => Ok(Command::Version),
         [flag] if flag == "--help" || flag == "-h" => Ok(Command::Help),
@@ -184,6 +213,28 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::ResetPassword(account) => {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("cannot start the async runtime: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match runtime.block_on(reset::run(&account)) {
+                Ok(report) => {
+                    println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::Serve { config } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
@@ -523,6 +574,54 @@ mod tests {
             &["init-secrets", "--key-owner", "1000"],
             &["init-secrets", "--key-owner"],
             &["init-secrets", "--owner", "1000", "/secrets"],
+        ] {
+            assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn reset_password_names_an_operator_or_an_organisations_user() {
+        match parse(&arguments(&[
+            "reset-password",
+            "--operator",
+            "operator@example.com",
+        ])) {
+            Ok(Command::ResetPassword(reset::Account::Operator { email })) => {
+                assert_eq!(email, "operator@example.com");
+            }
+            other => panic!("expected an operator's reset, got {other:?}"),
+        }
+        match parse(&arguments(&[
+            "reset-password",
+            "--organisation",
+            "Office.Example.com.",
+            "admin@example.com",
+        ])) {
+            Ok(Command::ResetPassword(reset::Account::User { hostname, email })) => {
+                assert_eq!(hostname.to_string(), "office.example.com");
+                assert_eq!(email, "admin@example.com");
+            }
+            other => panic!("expected a user's reset, got {other:?}"),
+        }
+        for refused in [
+            &["reset-password"][..],
+            &["reset-password", "admin@example.com"],
+            &["reset-password", "--operator"],
+            &[
+                "reset-password",
+                "--operator",
+                "operator@example.com",
+                "again",
+            ],
+            &["reset-password", "--organisation"],
+            &["reset-password", "--organisation", "office.example.com"],
+            &[
+                "reset-password",
+                "--organisation",
+                "not a hostname",
+                "admin@example.com",
+            ],
+            &["reset-password", "--user", "admin@example.com"],
         ] {
             assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
         }

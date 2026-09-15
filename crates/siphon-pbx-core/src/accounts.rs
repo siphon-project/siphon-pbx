@@ -1,6 +1,10 @@
-//! An account changing its own password, a user's and an operator's alike. The change is proven by the
-//! session it is made in and the current password, and the account's other sessions end with it:
-//! whoever changes a password because it leaked wants every device that used it signed out.
+//! An account's password, a user's and an operator's alike: changed by its owner, or reset from the
+//! command line when it has been forgotten.
+//!
+//! A change is proven by the session it is made in and the current password, and the account's other
+//! sessions end with it: whoever changes a password because it leaked wants every device that used it
+//! signed out. A reset is proven by being able to run siphon-pbx against its database at all, and ends
+//! every way in that the forgotten password opened.
 
 use serde::Deserialize;
 use tokio_postgres::Transaction;
@@ -8,8 +12,9 @@ use tokio_postgres::Transaction;
 use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::password;
-use crate::sessions::{check_password, hash_password};
+use crate::operators::SessionOperator;
+use crate::sessions::{SessionUser, check_password, hash_password};
+use crate::{OperatorId, TenantId, UserId, password, second_factor, sip_credentials};
 
 /// A password change, as the account's owner sends it. No `Debug`, so neither password can end up in
 /// a log.
@@ -130,4 +135,151 @@ pub(crate) async fn locked_password_hash(
         }
     };
     Ok(row.map(|row| row.get::<_, String>(0)))
+}
+
+/// Whose forgotten password to reset: an operator, or a user of one organisation, by the address they
+/// sign in with. The address is found as sign-in finds it, whatever its case and the space around it.
+#[derive(Debug, Clone, Copy)]
+pub enum ResetFor<'a> {
+    Operator {
+        email: &'a str,
+    },
+    User {
+        tenant: &'a TenantId,
+        email: &'a str,
+    },
+}
+
+/// A password just reset. This is the only time it is shown; no `Debug`, so it cannot end up in a log.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PasswordReset {
+    /// The account's address, as it is stored.
+    pub email: String,
+    /// The new password, generated as a phone's is.
+    pub password: String,
+    /// Whether signing in still asks for a code from the authenticator app, which a reset leaves on.
+    pub second_factor: bool,
+}
+
+/// The account a reset found, as the audit log names it.
+enum Found {
+    User(SessionUser),
+    Operator(SessionOperator),
+}
+
+impl Found {
+    fn actor(&self) -> Actor<'_> {
+        match self {
+            Self::User(user) => Actor::User(user),
+            Self::Operator(operator) => Actor::Operator(operator),
+        }
+    }
+}
+
+/// Give `account` a new, generated password, for someone who has forgotten theirs and can run
+/// siphon-pbx against its database (`siphon-pbx reset-password`), which already gives them more than
+/// the password would. In one transaction the password is replaced and every session of the account
+/// ends, with its pending sign-ins and any passkey it was part way through adding, since each of those
+/// was proven with the old password. Its second factor and its passkeys stay. The reset is in the
+/// audit log as `password.reset` under the account itself, since the command line has no account of
+/// its own. `None`, with nothing changed, when there is no such account.
+pub async fn reset_password(
+    database: &Database,
+    account: ResetFor<'_>,
+) -> Result<Option<PasswordReset>> {
+    // Made and hashed before the account's row is locked, since hashing takes a while.
+    let new_password = sip_credentials::new_password()?;
+    let password_hash = hash_password(&new_password).await?;
+
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let found = match account {
+        ResetFor::User { tenant, email } => {
+            let Some(row) = transaction
+                .query_opt(
+                    "SELECT id::text, name, email FROM users
+                     WHERE tenant_id = $1::text::uuid AND lower(email) = lower($2)
+                     FOR UPDATE",
+                    &[&tenant.as_str(), &email.trim()],
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            let user = SessionUser {
+                user_id: UserId::new(row.get::<_, String>(0)),
+                tenant_id: tenant.clone(),
+                name: row.get(1),
+                email: row.get(2),
+            };
+            transaction
+                .execute(
+                    "UPDATE users SET password_hash = $2 WHERE id = $1::text::uuid",
+                    &[&user.user_id.as_str(), &password_hash],
+                )
+                .await?;
+            for ended in ["sessions", "pending_sign_ins", "passkey_ceremonies"] {
+                transaction
+                    .execute(
+                        &format!("DELETE FROM {ended} WHERE user_id = $1::text::uuid"),
+                        &[&user.user_id.as_str()],
+                    )
+                    .await?;
+            }
+            Found::User(user)
+        }
+        ResetFor::Operator { email } => {
+            let Some(row) = transaction
+                .query_opt(
+                    "SELECT id::text, name, email FROM operators
+                     WHERE lower(email) = lower($1)
+                     FOR UPDATE",
+                    &[&email.trim()],
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            let operator = SessionOperator {
+                operator_id: OperatorId::new(row.get::<_, String>(0)),
+                name: row.get(1),
+                email: row.get(2),
+            };
+            transaction
+                .execute(
+                    "UPDATE operators SET password_hash = $2 WHERE id = $1::text::uuid",
+                    &[&operator.operator_id.as_str(), &password_hash],
+                )
+                .await?;
+            for ended in [
+                "operator_sessions",
+                "operator_pending_sign_ins",
+                "operator_passkey_ceremonies",
+            ] {
+                transaction
+                    .execute(
+                        &format!("DELETE FROM {ended} WHERE operator_id = $1::text::uuid"),
+                        &[&operator.operator_id.as_str()],
+                    )
+                    .await?;
+            }
+            Found::Operator(operator)
+        }
+    };
+    let actor = found.actor();
+    audit::record(
+        &transaction,
+        actor.organisation(),
+        actor,
+        "password.reset",
+        actor.email(),
+    )
+    .await?;
+    transaction.commit().await?;
+    let second_factor = second_factor::status(database, actor).await?.enabled;
+    Ok(Some(PasswordReset {
+        email: actor.email().to_owned(),
+        password: new_password,
+        second_factor,
+    }))
 }

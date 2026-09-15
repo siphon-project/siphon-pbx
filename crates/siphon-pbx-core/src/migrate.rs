@@ -20,7 +20,7 @@
 
 use std::time::Duration;
 
-use tokio_postgres::Client;
+use tokio_postgres::{Client, GenericClient};
 
 use crate::error::Error;
 
@@ -158,6 +158,25 @@ pub const MIGRATIONS: &[Migration] = &[
 /// The schema version this release is written against.
 pub fn latest_version() -> i32 {
     MIGRATIONS.last().map_or(0, |migration| migration.version)
+}
+
+/// The newest schema version applied to the database behind `client`, or 0 when no release has migrated
+/// it. It only reads, for a command that has to find the schema it was written for rather than migrate.
+pub async fn schema_version(client: &impl GenericClient) -> std::result::Result<i32, Error> {
+    let migrated: bool = client
+        .query_one("SELECT to_regclass('schema_migrations') IS NOT NULL", &[])
+        .await?
+        .get(0);
+    if !migrated {
+        return Ok(0);
+    }
+    Ok(client
+        .query_one(
+            "SELECT coalesce(max(version), 0) FROM schema_migrations",
+            &[],
+        )
+        .await?
+        .get(0))
 }
 
 /// Serialises migrations between processes. An arbitrary constant; it only has to be the same in
