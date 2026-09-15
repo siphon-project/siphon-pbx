@@ -2,6 +2,7 @@
 
 import type { Flow } from "../flow/model";
 import type {
+  ApiToken,
   AssertionCredentialJSON,
   CallRecord,
   CallSummary,
@@ -14,12 +15,14 @@ import type {
   FlowSummary,
   FlowVersion,
   Invitation,
+  IssuedApiToken,
   IssuedCredential,
   InviteDetails,
   Mailbox,
   MailboxSettings,
   MakeLiveOutcome,
   Me,
+  NewApiToken,
   OperatorMe,
   Organisation,
   OrganisationRecord,
@@ -253,6 +256,12 @@ export const api = {
     remove: (number: string) => remove(`/extensions/${segment(number)}`),
   },
 
+  /** The organisation's API tokens, which programs use to reach its MCP endpoint. */
+  tokens: {
+    list: () => get<ApiToken[]>("/tokens"),
+    issue: (token: NewApiToken) => post<IssuedApiToken>("/tokens", token),
+    revoke: (id: string) => remove(`/tokens/${segment(id)}`),
+  },
   /** The SIP credentials extensions' phones register with. */
   credentials: {
     list: () => get<CredentialState[]>("/credentials"),

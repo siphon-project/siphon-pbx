@@ -25,6 +25,7 @@ import { Settings } from "./pages/Settings";
 import { SetupWizard } from "./pages/Setup";
 import { SignIn } from "./pages/SignIn";
 import { Toggles } from "./pages/Toggles";
+import { Tokens } from "./pages/Tokens";
 import { Trunks } from "./pages/Trunks";
 import { UnknownSite } from "./pages/UnknownSite";
 import { Link, match, navigate, useLocation } from "./router";
@@ -244,6 +245,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
       label: "System",
       entries: [
         { to: "/trunks", label: "Trunks", icon: "server" },
+        { to: "/tokens", label: "API tokens", icon: "shield" },
         { to: "/settings", label: "Settings", icon: "settings" },
       ],
     },
@@ -259,6 +261,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   else if (path.startsWith("/voicemail")) page = <Mailboxes />;
   else if (path.startsWith("/prompts")) page = <Prompts />;
   else if (path.startsWith("/trunks")) page = <Trunks />;
+  else if (path.startsWith("/tokens")) page = <Tokens />;
   else if (path.startsWith("/settings")) page = <Settings me={me} />;
   else page = <Flows />;
 

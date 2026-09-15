@@ -251,6 +251,36 @@ export interface Trunk {
   updated_at: string;
 }
 
+/** What an API token may do. */
+export type ApiTokenScope = "flows:read";
+
+/** An API token as the list shows it: never the token itself. */
+export interface ApiToken {
+  id: string;
+  name: string;
+  /** The token's last four characters, to tell tokens apart. */
+  hint: string;
+  scopes: ApiTokenScope[];
+  /** Who issued it, if their account still exists. */
+  created_by: string | null;
+  created_at: string;
+  expires_at: string;
+  last_used_at: string | null;
+}
+
+/** A token to issue. */
+export interface NewApiToken {
+  name: string;
+  scopes: ApiTokenScope[];
+  /** Days until it expires; the server takes 1 to 365, and 90 when this is left out. */
+  expires_in_days?: number;
+}
+
+/** A token just issued: this is the only time the token itself is shown. */
+export interface IssuedApiToken extends ApiToken {
+  token: string;
+}
+
 export interface Prompt {
   id: string;
   name: string;

@@ -284,6 +284,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   its two-step sign-in and its passkeys stay. The reset is in the audit log as `password.reset` under
   the account itself. It never migrates: against a database at another schema than its release's, it
   says so and changes nothing.
+- An API tokens page, under System: an administrator issues a token with a name and a lifetime of 30,
+  90 or 365 days and copies it from a dialog that shows it once, with the organisation's MCP
+  endpoint. The list shows who issued each token, when it was last used and when it expires, and
+  revokes a token after asking.
 
 ### Changed
 
