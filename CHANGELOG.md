@@ -269,6 +269,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   `SIPHON_PBX_PUBLIC_URL`, so every hostname has to be reached the way the public URL says; `SECURITY.md`
   says why. Passkeys need a secure page (HTTPS, or localhost), and the dialog says so anywhere else. Tested
   end to end with a software authenticator, not yet with a real one.
+- Schedules, queues and prompts are made without leaving the flow editor. Under a time schedule block's
+  schedule, a queue block's queue and an announcement's or IVR menu's prompts, the block inspector opens
+  a drawer over itself to make a new one, which the block picks as soon as it is saved, or to change the
+  one picked, which the block keeps. The drawer holds the same forms as the Schedules, Queues and Prompts
+  pages: a new prompt is an upload, converted in the browser first when it is not WAV, and changing a
+  prompt renames it or replaces its audio in place. Escape or the close button closes it, and whatever
+  was not saved is dropped.
 
 ### Changed
 

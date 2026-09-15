@@ -1,7 +1,7 @@
 // The inspector's form for the selected block. Every field writes straight into the flow document,
 // except an override's own name and state, which are saved to the override at once.
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import { api } from "../api/client";
 import type { Toggle } from "../api/types";
 import { Field, NumberInput, Switch, SwitchRow } from "../components/Fields";
@@ -14,6 +14,8 @@ import type { Block, Flow, FlowNode, IvrOption, MatchCase, Matcher } from "../fl
 import { portId, variablesIn } from "../flow/model";
 import { flipOverride, makeOverride } from "../overrides";
 import { Link } from "../router";
+import { type OpenedResource, type ResourceField, resourceKind } from "./drawer";
+import { ResourceDrawer } from "./ResourceDrawer";
 
 const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "#"];
 
@@ -30,11 +32,14 @@ export function BlockForm({
   flow,
   directory,
   onChange,
+  onPick,
 }: {
   node: FlowNode;
   flow: Flow;
   directory: Directory;
   onChange: (node: FlowNode) => void;
+  /** Names what the drawer made in this block. It arrives after an await, so it is applied to the flow as it is by then. */
+  onPick: (field: ResourceField, id: string) => void;
 }) {
   const info = blockInfo(node.block.type);
   const setBlock = (block: Block) => onChange({ ...node, block });
@@ -42,6 +47,8 @@ export function BlockForm({
     inFlow: variablesIn(flow),
     elsewhere: variablesIn({ ...flow, nodes: flow.nodes.filter((other) => other.id !== node.id) }),
   };
+  // The schedule, queue or prompt open in the drawer over the inspector.
+  const [opened, setOpened] = useState<OpenedResource | null>(null);
 
   return (
     <div className="stack">
@@ -66,7 +73,23 @@ export function BlockForm({
         />
       </Field>
 
-      <Settings block={node.block} directory={directory} variables={variables} onChange={setBlock} />
+      <Settings
+        block={node.block}
+        directory={directory}
+        variables={variables}
+        onChange={setBlock}
+        onOpen={(field, id) => setOpened({ field, id })}
+      />
+
+      {opened ? (
+        <ResourceDrawer
+          key={`${opened.field}:${opened.id ?? "new"}`}
+          opened={opened}
+          directory={directory}
+          onCreated={(id) => onPick(opened.field, id)}
+          onClose={() => setOpened(null)}
+        />
+      ) : null}
     </div>
   );
 }
@@ -215,11 +238,14 @@ function Settings({
   directory,
   variables,
   onChange,
+  onOpen,
 }: {
   block: Block;
   directory: Directory;
   variables: FlowVariables;
   onChange: (block: Block) => void;
+  /** Opens the drawer on the one `field` names (`id`), or on a new one for it (null). */
+  onOpen: (field: ResourceField, id: string | null) => void;
 }) {
   switch (block.type) {
     case "inbound":
@@ -245,20 +271,19 @@ function Settings({
 
     case "time_schedule":
       return (
-        <Field label="Schedule" hint="Its hours and holidays decide which port the call leaves by.">
-          {directory.schedules.length ? (
-            <select className="select" value={block.schedule} onChange={(event) => onChange({ ...block, schedule: event.target.value })}>
-              <option value="">Choose a schedule…</option>
-              {directory.schedules.map((schedule) => (
-                <option key={schedule.id} value={schedule.id}>
-                  {schedule.name}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <Missing what="schedules" to="/schedules" />
-          )}
-        </Field>
+        <ResourcePicker
+          label="Schedule"
+          hint="Its hours and holidays decide which port the call leaves by."
+          field="schedule"
+          choices={directory.schedules}
+          value={block.schedule}
+          none="Choose a schedule…"
+          empty="No schedules yet."
+          edit="Edit schedule"
+          make="New schedule"
+          onChange={(schedule) => onChange({ ...block, schedule })}
+          onOpen={onOpen}
+        />
       );
 
     case "override":
@@ -399,9 +424,15 @@ function Settings({
 
     case "announcement":
       return (
-        <Field label="Prompt" hint="Played once, then the call carries on.">
-          <PromptSelect directory={directory} value={block.prompt} onChange={(prompt) => onChange({ ...block, prompt })} />
-        </Field>
+        <PromptPicker
+          label="Prompt"
+          hint="Played once, then the call carries on."
+          field="prompt"
+          directory={directory}
+          value={block.prompt}
+          onChange={(prompt) => onChange({ ...block, prompt })}
+          onOpen={onOpen}
+        />
       );
 
     case "ivr_menu": {
@@ -409,9 +440,15 @@ function Settings({
         onChange({ ...block, options: block.options.map((candidate, other) => (other === index ? option : candidate)) });
       return (
         <>
-          <Field label="Menu prompt" hint="Keys pressed during it are heard, so the caller can press through it.">
-            <PromptSelect directory={directory} value={block.prompt} onChange={(prompt) => onChange({ ...block, prompt })} />
-          </Field>
+          <PromptPicker
+            label="Menu prompt"
+            hint="Keys pressed during it are heard, so the caller can press through it."
+            field="prompt"
+            directory={directory}
+            value={block.prompt}
+            onChange={(prompt) => onChange({ ...block, prompt })}
+            onOpen={onOpen}
+          />
           <div className="grid-2">
             <Field label="Play it at most">
               <NumberInput value={block.attempts} min={1} max={10} suffix="×" onChange={(value) => onChange({ ...block, attempts: value ?? 1 })} />
@@ -435,14 +472,16 @@ function Settings({
               onChange={(value) => onChange({ ...block, digit_timeout_ms: (value ?? 3) * 1000 })}
             />
           </Field>
-          <Field label="After a wrong key" hint="Played before the menu repeats.">
-            <PromptSelect
-              directory={directory}
-              value={block.invalid_prompt ?? ""}
-              allowNone="Nothing, repeat the menu"
-              onChange={(prompt) => onChange({ ...block, invalid_prompt: prompt || null })}
-            />
-          </Field>
+          <PromptPicker
+            label="After a wrong key"
+            hint="Played before the menu repeats."
+            field="invalid_prompt"
+            directory={directory}
+            value={block.invalid_prompt ?? ""}
+            none="Nothing, repeat the menu"
+            onChange={(prompt) => onChange({ ...block, invalid_prompt: prompt || null })}
+            onOpen={onOpen}
+          />
           <div className="stack-tight">
             <span className="section-title">Options</span>
             {block.options.map((option, index) => (
@@ -542,20 +581,19 @@ function Settings({
     case "queue":
       return (
         <>
-          <Field label="Queue" hint="Its agents, strategy and hold music are set on the Queues page.">
-            {directory.queues.length ? (
-              <select className="select" value={block.queue} onChange={(event) => onChange({ ...block, queue: event.target.value })}>
-                <option value="">Choose a queue…</option>
-                {directory.queues.map((queue) => (
-                  <option key={queue.id} value={queue.id}>
-                    {queue.name}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <Missing what="queues" to="/queues" />
-            )}
-          </Field>
+          <ResourcePicker
+            label="Queue"
+            hint="Its agents, strategy and hold music are the queue's own, the same in every flow that uses it."
+            field="queue"
+            choices={directory.queues}
+            value={block.queue}
+            none="Choose a queue…"
+            empty="No queues yet."
+            edit="Edit queue"
+            make="New queue"
+            onChange={(queue) => onChange({ ...block, queue })}
+            onOpen={onOpen}
+          />
           <Field label="Key to leave the queue" hint="Gives the block a breakout port, for “press 0 for voicemail”.">
             <select
               className="select"
@@ -647,27 +685,107 @@ function VariableSelect({
   );
 }
 
-function PromptSelect({
+/**
+ * A schedule, queue or prompt picked from a list. The one picked is changed, or a new one made, in the
+ * drawer over the inspector, and a new one is picked here as soon as it is saved.
+ */
+function ResourcePicker({
+  label,
+  hint,
+  field,
+  choices,
+  value,
+  none,
+  empty,
+  edit,
+  make,
+  onChange,
+  onOpen,
+}: {
+  label: string;
+  hint: string;
+  field: ResourceField;
+  choices: { id: string; name: string }[];
+  value: string;
+  /** The choice of none: what to do, or what picking none means. */
+  none: string;
+  /** Said while there is nothing to pick. */
+  empty: string;
+  /** The words on the buttons that open the drawer on the one picked, and on a new one. */
+  edit: string;
+  make: string;
+  onChange: (id: string) => void;
+  onOpen: (field: ResourceField, id: string | null) => void;
+}) {
+  const select = useId();
+  const picked = value !== "" && choices.some((choice) => choice.id === value);
+  // Not a Field: while there is no list, a label around the buttons would press one on a click anywhere in it.
+  return (
+    <div className="field">
+      <label className="label" htmlFor={select}>
+        {label}
+      </label>
+      {choices.length ? (
+        <select id={select} className="select" value={value} onChange={(event) => onChange(event.target.value)}>
+          <option value="">{none}</option>
+          {choices.map((choice) => (
+            <option key={choice.id} value={choice.id}>
+              {choice.name}
+            </option>
+          ))}
+        </select>
+      ) : null}
+      {/* Every slot stays put, so the new button is the same element after the first one is made and focus returns to it. */}
+      <div className="resource-actions">
+        {choices.length ? null : <span className="hint">{empty}</span>}
+        {picked ? (
+          <button className="btn small" type="button" onClick={() => onOpen(field, value)}>
+            {edit}
+          </button>
+        ) : null}
+        <button className="btn small" type="button" onClick={() => onOpen(field, null)}>
+          <Icon name={resourceKind(field) === "prompt" ? "upload" : "plus"} size={13} strokeWidth={1.8} />
+          {make}
+        </button>
+      </div>
+      <span className="hint">{hint}</span>
+    </div>
+  );
+}
+
+function PromptPicker({
+  label,
+  hint,
+  field,
   directory,
   value,
+  none = "Choose a prompt…",
   onChange,
-  allowNone,
+  onOpen,
 }: {
+  label: string;
+  hint: string;
+  field: ResourceField;
   directory: Directory;
   value: string;
+  none?: string;
   onChange: (id: string) => void;
-  allowNone?: string;
+  onOpen: (field: ResourceField, id: string | null) => void;
 }) {
-  if (!directory.prompts.length) return <Missing what="prompts" to="/prompts" />;
   return (
-    <select className="select" value={value} onChange={(event) => onChange(event.target.value)}>
-      <option value="">{allowNone ?? "Choose a prompt…"}</option>
-      {directory.prompts.map((prompt) => (
-        <option key={prompt.id} value={prompt.id}>
-          {prompt.name}
-        </option>
-      ))}
-    </select>
+    <ResourcePicker
+      label={label}
+      hint={hint}
+      field={field}
+      choices={directory.prompts}
+      value={value}
+      none={none}
+      empty="No prompts yet."
+      edit="Edit prompt"
+      make="Upload a prompt"
+      onChange={onChange}
+      onOpen={onOpen}
+    />
   );
 }
 

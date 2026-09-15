@@ -965,6 +965,72 @@ button.chip:hover {
   flex: none;
 }
 
+/* A drawer over the right of its nearest positioned ancestor (Drawer): the title and the actions stay
+   in view while the form between them scrolls. As wide as EditorPanel's column, so a form keeps the
+   width it has beside its list, even over the narrower flow editor inspector. */
+.drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 380px;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  box-shadow: -18px 0 36px -28px rgba(16, 24, 40, 0.32);
+  z-index: 10;
+  animation: drawer-in 0.16s ease-out;
+}
+
+.drawer:focus {
+  outline: none;
+}
+
+.drawer .panel-head {
+  flex: none;
+  margin-bottom: 0;
+  padding: 14px 12px 14px 18px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.drawer .panel-head h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.drawer .panel-head .ghost {
+  margin-left: auto;
+  flex: none;
+}
+
+.drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px 20px;
+}
+
+.drawer .panel-foot {
+  flex: none;
+  margin-top: 0;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border-soft);
+}
+
+@keyframes drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drawer {
+    animation: none;
+  }
+}
+
 .section-title {
   font-size: 12px;
   font-weight: 600;

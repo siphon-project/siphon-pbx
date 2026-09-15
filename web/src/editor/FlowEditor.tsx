@@ -34,6 +34,7 @@ import { BlockList, BlockPicker } from "./BlockList";
 import { BlockNode, type BlockNodeData } from "./BlockNode";
 import { type CableEnd, looseCable, placeBlock, wire } from "./cables";
 import { canvasNodes, INPUT_JACK_TOP, rememberSizes, type Size } from "./canvas";
+import { pickResource } from "./drawer";
 import { tidy } from "./layout";
 import { SimulationPanel } from "./SimulationPanel";
 
@@ -553,6 +554,8 @@ function Editor({ id }: { id: string }) {
           {tab === "block" ? (
             selectedNode ? (
               <BlockForm
+                // One form per block, so a drawer opened from one block closes when another is picked.
+                key={selectedNode.id}
                 node={selectedNode}
                 flow={flow}
                 directory={directory}
@@ -560,6 +563,12 @@ function Editor({ id }: { id: string }) {
                   // The inspector can change a block after an await (making a new override for it).
                   const current = drawn.current ?? flow;
                   change({ ...current, nodes: current.nodes.map((node) => (node.id === updated.id ? updated : node)) });
+                }}
+                onPick={(field, resource) => {
+                  // What the drawer made arrives after an await, by when the block may have been moved or deleted.
+                  const current = drawn.current ?? flow;
+                  const next = pickResource(current, selectedNode.id, field, resource);
+                  if (next !== current) change(next);
                 }}
               />
             ) : (

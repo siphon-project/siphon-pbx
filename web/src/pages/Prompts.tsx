@@ -1,17 +1,14 @@
-import { type ChangeEvent, type FormEvent, useEffect, useRef, useState } from "react";
+import { type ChangeEvent, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { Prompt } from "../api/types";
-import { isWavFile, prepareUpload, withoutAudioExtension } from "../audio";
-import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
 import { duration } from "../format";
-
-/** What the file pickers offer: any audio, and WAV files a system does not label as audio. */
-const AUDIO_FILES = "audio/*,.wav";
+import { PromptEditor } from "../resources/PromptEditor";
+import { AUDIO_FILES, PromptUpload, ReplaceAudio, replacePromptAudio } from "../resources/PromptUpload";
 
 export function Prompts() {
   const directory = useDirectory();
@@ -70,20 +67,13 @@ export function Prompts() {
     }
   };
 
-  const replaceAudio = async (prompt: Prompt, file: File) => {
+  const replaceAudio = (prompt: Prompt, file: File) => {
     // What is playing is the audio about to be replaced.
     if (playing === prompt.id) {
       audio.current?.pause();
       setPlaying(null);
     }
-    try {
-      const prepared = await prepareUpload(file);
-      const replaced = await api.prompts.replaceAudio(prompt.id, prepared);
-      await refresh("prompts");
-      toast(`“${replaced.name}” replaced, now ${duration(replaced.duration_ms)}`);
-    } catch (error) {
-      toastError(error);
-    }
+    void replacePromptAudio(prompt, file);
   };
 
   return (
@@ -167,14 +157,13 @@ export function Prompts() {
           )}
         </div>
       </div>
-      {uploading ? <UploadPrompt file={uploading} onClose={() => setUploading(null)} /> : null}
-      {renaming ? <RenamePrompt prompt={renaming} onClose={() => setRenaming(null)} /> : null}
+      {uploading ? <PromptUpload file={uploading} frame={Modal} onClose={() => setUploading(null)} /> : null}
+      {renaming ? <PromptEditor prompt={renaming} title="Rename prompt" frame={Modal} onClose={() => setRenaming(null)} /> : null}
       {replacing ? (
-        <Confirm
-          title={`Replace the audio of “${replacing.prompt.name}”?`}
-          message={`“${replacing.file.name}” becomes its audio. Every flow, queue and voicemail box that plays “${replacing.prompt.name}” will play the new audio.`}
-          confirm="Replace audio"
-          onConfirm={() => void replaceAudio(replacing.prompt, replacing.file)}
+        <ReplaceAudio
+          prompt={replacing.prompt}
+          file={replacing.file}
+          onConfirm={() => replaceAudio(replacing.prompt, replacing.file)}
           onClose={() => setReplacing(null)}
         />
       ) : null}
@@ -188,143 +177,5 @@ export function Prompts() {
         />
       ) : null}
     </>
-  );
-}
-
-function UploadPrompt({ file: picked, onClose }: { file: File; onClose: () => void }) {
-  const [file, setFile] = useState(picked);
-  const [name, setName] = useState(withoutAudioExtension(picked.name));
-  // Whether a file goes as it is or is converted here, once its first bytes have been read.
-  const [sniffed, setSniffed] = useState<{ file: File; wav: boolean } | null>(null);
-  const [stage, setStage] = useState<"converting" | "uploading" | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const picker = useRef<HTMLInputElement | null>(null);
-  const wav = sniffed?.file === file ? sniffed.wav : null;
-  const busy = stage !== null;
-
-  useEffect(() => {
-    let current = true;
-    isWavFile(file).then(
-      (result) => {
-        if (current) setSniffed({ file, wav: result });
-      },
-      // A file that cannot be read fails again on upload, which shows why; until then there is nothing to say.
-      () => undefined,
-    );
-    return () => {
-      current = false;
-    };
-  }, [file]);
-
-  const pickAnother = (event: ChangeEvent<HTMLInputElement>) => {
-    const next = event.target.files?.[0];
-    event.target.value = "";
-    if (!next) return;
-    // A name still as suggested follows the new file; one typed in is kept.
-    if (name === withoutAudioExtension(file.name)) setName(withoutAudioExtension(next.name));
-    setFile(next);
-    setError(null);
-  };
-
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    setError(null);
-    setStage(wav === false ? "converting" : "uploading");
-    try {
-      const prepared = await prepareUpload(file);
-      setStage("uploading");
-      const prompt = await api.prompts.upload(name, prepared);
-      await refresh("prompts");
-      toast(`“${prompt.name}” uploaded, ${duration(prompt.duration_ms)}`);
-      onClose();
-    } catch (failure) {
-      // The dialog stays open with the reason in it, so another file can be chosen right here.
-      setError(failure instanceof Error ? failure.message : String(failure));
-      setStage(null);
-    }
-  };
-
-  return (
-    <Modal title="Upload a prompt" onClose={onClose}>
-      <form className="stack" onSubmit={submit}>
-        <div className="field">
-          <span className="label">File</span>
-          <div className="row">
-            <span style={{ fontWeight: 500, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {file.name}
-            </span>
-            <span className="mono faint" style={{ flex: "none", fontSize: 12 }}>
-              {(file.size / 1024).toFixed(0)} kB
-            </span>
-            <input ref={picker} type="file" accept={AUDIO_FILES} onChange={pickAnother} className="sr-only" />
-            <button
-              className="btn small"
-              type="button"
-              style={{ marginLeft: "auto", flex: "none" }}
-              disabled={busy}
-              onClick={() => picker.current?.click()}
-            >
-              Choose another file
-            </button>
-          </div>
-          {wav === null ? null : (
-            <span className="hint">
-              {wav ? "WAV, sent as it is and converted on the server." : "Converted to 16 kHz mono WAV in this browser before it is sent."}
-            </span>
-          )}
-        </div>
-        <Field label="Name">
-          <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus />
-        </Field>
-        {error ? (
-          <div className="notice crit">
-            <Icon name="warning" />
-            {error}
-          </div>
-        ) : null}
-        <div className="panel-foot" style={{ marginTop: 4 }}>
-          <button className="btn" type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="btn primary" type="submit" disabled={busy || !name.trim()}>
-            {stage === "converting" ? "Converting…" : stage === "uploading" ? "Uploading…" : "Upload"}
-          </button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
-
-function RenamePrompt({ prompt, onClose }: { prompt: Prompt; onClose: () => void }) {
-  const [name, setName] = useState(prompt.name);
-  const [busy, setBusy] = useState(false);
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy(true);
-    try {
-      await api.prompts.rename(prompt.id, name);
-      await refresh("prompts");
-      onClose();
-    } catch (error) {
-      toastError(error);
-      setBusy(false);
-    }
-  };
-  return (
-    <Modal title="Rename prompt" onClose={onClose}>
-      <form className="stack" onSubmit={submit}>
-        <Field label="Name">
-          <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus />
-        </Field>
-        <div className="panel-foot" style={{ marginTop: 4 }}>
-          <button className="btn" type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="btn primary" type="submit" disabled={busy || !name.trim()}>
-            Save
-          </button>
-        </div>
-      </form>
-    </Modal>
   );
 }

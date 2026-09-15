@@ -415,9 +415,11 @@
   stroke-width: 2;
 }
 
-/* Inspector */
+/* Inspector. Positioned, so the drawer a block's schedule, queue or prompt opens in covers it, tabs
+   and all, rather than scrolling with the form inside it. */
 .inspector {
   grid-area: inspector;
+  position: relative;
   background: var(--surface);
   border-left: 1px solid var(--border);
   display: flex;
@@ -510,6 +512,14 @@
   padding: 10px;
   border: 1px solid var(--border);
   border-radius: 10px;
+}
+
+/* Under a schedule, queue or prompt picker: change the one picked, or make a new one, in the drawer. */
+.resource-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .picker {

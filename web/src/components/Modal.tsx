@@ -6,11 +6,14 @@ export function Modal({
   title,
   onClose,
   children,
+  footer,
   width,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
+  /** The dialog's actions, under what it holds. */
+  footer?: ReactNode;
   width?: number;
 }) {
   useEffect(() => {
@@ -30,6 +33,7 @@ export function Modal({
       <div className="modal card" role="dialog" aria-modal="true" aria-label={title} style={width ? { width } : undefined}>
         <h2>{title}</h2>
         {children}
+        {footer ? <div className="panel-foot">{footer}</div> : null}
       </div>
     </div>
   );

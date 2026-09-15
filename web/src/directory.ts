@@ -59,6 +59,26 @@ export async function refresh(...parts: Part[]): Promise<void> {
   }
 }
 
+/** `list` with `record` in it: in place of the entry with its id, or at the end when none has it. */
+export function withRecord<T extends { id: string }>(list: T[], record: T): T[] {
+  return list.some((entry) => entry.id === record.id)
+    ? list.map((entry) => (entry.id === record.id ? record : entry))
+    : [...list, record];
+}
+
+/** The parts of the directory whose entries have an id. */
+type Keyed = "prompts" | "mailboxes" | "schedules" | "toggles" | "queues";
+
+/**
+ * Put what the API answered a save with into the directory at once, so a block that picks it shows its
+ * name even when the reload that should follow fails. That reload puts the list in the server's order.
+ */
+export function remember<P extends Keyed>(part: P, record: Directory[P][number]): void {
+  const update: Partial<Directory> = {};
+  (update as Record<Part, unknown>)[part] = withRecord(state[part] as { id: string }[], record);
+  set(update);
+}
+
 /** Forget everything, on sign-out. */
 export function clearDirectory(): void {
   loading = null;
