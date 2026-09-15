@@ -22,6 +22,7 @@ import { ApiError, api } from "../api/client";
 import type { FlowRecord, FlowVersion, Issue, Simulation, Validation } from "../api/types";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
+import { type Account, AccountMenu } from "../components/SignedIn";
 import { toast, toastError } from "../components/Toasts";
 import { useDirectory } from "../directory";
 import { newBlock } from "../flow/catalogue";
@@ -36,15 +37,16 @@ import { type CableEnd, looseCable, placeBlock, wire } from "./cables";
 import { canvasNodes, INPUT_JACK_TOP, rememberSizes, type Size } from "./canvas";
 import { pickResource } from "./drawer";
 import { tidy } from "./layout";
+import { endSessionSavingFirst } from "./signOut";
 import { SimulationPanel } from "./SimulationPanel";
 
 const AUTOSAVE_MS = 900;
 const nodeTypes = { block: BlockNode };
 
-export function FlowEditor({ id }: { id: string }) {
+export function FlowEditor({ id, account }: { id: string; account: Account }) {
   return (
     <ReactFlowProvider>
-      <Editor id={id} />
+      <Editor id={id} account={account} />
     </ReactFlowProvider>
   );
 }
@@ -61,7 +63,7 @@ interface DroppedCable {
   within: { width: number; height: number };
 }
 
-function Editor({ id }: { id: string }) {
+function Editor({ id, account }: { id: string; account: Account }) {
   const directory = useDirectory();
   const { screenToFlowPosition, zoomIn, zoomOut, fitView } = useReactFlow();
 
@@ -449,6 +451,11 @@ function Editor({ id }: { id: string }) {
           <button className="btn primary" type="button" onClick={() => void publish()} disabled={errors.length > 0}>
             Publish
           </button>
+          <span className="tool-divider" />
+          <AccountMenu
+            {...account}
+            signOut={() => endSessionSavingFirst({ dirty, saving, conflict }, () => save(flow), account.signOut)}
+          />
         </div>
       </header>
 

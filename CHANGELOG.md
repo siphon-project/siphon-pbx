@@ -377,6 +377,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   that sends callers into it keeps it: a queue a flow still uses cannot be deleted.
 - Sign out is in the sidebar on every page, next to who is signed in, in an organisation's app and
   the operator console alike. It used to be only on the Settings page.
+- The flow editor, which has no sidebar, has the same in its top bar: a button with the signed-in
+  name opens a menu with the address, Change password, Two-step sign-in, Passkeys and Sign out.
+  Signing out there first saves a change the editor has not saved as a draft yet, the way publishing
+  does, so it does not go with the session. Signing out used to mean leaving the editor first.
 - A holiday every year has to be shorter than a year. One from 20 December to 5 January of the year
   after next was saved without a word, though repeating it every year means nothing. The API now
   refuses it with 422, and the schedule editor marks its last day and keeps Save off. A year after

@@ -1,13 +1,13 @@
-// Who is signed in, and the ways to change the password, set up two-step sign-in, manage passkeys or leave,
-// at the foot of the sidebar. An organisation's app and the operator console both show it, so each works the
-// same in both.
+// Who is signed in, and the ways to change the password, set up two-step sign-in, manage passkeys or leave.
+// An organisation's app and the operator console show it at the foot of the sidebar. The flow editor has
+// no sidebar, so it opens the same actions from a button in its top bar.
 
-import { useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { PasskeysApi, SecondFactorApi } from "../api/client";
 import { avatarTint, initials } from "../format";
 import { ChangePassword } from "./ChangePassword";
-import { Icon } from "./Icon";
+import { Icon, type IconName } from "./Icon";
 import { Passkeys } from "./Passkeys";
 import { toastError } from "./Toasts";
 import { TwoStepSignIn } from "./TwoStepSignIn";
@@ -23,15 +23,8 @@ export async function endSession(end: () => Promise<unknown>, onSignedOut: () =>
   onSignedOut();
 }
 
-export function SignedIn({
-  name,
-  email,
-  signOut,
-  changePassword,
-  secondFactor,
-  passkeys,
-  onSignedOut,
-}: {
+/** Who is signed in, and the calls that change how they sign in or end their session. */
+export interface Account {
   name: string;
   email: string;
   signOut: () => Promise<unknown>;
@@ -39,76 +32,162 @@ export function SignedIn({
   secondFactor: SecondFactorApi;
   passkeys: PasskeysApi;
   onSignedOut: () => void;
-}) {
+}
+
+interface AccountAction {
+  label: string;
+  icon: IconName;
+  run: () => void;
+}
+
+type AccountDialog = "change-password" | "two-step" | "passkeys";
+
+/** The account's actions and the dialogs they open. The sidebar and the top bar lay them out each their
+ *  own way, and this keeps what they offer the same. */
+function useAccountActions(account: Account): {
+  leaving: boolean;
+  settings: AccountAction[];
+  signOut: AccountAction;
+  dialog: ReactNode;
+} {
   const [leaving, setLeaving] = useState(false);
-  const [changing, setChanging] = useState(false);
-  const [twoStep, setTwoStep] = useState(false);
-  const [managingPasskeys, setManagingPasskeys] = useState(false);
+  const [opened, setOpened] = useState<AccountDialog | null>(null);
+  const close = () => setOpened(null);
+
+  let dialog: ReactNode = null;
+  if (opened === "change-password") dialog = <ChangePassword change={account.changePassword} onClose={close} />;
+  else if (opened === "two-step") dialog = <TwoStepSignIn secondFactor={account.secondFactor} onClose={close} />;
+  else if (opened === "passkeys") dialog = <Passkeys passkeys={account.passkeys} onClose={close} />;
+
+  return {
+    leaving,
+    settings: [
+      { label: "Change password", icon: "key", run: () => setOpened("change-password") },
+      { label: "Two-step sign-in", icon: "shield", run: () => setOpened("two-step") },
+      { label: "Passkeys", icon: "passkey", run: () => setOpened("passkeys") },
+    ],
+    signOut: {
+      label: "Sign out",
+      icon: "signout",
+      run: () => {
+        setLeaving(true);
+        void endSession(account.signOut, account.onSignedOut);
+      },
+    },
+    // On the page itself, not in the sidebar's small monospaced type or inside a top bar.
+    dialog: dialog ? createPortal(dialog, document.body) : null,
+  };
+}
+
+export function SignedIn(account: Account) {
+  const { leaving, settings, signOut, dialog } = useAccountActions(account);
 
   return (
     <div className="signed-in">
-      <span className="avatar" style={avatarTint(email)}>
-        {initials(name)}
+      <span className="avatar" style={avatarTint(account.email)}>
+        {initials(account.name)}
       </span>
       <span className="who">
-        <span className="name" title={name}>
-          {name}
+        <span className="name" title={account.name}>
+          {account.name}
         </span>
-        <span className="email" title={email}>
-          {email}
+        <span className="email" title={account.email}>
+          {account.email}
         </span>
       </span>
       <span className="actions">
-        <button
-          className="ghost"
-          type="button"
-          title="Change password"
-          aria-label="Change password"
-          disabled={leaving}
-          onClick={() => setChanging(true)}
-        >
-          <Icon name="key" />
-        </button>
-        <button
-          className="ghost"
-          type="button"
-          title="Two-step sign-in"
-          aria-label="Two-step sign-in"
-          disabled={leaving}
-          onClick={() => setTwoStep(true)}
-        >
-          <Icon name="shield" />
-        </button>
-        <button
-          className="ghost"
-          type="button"
-          title="Passkeys"
-          aria-label="Passkeys"
-          disabled={leaving}
-          onClick={() => setManagingPasskeys(true)}
-        >
-          <Icon name="passkey" />
-        </button>
-        <button
-          className="ghost"
-          type="button"
-          title="Sign out"
-          aria-label="Sign out"
-          disabled={leaving}
-          onClick={() => {
-            setLeaving(true);
-            void endSession(signOut, onSignedOut);
-          }}
-        >
-          <Icon name="signout" />
-        </button>
+        {[...settings, signOut].map((action) => (
+          <button
+            key={action.label}
+            className="ghost"
+            type="button"
+            title={action.label}
+            aria-label={action.label}
+            disabled={leaving}
+            onClick={action.run}
+          >
+            <Icon name={action.icon} />
+          </button>
+        ))}
       </span>
-      {/* On the page itself, not in the sidebar's small monospaced type. */}
-      {changing ? createPortal(<ChangePassword change={changePassword} onClose={() => setChanging(false)} />, document.body) : null}
-      {twoStep ? createPortal(<TwoStepSignIn secondFactor={secondFactor} onClose={() => setTwoStep(false)} />, document.body) : null}
-      {managingPasskeys
-        ? createPortal(<Passkeys passkeys={passkeys} onClose={() => setManagingPasskeys(false)} />, document.body)
-        : null}
+      {dialog}
+    </div>
+  );
+}
+
+/** The same in a top bar with no sidebar beside it: a button with the name opens a menu with the address
+ *  and the actions. Escape or a press outside closes the menu. */
+export function AccountMenu(account: Account) {
+  const { leaving, settings, signOut, dialog } = useAccountActions(account);
+  const [open, setOpen] = useState(false);
+  const container = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setOpen(false);
+      button.current?.focus();
+    };
+    // The button counts as inside, so pressing it again closes the menu instead of closing and reopening it.
+    const onPointer = (event: PointerEvent) => {
+      if (!(event.target instanceof Node && container.current?.contains(event.target))) setOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    // Capturing, so a press the canvas stops on its way still closes the menu.
+    window.addEventListener("pointerdown", onPointer, true);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onPointer, true);
+    };
+  }, [open]);
+
+  const pick = (action: AccountAction) => {
+    setOpen(false);
+    action.run();
+  };
+
+  return (
+    <div className="account-menu" ref={container}>
+      <button
+        ref={button}
+        className={open ? "account-button open" : "account-button"}
+        type="button"
+        aria-expanded={open}
+        disabled={leaving}
+        onClick={() => setOpen(!open)}
+      >
+        <span className="avatar" style={avatarTint(account.email)}>
+          {initials(account.name)}
+        </span>
+        <span className="name">{account.name}</span>
+        <Icon name="chevron" size={12} className="chevron" />
+      </button>
+      {open ? (
+        <div className="float account-menu-list">
+          <div className="account-who">
+            <span className="name" title={account.name}>
+              {account.name}
+            </span>
+            <span className="email" title={account.email}>
+              {account.email}
+            </span>
+          </div>
+          {settings.map((action) => (
+            <button key={action.label} className="account-action" type="button" onClick={() => pick(action)}>
+              <Icon name={action.icon} />
+              {action.label}
+            </button>
+          ))}
+          <span className="account-divider" />
+          <button className="account-action" type="button" onClick={() => pick(signOut)}>
+            <Icon name={signOut.icon} />
+            {signOut.label}
+          </button>
+        </div>
+      ) : null}
+      {dialog}
     </div>
   );
 }

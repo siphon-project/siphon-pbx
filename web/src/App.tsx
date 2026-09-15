@@ -8,7 +8,7 @@ import type { Me, Operator } from "./api/types";
 import { startFor } from "./boot";
 import { Icon, type IconName, Logo } from "./components/Icon";
 import { LiveStatus } from "./components/LiveStatus";
-import { SignedIn } from "./components/SignedIn";
+import { type Account, SignedIn } from "./components/SignedIn";
 import { Toasts } from "./components/Toasts";
 import { clearDirectory, useDirectory } from "./directory";
 import { FlowEditor } from "./editor/FlowEditor";
@@ -213,8 +213,19 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
     if (path === "/" || path === "/setup" || path === "/sign-in") navigate("/flows", { replace: true });
   }, [path]);
 
+  const account: Account = {
+    name: me.user.name,
+    email: me.user.email,
+    signOut: api.signOut,
+    changePassword: api.changePassword,
+    secondFactor: api.secondFactor,
+    passkeys: api.passkeys,
+    onSignedOut,
+  };
+
+  // Full screen, without the sidebar, so the editor carries the account in its own top bar.
   const editor = match("/flows/:id", path);
-  if (editor?.id) return <FlowEditor id={editor.id} key={editor.id} />;
+  if (editor?.id) return <FlowEditor id={editor.id} key={editor.id} account={account} />;
 
   const sections: { label: string; entries: NavEntry[] }[] = [
     {
@@ -292,15 +303,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
           ))}
         </nav>
         <div className="sidebar-foot">
-          <SignedIn
-            name={me.user.name}
-            email={me.user.email}
-            signOut={api.signOut}
-            changePassword={api.changePassword}
-            secondFactor={api.secondFactor}
-            passkeys={api.passkeys}
-            onSignedOut={onSignedOut}
-          />
+          <SignedIn {...account} />
           <LiveStatus />
           <span>siphon-pbx {release}</span>
         </div>
