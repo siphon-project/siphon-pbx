@@ -1,0 +1,14 @@
+{
+  "name": "siphon-pbx-mcp-client-check",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Checks siphon-pbx's MCP endpoint with the official MCP client, in CI only; never shipped.",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.0.0"
+  }
+}

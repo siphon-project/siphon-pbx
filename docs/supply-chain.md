@@ -60,6 +60,11 @@ The dependency policy behind those gates: prefer what siphon-sip and siphon-rtp 
 standard library, then a small hand-rolled helper. Adding a package is a decision someone makes, not
 a convenience.
 
+One package is used in CI only: `@modelcontextprotocol/client`, the official MCP client, which the
+`mcp-client` job drives the MCP endpoint with (`deploy/e2e/mcp-client`). It is pinned by a committed
+lockfile and installed with `npm ci --ignore-scripts`, so no install script of it or of what it pulls
+in runs. It is never shipped, so it is not in the bill of materials.
+
 ## Fonts and other bundled assets
 
 The UI bundles its typefaces (Inter and JetBrains Mono, both SIL Open Font License 1.1) rather than
