@@ -986,7 +986,8 @@ async fn prompts_keep_their_audio_and_length() {
     assert_eq!(
         prompts::audio(database, &tenant, &prompt.id)
             .await
-            .expect("audio"),
+            .expect("audio")
+            .wav,
         audio
     );
     let not_wav = prompts::create(database, by, &tenant, "Bad", b"ID3 not a wav").await;
@@ -1040,7 +1041,8 @@ async fn prompts_in_other_encodings_are_stored_as_16_bit_pcm() {
     );
     let audio = prompts::audio(database, &tenant, &prompt.id)
         .await
-        .expect("audio");
+        .expect("audio")
+        .wav;
     assert_eq!(prompt.size_bytes, audio.len() as u64);
     // A 44-byte PCM header (format tag 1, 16 bits per sample), then two bytes per sample.
     assert_eq!(&audio[..4], b"RIFF");
@@ -1118,7 +1120,8 @@ async fn a_prompts_audio_is_replaced_keeping_its_id_its_name_and_every_use() {
     assert_eq!(
         prompts::audio(database, &tenant, &prompt.id)
             .await
-            .expect("audio"),
+            .expect("audio")
+            .wav,
         replacement
     );
     assert_eq!(
@@ -1161,7 +1164,8 @@ async fn a_prompts_audio_is_replaced_keeping_its_id_its_name_and_every_use() {
     assert_eq!(
         prompts::audio(database, &tenant, &prompt.id)
             .await
-            .expect("audio"),
+            .expect("audio")
+            .wav,
         replacement
     );
     assert_eq!(
@@ -1208,7 +1212,8 @@ async fn a_prompts_audio_is_replaced_keeping_its_id_its_name_and_every_use() {
     assert_eq!(
         prompts::audio(database, &tenant, &prompt.id)
             .await
-            .expect("audio"),
+            .expect("audio")
+            .wav,
         replacement
     );
     test.finish().await.expect("cleanup");
@@ -8254,5 +8259,296 @@ async fn the_database_refuses_a_trunk_whose_settings_contradict_each_other() {
             .expect(widest);
     }
     drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+/// `sha256sum` of `wav(2500)`, 8 kHz mono 16-bit PCM silence, written out byte for byte.
+const WAV_2500_SHA256: &str = "4f8fbabb7c835cb25905e04f36fb58f39c664459cbcb4bac6e5a76bce972f4cd";
+/// `sha256sum` of `pcm_wav(1200, 16_000, 2)`.
+const PCM_1200_16000_STEREO_SHA256: &str =
+    "fd5a50eb9ef0e22748d5e6606b4686f3cfbd10174b69c60bd53785c849315ce7";
+
+/// A prompt's audio and the hash stored beside it, as the database holds them.
+async fn stored_audio_and_hash(test: &TestDatabase, id: &str) -> (Vec<u8>, String) {
+    let connection = test.database.get().await.expect("connection");
+    let row = connection
+        .query_one(
+            "SELECT audio, encode(audio_sha256, 'hex') FROM prompts WHERE id = $1::text::uuid",
+            &[&id],
+        )
+        .await
+        .expect("prompt");
+    (row.get(0), row.get(1))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_prompt_keeps_the_sha_256_of_its_audio_through_upload_and_replace() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    let others = prompts::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        "Welcome",
+        &wav(2500),
+    )
+    .await
+    .expect("the other organisation's prompt");
+
+    let prompt = prompts::create(database, by, &tenant, "Welcome", &wav(2500))
+        .await
+        .expect("upload");
+    let (audio, hash) = stored_audio_and_hash(&test, prompt.id.as_str()).await;
+    assert_eq!(audio, wav(2500));
+    assert_eq!(hash, WAV_2500_SHA256);
+    assert_eq!(hash, sha256_hex(&audio));
+    let tag = format!("\"{WAV_2500_SHA256}\"");
+    assert_eq!(
+        prompts::audio_entity_tag(database, &tenant, &prompt.id)
+            .await
+            .expect("tag"),
+        tag
+    );
+    let served = prompts::audio(database, &tenant, &prompt.id)
+        .await
+        .expect("audio");
+    assert_eq!(
+        (served.entity_tag.as_str(), served.wav),
+        (tag.as_str(), audio)
+    );
+
+    let replacement = pcm_wav(1200, 16_000, 2);
+    prompts::replace_audio(database, by, &tenant, &prompt.id, &replacement)
+        .await
+        .expect("replace");
+    let (audio, hash) = stored_audio_and_hash(&test, prompt.id.as_str()).await;
+    assert_eq!(audio, replacement);
+    assert_eq!(hash, PCM_1200_16000_STEREO_SHA256);
+    assert_eq!(hash, sha256_hex(&audio));
+    assert_eq!(
+        prompts::audio_entity_tag(database, &tenant, &prompt.id)
+            .await
+            .expect("tag"),
+        format!("\"{PCM_1200_16000_STEREO_SHA256}\"")
+    );
+
+    // A refused replacement keeps the hash with the audio it kept.
+    assert!(matches!(
+        prompts::replace_audio(database, by, &tenant, &prompt.id, b"ID3 not a wav").await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        stored_audio_and_hash(&test, prompt.id.as_str()).await.1,
+        PCM_1200_16000_STEREO_SHA256
+    );
+
+    // The other organisation's prompt of the same name keeps its own audio and hash, and neither
+    // organisation reads the other's tag.
+    assert_eq!(
+        stored_audio_and_hash(&test, others.id.as_str()).await,
+        (wav(2500), WAV_2500_SHA256.to_owned())
+    );
+    assert!(matches!(
+        prompts::audio_entity_tag(database, &other, &prompt.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        prompts::audio_entity_tag(database, &tenant, &PromptId::from("not-a-uuid")).await,
+        Err(Error::NotFound(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn prompts_stored_before_their_audio_hash_get_it_from_the_migration_and_older_releases_keep_it_right()
+ {
+    // Schema 15 is the last whose release stored prompts without the hash.
+    let test = TestDatabase::migrated_to(15).await.expect("test database");
+    let database = &test.database;
+    let mut connection = database.get().await.expect("connection");
+    let new_tenant = "INSERT INTO tenants (name, time_zone) VALUES ($1, 'UTC') RETURNING id::text";
+    let office: String = connection
+        .query_one(new_tenant, &[&"Example Office"])
+        .await
+        .expect("organisation")
+        .get(0);
+    let other: String = connection
+        .query_one(new_tenant, &[&"Other Office"])
+        .await
+        .expect("second organisation")
+        .get(0);
+    // What a release before schema 16 runs to add a prompt and to replace its audio.
+    let older_insert =
+        "INSERT INTO prompts (tenant_id, name, duration_ms, sample_rate, channels, audio)
+                        VALUES ($1::text::uuid, $2, $3, $4, $5, $6) RETURNING id::text";
+    let older_replace =
+        "UPDATE prompts SET duration_ms = $3, sample_rate = $4, channels = $5, audio = $6
+                         WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid";
+    let welcome: String = connection
+        .query_one(
+            older_insert,
+            &[&office, &"Welcome", &2500i64, &8000i32, &1i16, &wav(2500)],
+        )
+        .await
+        .expect("prompt as an older release stored it")
+        .get(0);
+    let others: String = connection
+        .query_one(
+            older_insert,
+            &[
+                &other,
+                &"Welcome",
+                &1200i64,
+                &16_000i32,
+                &2i16,
+                &pcm_wav(1200, 16_000, 2),
+            ],
+        )
+        .await
+        .expect("the other organisation's prompt")
+        .get(0);
+
+    let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    assert_eq!(
+        report.applied.first(),
+        Some(&16),
+        "the audio hash migration is the first applied past schema 15"
+    );
+    assert_eq!(
+        stored_audio_and_hash(&test, &welcome).await,
+        (wav(2500), WAV_2500_SHA256.to_owned())
+    );
+    assert_eq!(
+        stored_audio_and_hash(&test, &others).await,
+        (
+            pcm_wav(1200, 16_000, 2),
+            PCM_1200_16000_STEREO_SHA256.to_owned()
+        )
+    );
+    let tenant = TenantId::new(office.clone());
+    assert_eq!(
+        prompts::audio_entity_tag(database, &tenant, &PromptId::from(welcome.clone()))
+            .await
+            .expect("tag"),
+        format!("\"{WAV_2500_SHA256}\"")
+    );
+
+    // An older release still running next to this one adds prompts and replaces their audio without
+    // naming the hash, and the hash follows the audio.
+    connection
+        .execute(
+            older_replace,
+            &[
+                &office,
+                &welcome,
+                &1200i64,
+                &16_000i32,
+                &2i16,
+                &pcm_wav(1200, 16_000, 2),
+            ],
+        )
+        .await
+        .expect("an older release replaces the audio");
+    assert_eq!(
+        stored_audio_and_hash(&test, &welcome).await.1,
+        PCM_1200_16000_STEREO_SHA256
+    );
+    let added: String = connection
+        .query_one(
+            older_insert,
+            &[&office, &"Hold", &2500i64, &8000i32, &1i16, &wav(2500)],
+        )
+        .await
+        .expect("an older release adds a prompt")
+        .get(0);
+    assert_eq!(
+        stored_audio_and_hash(&test, &added).await.1,
+        WAV_2500_SHA256
+    );
+    assert_eq!(
+        stored_audio_and_hash(&test, &others).await.1,
+        PCM_1200_16000_STEREO_SHA256,
+        "the other organisation's prompt is untouched"
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_prompts_entity_tag_is_read_without_reading_its_audio() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let prompt = prompts::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        "Welcome",
+        &wav(2500),
+    )
+    .await
+    .expect("upload");
+
+    // A role that may read every column of prompts but the audio: a query that touches the audio is
+    // refused, so the tag's query is proven not to.
+    let connection = database.get().await.expect("connection");
+    let (role, database_name): (String, String) = {
+        let row = connection
+            .query_one(
+                "SELECT 'siphon_pbx_test_reader_' || replace(gen_random_uuid()::text, '-', ''),
+                        current_database()",
+                &[],
+            )
+            .await
+            .expect("names");
+        (row.get(0), row.get(1))
+    };
+    connection
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN PASSWORD '{PASSWORD}';
+             GRANT SELECT (id, tenant_id, name, duration_ms, sample_rate, channels, audio_sha256,
+                           created_at) ON prompts TO {role};"
+        ))
+        .await
+        .expect("reader role");
+    let mut config: tokio_postgres::Config = std::env::var("SIPHON_PBX_TEST_DATABASE_URL")
+        .expect("test database url")
+        .parse()
+        .expect("url");
+    config.user(&role).password(PASSWORD).dbname(&database_name);
+    let reader = siphon_pbx_core::db::Database::with_postgres_config(config, 1);
+
+    let read = prompts::audio_entity_tag(&reader, &tenant, &prompt.id).await;
+    let refused = prompts::audio(&reader, &tenant, &prompt.id).await;
+    drop(reader);
+    connection
+        .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
+        .await
+        .expect("drop the reader role");
+    drop(connection);
+
+    assert_eq!(read.expect("tag"), format!("\"{WAV_2500_SHA256}\""));
+    match refused {
+        Err(Error::Database(error)) => assert_eq!(
+            error.code(),
+            Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+            "{error}"
+        ),
+        other => panic!("expected reading the audio to be refused, got {other:?}"),
+    }
     test.finish().await.expect("cleanup");
 }

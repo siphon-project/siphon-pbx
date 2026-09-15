@@ -153,6 +153,16 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0015_trunks.sql"),
     },
+    // Expanding: Postgres generates the audio's hash from the audio in whichever statement writes it, so
+    // a release that knows nothing of it still adds prompts and replaces their audio, and the hash
+    // follows. A hash this release wrote itself would stay behind when an older release replaced the
+    // audio, and answer 304 to a browser holding the audio from before.
+    Migration {
+        version: 16,
+        name: "prompt audio hash",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0016_prompt_audio_hash.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

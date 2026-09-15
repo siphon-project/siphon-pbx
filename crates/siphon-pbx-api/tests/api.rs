@@ -2036,16 +2036,26 @@ async fn a_prompts_audio_is_replaced_in_place_and_the_browser_fetches_the_new_au
     let cache_control = headers[header::CACHE_CONTROL].to_str().expect("ascii");
     assert!(cache_control.contains("no-cache"), "{cache_control}");
     let first_tag = headers[header::ETAG].to_str().expect("ascii").to_owned();
-    // A strong tag: quoted, not W/, and the 64 hex digits of a SHA-256.
-    assert_eq!(first_tag.len(), 66, "{first_tag}");
-    assert!(
-        first_tag.starts_with('"') && first_tag.ends_with('"'),
-        "{first_tag}"
+    // A strong tag, quoted and not W/: the SHA-256 of the audio, here `sha256sum` of `wav()` written
+    // out byte for byte.
+    assert_eq!(
+        first_tag,
+        "\"e9a21532f6f9019cb9f59a6933ce83554e128b0f995062054d215b22d7dc93a5\""
+    );
+    let (status, headers, again) = prompt_audio(&office, &prompt_id, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again, wav());
+    assert_eq!(
+        headers[header::ETAG],
+        first_tag,
+        "reading it again keeps the tag"
     );
     let (status, headers, body) = prompt_audio(&office, &prompt_id, Some(&first_tag)).await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(body.is_empty());
     assert_eq!(headers[header::ETAG], first_tag);
+    let cache_control = headers[header::CACHE_CONTROL].to_str().expect("ascii");
+    assert!(cache_control.contains("no-cache"), "{cache_control}");
 
     let replacement = silent_wav(3000);
     let request = replace(&office, "audio/wav", replacement.clone());

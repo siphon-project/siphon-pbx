@@ -331,6 +331,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   play every prompt back, which browsers cannot do with G.711 WAV. 8-bit and G.711 files double in
   size on the way, and one that would come to more than 20 MB is refused. Compressed WAV (ADPCM,
   GSM 6.10, MP3 and others) is still refused, naming what it holds.
+- A prompt keeps the SHA-256 of its audio beside it, so when a browser asks whether the copy of a
+  prompt it kept is still current, siphon-pbx reads the stored hash instead of reading and hashing the
+  whole audio, and a 304 does not load the audio at all. The migration to schema 16 adds the hash to
+  every stored prompt. Postgres computes it from the audio whenever the audio is written, so instances
+  of older releases can keep running next to it. The entity tag is the same SHA-256 as before, so
+  browsers keep the copies they have.
 
 ### Fixed
 

@@ -10,7 +10,6 @@
 
 use std::time::SystemTime;
 
-use ring::digest;
 use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::ids::PromptId;
 use siphon_pbx_flow::model::Reference;
@@ -173,27 +172,56 @@ pub async fn create(
     Ok(prompt)
 }
 
-/// A prompt's WAV file, in 16-bit PCM.
-pub async fn audio(database: &Database, tenant: &TenantId, id: &PromptId) -> Result<Vec<u8>> {
+/// A prompt's WAV file with the entity tag it is served under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptAudio {
+    pub entity_tag: String,
+    /// In 16-bit PCM.
+    pub wav: Vec<u8>,
+}
+
+/// A prompt's WAV file, read in one statement with the hash stored beside it, so the tag describes the
+/// audio returned with it even when the audio is being replaced.
+pub async fn audio(database: &Database, tenant: &TenantId, id: &PromptId) -> Result<PromptAudio> {
     check_id(id)?;
     let connection = database.get().await?;
     let row = connection
         .query_opt(
-            "SELECT audio FROM prompts WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            "SELECT audio_sha256, audio FROM prompts
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[&tenant.as_str(), &id.as_str()],
         )
         .await?
         .ok_or(Error::NotFound("prompt"))?;
-    Ok(row.get(0))
+    Ok(PromptAudio {
+        entity_tag: entity_tag(row.get(0)),
+        wav: row.get(1),
+    })
+}
+
+/// The entity tag of a prompt's audio, from the hash stored with it, without reading the audio.
+pub async fn audio_entity_tag(
+    database: &Database,
+    tenant: &TenantId,
+    id: &PromptId,
+) -> Result<String> {
+    check_id(id)?;
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT audio_sha256 FROM prompts WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("prompt"))?;
+    Ok(entity_tag(row.get(0)))
 }
 
 /// A strong entity tag for a prompt's audio, as HTTP writes one: the SHA-256 of the WAV file in hex,
-/// quoted. It changes exactly when the audio does.
-pub fn entity_tag(audio: &[u8]) -> String {
-    format!(
-        "\"{}\"",
-        password::to_hex(digest::digest(&digest::SHA256, audio).as_ref())
-    )
+/// quoted. Postgres keeps the hash with the audio (migration 16), so it changes exactly when the audio
+/// does.
+fn entity_tag(sha256: &[u8]) -> String {
+    format!("\"{}\"", password::to_hex(sha256))
 }
 
 /// Rename a prompt.
@@ -315,12 +343,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_entity_tag_is_the_quoted_sha_256_of_the_audio() {
+    fn the_entity_tag_is_the_stored_sha_256_in_lowercase_hex_quoted() {
         // FIPS 180-2, appendix B.1: the SHA-256 of "abc".
+        let digest =
+            password::from_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+                .expect("hex");
         assert_eq!(
-            entity_tag(b"abc"),
+            entity_tag(&digest),
             "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\""
         );
-        assert_ne!(entity_tag(b"abc"), entity_tag(b"abd"));
     }
 }

@@ -4,7 +4,7 @@
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use siphon_pbx_core::audit::Actor;
@@ -91,18 +91,10 @@ fn client_has(headers: &HeaderMap, entity_tag: &str) -> bool {
         })
 }
 
-/// The prompt's WAV file, in 16-bit PCM whatever it was uploaded as. Its audio can be replaced, so a
-/// browser must ask before playing a copy it kept (`no-cache`). It asks with the entity tag, the
-/// SHA-256 of the stored audio, and keeps its copy on a 304 for as long as the tag still matches.
-pub async fn audio(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> ApiResult<Response> {
-    let audio = prompts::audio(&state.database, &user.tenant_id, &PromptId::from(id)).await?;
-    let entity_tag = prompts::entity_tag(&audio);
-    let tag = HeaderValue::from_str(&entity_tag).map_err(|error| {
+/// The headers that let a browser keep a prompt's audio: its entity tag, and that a kept copy is
+/// checked before it is played.
+fn caching(entity_tag: &str) -> ApiResult<[(HeaderName, HeaderValue); 2]> {
+    let tag = HeaderValue::from_str(entity_tag).map_err(|error| {
         tracing::error!(%error, entity_tag, "a prompt's entity tag is not a header value");
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -110,20 +102,37 @@ pub async fn audio(
             "the server could not complete the request",
         )
     })?;
-    let caching = [
+    Ok([
         (header::ETAG, tag),
         (
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-cache"),
         ),
-    ];
+    ])
+}
+
+/// The prompt's WAV file, in 16-bit PCM whatever it was uploaded as. Its audio can be replaced, so a
+/// browser must ask before playing a copy it kept (`no-cache`). It asks with the entity tag, the
+/// SHA-256 stored with the audio, and keeps its copy on a 304 for as long as the tag still matches. A
+/// 304 reads only the stored hash, not the audio.
+pub async fn audio(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let id = PromptId::from(id);
+    let entity_tag = prompts::audio_entity_tag(&state.database, &user.tenant_id, &id).await?;
     if client_has(&headers, &entity_tag) {
-        return Ok((StatusCode::NOT_MODIFIED, caching).into_response());
+        return Ok((StatusCode::NOT_MODIFIED, caching(&entity_tag)?).into_response());
     }
+    // The audio comes with its own tag: audio replaced since the tag above was read is not served under
+    // the tag of the audio before it.
+    let stored = prompts::audio(&state.database, &user.tenant_id, &id).await?;
     Ok((
-        caching,
+        caching(&stored.entity_tag)?,
         [(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"))],
-        audio,
+        stored.wav,
     )
         .into_response())
 }
