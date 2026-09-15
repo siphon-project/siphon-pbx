@@ -22,14 +22,15 @@
 # siphon-sip stops itself 30 seconds later. That case joins this test when siphon-sip answers it.
 #
 # Needs Docker with Compose 2.24 or newer, curl and jq. Everything the stack publishes goes to free
-# ports on loopback, so it runs next to anything else on the machine. KEEP=1 leaves the stack running
-# afterwards.
+# ports on loopback, so it runs next to anything else on the machine. SIPHON_PBX_E2E_PROJECT names the
+# compose project and the image it builds (siphon-pbx-e2e unless set), so two runs can share a Docker
+# host. KEEP=1 leaves the stack running afterwards.
 
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 deploy="$(dirname "$here")"
-project=siphon-pbx-e2e
+project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-e2e}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
 run="$(date +%s)"
 
@@ -48,12 +49,26 @@ port=""
 
 work="$(mktemp -d)"
 mkdir "$work/scenarios"
+# The image goes by the project's name too, so a stack never starts from an image another run built.
+image="siphon-pbx:$project"
+cat >"$work/image.yml" <<EOF
+services:
+  init:
+    image: $image
+  siphon-pbx:
+    image: $image
+  init-telephony:
+    image: $image
+  telephony-ready:
+    image: $image
+EOF
 operator_cookies="$work/operator-cookies"
 office_cookies="$work/office-cookies"
 
 compose() {
   docker compose --project-name "$project" \
-    -f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml" "$@"
+    -f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml" \
+    -f "$work/image.yml" "$@"
 }
 
 step() { printf '== %s\n' "$*"; }
@@ -70,6 +85,7 @@ finish() {
   fi
   if [ "${KEEP:-0}" != 1 ]; then
     compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+    docker image rm "$image" >/dev/null 2>&1 || true
   fi
   if [ "$status" -eq 0 ]; then
     rm -rf "$work"

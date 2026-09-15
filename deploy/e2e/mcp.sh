@@ -12,7 +12,8 @@
 # be told to send another name to loopback, as curl can.
 #
 # Needs curl, jq, and Node 20 or newer with the client installed (npm ci --ignore-scripts in
-# deploy/e2e/mcp-client). KEEP=1 leaves siphon-pbx running afterwards.
+# deploy/e2e/mcp-client). siphon-pbx listens on free loopback ports unless MCP_E2E_PORT and
+# MCP_E2E_METRICS_PORT say otherwise. KEEP=1 leaves siphon-pbx running afterwards.
 
 set -euo pipefail
 
@@ -20,8 +21,19 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(dirname "$(dirname "$here")")"
 binary="${SIPHON_PBX_BINARY:-$root/target/debug/siphon-pbx}"
 : "${SIPHON_PBX_DATABASE_URL:?name an empty Postgres database for siphon-pbx}"
-port="${MCP_E2E_PORT:-18080}"
-metrics_port="${MCP_E2E_METRICS_PORT:-19091}"
+# Two free ports at once, both held until both are known, so they cannot be the same port.
+read -r free_port free_metrics_port < <(node -e '
+  const net = require("node:net");
+  const listening = () => new Promise((resolve) => {
+    const server = net.createServer().listen(0, "127.0.0.1", () => resolve(server));
+  });
+  Promise.all([listening(), listening()]).then((servers) => {
+    console.log(servers.map((server) => server.address().port).join(" "));
+    for (const server of servers) server.close();
+  });
+')
+port="${MCP_E2E_PORT:-$free_port}"
+metrics_port="${MCP_E2E_METRICS_PORT:-$free_metrics_port}"
 operator_host=127.0.0.1
 office_host=localhost
 
