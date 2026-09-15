@@ -81,7 +81,7 @@ services:
     restart: unless-stopped
 
   siphon-rtp:
-    image: ghcr.io/siphon-project/siphon-rtp:0.6.0@sha256:96ab1249b281a8a028c474cca614cdab7ab15d4d2346eb9ae1561c8c5fd90e40
+    image: ghcr.io/siphon-project/siphon-rtp:0.7.0@sha256:35f49044953c5d12212702bef50df4abe06c5984003507c10f0d8c812bbd2c1e
     network_mode: "service:telephony-net"
     # The control listener stays on loopback: siphon-sip is its one client. Its own default port is
     # siphon-pbx's.

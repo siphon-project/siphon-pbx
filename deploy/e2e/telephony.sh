@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The telephony stack end to end, on siphon-sip 1.8.7 and siphon-rtp 0.6.0, with nothing mocked.
+# The telephony stack end to end, on siphon-sip 1.8.7 and siphon-rtp 0.7.0, with nothing mocked.
 #
 # Brings up docker-compose.yml with docker-compose.telephony.yml under a project name of its own,
 # creates the first operator at the operator address, an organisation on its own hostname and that
