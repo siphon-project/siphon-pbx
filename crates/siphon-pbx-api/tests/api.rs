@@ -5822,6 +5822,178 @@ async fn every_passkey_refusal_answers_its_own_status_and_signs_nobody_in() {
     test.finish().await.expect("cleanup");
 }
 
+#[tokio::test]
+async fn an_organisations_passkeys_work_on_all_its_hostnames_and_its_first_hostname_lists_their_origins()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let office_path = format!("/api/v1/operator/organisations/{office_id}");
+    // annex.test comes after office.test, though before it by name.
+    for hostname in ["annex.test", "branch.test"] {
+        let added = operator
+            .json(
+                "POST",
+                &format!("{office_path}/hostnames"),
+                json!({ "hostname": hostname }),
+            )
+            .await;
+        assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    }
+    assert_eq!(
+        operator.get(&office_path).await.body["hostnames"],
+        json!(["office.test", "annex.test", "branch.test"])
+    );
+
+    // The first hostname serves the related origins document: the origin of every hostname of the
+    // organisation, as JSON, revalidated on every use.
+    let document = operator
+        .at("office.test")
+        .get("/.well-known/webauthn")
+        .await;
+    assert_eq!(document.status, StatusCode::OK, "{}", document.body);
+    assert_eq!(
+        document
+            .headers
+            .get(header::CONTENT_TYPE)
+            .map(|value| value.to_str().expect("ascii")),
+        Some("application/json")
+    );
+    assert_eq!(document.cache_control.as_deref(), Some("no-cache"));
+    assert_eq!(
+        document.body,
+        json!({ "origins": ["http://office.test", "http://annex.test", "http://branch.test"] })
+    );
+    // Another of its hostnames, the operator address and a host nobody serves have no document.
+    for host in ["annex.test", "pbx.test", "unknown.test"] {
+        let none = operator.at(host).get("/.well-known/webauthn").await;
+        assert_eq!(none.status, StatusCode::NOT_FOUND, "{host}: {}", none.body);
+        assert!(none.body.get("origins").is_none(), "{host}: {}", none.body);
+    }
+
+    // A passkey added on the second hostname is made for the first, and signs in on the third.
+    let mut annex = operator.at("annex.test");
+    let signed_in = annex
+        .json(
+            "POST",
+            "/api/v1/session",
+            json!({ "email": "admin@example.com", "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    let mut authenticator = SoftwareAuthenticator::default();
+    let laptop = add_passkey(
+        &mut annex,
+        "/api/v1/session",
+        "http://annex.test",
+        &mut authenticator,
+        Algorithm::Es256,
+        "Laptop",
+    )
+    .await;
+    assert_eq!(laptop["hostname"], "office.test");
+    assert_eq!(laptop["usable"], true);
+    let mut branch = operator.at("branch.test");
+    let signed_in = passkey_sign_in(
+        &mut branch,
+        "/api/v1/session",
+        "http://branch.test",
+        &mut authenticator,
+        0,
+    )
+    .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    assert_eq!(
+        branch.get("/api/v1/extensions").await.status,
+        StatusCode::OK
+    );
+
+    // The first hostname cannot be taken away while the passkey is made for it: 409, naming the passkey.
+    let refused = operator
+        .delete(&format!("{office_path}/hostnames/office.test"))
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(error_code(&refused), "conflict");
+    let reason = refused.body["error"]["message"].as_str().expect("a reason");
+    assert!(reason.contains("Laptop"), "{reason}");
+    assert_eq!(
+        operator.get(&office_path).await.body["hostnames"],
+        json!(["office.test", "annex.test", "branch.test"])
+    );
+    // Once the passkey is deleted it can be, and the hostname added after it is the first.
+    let id = laptop["id"].as_str().expect("an id");
+    let deleted = annex
+        .json(
+            "DELETE",
+            &format!("/api/v1/session/passkeys/{id}"),
+            json!({ "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    let removed = operator
+        .delete(&format!("{office_path}/hostnames/office.test"))
+        .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    let document = operator.at("annex.test").get("/.well-known/webauthn").await;
+    assert_eq!(document.status, StatusCode::OK, "{}", document.body);
+    assert_eq!(
+        document.body,
+        json!({ "origins": ["http://annex.test", "http://branch.test"] })
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_passkey_sign_in_started_on_one_hostname_is_not_found_on_another_of_the_same_organisation()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let added = operator
+        .json(
+            "POST",
+            &format!("/api/v1/operator/organisations/{office_id}/hostnames"),
+            json!({ "hostname": "annex.test" }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    let mut authenticator = SoftwareAuthenticator::default();
+    add_passkey(
+        &mut office,
+        "/api/v1/session",
+        "http://office.test",
+        &mut authenticator,
+        Algorithm::Es256,
+        "Laptop",
+    )
+    .await;
+
+    // Options asked for on office.test, answered with annex.test's origin and sent to annex.test: the
+    // ceremony is not found there, as if it had expired.
+    let mut started_here = operator.at("office.test");
+    let options = options_from(&started_here.post("/api/v1/session/passkey/options").await);
+    let elsewhere = authenticator
+        .sign_in(&options, "http://annex.test")
+        .expect("an answer");
+    let refused = operator
+        .at("annex.test")
+        .json("POST", "/api/v1/session/passkey", elsewhere)
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    assert_eq!(error_code(&refused), "passkey_expired");
+    assert_eq!(refused.set_cookie, None);
+    // It still waits on office.test, and signs in there.
+    let here = authenticator
+        .sign_in(&options, "http://office.test")
+        .expect("an answer");
+    let signed_in = started_here
+        .json("POST", "/api/v1/session/passkey", here)
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    assert!(signed_in.set_cookie.is_some());
+    test.finish().await.expect("cleanup");
+}
+
 /// What a `SELECT count(*)` query counts.
 async fn count(test: &TestDatabase, query: &str) -> i64 {
     test.database

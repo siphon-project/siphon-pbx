@@ -386,9 +386,20 @@ pub fn router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), site::resolve));
 
+    // The related origins document a browser fetches from an organisation's first hostname before it uses
+    // one of its passkeys on another of its hostnames (WebAuthn Level 3 section 5.11). Resolved to its site
+    // like the API, so the operator address and a host that is no site have none, rather than the UI.
+    let well_known = Router::new()
+        .route(
+            "/.well-known/webauthn",
+            get(routes::passkeys::related_origins),
+        )
+        .layer(middleware::from_fn_with_state(state.clone(), site::resolve));
+
     Router::new()
         .nest("/api/v1", api)
         .merge(mcp)
+        .merge(well_known)
         .fallback(ui::serve)
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn_with_state(

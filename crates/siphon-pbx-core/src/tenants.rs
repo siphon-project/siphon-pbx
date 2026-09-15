@@ -20,7 +20,7 @@ pub struct Tenant {
     pub id: TenantId,
     #[serde(flatten)]
     pub organisation: Organisation,
-    /// The hostnames it answers on, in order.
+    /// The hostnames it answers on, the first first, as [`crate::hostnames::list`] orders them.
     pub hostnames: Vec<Hostname>,
     /// The realm its phones register in, once the operator has given it one.
     pub sip_domain: Option<Hostname>,
@@ -40,7 +40,8 @@ pub struct OpenInvite {
 /// most one invite joins each row: an organisation has one invite not accepted at a time.
 const SELECT_TENANTS: &str = "SELECT tenants.id::text, tenants.name, tenants.time_zone,
         ARRAY(SELECT hostname FROM tenant_hostnames
-              WHERE tenant_hostnames.tenant_id = tenants.id ORDER BY hostname),
+              WHERE tenant_hostnames.tenant_id = tenants.id
+              ORDER BY tenant_hostnames.created_at, tenant_hostnames.hostname),
         EXISTS (SELECT 1 FROM users WHERE users.tenant_id = tenants.id),
         tenant_invites.email, tenant_invites.expires_at, tenants.sip_domain
     FROM tenants

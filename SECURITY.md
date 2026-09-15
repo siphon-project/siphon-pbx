@@ -81,17 +81,36 @@ until the first tagged release.
   added in, so a stolen session cookie alone must not be enough to add one. The password is checked when
   the browser asks for the options, before it makes a passkey, and again when the passkey is stored; a
   wrong one answers 403 and stores nothing.
-- **The hostname is the relying party, and the origin comes from the public URL.** A passkey is registered
-  for the hostname the browser was on and signs in only there: an organisation's on its own hostnames, an
-  operator's at the operator address. The origin siphon-pbx expects the browser to report is that hostname
-  with the scheme and port of `SIPHON_PBX_PUBLIC_URL`, since behind a reverse proxy siphon-pbx cannot see
-  how the browser reached it. Reach every hostname the way the public URL says (`https://` on the same
-  port). A hostname reached another way gets passkeys that never verify there, never passkeys that verify
-  for another site.
+- **An organisation's passkeys share one relying party ID: its first hostname.** Every passkey of an
+  organisation is made for the hostname it was given first (the one an invite opens setup on), whichever of
+  its hostnames it was added on, and signs in on all of them. An operator's passkey is made for the operator
+  address and signs in only there. An organisation's passkey is only looked up among its own accounts, so a
+  passkey of one organisation signs in on no other.
+- **The origin is exactly the hostname the answer is sent to, with the scheme and port of the public URL.**
+  The authenticator data has to be for the relying party ID, and the origin in the client data has to be the
+  origin of the hostname the answer arrived on: another hostname of the same organisation is refused as
+  surely as another organisation's. That origin is the hostname with the scheme and port of
+  `SIPHON_PBX_PUBLIC_URL`, since behind a reverse proxy siphon-pbx cannot see how the browser reached it.
+  Reach every hostname the way the public URL says (`https://` on the same port). A hostname reached another
+  way gets passkeys that never verify there, never passkeys that verify for another site.
+- **The first hostname lists the origins that may use its passkeys.** It serves `/.well-known/webauthn`, the
+  related origins document of WebAuthn Level 3: `{"origins": [...]}` with the origin of each of the
+  organisation's hostnames, as `application/json`, revalidated on every use since hostnames come and go. No
+  other hostname serves one, nor the operator address. Before a browser uses a passkey on a hostname the
+  first hostname is not a domain suffix of, it fetches that document from the first hostname over HTTPS on
+  port 443, and uses the passkey only if the page's origin is listed; it may count no more than five
+  registrable domains in it. A browser without related origins support refuses such a ceremony, and the
+  page says to use the passkey at the first hostname, or the password.
+- **The first hostname stays while passkeys are made for it.** Removing it is refused (409, naming the
+  passkeys) until their owners have deleted them: a passkey made for a hostname its organisation no longer has
+  would sign in nowhere. A passkey made for another relying party ID, such as one added on another hostname
+  before an organisation's passkeys shared its first, signs in nowhere and is listed as no longer usable.
 - **No attestation is trusted, so none is accepted.** Only registrations without an attestation statement
   are taken, and no authenticator maker is vouched for.
-- **A challenge works once, for five minutes.** A ceremony's challenge is 32 random bytes kept only as
-  SHA-256, and a refused answer uses it up as surely as a right one.
+- **A challenge works once, for five minutes, on the hostname it was given on.** A ceremony's challenge is
+  32 random bytes kept only as SHA-256, and a refused answer uses it up as surely as a right one. A ceremony
+  finishes only on the hostname it was started on: an answer sent to another hostname, even one of the same
+  organisation with that hostname's origin, finds no ceremony and is refused as an expired one is.
 - **Sign-ins waiting at once are capped.** Asking for sign-in options needs no session and writes a
   ceremony, so at most 1000 may wait at once on an organisation's hostnames, and 1000 at the operator
   address. Past that the request answers 429 without writing anything, with `Retry-After` set to a

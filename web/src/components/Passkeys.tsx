@@ -1,11 +1,19 @@
 // Passkeys of the signed-in account, in an organisation's app and the operator console alike: adding one
-// under a name, renaming one, and deleting one with the password. A passkey signs in on the address it was
-// added on, without the password or the authenticator app's code.
+// under a name, renaming one, and deleting one with the password. A passkey signs in without the password or
+// the authenticator app's code: an organisation's on all of its hostnames, an operator's at the operator
+// address. One made for an address its account's passkeys are no longer made for says so, and can be deleted.
 
 import { type FormEvent, useEffect, useState } from "react";
 import type { PasskeysApi } from "../api/client";
 import type { Passkey } from "../api/types";
-import { createPasskey, passkeyFailure, passkeyNameProblem, passkeysUnavailable, passkeyUse } from "../passkeys";
+import {
+  createPasskey,
+  passkeyFailure,
+  passkeyNameProblem,
+  passkeyStanding,
+  passkeysUnavailable,
+  passkeyUse,
+} from "../passkeys";
 import { passwordProblem } from "../secondFactor";
 import { Field } from "./Fields";
 import { Icon } from "./Icon";
@@ -65,8 +73,8 @@ export function Passkeys({ passkeys, onClose }: { passkeys: PasskeysApi; onClose
       body = (
         <div className="stack">
           <p className="muted" style={{ margin: 0 }}>
-            A passkey signs you in on this address with your fingerprint, face or device PIN, without your password or a
-            code from an authenticator app.
+            A passkey signs you in with your fingerprint, face or device PIN, without your password or a code from an
+            authenticator app.
           </p>
           <Unavailable reason={unavailable} />
           {view.passkeys.length === 0 ? (
@@ -75,24 +83,28 @@ export function Passkeys({ passkeys, onClose }: { passkeys: PasskeysApi; onClose
             </p>
           ) : (
             <ul className="stack" aria-label="Passkeys" style={{ listStyle: "none", margin: 0, padding: 0 }}>
-              {view.passkeys.map((passkey) => (
-                <li key={passkey.id} className="row" style={{ justifyContent: "space-between", gap: 10 }}>
-                  <span className="stack-tight" style={{ gap: 0, minWidth: 0 }}>
-                    <span style={{ fontWeight: 500 }}>{passkey.name}</span>
-                    <span className="faint">
-                      <span className="mono">{passkey.hostname}</span> · {passkeyUse(passkey)}
+              {view.passkeys.map((passkey) => {
+                const standing = passkeyStanding(passkey);
+                return (
+                  <li key={passkey.id} className="row" style={{ justifyContent: "space-between", gap: 10 }}>
+                    <span className="stack-tight" style={{ gap: 0, minWidth: 0 }}>
+                      <span style={{ fontWeight: 500 }}>{passkey.name}</span>
+                      <span className="faint">
+                        <span className="mono">{passkey.hostname}</span> · {passkeyUse(passkey)}
+                      </span>
+                      {standing ? <span style={{ color: "var(--warn)", fontSize: 12.5 }}>{standing}</span> : null}
                     </span>
-                  </span>
-                  <span className="row" style={{ gap: 6 }}>
-                    <button className="btn small" type="button" onClick={() => setView({ view: "rename", passkey })}>
-                      Rename
-                    </button>
-                    <button className="btn small danger" type="button" onClick={() => setView({ view: "delete", passkey })}>
-                      Delete
-                    </button>
-                  </span>
-                </li>
-              ))}
+                    <span className="row" style={{ gap: 6 }}>
+                      <button className="btn small" type="button" onClick={() => setView({ view: "rename", passkey })}>
+                        Rename
+                      </button>
+                      <button className="btn small danger" type="button" onClick={() => setView({ view: "delete", passkey })}>
+                        Delete
+                      </button>
+                    </span>
+                  </li>
+                );
+              })}
             </ul>
           )}
           <div className="panel-foot" style={{ marginTop: 4 }}>

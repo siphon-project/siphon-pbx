@@ -3,7 +3,9 @@
 //!
 //! Every ceremony's options and answers are marked not to be cached. A refused passkey answers 403, never
 //! 401, like a wrong code: the UI signs out on a 401 anywhere but the sign-in itself. An answer to a
-//! ceremony that expired or was already answered says so with its own code, so the page starts another.
+//! ceremony that expired or was already answered says so with its own code, so the page starts another. A
+//! ceremony finishes only on the hostname it was started on: an answer sent to another hostname, even one of
+//! the same organisation, finds none and is answered the same way.
 //!
 //! Adding a passkey takes the account's password twice, as deleting one takes it once: with the request for
 //! the options, so a wrong one is refused before the browser makes a passkey that could never be stored,
@@ -12,16 +14,22 @@
 //! [`SIGN_IN_CEREMONY_LIMIT`] sign-ins wait at once; past that it answers 429 without writing anything, with
 //! `Retry-After` set to a ceremony's lifetime, by when every one waiting has expired.
 //!
-//! A ceremony's relying party is the hostname the request was sent to, and the origin a browser there
-//! reports is taken to be that hostname with the scheme and port of `SIPHON_PBX_PUBLIC_URL`. siphon-pbx
+//! A ceremony's relying party ID is an organisation's first hostname on every one of its hostnames, and
+//! the operator address for an operator. The origin a browser reports is taken to be the hostname the
+//! request was sent to with the scheme and port of `SIPHON_PBX_PUBLIC_URL`, and no other. siphon-pbx
 //! cannot see how a browser reached it through a reverse proxy, so every hostname has to be reached the
 //! way the public URL says: the same scheme on the same port. A hostname reached another way gets passkeys
 //! that never verify there, never passkeys that verify for another site.
+//!
+//! The first hostname serves `/.well-known/webauthn`, the related origins document listing the origin of
+//! every hostname of its organisation, which a browser fetches before it uses a passkey made for the first
+//! hostname on another of them. It is revalidated on every use, since hostnames come and go.
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use siphon_pbx_core::PasskeyId;
 use siphon_pbx_core::audit::Actor;
@@ -53,24 +61,51 @@ fn relying_party(state: &AppState, host: &Hostname) -> ApiResult<RelyingParty> {
     Ok(RelyingParty::at(&state.public_address, host)?)
 }
 
-/// The signed-in user's passkeys.
+/// The signed-in user's passkeys, each saying whether it is still usable.
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<Passkey>>> {
     Ok(Json(
-        passkeys::list(&state.database, Actor::User(&user)).await?,
+        passkeys::list(&state.database, &state.public_address, Actor::User(&user)).await?,
     ))
 }
 
-/// The signed-in operator's passkeys.
+/// The signed-in operator's passkeys, each saying whether it is still usable.
 pub async fn operator_list(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
 ) -> ApiResult<Json<Vec<Passkey>>> {
     Ok(Json(
-        passkeys::list(&state.database, Actor::Operator(&operator)).await?,
+        passkeys::list(
+            &state.database,
+            &state.public_address,
+            Actor::Operator(&operator),
+        )
+        .await?,
     ))
+}
+
+/// The related origins document on an organisation's first hostname: the origin of every one of its
+/// hostnames, as JSON, revalidated on every use. Any other hostname of the organisation has none; the
+/// operator address and a host that is no site are not found before this.
+pub async fn related_origins(
+    State(state): State<AppState>,
+    TenantSite(tenant): TenantSite,
+    RequestHost(host): RequestHost,
+) -> ApiResult<Response> {
+    match passkeys::related_origins(&state.database, &state.public_address, &tenant, &host).await? {
+        Some(document) => Ok((
+            [(CACHE_CONTROL, HeaderValue::from_static("no-cache"))],
+            Json(document),
+        )
+            .into_response()),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "only the organisation's first hostname has a related origins document",
+        )),
+    }
 }
 
 /// Options for adding a passkey to the signed-in user, on the hostname this is, with their password.
@@ -202,6 +237,7 @@ pub async fn rename(
     Ok(Json(
         passkeys::rename(
             &state.database,
+            &state.public_address,
             Actor::User(&user),
             &PasskeyId::new(id),
             &body.name,
@@ -220,6 +256,7 @@ pub async fn operator_rename(
     Ok(Json(
         passkeys::rename(
             &state.database,
+            &state.public_address,
             Actor::Operator(&operator),
             &PasskeyId::new(id),
             &body.name,

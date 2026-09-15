@@ -337,6 +337,21 @@ All notable changes to siphon-pbx are documented here. The format follows
   every stored prompt. Postgres computes it from the audio whenever the audio is written, so instances
   of older releases can keep running next to it. The entity tag is the same SHA-256 as before, so
   browsers keep the copies they have.
+- An organisation's passkeys work on all of its hostnames. Each is made for the organisation's first
+  hostname (the one added first, which an invite opens setup on) whichever hostname it is added on, and the
+  options for adding one or signing in name that hostname on every one of them, while an answer is still
+  only taken from the origin of the hostname it is sent to. A ceremony finishes only on the hostname it was
+  started on: an answer sent to another, even of the same organisation, is refused as one to an expired
+  ceremony is (403 `passkey_expired`). The first hostname serves `GET /.well-known/webauthn`, the related
+  origins document of WebAuthn Level 3 with the origin of every hostname of the organisation, which a
+  browser checks before it uses such a passkey on another hostname;
+  no other hostname and not the operator address serves one. Where a browser without related origins
+  support refuses, the sign-in page and the Passkeys dialog say the passkey works at the first hostname, or
+  to use the password. Removing the first hostname is refused with 409, naming the passkeys, while any is
+  made for it, and the operator console says so beside the hostnames. A passkey added on another hostname
+  before this is listed as no longer signing in, and can still be deleted. The console and the API list an
+  organisation's hostnames in the order they were added, so the first comes first. Operators' passkeys are
+  unchanged, and no migration is needed.
 
 ### Fixed
 

@@ -22,6 +22,7 @@ export function OrganisationPage({ id }: { id: string }) {
   const [settings, setSettings] = useState<Organisation>({ name: "", time_zone: "UTC" });
   const [hostname, setHostname] = useState("");
   const [removing, setRemoving] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<string | null>(null);
   const [email, setEmail] = useState("");
   const [invitation, setInvitation] = useState<Invitation | null>(null);
   const [sipDomain, setSipDomain] = useState("");
@@ -112,12 +113,16 @@ export function OrganisationPage({ id }: { id: string }) {
   };
 
   const removeHostname = async (name: string) => {
+    setRefusal(null);
     try {
       await api.operator.organisations.removeHostname(id, name);
       show(await api.operator.organisations.get(id));
       toast(`${name} removed`);
     } catch (error) {
-      toastError(error);
+      // A refused removal (the first hostname, while passkeys are made for it) is said beside the hostnames,
+      // where it stays until the next attempt.
+      if (error instanceof ApiError && error.status === 409) setRefusal(error.message);
+      else toastError(error);
     }
   };
 
@@ -189,6 +194,12 @@ export function OrganisationPage({ id }: { id: string }) {
                   <span>No hostname yet: nobody can open this organisation, and its administrator cannot be invited.</span>
                 </div>
               )}
+              {refusal ? (
+                <div className="notice warn" role="alert">
+                  <Icon name="warning" />
+                  <span>{refusal}</span>
+                </div>
+              ) : null}
               <form className="stack-tight" onSubmit={addHostname}>
                 <div className="row">
                   <input
@@ -346,9 +357,14 @@ export function OrganisationPage({ id }: { id: string }) {
         <Confirm
           title={`Remove ${removing}?`}
           message={
-            record.hostnames.length === 1
-              ? "It is the organisation's last hostname: nobody can open the organisation until it has another. Its numbers keep taking calls."
-              : `${removing} stops opening this organisation, and sessions started there stop working.`
+            <>
+              {record.hostnames.length === 1
+                ? "It is the organisation's last hostname: nobody can open the organisation until it has another. Its numbers keep taking calls."
+                : `${removing} stops opening this organisation, and sessions started there stop working.`}
+              {removing === record.hostnames[0]
+                ? " It is the first hostname, which the organisation's passkeys are made for, so it is not removed while any passkey is made for it."
+                : null}
+            </>
           }
           confirm="Remove"
           onConfirm={() => void removeHostname(removing)}

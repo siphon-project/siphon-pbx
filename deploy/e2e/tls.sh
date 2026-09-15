@@ -8,6 +8,7 @@
 #
 #   the setup and invite links are https, and both session cookies are Secure __Host- cookies
 #   pbx.test and office.test are served with certificates Caddy issued on their first visit
+#   office.test serves its related origins document for passkeys through Caddy, as application/json
 #   a name siphon-pbx does not serve fails the TLS handshake, and no certificate is issued for it
 #   plain HTTP is redirected to HTTPS
 #
@@ -179,6 +180,16 @@ names="$(certificate_names)"
 for name in pbx.test office.test; do
   grep -qxF "$name" <<<"$names" || fail "Caddy holds no certificate for $name, only: $names"
 done
+
+step "office.test, the organisation's first hostname, serves its related origins document through the proxy"
+headers="$work/webauthn-headers"
+document="$(curl --silent --show-error --fail --cacert "$root" --resolve "office.test:$https_port:127.0.0.1" \
+  --dump-header "$headers" "https://office.test:$https_port/.well-known/webauthn")" ||
+  fail "https://office.test/.well-known/webauthn was not served"
+grep -qi '^content-type: application/json' "$headers" ||
+  fail "the related origins document is not application/json: $(cat "$headers")"
+jq -e '.origins == ["https://office.test"]' <<<"$document" >/dev/null ||
+  fail "the related origins document of office.test is: $document"
 
 step "a name siphon-pbx does not serve fails the handshake and gets no certificate"
 status="$(handshake unknown.test)"

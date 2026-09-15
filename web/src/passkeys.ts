@@ -164,22 +164,79 @@ export function passkeyFailure(failure: unknown): string {
   return failure instanceof Error ? failure.message : String(failure);
 }
 
+/** The ceremony a browser was asked for. */
+export type Ceremony = "sign-in" | "registration";
+
+/** A browser refused a ceremony for `rpId`, the hostname an organisation's passkeys are made for, on another
+ *  of its hostnames. A browser without related origins support always does; one with it does when the first
+ *  hostname's related origins document does not list this page's origin. */
+export class PasskeysElsewhere extends Error {
+  readonly rpId: string;
+  readonly ceremony: Ceremony;
+
+  constructor(rpId: string, ceremony: Ceremony) {
+    super(
+      ceremony === "sign-in"
+        ? `This browser cannot sign in with a passkey on this address. This organisation's passkeys work at ${rpId}: sign in there with yours, or here with your password.`
+        : `This browser cannot add a passkey on this address. This organisation's passkeys work at ${rpId}: add yours there, and sign in here with your password.`,
+    );
+    this.name = "PasskeysElsewhere";
+    this.rpId = rpId;
+    this.ceremony = ceremony;
+  }
+}
+
+/** A hostname as it is compared: lower case, without a trailing dot. */
+function comparableHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/\.$/, "");
+}
+
+/** What to throw for `failure`, the browser's refusal of a ceremony for `rpId` on a page at `hostname`. A
+ *  SecurityError for an ID that is not the page's hostname is the browser declining to use the organisation's
+ *  passkeys here, said as where they work; anything else is passed on as it is. */
+export function browserRefusal(failure: unknown, rpId: string, hostname: string, ceremony: Ceremony): unknown {
+  if (
+    failure instanceof DOMException &&
+    failure.name === "SecurityError" &&
+    comparableHostname(rpId) !== comparableHostname(hostname)
+  ) {
+    return new PasskeysElsewhere(rpId, ceremony);
+  }
+  return failure;
+}
+
 /** When a passkey was added and last used, by date. */
 export function passkeyUse(passkey: { created_at: string; last_used_at: string | null }): string {
   const added = `Added ${passkey.created_at.slice(0, 10)}`;
   return passkey.last_used_at === null ? `${added}, never used` : `${added}, last used ${passkey.last_used_at.slice(0, 10)}`;
 }
 
+/** What a passkey's entry says when it no longer signs in: it was made for an address its account's passkeys
+ *  are no longer made for, so no browser offers it. Null for a passkey that signs in. */
+export function passkeyStanding(passkey: { hostname: string; usable: boolean }): string | null {
+  return passkey.usable ? null : `Made for ${passkey.hostname}: it no longer signs you in. Delete it and add a new one.`;
+}
+
 /** Make a passkey for `options` with the browser's authenticator. */
 export async function createPasskey(options: CreationOptionsJSON): Promise<RegistrationCredentialJSON> {
-  const credential = await navigator.credentials.create({ publicKey: creationOptions(options) });
+  let credential: Credential | null;
+  try {
+    credential = await navigator.credentials.create({ publicKey: creationOptions(options) });
+  } catch (failure) {
+    throw browserRefusal(failure, options.rp.id, window.location.hostname, "registration");
+  }
   if (!credential) throw new Error("The browser made no passkey.");
   return registrationJSON(credential as unknown as CreatedCredential);
 }
 
-/** Answer `options` with one of the passkeys the browser holds for this hostname. */
+/** Answer `options` with one of the passkeys the browser holds for their relying party ID. */
 export async function answerWithPasskey(options: RequestOptionsJSON): Promise<AssertionCredentialJSON> {
-  const credential = await navigator.credentials.get({ publicKey: requestOptions(options) });
+  let credential: Credential | null;
+  try {
+    credential = await navigator.credentials.get({ publicKey: requestOptions(options) });
+  } catch (failure) {
+    throw browserRefusal(failure, options.rpId, window.location.hostname, "sign-in");
+  }
   if (!credential) throw new Error("No passkey was used.");
   return assertionJSON(credential as unknown as AssertedCredential);
 }

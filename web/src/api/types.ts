@@ -66,11 +66,14 @@ export interface RecoveryCodes {
   recovery_codes: string[];
 }
 
-/** A passkey of the signed-in account. It signs in on its hostname only. */
+/** A passkey of the signed-in account. `hostname` is what it is made for, its relying party ID: an organisation's
+ *  first hostname, with which it signs in on all of them, or the operator address. It is `usable` while that is
+ *  still what its account's passkeys are made for; one made for anything else signs in nowhere. */
 export interface Passkey {
   id: string;
   name: string;
   hostname: string;
+  usable: boolean;
   created_at: string;
   last_used_at: string | null;
 }

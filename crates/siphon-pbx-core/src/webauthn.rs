@@ -141,7 +141,7 @@ pub struct Expected<'a> {
     pub challenge_hash: &'a [u8],
     /// The origin a browser on the ceremony's site reports, such as `https://office.example.com`.
     pub origin: &'a str,
-    /// The RP ID: the hostname the ceremony was started on.
+    /// The RP ID the ceremony's passkey is made for, such as `office.example.com`.
     pub rp_id: &'a str,
 }
 

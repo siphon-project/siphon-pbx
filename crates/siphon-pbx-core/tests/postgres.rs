@@ -2858,10 +2858,10 @@ async fn a_hostname_is_stored_in_one_form_and_serves_one_organisation() {
             .expect("lookup"),
         Some(tenant.clone())
     );
-    // Beside the hostname set_up gave the organisation, in order.
+    // After the hostname set_up gave the organisation: in the order they were added, though before it by name.
     assert_eq!(
         hostnames::list(database, &tenant).await.expect("list"),
-        vec![office.clone(), Hostname::parse("office.test").unwrap()]
+        vec![Hostname::parse("office.test").unwrap(), office.clone()]
     );
     assert_eq!(
         hostnames::tenant_for(database, &Hostname::parse("elsewhere.test").unwrap())
@@ -6568,7 +6568,9 @@ async fn a_user_adds_passkeys_and_signs_in_with_one_without_a_password_or_an_aut
     );
     assert_eq!(phone.created_at, later(1));
     assert_eq!(
-        passkeys::list(database, account).await.expect("passkeys"),
+        passkeys::list(database, &public_address(), account)
+            .await
+            .expect("passkeys"),
         vec![laptop.clone(), phone.clone()]
     );
 
@@ -6592,7 +6594,9 @@ async fn a_user_adds_passkeys_and_signs_in_with_one_without_a_password_or_an_aut
             done(finish_user_sign_in_at(&test, &tenant, "office.test", &answer, later(60)).await);
         assert!(user_signed_in(&test, &tenant, &signed_in.token).await);
     }
-    let listed = passkeys::list(database, account).await.expect("passkeys");
+    let listed = passkeys::list(database, &public_address(), account)
+        .await
+        .expect("passkeys");
     assert!(
         listed
             .iter()
@@ -6655,7 +6659,7 @@ async fn a_passkey_ceremony_is_answered_once_within_five_minutes_and_a_refusal_u
         );
     }
     assert_eq!(
-        passkeys::list(&test.database, account)
+        passkeys::list(&test.database, &public_address(), account)
             .await
             .expect("passkeys")
             .len(),
@@ -6774,21 +6778,6 @@ async fn an_organisations_passkey_is_not_found_on_another_organisation_or_at_the
         refused(operator_passkey_sign_in(&test, "pbx.test", &mut office_authenticator, 0).await),
         PasskeyRefusal::UnknownCredential
     );
-    // Nor on another hostname of its own organisation: it was registered on office.test.
-    hostnames::add(
-        database,
-        &issuer,
-        &tenant,
-        &Hostname::parse("branch.test").unwrap(),
-        &Hostname::parse("pbx.test").unwrap(),
-    )
-    .await
-    .expect("hostname");
-    assert_eq!(
-        refused(passkey_sign_in(&test, &tenant, "branch.test", &mut office_authenticator, 0).await),
-        PasskeyRefusal::UnknownCredential
-    );
-
     // A ceremony is started only on its own site.
     for (tenant, host) in [
         (&tenant, "other.test"),
@@ -6895,6 +6884,474 @@ async fn an_organisations_passkey_is_not_found_on_another_organisation_or_at_the
     test.finish().await.expect("cleanup");
 }
 
+/// Give the organisation `tenant` the hostname `name`, as the operator `issuer`.
+async fn add_hostname(
+    test: &TestDatabase,
+    issuer: &SessionOperator,
+    tenant: &TenantId,
+    name: &str,
+) {
+    hostnames::add(
+        &test.database,
+        issuer,
+        tenant,
+        &Hostname::parse(name).unwrap(),
+        &Hostname::parse("pbx.test").unwrap(),
+    )
+    .await
+    .expect("hostname");
+}
+
+#[tokio::test]
+async fn an_organisations_passkeys_are_made_for_its_first_hostname_and_sign_in_on_every_one_of_its_hostnames()
+ {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let issuer = the_operator(&test).await;
+    // office.test came first; annex.test comes after it, though before it by name, then branch.test.
+    add_hostname(&test, &issuer, &tenant, "annex.test").await;
+    add_hostname(&test, &issuer, &tenant, "branch.test").await;
+    let (administrator, _) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+
+    // Added on the second hostname, a passkey is made for the first: the options name it, and so does the
+    // passkey.
+    let options = registration_options(&test, account, "annex.test").await;
+    assert_eq!(
+        options["rp"],
+        json!({ "id": "office.test", "name": "Example Office" })
+    );
+    let mut authenticator = SoftwareAuthenticator::default();
+    let answer = authenticator
+        .register(&options, "http://annex.test", Algorithm::Es256)
+        .expect("an answer");
+    let laptop =
+        done(finish_registration_at(&test, account, "annex.test", "Laptop", &answer, now()).await);
+    assert_eq!(laptop.hostname, "office.test");
+    assert_eq!(authenticator.credentials[0].rp_id, "office.test");
+
+    // It signs in on every hostname of the organisation, the browser on each reporting that hostname's
+    // origin.
+    for host in ["branch.test", "office.test", "annex.test"] {
+        let options = user_sign_in_options(&test, &tenant, host, now()).await;
+        assert_eq!(options["rpId"], "office.test", "{host}");
+        let answer = authenticator
+            .sign_in(&options, &format!("http://{host}"))
+            .expect("an answer");
+        let signed_in = done(finish_user_sign_in_at(&test, &tenant, host, &answer, now()).await);
+        assert!(
+            user_signed_in(&test, &tenant, &signed_in.token).await,
+            "{host}"
+        );
+    }
+
+    // The origin has to be the one of the hostname the answer is sent to: not another of the
+    // organisation's, not the first's, not another organisation's and not the operator address's.
+    let other = other_organisation(&test, &issuer).await;
+    for origin in [
+        "http://annex.test",
+        "http://office.test",
+        "http://other.test",
+        "http://pbx.test",
+    ] {
+        let options = user_sign_in_options(&test, &tenant, "branch.test", now()).await;
+        let answer = authenticator.sign_in(&options, origin).expect("an answer");
+        assert_eq!(
+            refused(finish_user_sign_in_at(&test, &tenant, "branch.test", &answer, now()).await),
+            PasskeyRefusal::Verification(Refusal::WrongOrigin),
+            "{origin}"
+        );
+    }
+    let options = registration_options(&test, account, "branch.test").await;
+    let answer = SoftwareAuthenticator::default()
+        .register(&options, "http://annex.test", Algorithm::Es256)
+        .expect("an answer");
+    assert_eq!(
+        refused(
+            finish_registration_at(&test, account, "branch.test", "Tablet", &answer, now()).await
+        ),
+        PasskeyRefusal::Verification(Refusal::WrongOrigin)
+    );
+    // Signed for the hostname the answer is sent to rather than the first, it is refused too.
+    let mut for_branch = user_sign_in_options(&test, &tenant, "branch.test", now()).await;
+    for_branch["rpId"] = json!("branch.test");
+    let answer = authenticator
+        .sign_in_with(0, &for_branch, "http://branch.test")
+        .expect("an answer");
+    assert_eq!(
+        refused(finish_user_sign_in_at(&test, &tenant, "branch.test", &answer, now()).await),
+        PasskeyRefusal::Verification(Refusal::WrongRelyingParty)
+    );
+
+    // Another organisation's passkeys are made for its own first hostname, and the two know nothing of
+    // each other's.
+    let (other_administrator, _) = administrator_session(&test, &other).await;
+    let mut desk = SoftwareAuthenticator::default();
+    let desk_key = add_passkey(
+        &test,
+        &mut desk,
+        Actor::User(&other_administrator),
+        "other.test",
+        "Desk key",
+        Algorithm::Ed25519,
+    )
+    .await;
+    assert_eq!(desk_key.hostname, "other.test");
+    done(passkey_sign_in(&test, &other, "other.test", &mut desk, 0).await);
+    assert_eq!(
+        refused(passkey_sign_in(&test, &other, "other.test", &mut authenticator, 0).await),
+        PasskeyRefusal::UnknownCredential
+    );
+    assert_eq!(
+        refused(passkey_sign_in(&test, &tenant, "branch.test", &mut desk, 0).await),
+        PasskeyRefusal::UnknownCredential
+    );
+
+    // An operator's passkeys are made for the operator address, as they were.
+    let mut console = SoftwareAuthenticator::default();
+    let console_key = add_passkey(
+        &test,
+        &mut console,
+        Actor::Operator(&issuer),
+        "pbx.test",
+        "Console key",
+        Algorithm::Es256,
+    )
+    .await;
+    assert_eq!(console_key.hostname, "pbx.test");
+    assert_eq!(console.credentials[0].rp_id, "pbx.test");
+    done(operator_passkey_sign_in(&test, "pbx.test", &mut console, 0).await);
+
+    // The first hostname is not taken away while a passkey is made for it, and the refusal names the
+    // passkey, not another organisation's. A hostname that is not the first is.
+    let office = Hostname::parse("office.test").unwrap();
+    match hostnames::remove(database, &issuer, &tenant, &office).await {
+        Err(Error::Conflict(reason)) => {
+            assert!(
+                reason.contains("office.test") && reason.contains("Laptop"),
+                "{reason}"
+            );
+            assert!(!reason.contains("Desk key"), "{reason}");
+        }
+        outcome => panic!("not refused: {outcome:?}"),
+    }
+    hostnames::remove(
+        database,
+        &issuer,
+        &tenant,
+        &Hostname::parse("branch.test").unwrap(),
+    )
+    .await
+    .expect("a hostname that is not the first");
+    assert_eq!(
+        hostnames::list(database, &tenant).await.expect("hostnames"),
+        vec![office.clone(), Hostname::parse("annex.test").unwrap()]
+    );
+    // Once the passkey is deleted the first hostname goes, and the one added after it is the first.
+    let token = session_token(&test, account).await;
+    assert!(matches!(
+        passkeys::delete(database, account, &token, &laptop.id, PASSWORD)
+            .await
+            .expect("deleted"),
+        PasswordChecked::Done(())
+    ));
+    hostnames::remove(database, &issuer, &tenant, &office)
+        .await
+        .expect("the first hostname, with no passkey made for it");
+    let options = registration_options(&test, account, "annex.test").await;
+    assert_eq!(options["rp"]["id"], "annex.test");
+    // The other organisation's passkey still signs in.
+    done(passkey_sign_in(&test, &other, "other.test", &mut desk, 0).await);
+    test.finish().await.expect("cleanup");
+}
+
+/// The hostname every ceremony waiting in `table` was started on.
+async fn ceremony_hostnames(test: &TestDatabase, table: &str) -> Vec<String> {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query(&format!("SELECT rp_id FROM {table} ORDER BY rp_id"), &[])
+        .await
+        .expect("ceremonies")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_passkey_ceremony_finishes_only_on_the_hostname_it_was_started_on() {
+    let (test, tenant, _user) = set_up().await;
+    let issuer = the_operator(&test).await;
+    add_hostname(&test, &issuer, &tenant, "annex.test").await;
+    add_hostname(&test, &issuer, &tenant, "branch.test").await;
+    let (administrator, _) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+
+    // A registration started on annex.test names the first hostname as the RP ID, and keeps annex.test as
+    // where it was started.
+    let options = registration_options(&test, account, "annex.test").await;
+    assert_eq!(options["rp"]["id"], "office.test");
+    assert_eq!(
+        ceremony_hostnames(&test, "passkey_ceremonies").await,
+        ["annex.test"]
+    );
+    // Finished on branch.test of the same organisation, with branch.test's origin, it is not found, and it
+    // is not used up either.
+    let mut elsewhere_authenticator = SoftwareAuthenticator::default();
+    let elsewhere = elsewhere_authenticator
+        .register(&options, "http://branch.test", Algorithm::Es256)
+        .expect("an answer");
+    assert_eq!(
+        refused(
+            finish_registration_at(&test, account, "branch.test", "Tablet", &elsewhere, now())
+                .await
+        ),
+        PasskeyRefusal::CeremonyNotFound
+    );
+    assert_eq!(
+        ceremony_hostnames(&test, "passkey_ceremonies").await,
+        ["annex.test"]
+    );
+    // Finished on annex.test, it is.
+    let mut authenticator = SoftwareAuthenticator::default();
+    let here = authenticator
+        .register(&options, "http://annex.test", Algorithm::Es256)
+        .expect("an answer");
+    let laptop =
+        done(finish_registration_at(&test, account, "annex.test", "Laptop", &here, now()).await);
+    assert_eq!(laptop.hostname, "office.test");
+
+    // The same for signing in.
+    let options = user_sign_in_options(&test, &tenant, "annex.test", now()).await;
+    assert_eq!(options["rpId"], "office.test");
+    assert_eq!(
+        ceremony_hostnames(&test, "passkey_ceremonies").await,
+        ["annex.test"]
+    );
+    let elsewhere = authenticator
+        .sign_in(&options, "http://branch.test")
+        .expect("an answer");
+    assert_eq!(
+        refused(finish_user_sign_in_at(&test, &tenant, "branch.test", &elsewhere, now()).await),
+        PasskeyRefusal::CeremonyNotFound
+    );
+    let here = authenticator
+        .sign_in(&options, "http://annex.test")
+        .expect("an answer");
+    let signed_in = done(finish_user_sign_in_at(&test, &tenant, "annex.test", &here, now()).await);
+    assert!(user_signed_in(&test, &tenant, &signed_in.token).await);
+    assert!(
+        ceremony_hostnames(&test, "passkey_ceremonies")
+            .await
+            .is_empty()
+    );
+
+    // An operator's ceremony keeps the operator address it was started at, and finishes there as before.
+    let mut console = SoftwareAuthenticator::default();
+    add_passkey(
+        &test,
+        &mut console,
+        Actor::Operator(&issuer),
+        "pbx.test",
+        "Console key",
+        Algorithm::Ed25519,
+    )
+    .await;
+    done(operator_passkey_sign_in(&test, "pbx.test", &mut console, 0).await);
+    options_of(
+        passkeys::start_operator_sign_in(
+            &test.database,
+            &relying_party("pbx.test"),
+            passkeys::SIGN_IN_CEREMONY_LIMIT,
+            now(),
+        )
+        .await
+        .expect("options"),
+    );
+    assert_eq!(
+        ceremony_hostnames(&test, "operator_passkey_ceremonies").await,
+        ["pbx.test"]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_first_hostname_removed_while_a_passkey_is_being_added_leaves_the_answer_refused_and_nothing_stored()
+ {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let issuer = the_operator(&test).await;
+    add_hostname(&test, &issuer, &tenant, "annex.test").await;
+    let (administrator, _) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+
+    // The options name office.test; office.test is taken away before the answer comes back to annex.test.
+    let options = registration_options(&test, account, "annex.test").await;
+    assert_eq!(options["rp"]["id"], "office.test");
+    let answer = SoftwareAuthenticator::default()
+        .register(&options, "http://annex.test", Algorithm::Es256)
+        .expect("an answer");
+    hostnames::remove(
+        database,
+        &issuer,
+        &tenant,
+        &Hostname::parse("office.test").unwrap(),
+    )
+    .await
+    .expect("no passkey is made for it yet");
+    // The ceremony is still found on annex.test, but its authenticator data is for office.test, no longer the
+    // first hostname: refused, and nothing is stored for a hostname the organisation no longer has.
+    assert_eq!(
+        refused(
+            finish_registration_at(&test, account, "annex.test", "Laptop", &answer, now()).await
+        ),
+        PasskeyRefusal::Verification(Refusal::WrongRelyingParty)
+    );
+    assert!(
+        passkeys::list(database, &public_address(), account)
+            .await
+            .expect("passkeys")
+            .is_empty()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_passkey_made_for_another_relying_party_id_is_listed_as_not_usable_signs_in_nowhere_and_can_be_deleted()
+ {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let issuer = the_operator(&test).await;
+    add_hostname(&test, &issuer, &tenant, "annex.test").await;
+    let (administrator, session) = administrator_session(&test, &tenant).await;
+    let account = Actor::User(&administrator);
+    let mut authenticator = SoftwareAuthenticator::default();
+    let laptop = add_passkey(
+        &test,
+        &mut authenticator,
+        account,
+        "annex.test",
+        "Laptop",
+        Algorithm::Es256,
+    )
+    .await;
+    assert!(laptop.usable);
+
+    // One added on annex.test before an organisation's passkeys were all made for its first hostname was made
+    // for annex.test, and its authenticator holds it for that.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE passkeys SET rp_id = 'annex.test' WHERE id = $1::text::uuid",
+            &[&laptop.id.as_str()],
+        )
+        .await
+        .expect("an older passkey");
+    authenticator.credentials[0].rp_id = "annex.test".to_owned();
+    let older = passkeys::Passkey {
+        hostname: "annex.test".to_owned(),
+        usable: false,
+        ..laptop.clone()
+    };
+    assert_eq!(
+        passkeys::list(database, &public_address(), account)
+            .await
+            .expect("passkeys"),
+        vec![older.clone()]
+    );
+
+    // No browser offers it on annex.test any more, since the options name office.test; one that signs with it
+    // anyway finds no passkey.
+    let options = user_sign_in_options(&test, &tenant, "annex.test", now()).await;
+    assert!(
+        authenticator
+            .sign_in(&options, "http://annex.test")
+            .is_err()
+    );
+    assert_eq!(
+        refused(passkey_sign_in(&test, &tenant, "annex.test", &mut authenticator, 0).await),
+        PasskeyRefusal::UnknownCredential
+    );
+
+    // Renamed, it still says so. It holds back no hostname, not being made for the first, and it can be
+    // deleted.
+    assert_eq!(
+        passkeys::rename(
+            database,
+            &public_address(),
+            account,
+            &laptop.id,
+            "Old laptop"
+        )
+        .await
+        .expect("renamed"),
+        passkeys::Passkey {
+            name: "Old laptop".to_owned(),
+            ..older
+        }
+    );
+    hostnames::remove(
+        database,
+        &issuer,
+        &tenant,
+        &Hostname::parse("annex.test").unwrap(),
+    )
+    .await
+    .expect("not the first hostname");
+    assert!(matches!(
+        passkeys::delete(database, account, &session.token, &laptop.id, PASSWORD)
+            .await
+            .expect("deleted"),
+        PasswordChecked::Done(())
+    ));
+    assert!(
+        passkeys::list(database, &public_address(), account)
+            .await
+            .expect("passkeys")
+            .is_empty()
+    );
+
+    // An operator's passkey made for an operator address siphon-pbx is no longer reached at is not usable
+    // either.
+    let mut console = SoftwareAuthenticator::default();
+    add_passkey(
+        &test,
+        &mut console,
+        Actor::Operator(&issuer),
+        "pbx.test",
+        "Console key",
+        Algorithm::Es256,
+    )
+    .await;
+    let usable = |listed: Vec<passkeys::Passkey>| {
+        listed
+            .iter()
+            .map(|passkey| passkey.usable)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        usable(
+            passkeys::list(database, &public_address(), Actor::Operator(&issuer))
+                .await
+                .expect("passkeys")
+        ),
+        [true]
+    );
+    let moved = PublicAddress::parse("http://console.test").unwrap();
+    assert_eq!(
+        usable(
+            passkeys::list(database, &moved, Actor::Operator(&issuer))
+                .await
+                .expect("passkeys")
+        ),
+        [false]
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_signature_counter_that_does_not_go_up_refuses_the_sign_in_and_is_recorded() {
     let (test, tenant, _user) = set_up().await;
@@ -6972,9 +7429,15 @@ async fn renaming_a_passkey_is_recorded_and_deleting_one_takes_the_password() {
     )
     .await;
 
-    let renamed = passkeys::rename(database, account, &laptop.id, " Work laptop ")
-        .await
-        .expect("renamed");
+    let renamed = passkeys::rename(
+        database,
+        &public_address(),
+        account,
+        &laptop.id,
+        " Work laptop ",
+    )
+    .await
+    .expect("renamed");
     assert_eq!(
         renamed,
         passkeys::Passkey {
@@ -6988,11 +7451,18 @@ async fn renaming_a_passkey_is_recorded_and_deleting_one_takes_the_password() {
         ("passkey.renamed", "Work laptop")
     );
     assert!(matches!(
-        passkeys::rename(database, account, &laptop.id, "  ").await,
+        passkeys::rename(database, &public_address(), account, &laptop.id, "  ").await,
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
-        passkeys::rename(database, account, &PasskeyId::new("../laptop"), "Laptop").await,
+        passkeys::rename(
+            database,
+            &public_address(),
+            account,
+            &PasskeyId::new("../laptop"),
+            "Laptop"
+        )
+        .await,
         Err(Error::NotFound("passkey"))
     ));
     // Another account's passkey is not found: not the operator's to rename, nor to delete with the
@@ -7007,7 +7477,14 @@ async fn renaming_a_passkey_is_recorded_and_deleting_one_takes_the_password() {
         .expect("session")
         .expect("an operator");
     assert!(matches!(
-        passkeys::rename(database, Actor::Operator(&operator), &laptop.id, "Mine").await,
+        passkeys::rename(
+            database,
+            &public_address(),
+            Actor::Operator(&operator),
+            &laptop.id,
+            "Mine"
+        )
+        .await,
         Err(Error::NotFound("passkey"))
     ));
     assert!(matches!(
@@ -7022,7 +7499,7 @@ async fn renaming_a_passkey_is_recorded_and_deleting_one_takes_the_password() {
         Err(Error::NotFound("passkey"))
     ));
     assert!(
-        passkeys::list(database, Actor::Operator(&operator))
+        passkeys::list(database, &public_address(), Actor::Operator(&operator))
             .await
             .expect("passkeys")
             .is_empty()
@@ -7054,7 +7531,7 @@ async fn renaming_a_passkey_is_recorded_and_deleting_one_takes_the_password() {
         PasswordChecked::WrongPassword
     ));
     assert_eq!(
-        passkeys::list(database, account)
+        passkeys::list(database, &public_address(), account)
             .await
             .expect("passkeys")
             .len(),
@@ -7067,7 +7544,7 @@ async fn renaming_a_passkey_is_recorded_and_deleting_one_takes_the_password() {
         PasswordChecked::Done(())
     ));
     assert!(
-        passkeys::list(database, account)
+        passkeys::list(database, &public_address(), account)
             .await
             .expect("passkeys")
             .is_empty()
@@ -7125,7 +7602,9 @@ async fn an_operators_passkey_signs_the_operator_in_and_its_changes_belong_to_no
     );
     assert_eq!(key.hostname, "pbx.test");
     assert_eq!(
-        passkeys::list(database, account).await.expect("passkeys"),
+        passkeys::list(database, &public_address(), account)
+            .await
+            .expect("passkeys"),
         vec![key]
     );
     let signed_in = done(operator_passkey_sign_in(&test, "pbx.test", &mut authenticator, 0).await);
@@ -7248,7 +7727,9 @@ async fn adding_a_passkey_takes_the_password_and_a_wrong_one_stores_nothing() {
     let laptop =
         done(finish_registration_at(&test, account, "office.test", "Laptop", &answer, now()).await);
     assert_eq!(
-        passkeys::list(database, account).await.expect("passkeys"),
+        passkeys::list(database, &public_address(), account)
+            .await
+            .expect("passkeys"),
         vec![laptop]
     );
 

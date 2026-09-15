@@ -8,6 +8,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::Serialize;
+use tokio_postgres::GenericClient;
 
 use crate::TenantId;
 use crate::audit::{self, Actor};
@@ -141,12 +142,35 @@ pub async fn tenant_for(database: &Database, hostname: &Hostname) -> Result<Opti
     Ok(row.map(|row| TenantId::new(row.get::<_, String>(0))))
 }
 
-/// An organisation's hostnames, in order.
-pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Hostname>> {
-    let connection = database.get().await?;
-    let rows = connection
+/// Whether reading an organisation's hostnames locks their rows until the transaction ends, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lock {
+    Unlocked,
+    /// Kept while a passkey is stored for the first of them, so none of them is removed meanwhile.
+    Share,
+    /// Taken to remove one of them, so no passkey is stored for the first meanwhile.
+    Update,
+}
+
+/// An organisation's hostnames read through `client`, the first first: in the order they were added,
+/// and hostnames added in the same instant by name. The first is the one an invite for its first
+/// administrator opens setup on, and the relying party ID of all of its passkeys.
+pub(crate) async fn in_order(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    lock: Lock,
+) -> Result<Vec<Hostname>> {
+    let lock = match lock {
+        Lock::Unlocked => "",
+        Lock::Share => " FOR SHARE",
+        Lock::Update => " FOR UPDATE",
+    };
+    let rows = client
         .query(
-            "SELECT hostname FROM tenant_hostnames WHERE tenant_id = $1::text::uuid ORDER BY hostname",
+            &format!(
+                "SELECT hostname FROM tenant_hostnames WHERE tenant_id = $1::text::uuid
+                 ORDER BY created_at, hostname{lock}"
+            ),
             &[&tenant.as_str()],
         )
         .await?;
@@ -154,6 +178,14 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Hostname
         .into_iter()
         .map(|row| Hostname::from_stored(row.get(0)))
         .collect())
+}
+
+/// An organisation's hostnames, the first first: in the order they were added, and hostnames added in
+/// the same instant by name. The first is the one an invite opens setup on, and the relying party ID of
+/// the organisation's passkeys.
+pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Hostname>> {
+    let connection = database.get().await?;
+    in_order(&*connection, tenant, Lock::Unlocked).await
 }
 
 /// Give an organisation a hostname. An IP address, the operator's own address and a hostname another
@@ -204,7 +236,13 @@ pub async fn add(
     Ok(())
 }
 
-/// Take a hostname away from the organisation that holds it.
+/// How many of the passkeys made for a first hostname its refused removal names.
+const NAMED_PASSKEYS: usize = 5;
+
+/// Take a hostname away from the organisation that holds it. Its first hostname is refused while any of
+/// the organisation's passkeys are made for it: it is their relying party ID on every hostname, and a
+/// passkey made for a hostname its organisation no longer has signs in nowhere. A hostname that is not the
+/// first is taken away whatever passkeys were once made for it.
 pub async fn remove(
     database: &Database,
     by: &SessionOperator,
@@ -213,6 +251,30 @@ pub async fn remove(
 ) -> Result<()> {
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    // Locked until the removal commits: a passkey being stored for the first hostname meanwhile is either
+    // counted below, or finds that hostname gone and is refused.
+    let hostnames = in_order(&transaction, tenant, Lock::Update).await?;
+    if !hostnames.contains(hostname) {
+        return Err(Error::NotFound("hostname"));
+    }
+    if hostnames.first() == Some(hostname) {
+        let passkeys: Vec<(String, String)> = transaction
+            .query(
+                "SELECT passkeys.name, users.name FROM passkeys JOIN users ON users.id = passkeys.user_id
+                 WHERE passkeys.tenant_id = $1::text::uuid AND passkeys.rp_id = $2
+                 ORDER BY passkeys.created_at, passkeys.id",
+                &[&tenant.as_str(), &hostname.as_str()],
+            )
+            .await?
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        if !passkeys.is_empty() {
+            return Err(Error::Conflict(made_for_first_hostname(
+                hostname, &passkeys,
+            )));
+        }
+    }
     let removed = transaction
         .execute(
             "DELETE FROM tenant_hostnames WHERE hostname = $1 AND tenant_id = $2::text::uuid",
@@ -232,6 +294,24 @@ pub async fn remove(
     .await?;
     transaction.commit().await?;
     Ok(())
+}
+
+/// Why `hostname`, an organisation's first, is not taken away: the `passkeys` made for it, each as its own
+/// name and its owner's, oldest first.
+fn made_for_first_hostname(hostname: &Hostname, passkeys: &[(String, String)]) -> String {
+    let mut named = passkeys
+        .iter()
+        .take(NAMED_PASSKEYS)
+        .map(|(passkey, owner)| format!("{passkey} ({owner})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = passkeys.len().saturating_sub(NAMED_PASSKEYS);
+    if more > 0 {
+        named = format!("{named} and {more} more");
+    }
+    format!(
+        "{hostname} is the organisation's first hostname, which its passkeys are made for, so it cannot be removed while any are: {named}. Their owners can delete them under Passkeys."
+    )
 }
 
 /// The operator address: where siphon-pbx itself is reached, from its public URL. It decides which
@@ -445,6 +525,23 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn a_refused_removal_names_the_passkeys_made_for_the_first_hostname_and_how_many_more() {
+        let office = Hostname::parse("office.test").unwrap();
+        let passkey = |number: usize| (format!("Key {number}"), "Alex Morgan".to_owned());
+        assert_eq!(
+            made_for_first_hostname(&office, &[passkey(1)]),
+            "office.test is the organisation's first hostname, which its passkeys are made for, so it cannot be removed while any are: Key 1 (Alex Morgan). Their owners can delete them under Passkeys."
+        );
+        let many: Vec<_> = (1..=7).map(passkey).collect();
+        let reason = made_for_first_hostname(&office, &many);
+        assert!(
+            reason.contains(": Key 1 (Alex Morgan), Key 2 (Alex Morgan), Key 3 (Alex Morgan), Key 4 (Alex Morgan), Key 5 (Alex Morgan) and 2 more."),
+            "{reason}"
+        );
+        assert!(!reason.contains("Key 6"), "{reason}");
     }
 
     #[test]

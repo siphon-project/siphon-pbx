@@ -5,12 +5,15 @@ import {
   assertionJSON,
   base64urlDecode,
   base64urlEncode,
+  browserRefusal,
   creationOptions,
   INSECURE_PAGE,
   NAME_PROBLEM,
   NO_PASSKEYS,
+  PasskeysElsewhere,
   passkeyFailure,
   passkeyNameProblem,
+  passkeyStanding,
   passkeysAvailable,
   passkeysUnavailable,
   passkeyUse,
@@ -228,5 +231,38 @@ describe("a passkey", () => {
       "the passkey was refused: the origin is not this site's",
     );
     expect(passkeyFailure(new Error("siphon-pbx cannot be reached"))).toBe("siphon-pbx cannot be reached");
+  });
+
+  it("made for another hostname says where passkeys work, when a browser without related origins support refuses it", () => {
+    const refusal = new DOMException("The relying party ID is not a registrable domain suffix of the origin", "SecurityError");
+
+    const signingIn = browserRefusal(refusal, "office.test", "annex.test", "sign-in");
+    expect(signingIn).toBeInstanceOf(PasskeysElsewhere);
+    expect(passkeyFailure(signingIn)).toBe(
+      "This browser cannot sign in with a passkey on this address. This organisation's passkeys work at office.test: sign in there with yours, or here with your password.",
+    );
+    const adding = browserRefusal(refusal, "office.test", "annex.test", "registration");
+    expect(passkeyFailure(adding)).toBe(
+      "This browser cannot add a passkey on this address. This organisation's passkeys work at office.test: add yours there, and sign in here with your password.",
+    );
+
+    // On the hostname the passkeys are made for, the same refusal is about the page, as before.
+    for (const hostname of ["office.test", "Office.Test."]) {
+      const here = browserRefusal(refusal, "office.test", hostname, "sign-in");
+      expect(here, hostname).toBe(refusal);
+      expect(passkeyFailure(here)).toBe(INSECURE_PAGE);
+    }
+    // Anything but that refusal is said as it was, wherever the page is.
+    const cancelled = new DOMException("denied", "NotAllowedError");
+    expect(browserRefusal(cancelled, "office.test", "annex.test", "sign-in")).toBe(cancelled);
+    const refusedByServer = new ApiError(403, "passkey", "the passkey was refused: the origin is not this site's", null);
+    expect(browserRefusal(refusedByServer, "office.test", "annex.test", "sign-in")).toBe(refusedByServer);
+  });
+
+  it("made for an address its account's passkeys are no longer made for says so", () => {
+    expect(passkeyStanding({ hostname: "office.test", usable: true })).toBeNull();
+    expect(passkeyStanding({ hostname: "annex.test", usable: false })).toBe(
+      "Made for annex.test: it no longer signs you in. Delete it and add a new one.",
+    );
   });
 });

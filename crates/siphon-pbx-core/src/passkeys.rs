@@ -4,25 +4,35 @@
 //! password, as deleting one is: a stolen session cookie alone adds no passkey that outlives the session.
 //! Starting checks the password before anything is written, so a wrong one never gets as far as the browser
 //! asking an authenticator for a passkey. It then makes a random challenge, keeps only its SHA-256 as a
-//! ceremony of five minutes for the account and the hostname, and answers with the options a browser hands
-//! `navigator.credentials.create()`. Finishing checks the password again, finds the ceremony by the
-//! challenge the browser's client data answers, ends it whatever comes next, verifies the registration
-//! ([`crate::webauthn`]) against the hostname and its origin, and keeps the credential under the name its
-//! owner gave it, with the audit entry, in one transaction. A wrong password at either step stores nothing,
-//! and leaves a ceremony already started for the right one.
+//! ceremony of five minutes for the account and the relying party ID, and answers with the options a
+//! browser hands `navigator.credentials.create()`. Finishing checks the password again, finds the ceremony
+//! by the challenge the browser's client data answers, ends it whatever comes next, verifies the
+//! registration ([`crate::webauthn`]) against the relying party ID and the origin of the hostname the answer
+//! came to, and keeps the credential under the name its owner gave it, with the audit entry, in one
+//! transaction. A wrong password at either step stores nothing, and leaves a ceremony already started for
+//! the right one.
 //!
 //! Signing in is the same two steps without an account. The options name no credentials, so the browser
-//! offers the passkeys it holds for the hostname, and the credential id it answers with finds the passkey
-//! among the organisation's users, or among operators at the operator address. The user handle has to be
-//! that account's, the assertion has to verify under the stored key, and a signature counter that does not
-//! go up is refused and recorded as a possibly cloned authenticator. A passkey is used with user
+//! offers the passkeys it holds for the relying party ID, and the credential id it answers with finds the
+//! passkey among the organisation's users, or among operators at the operator address. The user handle has
+//! to be that account's, the assertion has to verify under the stored key, and a signature counter that does
+//! not go up is refused and recorded as a possibly cloned authenticator. A passkey is used with user
 //! verification, so it is both factors: a success starts a session at once, whether or not the account also
 //! has an authenticator app. Starting a sign-in needs no session, so how many may wait at once on one site
 //! is capped ([`SIGN_IN_CEREMONY_LIMIT`]): past the cap a start is refused without writing anything.
 //!
-//! An organisation's passkeys work only on its own hostnames and an operator's only at the operator
-//! address: a ceremony is only found on the site it was started on, a credential is only looked up among
-//! that site's accounts, and an authenticator signs for the hostname its passkey was registered on.
+//! An organisation's passkeys are all made for one relying party ID, its first hostname (the one added
+//! first, as [`crate::hostnames::list`] orders them), and work on every one of its hostnames: the options
+//! name that ID wherever the ceremony is, the authenticator data has to be for it, and the client data has
+//! to name the origin of the hostname the answer is sent to and no other. A browser on another hostname
+//! checks that origin against the first hostname's related origins document ([`related_origins`]). An
+//! operator's passkeys are made for the operator address and work only there. A ceremony finishes only on
+//! the hostname it was started on: an answer sent to another hostname, even one of the same organisation
+//! with that hostname's origin, finds no ceremony. A credential is only looked up among the site's
+//! accounts, and the RP ID is read again when a ceremony finishes. A passkey made
+//! for another ID, such as one added on another hostname before an organisation's passkeys shared its first,
+//! is listed as no longer usable and signs in nowhere; the first hostname is not removed while a passkey is
+//! made for it ([`crate::hostnames::remove`]).
 
 use std::time::{Duration, SystemTime};
 
@@ -35,7 +45,7 @@ use crate::audit::{self, Actor};
 use crate::cose::{Algorithm, PublicKey};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
-use crate::hostnames::{Hostname, PublicAddress};
+use crate::hostnames::{self, Hostname, Lock, PublicAddress};
 use crate::operators::{self, SessionOperator};
 use crate::second_factor::PasswordChecked;
 use crate::sessions::{self, NewSession, SessionUser, check_password};
@@ -67,11 +77,12 @@ const SIGN_IN: &str = "sign_in";
 /// The only credential type WebAuthn defines.
 const PUBLIC_KEY: &str = "public-key";
 
-/// Where a ceremony happens: the hostname a request came to, which is the RP ID, the origin a browser
-/// there reports, and whether that hostname is the operator address.
+/// Where a ceremony's request came to: the hostname, the origin a browser there reports, and whether that
+/// hostname is the operator address. The RP ID a ceremony there names is its site's: the operator address,
+/// or an organisation's first hostname, which is this hostname only on the first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelyingParty {
-    rp_id: Hostname,
+    host: Hostname,
     origin: String,
     operator_address: bool,
 }
@@ -89,27 +100,28 @@ impl RelyingParty {
             )));
         }
         Ok(Self {
-            rp_id: host.clone(),
+            host: host.clone(),
             origin: public_address.origin(host),
             operator_address: host == public_address.host(),
         })
     }
 
-    /// The RP ID: the hostname.
-    pub fn rp_id(&self) -> &Hostname {
-        &self.rp_id
+    /// The hostname the request came to.
+    pub fn host(&self) -> &Hostname {
+        &self.host
     }
 
-    /// The origin a browser on the hostname reports.
+    /// The origin a browser on the hostname reports: the only one an answer sent there is accepted from.
     pub fn origin(&self) -> &str {
         &self.origin
     }
 
-    fn expected<'a>(&'a self, challenge_hash: &'a [u8]) -> Expected<'a> {
+    /// What an answer sent here has to match, for a ceremony whose passkey is made for `rp_id`.
+    fn expected<'a>(&'a self, rp_id: &'a Hostname, challenge_hash: &'a [u8]) -> Expected<'a> {
         Expected {
             challenge_hash,
             origin: &self.origin,
-            rp_id: self.rp_id.as_str(),
+            rp_id: rp_id.as_str(),
         }
     }
 }
@@ -277,8 +289,12 @@ pub struct AssertionResponse {
 pub struct Passkey {
     pub id: PasskeyId,
     pub name: String,
-    /// The hostname it signs in on.
+    /// The hostname it is made for: its RP ID.
     pub hostname: String,
+    /// Whether it signs in: it is made for the RP ID its account's passkeys are made for now. One made for
+    /// another, such as a hostname an organisation's passkeys were made for before, is kept until it is
+    /// deleted, but no browser offers it any more.
+    pub usable: bool,
     pub created_at: jiff::Timestamp,
     pub last_used_at: Option<jiff::Timestamp>,
 }
@@ -368,33 +384,47 @@ fn timeout_milliseconds() -> u64 {
     u64::try_from(CEREMONY_LIFETIME.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Refuse a ceremony anywhere but its site: an organisation's on one of its own hostnames, an operator's
-/// at the operator address.
-async fn check_site(
+/// The RP ID of a ceremony of `site` whose request came to `relying_party`, refused anywhere but the site:
+/// an operator's is the operator address, and an organisation's is its first hostname, on whichever of its
+/// hostnames the ceremony is. `lock` says whether the organisation's hostnames stay locked until the
+/// transaction ends.
+async fn relying_party_id(
     client: &impl GenericClient,
     relying_party: &RelyingParty,
     site: Site<'_>,
-) -> Result<()> {
+    lock: Lock,
+) -> Result<Hostname> {
     let refused = |message: &str| Err(Error::Invalid(message.to_owned()));
     match site {
-        Site::Operator if relying_party.operator_address => Ok(()),
+        Site::Operator if relying_party.operator_address => Ok(relying_party.host.clone()),
         Site::Operator => refused("an operator's passkeys are used only at the operator address"),
         Site::Organisation(_) if relying_party.operator_address => {
             refused("an organisation's passkeys are used only on its own hostnames")
         }
         Site::Organisation(tenant) => {
-            let found = client
-                .query_opt(
-                    "SELECT 1 FROM tenant_hostnames WHERE hostname = $1 AND tenant_id = $2::text::uuid",
-                    &[&relying_party.rp_id.as_str(), &tenant.as_str()],
-                )
-                .await?;
-            match found {
-                Some(_) => Ok(()),
-                None => refused("an organisation's passkeys are used only on its own hostnames"),
+            let hostnames = hostnames::in_order(client, tenant, lock).await?;
+            match hostnames.first() {
+                Some(first) if hostnames.contains(&relying_party.host) => Ok(first.clone()),
+                _ => refused("an organisation's passkeys are used only on its own hostnames"),
             }
         }
     }
+}
+
+/// The RP ID `site`'s passkeys are made for now: the operator address of the siphon-pbx reached at
+/// `public_address`, or the organisation's first hostname, of which it has none while it has no hostname.
+async fn current_relying_party_id(
+    client: &impl GenericClient,
+    public_address: &PublicAddress,
+    site: Site<'_>,
+) -> Result<Option<Hostname>> {
+    Ok(match site {
+        Site::Operator => Some(public_address.host().clone()),
+        Site::Organisation(tenant) => hostnames::in_order(client, tenant, Lock::Unlocked)
+            .await?
+            .into_iter()
+            .next(),
+    })
 }
 
 /// Clear every ceremony of `site`'s kind of account that has expired at `now`: none can be answered any more.
@@ -415,14 +445,18 @@ async fn clear_expired_ceremonies(
     Ok(())
 }
 
-/// Keep a ceremony of `purpose` on `site` for `account` (none when signing in), started at `now`.
+/// Keep a ceremony of `purpose` on `site` for `account` (none when signing in), started at `now` on
+/// `hostname`, the hostname the request came to. The ceremony tables keep that hostname in their `rp_id`
+/// column, a name from before an organisation's RP ID and the hostname a ceremony is on could differ: it
+/// holds the hostname the ceremony was started on, never the RP ID, as it did when the two were always the
+/// same, so a ceremony started by a release from before stays finishable by this one.
 async fn keep_ceremony(
     client: &impl GenericClient,
     site: Site<'_>,
     purpose: &str,
     account: Option<&str>,
     challenge_hash: &[u8],
-    rp_id: &Hostname,
+    hostname: &Hostname,
     now: jiff::Timestamp,
 ) -> Result<()> {
     let expires_at = time::system_time(now) + CEREMONY_LIFETIME;
@@ -432,7 +466,7 @@ async fn keep_ceremony(
                 .execute(
                     "INSERT INTO passkey_ceremonies (challenge_hash, purpose, tenant_id, user_id, rp_id, expires_at)
                      VALUES ($1, $2, $3::text::uuid, $4::text::uuid, $5, $6)",
-                    &[&challenge_hash, &purpose, &tenant.as_str(), &account, &rp_id.as_str(), &expires_at],
+                    &[&challenge_hash, &purpose, &tenant.as_str(), &account, &hostname.as_str(), &expires_at],
                 )
                 .await?
         }
@@ -441,7 +475,7 @@ async fn keep_ceremony(
                 .execute(
                     "INSERT INTO operator_passkey_ceremonies (challenge_hash, purpose, operator_id, rp_id, expires_at)
                      VALUES ($1, $2, $3::text::uuid, $4, $5)",
-                    &[&challenge_hash, &purpose, &account, &rp_id.as_str(), &expires_at],
+                    &[&challenge_hash, &purpose, &account, &hostname.as_str(), &expires_at],
                 )
                 .await?
         }
@@ -449,16 +483,18 @@ async fn keep_ceremony(
     Ok(())
 }
 
-/// End the ceremony `challenge_hash` belongs to, when it is one of `purpose` on `site` for `account` and
-/// the hostname: whether it was there and had not expired at `now`. Either way it cannot be used again. A
-/// ceremony of another site, account or hostname is left alone.
+/// End the ceremony `challenge_hash` belongs to, when it is one of `purpose` on `site` for `account` and was
+/// started on `hostname`, the hostname the answer came to, which the `rp_id` column holds (see
+/// [`keep_ceremony`]): whether it was there and had not expired at `now`. Either way it cannot be used again.
+/// A ceremony of another site, account or hostname is left alone: one started on another hostname, even of
+/// the same organisation, is not found here.
 async fn take_ceremony(
     client: &impl GenericClient,
     site: Site<'_>,
     purpose: &str,
     account: Option<&str>,
     challenge_hash: &[u8],
-    rp_id: &Hostname,
+    hostname: &Hostname,
     now: jiff::Timestamp,
 ) -> Result<bool> {
     let row = match site {
@@ -474,7 +510,7 @@ async fn take_ceremony(
                         &purpose,
                         &tenant.as_str(),
                         &account,
-                        &rp_id.as_str(),
+                        &hostname.as_str(),
                     ],
                 )
                 .await?
@@ -486,7 +522,7 @@ async fn take_ceremony(
                      WHERE challenge_hash = $1 AND purpose = $2
                        AND operator_id IS NOT DISTINCT FROM $3::text::uuid AND rp_id = $4
                      RETURNING expires_at",
-                    &[&challenge_hash, &purpose, &account, &rp_id.as_str()],
+                    &[&challenge_hash, &purpose, &account, &hostname.as_str()],
                 )
                 .await?
         }
@@ -551,11 +587,14 @@ fn clean_transports(transports: &[String]) -> std::result::Result<Vec<String>, P
     Ok(transports.to_vec())
 }
 
-fn passkey_from(row: &tokio_postgres::Row) -> Result<Passkey> {
+/// A stored passkey, usable when it is made for `current`, the RP ID its account's passkeys are made for now.
+fn passkey_from(row: &tokio_postgres::Row, current: Option<&Hostname>) -> Result<Passkey> {
+    let hostname: String = row.get(2);
     Ok(Passkey {
         id: PasskeyId::new(row.get::<_, String>(0)),
         name: row.get(1),
-        hostname: row.get(2),
+        usable: current.is_some_and(|rp_id| rp_id.as_str() == hostname),
+        hostname,
         created_at: time::timestamp(row.get(3))?,
         last_used_at: row
             .get::<_, Option<SystemTime>>(4)
@@ -581,7 +620,7 @@ pub async fn start_registration(
     let storage = storage(site);
     let user_id = base64url::encode(&user_handle(account.id())?);
     let mut connection = database.get().await?;
-    check_site(&*connection, relying_party, site).await?;
+    let rp_id = relying_party_id(&*connection, relying_party, site, Lock::Unlocked).await?;
     let transaction = connection.transaction().await?;
     if !password_is_right(&transaction, account, session_token, secret).await? {
         return Ok(PasswordChecked::WrongPassword);
@@ -594,7 +633,7 @@ pub async fn start_registration(
         REGISTRATION,
         Some(account.id()),
         &challenge_hash,
-        &relying_party.rp_id,
+        &relying_party.host,
         now,
     )
     .await?;
@@ -631,7 +670,7 @@ pub async fn start_registration(
     };
     Ok(PasswordChecked::Done(CreationOptions {
         rp: RelyingPartyEntity {
-            id: relying_party.rp_id.to_string(),
+            id: rp_id.to_string(),
             name,
         },
         user: UserEntity {
@@ -676,8 +715,14 @@ pub async fn finish_registration(
     let site = site_of(account);
     let storage = storage(site);
     let mut connection = database.get().await?;
-    check_site(&*connection, relying_party, site).await?;
     let transaction = connection.transaction().await?;
+    // The RP ID is read here under a share lock on the organisation's hostnames, held until the passkey is
+    // stored, and the answer is verified against it. The ceremony is kept by the hostname it was started on,
+    // so it says nothing about which hostname was first then: what carries a removal of the first hostname
+    // mid-ceremony is this read. A removal that commits before it leaves another hostname first, and the
+    // authenticator data, made for the one the options named, is refused as another site's; one that comes
+    // after waits for this lock and then counts the stored passkey, refusing to remove its hostname.
+    let rp_id = relying_party_id(&transaction, relying_party, site, Lock::Share).await?;
     if !password_is_right(&transaction, account, session_token, &new_passkey.password).await? {
         return Ok(PasswordChecked::WrongPassword);
     }
@@ -714,7 +759,7 @@ pub async fn finish_registration(
         REGISTRATION,
         Some(account.id()),
         &challenge_hash,
-        &relying_party.rp_id,
+        &relying_party.host,
         now,
     )
     .await?
@@ -725,7 +770,7 @@ pub async fn finish_registration(
     let verified = match webauthn::verify_registration(
         &client_data_json,
         &attestation_object,
-        &relying_party.expected(&challenge_hash),
+        &relying_party.expected(&rp_id, &challenge_hash),
     ) {
         Ok(verified) if verified.credential_id == credential_id => verified,
         Ok(_) => {
@@ -773,7 +818,7 @@ pub async fn finish_registration(
                         &sign_count,
                         &name,
                         &transports,
-                        &relying_party.rp_id.as_str(),
+                        &rp_id.as_str(),
                         &now,
                     ],
                 )
@@ -794,7 +839,7 @@ pub async fn finish_registration(
                         &sign_count,
                         &name,
                         &transports,
-                        &relying_party.rp_id.as_str(),
+                        &rp_id.as_str(),
                         &now,
                     ],
                 )
@@ -802,7 +847,7 @@ pub async fn finish_registration(
         }
     }
     .map_err(conflict_on_duplicate(already))?;
-    let passkey = passkey_from(&row)?;
+    let passkey = passkey_from(&row, Some(&rp_id))?;
     audit::record(
         &transaction,
         account.organisation(),
@@ -815,10 +860,18 @@ pub async fn finish_registration(
     Ok(PasswordChecked::Done(Finished::Done(passkey)))
 }
 
-/// `account`'s passkeys, oldest first; passkeys added in the same instant in the order of their ids.
-pub async fn list(database: &Database, account: Actor<'_>) -> Result<Vec<Passkey>> {
-    let storage = storage(site_of(account));
+/// `account`'s passkeys, oldest first; passkeys added in the same instant in the order of their ids. Each is
+/// usable when it is made for the RP ID its account's passkeys are made for now: the organisation's first
+/// hostname, or for an operator the host of `public_address`.
+pub async fn list(
+    database: &Database,
+    public_address: &PublicAddress,
+    account: Actor<'_>,
+) -> Result<Vec<Passkey>> {
+    let site = site_of(account);
+    let storage = storage(site);
     let connection = database.get().await?;
+    let current = current_relying_party_id(&*connection, public_address, site).await?;
     connection
         .query(
             &format!(
@@ -830,14 +883,47 @@ pub async fn list(database: &Database, account: Actor<'_>) -> Result<Vec<Passkey
         )
         .await?
         .iter()
-        .map(passkey_from)
+        .map(|row| passkey_from(row, current.as_ref()))
         .collect()
 }
 
-/// Give one of `account`'s passkeys a new name, with the audit entry. Another account's passkey is not
-/// found.
+/// The related origins document of WebAuthn Level 3 (section 5.11), which a browser fetches from
+/// `https://<RP ID>/.well-known/webauthn`: a JSON object whose `origins` are the web origins that may use
+/// passkeys made for that RP ID. It has no other member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RelatedOrigins {
+    /// The origin of every hostname of the organisation, the first first.
+    pub origins: Vec<String>,
+}
+
+/// The related origins document of the organisation `tenant`, of the siphon-pbx reached at `public_address`,
+/// as served on `host`: the origin of each of the organisation's hostnames, with the public URL's scheme and
+/// port, when `host` is its first hostname and so the RP ID of all its passkeys. `None` on any other
+/// hostname.
+pub async fn related_origins(
+    database: &Database,
+    public_address: &PublicAddress,
+    tenant: &TenantId,
+    host: &Hostname,
+) -> Result<Option<RelatedOrigins>> {
+    let connection = database.get().await?;
+    let hostnames = hostnames::in_order(&*connection, tenant, Lock::Unlocked).await?;
+    if hostnames.first() != Some(host) {
+        return Ok(None);
+    }
+    Ok(Some(RelatedOrigins {
+        origins: hostnames
+            .iter()
+            .map(|hostname| public_address.origin(hostname))
+            .collect(),
+    }))
+}
+
+/// Give one of `account`'s passkeys a new name, with the audit entry; whether it is usable is said as
+/// [`list`] says it. Another account's passkey is not found.
 pub async fn rename(
     database: &Database,
+    public_address: &PublicAddress,
     account: Actor<'_>,
     passkey: &PasskeyId,
     name: &str,
@@ -846,9 +932,11 @@ pub async fn rename(
     if !is_uuid(passkey.as_str()) {
         return Err(Error::NotFound("passkey"));
     }
-    let storage = storage(site_of(account));
+    let site = site_of(account);
+    let storage = storage(site);
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    let current = current_relying_party_id(&transaction, public_address, site).await?;
     let row = transaction
         .query_opt(
             &format!(
@@ -860,7 +948,7 @@ pub async fn rename(
         )
         .await?
         .ok_or(Error::NotFound("passkey"))?;
-    let renamed = passkey_from(&row)?;
+    let renamed = passkey_from(&row, current.as_ref())?;
     audit::record(
         &transaction,
         account.organisation(),
@@ -956,7 +1044,7 @@ async fn start_sign_in(
     now: jiff::Timestamp,
 ) -> Result<SignInStart> {
     let mut connection = database.get().await?;
-    check_site(&*connection, relying_party, site).await?;
+    let rp_id = relying_party_id(&*connection, relying_party, site, Lock::Unlocked).await?;
     let transaction = connection.transaction().await?;
     let site_key = match site {
         Site::Organisation(tenant) => tenant.as_str(),
@@ -1000,7 +1088,7 @@ async fn start_sign_in(
         SIGN_IN,
         None,
         &challenge_hash,
-        &relying_party.rp_id,
+        &relying_party.host,
         now,
     )
     .await?;
@@ -1008,7 +1096,7 @@ async fn start_sign_in(
     Ok(SignInStart::Started(RequestOptions {
         challenge,
         timeout: timeout_milliseconds(),
-        rp_id: relying_party.rp_id.to_string(),
+        rp_id: rp_id.to_string(),
         allow_credentials: Vec::new(),
         user_verification: "required",
     }))
@@ -1196,7 +1284,7 @@ async fn finish_sign_in(
     };
 
     let mut connection = database.get().await?;
-    check_site(&*connection, relying_party, site).await?;
+    let rp_id = relying_party_id(&*connection, relying_party, site, Lock::Unlocked).await?;
     let transaction = connection.transaction().await?;
     let refused = |refusal| Ok(Finished::Refused(refusal));
     if !take_ceremony(
@@ -1205,7 +1293,7 @@ async fn finish_sign_in(
         SIGN_IN,
         None,
         &challenge_hash,
-        &relying_party.rp_id,
+        &relying_party.host,
         now,
     )
     .await?
@@ -1213,10 +1301,11 @@ async fn finish_sign_in(
         transaction.commit().await?;
         return refused(PasskeyRefusal::CeremonyNotFound);
     }
-    // A passkey registered on another of the organisation's hostnames is not this hostname's either.
+    // A passkey made for another RP ID, such as one added on another hostname before an organisation's
+    // passkeys were all made for its first, is not this ceremony's: no browser offers it for this one.
     let found = find_passkey(&transaction, site, &parts.credential_id)
         .await?
-        .filter(|found| found.rp_id == relying_party.rp_id.as_str());
+        .filter(|found| found.rp_id == rp_id.as_str());
     let Some(found) = found else {
         transaction.commit().await?;
         return refused(PasskeyRefusal::UnknownCredential);
@@ -1239,7 +1328,7 @@ async fn finish_sign_in(
         &parts.authenticator_data,
         &parts.signature,
         &public_key,
-        &relying_party.expected(&challenge_hash),
+        &relying_party.expected(&rp_id, &challenge_hash),
     ) {
         Ok(verified) => verified,
         Err(refusal) => {
@@ -1303,7 +1392,7 @@ mod tests {
         let public = PublicAddress::parse("https://pbx.example.com").expect("public URL");
         let office = Hostname::parse("office.example.com").expect("hostname");
         let at_office = RelyingParty::at(&public, &office).expect("a relying party");
-        assert_eq!(at_office.rp_id(), &office);
+        assert_eq!(at_office.host(), &office);
         assert_eq!(at_office.origin(), "https://office.example.com");
         assert!(!at_office.operator_address);
         let operator = RelyingParty::at(&public, public.host()).expect("a relying party");
