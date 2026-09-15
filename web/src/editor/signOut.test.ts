@@ -1,65 +1,88 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { toastError } from "../components/Toasts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createAutosave } from "./autosave";
 import { endSessionSavingFirst } from "./signOut";
 
-vi.mock("../components/Toasts", () => ({ toastError: vi.fn() }));
-
-const everythingSaved = { dirty: false, saving: false, conflict: false };
+/** A draft the server saves at `revision` and answers with the next one, or refuses as `refusal` says. */
+function editor(refusal: "none" | "conflict" | "failure" = "none") {
+  const saved: string[] = [];
+  let finish: () => void = () => {};
+  const onError = vi.fn();
+  const autosave = createAutosave<string, { revision: number }>({
+    save: (revision, document) =>
+      new Promise((resolve, reject) => {
+        finish = () => {
+          if (refusal === "conflict") reject(Object.assign(new Error("saved elsewhere"), { conflict: true }));
+          else if (refusal === "failure") reject(new Error("siphon-pbx cannot be reached"));
+          else {
+            saved.push(document);
+            resolve({ revision: revision + 1 });
+          }
+        };
+      }),
+    revisionOf: (answer) => answer.revision,
+    isConflict: (error) => error instanceof Error && "conflict" in error,
+    onSaved: () => {},
+    onError,
+  });
+  autosave.loaded(1);
+  return { autosave, saved, onError, finish: () => finish() };
+}
 
 describe("signing out from the flow editor", () => {
   beforeEach(() => {
-    vi.mocked(toastError).mockClear();
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
-  it("ends the session only once a draft with unsaved changes is saved", async () => {
-    let finishSaving: () => void = () => {};
-    const save = vi.fn(
-      () =>
-        new Promise<void>((resolve) => {
-          finishSaving = () => resolve();
-        }),
-    );
+  it("ends the session only once the change the editor had not saved yet is saved", async () => {
+    const { autosave, saved, finish } = editor();
+    autosave.change("renamed");
     const end = vi.fn(async () => {});
 
-    const signingOut = endSessionSavingFirst({ ...everythingSaved, dirty: true }, save, end);
-    await Promise.resolve();
-    expect(save).toHaveBeenCalledTimes(1);
+    const signingOut = endSessionSavingFirst(() => autosave.flush(), end);
+    await vi.advanceTimersByTimeAsync(0);
     expect(end).not.toHaveBeenCalled();
 
-    finishSaving();
+    finish();
     await signingOut;
+    expect(saved).toEqual(["renamed"]);
     expect(end).toHaveBeenCalledTimes(1);
   });
 
   it("ends the session straight away when every change is saved", async () => {
-    const save = vi.fn(async () => {});
+    const { autosave, saved } = editor();
     const end = vi.fn(async () => {});
-    await endSessionSavingFirst(everythingSaved, save, end);
-    expect(save).not.toHaveBeenCalled();
+    await endSessionSavingFirst(() => autosave.flush(), end);
+    expect(saved).toEqual([]);
     expect(end).toHaveBeenCalledTimes(1);
   });
 
-  it("does not send a second save while one is already on its way", async () => {
-    const save = vi.fn(async () => {});
+  it("still ends the session when the save fails, and the failure is reported once, by the autosave", async () => {
+    const { autosave, onError, finish } = editor("failure");
+    autosave.change("renamed");
     const end = vi.fn(async () => {});
-    await endSessionSavingFirst({ dirty: true, saving: true, conflict: false }, save, end);
-    expect(save).not.toHaveBeenCalled();
+
+    const signingOut = endSessionSavingFirst(() => autosave.flush(), end);
+    await vi.advanceTimersByTimeAsync(0);
+    finish();
+    await signingOut;
+    expect(onError).toHaveBeenCalledTimes(1);
     expect(end).toHaveBeenCalledTimes(1);
   });
 
-  it("does not save a draft that was saved somewhere else meanwhile", async () => {
-    const save = vi.fn(async () => {});
+  it("still ends the session when the draft was saved somewhere else meanwhile", async () => {
+    const { autosave, onError, finish } = editor("conflict");
+    autosave.change("renamed");
     const end = vi.fn(async () => {});
-    await endSessionSavingFirst({ dirty: true, saving: false, conflict: true }, save, end);
-    expect(save).not.toHaveBeenCalled();
-    expect(end).toHaveBeenCalledTimes(1);
-  });
 
-  it("reports a draft that could not be saved and still ends the session", async () => {
-    const failure = new Error("siphon-pbx cannot be reached");
-    const end = vi.fn(async () => {});
-    await endSessionSavingFirst({ ...everythingSaved, dirty: true }, () => Promise.reject(failure), end);
-    expect(toastError).toHaveBeenCalledWith(failure);
+    const signingOut = endSessionSavingFirst(() => autosave.flush(), end);
+    await vi.advanceTimersByTimeAsync(0);
+    finish();
+    await signingOut;
+    expect(autosave.status().conflict).toBe(true);
+    expect(onError).not.toHaveBeenCalled();
     expect(end).toHaveBeenCalledTimes(1);
   });
 });

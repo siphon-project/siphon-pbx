@@ -392,3 +392,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   (the schedule read through the API or a page, a flow validated or simulated, or a call entering a
   flow), unless someone has forced the schedule again in the meantime. The audit log records nothing
   for it, since nobody changed anything. An override kept until it is set back is unchanged.
+- The flow editor no longer loses a change made while its draft was saving. When that save finished,
+  the editor read as saved although the newer change was never sent, and a save slower than the
+  editor's short wait could send the next change alongside it, which the server refused as if another
+  tab had saved. Saves now go one at a time, each based on the revision the one before made, and the
+  editor reads as saved only once the server has the last change. A change made just before leaving
+  is saved first: Back waits for it and, if the save fails, stays in the editor and asks whether to
+  leave without the change; leaving any other way inside the app sends it on the way out and says so
+  if it fails. Closing or reloading the tab asks first while a change is unsaved or still saving.

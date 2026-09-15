@@ -48,16 +48,20 @@ export function Link({
   className,
   children,
   title,
+  onFollow,
 }: {
   to: string;
   className?: string;
   children: ReactNode;
   title?: string;
+  /** What following the link does instead of going straight there, such as saving first. */
+  onFollow?: (to: string) => void;
 }) {
   const follow = (event: MouseEvent<HTMLAnchorElement>) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
     event.preventDefault();
-    navigate(to);
+    if (onFollow) onFollow(to);
+    else navigate(to);
   };
   return (
     <a href={to} className={className} onClick={follow} title={title}>

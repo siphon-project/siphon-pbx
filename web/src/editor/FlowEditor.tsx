@@ -17,7 +17,16 @@ import {
   ReactFlowProvider,
   useReactFlow,
 } from "@xyflow/react";
-import { type DragEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type DragEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { ApiError, api } from "../api/client";
 import type { FlowRecord, FlowVersion, Issue, Simulation, Validation } from "../api/types";
 import { Icon } from "../components/Icon";
@@ -30,6 +39,7 @@ import { type BlockType, type Flow, type Position, ports } from "../flow/model";
 import { ago } from "../format";
 import { makeOverride } from "../overrides";
 import { Link, navigate } from "../router";
+import { createAutosave, leave, warnWhileUnsaved } from "./autosave";
 import { BlockForm } from "./BlockForm";
 import { BlockList, BlockPicker } from "./BlockList";
 import { BlockNode, type BlockNodeData } from "./BlockNode";
@@ -40,7 +50,6 @@ import { tidy } from "./layout";
 import { endSessionSavingFirst } from "./signOut";
 import { SimulationPanel } from "./SimulationPanel";
 
-const AUTOSAVE_MS = 900;
 const nodeTypes = { block: BlockNode };
 
 export function FlowEditor({ id, account }: { id: string; account: Account }) {
@@ -69,12 +78,24 @@ function Editor({ id, account }: { id: string; account: Account }) {
 
   const [record, setRecord] = useState<FlowRecord | null>(null);
   const [flow, setFlow] = useState<Flow | null>(null);
-  const [revision, setRevision] = useState(0);
   const [validation, setValidation] = useState<Validation>({ issues: [] });
-  const [dirty, setDirty] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState<string | null>(null);
-  const [conflict, setConflict] = useState(false);
+  const [autosave] = useState(() =>
+    createAutosave<Flow, FlowRecord>({
+      save: (revision, document) => api.flows.saveDraft(id, revision, document),
+      revisionOf: (saved) => saved.revision,
+      isConflict: (error) => error instanceof ApiError && error.status === 409,
+      onSaved: (saved) => {
+        setValidation(saved.validation);
+        setRecord(saved);
+        setSavedAt(saved.updated_at);
+      },
+      onError: toastError,
+    }),
+  );
+  const { unsaved, saving, conflict } = useSyncExternalStore(autosave.subscribe, autosave.status);
+  // Where Back was going when the change could not be saved first.
+  const [leavingUnsaved, setLeavingUnsaved] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("block");
   const [simulating, setSimulating] = useState(false);
@@ -104,7 +125,7 @@ function Editor({ id, account }: { id: string; account: Account }) {
       (loaded) => {
         setRecord(loaded);
         setFlow(loaded.draft);
-        setRevision(loaded.revision);
+        autosave.loaded(loaded.revision);
         setValidation(loaded.validation);
         setSavedAt(loaded.updated_at);
       },
@@ -113,33 +134,19 @@ function Editor({ id, account }: { id: string; account: Account }) {
         navigate("/flows");
       },
     );
-  }, [id]);
-
-  const save = useCallback(
-    async (document: Flow) => {
-      setSaving(true);
-      try {
-        const saved = await api.flows.saveDraft(id, revision, document);
-        setRevision(saved.revision);
-        setValidation(saved.validation);
-        setRecord(saved);
-        setSavedAt(saved.updated_at);
-        setDirty(false);
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 409) setConflict(true);
-        else toastError(error);
-      } finally {
-        setSaving(false);
-      }
-    },
-    [id, revision],
-  );
+  }, [id, autosave]);
 
   useEffect(() => {
-    if (!dirty || !flow || conflict) return;
-    const timer = window.setTimeout(() => void save(flow), AUTOSAVE_MS);
-    return () => window.clearTimeout(timer);
-  }, [dirty, flow, conflict, save]);
+    const stopWarning = warnWhileUnsaved(autosave, window);
+    return () => {
+      // Leaving other than by Back, such as the browser's back button or a link in the inspector, cannot
+      // wait for the save, so it goes out on the way and closing the tab stays guarded until it lands.
+      void autosave.flush().then((outcome) => {
+        stopWarning();
+        if (outcome.result === "failed") toast("The last change to the flow was not saved", { error: true });
+      });
+    };
+  }, [autosave]);
 
   const change = useCallback(
     (next: Flow, options: { remember?: boolean } = {}) => {
@@ -151,10 +158,10 @@ function Editor({ id, account }: { id: string; account: Account }) {
         }
         return next;
       });
-      setDirty(true);
+      autosave.change(next);
       setSimulation(null);
     },
-    [],
+    [autosave],
   );
 
   const stepBack = useCallback(() => {
@@ -162,20 +169,20 @@ function Editor({ id, account }: { id: string; account: Account }) {
     if (!previous || !flow) return;
     redo.current = [...redo.current, flow];
     setFlow(previous);
-    setDirty(true);
+    autosave.change(previous);
     setSimulation(null);
     setHistoryTick((tick) => tick + 1);
-  }, [flow]);
+  }, [flow, autosave]);
 
   const stepForward = useCallback(() => {
     const next = redo.current.pop();
     if (!next || !flow) return;
     undo.current = [...undo.current, flow];
     setFlow(next);
-    setDirty(true);
+    autosave.change(next);
     setSimulation(null);
     setHistoryTick((tick) => tick + 1);
-  }, [flow]);
+  }, [flow, autosave]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -189,12 +196,12 @@ function Editor({ id, account }: { id: string; account: Account }) {
         stepForward();
       } else if (key === "s") {
         event.preventDefault();
-        if (flow) void save(flow);
+        void autosave.flush();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [stepBack, stepForward, save, flow]);
+  }, [stepBack, stepForward, autosave]);
 
   const issuesByNode = useMemo(() => {
     const map = new Map<string, Issue[]>();
@@ -355,15 +362,17 @@ function Editor({ id, account }: { id: string; account: Account }) {
   );
 
   const publish = async () => {
-    if (!flow) return;
-    if (dirty) await save(flow);
+    // A failed save has said why and a conflict shows its banner; neither leaves a revision to publish.
+    const saved = await autosave.flush();
+    if (saved.result !== "saved") return;
     try {
-      const outcome = await api.flows.publish(id, dirty ? revision + 1 : revision);
+      const outcome = await api.flows.publish(id, saved.revision);
       if (outcome.result === "published") {
         toast(`Version ${outcome.version} is live`);
+        // Publishing leaves the draft's revision as it was, so the autosave keeps the one it has: taking
+        // it from this read could adopt another tab's save and overwrite it.
         const [loaded, list] = await Promise.all([api.flows.get(id), api.flows.versions(id)]);
         setRecord(loaded);
-        setRevision(loaded.revision);
         setValidation(loaded.validation);
         setVersions(list);
       } else {
@@ -374,6 +383,14 @@ function Editor({ id, account }: { id: string; account: Account }) {
     } catch (error) {
       toastError(error);
     }
+  };
+
+  // Back saves what is pending before it leaves. If that save fails the person stays, since leaving would
+  // lose the change, and is asked whether to leave without it.
+  const leaveFor = (to: string) => {
+    void leave(autosave, () => navigate(to)).then((outcome) => {
+      if (outcome.result === "failed") setLeavingUnsaved(to);
+    });
   };
 
   const makeLive = async (version: number) => {
@@ -397,6 +414,8 @@ function Editor({ id, account }: { id: string; account: Account }) {
   const remove = async () => {
     try {
       await api.flows.remove(id);
+      // There is no draft left to save a pending change to.
+      autosave.discard();
       toast("Flow deleted");
       navigate("/flows");
     } catch (error) {
@@ -417,7 +436,7 @@ function Editor({ id, account }: { id: string; account: Account }) {
   return (
     <div className={simulating ? "editor simulating" : "editor"}>
       <header className="editor-head">
-        <Link to="/flows" className="ghost" title="Back to flows">
+        <Link to="/flows" className="ghost" title="Back to flows" onFollow={leaveFor}>
           <Icon name="back" />
         </Link>
         <div className="editor-title">
@@ -433,7 +452,7 @@ function Editor({ id, account }: { id: string; account: Account }) {
         </div>
         {record.live_version === null ? (
           <span className="pill idle">never published</span>
-        ) : record.draft_changed || dirty ? (
+        ) : record.draft_changed || unsaved ? (
           <span className="pill warn">draft ahead of v{record.live_version}</span>
         ) : (
           <span className="pill ok">
@@ -441,7 +460,7 @@ function Editor({ id, account }: { id: string; account: Account }) {
           </span>
         )}
         <span className="faint" style={{ fontSize: 12 }}>
-          {saving ? "saving…" : dirty ? "unsaved" : savedAt ? `saved ${ago(savedAt)}` : ""}
+          {saving ? "saving…" : unsaved ? "unsaved" : savedAt ? `saved ${ago(savedAt)}` : ""}
         </span>
         <div className="editor-actions">
           <button className={simulating ? "btn active" : "btn"} type="button" onClick={() => setSimulating(!simulating)}>
@@ -454,7 +473,7 @@ function Editor({ id, account }: { id: string; account: Account }) {
           <span className="tool-divider" />
           <AccountMenu
             {...account}
-            signOut={() => endSessionSavingFirst({ dirty, saving, conflict }, () => save(flow), account.signOut)}
+            signOut={() => endSessionSavingFirst(() => autosave.flush(), account.signOut)}
           />
         </div>
       </header>
@@ -465,7 +484,15 @@ function Editor({ id, account }: { id: string; account: Account }) {
           <span>
             This flow was saved somewhere else while you were editing. Reload it to continue; your unsaved changes here
             will be lost.{" "}
-            <button className="link" type="button" onClick={() => window.location.reload()}>
+            <button
+              className="link"
+              type="button"
+              onClick={() => {
+                // The banner has said the change is lost, so the browser is not asked to warn about it again.
+                autosave.discard();
+                window.location.reload();
+              }}
+            >
               Reload
             </button>
           </span>
@@ -697,6 +724,19 @@ function Editor({ id, account }: { id: string; account: Account }) {
           confirm="Delete"
           onConfirm={() => void remove()}
           onClose={() => setDeleting(false)}
+        />
+      ) : null}
+
+      {leavingUnsaved !== null ? (
+        <Confirm
+          title="Leave without your last change?"
+          message="It could not be saved, and leaving now loses it. Cancel keeps you here to try again."
+          confirm="Leave without it"
+          onConfirm={() => {
+            autosave.discard();
+            navigate(leavingUnsaved);
+          }}
+          onClose={() => setLeavingUnsaved(null)}
         />
       ) : null}
     </div>
