@@ -4500,18 +4500,19 @@ fn code_in(secret: &[u8], seconds: i64) -> String {
 }
 
 /// Turn a second factor on through `prefix` (`/api/v1/session` or `/api/v1/operator/session`) as the
-/// browser `app` is signed in: the secret, the link and the recovery codes.
-async fn turn_on(app: &mut App, prefix: &str) -> (Vec<u8>, String, Vec<String>) {
+/// browser `app` is signed in: the secret, the link, the recovery codes and the confirming code.
+async fn turn_on(app: &mut App, prefix: &str) -> (Vec<u8>, String, Vec<String>, String) {
     let enrolment = app.post(&format!("{prefix}/second-factor/enrolment")).await;
     assert_eq!(enrolment.status, StatusCode::OK, "{}", enrolment.body);
     assert_eq!(enrolment.cache_control.as_deref(), Some("no-store"));
     let secret = from_base32(enrolment.body["secret"].as_str().expect("secret"));
     let uri = enrolment.body["uri"].as_str().expect("uri").to_owned();
+    let code = code_in(&secret, 0);
     let confirmed = app
         .json(
             "POST",
             &format!("{prefix}/second-factor/enrolment/confirm"),
-            json!({ "code": code_in(&secret, 0) }),
+            json!({ "code": code }),
         )
         .await;
     assert_eq!(confirmed.status, StatusCode::OK, "{}", confirmed.body);
@@ -4523,7 +4524,7 @@ async fn turn_on(app: &mut App, prefix: &str) -> (Vec<u8>, String, Vec<String>) 
         .map(|code| code.as_str().expect("a code").to_owned())
         .collect();
     assert_eq!(codes.len(), 10);
-    (secret, uri, codes)
+    (secret, uri, codes, code)
 }
 
 /// The pending sign-in's token a right password answers with, checking the answer starts no session
@@ -4586,7 +4587,7 @@ async fn a_user_signs_in_in_two_steps_once_a_second_factor_is_on() {
         .await;
     assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{}", wrong.body);
     assert_eq!(error_code(&wrong), "second_factor");
-    let (secret, uri, codes) = turn_on(&mut office, "/api/v1/session").await;
+    let (secret, uri, codes, confirming) = turn_on(&mut office, "/api/v1/session").await;
     assert!(
         uri.starts_with("otpauth://totp/Example%20Office:admin%40example.com?secret="),
         "{uri}"
@@ -4623,8 +4624,10 @@ async fn a_user_signs_in_in_two_steps_once_a_second_factor_is_on() {
         phone.get("/api/v1/session").await.status,
         StatusCode::UNAUTHORIZED
     );
-    // A wrong code, and the code that turned it on, are 403 and set no cookie.
-    for wrong in [code_in(&secret, 600), code_in(&secret, 0)] {
+    // A wrong code, and the very code that turned it on, are 403 and set no cookie. The code that
+    // turned it on is the one sent then: recomputed from the clock, it is a fresh one once the
+    // 30-second step has changed.
+    for wrong in [code_in(&secret, 600), confirming] {
         let refused = phone
             .json(
                 "POST",
@@ -4865,7 +4868,7 @@ async fn an_operator_signs_in_in_two_steps_once_a_second_factor_is_on() {
         StatusCode::NOT_FOUND
     );
 
-    let (secret, uri, codes) = turn_on(&mut operator, "/api/v1/operator/session").await;
+    let (secret, uri, codes, _) = turn_on(&mut operator, "/api/v1/operator/session").await;
     assert!(
         uri.starts_with("otpauth://totp/siphon-pbx:operator%40example.com?secret="),
         "{uri}"
@@ -5061,7 +5064,7 @@ async fn without_a_master_key_nothing_is_enrolled_and_a_second_step_says_the_key
     );
 
     // Turned on where the key is, the account signs in no further than its password where it is not.
-    let (secret, _, codes) = turn_on(&mut office, "/api/v1/session").await;
+    let (secret, _, codes, _) = turn_on(&mut office, "/api/v1/session").await;
     let mut browser = keyless.at("office.test");
     let pending = pending_from(
         &browser
@@ -5860,7 +5863,7 @@ async fn ten_wrong_codes_in_a_row_answer_429_with_when_to_try_again_and_sign_nob
             "/api/v1/operator/audit?limit=1",
         ),
     ] {
-        let (secret, _, codes) = turn_on(app, prefix).await;
+        let (secret, _, codes, _) = turn_on(app, prefix).await;
         let credentials = json!({ "email": email, "password": PASSWORD });
         let second_step = format!("{prefix}/second-factor");
         let mut browser = app.at(&app.host);
