@@ -47,15 +47,30 @@ function coversEveryDayOfAYear(from: string, to: string): boolean {
 }
 
 /**
+ * A calendar date's month and day a year later, as days since 1970. A year after 29 February is
+ * 28 February, as the server counts it; `Date.UTC` alone would roll over into March.
+ */
+function aYearLater(text: string): number {
+  const year = Number(text.slice(0, 4)) + 1;
+  const month = Number(text.slice(5, 7)) - 1;
+  const day = Number(text.slice(8, 10));
+  // Day 0 of the next month is the last day of this one.
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  return Date.UTC(year, month, Math.min(day, lastDay)) / DAY_MS;
+}
+
+/**
  * Why a holiday's days cannot be saved, or null when they can. A one-off holiday ends on or after the
  * day it starts and covers at most 366 days; an annual one goes by month and day, may run across New
- * Year, and cannot cover the whole year. A date that cannot be read is marked on its own instead.
+ * Year, is shorter than a year, and cannot cover the whole year. A date that cannot be read is marked
+ * on its own instead.
  */
 export function rangeProblem(holiday: Pick<Holiday, "from" | "to" | "annual">): string | null {
   const from = dayNumber(holiday.from);
   const to = dayNumber(holiday.to);
   if (from === null || to === null) return null;
   if (holiday.annual) {
+    if (to >= aYearLater(holiday.from)) return "A holiday every year has to be shorter than a year.";
     return coversEveryDayOfAYear(holiday.from, holiday.to) ? "Every year, this would cover the whole year." : null;
   }
   if (to < from) return "The last day is before the first. Only a holiday every year runs across New Year.";

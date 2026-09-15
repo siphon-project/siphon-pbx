@@ -51,6 +51,11 @@ pub enum ScheduleError {
     /// A one-off holiday covers more days than a leap year has.
     #[error("a holiday cannot run from {from} to {to}: that is more than 366 days")]
     HolidayTooLong { from: Date, to: Date },
+    /// An annual holiday's last day is a year or more after its first.
+    #[error(
+        "an annual holiday cannot run from {from} to {to}: repeated every year, it must be shorter than a year"
+    )]
+    AnnualHolidayTooLong { from: Date, to: Date },
     /// An annual holiday, taken by month and day, leaves no day of the year out.
     #[error(
         "an annual holiday cannot run from {from} to {to}: repeated every year, it would cover every day of the year"
@@ -321,8 +326,8 @@ const FIRST_DAY_OF_A_COMMON_YEAR: Date = jiff::civil::date(2001, 1, 1);
 
 impl Holiday {
     /// A holiday from `from` to `to`, whole days or only `hours` of each. A one-off holiday ends on or
-    /// after the day it starts and covers at most 366 days; an annual one may run across New Year but
-    /// not cover the whole year.
+    /// after the day it starts and covers at most 366 days; an annual one may run across New Year, but
+    /// is shorter than a year and does not cover the whole year.
     pub fn new(
         name: String,
         from: Date,
@@ -338,6 +343,9 @@ impl Holiday {
             annual,
         };
         if annual {
+            if holiday.lasts_a_year_or_more() {
+                return Err(ScheduleError::AnnualHolidayTooLong { from, to });
+            }
             if holiday.covers_every_day_of_a_year() {
                 return Err(ScheduleError::AnnualHolidayCoversTheYear { from, to });
             }
@@ -350,6 +358,15 @@ impl Holiday {
             return Err(ScheduleError::HolidayHoursEndNotAfterStart { start, end });
         }
         Ok(holiday)
+    }
+
+    /// Whether the last day is on or after the first day's month and day a year later. A year after
+    /// 29 February is 28 February, since adding a year keeps to the last day of a shorter month. Only
+    /// a first day in 9999 has no year after it, and no last day can come that late.
+    fn lasts_a_year_or_more(&self) -> bool {
+        self.from
+            .checked_add(jiff::Span::new().years(1))
+            .is_ok_and(|a_year_later| self.to >= a_year_later)
     }
 
     /// Whether `date` is one of the holiday's days, whatever its hours.
@@ -1169,7 +1186,7 @@ mod tests {
             ("2026-03-05", "2026-03-04"),
             // Every day but 29 February, which most years do not have.
             ("2026-03-01", "2027-02-28"),
-            ("2028-02-29", "2029-02-28"),
+            ("2028-02-29", "2028-02-28"),
         ] {
             assert_eq!(
                 annual(from, to),
@@ -1191,6 +1208,75 @@ mod tests {
             ("2028-02-29", "2028-02-29"),
         ] {
             assert!(annual(from, to).is_ok(), "{from} to {to}");
+        }
+    }
+
+    #[test]
+    fn an_annual_holiday_is_shorter_than_a_year() {
+        let annual = |from: &str, to: &str| {
+            Holiday::new("Closure".to_owned(), date(from), date(to), None, true)
+        };
+        for (from, to, what) in [
+            ("2026-03-05", "2027-03-05", "exactly a year"),
+            (
+                "2026-12-20",
+                "2028-01-05",
+                "more than a year, across New Year",
+            ),
+            ("2026-03-05", "2031-03-04", "several years"),
+            ("2027-03-01", "2028-03-01", "a year with 29 February in it"),
+            // A year after 29 February is the last day of the next February, the 28th.
+            ("2028-02-29", "2029-02-28", "a year from 29 February"),
+            (
+                "2028-02-29",
+                "2029-03-01",
+                "a year and a day from 29 February",
+            ),
+        ] {
+            assert_eq!(
+                annual(from, to),
+                Err(ScheduleError::AnnualHolidayTooLong {
+                    from: date(from),
+                    to: date(to),
+                }),
+                "{what}: {from} to {to}"
+            );
+        }
+        let message = annual("2026-12-20", "2028-01-05")
+            .expect_err("more than a year")
+            .to_string();
+        assert!(message.contains("shorter than a year"), "{message}");
+
+        for (from, to, what) in [
+            ("2026-12-24", "2027-01-02", "across New Year"),
+            ("2026-03-05", "2027-03-03", "two days short of a year"),
+            (
+                "2028-02-29",
+                "2029-02-27",
+                "a day short of a year from 29 February",
+            ),
+        ] {
+            assert!(annual(from, to).is_ok(), "{what}: {from} to {to}");
+        }
+        // A day short of a year is not too long, but by month and day it leaves no day of the year out.
+        assert_eq!(
+            annual("2026-03-05", "2027-03-04"),
+            Err(ScheduleError::AnnualHolidayCoversTheYear {
+                from: date("2026-03-05"),
+                to: date("2027-03-04"),
+            })
+        );
+
+        let one_off = |from: &str, to: &str| {
+            Holiday::new("Closure".to_owned(), date(from), date(to), None, false)
+        };
+        // Each of these is a year long and covers 366 days, the most a one-off holiday may.
+        for (from, to) in [
+            ("2026-03-05", "2027-03-05"),
+            ("2027-01-01", "2028-01-01"),
+            ("2028-02-29", "2029-02-28"),
+        ] {
+            assert!(one_off(from, to).is_ok(), "one-off {from} to {to}");
         }
     }
 
@@ -1500,6 +1586,10 @@ mod tests {
             (
                 r#"{ "name": "Closure", "from": "2026-03-05", "to": "2026-03-04", "annual": true }"#,
                 "every day of the year",
+            ),
+            (
+                r#"{ "name": "Closure", "from": "2026-12-20", "to": "2028-01-05", "annual": true }"#,
+                "shorter than a year",
             ),
         ] {
             let refused =

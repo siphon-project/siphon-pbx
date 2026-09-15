@@ -2379,6 +2379,10 @@ async fn a_holiday_covers_a_date_range_or_its_hours_and_a_bad_one_is_refused_wit
                     "hours": { "start": "17:00", "end": "09:00" }, "annual": false }),
             "a holiday's hours end on each of its days after they start",
         ),
+        (
+            json!({ "name": "Closure", "from": "2026-12-20", "to": "2028-01-05", "annual": true }),
+            "repeated every year, it must be shorter than a year",
+        ),
     ] {
         let refused_reason = |reply: &Reply| {
             assert_eq!(

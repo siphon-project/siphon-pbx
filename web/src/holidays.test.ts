@@ -32,12 +32,39 @@ describe("a holiday's days", () => {
       ["2026-03-05", "2026-03-04"],
       // Every day but 29 February, which most years do not have.
       ["2026-03-01", "2027-02-28"],
-      ["2028-02-29", "2029-02-28"],
+      ["2028-02-29", "2028-02-28"],
     ];
     for (const [from, to] of wholeYears) {
       expect(rangeProblem({ from, to, annual: true }), `${from} to ${to}`).toContain("the whole year");
     }
     expect(rangeProblem({ from: "2026-01-01", to: "2026-12-30", annual: true })).toBeNull();
+  });
+
+  it("are fewer than a year for a holiday every year", () => {
+    const tooLong: [string, string][] = [
+      ["2026-03-05", "2027-03-05"],
+      ["2026-12-20", "2028-01-05"],
+      ["2026-03-05", "2031-03-04"],
+      ["2027-03-01", "2028-03-01"],
+      // A year after 29 February is the last day of the next February, the 28th.
+      ["2028-02-29", "2029-02-28"],
+      ["2028-02-29", "2029-03-01"],
+    ];
+    for (const [from, to] of tooLong) {
+      expect(rangeProblem({ from, to, annual: true }), `${from} to ${to}`).toContain("shorter than a year");
+    }
+    expect(rangeProblem({ from: "2026-12-24", to: "2027-01-02", annual: true })).toBeNull();
+    expect(rangeProblem({ from: "2028-02-29", to: "2029-02-27", annual: true })).toBeNull();
+    // A day short of a year is not too long, but by month and day it leaves no day of the year out.
+    expect(rangeProblem({ from: "2026-03-05", to: "2027-03-04", annual: true })).toContain("the whole year");
+    const aYearOneOff: [string, string][] = [
+      ["2026-03-05", "2027-03-05"],
+      ["2028-02-29", "2029-02-28"],
+    ];
+    for (const [from, to] of aYearOneOff) {
+      expect(rangeProblem({ from, to, annual: false }), `one-off ${from} to ${to}`).toBeNull();
+    }
+    expect(normaliseHolidays([{ name: "Closure", from: "2026-12-20", to: "2028-01-05", annual: true }])).toBeNull();
   });
 
   it("are not judged while a date cannot be read, which is marked on its own", () => {

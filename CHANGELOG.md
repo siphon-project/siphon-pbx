@@ -355,3 +355,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   that sends callers into it keeps it: a queue a flow still uses cannot be deleted.
 - Sign out is in the sidebar on every page, next to who is signed in, in an organisation's app and
   the operator console alike. It used to be only on the Settings page.
+- A holiday every year has to be shorter than a year. One from 20 December to 5 January of the year
+  after next was saved without a word, though repeating it every year means nothing. The API now
+  refuses it with 422, and the schedule editor marks its last day and keeps Save off. A year after
+  29 February ends on 28 February, so a holiday every year from 29 February 2028 can last until
+  27 February 2029 at most.
