@@ -8,6 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use jiff::Timestamp;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::{FlowId, TenantId, directory, flows};
 use siphon_pbx_flow::directory::StaticDirectory;
@@ -34,7 +35,8 @@ pub type ResolveFuture<'a> =
 
 /// Finds the flow a dialled number enters.
 pub trait FlowResolver: Send + Sync + 'static {
-    fn resolve<'a>(&'a self, number: &'a str) -> ResolveFuture<'a>;
+    /// The flow `number` enters, with the directory as it stands at `now`.
+    fn resolve<'a>(&'a self, number: &'a str, now: Timestamp) -> ResolveFuture<'a>;
 }
 
 /// Resolves against the database.
@@ -50,12 +52,12 @@ impl DatabaseResolver {
 }
 
 impl FlowResolver for DatabaseResolver {
-    fn resolve<'a>(&'a self, number: &'a str) -> ResolveFuture<'a> {
+    fn resolve<'a>(&'a self, number: &'a str, now: Timestamp) -> ResolveFuture<'a> {
         Box::pin(async move {
             let Some(live) = flows::live_for_number(&self.database, number).await? else {
                 return Ok(Resolution::Unknown);
             };
-            let directory = directory::load(&self.database, &live.tenant).await?;
+            let directory = directory::load(&self.database, &live.tenant, now).await?;
             Ok(Resolution::Live {
                 tenant: live.tenant,
                 flow_id: live.flow_id,

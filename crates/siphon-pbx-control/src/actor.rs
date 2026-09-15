@@ -127,7 +127,7 @@ pub async fn run(
                 unsupported: Vec::new(),
             };
         }
-        resolution = services.resolver.resolve(&number) => resolution,
+        resolution = services.resolver.resolve(&number, started_at) => resolution,
     };
     let (tenant, flow_id, version, flow, directory) = match resolution {
         Ok(Resolution::Live {
@@ -492,7 +492,7 @@ mod tests {
     struct FakeResolver(Lookup);
 
     impl FlowResolver for FakeResolver {
-        fn resolve<'a>(&'a self, number: &'a str) -> ResolveFuture<'a> {
+        fn resolve<'a>(&'a self, number: &'a str, _now: jiff::Timestamp) -> ResolveFuture<'a> {
             Box::pin(async move {
                 match &self.0 {
                     Lookup::Live(flow) => Ok(Resolution::Live {

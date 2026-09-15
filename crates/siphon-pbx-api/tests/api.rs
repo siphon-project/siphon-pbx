@@ -2420,6 +2420,99 @@ async fn a_holiday_covers_a_date_range_or_its_hours_and_a_bad_one_is_refused_wit
     test.finish().await.expect("cleanup");
 }
 
+/// Store an override on `schedule` as though it had been set in January 2020.
+async fn force_long_ago(test: &TestDatabase, schedule: &str, reset: &str) {
+    let forced = json!({ "forced": "outside", "set_at": "2020-01-06T12:00:00Z", "reset": reset });
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE schedules SET override_state = $2::text::jsonb WHERE id = $1::text::uuid",
+            &[&schedule, &forced.to_string()],
+        )
+        .await
+        .expect("forced long ago");
+}
+
+#[tokio::test]
+async fn a_schedule_is_answered_without_an_override_until_the_hours_change_once_they_have() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    // Open from 08:00 to 18:00 every day, so the hours change twice a day.
+    let every_day = |name: &str| {
+        json!({ "name": name, "time_zone": "UTC",
+                "weekly": [ { "days": ["mon","tue","wed","thu","fri","sat","sun"], "start": "08:00", "end": "18:00" } ] })
+    };
+    let mut created = Vec::new();
+    for name in ["Office hours", "Support hours"] {
+        let reply = office
+            .json("POST", "/api/v1/schedules", every_day(name))
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        created.push(reply.body["id"].as_str().expect("id").to_owned());
+    }
+    let [lapsing, manual]: [String; 2] = created.try_into().expect("two schedules");
+    let stored_until_the_hours_change =
+        "SELECT count(*) FROM schedules WHERE override_state ->> 'reset' = 'next_change'";
+    force_long_ago(&test, &manual, "manual").await;
+
+    force_long_ago(&test, &lapsing, "next_change").await;
+    let read = office.get(&format!("/api/v1/schedules/{lapsing}")).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["override"], Value::Null, "{}", read.body);
+    assert_eq!(count(&test, stored_until_the_hours_change).await, 0);
+
+    force_long_ago(&test, &lapsing, "next_change").await;
+    let listed = office.get("/api/v1/schedules").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body[0]["name"], "Office hours");
+    assert_eq!(listed.body[0]["override"], Value::Null, "{}", listed.body);
+    assert_eq!(
+        listed.body[1]["override"]["reset"], "manual",
+        "{}",
+        listed.body
+    );
+    assert_eq!(count(&test, stored_until_the_hours_change).await, 0);
+
+    force_long_ago(&test, &lapsing, "next_change").await;
+    let status = office
+        .get(&format!("/api/v1/schedules/{lapsing}/status"))
+        .await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert_eq!(status.body["forced"], false, "{}", status.body);
+    assert_eq!(count(&test, stored_until_the_hours_change).await, 0);
+
+    force_long_ago(&test, &lapsing, "next_change").await;
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/schedules/{lapsing}"),
+            every_day("Office hours"),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["override"], Value::Null, "{}", saved.body);
+    assert_eq!(count(&test, stored_until_the_hours_change).await, 0);
+
+    // One forced until someone sets it back is still answered and stored.
+    let support = office.get(&format!("/api/v1/schedules/{manual}")).await;
+    assert_eq!(
+        support.body["override"]["reset"], "manual",
+        "{}",
+        support.body
+    );
+    assert_eq!(
+        count(
+            &test,
+            "SELECT count(*) FROM schedules WHERE override_state IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn metrics_report_the_size_of_the_configuration_and_what_the_api_did() {
     let test = TestDatabase::migrated().await.expect("test database");

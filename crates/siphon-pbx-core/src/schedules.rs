@@ -8,6 +8,7 @@ use siphon_pbx_flow::model::Reference;
 use siphon_pbx_flow::schedule::{
     Matched, OverrideReset, Schedule, ScheduleOutcome, ScheduleOverride,
 };
+use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
@@ -96,12 +97,54 @@ fn from_row(row: &tokio_postgres::Row) -> Result<ScheduleRecord> {
 
 const COLUMNS: &str = "id::text, definition::text, override_state::text, updated_at";
 
+/// A schedule read with [`COLUMNS`], as it stands at `now`. An override that lasted until the hours
+/// next changed and has lapsed is cleared from storage and left out of the answer. The clearing matches
+/// the override as this read found it, so one set in the meantime stays.
+async fn settled(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    row: &tokio_postgres::Row,
+    now: jiff::Timestamp,
+) -> Result<ScheduleRecord> {
+    let mut record = from_row(row)?;
+    let lapsed = record
+        .override_state
+        .as_ref()
+        .is_some_and(|state| !record.schedule.override_applies(state, now));
+    if !lapsed {
+        return Ok(record);
+    }
+    // No audit entry: nobody changed anything, the override ended the way it was set to.
+    let cleared = client
+        .query_opt(
+            "UPDATE schedules SET override_state = NULL, updated_at = now()
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+               AND override_state = $3::text::jsonb
+             RETURNING updated_at",
+            &[
+                &tenant.as_str(),
+                &record.id.as_str(),
+                &row.get::<_, Option<&str>>(2),
+            ],
+        )
+        .await?;
+    if let Some(cleared) = cleared {
+        record.updated_at = time::timestamp(cleared.get::<_, SystemTime>(0))?;
+    }
+    record.override_state = None;
+    Ok(record)
+}
+
 fn duplicate(name: &str) -> impl FnOnce() -> String + '_ {
     move || format!("a schedule named \u{201c}{name}\u{201d} already exists")
 }
 
-/// All schedules, by name.
-pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<ScheduleRecord>> {
+/// All schedules, by name, as they stand at `now`.
+pub async fn list(
+    database: &Database,
+    tenant: &TenantId,
+    now: jiff::Timestamp,
+) -> Result<Vec<ScheduleRecord>> {
     let connection = database.get().await?;
     let rows = connection
         .query(
@@ -111,14 +154,19 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Schedule
             &[&tenant.as_str()],
         )
         .await?;
-    rows.iter().map(from_row).collect()
+    let mut records = Vec::with_capacity(rows.len());
+    for row in &rows {
+        records.push(settled(&*connection, tenant, row, now).await?);
+    }
+    Ok(records)
 }
 
-/// One schedule.
+/// One schedule, as it stands at `now`.
 pub async fn get(
     database: &Database,
     tenant: &TenantId,
     id: &ScheduleId,
+    now: jiff::Timestamp,
 ) -> Result<ScheduleRecord> {
     check_id(id)?;
     let connection = database.get().await?;
@@ -131,7 +179,7 @@ pub async fn get(
         )
         .await?
         .ok_or(Error::NotFound("schedule"))?;
-    from_row(&row)
+    settled(&*connection, tenant, &row, now).await
 }
 
 /// Create a schedule.
@@ -168,13 +216,14 @@ pub async fn create(
     Ok(record)
 }
 
-/// Replace a schedule's hours and holidays. The override stays.
+/// Replace a schedule's hours and holidays. The override stays while it still applies at `now`.
 pub async fn update(
     database: &Database,
     by: Actor<'_>,
     tenant: &TenantId,
     id: &ScheduleId,
     schedule: &Schedule,
+    now: jiff::Timestamp,
 ) -> Result<ScheduleRecord> {
     check_id(id)?;
     let schedule = cleaned(schedule)?;
@@ -192,7 +241,7 @@ pub async fn update(
         .await
         .map_err(|error| conflict_on_duplicate(duplicate(&schedule.name))(error))?
         .ok_or(Error::NotFound("schedule"))?;
-    let record = from_row(&row)?;
+    let record = settled(&transaction, tenant, &row, now).await?;
     audit::record(
         &transaction,
         Some(tenant),

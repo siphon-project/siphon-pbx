@@ -17,7 +17,7 @@ pub async fn list(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<ScheduleRecord>>> {
     Ok(Json(
-        schedules::list(&state.database, &user.tenant_id).await?,
+        schedules::list(&state.database, &user.tenant_id, jiff::Timestamp::now()).await?,
     ))
 }
 
@@ -27,7 +27,13 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> ApiResult<Json<ScheduleRecord>> {
     Ok(Json(
-        schedules::get(&state.database, &user.tenant_id, &ScheduleId::from(id)).await?,
+        schedules::get(
+            &state.database,
+            &user.tenant_id,
+            &ScheduleId::from(id),
+            jiff::Timestamp::now(),
+        )
+        .await?,
     ))
 }
 
@@ -54,6 +60,7 @@ pub async fn update(
             &user.tenant_id,
             &ScheduleId::from(id),
             &body,
+            jiff::Timestamp::now(),
         )
         .await?,
     ))
@@ -100,8 +107,10 @@ pub async fn status(
     CurrentUser(user): CurrentUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ScheduleStatus>> {
-    let record = schedules::get(&state.database, &user.tenant_id, &ScheduleId::from(id)).await?;
-    Ok(Json(schedules::status(&record, jiff::Timestamp::now())))
+    let now = jiff::Timestamp::now();
+    let record =
+        schedules::get(&state.database, &user.tenant_id, &ScheduleId::from(id), now).await?;
+    Ok(Json(schedules::status(&record, now)))
 }
 
 pub async fn delete(

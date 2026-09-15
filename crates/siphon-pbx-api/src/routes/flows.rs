@@ -38,7 +38,7 @@ pub(crate) async fn validation(
     tenant: &TenantId,
     flow: &Flow,
 ) -> siphon_pbx_core::Result<Validation> {
-    let seen = directory::load(database, tenant).await?;
+    let seen = directory::load(database, tenant, jiff::Timestamp::now()).await?;
     Ok(validate_flow(flow, &seen))
 }
 
@@ -128,7 +128,7 @@ pub async fn publish(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<PublishBody>,
 ) -> ApiResult<Response> {
-    let seen = directory::load(&state.database, &user.tenant_id).await?;
+    let seen = directory::load(&state.database, &user.tenant_id, jiff::Timestamp::now()).await?;
     let outcome = flows::publish(
         &state.database,
         Actor::User(&user),
@@ -186,7 +186,7 @@ pub async fn make_live(
     CurrentUser(user): CurrentUser,
     Path((id, version)): Path<(String, i32)>,
 ) -> ApiResult<Response> {
-    let seen = directory::load(&state.database, &user.tenant_id).await?;
+    let seen = directory::load(&state.database, &user.tenant_id, jiff::Timestamp::now()).await?;
     let result = flows::make_live(
         &state.database,
         Actor::User(&user),

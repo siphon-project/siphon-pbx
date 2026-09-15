@@ -6,15 +6,18 @@
 //! says who is there, which is what a "what if" question needs anyway.
 
 use siphon_pbx_flow::directory::{ExtensionState, MailboxSettings, StaticDirectory};
-use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ScheduleId, ToggleId};
+use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId};
 
 use crate::db::Database;
-use crate::error::Error;
-use crate::error::{Result, parse_stored};
-use crate::{TenantId, queues};
+use crate::error::{Error, Result};
+use crate::{TenantId, queues, schedules};
 
-/// Everything a flow can name, as of now.
-pub async fn load(database: &Database, tenant: &TenantId) -> Result<StaticDirectory> {
+/// Everything a flow can name, as it stands at `now`.
+pub async fn load(
+    database: &Database,
+    tenant: &TenantId,
+    now: jiff::Timestamp,
+) -> Result<StaticDirectory> {
     let connection = database.get().await?;
     let tenant_param = tenant.as_str();
     let mut directory = StaticDirectory::new();
@@ -64,21 +67,6 @@ pub async fn load(database: &Database, tenant: &TenantId) -> Result<StaticDirect
     }
     for row in connection
         .query(
-            "SELECT id::text, definition::text, override_state::text FROM schedules
-             WHERE tenant_id = $1::text::uuid",
-            &[&tenant_param],
-        )
-        .await?
-    {
-        let id = ScheduleId::from(row.get::<_, String>(0));
-        directory = directory.with_schedule(id.clone(), parse_stored("schedule", row.get(1))?);
-        if let Some(json) = row.get::<_, Option<&str>>(2) {
-            directory =
-                directory.with_schedule_override(id, parse_stored("schedule override", json)?);
-        }
-    }
-    for row in connection
-        .query(
             "SELECT id::text, is_on FROM toggles WHERE tenant_id = $1::text::uuid",
             &[&tenant_param],
         )
@@ -87,6 +75,13 @@ pub async fn load(database: &Database, tenant: &TenantId) -> Result<StaticDirect
         directory = directory.with_toggle(ToggleId::from(row.get::<_, String>(0)), row.get(1));
     }
     drop(connection);
+    // Through the schedules' own read, so an override that has lapsed is cleared here as well.
+    for record in schedules::list(database, tenant, now).await? {
+        directory = directory.with_schedule(record.id.clone(), record.schedule);
+        if let Some(override_state) = record.override_state {
+            directory = directory.with_schedule_override(record.id, override_state);
+        }
+    }
     for queue in queues::list(database, tenant).await? {
         directory = directory.with_queue(queue.id, queue.settings);
     }

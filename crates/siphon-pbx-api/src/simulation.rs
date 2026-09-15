@@ -154,7 +154,9 @@ pub(crate) async fn run(
                 )
             })?,
     };
-    let seen = directory::load(database, tenant)
+    // The directory as it stands now, not at the scenario's time: a read clears only an override that
+    // has really lapsed, and one that lapses by the scenario's time is ended there by the executor.
+    let seen = directory::load(database, tenant, jiff::Timestamp::now())
         .await
         .map_err(SimulationFailure::Server)?;
     let validation = validate(&request.flow, &seen);

@@ -299,6 +299,7 @@ export const api = {
 
   schedules: {
     list: () => get<ScheduleRecord[]>("/schedules"),
+    get: (id: string) => get<ScheduleRecord>(`/schedules/${segment(id)}`),
     create: (schedule: Schedule) => post<ScheduleRecord>("/schedules", schedule),
     update: (id: string, schedule: Schedule) => put<ScheduleRecord>(`/schedules/${segment(id)}`, schedule),
     remove: (id: string) => remove(`/schedules/${segment(id)}`),

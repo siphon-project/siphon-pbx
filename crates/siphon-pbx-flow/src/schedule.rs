@@ -602,6 +602,18 @@ impl Schedule {
         None
     }
 
+    /// Whether a manual override still decides the outcome at `at`. One that lasts until the next change
+    /// stops at the hours' first change after it was set, and never if they do not change; a manual one
+    /// holds until it is cleared.
+    pub fn override_applies(&self, override_state: &ScheduleOverride, at: Timestamp) -> bool {
+        match override_state.reset {
+            OverrideReset::Manual => true,
+            OverrideReset::NextChange => self
+                .next_change_after(override_state.set_at)
+                .is_none_or(|change| at < change),
+        }
+    }
+
     /// What the schedule says at `at` once a manual override, if any, is taken into account.
     pub fn effective(
         &self,
@@ -612,14 +624,7 @@ impl Schedule {
         let Some(override_state) = override_state else {
             return natural;
         };
-        let still_applies = match override_state.reset {
-            OverrideReset::Manual => true,
-            OverrideReset::NextChange => match self.next_change_after(override_state.set_at) {
-                Some(change) => at < change,
-                None => true,
-            },
-        };
-        if still_applies {
+        if self.override_applies(override_state, at) {
             Evaluation {
                 outcome: override_state.forced,
                 local: natural.local,
@@ -1443,6 +1448,39 @@ mod tests {
                 .outcome,
             ScheduleOutcome::Inside,
             "lapsed at 17:30, so the next morning follows the schedule again"
+        );
+    }
+
+    #[test]
+    fn an_override_until_the_next_change_stops_applying_at_that_change_and_a_manual_one_never_does()
+    {
+        let schedule = office_hours();
+        let until_the_next_change = ScheduleOverride {
+            forced: ScheduleOutcome::Outside,
+            set_at: at("2026-09-16T08:00:00Z"),
+            reset: OverrideReset::NextChange,
+        };
+        let manual = ScheduleOverride {
+            reset: OverrideReset::Manual,
+            ..until_the_next_change.clone()
+        };
+        // Wednesday's closing time, 17:30 in Amsterdam.
+        assert!(schedule.override_applies(&until_the_next_change, at("2026-09-16T15:29:59Z")));
+        assert!(
+            !schedule.override_applies(&until_the_next_change, at("2026-09-16T15:30:00Z")),
+            "the change itself is the first instant it no longer applies"
+        );
+        assert!(schedule.override_applies(&manual, at("2027-09-16T15:30:00Z")));
+
+        let always_closed = Schedule {
+            name: "Always closed".to_owned(),
+            time_zone: ZoneName::new("UTC").expect("zone"),
+            weekly: vec![],
+            holidays: vec![],
+        };
+        assert!(
+            always_closed.override_applies(&until_the_next_change, at("2027-09-16T15:30:00Z")),
+            "hours that never change never end it"
         );
     }
 

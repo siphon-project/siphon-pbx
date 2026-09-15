@@ -360,3 +360,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   refuses it with 422, and the schedule editor marks its last day and keeps Save off. A year after
   29 February ends on 28 February, so a holiday every year from 29 February 2028 can last until
   27 February 2029 at most.
+- A schedule forced until the hours next change no longer shows as forced once they have. The
+  override stopped deciding calls at that change but was kept, so the API still answered with it and
+  the Schedules page still marked the schedule forced. The first read after the change now clears it
+  (the schedule read through the API or a page, a flow validated or simulated, or a call entering a
+  flow), unless someone has forced the schedule again in the meantime. The audit log records nothing
+  for it, since nobody changed anything. An override kept until it is set back is unchanged.

@@ -105,7 +105,15 @@ export function ScheduleEditor({
   const updatedAt = record?.updated_at;
   useEffect(() => {
     if (!id) return;
-    api.schedules.status(id).then(setStatus, toastError);
+    // The status first, then the schedule itself: a list read before its override lapsed still holds
+    // it, and reading the schedule now clears it, which moves updated_at and reads the status again.
+    api.schedules
+      .status(id)
+      .then(async (current) => {
+        setStatus(current);
+        remember("schedules", await api.schedules.get(id));
+      })
+      .catch(toastError);
   }, [id, updatedAt]);
 
   // The hours as they would be saved: null while a time cannot be read or a rule does not end after
@@ -121,9 +129,7 @@ export function ScheduleEditor({
     JSON.stringify(hours ?? weekly) !== JSON.stringify(record.weekly) ||
     JSON.stringify(holidaysToSave ?? holidays) !== JSON.stringify(record.holidays);
   const ready = name.trim() !== "" && hours !== null && holidaysToSave !== null;
-  // The stored override counts only while the status says it still decides the outcome: one that
-  // lasted until the hours changed stays stored after it lapses.
-  const forcedNow = record?.override && status?.forced ? record.override : null;
+  const forcedNow = record?.override ?? null;
   const shownReset = forcedNow?.reset ?? reset;
 
   const save = async () => {

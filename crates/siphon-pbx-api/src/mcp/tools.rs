@@ -468,7 +468,7 @@ async fn run(
             extensions: extensions::list(database, tenant).await?,
             prompts: prompts::list(database, tenant).await?,
             mailboxes: mailboxes::list(database, tenant).await?,
-            schedules: schedules::list(database, tenant).await?,
+            schedules: schedules::list(database, tenant, jiff::Timestamp::now()).await?,
             toggles: toggles::list(database, tenant).await?,
             queues: queues::list(database, tenant).await?,
         }),

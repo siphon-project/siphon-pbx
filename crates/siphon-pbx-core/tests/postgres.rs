@@ -55,7 +55,9 @@ use siphon_pbx_flow::model::{
     port,
 };
 use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
-use siphon_pbx_flow::schedule::{OverrideReset, Schedule, ScheduleOutcome, ZoneName};
+use siphon_pbx_flow::schedule::{
+    OverrideReset, Schedule, ScheduleOutcome, ScheduleOverride, ZoneName,
+};
 use siphon_pbx_flow::validate::validate;
 use tokio_postgres::error::SqlState;
 
@@ -587,7 +589,7 @@ async fn stored_rules_running_past_midnight_become_two_rules_that_say_the_same()
     let [night_desk, evening_line, office_hours] = stored.try_into().expect("three schedules");
     assert!(
         matches!(
-            schedules::get(database, &tenant, &night_desk).await,
+            schedules::get(database, &tenant, &night_desk, now()).await,
             Err(Error::Corrupt { .. })
         ),
         "this release cannot read a rule running past midnight"
@@ -637,13 +639,13 @@ async fn stored_rules_running_past_midnight_become_two_rules_that_say_the_same()
         .expect("migrate the rest");
     drop(connection);
 
-    let night_desk = schedules::get(database, &tenant, &night_desk)
+    let night_desk = schedules::get(database, &tenant, &night_desk, now())
         .await
         .expect("night desk reads");
-    let evening_line = schedules::get(database, &tenant, &evening_line)
+    let evening_line = schedules::get(database, &tenant, &evening_line, now())
         .await
         .expect("evening line reads");
-    schedules::get(database, &tenant, &office_hours)
+    schedules::get(database, &tenant, &office_hours, now())
         .await
         .expect("office hours reads");
     assert_eq!(night_desk.schedule.name, "Night desk");
@@ -741,7 +743,7 @@ async fn stored_holidays_on_one_date_become_ranges_of_that_one_day() {
     let [office_hours, always_closed] = stored.try_into().expect("two schedules");
     assert!(
         matches!(
-            schedules::get(database, &tenant, &office_hours).await,
+            schedules::get(database, &tenant, &office_hours, now()).await,
             Err(Error::Corrupt { .. })
         ),
         "this release cannot read a holiday on one date"
@@ -771,10 +773,10 @@ async fn stored_holidays_on_one_date_become_ranges_of_that_one_day() {
         "a schedule without holidays is left as it was"
     );
 
-    let office_hours = schedules::get(database, &tenant, &office_hours)
+    let office_hours = schedules::get(database, &tenant, &office_hours, now())
         .await
         .expect("office hours reads");
-    schedules::get(database, &tenant, &always_closed)
+    schedules::get(database, &tenant, &always_closed, now())
         .await
         .expect("always closed reads");
     assert_eq!(
@@ -1133,7 +1135,9 @@ async fn a_prompts_audio_is_replaced_keeping_its_id_its_name_and_every_use() {
 
     // Everything that plays it still names it: the flow validates against the directory, which has
     // the new length, and the mailbox keeps it as its greeting.
-    let seen = directory::load(database, &tenant).await.expect("directory");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
     assert_eq!(seen.prompt_duration_ms(&prompt.id), Some(1200));
     let draft = flows::get(database, &tenant, &flow.summary.id)
         .await
@@ -1210,6 +1214,309 @@ async fn a_prompts_audio_is_replaced_keeping_its_id_its_name_and_every_use() {
     test.finish().await.expect("cleanup");
 }
 
+/// Weekday hours in Amsterdam, 08:30 to 17:30.
+fn weekday_hours(name: &str) -> Schedule {
+    serde_json::from_value(json!({ "name": name, "time_zone": "Europe/Amsterdam",
+        "weekly": [ { "days": ["mon","tue","wed","thu","fri"], "start": "08:30", "end": "17:30" } ] }))
+    .unwrap()
+}
+
+/// Force `schedule` outside hours from `set_at`, until the hours next change or until it is set back.
+async fn force_closed(
+    test: &TestDatabase,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    schedule: &ScheduleId,
+    reset: OverrideReset,
+    set_at: jiff::Timestamp,
+) {
+    schedules::set_override(
+        &test.database,
+        by,
+        tenant,
+        schedule,
+        OverrideRequest {
+            forced: ScheduleOutcome::Outside,
+            reset,
+        },
+        set_at,
+    )
+    .await
+    .expect("override");
+}
+
+/// The override stored with a schedule, as the database holds it.
+async fn stored_override(test: &TestDatabase, schedule: &ScheduleId) -> Option<Value> {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT override_state::text FROM schedules WHERE id = $1::text::uuid",
+            &[&schedule.as_str()],
+        )
+        .await
+        .expect("schedule")
+        .get::<_, Option<String>>(0)
+        .map(|text| serde_json::from_str(&text).unwrap())
+}
+
+#[tokio::test]
+async fn an_override_until_the_hours_change_is_cleared_by_the_first_read_after_they_have_and_nothing_else_is()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = other_organisation(&test, &operator).await;
+    let other_administrator = the_administrator(&test, &other).await;
+    let office = schedules::create(database, by, &tenant, &weekday_hours("Office hours"))
+        .await
+        .expect("schedule");
+    let support = schedules::create(database, by, &tenant, &weekday_hours("Support hours"))
+        .await
+        .expect("schedule");
+    let elsewhere = schedules::create(
+        database,
+        Actor::User(&other_administrator),
+        &other,
+        &weekday_hours("Office hours"),
+    )
+    .await
+    .expect("the other organisation's schedule");
+
+    // Wednesday 16 September 2026, 16:00 in Amsterdam: the office closes early until the hours next
+    // change at 17:30, and support until someone sets it back.
+    let set_at: jiff::Timestamp = "2026-09-16T14:00:00.123456789Z".parse().unwrap();
+    let before_closing: jiff::Timestamp = "2026-09-16T15:29:59Z".parse().unwrap();
+    let closing: jiff::Timestamp = "2026-09-16T15:30:00Z".parse().unwrap();
+    force_closed(
+        &test,
+        by,
+        &tenant,
+        &office.id,
+        OverrideReset::NextChange,
+        set_at,
+    )
+    .await;
+    force_closed(
+        &test,
+        by,
+        &tenant,
+        &support.id,
+        OverrideReset::Manual,
+        set_at,
+    )
+    .await;
+    force_closed(
+        &test,
+        Actor::User(&other_administrator),
+        &other,
+        &elsewhere.id,
+        OverrideReset::NextChange,
+        set_at,
+    )
+    .await;
+    let stored = stored_override(&test, &office.id).await;
+    assert!(stored.is_some());
+
+    // Until closing time every read keeps it.
+    let forced = schedules::get(database, &tenant, &office.id, before_closing)
+        .await
+        .expect("read");
+    assert_eq!(
+        forced.override_state.as_ref().map(|state| state.reset),
+        Some(OverrideReset::NextChange)
+    );
+    assert!(
+        schedules::list(database, &tenant, before_closing)
+            .await
+            .expect("list")
+            .iter()
+            .all(|record| record.override_state.is_some())
+    );
+    assert!(
+        directory::load(database, &tenant, before_closing)
+            .await
+            .expect("directory")
+            .schedule_override(&office.id)
+            .is_some()
+    );
+    assert_eq!(stored_override(&test, &office.id).await, stored);
+
+    // From closing time it has lapsed: a read clears it from storage and answers without it.
+    let cleared = schedules::get(database, &tenant, &office.id, closing)
+        .await
+        .expect("read");
+    assert_eq!(cleared.override_state, None);
+    assert_eq!(stored_override(&test, &office.id).await, None);
+    assert!(
+        cleared.updated_at > forced.updated_at,
+        "clearing it changes the schedule"
+    );
+    assert_eq!(
+        schedules::get(database, &tenant, &office.id, closing)
+            .await
+            .expect("read again"),
+        cleared
+    );
+
+    // The list, and the directory the flows and the simulator read, clear it the same way.
+    force_closed(
+        &test,
+        by,
+        &tenant,
+        &office.id,
+        OverrideReset::NextChange,
+        set_at,
+    )
+    .await;
+    let listed = schedules::list(database, &tenant, closing)
+        .await
+        .expect("list");
+    let listed_office = listed
+        .iter()
+        .find(|record| record.id == office.id)
+        .expect("office hours");
+    assert_eq!(listed_office.override_state, None);
+    assert_eq!(stored_override(&test, &office.id).await, None);
+    force_closed(
+        &test,
+        by,
+        &tenant,
+        &office.id,
+        OverrideReset::NextChange,
+        set_at,
+    )
+    .await;
+    let seen = directory::load(database, &tenant, closing)
+        .await
+        .expect("directory");
+    assert!(seen.schedule(&office.id).is_some());
+    assert!(seen.schedule_override(&office.id).is_none());
+    assert_eq!(stored_override(&test, &office.id).await, None);
+
+    // One forced until someone sets it back stays, however much later it is read.
+    assert!(seen.schedule_override(&support.id).is_some());
+    let a_year_on: jiff::Timestamp = "2027-09-16T15:30:00Z".parse().unwrap();
+    let support = schedules::get(database, &tenant, &support.id, a_year_on)
+        .await
+        .expect("read");
+    assert_eq!(
+        support.override_state.as_ref().map(|state| state.reset),
+        Some(OverrideReset::Manual)
+    );
+    assert!(stored_override(&test, &support.id).await.is_some());
+
+    // Reading one organisation's schedules leaves another's as they were.
+    assert!(stored_override(&test, &elsewhere.id).await.is_some());
+
+    // Nobody changed anything when it lapsed, so the audit log has nothing for it.
+    let log = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log");
+    assert!(
+        log.iter()
+            .filter(|entry| entry.action.starts_with("schedule."))
+            .all(|entry| ["schedule.created", "schedule.override_set"]
+                .contains(&entry.action.as_str())),
+        "{log:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// Wait until a statement in the test database waits on a lock another connection holds.
+async fn a_statement_waits_on_a_lock(test: &TestDatabase) {
+    for _ in 0..1000 {
+        let waiting: i64 = test
+            .database
+            .get()
+            .await
+            .expect("connection")
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                &[],
+            )
+            .await
+            .expect("activity")
+            .get(0);
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no statement came to wait on the lock");
+}
+
+#[tokio::test]
+async fn a_read_that_found_an_override_lapsed_leaves_one_set_since_in_place() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let office = schedules::create(database, by, &tenant, &weekday_hours("Office hours"))
+        .await
+        .expect("schedule");
+    // Closed early at 16:00 on Wednesday 16 September 2026, until closing time at 17:30.
+    force_closed(
+        &test,
+        by,
+        &tenant,
+        &office.id,
+        OverrideReset::NextChange,
+        "2026-09-16T14:00:00Z".parse().unwrap(),
+    )
+    .await;
+
+    // After closing time someone forces it again, and has not committed when a read comes across the
+    // lapsed override. The read's clearing waits on their row lock.
+    let since = ScheduleOverride {
+        forced: ScheduleOutcome::Holiday,
+        set_at: "2026-09-16T15:45:00Z".parse().unwrap(),
+        reset: OverrideReset::Manual,
+    };
+    let mut connection = database.get().await.expect("connection");
+    let transaction = connection.transaction().await.expect("transaction");
+    transaction
+        .execute(
+            "UPDATE schedules SET override_state = $2::text::jsonb WHERE id = $1::text::uuid",
+            &[&office.id.as_str(), &serde_json::to_string(&since).unwrap()],
+        )
+        .await
+        .expect("forced again");
+    let read_at: jiff::Timestamp = "2026-09-16T15:50:00Z".parse().unwrap();
+    let reading = tokio::spawn({
+        let database = database.clone();
+        let tenant = tenant.clone();
+        let id = office.id.clone();
+        async move { schedules::get(&database, &tenant, &id, read_at).await }
+    });
+    a_statement_waits_on_a_lock(&test).await;
+    transaction.commit().await.expect("commit");
+    drop(connection);
+
+    let read = reading.await.expect("the read ran").expect("read");
+    assert_eq!(
+        read.override_state, None,
+        "the read answers what it found, an override that had lapsed"
+    );
+    assert_eq!(
+        stored_override(&test, &office.id).await,
+        Some(serde_json::to_value(&since).unwrap()),
+        "the override set since stays"
+    );
+    assert_eq!(
+        schedules::get(database, &tenant, &office.id, read_at)
+            .await
+            .expect("read again")
+            .override_state,
+        Some(since)
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn the_directory_sees_everything_a_flow_can_name() {
     let (test, tenant, _) = set_up().await;
@@ -1281,7 +1588,9 @@ async fn the_directory_sees_everything_a_flow_can_name() {
     .await
     .expect("queue");
 
-    let seen = directory::load(database, &tenant).await.expect("directory");
+    let seen = directory::load(database, &tenant, now)
+        .await
+        .expect("directory");
     assert!(seen.has_extension(&ExtensionId::from("202")));
     assert!(!seen.extension_available(&ExtensionId::from("202")));
     assert_eq!(seen.prompt_duration_ms(&prompt.id), Some(4000));
@@ -1346,7 +1655,9 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
     assert_eq!(created.summary.revision, 1);
     assert!(created.summary.draft_changed);
 
-    let seen = directory::load(database, &tenant).await.expect("directory");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
     match flows::publish(database, by, &tenant, &id, 1, &seen)
         .await
         .expect("publish")
@@ -1520,7 +1831,9 @@ async fn a_toggle_lists_the_flows_whose_draft_or_live_version_branches_on_it() {
     )
     .await
     .expect("toggle");
-    let seen = directory::load(database, &tenant).await.expect("directory");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
     let published = |outcome: PublishOutcome| matches!(outcome, PublishOutcome::Published { .. });
 
     // One flow for each way of naming it: in the draft only, in the live version only, in both, and
@@ -1862,7 +2175,9 @@ async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
     let database = &test.database;
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
-    let seen = directory::load(database, &tenant).await.expect("directory");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
     let lookup = |number: &'static str| flows::live_for_number(database, number);
     assert!(
         lookup("+15550100").await.expect("lookup").is_none(),
@@ -1970,7 +2285,9 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
     let database = &test.database;
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
-    let seen = directory::load(database, &tenant).await.expect("directory");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
     let created = flows::create(database, by, &tenant, "Main line")
         .await
         .expect("flow");
@@ -3795,7 +4112,7 @@ async fn what_an_organisation_changes_in_its_own_setup_is_in_its_audit_log() {
     let schedule = schedules::create(database, by, &tenant, &hours)
         .await
         .expect("schedule");
-    schedules::update(database, by, &tenant, &schedule.id, &hours)
+    schedules::update(database, by, &tenant, &schedule.id, &hours, now())
         .await
         .expect("schedule changed");
     schedules::set_override(
