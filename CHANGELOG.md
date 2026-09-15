@@ -234,7 +234,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   and the sidebar open a Two-step sign-in dialog: the secret key in groups of four and an otpauth link
   for the app, the recovery codes once after confirming, new codes, and turning it off. siphon-pbx now
   hands the master key to the API; without one, turning it on and finishing a second step answer 503
-  (`master_key`). There is no QR code yet: no independent QR decoder was at hand to check one against.
+  (`master_key`). The dialog shows the secret as a QR code as well, its encoder checked against the values
+  ISO/IEC 18004 gives and against an independent decoder.
 - Passkeys, in storage, for an organisation's users and operators alike (`siphon_pbx_core::passkeys`).
   WebAuthn is checked by siphon-pbx itself (`siphon_pbx_core::webauthn`, with a bounded CBOR reader in
   `cbor` and COSE keys in `cose`), held to the test vectors of the W3C Web Authentication Level 3

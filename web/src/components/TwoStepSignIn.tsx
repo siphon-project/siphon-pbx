@@ -1,14 +1,17 @@
 // Two-step sign-in for the signed-in account, in an organisation's app and the operator console alike:
 // turning it on with an authenticator app, the recovery codes shown once, new codes, and turning it off.
-// The app takes the secret key as text, or through the otpauth link on the device it runs on.
+// The app takes the secret key from a QR code of the otpauth link, as text, or through the link itself on the device
+// it runs on.
 
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useState } from "react";
 import type { SecondFactorApi } from "../api/client";
 import type { Enrolment, SecondFactorStatus } from "../api/types";
+import { encodeQr } from "../qr";
 import { codeProblem, groupedSecret, passwordProblem, recoveryCodesLeft } from "../secondFactor";
 import { Field } from "./Fields";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
+import { QrCodeImage } from "./QrCode";
 import { toast, toastError } from "./Toasts";
 
 type View =
@@ -175,6 +178,20 @@ function Enrol({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const problem = codeProblem(code);
+  // Only a link longer than the largest QR code holds is refused, and then the key and the link are still there.
+  const scannable = useMemo(() => {
+    try {
+      return encodeQr(enrolment.uri);
+    } catch (failure) {
+      if (failure instanceof RangeError) return null;
+      throw failure;
+    }
+  }, [enrolment.uri]);
+  const link = (
+    <a className="link" href={enrolment.uri}>
+      open this link
+    </a>
+  );
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -192,7 +209,21 @@ function Enrol({
   return (
     <form className="stack" onSubmit={submit}>
       <div className="stack-tight">
-        <span className="label">1. Add this account to your authenticator app with the secret key</span>
+        <span className="label">1. Add this account to your authenticator app</span>
+        {scannable ? (
+          <div className="scan">
+            <QrCodeImage code={scannable} label="QR code with the secret key, for your authenticator app" />
+            <div className="stack-tight">
+              <span>Scan this code with the app.</span>
+              <span className="hint">Or type in the secret key below. On the phone the app is on, {link} instead.</span>
+            </div>
+          </div>
+        ) : (
+          <span className="hint">
+            The link is too long for a QR code, so type in the secret key below. On the phone the app is on, {link}{" "}
+            instead.
+          </span>
+        )}
         <span className="row">
           <input
             className="input mono secret-key"
