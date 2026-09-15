@@ -20,7 +20,7 @@ permissions:
 jobs:
   no-stray-references:
     name: no stray local-tooling or product references
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v7
       - name: Scan for local-tooling references

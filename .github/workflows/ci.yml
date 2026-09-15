@@ -18,10 +18,14 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Every job runs on the self-hosted runner while hosted runners are unavailable. The runner takes
+# several jobs at once on one Docker host, so Postgres gets whatever host port Docker hands it, and
+# an end-to-end job waits for the same job of another run: its stack has the same project name, and
+# the script starts by taking that project down.
 jobs:
   fmt:
     name: rustfmt
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -31,7 +35,7 @@ jobs:
 
   clippy:
     name: clippy (-D warnings)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -44,7 +48,7 @@ jobs:
 
   test:
     name: test
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     # The storage and API tests run against a real Postgres, never a mock: the schema, the
     # migrations and every query are part of what is under test.
     services:
@@ -55,14 +59,12 @@ jobs:
           POSTGRES_PASSWORD: siphon-pbx-test
           POSTGRES_DB: postgres
         ports:
-          - 5432:5432
+          - 5432
         options: >-
           --health-cmd "pg_isready -U siphon_pbx"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
-    env:
-      SIPHON_PBX_TEST_DATABASE_URL: postgresql://siphon_pbx:siphon-pbx-test@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -70,10 +72,12 @@ jobs:
       # Integration tests are not #[ignore]d, so they run here too. --locked keeps the build
       # reproducible against the committed lockfile.
       - run: cargo test --workspace --all-features --locked
+        env:
+          SIPHON_PBX_TEST_DATABASE_URL: postgresql://siphon_pbx:siphon-pbx-test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
 
   web:
     name: web (types, tests, build)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     defaults:
       run:
         working-directory: web
@@ -92,7 +96,7 @@ jobs:
 
   docs:
     name: doc
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
@@ -103,7 +107,7 @@ jobs:
 
   deny:
     name: cargo-deny (bans, licenses, sources)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -120,7 +124,7 @@ jobs:
   # UI is built into the binary rather than served beside it.
   sbom:
     name: SBOM (SPDX + CycloneDX)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -159,7 +163,9 @@ jobs:
   # the script asserts the final responses, the call history and the capture.
   telephony:
     name: telephony stack (siphon-sip, siphon-rtp, SIPp)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
+    concurrency:
+      group: siphon-pbx-telephony-stack
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -170,7 +176,9 @@ jobs:
   # siphon-pbx serves. The script asserts the handshakes, the cookies and the redirect.
   tls:
     name: tls proxy (Caddy, on-demand certificates)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
+    concurrency:
+      group: siphon-pbx-tls-stack
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -181,7 +189,9 @@ jobs:
   # lockfile and installed with no install scripts; it runs here only and is never shipped.
   mcp-client:
     name: mcp endpoint (official client)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
+    concurrency:
+      group: siphon-pbx-mcp-client
     services:
       postgres:
         image: postgres:17
@@ -190,14 +200,12 @@ jobs:
           POSTGRES_PASSWORD: siphon-pbx-test
           POSTGRES_DB: postgres
         ports:
-          - 5432:5432
+          - 5432
         options: >-
           --health-cmd "pg_isready -U siphon_pbx"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
-    env:
-      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx:siphon-pbx-test@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -211,6 +219,8 @@ jobs:
       - run: npm ci --ignore-scripts
         working-directory: deploy/e2e/mcp-client
       - run: deploy/e2e/mcp.sh
+        env:
+          SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx:siphon-pbx-test@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
 
   # Single required status check: branch protection points at this one job, so adding or renaming
   # a job above never silently drops it from the gate.
@@ -218,7 +228,7 @@ jobs:
     name: CI passed
     if: always()
     needs: [fmt, clippy, test, docs, deny, web, sbom, telephony, tls, mcp-client]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     steps:
       - name: All jobs succeeded
         run: |
