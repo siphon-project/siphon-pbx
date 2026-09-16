@@ -27,6 +27,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   an IVR menu branches on a keypress. Ringing a phone, recording and queues are still refused honestly —
   they need control verbs the connected siphon-sip does not offer yet — and end the call as a flow error
   rather than a 200 with nothing behind it.
+- The REGISTER handler logs every registration: each REGISTER with its extension, its organisation (the
+  realm), where it came from and whether it carried credentials; a rejected one as a warning (a wrong
+  password or a misconfigured authentication name, such as an empty one); and every registration change
+  (registered / refreshed / deregistered / expired). So a phone that fails to register is visible in the
+  logs, per organisation, while siphon-pbx cannot yet see registrations over the control plane.
 - Call-flow model, validator, sans-IO executor, queue engine and deterministic simulator
   (`siphon-pbx-flow`).
 - The server: Postgres storage with embedded migrations, first-run setup behind a one-time code,
