@@ -1,6 +1,6 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { CredentialState, Extension, IssuedCredential } from "../api/types";
+import type { CredentialState, Extension, ExtensionRegistration, IssuedCredential } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
@@ -18,12 +18,26 @@ export function Extensions() {
   const [revoking, setRevoking] = useState<Extension | null>(null);
   const [issued, setIssued] = useState<IssuedCredential | null>(null);
   const [credentials, setCredentials] = useState<Map<string, CredentialState>>(new Map());
+  const [registrations, setRegistrations] = useState<Map<string, ExtensionRegistration>>(new Map());
   const [filter, setFilter] = useState("");
 
   const loadCredentials = useCallback(() => {
     api.credentials.list().then((list) => setCredentials(new Map(list.map((entry) => [entry.number, entry]))), toastError);
   }, []);
   useEffect(loadCredentials, [loadCredentials]);
+
+  // Registration is live state that changes without us acting, so poll it (a failed poll is ignored
+  // rather than toasted every time).
+  useEffect(() => {
+    const load = () =>
+      api.extensions.registrations().then(
+        (list) => setRegistrations(new Map(list.map((entry) => [entry.number, entry]))),
+        () => {},
+      );
+    load();
+    const timer = window.setInterval(load, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const shown = directory.extensions.filter((extension) => {
     const needle = filter.trim().toLowerCase();
@@ -103,6 +117,7 @@ export function Extensions() {
                   <th>Person</th>
                   <th style={{ width: 120 }}>Extension</th>
                   <th style={{ width: 230 }}>Phone</th>
+                  <th style={{ width: 120 }}>Status</th>
                   <th />
                 </tr>
               </thead>
@@ -122,6 +137,9 @@ export function Extensions() {
                       <td className="mono muted">{extension.number}</td>
                       <td>
                         <CredentialCell credential={credential} />
+                      </td>
+                      <td>
+                        <RegistrationCell registration={registrations.get(extension.number)} />
                       </td>
                       <td className="actions">
                         <button
@@ -182,6 +200,19 @@ export function Extensions() {
         />
       ) : null}
     </>
+  );
+}
+
+function RegistrationCell({ registration }: { registration: ExtensionRegistration | undefined }) {
+  if (!registration || registration.contacts.length === 0) {
+    return <span className="faint">offline</span>;
+  }
+  const { contacts } = registration;
+  const where = contacts.map((contact) => contact.source ?? contact.contact).join("\n");
+  return (
+    <span className="pill ok" title={where}>
+      registered{contacts.length > 1 ? ` ×${contacts.length}` : ""}
+    </span>
   );
 }
 

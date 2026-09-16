@@ -3,7 +3,7 @@
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Trunk } from "../api/types";
+import type { Trunk, TrunkRegistration } from "../api/types";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
@@ -26,6 +26,7 @@ import {
 
 export function Trunks() {
   const [trunks, setTrunks] = useState<Trunk[] | null>(null);
+  const [registrations, setRegistrations] = useState<Map<string, TrunkRegistration>>(new Map());
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<Trunk | null>(null);
   const [removing, setRemoving] = useState<Trunk | null>(null);
@@ -34,6 +35,19 @@ export function Trunks() {
     api.trunks.list().then(setTrunks, toastError);
   }, []);
   useEffect(load, [load]);
+
+  // Outbound-registration state is live and changes on its own, so poll it (a failed poll is ignored
+  // rather than toasted every time).
+  useEffect(() => {
+    const refresh = () =>
+      api.trunks.registrations().then(
+        (list) => setRegistrations(new Map(list.map((entry) => [entry.trunk_id, entry]))),
+        () => {},
+      );
+    refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const remove = async (trunk: Trunk) => {
     try {
@@ -82,6 +96,7 @@ export function Trunks() {
                   <th>Host</th>
                   <th>Authentication</th>
                   <th>Registers</th>
+                  <th>Status</th>
                   <th>Source networks</th>
                   <th />
                 </tr>
@@ -106,6 +121,9 @@ export function Trunks() {
                       ) : (
                         <span className="faint">no</span>
                       )}
+                    </td>
+                    <td>
+                      <TrunkRegistrationCell trunk={trunk} registration={registrations.get(trunk.id)} />
                     </td>
                     <td className="mono muted" title={trunk.source_networks.join("\n") || undefined}>
                       {trunk.source_networks[0] ?? <span className="faint">none</span>}
@@ -139,6 +157,28 @@ export function Trunks() {
       ) : null}
     </>
   );
+}
+
+function TrunkRegistrationCell({
+  trunk,
+  registration,
+}: {
+  trunk: Trunk;
+  registration: TrunkRegistration | undefined;
+}) {
+  if (!trunk.registers) return <span className="faint">—</span>;
+  if (!registration) return <span className="faint">no report yet</span>;
+  if (registration.state === "registered" && registration.expires_at && new Date(registration.expires_at) > new Date()) {
+    return <span className="pill ok">registered</span>;
+  }
+  if (registration.state === "failed") {
+    return (
+      <span className="pill crit" title={registration.status_code ? `SIP ${registration.status_code}` : undefined}>
+        failed{registration.failure_count > 1 ? ` ×${registration.failure_count}` : ""}
+      </span>
+    );
+  }
+  return <span className="faint">offline</span>;
 }
 
 function AuthenticationCell({ trunk }: { trunk: Trunk }) {
