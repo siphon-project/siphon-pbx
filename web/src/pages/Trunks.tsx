@@ -62,8 +62,8 @@ export function Trunks() {
         <div className="notice warn">
           <Icon name="warning" />
           <span>
-            Calls do not use trunks yet: the connected siphon-sip is not configured from what is stored here. Trunks are kept
-            and checked, ready for when it is.
+            Registering trunks are configured into siphon-sip when it starts, so their inbound calls reach your flows. A
+            trunk you add or change takes effect after siphon-sip restarts.
           </span>
         </div>
         <div className="card" style={{ overflow: "hidden" }}>

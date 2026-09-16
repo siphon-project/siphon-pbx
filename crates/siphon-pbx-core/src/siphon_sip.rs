@@ -59,6 +59,25 @@ pub struct Telephony {
     pub hep_endpoint: String,
     /// Where siphon-sip serves Prometheus metrics.
     pub metrics_listen: String,
+    /// The trunks siphon-sip registers to, one `registrant.entries` entry each. Empty renders no
+    /// `registrant` block. Read from the database and their passwords opened, so this is not committed.
+    pub registrants: Vec<RegistrantEntry>,
+}
+
+/// A trunk siphon-sip registers to, for `registrant.entries`. The URIs are already formed; the contact
+/// is left to siphon-sip, which fills it with its advertised address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistrantEntry {
+    /// The address-of-record, `sip:<user>@<host>`.
+    pub aor: String,
+    /// The registrar, `sip:<host>:<port>`.
+    pub registrar: String,
+    pub user: String,
+    pub password: String,
+    pub realm: Option<String>,
+    pub interval_secs: Option<u32>,
+    /// `udp`, `tcp` or `tls`.
+    pub transport: String,
 }
 
 /// Why siphon-sip's configuration could not be rendered.
@@ -98,11 +117,32 @@ struct Document<'a> {
     script: Script<'a>,
     auth: Auth<'a>,
     registrar: Registrar,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registrant: Option<Registrant<'a>>,
     control: Control<'a>,
     media: Media<'a>,
     tracing: Tracing<'a>,
     metrics: Metrics<'a>,
     security: Security,
+}
+
+/// Outbound registrations: the trunks siphon-sip registers to.
+#[derive(Serialize)]
+struct Registrant<'a> {
+    entries: Vec<RegistrantYaml<'a>>,
+}
+
+#[derive(Serialize)]
+struct RegistrantYaml<'a> {
+    aor: &'a str,
+    registrar: &'a str,
+    user: &'a str,
+    password: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    realm: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interval: Option<u32>,
+    transport: &'a str,
 }
 
 #[derive(Serialize)]
@@ -260,11 +300,36 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     for domain in &telephony.local_domains {
         fields.push(("local domain", domain));
     }
+    for entry in &telephony.registrants {
+        fields.push(("trunk address of record", &entry.aor));
+        fields.push(("trunk registrar", &entry.registrar));
+        fields.push(("trunk user", &entry.user));
+        fields.push(("trunk password", &entry.password));
+        if let Some(realm) = &entry.realm {
+            fields.push(("trunk realm", realm));
+        }
+        fields.push(("trunk transport", &entry.transport));
+    }
     for (field, value) in fields {
         if value.contains("${") {
             return Err(RenderError::Expansion { field });
         }
     }
+    let registrant = (!telephony.registrants.is_empty()).then(|| Registrant {
+        entries: telephony
+            .registrants
+            .iter()
+            .map(|entry| RegistrantYaml {
+                aor: &entry.aor,
+                registrar: &entry.registrar,
+                user: &entry.user,
+                password: &entry.password,
+                realm: entry.realm.as_deref(),
+                interval: entry.interval_secs,
+                transport: &entry.transport,
+            })
+            .collect(),
+    });
     let document = Document {
         listen: Listen {
             udp: vec![&telephony.sip_listen],
@@ -287,6 +352,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             },
         },
         registrar: Registrar { backend: "memory" },
+        registrant,
         control: Control {
             listen: &telephony.control_listen,
             apps: vec![ControlApp {
@@ -356,12 +422,69 @@ mod tests {
             engine_secret: "a1b2c3d4e5f6".to_owned(),
             hep_endpoint: "127.0.0.1:9060".to_owned(),
             metrics_listen: "0.0.0.0:8888".to_owned(),
+            registrants: Vec::new(),
         }
     }
 
     fn rendered() -> Value {
         let text = render(&telephony()).unwrap_or_else(|error| panic!("render: {error}"));
         serde_yaml_ng::from_str(&text).unwrap_or_else(|error| panic!("not YAML: {error}\n{text}"))
+    }
+
+    #[test]
+    fn no_trunks_render_no_registrant_block() {
+        let config = rendered();
+        assert!(
+            config.get("registrant").is_none(),
+            "an empty trunk list must not render a registrant block"
+        );
+    }
+
+    #[test]
+    fn a_registering_trunk_becomes_a_registrant_entry() {
+        let mut telephony = telephony();
+        telephony.registrants = vec![RegistrantEntry {
+            aor: "sip:6001@trunk.example.com".to_owned(),
+            registrar: "sip:trunk.example.com:5060".to_owned(),
+            user: "6001".to_owned(),
+            password: "s3cret".to_owned(),
+            realm: Some("trunk.example.com".to_owned()),
+            interval_secs: Some(300),
+            transport: "udp".to_owned(),
+        }];
+        let yaml = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value =
+            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+        let entry = &config["registrant"]["entries"][0];
+        assert_eq!(text(&entry["aor"]), "sip:6001@trunk.example.com");
+        assert_eq!(text(&entry["registrar"]), "sip:trunk.example.com:5060");
+        assert_eq!(text(&entry["user"]), "6001");
+        assert_eq!(text(&entry["password"]), "s3cret");
+        assert_eq!(text(&entry["realm"]), "trunk.example.com");
+        assert_eq!(entry["interval"].as_u64(), Some(300));
+        assert_eq!(text(&entry["transport"]), "udp");
+        // The contact is left out, so siphon-sip fills it with its advertised address.
+        assert!(entry.get("contact").is_none());
+    }
+
+    #[test]
+    fn a_trunk_value_siphon_sip_would_expand_is_refused() {
+        let mut telephony = telephony();
+        telephony.registrants = vec![RegistrantEntry {
+            aor: "sip:6001@trunk.example.com".to_owned(),
+            registrar: "sip:trunk.example.com:5060".to_owned(),
+            user: "6001".to_owned(),
+            password: "pa${SECRET}word".to_owned(),
+            realm: None,
+            interval_secs: None,
+            transport: "udp".to_owned(),
+        }];
+        assert!(matches!(
+            render(&telephony),
+            Err(RenderError::Expansion {
+                field: "trunk password"
+            })
+        ));
     }
 
     fn text(value: &Value) -> &str {

@@ -33,12 +33,19 @@ services:
     command: ["init-telephony", "/secrets", "/siphon-sip"]
     environment:
       SIPHON_PBX_SIP_ADDRESS: ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
+      # So it can read the registering trunks and open their passwords for siphon-sip's registrant
+      # entries. Best-effort: a fresh database (no trunks table yet, before migrations) renders none.
+      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
+      SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+      SIPHON_PBX_MASTER_KEY_FILE: /secrets/master_key
     volumes:
       - secrets:/secrets:ro
       - siphon-sip-config:/siphon-sip
     depends_on:
       init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
     restart: "no"
 
   # Holds the network namespace the three share, and publishes their ports. A container that joins

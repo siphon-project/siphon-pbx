@@ -18,7 +18,7 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use siphon_pbx_core::config::DEFAULT_CONTROL_APP;
-use siphon_pbx_core::siphon_sip::{Telephony, render};
+use siphon_pbx_core::siphon_sip::{RegistrantEntry, Telephony, render};
 
 /// siphon-sip takes SIP on every interface of the shared namespace.
 const SIP_LISTEN: &str = "0.0.0.0:5060";
@@ -55,6 +55,7 @@ pub fn init(
     secrets: &Path,
     config_directory: &Path,
     advertised_address: &str,
+    registrants: Vec<RegistrantEntry>,
 ) -> Result<Written, String> {
     let advertised_address = advertised_address.trim();
     if advertised_address.is_empty()
@@ -87,6 +88,7 @@ pub fn init(
         engine_secret: secret(secrets, "media_engine_secret")?,
         hep_endpoint: HEP_ENDPOINT.to_owned(),
         metrics_listen: METRICS_LISTEN.to_owned(),
+        registrants,
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
 
@@ -193,7 +195,7 @@ mod tests {
     fn siphon_sip_is_configured_for_the_shared_namespace_with_the_stacks_secrets() {
         let scratch = Scratch::new("configured").with_secrets();
         assert_eq!(
-            init(&scratch.secrets(), &scratch.config(), " 192.0.2.10 "),
+            init(&scratch.secrets(), &scratch.config(), " 192.0.2.10 ", Vec::new()),
             Ok(Written::Created)
         );
         let expected = render(&Telephony {
@@ -210,6 +212,7 @@ mod tests {
             engine_secret: "a1b2c3d4e5f6".to_owned(),
             hep_endpoint: "127.0.0.1:9060".to_owned(),
             metrics_listen: "0.0.0.0:8888".to_owned(),
+            registrants: Vec::new(),
         })
         .expect("render");
         assert_eq!(scratch.written(), expected);
@@ -220,7 +223,7 @@ mod tests {
     fn only_its_owner_can_read_the_file() {
         use std::os::unix::fs::PermissionsExt;
         let scratch = Scratch::new("private").with_secrets();
-        init(&scratch.secrets(), &scratch.config(), "192.0.2.10").expect("init");
+        init(&scratch.secrets(), &scratch.config(), "192.0.2.10", Vec::new()).expect("init");
         let mode = std::fs::metadata(scratch.config().join(CONFIG_FILE))
             .expect("metadata")
             .permissions()
@@ -232,15 +235,15 @@ mod tests {
     fn the_file_is_left_alone_until_what_it_says_changes() {
         let scratch = Scratch::new("unchanged").with_secrets();
         assert_eq!(
-            init(&scratch.secrets(), &scratch.config(), "192.0.2.10"),
+            init(&scratch.secrets(), &scratch.config(), "192.0.2.10", Vec::new()),
             Ok(Written::Created)
         );
         assert_eq!(
-            init(&scratch.secrets(), &scratch.config(), "192.0.2.10"),
+            init(&scratch.secrets(), &scratch.config(), "192.0.2.10", Vec::new()),
             Ok(Written::Unchanged)
         );
         assert_eq!(
-            init(&scratch.secrets(), &scratch.config(), "198.51.100.7"),
+            init(&scratch.secrets(), &scratch.config(), "198.51.100.7", Vec::new()),
             Ok(Written::Replaced)
         );
         assert!(scratch.written().contains("198.51.100.7"));
@@ -257,7 +260,7 @@ mod tests {
     fn a_missing_secret_stops_it_and_names_the_file() {
         let scratch = Scratch::new("missing");
         let error =
-            init(&scratch.secrets(), &scratch.config(), "192.0.2.10").expect_err("no secrets yet");
+            init(&scratch.secrets(), &scratch.config(), "192.0.2.10", Vec::new()).expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
         assert!(!scratch.config().join(CONFIG_FILE).exists());
     }
@@ -267,7 +270,7 @@ mod tests {
         let scratch = Scratch::new("address").with_secrets();
         for address in ["", "   ", "192.0.2.10 198.51.100.7", "${HOSTNAME}"] {
             assert!(
-                init(&scratch.secrets(), &scratch.config(), address).is_err(),
+                init(&scratch.secrets(), &scratch.config(), address, Vec::new()).is_err(),
                 "{address:?}"
             );
         }

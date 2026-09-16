@@ -40,7 +40,8 @@ use siphon_pbx_core::config::{Config, environment};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
-use siphon_pbx_core::{hostnames, instances, operators, password, sip_credentials};
+use siphon_pbx_core::siphon_sip::RegistrantEntry;
+use siphon_pbx_core::{hostnames, instances, operators, password, sip_credentials, trunks};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
@@ -186,7 +187,20 @@ fn main() -> ExitCode {
         },
         Command::InitTelephony { secrets, config } => {
             let address = std::env::var("SIPHON_PBX_SIP_ADDRESS").unwrap_or_default();
-            match telephony::init(&secrets, &config, &address) {
+            // Reading the registering trunks is best-effort: it must never stop the base configuration
+            // from rendering. On a fresh database the trunks table does not exist yet (this runs before
+            // migrations), and the database may be unreachable; either way, render no trunks.
+            let registrants = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(registrants_from_database()),
+                Err(error) => {
+                    eprintln!("cannot start a runtime to read trunks; rendering none: {error}");
+                    Vec::new()
+                }
+            };
+            match telephony::init(&secrets, &config, &address, registrants) {
                 Ok(written) => {
                     let path = config.join(telephony::CONFIG_FILE);
                     match written {
@@ -524,6 +538,68 @@ async fn shutdown_signal() {
         () = terminate => {}
     }
     tracing::info!("shutting down");
+}
+
+/// The registering trunks, opened under the master key, for siphon-sip's `registrant.entries`. Reads
+/// the database with the server's own configuration (the environment) and its master key. Best-effort:
+/// any problem — no master key, an unreachable database, a trunks table that does not exist yet — is a
+/// warning and no trunks, never a failure to render the base configuration siphon-sip needs to start.
+async fn registrants_from_database() -> Vec<RegistrantEntry> {
+    let config = match Config::load(
+        std::env::var_os("SIPHON_PBX_CONFIG")
+            .map(PathBuf::from)
+            .as_deref(),
+        |name| std::env::var(name).ok(),
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("cannot load the configuration to read trunks; rendering none: {error}");
+            return Vec::new();
+        }
+    };
+    let master_key = match config.master_key() {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            eprintln!("no master key is configured, so trunks cannot be opened; rendering none");
+            return Vec::new();
+        }
+        Err(error) => {
+            eprintln!("cannot load the master key to open trunks; rendering none: {error}");
+            return Vec::new();
+        }
+    };
+    let database = match Database::new(&config.database) {
+        Ok(database) => database,
+        Err(error) => {
+            eprintln!("cannot reach the database to read trunks; rendering none: {error}");
+            return Vec::new();
+        }
+    };
+    if database.wait_until_reachable(5).await.is_err() {
+        eprintln!("the database was not reachable to read trunks; rendering none");
+        return Vec::new();
+    }
+    match trunks::registering(&database, &master_key).await {
+        Ok(trunks) => trunks.iter().map(registrant_entry).collect(),
+        Err(error) => {
+            eprintln!("cannot read the registering trunks (rendering none): {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// One registering trunk as a `registrant.entries` entry: the SIP URIs are formed here; the contact is
+/// left to siphon-sip, which fills it with its advertised address.
+fn registrant_entry(trunk: &trunks::RegisteringTrunk) -> RegistrantEntry {
+    RegistrantEntry {
+        aor: format!("sip:{}@{}", trunk.username, trunk.host),
+        registrar: format!("sip:{}:{}", trunk.host, trunk.port),
+        user: trunk.username.clone(),
+        password: trunk.password.clone(),
+        realm: trunk.realm.clone(),
+        interval_secs: Some(trunk.interval_secs),
+        transport: trunk.transport.as_str().to_owned(),
+    }
 }
 
 #[cfg(test)]

@@ -32,6 +32,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   password or a misconfigured authentication name, such as an empty one); and every registration change
   (registered / refreshed / deregistered / expired). So a phone that fails to register is visible in the
   logs, per organisation, while siphon-pbx cannot yet see registrations over the control plane.
+- Trunks that register are configured into siphon-sip. When siphon-pbx writes siphon-sip's configuration
+  it renders each registering trunk as a `registrant.entries` entry, opening the trunk's sealed password
+  under the master key, so siphon-sip registers to the trunk and the inbound calls it delivers reach the
+  dialled number's flow. A trunk added or changed takes effect when siphon-sip next restarts. Reading the
+  trunks is best-effort: a database that is unreachable, or has no trunks table yet, renders no trunk
+  rather than stopping the rest of the configuration.
 - Call-flow model, validator, sans-IO executor, queue engine and deterministic simulator
   (`siphon-pbx-flow`).
 - The server: Postgres storage with embedded migrations, first-run setup behind a one-time code,

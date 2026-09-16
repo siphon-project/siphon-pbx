@@ -69,7 +69,7 @@ macro_rules! word_setting {
         }
 
         impl $name {
-            fn as_str(self) -> &'static str {
+            pub fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$variant => $word,)+
                 }
@@ -712,6 +712,74 @@ pub async fn get(database: &Database, tenant: &TenantId, id: &TrunkId) -> Result
     check_id(id)?;
     let connection = database.get().await?;
     fetch(&*connection, tenant, id).await
+}
+
+/// A registering trunk, with its password opened under the master key. Raw fields — forming the SIP
+/// URIs (aor, registrar, contact) is the SIP side's job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegisteringTrunk {
+    pub id: TrunkId,
+    pub tenant: TenantId,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub transport: Transport,
+    pub username: String,
+    pub password: String,
+    pub realm: Option<String>,
+    pub interval_secs: u32,
+    pub contact_user: String,
+}
+
+/// Every organisation's trunks that register, with their passwords opened under the master key. For the
+/// internal endpoint the SIP-side registration bridge pulls to `registration.add` each one, until
+/// siphon-sip reads them from a database backend itself (upstream P6). Never exposed to a tenant.
+pub async fn registering(database: &Database, key: &MasterKey) -> Result<Vec<RegisteringTrunk>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT id::text, tenant_id::text, name, host, port, transport, username, realm,
+                    registration_interval, contact_user, password
+             FROM trunks
+             WHERE registers = true AND authentication = 'digest'
+                   AND username IS NOT NULL AND password IS NOT NULL
+             ORDER BY tenant_id, name",
+            &[],
+        )
+        .await?;
+    rows.iter().map(|row| opened(row, key)).collect()
+}
+
+fn opened(row: &Row, key: &MasterKey) -> Result<RegisteringTrunk> {
+    let corrupt = |reason: String| Error::Corrupt {
+        what: "trunk",
+        reason,
+    };
+    let id = TrunkId::new(row.get::<_, String>(0));
+    let sealed: Vec<u8> = row.get(10);
+    let password = seal::open(
+        key,
+        &Context::new(SEALED_TABLE, SEALED_COLUMN, id.as_str()),
+        &sealed,
+    )
+    .map_err(|error| corrupt(format!("its password will not open: {error}")))?;
+    let password =
+        String::from_utf8(password).map_err(|_| corrupt("its password is not text".to_owned()))?;
+    Ok(RegisteringTrunk {
+        tenant: TenantId::new(row.get::<_, String>(1)),
+        name: row.get(2),
+        host: row.get(3),
+        port: u16::try_from(row.get::<_, i32>(4))
+            .map_err(|_| corrupt("the port is out of range".to_owned()))?,
+        transport: Transport::from_stored(row.get(5))?,
+        username: row.get(6),
+        realm: row.get(7),
+        interval_secs: u32::try_from(row.get::<_, i32>(8))
+            .map_err(|_| corrupt("the registration interval is out of range".to_owned()))?,
+        contact_user: row.get(9),
+        password,
+        id,
+    })
 }
 
 /// Create a trunk. A digest trunk needs a password and the master key to seal it under.
