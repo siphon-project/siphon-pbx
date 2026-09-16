@@ -1,18 +1,27 @@
 //! What each flow command becomes on the control plane of the connected siphon-sip.
 //!
-//! siphon-sip 1.8.7 hands a call over held unanswered, and offers no way to anchor its media on the
-//! engine except into a WebSocket bridge, no verb to ring a phone while the caller stays unanswered,
-//! and no recording verb. So a flow can route (schedules, overrides, variables) and end a call, and
-//! every step that needs audio or a ringing phone is refused here with the reason. The caller never
-//! gets a 200 with nothing behind it: an unsupported step ends the call as a flow error.
+//! siphon-sip 1.9.0 anchors a handed-over call's media on the engine, so a flow can answer, play
+//! prompts and collect keypresses. It still has no verb to ring a phone while the caller stays
+//! unanswered, and no recording verb, so those steps are refused here with the reason and the call
+//! ends as a flow error rather than getting a 200 with nothing behind it.
 
 use siphon_pbx_flow::executor::{Command, HangupCause, TimerId};
+use siphon_pbx_flow::ids::PromptId;
 
 /// What the adapter does for one command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// End the unanswered call with this final response.
-    Reject { code: u16, phrase: &'static str },
+    /// Answer the caller with media anchored at the engine.
+    Answer,
+    /// Play a prompt to the answered caller.
+    Play { prompt: PromptId },
+    /// Stop whatever is playing.
+    Stop,
+    /// End the call: hang up if it was answered, else reject with this final response.
+    End {
+        unanswered_code: u16,
+        unanswered_phrase: &'static str,
+    },
     /// Start a local timer; the executor hears about it when it fires.
     StartTimer { timer: TimerId, after_ms: u64 },
     /// Forget a local timer.
@@ -23,49 +32,49 @@ pub enum Action {
     Unsupported { reason: &'static str },
 }
 
-const NO_ANCHORED_MEDIA: &str = "the connected siphon-sip cannot answer a handed-over call with media on the engine except into a WebSocket bridge";
 const NO_RINGING: &str =
     "the connected siphon-sip has no verb to ring a phone while the caller stays unanswered";
-const NO_RECORDING: &str = "the connected siphon-sip has no verb to record a call";
-const NO_QUEUE: &str = "a queue answers the caller and rings agents, and the connected siphon-sip can do neither for a handed-over call";
+const NO_RECORDING: &str =
+    "the connected siphon-sip has no verb to record a call, so voicemail is not available";
+const NO_QUEUE: &str = "a queue rings agents to connect the caller, which needs the ring verb the connected siphon-sip does not offer for a handed-over call";
 
 /// What `command` becomes on the connected siphon-sip.
 pub fn translate(command: &Command) -> Action {
     match command {
-        // A handed-over call is never answered on this siphon-sip (see `NO_ANCHORED_MEDIA`), so
-        // ending it is always a final response, never a BYE. 480 rather than a 6xx: a 6xx is
-        // global and would stop an upstream trunk trying elsewhere (RFC 3261 §21.6).
+        Command::Answer => Action::Answer,
+        Command::Play { prompt } => Action::Play {
+            prompt: prompt.clone(),
+        },
+        Command::StopPlayback => Action::Stop,
+        // Ending a call is a BYE once it is answered and a final response before that; the adapter,
+        // which knows whether the call was answered, decides. 480 rather than a 6xx before answer: a
+        // 6xx is global and would stop an upstream trunk trying elsewhere (RFC 3261 §21.6).
         Command::Hangup {
             cause: HangupCause::Normal,
-        } => Action::Reject {
-            code: 480,
-            phrase: "Temporarily Unavailable",
+        } => Action::End {
+            unanswered_code: 480,
+            unanswered_phrase: "Temporarily Unavailable",
         },
         // 500 rather than 503: siphon-sip already answers 503 when no controller is connected, so
         // the two stay distinguishable in a trace or a CDR.
         Command::Hangup {
             cause: HangupCause::FlowError,
-        } => Action::Reject {
-            code: 500,
-            phrase: "Server Internal Error",
+        } => Action::End {
+            unanswered_code: 500,
+            unanswered_phrase: "Server Internal Error",
         },
         Command::StartTimer { timer, after_ms } => Action::StartTimer {
             timer: *timer,
             after_ms: *after_ms,
         },
         Command::CancelTimer { timer } => Action::CancelTimer { timer: *timer },
-        Command::Answer | Command::Play { .. } | Command::PlayTone { .. } => Action::Unsupported {
-            reason: NO_ANCHORED_MEDIA,
-        },
-        Command::Ring { .. } => Action::Unsupported { reason: NO_RINGING },
-        Command::Record { .. } => Action::Unsupported {
+        // The beep only precedes a voicemail recording, which the connected siphon-sip cannot take.
+        Command::PlayTone { .. } | Command::Record { .. } => Action::Unsupported {
             reason: NO_RECORDING,
         },
+        Command::Ring { .. } => Action::Unsupported { reason: NO_RINGING },
         Command::JoinQueue { .. } => Action::Unsupported { reason: NO_QUEUE },
-        Command::StopPlayback
-        | Command::CancelRing
-        | Command::StopRecording
-        | Command::LeaveQueue => Action::Nothing,
+        Command::CancelRing | Command::StopRecording | Command::LeaveQueue => Action::Nothing,
     }
 }
 
@@ -76,27 +85,41 @@ mod tests {
     use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, QueueId};
 
     #[test]
-    fn a_flow_that_hangs_up_before_answering_ends_the_call_with_480() {
+    fn answering_playing_and_stopping_are_carried_out() {
+        assert_eq!(translate(&Command::Answer), Action::Answer);
+        assert_eq!(
+            translate(&Command::Play {
+                prompt: PromptId::from("welcome")
+            }),
+            Action::Play {
+                prompt: PromptId::from("welcome")
+            }
+        );
+        assert_eq!(translate(&Command::StopPlayback), Action::Stop);
+    }
+
+    #[test]
+    fn a_flow_that_hangs_up_ends_the_call_with_480_before_answer() {
         assert_eq!(
             translate(&Command::Hangup {
                 cause: HangupCause::Normal
             }),
-            Action::Reject {
-                code: 480,
-                phrase: "Temporarily Unavailable"
+            Action::End {
+                unanswered_code: 480,
+                unanswered_phrase: "Temporarily Unavailable"
             }
         );
     }
 
     #[test]
-    fn a_flow_error_ends_the_call_with_500() {
+    fn a_flow_error_ends_the_call_with_500_before_answer() {
         assert_eq!(
             translate(&Command::Hangup {
                 cause: HangupCause::FlowError
             }),
-            Action::Reject {
-                code: 500,
-                phrase: "Server Internal Error"
+            Action::End {
+                unanswered_code: 500,
+                unanswered_phrase: "Server Internal Error"
             }
         );
     }
@@ -120,16 +143,9 @@ mod tests {
     }
 
     #[test]
-    fn every_step_that_needs_media_a_ringing_phone_or_a_recording_is_refused_with_its_reason() {
+    fn a_ringing_phone_a_recording_or_a_queue_is_refused_with_its_reason() {
         let cases = [
-            (Command::Answer, "media"),
-            (
-                Command::Play {
-                    prompt: PromptId::from("welcome"),
-                },
-                "media",
-            ),
-            (Command::PlayTone { tone: Tone::Beep }, "media"),
+            (Command::PlayTone { tone: Tone::Beep }, "voicemail"),
             (
                 Command::Ring {
                     targets: vec![ExtensionId::from("201")],
@@ -163,7 +179,6 @@ mod tests {
     #[test]
     fn undoing_a_step_that_never_started_does_nothing() {
         for command in [
-            Command::StopPlayback,
             Command::CancelRing,
             Command::StopRecording,
             Command::LeaveQueue,

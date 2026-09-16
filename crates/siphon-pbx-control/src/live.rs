@@ -1,7 +1,10 @@
 //! The one place that talks to the control-plane client: a handed-over call's verbs and events.
 
+use std::sync::Arc;
+
 use siphon_control_client::proto::sip::SipEvent;
-use siphon_control_client::{Call, ControlError, ControlErrorCode};
+use siphon_control_client::{Call, ControlError, ControlErrorCode, PlayOptions, PlaySource};
+use siphon_pbx_core::siphon_sip::ANCHOR_PROFILE;
 use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
@@ -19,6 +22,32 @@ impl LiveCall {
 }
 
 impl CallControl for LiveCall {
+    fn answer_anchored(&self) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .answer_anchored(Some(ANCHOR_PROFILE), None)
+                .await
+                .map_err(verb_error)
+        })
+    }
+
+    fn play(&self, audio: Arc<[u8]>) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .play(PlaySource::Blob(audio.to_vec()), PlayOptions::default())
+                .await
+                .map_err(verb_error)
+        })
+    }
+
+    fn stop(&self) -> VerbFuture<'_> {
+        Box::pin(async move { self.call.stop().await.map_err(verb_error) })
+    }
+
+    fn hangup(&self) -> VerbFuture<'_> {
+        Box::pin(async move { self.call.hangup().await.map_err(verb_error) })
+    }
+
     fn reject(&self, code: u16, phrase: &'static str) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
@@ -44,27 +73,57 @@ fn verb_error(error: ControlError) -> VerbError {
     }
 }
 
-/// Forward a call's events to its actor until the call ends. Only the end matters to a call on the
-/// connected siphon-sip: without anchored media there are no digits or playback events to act on.
-/// When the stream closes without an end, dropping the sender tells the actor.
+/// Forward a call's events to its actor until the call ends: its keypresses, when a prompt finishes
+/// (or fails), and the end itself. When the stream closes without an end, dropping the sender tells
+/// the actor.
 pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
     while let Some(event) = call.next_event().await {
-        if event.kind == SipEvent::StasisEnd {
-            let reason = event
-                .payload
-                .get("reason")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            // The actor may already be done with the call; then nobody needs to hear this.
-            let _ = sender.send(CallInput::Ended { reason }).await;
+        let input = match &event.kind {
+            SipEvent::StasisEnd => {
+                let reason = event
+                    .payload
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                // The actor may already be done with the call; then nobody needs to hear this.
+                let _ = sender.send(CallInput::Ended { reason }).await;
+                return;
+            }
+            SipEvent::ChannelDtmfReceived => {
+                match event.dtmf().and_then(|dtmf| dtmf.digit.chars().next()) {
+                    Some(key) => Some(CallInput::Digit { key }),
+                    None => {
+                        tracing::debug!(channel = call.channel_id(), "a keypress carried no digit");
+                        None
+                    }
+                }
+            }
+            SipEvent::PlayFinished => match event.play_finished() {
+                // The prompt was heard in full: the flow can move on.
+                Some(finished) if finished.completed => Some(CallInput::PlaybackFinished),
+                // The engine could not play it: the flow must not wait for a finish that never comes.
+                Some(finished) if finished.reason == "error" => Some(CallInput::PlaybackFailed {
+                    reason: finished.reason,
+                }),
+                // Stopped or superseded: the flow already moved on, so there is nothing to deliver.
+                _ => None,
+            },
+            other => {
+                tracing::debug!(
+                    channel = call.channel_id(),
+                    event = %other,
+                    "an event on a handed-over call needs no action"
+                );
+                None
+            }
+        };
+        if let Some(input) = input
+            && sender.send(input).await.is_err()
+        {
+            // The actor is done with the call; nothing more to forward.
             return;
         }
-        tracing::debug!(
-            channel = call.channel_id(),
-            event = %event.kind,
-            "an event on a handed-over call needs no action"
-        );
     }
 }
 

@@ -33,6 +33,7 @@ use siphon_pbx_api::{AppState, Metrics, SetupGate};
 use siphon_pbx_control::actor::Services;
 use siphon_pbx_control::clock::SystemClock;
 use siphon_pbx_control::history::DatabaseHistory;
+use siphon_pbx_control::prompts::DatabasePrompts;
 use siphon_pbx_control::resolve::DatabaseResolver;
 use siphon_pbx_control::supervisor::{self, Settings};
 use siphon_pbx_core::config::{Config, environment};
@@ -362,6 +363,7 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
             let services = Services {
                 resolver: Arc::new(DatabaseResolver::new(database.clone())),
                 history: Arc::new(DatabaseHistory::new(database.clone())),
+                prompts: Arc::new(DatabasePrompts::new(database.clone())),
                 clock: Arc::new(SystemClock),
             };
             Some(tokio::spawn(supervisor::supervise(

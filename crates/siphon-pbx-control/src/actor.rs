@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use siphon_pbx_core::TenantId;
 use siphon_pbx_core::calls::CallRecord;
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::executor::{CallExecutor, CallInfo, Command, Event, Outcome, TimerId};
@@ -20,6 +21,7 @@ use crate::control::{CallControl, VerbError};
 use crate::history::CallHistory;
 use crate::incoming::IncomingCall;
 use crate::mapping::{Action, translate};
+use crate::prompts::PromptSource;
 use crate::resolve::{FlowResolver, Resolution};
 
 /// How many inputs may wait for a call's actor before the sender has to wait too.
@@ -30,6 +32,12 @@ pub const MAILBOX_DEPTH: usize = 64;
 pub enum CallInput {
     /// siphon-sip ended the call (`StasisEnd`), for this reason.
     Ended { reason: String },
+    /// The caller pressed a key on the anchored leg.
+    Digit { key: char },
+    /// The prompt that was playing finished on its own.
+    PlaybackFinished,
+    /// The prompt that was playing failed at the engine; the flow cannot wait for it.
+    PlaybackFailed { reason: String },
 }
 
 /// A call siphon-sip handed over, read and ready for its actor.
@@ -44,6 +52,7 @@ pub struct Handover {
 pub struct Services {
     pub resolver: Arc<dyn FlowResolver>,
     pub history: Arc<dyn CallHistory>,
+    pub prompts: Arc<dyn PromptSource>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -193,11 +202,12 @@ pub async fn run(
         control,
         sip_call_id,
         timers: Timers::default(),
+        answered: false,
         final_code: None,
         unsupported: Vec::new(),
     };
     calling
-        .carry_out(&mut executor, first, services, &directory)
+        .carry_out(&mut executor, first, services, &directory, &tenant)
         .await;
     while !executor.is_finished() {
         let event = tokio::select! {
@@ -211,7 +221,7 @@ pub async fn run(
         };
         let commands = executor.handle(services.clock.now(), event, directory.as_ref());
         calling
-            .carry_out(&mut executor, commands, services, &directory)
+            .carry_out(&mut executor, commands, services, &directory, &tenant)
             .await;
     }
 
@@ -264,56 +274,199 @@ struct Calling<'a> {
     control: &'a dyn CallControl,
     sip_call_id: &'a str,
     timers: Timers,
+    /// Whether the caller has been answered: once it has, ending the call is a hang-up, not a reject.
+    answered: bool,
     final_code: Option<u16>,
     unsupported: Vec<&'static str>,
 }
 
+/// What to do with the rest of a command batch after carrying one out.
+enum Step {
+    /// Carry out the next command in the batch.
+    Next,
+    /// The executor answered a failure; carry out its commands in place of the rest of the batch.
+    Restart(Vec<Command>),
+    /// The call is gone on siphon-sip; stop, and let its end arrive through the mailbox.
+    Stop,
+}
+
 impl Calling<'_> {
-    /// Carry out a batch of commands in order. A command the connected siphon-sip cannot carry out is
-    /// reported to the executor, and its answer replaces the rest of the batch, which assumed the
-    /// step had happened.
+    /// Carry out a batch of commands in order. A command the connected siphon-sip cannot carry out,
+    /// or a verb it refuses, is reported to the executor, and its answer replaces the rest of the
+    /// batch, which assumed the step had happened. A caller already gone stops the batch.
     async fn carry_out(
         &mut self,
         executor: &mut CallExecutor,
         commands: Vec<Command>,
         services: &Services,
         directory: &StaticDirectory,
+        tenant: &TenantId,
     ) {
         let mut queue = commands;
         let mut index = 0;
         while index < queue.len() {
-            let (action, name) = {
-                let command = &queue[index];
-                (translate(command), command_name(command))
-            };
-            match action {
-                Action::Reject { code, phrase } => {
-                    self.final_code = Some(code);
-                    self.reject(code, phrase).await;
-                }
-                Action::StartTimer { timer, after_ms } => self.timers.start(timer, after_ms),
-                Action::CancelTimer { timer } => self.timers.cancel(timer),
-                Action::Nothing => {}
-                Action::Unsupported { reason } => {
-                    tracing::warn!(
-                        sip_call_id = self.sip_call_id,
-                        command = name,
-                        reason,
-                        "a flow step cannot be carried out on the connected siphon-sip"
-                    );
-                    self.unsupported.push(name);
-                    queue = executor.handle(
-                        services.clock.now(),
-                        Event::CommandFailed {
-                            reason: reason.to_owned(),
-                        },
-                        directory,
-                    );
+            let command = queue[index].clone();
+            match self
+                .perform(&command, executor, services, directory, tenant)
+                .await
+            {
+                Step::Next => index += 1,
+                Step::Restart(next) => {
+                    queue = next;
                     index = 0;
-                    continue;
+                }
+                Step::Stop => return,
+            }
+        }
+    }
+
+    /// Carry out one command, saying what becomes of the rest of the batch.
+    async fn perform(
+        &mut self,
+        command: &Command,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+        tenant: &TenantId,
+    ) -> Step {
+        match translate(command) {
+            Action::Answer => match self.control.answer_anchored().await {
+                Ok(()) => {
+                    self.answered = true;
+                    self.final_code = Some(200);
+                    Step::Next
+                }
+                Err(error) => self.verb_failed(command, error, executor, services, directory),
+            },
+            Action::Play { prompt } => {
+                let audio = match services.prompts.audio(tenant, &prompt).await {
+                    Ok(audio) => audio,
+                    Err(error) => {
+                        tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            %prompt,
+                            %error,
+                            "cannot load the prompt to play; the flow cannot continue"
+                        );
+                        return self.fail(
+                            "the prompt to play could not be loaded",
+                            executor,
+                            services,
+                            directory,
+                        );
+                    }
+                };
+                match self.control.play(audio).await {
+                    Ok(()) => Step::Next,
+                    Err(error) => self.verb_failed(command, error, executor, services, directory),
                 }
             }
-            index += 1;
+            Action::Stop => {
+                // Best effort: whether a prompt was still playing does not change the flow's path,
+                // and a caller who has gone ends the call on its own.
+                if let Err(error) = self.control.stop().await {
+                    tracing::debug!(
+                        sip_call_id = self.sip_call_id,
+                        %error,
+                        "stopping playback did not go through"
+                    );
+                }
+                Step::Next
+            }
+            Action::End {
+                unanswered_code,
+                unanswered_phrase,
+            } => {
+                if self.answered {
+                    self.hang_up().await;
+                } else {
+                    self.final_code = Some(unanswered_code);
+                    self.reject(unanswered_code, unanswered_phrase).await;
+                }
+                Step::Next
+            }
+            Action::StartTimer { timer, after_ms } => {
+                self.timers.start(timer, after_ms);
+                Step::Next
+            }
+            Action::CancelTimer { timer } => {
+                self.timers.cancel(timer);
+                Step::Next
+            }
+            Action::Nothing => Step::Next,
+            Action::Unsupported { reason } => {
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    command = command_name(command),
+                    reason,
+                    "a flow step cannot be carried out on the connected siphon-sip"
+                );
+                self.unsupported.push(command_name(command));
+                self.fail(reason, executor, services, directory)
+            }
+        }
+    }
+
+    /// What a failed control verb means for the batch: a call already gone stops it (the end arrives
+    /// on its own); any other refusal ends the flow as an error at this step.
+    fn verb_failed(
+        &self,
+        command: &Command,
+        error: VerbError,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+    ) -> Step {
+        match error {
+            VerbError::Gone => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    command = command_name(command),
+                    "the call was already gone; its end will arrive on its own"
+                );
+                Step::Stop
+            }
+            error => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    command = command_name(command),
+                    %error,
+                    "a control verb failed; the flow cannot continue"
+                );
+                self.fail("a control verb failed", executor, services, directory)
+            }
+        }
+    }
+
+    /// Tell the executor the current step could not be carried out; its answer replaces the batch.
+    fn fail(
+        &self,
+        reason: &str,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+    ) -> Step {
+        Step::Restart(executor.handle(
+            services.clock.now(),
+            Event::CommandFailed {
+                reason: reason.to_owned(),
+            },
+            directory,
+        ))
+    }
+
+    async fn hang_up(&self) {
+        match self.control.hangup().await {
+            Ok(()) => {}
+            Err(VerbError::Gone) => tracing::info!(
+                sip_call_id = self.sip_call_id,
+                "the answered call was already gone when the flow hung up"
+            ),
+            Err(error) => tracing::error!(
+                sip_call_id = self.sip_call_id,
+                %error,
+                "the answered call could not be hung up"
+            ),
         }
     }
 
@@ -347,6 +500,7 @@ async fn refuse(
         control,
         sip_call_id,
         timers: Timers::default(),
+        answered: false,
         final_code: Some(code),
         unsupported: Vec::new(),
     };
@@ -358,7 +512,7 @@ async fn refuse(
     }
 }
 
-/// What the executor hears when siphon-sip ends a call it is still driving.
+/// What the executor hears for something that happened to a call it is still driving.
 fn event_for(input: Option<CallInput>) -> Event {
     match input {
         Some(CallInput::Ended { reason }) if reason == "cancelled" || reason == "bye" => {
@@ -366,6 +520,11 @@ fn event_for(input: Option<CallInput>) -> Event {
         }
         Some(CallInput::Ended { reason }) => Event::CommandFailed {
             reason: format!("siphon-sip ended the call ({reason})"),
+        },
+        Some(CallInput::Digit { key }) => Event::Digit { key },
+        Some(CallInput::PlaybackFinished) => Event::PlaybackFinished,
+        Some(CallInput::PlaybackFailed { reason }) => Event::CommandFailed {
+            reason: format!("a prompt failed to play ({reason})"),
         },
         None => Event::CommandFailed {
             reason: "the control connection closed".to_owned(),
@@ -436,49 +595,188 @@ mod tests {
     use super::*;
     use std::sync::{Mutex, PoisonError};
 
-    use siphon_pbx_core::{FlowId, TenantId};
+    use siphon_pbx_core::FlowId;
     use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId, PromptId};
     use siphon_pbx_flow::model::{
-        Announcement, Block, Edge, Flow, Inbound, Node, Position, RingExtension, port,
+        Announcement, Block, Edge, Flow, Inbound, IvrMenu, IvrOption, Node, Position,
+        RingExtension, port,
     };
 
     use crate::control::VerbFuture;
     use crate::history::RecordFuture;
+    use crate::prompts::PromptSource;
     use crate::resolve::ResolveFuture;
 
     const NUMBER: &str = "+15550100";
     const TENANT: &str = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
     const FLOW: &str = "5d0c1b2a-3e4f-4a5b-8c6d-7e8f9a0b1c2d";
 
+    /// One verb the adapter asked the connected siphon-sip to carry out.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Verb {
+        Answer,
+        Play,
+        Stop,
+        Hangup,
+        Reject(u16, &'static str),
+    }
+
+    /// How a fake call behaves: which verbs it refuses, what the media backend does after a play, and
+    /// what is already waiting in the mailbox when the call starts. Every field defaults to "nothing
+    /// special": all verbs succeed and each play simply finishes.
+    #[derive(Default)]
+    struct Plan {
+        answer: Option<VerbError>,
+        play: Option<VerbError>,
+        reject: Option<VerbError>,
+        hangup: Option<VerbError>,
+        /// The events the media backend delivers after each successful play, in order; an empty list
+        /// for a play means it just finishes.
+        after_play: Vec<Vec<CallInput>>,
+        /// Events already in the mailbox before the call runs (a caller who has already gone).
+        preload: Vec<CallInput>,
+    }
+
     struct FakeControl {
-        rejects: Mutex<Vec<(u16, &'static str)>>,
+        log: Mutex<Vec<Verb>>,
+        events: mpsc::Sender<CallInput>,
+        after_play: Mutex<std::collections::VecDeque<Vec<CallInput>>>,
         answer: Result<(), VerbError>,
+        play: Result<(), VerbError>,
+        stop: Result<(), VerbError>,
+        hangup: Result<(), VerbError>,
+        reject: Result<(), VerbError>,
     }
 
     impl FakeControl {
-        fn answering(answer: Result<(), VerbError>) -> Self {
+        fn new(events: mpsc::Sender<CallInput>, plan: &Plan) -> Self {
             Self {
-                rejects: Mutex::new(Vec::new()),
-                answer,
+                log: Mutex::new(Vec::new()),
+                events,
+                after_play: Mutex::new(plan.after_play.clone().into()),
+                answer: plan.answer.clone().map_or(Ok(()), Err),
+                play: plan.play.clone().map_or(Ok(()), Err),
+                stop: Ok(()),
+                hangup: plan.hangup.clone().map_or(Ok(()), Err),
+                reject: plan.reject.clone().map_or(Ok(()), Err),
             }
         }
 
+        fn record(&self, verb: Verb) {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(verb);
+        }
+
+        fn verbs(&self) -> Vec<Verb> {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
         fn rejects(&self) -> Vec<(u16, &'static str)> {
-            self.rejects
+            self.verbs()
+                .into_iter()
+                .filter_map(|verb| match verb {
+                    Verb::Reject(code, phrase) => Some((code, phrase)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Return a verb's result. A verb that finds the call gone means siphon-sip is about to send
+        /// the call's end, so deliver it, as the real events would.
+        fn settle(&self, result: Result<(), VerbError>) -> VerbFuture<'_> {
+            let events = self.events.clone();
+            Box::pin(async move {
+                if matches!(result, Err(VerbError::Gone)) {
+                    let _ = events
+                        .send(CallInput::Ended {
+                            reason: "bye".to_owned(),
+                        })
+                        .await;
+                }
+                result
+            })
+        }
+    }
+
+    impl CallControl for FakeControl {
+        fn answer_anchored(&self) -> VerbFuture<'_> {
+            self.record(Verb::Answer);
+            self.settle(self.answer.clone())
+        }
+
+        fn play(&self, _audio: Arc<[u8]>) -> VerbFuture<'_> {
+            self.record(Verb::Play);
+            let result = self.play.clone();
+            // A play that succeeds is followed by whatever the media backend delivers: a finish, and
+            // any keypress the caller makes; a play that finds the call gone by its end.
+            let follow = if result.is_ok() {
+                self.after_play
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front()
+                    .unwrap_or_else(|| vec![CallInput::PlaybackFinished])
+            } else if matches!(result, Err(VerbError::Gone)) {
+                vec![CallInput::Ended {
+                    reason: "bye".to_owned(),
+                }]
+            } else {
+                Vec::new()
+            };
+            let events = self.events.clone();
+            Box::pin(async move {
+                for event in follow {
+                    let _ = events.send(event).await;
+                }
+                result
+            })
+        }
+
+        fn stop(&self) -> VerbFuture<'_> {
+            self.record(Verb::Stop);
+            self.settle(self.stop.clone())
+        }
+
+        fn hangup(&self) -> VerbFuture<'_> {
+            self.record(Verb::Hangup);
+            self.settle(self.hangup.clone())
+        }
+
+        fn reject(&self, code: u16, phrase: &'static str) -> VerbFuture<'_> {
+            self.record(Verb::Reject(code, phrase));
+            self.settle(self.reject.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakePrompts {
+        requested: Mutex<Vec<PromptId>>,
+    }
+
+    impl FakePrompts {
+        fn requested(&self) -> Vec<PromptId> {
+            self.requested
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
         }
     }
 
-    impl CallControl for FakeControl {
-        fn reject(&self, code: u16, phrase: &'static str) -> VerbFuture<'_> {
-            self.rejects
+    impl PromptSource for FakePrompts {
+        fn audio<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            prompt: &'a PromptId,
+        ) -> crate::prompts::AudioFuture<'a> {
+            self.requested
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push((code, phrase));
-            let answer = self.answer.clone();
-            Box::pin(async move { answer })
+                .push(prompt.clone());
+            Box::pin(async { Ok(Arc::from(&b"RIFF....WAVEfake"[..])) })
         }
     }
 
@@ -588,6 +886,7 @@ mod tests {
         StaticDirectory::new()
             .with_extension("201", true)
             .with_prompt("welcome", 3_000)
+            .with_prompt("menu", 3_000)
     }
 
     fn node(id: &str, block: Block) -> Node {
@@ -668,6 +967,32 @@ mod tests {
         )
     }
 
+    fn menu_flow() -> Flow {
+        flow(
+            vec![
+                node(
+                    "menu",
+                    Block::IvrMenu(IvrMenu {
+                        prompt: PromptId::from("menu"),
+                        attempts: 3,
+                        response_timeout_ms: 5_000,
+                        digit_timeout_ms: 2_000,
+                        invalid_prompt: None,
+                        options: vec![IvrOption {
+                            port: PortId::from("one"),
+                            digits: "1".to_owned(),
+                        }],
+                    }),
+                ),
+                node("chosen", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "menu"),
+                edge("menu", "one", "chosen"),
+            ],
+        )
+    }
+
     fn handover(dialled_number: Option<&str>) -> Handover {
         Handover {
             sip_call_id: "e2e-1@example.invalid".to_owned(),
@@ -681,35 +1006,47 @@ mod tests {
 
     struct Finished {
         summary: CallSummary,
+        verbs: Vec<Verb>,
         rejects: Vec<(u16, &'static str)>,
+        prompts_played: Vec<PromptId>,
         records: Vec<CallRecord>,
         claims: Vec<(TenantId, String, jiff::Timestamp)>,
     }
 
-    async fn call(lookup: Lookup, handover: Handover, answer: Result<(), VerbError>) -> Finished {
-        call_with(lookup, handover, answer, FakeHistory::default()).await
+    async fn call(lookup: Lookup, handover: Handover) -> Finished {
+        run_call(lookup, handover, Plan::default(), FakeHistory::default()).await
     }
 
-    async fn call_with(
+    async fn run_call(
         lookup: Lookup,
         handover: Handover,
-        answer: Result<(), VerbError>,
+        plan: Plan,
         history: FakeHistory,
     ) -> Finished {
-        let control = FakeControl::answering(answer);
         let history = Arc::new(history);
+        let prompts = Arc::new(FakePrompts::default());
+        // Held open for the whole call: a closed mailbox means siphon-sip went away.
+        let (sender, mailbox) = mpsc::channel(MAILBOX_DEPTH);
+        for event in &plan.preload {
+            sender
+                .send(event.clone())
+                .await
+                .unwrap_or_else(|error| panic!("mailbox closed: {error}"));
+        }
+        let control = FakeControl::new(sender.clone(), &plan);
         let services = Services {
             resolver: Arc::new(FakeResolver(lookup)),
             history: Arc::clone(&history) as Arc<dyn CallHistory>,
+            prompts: Arc::clone(&prompts) as Arc<dyn PromptSource>,
             clock: Arc::new(FixedClock),
         };
-        // Held open for the whole call: a closed mailbox means siphon-sip went away.
-        let (sender, mailbox) = mpsc::channel(MAILBOX_DEPTH);
         let summary = run(handover, &control, mailbox, &services).await;
         drop(sender);
         Finished {
             summary,
+            verbs: control.verbs(),
             rejects: control.rejects(),
+            prompts_played: prompts.requested(),
             records: history.records(),
             claims: history.claims(),
         }
@@ -717,7 +1054,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_that_enters_a_flow_claims_its_capture_for_its_organisation() {
-        let finished = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER)), Ok(())).await;
+        let finished = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER))).await;
         assert_eq!(
             finished.claims,
             vec![(
@@ -730,16 +1067,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_number_no_flow_owns_claims_no_capture() {
-        let finished = call(Lookup::Unknown, handover(Some(NUMBER)), Ok(())).await;
+        let finished = call(Lookup::Unknown, handover(Some(NUMBER))).await;
         assert!(finished.claims.is_empty());
     }
 
     #[tokio::test]
     async fn a_claim_that_fails_leaves_the_call_answered_and_recorded_as_before() {
-        let finished = call_with(
+        let finished = run_call(
             Lookup::Live(hang_up_flow()),
             handover(Some(NUMBER)),
-            Ok(()),
+            Plan::default(),
             FakeHistory::failing_claims(),
         )
         .await;
@@ -761,7 +1098,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_number_is_rejected_404_and_not_recorded() {
-        let finished = call(Lookup::Unknown, handover(Some(NUMBER)), Ok(())).await;
+        let finished = call(Lookup::Unknown, handover(Some(NUMBER))).await;
         assert_eq!(finished.rejects, vec![(404, "Not Found")]);
         assert_eq!(finished.summary.ending, Ending::UnknownNumber);
         assert_eq!(finished.summary.final_code, Some(404));
@@ -770,7 +1107,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_that_dials_no_number_is_rejected_404() {
-        let finished = call(Lookup::Live(hang_up_flow()), handover(None), Ok(())).await;
+        let finished = call(Lookup::Live(hang_up_flow()), handover(None)).await;
         assert_eq!(finished.rejects, vec![(404, "Not Found")]);
         assert_eq!(finished.summary.ending, Ending::UnknownNumber);
         assert!(finished.records.is_empty());
@@ -778,7 +1115,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_flow_that_hangs_up_is_rejected_480_and_recorded_with_its_path() {
-        let finished = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER)), Ok(())).await;
+        let finished = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER))).await;
         assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);
         assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
         assert!(finished.summary.unsupported.is_empty());
@@ -802,15 +1139,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_announcement_is_refused_and_the_call_ends_500_as_a_flow_error_at_that_block() {
-        let finished = call(
-            Lookup::Live(announcement_flow()),
+    async fn an_announcement_answers_plays_the_prompt_then_hangs_up() {
+        let finished = call(Lookup::Live(announcement_flow()), handover(Some(NUMBER))).await;
+        // Answered, its one prompt played, then hung up: a BYE, not a reject.
+        assert_eq!(finished.verbs, vec![Verb::Answer, Verb::Play, Verb::Hangup]);
+        assert_eq!(finished.prompts_played, vec![PromptId::from("welcome")]);
+        assert!(finished.rejects.is_empty());
+        assert!(finished.summary.unsupported.is_empty());
+        assert_eq!(finished.summary.final_code, Some(200));
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(record.final_code, Some(200));
+        assert_eq!(
+            record.outcome,
+            Outcome::HungUp {
+                node: NodeId::from("bye")
+            }
+        );
+        assert_eq!(visited(record), vec!["inbound", "welcome", "bye"]);
+    }
+
+    #[tokio::test]
+    async fn a_menu_answers_plays_its_prompt_and_routes_on_a_keypress() {
+        // After the menu prompt finishes, the caller presses 1.
+        let plan = Plan {
+            after_play: vec![vec![
+                CallInput::PlaybackFinished,
+                CallInput::Digit { key: '1' },
+            ]],
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::Live(menu_flow()),
             handover(Some(NUMBER)),
-            Ok(()),
+            plan,
+            FakeHistory::default(),
         )
         .await;
+        assert_eq!(finished.prompts_played, vec![PromptId::from("menu")]);
+        assert_eq!(finished.verbs.first(), Some(&Verb::Answer));
+        assert!(finished.verbs.contains(&Verb::Play));
+        // Routing to a hang-up on the answered call ends it with a BYE.
+        assert!(
+            finished.verbs.contains(&Verb::Hangup),
+            "{:?}",
+            finished.verbs
+        );
+        assert!(finished.rejects.is_empty());
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(record.final_code, Some(200));
+        assert_eq!(
+            record.outcome,
+            Outcome::HungUp {
+                node: NodeId::from("chosen")
+            }
+        );
+        assert_eq!(visited(record), vec!["inbound", "menu", "chosen"]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_the_engine_refuses_ends_the_call_as_a_flow_error() {
+        let plan = Plan {
+            answer: Some(VerbError::Refused {
+                code: "Unavailable".to_owned(),
+                message: "no media backend".to_owned(),
+            }),
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::Live(announcement_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        // The answer failed, so the call was never answered: the flow error is a 500 reject, not a BYE.
         assert_eq!(finished.rejects, vec![(500, "Server Internal Error")]);
-        assert_eq!(finished.summary.unsupported, vec!["answer"]);
+        assert!(!finished.verbs.contains(&Verb::Hangup));
+        assert!(finished.prompts_played.is_empty());
         assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::FlowError));
         let [record] = finished.records.as_slice() else {
             panic!("expected one record, got {:?}", finished.records);
@@ -819,8 +1229,7 @@ mod tests {
         assert!(
             matches!(
                 &record.outcome,
-                Outcome::FlowError { node: Some(node), message }
-                    if *node == NodeId::from("welcome") && message.contains("WebSocket")
+                Outcome::FlowError { node: Some(node), .. } if *node == NodeId::from("welcome")
             ),
             "{:?}",
             record.outcome
@@ -828,8 +1237,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_caller_who_hangs_up_during_a_prompt_is_recorded_as_having_hung_up() {
+        // Answered, then the play finds the call gone; siphon-sip's end for it follows.
+        let plan = Plan {
+            play: Some(VerbError::Gone),
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::Live(announcement_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.verbs, vec![Verb::Answer, Verb::Play]);
+        assert!(finished.rejects.is_empty());
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::CallerHungUp)
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(record.final_code, Some(200));
+        assert!(
+            matches!(record.outcome, Outcome::CallerHungUp { .. }),
+            "{:?}",
+            record.outcome
+        );
+    }
+
+    #[tokio::test]
     async fn a_ring_is_refused_with_500_and_leaves_no_timer_running() {
-        let finished = call(Lookup::Live(ring_flow()), handover(Some(NUMBER)), Ok(())).await;
+        let finished = call(Lookup::Live(ring_flow()), handover(Some(NUMBER))).await;
         assert_eq!(finished.rejects, vec![(500, "Server Internal Error")]);
         assert_eq!(finished.summary.unsupported, vec!["ring"]);
         let [record] = finished.records.as_slice() else {
@@ -848,7 +1288,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_lookup_is_rejected_500_and_not_recorded() {
-        let finished = call(Lookup::Fails, handover(Some(NUMBER)), Ok(())).await;
+        let finished = call(Lookup::Fails, handover(Some(NUMBER))).await;
         assert_eq!(finished.rejects, vec![(500, "Server Internal Error")]);
         assert_eq!(finished.summary.ending, Ending::LookupFailed);
         assert!(finished.records.is_empty());
@@ -856,33 +1296,36 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_ended_during_the_lookup_is_sent_nothing() {
-        let control = FakeControl::answering(Ok(()));
-        let history = Arc::new(FakeHistory::default());
-        let services = Services {
-            resolver: Arc::new(FakeResolver(Lookup::NeverAnswers)),
-            history: Arc::clone(&history) as Arc<dyn CallHistory>,
-            clock: Arc::new(FixedClock),
-        };
-        let (sender, mailbox) = mpsc::channel(MAILBOX_DEPTH);
-        sender
-            .send(CallInput::Ended {
+        let plan = Plan {
+            preload: vec![CallInput::Ended {
                 reason: "cancelled".to_owned(),
-            })
-            .await
-            .unwrap_or_else(|error| panic!("mailbox closed: {error}"));
-        let summary = run(handover(Some(NUMBER)), &control, mailbox, &services).await;
-        assert_eq!(summary.ending, Ending::EndedBeforeFlow);
-        assert_eq!(summary.final_code, None);
-        assert!(control.rejects().is_empty());
-        assert!(history.records().is_empty());
+            }],
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::NeverAnswers,
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::EndedBeforeFlow);
+        assert_eq!(finished.summary.final_code, None);
+        assert!(finished.verbs.is_empty());
+        assert!(finished.records.is_empty());
     }
 
     #[tokio::test]
     async fn a_call_already_gone_when_its_final_response_is_due_is_still_recorded() {
-        let finished = call(
+        let plan = Plan {
+            reject: Some(VerbError::Gone),
+            ..Plan::default()
+        };
+        let finished = run_call(
             Lookup::Live(hang_up_flow()),
             handover(Some(NUMBER)),
-            Err(VerbError::Gone),
+            plan,
+            FakeHistory::default(),
         )
         .await;
         assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);

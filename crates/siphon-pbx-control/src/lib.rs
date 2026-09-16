@@ -13,5 +13,6 @@ pub mod history;
 pub mod incoming;
 pub mod live;
 pub mod mapping;
+pub mod prompts;
 pub mod resolve;
 pub mod supervisor;

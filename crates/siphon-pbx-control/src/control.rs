@@ -6,6 +6,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 /// Why a verb did not happen.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -27,6 +28,16 @@ pub type VerbFuture<'a> = Pin<Box<dyn Future<Output = Result<(), VerbError>> + S
 
 /// What the adapter can do to one handed-over call.
 pub trait CallControl: Send + Sync + 'static {
+    /// Answer the caller with its media anchored at the engine, so prompts play to it and its
+    /// keypresses are heard. The first thing a flow that plays or collects does.
+    fn answer_anchored(&self) -> VerbFuture<'_>;
+    /// Play a prompt (a WAV the engine transcodes to the caller's codec) to the answered caller.
+    /// [`crate::actor::CallInput::PlaybackFinished`] follows when it ends unless it is stopped.
+    fn play(&self, audio: Arc<[u8]>) -> VerbFuture<'_>;
+    /// Stop whatever is playing on the answered caller's leg.
+    fn stop(&self) -> VerbFuture<'_>;
+    /// Hang up the answered call (a BYE).
+    fn hangup(&self) -> VerbFuture<'_>;
     /// End the unanswered call with this final response.
     fn reject(&self, code: u16, phrase: &'static str) -> VerbFuture<'_>;
 }
