@@ -22,6 +22,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   IVR menu, a voicemail greeting) can be anchored at siphon-rtp for playback, DTMF and recording without
   the WebSocket/AI-DSP flags of the built-in bridge, and without overriding the transport so an SRTP leg
   is not downgraded to plaintext.
+- A flow answers a call with its media anchored at siphon-rtp and plays prompts to the caller: an
+  announcement answers, plays its prompt and hangs up. The adapter reads the keys the caller presses, so
+  an IVR menu branches on a keypress. Ringing a phone, recording and queues are still refused honestly —
+  they need control verbs the connected siphon-sip does not offer yet — and end the call as a flow error
+  rather than a 200 with nothing behind it.
 - Call-flow model, validator, sans-IO executor, queue engine and deterministic simulator
   (`siphon-pbx-flow`).
 - The server: Postgres storage with embedded migrations, first-run setup behind a one-time code,

@@ -10,6 +10,7 @@
 #   a number no flow owns            404, its SIP captured for the operator and for no organisation
 #   a flow that hangs up             480, kept in the call history with its path, its SIP captured
 #   a flow that rings an extension   500, kept as a flow error naming what siphon-sip cannot do yet
+#   a flow that plays a prompt       200, answered with anchored media, the prompt played, then hung up
 #   siphon-pbx restarted             it reconnects, and calls reach the flows again
 #   siphon-sip restarted on its own  it reaches siphon-rtp again, siphon-pbx reconnects, calls get through
 #   the call log                     lists every call a flow took, newest first, and not the 404
@@ -125,6 +126,15 @@ publish_flow() {
   printf '%s' "$id"
 }
 
+# upload_prompt <name> <wav file>: uploads a prompt as the organisation's administrator; prints its id.
+# The prompt is the raw WAV body with an audio/wav content type, named in the query string.
+upload_prompt() {
+  curl --silent --show-error --fail-with-body --cookie "$office_cookies" --cookie-jar "$office_cookies" \
+    --resolve "office.test:$port:127.0.0.1" --header "x-requested-with: siphon-pbx" \
+    --header "content-type: audio/wav" --data-binary "@$2" \
+    "http://office.test:$port/api/v1/prompts?name=$(uri_encoded "$1")" | jq -r .id
+}
+
 wait_until_connected() {
   for _ in $(seq 90); do
     if api_call GET /system 2>/dev/null | jq -e '.live_calls.connected' >/dev/null 2>&1; then
@@ -146,6 +156,20 @@ place_call() {
     -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$log" 2>&1; then
     tail -n 40 "$log" >&2
     fail "the call to $number did not end in $status"
+  fi
+}
+
+# place_answered_call <dialled number> <call id>: a call that is answered, plays, and is hung up by
+# siphon-pbx once the flow finishes.
+place_answered_call() {
+  local number="$1" call_id="$2" log="$work/sipp-$call_id.log"
+  cp "$here/invite_answered_uac.xml" "$work/scenarios/invite_answered_uac.xml"
+  if ! docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/invite_answered_uac.xml" -i 127.0.0.1 -p 5072 -s "$number" -cid_str "$call_id" \
+    -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$log" 2>&1; then
+    tail -n 40 "$log" >&2
+    fail "the answered call to $number did not complete"
   fi
 }
 
@@ -264,7 +288,21 @@ api_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invit
   administrator: {name: "Alex Morgan", password: "correct horse battery staple"},
   extensions: {first: "201", count: 3, names: ["Alex Morgan", "Sam Carter", "Reception"]}}}')" >/dev/null
 
-step "publishing a flow that hangs up and a flow that rings an extension"
+step "publishing a flow that hangs up, one that rings an extension, and one that plays a prompt"
+prompt_id="$(upload_prompt "Welcome" "$here/prompt.wav")"
+[ -n "$prompt_id" ] && [ "$prompt_id" != null ] || fail "the prompt was not created"
+announcement_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
+  name: "Welcome line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550102"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "bye"}
+  ]
+}')")"
 hang_up_flow="$(publish_flow '{
   "name": "Closed line",
   "nodes": [
@@ -314,6 +352,18 @@ jq -e --arg flow "$ring_flow" '.final_code == 500 and .flow_id == $flow
   and (.outcome.message | contains("ring a phone"))' \
   <<<"$record" >/dev/null || fail "the 500 call was kept as $record"
 
+step "a flow that answers and plays a prompt: 200, the prompt plays, then it hangs up"
+call_id="e2e-200-$run@example.invalid"
+place_answered_call +15550102 "$call_id"
+record="$(call_record "$call_id")"
+# 200 with the announcement reached and hung up proves the whole media path on the real stack: the
+# leg was answered and anchored, siphon-rtp played the prompt, its finish drove the flow on, and the
+# call was hung up. A media failure anywhere would have ended it as a flow error (500), not hung_up.
+jq -e --arg flow "$announcement_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "bye"
+  and (.trace | map(.node) | any(. == "greeting"))' \
+  <<<"$record" >/dev/null || fail "the answered call was kept as $record"
+
 step "siphon-pbx restarted: it reconnects, and calls reach the flows again"
 compose restart siphon-pbx >/dev/null
 wait_until_connected
@@ -335,6 +385,7 @@ step "the call log lists the calls flows took, newest first, and not the number 
 expected="$(jq -cn --arg run "$run" '[
   ["e2e-480-after-sip-restart-\($run)@example.invalid", "Closed line"],
   ["e2e-480-again-\($run)@example.invalid", "Closed line"],
+  ["e2e-200-\($run)@example.invalid", "Welcome line"],
   ["e2e-500-\($run)@example.invalid", "Reception line"],
   ["e2e-480-\($run)@example.invalid", "Closed line"]
 ]')"

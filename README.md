@@ -38,13 +38,13 @@ brought on by an operator; per organisation, sign-in, extensions, prompts, sched
 manual overrides, voicemail boxes, queues, and the flow editor with validation, versioned publishing
 and the simulator.
 
-**No call reaches a phone yet.** siphon-pbx's only interface to siphon-sip is the control plane, and the
-pieces a PBX needs there (taking calls and registrations with no script, ringing a phone while the
-caller stays unanswered and in the controller's hands, media on a handed-over call) are still being
-added to siphon-sip. With siphon-sip 1.8.7 the telephony stack below runs the routing part of a call's
-flow and ends the call with the flow's answer; a step that needs audio or a ringing phone ends it with
-500 and a trace saying what was missing. Nothing here pretends otherwise, and the one routing script in
-that stack is a temporary handover that goes as soon as siphon-sip no longer needs one.
+**Calls play a prompt, but do not yet ring a phone.** siphon-pbx's only interface to siphon-sip is the
+control plane. On siphon-sip 1.9.0 the telephony stack below takes calls and registrations with no
+routing script (the temporary handover is gone), and a call's flow runs for real: it answers the caller
+with media anchored on siphon-rtp and plays prompts, so an announcement or an IVR menu works. Ringing a
+phone while the caller stays unanswered and in the controller's hands, recording and queues need control
+verbs still being added to siphon-sip; a step that needs one ends the call with 500 and a trace saying
+what was missing. Nothing here pretends otherwise.
 
 ## Running it
 

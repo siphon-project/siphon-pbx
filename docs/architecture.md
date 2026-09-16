@@ -42,10 +42,11 @@ through the UI and never sees a script. The PBX deployment therefore contains no
 and registrations reach siphon-sip's control plane and registrar through configuration alone, and every
 routing decision is made by siphon-pbx's flow engine.
 
-One exception exists, and it is temporary. siphon-sip 1.8.7 does not start without a routing script,
-and in that release a script is the only way a call reaches the control plane. So the telephony stack
-mounts `deploy/siphon-sip/pbx_handover.py`, which hands every INVITE to siphon-pbx and decides
-nothing. It is deleted when siphon-sip takes calls from configuration alone.
+One exception exists, and it is temporary. siphon-sip 1.9.0 takes INVITEs from configuration
+(`control.inbound`) with no script, but it has no scriptless path for REGISTER. So the telephony stack
+mounts a minimal `deploy/siphon-sip/pbx_register.py` that only challenges each REGISTER against the
+credential view and saves the binding; it registers no INVITE handler, so calls still reach siphon-pbx
+from configuration. It is deleted when siphon-sip answers REGISTER from configuration too.
 
 ### Configuration and credentials
 
@@ -86,27 +87,25 @@ stack test restarts siphon-sip the way a crash would and checks that.
 
 ### What siphon-sip still needs
 
-Being the only interface to siphon-sip asks things of the control plane it does not do yet: taking calls
-and registrations with no script, ringing a phone while keeping the caller unanswered and in the
-controller's hands, relaying a phone's hold on a controlled call, and reaching phones registered over
-TCP, TLS or WebSocket. These are being added to siphon-sip. Until they land, a handed-over call runs only
-the routing part of its flow (schedules, overrides, variables) and ends: a step that needs media or a
-ringing phone is reported to the flow as a command the connected siphon-sip could not carry out, and the
-call ends as a flow error its trace explains. Nothing here pretends otherwise: no answering callers first
-to imitate a dial, and no 200 with nothing behind it.
+siphon-sip 1.9.0 takes calls and registrations with no routing script and anchors a handed-over call's
+media on siphon-rtp, so a flow answers the caller and plays prompts to it. What the control plane still
+does not do: ring a phone while keeping the caller unanswered and in the controller's hands, relay a
+phone's hold on a controlled call, record, and drive a queue. Until those land, a step that needs one is
+reported to the flow as a command the connected siphon-sip could not carry out, and the call ends as a
+flow error its trace explains. Nothing here pretends otherwise: no answering callers first to imitate a
+dial, and no 200 with nothing behind it.
 
-With siphon-sip 1.8.7 that means:
+On siphon-sip 1.9.0 that means:
 - a number no flow owns gets 404;
 - a flow that hangs up before answering gets 480, not a 6xx, so a trunk can still try elsewhere;
-- a step that needs anchored media (announcement, menu, voicemail, queue) or a ringing phone gets 500,
-  and the call's trace names the missing capability;
-- a call that arrives while siphon-pbx is not connected is not answered at all: siphon-sip means to
-  send 503, but the response never leaves, and siphon-sip stops itself 30 seconds later, dropping
-  every call it holds. Until siphon-sip answers that call, restart siphon-pbx only while no calls are
-  arriving.
+- an announcement or an IVR menu answers the call (200), plays its prompt on the media anchored at the
+  engine, and an IVR menu branches on the key the caller presses;
+- a step that needs a ringing phone, recording or a queue gets 500, and the call's trace names the
+  missing capability;
+- a call that arrives while siphon-pbx is not connected is left to siphon-sip's own control-loss policy.
 
-Phones cannot register (REGISTER gets 405), and no media port is published, because no handed-over
-call can have its media anchored on the engine.
+Phones register through the credential view above; over TLS, they reach the stack through the TLS proxy
+covered below.
 
 ### Rolling upgrades
 
