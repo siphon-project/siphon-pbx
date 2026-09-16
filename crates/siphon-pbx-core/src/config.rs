@@ -86,6 +86,11 @@ pub struct Config {
     /// needs it.
     #[serde(default)]
     pub sip_auth_password_file: Option<PathBuf>,
+    /// A file holding the shared token siphon-sip's REGISTER script presents when it pushes
+    /// registration state to the internal ingest routes; `init-secrets` creates one. When set, those
+    /// routes are served and require it. Only the telephony stack needs it.
+    #[serde(default)]
+    pub registration_token_file: Option<PathBuf>,
 }
 
 /// How to reach Postgres.
@@ -138,6 +143,7 @@ impl Default for Config {
             control: None,
             master_key_file: None,
             sip_auth_password_file: None,
+            registration_token_file: None,
         }
     }
 }
@@ -174,6 +180,7 @@ pub mod environment {
     pub const DATABASE_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_PASSWORD_FILE";
     pub const MASTER_KEY_FILE: &str = "SIPHON_PBX_MASTER_KEY_FILE";
     pub const SIP_AUTH_PASSWORD_FILE: &str = "SIPHON_PBX_SIP_AUTH_PASSWORD_FILE";
+    pub const REGISTRATION_TOKEN_FILE: &str = "SIPHON_PBX_REGISTRATION_TOKEN_FILE";
     pub const CONTROL_URL: &str = "SIPHON_PBX_CONTROL_URL";
     pub const CONTROL_APP: &str = "SIPHON_PBX_CONTROL_APP";
     pub const CONTROL_TOKEN_FILE: &str = "SIPHON_PBX_CONTROL_TOKEN_FILE";
@@ -242,6 +249,9 @@ impl Config {
         }
         if let Some(path) = lookup(environment::SIP_AUTH_PASSWORD_FILE) {
             config.sip_auth_password_file = Some(PathBuf::from(path));
+        }
+        if let Some(path) = lookup(environment::REGISTRATION_TOKEN_FILE) {
+            config.registration_token_file = Some(PathBuf::from(path));
         }
         config.control = control_from(
             config.control.take(),
@@ -349,6 +359,27 @@ impl Config {
             )));
         }
         Ok(Some(password.to_owned()))
+    }
+
+    /// The shared token the internal registration-ingest routes require, read from
+    /// `registration_token_file` without surrounding whitespace; `None` when no file is configured, so
+    /// the routes are not served. Refused unless it is hexadecimal, as `init-secrets` writes it.
+    pub fn registration_token(&self) -> Result<Option<String>, ConfigError> {
+        let Some(path) = &self.registration_token_file else {
+            return Ok(None);
+        };
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        let token = text.trim();
+        if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ConfigError::Invalid(format!(
+                "{} does not hold a registration token: it must be hexadecimal",
+                path.display()
+            )));
+        }
+        Ok(Some(token.to_owned()))
     }
 }
 

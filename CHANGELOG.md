@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- siphon-pbx sees which phones are registered, and whether each registering trunk's outbound
+  registration to its carrier is up. siphon-sip's REGISTER script pushes every registration change to
+  siphon-pbx over the http extension, authenticated with a shared token on internal routes that carry
+  no session (the organisation is worked out from the address-of-record). The state is live: an
+  extension counts as registered only while a binding has not lapsed, and the store drains as bindings
+  expire or deregister. It is served per organisation and will surface as registration status on the
+  Extensions and Trunks pages. This is the interim path until the control plane surfaces registrations
+  to a control app.
+
 - The console works on a phone. Below 820px the sidebar collapses to a menu opened with a button and
   closed by tapping away or picking an entry, and a table too wide for the screen scrolls sideways inside
   its own card instead of pushing the page out, so extension, trunk and every other table stays reachable.

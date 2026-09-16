@@ -311,6 +311,16 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
             None
         }
     };
+    // The shared token siphon-sip's REGISTER script presents when it pushes registration state. A
+    // configured but unreadable or malformed file stops the process now, not at the first push. Only
+    // the telephony stack sets it; without it the ingest routes are not served.
+    let registration_token: Option<Arc<str>> = config
+        .registration_token()
+        .map_err(|error| format!("cannot load the registration token: {error}"))?
+        .map(Arc::from);
+    if registration_token.is_some() {
+        tracing::info!("registration-state ingest is enabled");
+    }
 
     let database = Database::new(&config.database).map_err(|error| error.to_string())?;
     database
@@ -338,6 +348,11 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         .await
         .map_err(|error| format!("cannot register this instance: {error}"))?;
     let heartbeat = tokio::spawn(beat(database.clone(), registration.clone()));
+    // A safety net so the registration table drains even if an expiry event is ever missed (a
+    // deregister or an expiry deletes the bindings on its own). Only when ingest is enabled.
+    let pruning = registration_token
+        .is_some()
+        .then(|| tokio::spawn(prune_registrations(database.clone())));
 
     let public_address = config.public_address().map_err(|error| error.to_string())?;
     if hostnames::tenant_for(&database, public_address.host())
@@ -410,6 +425,7 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
             std::time::Duration::from_secs(60),
         )),
         master_key,
+        registration_token,
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),
@@ -451,6 +467,9 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         metrics.abort();
     }
     heartbeat.abort();
+    if let Some(pruning) = pruning {
+        pruning.abort();
+    }
     if let Err(error) = instances::deregister(&database, &registration).await {
         tracing::warn!(%error, "could not remove this instance from the registry");
     }
@@ -508,6 +527,22 @@ async fn beat(database: Database, registration: instances::Registration) {
             instances::heartbeat(&database, &registration, RELEASE, latest_version()).await
         {
             tracing::warn!(%error, "could not refresh this instance's registration");
+        }
+    }
+}
+
+/// How often lapsed extension bindings are swept, so the registration table drains.
+const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+async fn prune_registrations(database: Database) {
+    loop {
+        tokio::time::sleep(PRUNE_EVERY).await;
+        match siphon_pbx_core::registrations::prune(&database).await {
+            Ok(pruned) if pruned > 0 => {
+                tracing::debug!(pruned, "swept lapsed extension registrations");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "could not sweep lapsed registrations"),
         }
     }
 }

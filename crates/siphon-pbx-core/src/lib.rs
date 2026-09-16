@@ -34,6 +34,7 @@ pub mod password;
 pub mod prompts;
 pub mod queues;
 pub mod references;
+pub mod registrations;
 pub mod schedules;
 pub mod seal;
 pub mod second_factor;

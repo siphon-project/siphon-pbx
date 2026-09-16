@@ -1,0 +1,362 @@
+//! Live SIP registration state: which extensions' phones are registered right now, and whether each
+//! registering trunk's outbound registration to its carrier is up.
+//!
+//! siphon-sip's registrar is the authority. Its REGISTER script pushes every change here over the
+//! http extension (`deploy/siphon-sip/pbx_register.py` → the ingest routes in `siphon-pbx-api`),
+//! because the control plane does not surface registrations to a control app yet (upstream P5). What
+//! is stored is live, not configuration: an extension counts as registered only while one of its
+//! bindings has not lapsed (`expires_at > now()`), and the tables drain as bindings expire or
+//! deregister. Reads filter on expiry and [`prune`] removes what has lapsed.
+
+use serde::{Deserialize, Serialize};
+use siphon_pbx_flow::ids::ExtensionId;
+
+use crate::db::Database;
+use crate::error::Result;
+use crate::hostnames::Hostname;
+use crate::{TenantId, TrunkId, time};
+
+/// One contact binding a phone offered in its REGISTER, as siphon-sip's registrar holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    /// The Contact URI the phone bound.
+    pub contact: String,
+    /// Where the REGISTER really came from, as the registrar recorded it (a SIP URI), if known.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Seconds until the binding lapses unless the phone refreshes it.
+    pub expires_secs: i64,
+}
+
+/// An extension whose phone is registered, with its live bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExtensionRegistration {
+    pub number: ExtensionId,
+    pub contacts: Vec<RegisteredContact>,
+    /// The most recent time any of its bindings was seen.
+    pub last_seen: jiff::Timestamp,
+}
+
+/// One live binding of a registered extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegisteredContact {
+    pub contact: String,
+    pub source: Option<String>,
+    pub expires_at: jiff::Timestamp,
+}
+
+/// The state siphon-sip last reported for a trunk's outbound registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrunkState {
+    Registered,
+    Failed,
+    Deregistered,
+}
+
+impl TrunkState {
+    /// The state an outbound-registration event of this type leaves the trunk in. siphon-sip reports
+    /// `registered`, `refreshed`, `failed` and `deregistered`; a refresh keeps it registered.
+    pub fn from_event(event: &str) -> Option<Self> {
+        match event {
+            "registered" | "refreshed" => Some(Self::Registered),
+            "failed" => Some(Self::Failed),
+            "deregistered" => Some(Self::Deregistered),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Registered => "registered",
+            Self::Failed => "failed",
+            Self::Deregistered => "deregistered",
+        }
+    }
+}
+
+/// A trunk's outbound registration state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrunkRegistration {
+    pub trunk_id: TrunkId,
+    pub state: TrunkState,
+    /// When the registration lapses unless refreshed, while it is registered.
+    pub expires_at: Option<jiff::Timestamp>,
+    pub failure_count: i32,
+    /// The last failure's SIP status, when the state is failed.
+    pub status_code: Option<i32>,
+    pub updated_at: jiff::Timestamp,
+}
+
+/// Split an address-of-record like `sip:201@pbx.example.com` into its user part and the SIP domain
+/// (the realm), normalising the domain the way [`Hostname`] keeps it. The scheme is optional; a port
+/// or parameters on the host are dropped. `None` when there is no user or the host is not a hostname.
+pub fn parse_aor(aor: &str) -> Option<(String, Hostname)> {
+    let without_scheme = aor
+        .strip_prefix("sips:")
+        .or_else(|| aor.strip_prefix("sip:"))
+        .unwrap_or(aor);
+    let (user, rest) = without_scheme.rsplit_once('@')?;
+    if user.is_empty() {
+        return None;
+    }
+    // Drop a port, transport parameter or anything else after the host.
+    let host = rest
+        .split([':', ';'])
+        .next()
+        .filter(|host| !host.is_empty())?;
+    let domain = Hostname::parse(host).ok()?;
+    Some((user.to_owned(), domain))
+}
+
+/// Replace the whole set of bindings an extension has, so the stored state matches what the registrar
+/// now holds. An event with no bindings (a deregister or an expiry) leaves the extension with none, so
+/// it reads as offline. Each binding's expiry is set on the database clock, the same clock reads
+/// compare against.
+pub async fn record_extension(
+    database: &Database,
+    tenant: &TenantId,
+    number: &str,
+    bindings: &[Binding],
+) -> Result<()> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    transaction
+        .execute(
+            "DELETE FROM extension_registrations WHERE tenant_id = $1::text::uuid AND number = $2",
+            &[&tenant.as_str(), &number],
+        )
+        .await?;
+    for binding in bindings {
+        transaction
+            .execute(
+                "INSERT INTO extension_registrations (tenant_id, number, contact, source, expires_at)
+                 VALUES ($1::text::uuid, $2, $3, $4, now() + ($5::bigint * interval '1 second'))",
+                &[
+                    &tenant.as_str(),
+                    &number,
+                    &binding.contact,
+                    &binding.source,
+                    &binding.expires_secs,
+                ],
+            )
+            .await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Every extension of an organisation whose phone is registered right now, its live bindings gathered
+/// under it, by number.
+pub async fn list_extensions(
+    database: &Database,
+    tenant: &TenantId,
+) -> Result<Vec<ExtensionRegistration>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT number, contact, source, expires_at, updated_at
+             FROM extension_registrations
+             WHERE tenant_id = $1::text::uuid AND expires_at > now()
+             ORDER BY length(number), number, contact",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    let mut registrations: Vec<ExtensionRegistration> = Vec::new();
+    for row in &rows {
+        let number = ExtensionId::from(row.get::<_, String>(0));
+        let contact = RegisteredContact {
+            contact: row.get(1),
+            source: row.get(2),
+            expires_at: time::timestamp(row.get::<_, std::time::SystemTime>(3))?,
+        };
+        let last_seen = time::timestamp(row.get::<_, std::time::SystemTime>(4))?;
+        match registrations.last_mut() {
+            Some(existing) if existing.number == number => {
+                existing.contacts.push(contact);
+                existing.last_seen = existing.last_seen.max(last_seen);
+            }
+            _ => registrations.push(ExtensionRegistration {
+                number,
+                contacts: vec![contact],
+                last_seen,
+            }),
+        }
+    }
+    Ok(registrations)
+}
+
+/// The organisation and trunk a carrier registration belongs to, matched by the username and host of
+/// its address-of-record against the registering trunks. `None` when no registering trunk matches.
+pub async fn trunk_for(
+    database: &Database,
+    username: &str,
+    host: &Hostname,
+) -> Result<Option<(TenantId, TrunkId)>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT tenant_id::text, id::text FROM trunks
+             WHERE registers = true AND username = $1 AND host = $2",
+            &[&username, &host.as_str()],
+        )
+        .await?;
+    if rows.len() > 1 {
+        tracing::warn!(
+            username,
+            host = %host.as_str(),
+            "more than one registering trunk matches a registration; taking the first"
+        );
+    }
+    Ok(rows.first().map(|row| {
+        (
+            TenantId::new(row.get::<_, String>(0)),
+            TrunkId::new(row.get::<_, String>(1)),
+        )
+    }))
+}
+
+/// Record the state siphon-sip reported for a trunk's outbound registration. `expires_secs` is set
+/// only while it is registered; `status_code` only when it failed.
+pub async fn record_trunk(
+    database: &Database,
+    tenant: &TenantId,
+    trunk_id: &TrunkId,
+    state: TrunkState,
+    expires_secs: Option<i64>,
+    failure_count: i32,
+    status_code: Option<i32>,
+) -> Result<()> {
+    let connection = database.get().await?;
+    connection
+        .execute(
+            "INSERT INTO trunk_registrations
+                (tenant_id, trunk_id, state, expires_at, failure_count, status_code, updated_at)
+             VALUES ($1::text::uuid, $2::text::uuid, $3,
+                CASE WHEN $4::bigint IS NULL THEN NULL ELSE now() + ($4 * interval '1 second') END,
+                $5, $6, now())
+             ON CONFLICT (tenant_id, trunk_id) DO UPDATE SET
+                state = EXCLUDED.state, expires_at = EXCLUDED.expires_at,
+                failure_count = EXCLUDED.failure_count, status_code = EXCLUDED.status_code,
+                updated_at = now()",
+            &[
+                &tenant.as_str(),
+                &trunk_id.as_str(),
+                &state.as_str(),
+                &expires_secs,
+                &failure_count,
+                &status_code,
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Every trunk registration state an organisation has, by trunk.
+pub async fn list_trunks(database: &Database, tenant: &TenantId) -> Result<Vec<TrunkRegistration>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT trunk_id::text, state, expires_at, failure_count, status_code, updated_at
+             FROM trunk_registrations WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let state = match row.get::<_, String>(1).as_str() {
+                "registered" => TrunkState::Registered,
+                "failed" => TrunkState::Failed,
+                "deregistered" => TrunkState::Deregistered,
+                other => {
+                    return Err(crate::error::Error::Corrupt {
+                        what: "trunk registration state",
+                        reason: other.to_owned(),
+                    });
+                }
+            };
+            Ok(TrunkRegistration {
+                trunk_id: TrunkId::new(row.get::<_, String>(0)),
+                state,
+                expires_at: row
+                    .get::<_, Option<std::time::SystemTime>>(2)
+                    .map(time::timestamp)
+                    .transpose()?,
+                failure_count: row.get(3),
+                status_code: row.get(4),
+                updated_at: time::timestamp(row.get::<_, std::time::SystemTime>(5))?,
+            })
+        })
+        .collect()
+}
+
+/// Delete the extension bindings that have lapsed. Called periodically so the table drains rather
+/// than keeping a row for every phone that ever registered.
+pub async fn prune(database: &Database) -> Result<u64> {
+    let connection = database.get().await?;
+    Ok(connection
+        .execute(
+            "DELETE FROM extension_registrations WHERE expires_at <= now()",
+            &[],
+        )
+        .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_aor_splits_into_its_user_and_normalised_sip_domain() {
+        let (user, domain) = parse_aor("sip:201@pbx.example.com").expect("aor");
+        assert_eq!(user, "201");
+        assert_eq!(domain.as_str(), "pbx.example.com");
+    }
+
+    #[test]
+    fn a_port_transport_or_scheme_on_the_aor_is_handled() {
+        assert_eq!(
+            parse_aor("sips:trunk@Carrier.EXAMPLE.com:5061;transport=tls"),
+            Some((
+                "trunk".to_owned(),
+                Hostname::parse("carrier.example.com").expect("host")
+            )),
+        );
+        assert_eq!(
+            parse_aor("bob@example.com").expect("aor").0,
+            "bob".to_owned()
+        );
+    }
+
+    #[test]
+    fn a_missing_user_or_host_is_rejected() {
+        for bad in [
+            "sip:@example.com",
+            "201",
+            "sip:201@",
+            "sip:201@ ",
+            "@example.com",
+        ] {
+            assert!(parse_aor(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_trunk_event_type_maps_to_a_state_and_a_refresh_keeps_it_registered() {
+        assert_eq!(
+            TrunkState::from_event("registered"),
+            Some(TrunkState::Registered)
+        );
+        assert_eq!(
+            TrunkState::from_event("refreshed"),
+            Some(TrunkState::Registered)
+        );
+        assert_eq!(TrunkState::from_event("failed"), Some(TrunkState::Failed));
+        assert_eq!(
+            TrunkState::from_event("deregistered"),
+            Some(TrunkState::Deregistered)
+        );
+        assert_eq!(TrunkState::from_event("expired"), None);
+    }
+}

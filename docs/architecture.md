@@ -44,9 +44,13 @@ routing decision is made by siphon-pbx's flow engine.
 
 One exception exists, and it is temporary. siphon-sip 1.9.0 takes INVITEs from configuration
 (`control.inbound`) with no script, but it has no scriptless path for REGISTER. So the telephony stack
-mounts a minimal `deploy/siphon-sip/pbx_register.py` that only challenges each REGISTER against the
+mounts a minimal `deploy/siphon-sip/pbx_register.py` that challenges each REGISTER against the
 credential view and saves the binding; it registers no INVITE handler, so calls still reach siphon-pbx
-from configuration. It is deleted when siphon-sip answers REGISTER from configuration too.
+from configuration. The same script pushes registration state (which phones are registered, and each
+registering trunk's outbound-registration state) back to siphon-pbx over the http extension, on
+loopback and authenticated with a shared token, because the control plane does not surface
+registrations to a control app yet. The script is deleted when siphon-sip answers REGISTER from
+configuration and reports registrations over the control plane.
 
 ### Configuration and credentials
 

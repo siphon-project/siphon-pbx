@@ -90,12 +90,27 @@ impl App {
                 std::time::Duration::from_secs(60),
             )),
             master_key,
+            registration_token: None,
         };
         Self {
             router: router(state.clone()),
             state,
             host: host.to_owned(),
             cookie: None,
+        }
+    }
+
+    /// This browser, at a server whose registration-ingest routes are enabled by `token`.
+    fn with_registration_token(&self, token: &str) -> Self {
+        let state = AppState {
+            registration_token: Some(Arc::from(token)),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
         }
     }
 
@@ -203,6 +218,22 @@ impl App {
     /// A POST with no body.
     async fn post(&mut self, path: &str) -> Reply {
         let request = self.builder("POST", path).body(Body::empty()).unwrap();
+        self.send(request).await
+    }
+
+    /// A push to an internal ingest route, with an optional Bearer token and an optional browser
+    /// Origin, as siphon-sip's REGISTER script would send (minus the token or Origin under test).
+    async fn push(&mut self, path: &str, token: Option<&str>, origin: bool, body: Value) -> Reply {
+        let mut builder = self
+            .builder("POST", path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if origin {
+            builder = builder.header(header::ORIGIN, "https://attacker.test");
+        }
+        let request = builder.body(Body::from(body.to_string())).unwrap();
         self.send(request).await
     }
 }
@@ -6243,5 +6274,123 @@ async fn ten_wrong_codes_in_a_row_answer_429_with_when_to_try_again_and_sign_nob
         );
         assert_eq!(log.body[0]["subject"], email);
     }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn registration_ingest_needs_the_token_and_refuses_a_browser_origin() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut server = App::new(&test).with_registration_token("t0ken");
+    let body = json!({ "aor": "sip:201@office.test", "contacts": [] });
+
+    // No token, a wrong token, or a browser Origin: refused.
+    assert_eq!(
+        server
+            .push("/internal/registrations", None, false, body.clone())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server
+            .push("/internal/registrations", Some("nope"), false, body.clone())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server
+            .push("/internal/registrations", Some("t0ken"), true, body.clone())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // The right token, for a SIP domain no organisation has: accepted and ignored.
+    assert_eq!(
+        server
+            .push("/internal/registrations", Some("t0ken"), false, body)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_pushed_registration_becomes_visible_to_the_organisation() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+            json!({ "sip_domain": "office.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+
+    // Nothing is registered yet.
+    assert!(
+        office
+            .get("/api/v1/extensions/registrations")
+            .await
+            .body
+            .as_array()
+            .expect("array")
+            .is_empty()
+    );
+
+    // siphon-sip's script pushes a binding for extension 201.
+    let mut ingest = office.with_registration_token("t0ken");
+    let pushed = ingest
+        .push(
+            "/internal/registrations",
+            Some("t0ken"),
+            false,
+            json!({
+                "aor": "sip:201@office.test",
+                "event": "registered",
+                "contacts": [{
+                    "contact": "sip:201@192.0.2.50:5061;transport=tls",
+                    "source": "sip:192.0.2.50:5061;transport=tls",
+                    "expires_secs": 3600
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(pushed.status, StatusCode::NO_CONTENT, "{}", pushed.body);
+
+    // The organisation now sees 201 registered, with its contact.
+    let listed = office.get("/api/v1/extensions/registrations").await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.body[0]["number"], "201");
+    assert_eq!(
+        listed.body[0]["contacts"][0]["contact"],
+        "sip:201@192.0.2.50:5061;transport=tls"
+    );
+
+    // Deregistering (an event with no contacts) makes it offline again.
+    let gone = ingest
+        .push(
+            "/internal/registrations",
+            Some("t0ken"),
+            false,
+            json!({ "aor": "sip:201@office.test", "event": "deregistered", "contacts": [] }),
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT);
+    assert!(
+        office
+            .get("/api/v1/extensions/registrations")
+            .await
+            .body
+            .as_array()
+            .expect("array")
+            .is_empty()
+    );
+
     test.finish().await.expect("cleanup");
 }

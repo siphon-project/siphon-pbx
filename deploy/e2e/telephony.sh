@@ -411,6 +411,22 @@ if register_phone office.test 201 "not-the-password" 5s; then
   fail "a wrong password registered extension 201"
 fi
 
+step "the phone's registration reaches siphon-pbx and shows for the organisation"
+# siphon-sip's REGISTER script pushes the binding to siphon-pbx over the http extension; the push is
+# asynchronous, so poll until the organisation's API shows extension 201 registered.
+registered=""
+for _ in $(seq 30); do
+  registered="$(api_call GET /extensions/registrations | jq -r 'any(.[]; .number == "201")')"
+  if [ "$registered" = true ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ "$registered" = true ] || fail "extension 201's registration did not reach siphon-pbx"
+api_call GET /extensions/registrations |
+  jq -e 'any(.[]; .number == "201" and (.contacts | length) >= 1)' >/dev/null ||
+  fail "extension 201's registration reached siphon-pbx with no contact"
+
 step "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"
 [ "$(operator_status /operator/session)" = 200 ] || fail "the operator was not signed in before the reset"

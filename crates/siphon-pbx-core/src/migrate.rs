@@ -163,6 +163,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0016_prompt_audio_hash.sql"),
     },
+    // Expanding: it only adds the live registration-state tables, which a release that knows nothing
+    // of them never reads or writes.
+    Migration {
+        version: 17,
+        name: "registration state",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0017_registration_state.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -8,6 +8,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use siphon_pbx_core::TrunkId;
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::registrations::{self, TrunkRegistration};
 use siphon_pbx_core::trunks::{self, TrunkSettings};
 
 use crate::AppState;
@@ -36,6 +37,17 @@ pub async fn get(
 ) -> ApiResult<impl IntoResponse> {
     let trunk = trunks::get(&state.database, &user.tenant_id, &TrunkId::new(id)).await?;
     Ok((no_store(), Json(trunk)))
+}
+
+/// The outbound-registration state of the organisation's registering trunks, by trunk. The Trunks
+/// page polls this; a trunk not in the answer has reported no state yet.
+pub async fn registrations(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<impl IntoResponse> {
+    let states: Vec<TrunkRegistration> =
+        registrations::list_trunks(&state.database, &user.tenant_id).await?;
+    Ok((no_store(), Json(states)))
 }
 
 /// Create a trunk. A digest trunk's password is sealed under the master key, so without one the trunk

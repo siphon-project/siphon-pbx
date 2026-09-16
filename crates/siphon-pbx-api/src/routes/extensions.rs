@@ -7,6 +7,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate};
+use siphon_pbx_core::registrations::{self, ExtensionRegistration};
 use siphon_pbx_core::sip_credentials::{self, CredentialState};
 use siphon_pbx_flow::ids::ExtensionId;
 
@@ -75,6 +76,17 @@ pub async fn credentials(
 ) -> ApiResult<Json<Vec<CredentialState>>> {
     Ok(Json(
         sip_credentials::list(&state.database, &user.tenant_id).await?,
+    ))
+}
+
+/// Which extensions' phones are registered right now, with their live contacts. The Extensions page
+/// polls this to show registration state; an extension not in the answer is offline.
+pub async fn registrations(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Vec<ExtensionRegistration>>> {
+    Ok(Json(
+        registrations::list_extensions(&state.database, &user.tenant_id).await?,
     ))
 }
 

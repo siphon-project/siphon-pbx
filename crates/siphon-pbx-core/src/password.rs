@@ -133,6 +133,21 @@ pub fn token_hash(token: &str) -> Vec<u8> {
         .to_vec()
 }
 
+/// Whether `presented` equals `expected`, compared in constant time, for a shared secret checked on
+/// every request. Both are hashed to fixed-length digests first, so neither the comparison nor its
+/// timing reveals the secret or its length.
+pub fn secret_matches(presented: &str, expected: &str) -> bool {
+    let (presented, expected) = (token_hash(presented), token_hash(expected));
+    // Equal-length SHA-256 digests: fold every byte's difference so the time does not depend on
+    // where they first differ.
+    presented.len() == expected.len()
+        && presented
+            .iter()
+            .zip(&expected)
+            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+            == 0
+}
+
 /// A random value for one-time codes, in hex.
 pub fn random_hex(bytes: usize) -> Result<String> {
     let mut buffer = vec![0u8; bytes];
@@ -206,5 +221,13 @@ mod tests {
         assert!(check_strength("short").is_err());
         assert!(check_strength("twelve chars").is_ok());
         assert!(check_strength(&"x".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn a_shared_secret_matches_only_itself() {
+        assert!(secret_matches("3f9a0c5e7b1d", "3f9a0c5e7b1d"));
+        assert!(!secret_matches("3f9a0c5e7b1d", "3f9a0c5e7b1e"));
+        assert!(!secret_matches("3f9a0c5e7b1d", "3f9a0c5e7b1d0"));
+        assert!(!secret_matches("", "3f9a0c5e7b1d"));
     }
 }

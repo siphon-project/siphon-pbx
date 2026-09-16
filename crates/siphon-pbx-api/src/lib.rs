@@ -13,6 +13,7 @@
 
 mod certificates;
 mod error;
+mod internal;
 mod mcp;
 mod metrics;
 mod rate_limit;
@@ -122,6 +123,9 @@ pub struct AppState {
     /// configured. Without it no second factor is turned on, an account that has one cannot finish
     /// signing in, and a trunk password is refused rather than stored.
     pub master_key: Option<Arc<MasterKey>>,
+    /// The shared token siphon-sip's REGISTER script presents on the internal registration-ingest
+    /// routes, when the telephony stack configures one. Without it those routes are not served.
+    pub registration_token: Option<Arc<str>>,
 }
 
 /// The whole application: API, UI and the middleware around them.
@@ -278,6 +282,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/credentials", get(routes::extensions::credentials))
         .route(
+            "/extensions/registrations",
+            get(routes::extensions::registrations),
+        )
+        .route(
             "/extensions/{number}/credential",
             post(routes::extensions::issue_credential)
                 .delete(routes::extensions::revoke_credential),
@@ -286,6 +294,7 @@ pub fn router(state: AppState) -> Router {
             "/trunks",
             get(routes::trunks::list).post(routes::trunks::create),
         )
+        .route("/trunks/registrations", get(routes::trunks::registrations))
         .route(
             "/trunks/{id}",
             get(routes::trunks::get)
@@ -396,11 +405,24 @@ pub fn router(state: AppState) -> Router {
         )
         .layer(middleware::from_fn_with_state(state.clone(), site::resolve));
 
-    Router::new()
+    // The registration-ingest routes siphon-sip's REGISTER script pushes to, authenticated by the
+    // shared token and refusing any Origin (like /mcp). They carry no site: the organisation is worked
+    // out from the address-of-record in the body. Mounted only when a token is configured.
+    let internal = state.registration_token.is_some().then(|| {
+        Router::new()
+            .route("/internal/registrations", post(internal::extension))
+            .route("/internal/trunk-registrations", post(internal::trunk))
+            .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
+    });
+
+    let mut top = Router::new()
         .nest("/api/v1", api)
         .merge(mcp)
-        .merge(well_known)
-        .fallback(ui::serve)
+        .merge(well_known);
+    if let Some(internal) = internal {
+        top = top.merge(internal);
+    }
+    top.fallback(ui::serve)
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -71,11 +71,18 @@ services:
     image: ghcr.io/siphon-project/siphon-sip:1.9.0@sha256:92738c8149997c5ccc2c5e069e17133639c1d4b91d24ddb68607ef5c4d418257
     network_mode: "service:telephony-net"
     command: ["--config", "/etc/siphon/pbx/siphon.yaml"]
+    environment:
+      # The REGISTER script pushes registration state to siphon-pbx over the http extension, on
+      # loopback in the shared namespace, authenticated with the shared token from the secrets volume.
+      SIPHON_PBX_INTERNAL_URL: http://127.0.0.1:8080
+      SIPHON_PBX_REGISTRATION_TOKEN_FILE: /secrets/registration_token
     volumes:
       - siphon-sip-config:/etc/siphon/pbx:ro
       # 1.9.0 takes calls with no script (control.inbound). Only REGISTER needs one: this handles it
-      # and nothing else. See the file.
+      # and pushes registration state back to siphon-pbx. See the file.
       - ./siphon-sip/pbx_register.py:/etc/siphon/scripts/pbx_register.py:ro
+      # Read-only, for the registration token the script presents (like siphon-rtp's secret).
+      - secrets:/secrets:ro
     ulimits:
       nofile:
         soft: 65536
@@ -129,6 +136,9 @@ services:
       # siphon-pbx sets this password on the siphon_sip login role, which siphon-sip's credential
       # backend reads the sip_credentials view as, so phones can REGISTER.
       SIPHON_PBX_SIP_AUTH_PASSWORD_FILE: /secrets/sip_auth_password
+      # Serves the internal registration-ingest routes siphon-sip's REGISTER script pushes to, requiring
+      # this shared token. Without it those routes are not served.
+      SIPHON_PBX_REGISTRATION_TOKEN_FILE: /secrets/registration_token
     depends_on:
       telephony-net:
         condition: service_started

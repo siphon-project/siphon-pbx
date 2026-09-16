@@ -27,6 +27,7 @@ use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::passkeys::{self, Finished, PasskeyRefusal, RelyingParty};
 use siphon_pbx_core::references::{self, FlowUse};
+use siphon_pbx_core::registrations::{self, Binding, TrunkState};
 use siphon_pbx_core::schedules::{self, OverrideRequest};
 use siphon_pbx_core::seal::{self, Context, MasterKey};
 use siphon_pbx_core::second_factor::{
@@ -9075,5 +9076,200 @@ async fn a_prompts_entity_tag_is_read_without_reading_its_audio() {
         ),
         other => panic!("expected reading the audio to be refused, got {other:?}"),
     }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_extension_registers_and_deregisters() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+
+    assert!(
+        registrations::list_extensions(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+
+    registrations::record_extension(
+        database,
+        &tenant,
+        "201",
+        &[Binding {
+            contact: "sip:201@192.0.2.50:5061;transport=tls".to_owned(),
+            source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
+            expires_secs: 3600,
+        }],
+    )
+    .await
+    .expect("record");
+
+    let live = registrations::list_extensions(database, &tenant)
+        .await
+        .expect("list");
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].number.as_str(), "201");
+    assert_eq!(live[0].contacts.len(), 1);
+    assert_eq!(
+        live[0].contacts[0].source.as_deref(),
+        Some("sip:192.0.2.50:5061;transport=tls")
+    );
+
+    // A deregister (or an expiry) arrives as an event with no bindings, leaving it offline.
+    registrations::record_extension(database, &tenant, "201", &[])
+        .await
+        .expect("deregister");
+    assert!(
+        registrations::list_extensions(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_extensions_contacts_gather_under_one_number() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    registrations::record_extension(
+        database,
+        &tenant,
+        "201",
+        &[
+            Binding {
+                contact: "sip:201@192.0.2.50:5061".to_owned(),
+                source: None,
+                expires_secs: 3600,
+            },
+            Binding {
+                contact: "sip:201@192.0.2.51:5061".to_owned(),
+                source: None,
+                expires_secs: 3600,
+            },
+        ],
+    )
+    .await
+    .expect("record");
+
+    let live = registrations::list_extensions(database, &tenant)
+        .await
+        .expect("list");
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].contacts.len(), 2);
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_lapsed_binding_is_not_listed_and_prunes_away() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    registrations::record_extension(
+        database,
+        &tenant,
+        "201",
+        &[Binding {
+            contact: "sip:201@192.0.2.50".to_owned(),
+            source: None,
+            expires_secs: -1,
+        }],
+    )
+    .await
+    .expect("record");
+
+    assert!(
+        registrations::list_extensions(database, &tenant)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert_eq!(registrations::prune(database).await.expect("prune"), 1);
+    assert_eq!(registrations::prune(database).await.expect("prune"), 0);
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_registering_trunk_is_matched_by_its_aor_and_its_state_is_kept() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = master_key();
+    let trunk = trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &digest_trunk("Carrier", Some("s3cret")),
+    )
+    .await
+    .expect("trunk");
+
+    // The registration event's AoR (sip:<username>@<host>) resolves to this trunk.
+    let matched = registrations::trunk_for(
+        database,
+        "office@pbx.example.com",
+        &Hostname::parse("registrar.example.com").unwrap(),
+    )
+    .await
+    .expect("trunk_for")
+    .expect("a match");
+    assert_eq!(matched, (tenant.clone(), trunk.id.clone()));
+
+    // A username no registering trunk has matches nothing.
+    assert!(
+        registrations::trunk_for(
+            database,
+            "someone-else",
+            &Hostname::parse("registrar.example.com").unwrap(),
+        )
+        .await
+        .expect("trunk_for")
+        .is_none()
+    );
+
+    // Registered, then failed: one row, updated in place.
+    registrations::record_trunk(
+        database,
+        &tenant,
+        &trunk.id,
+        TrunkState::Registered,
+        Some(1800),
+        0,
+        None,
+    )
+    .await
+    .expect("record registered");
+    let listed = registrations::list_trunks(database, &tenant)
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].trunk_id, trunk.id);
+    assert_eq!(listed[0].state, TrunkState::Registered);
+    assert!(listed[0].expires_at.is_some());
+
+    registrations::record_trunk(
+        database,
+        &tenant,
+        &trunk.id,
+        TrunkState::Failed,
+        None,
+        3,
+        Some(403),
+    )
+    .await
+    .expect("record failed");
+    let listed = registrations::list_trunks(database, &tenant)
+        .await
+        .expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, TrunkState::Failed);
+    assert_eq!(listed[0].status_code, Some(403));
+    assert_eq!(listed[0].failure_count, 3);
+    assert_eq!(listed[0].expires_at, None);
+
     test.finish().await.expect("cleanup");
 }
