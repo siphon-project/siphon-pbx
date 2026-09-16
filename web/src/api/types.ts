@@ -206,6 +206,21 @@ export interface IssuedCredential {
   password: string;
 }
 
+/** One live contact binding of a registered extension. */
+export interface RegisteredContact {
+  contact: string;
+  /** Where the REGISTER came from, as a SIP URI, if known. */
+  source: string | null;
+  expires_at: string;
+}
+
+/** An extension whose phone is registered right now; absent from the list means offline. */
+export interface ExtensionRegistration {
+  number: string;
+  contacts: RegisteredContact[];
+  last_seen: string;
+}
+
 export type TrunkDirection = "inbound" | "outbound" | "both";
 export type TrunkTransport = "udp" | "tcp" | "tls";
 /** By the addresses the trunk sends from, or by a username and password. */
@@ -251,6 +266,20 @@ export interface Trunk {
   /** IPv4 before IPv6, each with its prefix. */
   source_networks: string[];
   created_at: string;
+  updated_at: string;
+}
+
+export type TrunkRegistrationState = "registered" | "failed" | "deregistered";
+
+/** A registering trunk's outbound-registration state, as siphon-sip last reported it. */
+export interface TrunkRegistration {
+  trunk_id: string;
+  state: TrunkRegistrationState;
+  /** When it lapses unless refreshed, while registered. */
+  expires_at: string | null;
+  failure_count: number;
+  /** The last failure's SIP status, when failed. */
+  status_code: number | null;
   updated_at: string;
 }
 

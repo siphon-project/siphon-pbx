@@ -11,6 +11,7 @@ import type {
   CredentialState,
   Enrolment,
   Extension,
+  ExtensionRegistration,
   FlowRecord,
   FlowSummary,
   FlowVersion,
@@ -49,6 +50,7 @@ import type {
   SystemInfo,
   Toggle,
   Trunk,
+  TrunkRegistration,
   TrunkSettings,
   Validation,
 } from "./types";
@@ -254,6 +256,8 @@ export const api = {
     create: (extension: Extension) => post<Extension>("/extensions", extension),
     rename: (number: string, name: string) => put<Extension>(`/extensions/${segment(number)}`, { name }),
     remove: (number: string) => remove(`/extensions/${segment(number)}`),
+    /** Which extensions' phones are registered right now; one not listed is offline. */
+    registrations: () => get<ExtensionRegistration[]>("/extensions/registrations"),
   },
 
   /** The organisation's API tokens, which programs use to reach its MCP endpoint. */
@@ -276,6 +280,8 @@ export const api = {
     create: (settings: TrunkSettings) => post<Trunk>("/trunks", settings),
     update: (id: string, settings: TrunkSettings) => put<Trunk>(`/trunks/${segment(id)}`, settings),
     remove: (id: string) => remove(`/trunks/${segment(id)}`),
+    /** Each registering trunk's outbound-registration state, by trunk id. */
+    registrations: () => get<TrunkRegistration[]>("/trunks/registrations"),
   },
 
   prompts: {
