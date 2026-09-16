@@ -899,11 +899,21 @@ fn ring_extension_takes_no_answer_after_its_timeout() {
     let simulation = run(ring_flow(), &scenario);
     assert_eq!(ended_at_node(&simulation), "end:reception:no_answer");
     assert_eq!(elapsed_ms(&simulation, &scenario), 20_000);
+    // The backend owns the ring timeout: the ring command carries it, and no answer within it arrives
+    // as no-answer with no cancel (the backend gave up on its own).
     assert!(
-        simulation
+        simulation.commands.iter().any(|timed| matches!(
+            &timed.command,
+            Command::Ring { timeout_ms, .. } if *timeout_ms == 20_000
+        )),
+        "the ring must carry its timeout"
+    );
+    assert!(
+        !simulation
             .commands
             .iter()
-            .any(|timed| timed.command == Command::CancelRing)
+            .any(|timed| timed.command == Command::CancelRing),
+        "a timed-out ring is not cancelled by the flow; the backend already stopped it"
     );
 }
 
@@ -1021,7 +1031,9 @@ fn sequential_rings_each_member_in_turn_until_one_answers() {
         .commands
         .iter()
         .filter_map(|timed| match &timed.command {
-            Command::Ring { targets } => Some(targets.iter().map(ExtensionId::as_str).collect()),
+            Command::Ring { targets, .. } => {
+                Some(targets.iter().map(ExtensionId::as_str).collect())
+            }
             _ => None,
         })
         .collect();
@@ -1711,18 +1723,17 @@ fn a_failed_answer_before_an_announcement_ends_as_a_flow_error_at_that_block() {
 }
 
 #[test]
-fn a_failed_ring_cancels_the_ring_and_its_timer_then_hangs_up() {
+fn a_failed_ring_cancels_the_ring_then_hangs_up() {
     let (mut executor, commands) = start_call(single_block_flow("desk", ring_block("201", 20)));
-    let timer = match commands.as_slice() {
-        [Command::Ring { .. }, Command::StartTimer { timer, .. }] => *timer,
-        other => panic!("expected a ring and its timer, got {other:?}"),
-    };
+    assert!(
+        matches!(commands.as_slice(), [Command::Ring { timeout_ms, .. }] if *timeout_ms == 20_000),
+        "expected a single ring carrying its timeout, got {commands:?}"
+    );
     let commands = fail_command(&mut executor);
     assert_eq!(
         commands,
         vec![
             Command::CancelRing,
-            Command::CancelTimer { timer },
             Command::Hangup {
                 cause: HangupCause::FlowError
             }
@@ -1815,8 +1826,8 @@ fn a_failed_command_while_connected_hangs_up_and_keeps_the_answered_outcome() {
         },
     );
     assert!(
-        matches!(commands.as_slice(), [Command::CancelTimer { .. }]),
-        "{commands:?}"
+        commands.is_empty(),
+        "answering a ring issues no command now (the backend already bridged), got {commands:?}"
     );
     let commands = fail_command(&mut executor);
     assert_eq!(

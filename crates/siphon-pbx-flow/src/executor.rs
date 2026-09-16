@@ -69,9 +69,15 @@ pub enum Command {
     PlayTone { tone: Tone },
     /// Stop whatever is playing. No [`Event::PlaybackFinished`] follows for it.
     StopPlayback,
-    /// Ring these extensions together. The executor times the ring itself.
-    Ring { targets: Vec<ExtensionId> },
-    /// Stop ringing.
+    /// Ring these extensions together for at most `timeout_ms`. The backend owns the ring timeout (the
+    /// signalling side rings the phones and reports the outcome), so no answer within it arrives as
+    /// [`Event::RingNoAnswer`], not a timer this executor keeps.
+    Ring {
+        targets: Vec<ExtensionId>,
+        timeout_ms: u64,
+    },
+    /// Stop ringing. Emitted when the flow abandons a ring for its own reason; the backend also stops
+    /// ringing on its own timeout, so this is not the no-answer path.
     CancelRing,
     /// Record the caller into a mailbox for at most `max_secs`.
     Record { mailbox: MailboxId, max_secs: u32 },
@@ -103,6 +109,8 @@ pub enum Event {
     RingBusy,
     /// None of the ringing extensions can be reached.
     RingUnavailable,
+    /// The ring reached its timeout with nobody answering (the backend gave up ringing).
+    RingNoAnswer,
     /// A timer fired.
     TimerFired { timer: TimerId },
     /// The recording ended (stopped, limit reached).
@@ -212,7 +220,6 @@ struct RingState {
     strategy: RingStrategy,
     timeout_ms: u64,
     index: usize,
-    timer: TimerId,
     any_rang: bool,
     any_busy: bool,
 }
@@ -839,15 +846,16 @@ impl CallExecutor {
             RingStrategy::All => members.clone(),
             RingStrategy::Sequential => members.first().cloned().into_iter().collect(),
         };
-        out.push(Command::Ring { targets });
-        let timer = self.start_timer(timeout_ms, out);
+        out.push(Command::Ring {
+            targets,
+            timeout_ms,
+        });
         self.phase = Phase::Ringing(RingState {
             node,
             members,
             strategy,
             timeout_ms,
             index: 0,
-            timer,
             any_rang: false,
             any_busy: false,
         });
@@ -863,7 +871,6 @@ impl CallExecutor {
     ) {
         match event {
             Event::RingAnswered { by } => {
-                out.push(Command::CancelTimer { timer: state.timer });
                 self.record(
                     now,
                     Some(&state.node),
@@ -876,7 +883,6 @@ impl CallExecutor {
             }
             Event::RingBusy | Event::RingUnavailable => {
                 let busy = matches!(event, Event::RingBusy);
-                out.push(Command::CancelTimer { timer: state.timer });
                 match state.strategy {
                     RingStrategy::All => {
                         let (port, reason) = if busy {
@@ -892,19 +898,16 @@ impl CallExecutor {
                     }
                 }
             }
-            Event::TimerFired { timer } if timer == state.timer => {
-                out.push(Command::CancelRing);
-                match state.strategy {
-                    RingStrategy::All => {
-                        let reason = format!("no answer within {} s", state.timeout_ms / 1000);
-                        self.exit(&state.node, port::NO_ANSWER, reason, now, directory, out);
-                    }
-                    RingStrategy::Sequential => {
-                        state.any_rang = true;
-                        self.ring_next_member(state, now, directory, out);
-                    }
+            Event::RingNoAnswer => match state.strategy {
+                RingStrategy::All => {
+                    let reason = format!("no answer within {} s", state.timeout_ms / 1000);
+                    self.exit(&state.node, port::NO_ANSWER, reason, now, directory, out);
                 }
-            }
+                RingStrategy::Sequential => {
+                    state.any_rang = true;
+                    self.ring_next_member(state, now, directory, out);
+                }
+            },
             _ => self.phase = Phase::Ringing(state),
         }
     }
@@ -918,10 +921,11 @@ impl CallExecutor {
     ) {
         state.index += 1;
         if let Some(member) = state.members.get(state.index).cloned() {
+            let timeout_ms = state.timeout_ms;
             out.push(Command::Ring {
                 targets: vec![member],
+                timeout_ms,
             });
-            state.timer = self.start_timer(state.timeout_ms, out);
             self.phase = Phase::Ringing(state);
             return;
         }
@@ -1078,7 +1082,6 @@ impl CallExecutor {
             }
             Phase::Ringing(state) => {
                 out.push(Command::CancelRing);
-                out.push(Command::CancelTimer { timer: state.timer });
                 Outcome::CallerHungUp {
                     node: Some(state.node),
                 }
@@ -1116,7 +1119,6 @@ impl CallExecutor {
             }
             Phase::Ringing(state) => {
                 out.push(Command::CancelRing);
-                out.push(Command::CancelTimer { timer: state.timer });
                 state.node
             }
             Phase::Queued { node, .. } => {

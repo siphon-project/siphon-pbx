@@ -158,6 +158,9 @@ enum Pending {
     RingUnavailable {
         generation: u64,
     },
+    RingNoAnswer {
+        generation: u64,
+    },
     Timer(TimerId),
     RecordingFinished {
         generation: u64,
@@ -263,7 +266,10 @@ impl<'scenario> World<'scenario> {
                     );
                 }
                 Command::StopPlayback => self.playback += 1,
-                Command::Ring { targets } => self.ring_targets(now, targets)?,
+                Command::Ring {
+                    targets,
+                    timeout_ms,
+                } => self.ring_targets(now, targets, *timeout_ms)?,
                 Command::Record { max_secs, .. } => {
                     self.recording += 1;
                     let generation = self.recording;
@@ -429,11 +435,14 @@ impl<'scenario> World<'scenario> {
         &mut self,
         now: Timestamp,
         targets: &[ExtensionId],
+        timeout_ms: u64,
     ) -> Result<(), SimulationError> {
         self.ring += 1;
         let generation = self.ring;
         match self.ring_outcome(targets) {
-            RingOutcome::Answered { after_ms, by } => {
+            // Answered within the timeout wins; the backend gives up at the timeout, so an answer that
+            // would land after it never happens and reads as no answer.
+            RingOutcome::Answered { after_ms, by } if after_ms <= timeout_ms => {
                 self.schedule(
                     offset(now, after_ms)?,
                     Pending::RingAnswered { by, generation },
@@ -445,7 +454,13 @@ impl<'scenario> World<'scenario> {
             RingOutcome::NobodyRings { busy: false } => {
                 self.schedule(now, Pending::RingUnavailable { generation });
             }
-            RingOutcome::Ringing => {}
+            // Phones ring but none answers in time: the backend gives up at the timeout it was given.
+            RingOutcome::Answered { .. } | RingOutcome::Ringing => {
+                self.schedule(
+                    offset(now, timeout_ms)?,
+                    Pending::RingNoAnswer { generation },
+                );
+            }
         }
         Ok(())
     }
@@ -466,6 +481,9 @@ impl<'scenario> World<'scenario> {
                     }
                     Pending::RingUnavailable { generation } => {
                         (generation == self.ring).then_some(Delivery::Call(Event::RingUnavailable))
+                    }
+                    Pending::RingNoAnswer { generation } => {
+                        (generation == self.ring).then_some(Delivery::Call(Event::RingNoAnswer))
                     }
                     Pending::Timer(timer) => (!self.cancelled_timers.contains(&timer))
                         .then_some(Delivery::Call(Event::TimerFired { timer })),
