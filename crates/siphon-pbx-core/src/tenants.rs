@@ -106,6 +106,20 @@ pub async fn get(database: &Database, id: &TenantId) -> Result<Tenant> {
     tenant(&row)
 }
 
+/// The organisation whose SIP domain is `domain`, if any. The certificate gate uses this so a phone
+/// reaching its SIP domain over TLS gets a certificate issued, even when that domain is not also one of
+/// the organisation's web hostnames.
+pub async fn with_sip_domain(database: &Database, domain: &Hostname) -> Result<Option<TenantId>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT id::text FROM tenants WHERE sip_domain = $1",
+            &[&domain.as_str()],
+        )
+        .await?;
+    Ok(row.map(|row| TenantId::new(row.get::<_, String>(0))))
+}
+
 /// Give an organisation the SIP domain its phones register in, or take it away with `None`. An IP
 /// address and a domain another organisation has are refused. Credentials issued for an earlier
 /// domain stop being served, since their digests were made for that domain.

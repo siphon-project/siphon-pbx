@@ -14,12 +14,17 @@
 
 services:
   caddy:
-    image: caddy:2.11.4@sha256:13ba145cba2f3e28fa801994876e4c086d1b95d5aa2a520a734765ffb6b12017
+    # Stock Caddy plus the layer4 (caddy-l4) app, so the same process that terminates HTTPS on 443 also
+    # terminates SIP over TLS on 5061 and forwards it to siphon-sip (caddy/Caddyfile). Built and published
+    # from siphon-project/caddy-siphon; pinned by digest like every other image here.
+    image: ghcr.io/siphon-project/caddy-siphon:0.1.0@sha256:45bf4c9b19c381bd827c41b2e4f298da14654047cf0300673ff0fc8636b34da7
     environment:
       SIPHON_PBX_CERTIFICATE_ISSUER: ${SIPHON_PBX_CERTIFICATE_ISSUER:-acme}
     ports:
       - "${SIPHON_PBX_HTTP_PORT:-80}:80"
       - "${SIPHON_PBX_HTTPS_PORT:-443}:443"
+      # SIP over TLS for extensions. The phone's TLS terminates here; the decrypted SIP goes to siphon-sip.
+      - "${SIPHON_PBX_SIPS_PORT:-5061}:5061"
     volumes:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       # Certificates, their keys and the ACME account. Kept across restarts: issuing again on every

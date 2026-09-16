@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- Extensions register over TLS. The TLS proxy (now Caddy with the layer4 app,
+  `ghcr.io/siphon-project/caddy-siphon`) terminates SIP over TLS on 5061 and forwards it to siphon-sip,
+  presenting a per-domain certificate it issues on demand — including for an organisation's SIP domain,
+  which the certificate gate now allows alongside its web hostnames. The Extensions provisioning shows
+  TLS on 5061. Media (SRTP) is negotiated end to end and never passes through the proxy. Until siphon-sip
+  can take the PROXY protocol before TLS, the proxy-to-siphon-sip hop is plain on the internal network
+  and siphon-sip sees the proxy as the client's address; preserving the real address is that upstream
+  change.
 - Call-flow model, validator, sans-IO executor, queue engine and deterministic simulator
   (`siphon-pbx-flow`).
 - The server: Postgres storage with embedded migrations, first-run setup behind a one-time code,

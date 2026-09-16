@@ -34,10 +34,13 @@ export SIPHON_PBX_HEP_PORT=127.0.0.1:
 export PROMETHEUS_PORT=127.0.0.1:
 export SIPHON_PBX_HTTP_PORT=127.0.0.1:
 export SIPHON_PBX_HTTPS_PORT=127.0.0.1:
+# SIP over TLS: Caddy terminates it on 5061 (see caddy/Caddyfile), on a free loopback port here.
+export SIPHON_PBX_SIPS_PORT=127.0.0.1:
 export SIPHON_PBX_PUBLIC_URL=https://pbx.test
 export SIPHON_PBX_CERTIFICATE_ISSUER=internal
 https_port=""
 http_port=""
+sips_port=""
 
 work="$(mktemp -d)"
 root="$work/root.crt"
@@ -123,6 +126,35 @@ secure_cookie() {
   awk -F '\t' -v name="$2" '$6 == name && $4 == "TRUE" { found = 1 } END { exit !found }' "$1"
 }
 
+# sip_tls_certificate <name>: whether the SIP-TLS front (Caddy on 5061) completes a TLS handshake for
+# the SNI and presents a certificate that chains to Caddy's own authority. Proves the layer4 front
+# terminates TLS and issues the SNI's certificate on demand, through the same gate the web UI uses.
+sip_tls_certificate() {
+  echo |
+    openssl s_client -connect "127.0.0.1:$sips_port" -servername "$1" -CAfile "$root" \
+      -verify_return_error >/dev/null 2>&1
+}
+
+# sip_tls_register_challenged <sip domain>: send a bare REGISTER over the SIP-TLS front and expect
+# siphon-sip's 401 challenge back through it. Proves the front terminates the phone's TLS, forwards the
+# decrypted SIP to siphon-sip, and returns siphon-sip's response through the tunnel. (Digest verification
+# itself does not depend on the transport and is covered by the plaintext register in telephony.sh. SIPp
+# cannot drive this: it sends no TLS SNI, so the front's on-demand issuance has no name to work from.)
+sip_tls_register_challenged() {
+  local domain="$1" response
+  # The trailing sleep keeps the connection open after the REGISTER so s_client reads the response
+  # rather than closing on stdin EOF first; the whole exchange is captured, then checked.
+  response="$(
+    {
+      printf 'REGISTER sip:%s SIP/2.0\r\nVia: SIP/2.0/TLS %s:5071;branch=z9hG4bK-%s\r\nMax-Forwards: 70\r\nFrom: <sip:201@%s>;tag=e2e\r\nTo: <sip:201@%s>\r\nCall-ID: %s@example.invalid\r\nCSeq: 1 REGISTER\r\nContact: <sip:201@%s:5071;transport=tls>\r\nExpires: 3600\r\nContent-Length: 0\r\n\r\n' \
+        "$domain" "$domain" "$RANDOM$RANDOM" "$domain" "$domain" "$RANDOM$RANDOM" "$domain"
+      sleep 2
+    } | timeout 8 openssl s_client -quiet -connect "127.0.0.1:$sips_port" -servername "$domain" \
+      -CAfile "$root" 2>/dev/null
+  )" || true
+  grep -q '^SIP/2.0 401' <<<"$response"
+}
+
 step "starting the telephony stack behind the TLS proxy"
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 compose up --detach --build --quiet-pull
@@ -131,6 +163,8 @@ published="$(compose port caddy 443)"
 https_port="${published##*:}"
 published="$(compose port caddy 80)"
 http_port="${published##*:}"
+published="$(compose port caddy 5061)"
+sips_port="${published##*:}"
 
 step "trusting the certificate authority Caddy issues from"
 for _ in $(seq 60); do
@@ -205,5 +239,19 @@ case "$redirect" in
   "308 https://office.test/") ;;
   *) fail "plain HTTP to office.test answered: $redirect" ;;
 esac
+
+step "SIP over TLS reaches siphon-sip through the front: the SIP domain's certificate is issued on demand and a REGISTER is challenged"
+# A SIP domain that is deliberately not one of the organisation's web hostnames: nothing visits it over
+# HTTPS, so the SIP-TLS connection is the only thing that drives its certificate, which also exercises
+# the certificate gate's SIP-domain path (certificates.rs).
+operator_call PUT "/operator/organisations/$organisation/sip-domain" '{"sip_domain": "sip.office.test"}' >/dev/null
+sip_tls_certificate sip.office.test || fail "the SIP-TLS front served no certificate for the SIP domain"
+grep -qxF sip.office.test <<<"$(certificate_names)" || fail "Caddy issued no certificate for the SIP domain"
+# A name that is neither a hostname nor a SIP domain gets no certificate and no SIP-TLS handshake.
+if sip_tls_certificate other.test; then
+  fail "the SIP-TLS front issued a certificate for a name siphon-pbx does not serve"
+fi
+sip_tls_register_challenged sip.office.test ||
+  fail "a REGISTER over TLS was not forwarded to siphon-sip and challenged"
 
 step "passed"

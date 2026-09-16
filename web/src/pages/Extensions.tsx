@@ -237,15 +237,8 @@ function IssuedPassword({ credential, onClose }: { credential: IssuedCredential;
           <dt>SIP domain</dt>
           <dd className="mono">{credential.realm}</dd>
           <dt>Registrar</dt>
-          <dd className="mono">{credential.realm}, port 5060, UDP or TCP</dd>
+          <dd className="mono">{credential.realm}, port 5061, TLS</dd>
         </dl>
-        <div className="notice warn">
-          <Icon name="warning" />
-          <span>
-            Phones cannot register yet: the connected siphon-sip does not read passwords from siphon-pbx. This one is ready
-            for when it does.
-          </span>
-        </div>
         <div className="panel-foot" style={{ marginTop: 4 }}>
           <button className="btn primary" type="button" onClick={onClose}>
             Done

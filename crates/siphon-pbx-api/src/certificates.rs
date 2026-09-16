@@ -3,15 +3,18 @@
 //!
 //! The proxy issues certificates on demand, the first time a name is opened, and asks here first
 //! (`GET /tls/allowed?domain=<name>` on the internal listener): a 2xx lets it issue, anything else
-//! cancels. Only a name siphon-pbx serves is allowed, the operator address or one of an organisation's
-//! hostnames, looked up on every question as the site of a request is, so a hostname given in the
-//! console gets its certificate on first visit and a name anyone else points at the machine gets none.
+//! cancels. Only a name siphon-pbx serves is allowed: the operator address, one of an organisation's
+//! hostnames, or an organisation's SIP domain (which its phones reach over TLS), looked up on every
+//! question as the site of a request is, so a hostname given in the console gets its certificate on
+//! first visit, an organisation's SIP domain gets one when a phone first connects, and a name anyone
+//! else points at the machine gets none.
 //! An IP address never gets one: nothing is served on an address alone.
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use siphon_pbx_core::hostnames::{self, Hostname};
+use siphon_pbx_core::tenants;
 
 use crate::AppState;
 
@@ -58,9 +61,18 @@ pub async fn allowed(
         Decision::Unreadable => StatusCode::BAD_REQUEST,
         Decision::Address => StatusCode::NOT_FOUND,
         Decision::Operator => StatusCode::OK,
+        // A hostname siphon-pbx serves, or an organisation's SIP domain (which its phones reach over TLS
+        // and which is not always one of its web hostnames), gets a certificate; anything else does not.
         Decision::LookUp(name) => match hostnames::tenant_for(&state.database, &name).await {
             Ok(Some(_)) => StatusCode::OK,
-            Ok(None) => StatusCode::NOT_FOUND,
+            Ok(None) => match tenants::with_sip_domain(&state.database, &name).await {
+                Ok(Some(_)) => StatusCode::OK,
+                Ok(None) => StatusCode::NOT_FOUND,
+                Err(error) => {
+                    tracing::error!(%error, domain = %name, "cannot tell whether a certificate may be issued");
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            },
             Err(error) => {
                 tracing::error!(%error, domain = %name, "cannot tell whether a certificate may be issued");
                 StatusCode::SERVICE_UNAVAILABLE

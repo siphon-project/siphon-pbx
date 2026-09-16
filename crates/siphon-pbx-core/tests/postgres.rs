@@ -3395,6 +3395,50 @@ async fn what_siphon_sip_reads(
 }
 
 #[tokio::test]
+async fn with_sip_domain_finds_the_organisation_by_its_sip_domain() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+
+    // No SIP domain set: nothing matches.
+    assert_eq!(
+        tenants::with_sip_domain(database, &Hostname::parse("sip.office.test").unwrap())
+            .await
+            .expect("lookup")
+            .map(|found| found.as_str().to_owned()),
+        None
+    );
+
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("SIP.Office.Test.").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+
+    // Found by its one stored form, whatever the case or trailing dot of the question; a different name
+    // is not this organisation's SIP domain.
+    assert_eq!(
+        tenants::with_sip_domain(database, &Hostname::parse("sip.office.test").unwrap())
+            .await
+            .expect("lookup")
+            .map(|found| found.as_str().to_owned()),
+        Some(tenant.as_str().to_owned())
+    );
+    assert_eq!(
+        tenants::with_sip_domain(database, &Hostname::parse("office.test").unwrap())
+            .await
+            .expect("lookup")
+            .map(|found| found.as_str().to_owned()),
+        None
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_username_and_realm() {
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;

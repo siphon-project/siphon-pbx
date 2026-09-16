@@ -2610,7 +2610,8 @@ async fn certificate_allowed(app: &App, query: &str) -> StatusCode {
 }
 
 #[tokio::test]
-async fn a_certificate_is_allowed_only_for_the_operator_address_and_an_organisations_hostnames() {
+async fn a_certificate_is_allowed_for_the_operator_address_an_organisations_hostnames_and_its_sip_domain()
+ {
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, _office) = onboard(&test).await;
 
@@ -2635,8 +2636,26 @@ async fn a_certificate_is_allowed_only_for_the_operator_address_and_an_organisat
         );
     }
 
-    // Looked up live: a hostname taken away from its organisation gets no new certificate.
+    // An organisation's SIP domain gets a certificate too, even when it is not one of its hostnames:
+    // a phone reaches it over TLS to register.
     let organisation = tenant_of(&test, "office.test").await;
+    let set = operator
+        .json(
+            "PUT",
+            &format!(
+                "/api/v1/operator/organisations/{}/sip-domain",
+                organisation.as_str()
+            ),
+            json!({ "sip_domain": "sip.office.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(
+        certificate_allowed(&operator, "?domain=sip.office.test").await,
+        StatusCode::OK
+    );
+
+    // Looked up live: a hostname taken away from its organisation gets no new certificate.
     let removed = operator
         .delete(&format!(
             "/api/v1/operator/organisations/{}/hostnames/office.test",
