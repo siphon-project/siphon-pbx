@@ -81,6 +81,9 @@ services:
       # 1.9.0 takes calls with no script (control.inbound). Only REGISTER needs one: this handles it
       # and pushes registration state back to siphon-pbx. See the file.
       - ./siphon-sip/pbx_register.py:/etc/siphon/scripts/pbx_register.py:ro
+      # Minimal http-extension config: its presence makes siphon-sip inject the `http` namespace the
+      # register script pushes through (siphon.yaml points extensions.http here).
+      - ./siphon-sip/http.yaml:/etc/siphon/http.yaml:ro
       # Read-only, for the registration token the script presents (like siphon-rtp's secret).
       - secrets:/secrets:ro
     ulimits:

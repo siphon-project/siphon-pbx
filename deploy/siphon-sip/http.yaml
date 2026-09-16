@@ -1,0 +1,10 @@
+# The http extension's config. Its only purpose is to exist: siphon-sip injects the scriptable `http`
+# namespace only when `extensions.http` in siphon.yaml resolves to a loadable file, and the REGISTER
+# script (pbx_register.py) uses that namespace to push registration state back to siphon-pbx.
+#
+# No inbound servers and no named clients: the script builds an outbound client inline
+# (http.Client(base_url=...)), so an empty client set is all that is needed.
+#
+# Mounted read-only into siphon-sip. Do not put secrets here (the registration token is read from the
+# secrets volume, not from this file).
+clients: {}

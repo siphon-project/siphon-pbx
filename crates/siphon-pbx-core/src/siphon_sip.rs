@@ -101,6 +101,11 @@ const ENGINE_TIMEOUT_MS: u64 = 2_000;
 /// does not become a query storm, short enough that a rotated password takes effect promptly.
 const CREDENTIAL_CACHE_TTL_SECS: u64 = 300;
 
+/// Where siphon-sip finds the http extension's config, which it must to inject the `http` namespace the
+/// REGISTER script pushes registration state through (`siphon-bin` gates the namespace on
+/// `extensions.http` resolving to a loadable file). The compose stack mounts a minimal file there.
+const HTTP_EXTENSION_CONFIG: &str = "/etc/siphon/http.yaml";
+
 /// The networks siphon-sip never auto-bans. The TLS proxy (Caddy) terminates SIP over TLS and forwards
 /// it, so siphon-sip sees the proxy's own private address as the source of every phone's REGISTER, not
 /// the phone's. Trusting the private ranges keeps a flood of bad-credential attempts arriving through the
@@ -124,6 +129,15 @@ struct Document<'a> {
     tracing: Tracing<'a>,
     metrics: Metrics<'a>,
     security: Security,
+    extensions: Extensions,
+}
+
+/// The addon extensions siphon-sip loads. Only `http`, whose namespace the REGISTER script uses to
+/// push registration state back to siphon-pbx; siphon-sip injects it only when this points at a
+/// loadable config file (`siphon-bin` `ext/http.rs`), so it is always rendered for the telephony stack.
+#[derive(Serialize)]
+struct Extensions {
+    http: &'static str,
 }
 
 /// Outbound registrations: the trunks siphon-sip registers to.
@@ -395,6 +409,9 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         security: Security {
             trusted_cidrs: TRUSTED_CIDRS.to_vec(),
         },
+        extensions: Extensions {
+            http: HTTP_EXTENSION_CONFIG,
+        },
     };
     let yaml = serde_yaml_ng::to_string(&document)
         .map_err(|error| RenderError::Yaml(error.to_string()))?;
@@ -438,6 +455,12 @@ mod tests {
             config.get("registrant").is_none(),
             "an empty trunk list must not render a registrant block"
         );
+    }
+
+    #[test]
+    fn the_http_extension_is_configured_so_the_register_script_can_push_state() {
+        let config = rendered();
+        assert_eq!(text(&config["extensions"]["http"]), "/etc/siphon/http.yaml");
     }
 
     #[test]
@@ -564,6 +587,7 @@ mod tests {
                 "auth",
                 "control",
                 "domain",
+                "extensions",
                 "listen",
                 "media",
                 "metrics",
