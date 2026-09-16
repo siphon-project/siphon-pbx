@@ -66,7 +66,7 @@ export function Trunks() {
             trunk you add or change takes effect after siphon-sip restarts.
           </span>
         </div>
-        <div className="card" style={{ overflow: "hidden" }}>
+        <div className="card table-card">
           {!trunks ? (
             <div className="loading">Loading…</div>
           ) : trunks.length === 0 ? (

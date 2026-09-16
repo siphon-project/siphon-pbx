@@ -107,7 +107,7 @@ export function Prompts() {
             Every prompt is stored as 16-bit PCM, and its length, read from the file, is what the simulator uses for timing.
           </span>
         </div>
-        <div className="card" style={{ overflow: "hidden" }}>
+        <div className="card table-card">
           {!directory.loaded ? (
             <div className="loading">Loading…</div>
           ) : directory.prompts.length === 0 ? (

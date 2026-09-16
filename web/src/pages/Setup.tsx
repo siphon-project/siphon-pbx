@@ -199,7 +199,7 @@ export function SetupWizard({ token, onDone, onSignIn }: { token: string; onDone
               <Field label={<>Names <span className="faint">optional, one per line</span></>}>
                 <textarea className="textarea" rows={4} value={range.names} onChange={(event) => setRange({ ...range, names: event.target.value })} placeholder={"Alex Morgan\nSam Carter\nReception"} />
               </Field>
-              <div className="card" style={{ overflow: "hidden", boxShadow: "none" }}>
+              <div className="card table-card" style={{ boxShadow: "none" }}>
                 <table className="table">
                   <thead>
                     <tr>

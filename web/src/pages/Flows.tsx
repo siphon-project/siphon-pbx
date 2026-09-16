@@ -31,7 +31,7 @@ export function Flows() {
         }
       />
       <div className="page">
-        <div className="card" style={{ overflow: "hidden" }}>
+        <div className="card table-card">
           {flows === null ? (
             <div className="loading">Loading…</div>
           ) : flows.length === 0 ? (

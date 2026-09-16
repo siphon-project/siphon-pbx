@@ -59,7 +59,7 @@ export function Toggles() {
             new calls the override way at once, without publishing.
           </span>
         </div>
-        <div className="card" style={{ overflow: "hidden" }}>
+        <div className="card table-card">
           {!directory.loaded ? (
             <div className="loading">Loading…</div>
           ) : directory.toggles.length === 0 ? (

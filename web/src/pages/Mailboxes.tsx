@@ -47,7 +47,7 @@ export function Mailboxes() {
             voicemail block ends with an error its trace explains.
           </span>
         </div>
-        <div className="card" style={{ overflow: "hidden" }}>
+        <div className="card table-card">
           {!directory.loaded ? (
             <div className="loading">Loading…</div>
           ) : directory.mailboxes.length === 0 ? (

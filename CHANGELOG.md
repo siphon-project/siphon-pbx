@@ -8,6 +8,10 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- The console works on a phone. Below 820px the sidebar collapses to a menu opened with a button and
+  closed by tapping away or picking an entry, and a table too wide for the screen scrolls sideways inside
+  its own card instead of pushing the page out, so extension, trunk and every other table stays reachable.
+
 - Extensions register over TLS. The TLS proxy (now Caddy with the layer4 app,
   `ghcr.io/siphon-project/caddy-siphon`) terminates SIP over TLS on 5061 and forwards it to siphon-sip,
   presenting a per-domain certificate it issues on demand — including for an organisation's SIP domain,

@@ -49,7 +49,7 @@ export function Calls() {
           </div>
         ) : (
           <div className="split">
-            <div className="card" style={{ overflow: "hidden" }}>
+            <div className="card table-card">
               <table className="table">
                 <thead>
                   <tr>

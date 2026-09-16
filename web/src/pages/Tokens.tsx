@@ -54,7 +54,7 @@ export function Tokens() {
             and simulate a flow. It cannot change anything yet.
           </span>
         </div>
-        <div className="card" style={{ overflow: "hidden" }}>
+        <div className="card table-card">
           {tokens === null ? (
             <div className="loading">Loading…</div>
           ) : tokens.length === 0 ? (

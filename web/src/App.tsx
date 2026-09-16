@@ -262,6 +262,8 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
     },
   ];
 
+  const [menuOpen, setMenuOpen] = useState(false);
+
   let page: ReactNode;
   if (path.startsWith("/calls")) page = <Calls />;
   else if (path.startsWith("/flows")) page = <Flows />;
@@ -277,7 +279,23 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   else page = <Flows />;
 
   return (
-    <div className="shell">
+    <div className={menuOpen ? "shell menu-open" : "shell"}>
+      <button
+        className="menu-toggle"
+        type="button"
+        aria-label={menuOpen ? "Close menu" : "Open menu"}
+        aria-expanded={menuOpen}
+        onClick={() => setMenuOpen((open) => !open)}
+      >
+        <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+          {menuOpen ? (
+            <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          ) : (
+            <path d="M3 6h14M3 10h14M3 14h14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          )}
+        </svg>
+      </button>
+      <button className="scrim" type="button" aria-label="Close menu" onClick={() => setMenuOpen(false)} />
       <aside className="sidebar">
         <div className="brand">
           <Logo />
@@ -288,7 +306,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
             </span>
           </div>
         </div>
-        <nav className="nav" aria-label="Main">
+        <nav className="nav" aria-label="Main" onClick={() => setMenuOpen(false)}>
           {sections.map((section) => (
             <div key={section.label} style={{ display: "contents" }}>
               <div className="nav-label">{section.label}</div>

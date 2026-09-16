@@ -89,7 +89,7 @@ export function Extensions() {
             </span>
           </span>
         </div>
-        <div className="card" style={{ overflow: "hidden" }}>
+        <div className="card table-card">
           {!directory.loaded ? (
             <div className="loading">Loading…</div>
           ) : shown.length === 0 ? (
