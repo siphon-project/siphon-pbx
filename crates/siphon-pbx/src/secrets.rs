@@ -12,9 +12,15 @@ use siphon_pbx_core::password::random_hex;
 use siphon_pbx_core::seal::KEY_LEN;
 
 /// Secrets the stack reads, by file name: the database password, the token siphon-pbx presents to
-/// siphon-sip's control plane, and the secret siphon-sip presents to siphon-rtp (siphon-sip is
-/// configured with the same token and secret; see `telephony.rs`).
-const SECRETS: [&str; 3] = ["postgres_password", "control_token", "media_engine_secret"];
+/// siphon-sip's control plane, the secret siphon-sip presents to siphon-rtp (siphon-sip is configured
+/// with the same token and secret; see `telephony.rs`), and the password of the login role siphon-sip's
+/// credential backend connects as (siphon-pbx sets it on the role at start).
+const SECRETS: [&str; 4] = [
+    "postgres_password",
+    "control_token",
+    "media_engine_secret",
+    "sip_auth_password",
+];
 
 /// The file holding the master key, which siphon-pbx seals the secrets it keeps in the database
 /// under, as 64 hexadecimal characters.
@@ -148,6 +154,7 @@ mod tests {
                 "postgres_password",
                 "control_token",
                 "media_engine_secret",
+                "sip_auth_password",
                 "master_key"
             ]
         );
@@ -157,9 +164,12 @@ mod tests {
             assert_eq!(secret.len(), 48);
             assert!(secret.bytes().all(|byte| byte.is_ascii_hexdigit()));
         }
-        assert_ne!(first[0], first[1]);
-        assert_ne!(first[1], first[2]);
-        assert_ne!(first[0], first[2]);
+        // Each secret is drawn independently, so no two are equal.
+        for (index, secret) in first.iter().enumerate() {
+            for other in &first[index + 1..] {
+                assert_ne!(secret, other);
+            }
+        }
 
         let key = read(MASTER_KEY);
         assert_eq!(key.len(), 64);

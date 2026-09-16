@@ -38,13 +38,20 @@ All notable changes to siphon-pbx are documented here. The format follows
   answering sends 480, an unknown number 404. Set with `SIPHON_PBX_CONTROL_URL`,
   `SIPHON_PBX_CONTROL_APP` and `SIPHON_PBX_CONTROL_TOKEN_FILE`; the connection and what became of each
   call show on `/metrics` and the Settings page.
-- A telephony compose stack (`deploy/docker-compose.telephony.yml`) with siphon-sip 1.8.7 and
-  siphon-rtp 0.7.0, pinned by digest, with their open-file limits raised to 65536. siphon-pbx writes
+- A telephony compose stack (`deploy/docker-compose.telephony.yml`) with siphon-sip 1.9.0 and
+  siphon-rtp 0.7.2, pinned by digest, with their open-file limits raised to 65536. siphon-pbx writes
   siphon-sip's configuration (`siphon-pbx init-telephony`), the three share a network namespace held
   by a pause container (so any of them can restart alone), `siphon-pbx probe` waits until all three
-  answer, and `deploy/e2e/telephony.sh` places SIPp calls against the running stack. 1.8.7 only hands
-  calls over from a routing script, so the stack carries a temporary one that hands over every INVITE
-  and does nothing else.
+  answer, and `deploy/e2e/telephony.sh` places SIPp calls against the running stack. On 1.9.0 calls
+  reach siphon-pbx with no routing script (`control.inbound` hands every INVITE to it); the temporary
+  handover script is gone. On a NAT'd host (AWS) siphon-sip advertises the public address and
+  siphon-rtp advertises it in SDP, so media reaches the relay.
+- Phones register. siphon-sip authenticates each REGISTER against the `sip_credentials` view
+  (`auth.backend: database`), with the address-of-record's own SIP domain as the digest realm, so every
+  organisation's phones register under their own domain. It reads the view as a least-privilege login
+  role (`siphon_sip`, a member of `siphon_sip_auth`, which siphon-pbx provisions at start), never as a
+  privileged one. REGISTER is the one thing siphon-sip cannot do from config, so the stack carries a
+  minimal script that handles it and nothing else.
 - References between rows never cross organisations: a number, a flow version, a mailbox greeting, a
   session and a call record can only name rows of their own organisation, enforced by the database,
   so a bug that mixed two organisations fails instead of linking their data. First step towards

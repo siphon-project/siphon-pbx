@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A phone registering with digest authentication: REGISTER, the 401 challenge, the credentialed
+  REGISTER, the 200 OK. siphon-sip challenges with the AoR's own SIP domain as the realm (the minimal
+  REGISTER script), verifies the digest against the sip_credentials view (auth.backend: database), and
+  stores the binding. An -inf file gives one row (the SIP domain, the extension number, and a token
+  unique to this run); the digest username and password come from SIPp's -au/-ap, which is what
+  `[authentication]` computes the Authorization header from.
+
+    [field0]   the SIP domain (the realm and the registrar)
+    [field1]   the extension number (the AoR user)
+    [field2]   a token unique to this run, in the Via branch
+    -au / -ap  the digest username and password
+
+  The Via branch carries [field2] because SIPp's own `[branch]` is not unique across separate `sipp`
+  processes: a fresh container is pid 1 with call number 1, so two runs emit the same branch. From the
+  same source port that is one SIP transaction (RFC 3261 §17.2.3), so a registrar rightly replays the
+  first run's final response to the second without re-authenticating — a wrong-password run would then
+  "succeed" on the cached 200 of a correct-password run before it. A per-run token in the branch makes
+  each run its own transaction; the Call-ID stays SIPp's own so it still maps the replies.
+-->
+<scenario name="REGISTER with digest">
+
+  <send retrans="500">
+    <![CDATA[
+
+REGISTER sip:[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field2]-1
+From: <sip:[field1]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>
+Call-ID: [call_id]
+CSeq: 1 REGISTER
+Contact: <sip:[field1]@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Expires: 3600
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="401" auth="true" rtd="true" />
+
+  <send retrans="500">
+    <![CDATA[
+
+REGISTER sip:[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field2]-2
+From: <sip:[field1]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>
+Call-ID: [call_id]
+CSeq: 2 REGISTER
+Contact: <sip:[field1]@[local_ip]:[local_port];transport=[transport]>
+[authentication]
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Expires: 3600
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>

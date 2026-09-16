@@ -39,7 +39,7 @@ use siphon_pbx_core::config::{Config, environment};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
-use siphon_pbx_core::{hostnames, instances, operators, password};
+use siphon_pbx_core::{hostnames, instances, operators, password, sip_credentials};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
@@ -303,6 +303,21 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         .await
         .map_err(|error| format!("cannot reach the database: {error}"))?;
     migrate_when_safe(&database).await?;
+
+    // The telephony stack's credential backend (siphon-sip authenticating REGISTERs against the
+    // sip_credentials view) connects as a least-privilege login role. When its password is configured,
+    // ensure the role exists with it. Only the telephony stack sets it.
+    if let Some(password) = config
+        .sip_auth_password()
+        .map_err(|error| error.to_string())?
+    {
+        sip_credentials::ensure_backend_login(&database, &password)
+            .await
+            .map_err(|error| {
+                format!("cannot prepare siphon-sip's credential login role: {error}")
+            })?;
+        tracing::info!("siphon-sip's credential login role is ready");
+    }
 
     let registration = instances::register(&database, RELEASE, latest_version())
         .await

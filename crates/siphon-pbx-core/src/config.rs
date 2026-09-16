@@ -80,6 +80,12 @@ pub struct Config {
     /// hexadecimal characters; `init-secrets` creates one. Without it no such secret can be stored.
     #[serde(default)]
     pub master_key_file: Option<PathBuf>,
+    /// A file holding the password of the login role siphon-sip's credential backend connects as
+    /// (`siphon_sip`, a member of the read-only `siphon_sip_auth`); `init-secrets` creates one. When
+    /// set, siphon-pbx ensures that role exists with this password at start. Only the telephony stack
+    /// needs it.
+    #[serde(default)]
+    pub sip_auth_password_file: Option<PathBuf>,
 }
 
 /// How to reach Postgres.
@@ -131,6 +137,7 @@ impl Default for Config {
             database: DatabaseConfig::default(),
             control: None,
             master_key_file: None,
+            sip_auth_password_file: None,
         }
     }
 }
@@ -166,6 +173,7 @@ pub mod environment {
     pub const DATABASE_URL: &str = "SIPHON_PBX_DATABASE_URL";
     pub const DATABASE_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_PASSWORD_FILE";
     pub const MASTER_KEY_FILE: &str = "SIPHON_PBX_MASTER_KEY_FILE";
+    pub const SIP_AUTH_PASSWORD_FILE: &str = "SIPHON_PBX_SIP_AUTH_PASSWORD_FILE";
     pub const CONTROL_URL: &str = "SIPHON_PBX_CONTROL_URL";
     pub const CONTROL_APP: &str = "SIPHON_PBX_CONTROL_APP";
     pub const CONTROL_TOKEN_FILE: &str = "SIPHON_PBX_CONTROL_TOKEN_FILE";
@@ -231,6 +239,9 @@ impl Config {
         }
         if let Some(path) = lookup(environment::MASTER_KEY_FILE) {
             config.master_key_file = Some(PathBuf::from(path));
+        }
+        if let Some(path) = lookup(environment::SIP_AUTH_PASSWORD_FILE) {
+            config.sip_auth_password_file = Some(PathBuf::from(path));
         }
         config.control = control_from(
             config.control.take(),
@@ -317,6 +328,27 @@ impl Config {
                 path.display()
             ))
         })
+    }
+
+    /// The password of siphon-sip's credential-backend login role, read from `sip_auth_password_file`
+    /// without surrounding whitespace; `None` when no file is configured. Refused unless it is
+    /// hexadecimal, so it can be put into a role's password with no quoting question.
+    pub fn sip_auth_password(&self) -> Result<Option<String>, ConfigError> {
+        let Some(path) = &self.sip_auth_password_file else {
+            return Ok(None);
+        };
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        let password = text.trim();
+        if password.is_empty() || !password.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ConfigError::Invalid(format!(
+                "{} does not hold a SIP auth password: it must be hexadecimal",
+                path.display()
+            )));
+        }
+        Ok(Some(password.to_owned()))
     }
 }
 

@@ -61,13 +61,14 @@ services:
     restart: unless-stopped
 
   siphon-sip:
-    image: ghcr.io/siphon-project/siphon-sip:1.8.7@sha256:481ebe80124d48c368cd20b3e51c22980bb52a71c68cb069041605d8a09c777a
+    image: ghcr.io/siphon-project/siphon-sip:1.9.0@sha256:92738c8149997c5ccc2c5e069e17133639c1d4b91d24ddb68607ef5c4d418257
     network_mode: "service:telephony-net"
     command: ["--config", "/etc/siphon/pbx/siphon.yaml"]
     volumes:
       - siphon-sip-config:/etc/siphon/pbx:ro
-      # Temporary: 1.8.7 cannot hand calls to siphon-pbx without a script. See the file.
-      - ./siphon-sip/pbx_handover.py:/etc/siphon/handover/pbx_handover.py:ro
+      # 1.9.0 takes calls with no script (control.inbound). Only REGISTER needs one: this handles it
+      # and nothing else. See the file.
+      - ./siphon-sip/pbx_register.py:/etc/siphon/scripts/pbx_register.py:ro
     ulimits:
       nofile:
         soft: 65536
@@ -81,10 +82,12 @@ services:
     restart: unless-stopped
 
   siphon-rtp:
-    image: ghcr.io/siphon-project/siphon-rtp:0.7.0@sha256:35f49044953c5d12212702bef50df4abe06c5984003507c10f0d8c812bbd2c1e
+    image: ghcr.io/siphon-project/siphon-rtp:0.7.2@sha256:38c37d34d211e8f73701d2eec04367ba7e65c4e87ac460fd42bf4c498e6541aa
     network_mode: "service:telephony-net"
     # The control listener stays on loopback: siphon-sip is its one client. Its own default port is
-    # siphon-pbx's.
+    # siphon-pbx's. It binds media on every interface and advertises SIPHON_PBX_SIP_ADDRESS in SDP, so
+    # on a NAT'd host (AWS) the public address reaches the relay: the 1:1-NAT case
+    # (docs/security-and-nat.md). On the loopback e2e that address is 127.0.0.1, so media stays local.
     command:
       - --control
       - 127.0.0.1:8081
@@ -92,6 +95,10 @@ services:
       - /secrets/media_engine_secret
       - --metrics-addr
       - 0.0.0.0:9091
+      - --relay-bind-ip
+      - 0.0.0.0
+      - --advertise-ip
+      - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
     environment:
       SIPHON_RTP_HEP_COLLECTOR: 127.0.0.1:9060
     volumes:
@@ -112,6 +119,9 @@ services:
     environment:
       SIPHON_PBX_CONTROL_URL: ws://127.0.0.1:9092/control/ws
       SIPHON_PBX_CONTROL_TOKEN_FILE: /secrets/control_token
+      # siphon-pbx sets this password on the siphon_sip login role, which siphon-sip's credential
+      # backend reads the sip_credentials view as, so phones can REGISTER.
+      SIPHON_PBX_SIP_AUTH_PASSWORD_FILE: /secrets/sip_auth_password
     depends_on:
       telephony-net:
         condition: service_started

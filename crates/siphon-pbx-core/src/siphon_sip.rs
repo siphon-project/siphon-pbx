@@ -1,23 +1,42 @@
 //! siphon-sip's configuration, as siphon-pbx writes it.
 //!
 //! An operator never edits siphon-sip's YAML: siphon-pbx renders it. This is the pure part, a typed
-//! rendering of exactly the settings siphon-pbx controls, under the keys siphon-sip 1.8.7 reads.
+//! rendering of exactly the settings siphon-pbx controls, under the keys siphon-sip 1.9.0 reads.
 //! Everything else is left to siphon-sip's defaults.
+//!
+//! On siphon-sip 1.9.0 calls reach siphon-pbx with no script: `control.inbound` hands every INVITE to
+//! the control application. REGISTER still needs a script, so a minimal one challenges each REGISTER
+//! against the database credential backend (the `sip_credentials` view) with the request's own SIP
+//! domain as the realm, and stores the binding; it registers no `on_invite`, so INVITEs fall through
+//! to `control.inbound`. Phones authenticate against the same HA1 view siphon-pbx fills.
 //!
 //! siphon-sip expands `${NAME}` anywhere in its configuration from its environment, with no way to
 //! escape it, so a value containing that sequence is refused here rather than silently changed there.
 
 use serde::Serialize;
 
+/// The SQL the database credential backend runs: the `sip_credentials` view, by username and realm.
+/// `$1` is the digest username (the extension number), `$2` the realm (the organisation's SIP domain).
+pub const CREDENTIAL_QUERY: &str =
+    "SELECT ha1_md5, ha1_sha256 FROM sip_credentials WHERE username = $1 AND realm = $2";
+
 /// What siphon-pbx sets in siphon-sip's configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Telephony {
-    /// The address siphon-sip advertises to phones and trunks, and the domain it treats as its own.
+    /// The address siphon-sip advertises to phones and trunks. On a NAT'd host (AWS) this is the
+    /// public address; media is advertised at the matching address by siphon-rtp.
     pub advertised_address: String,
+    /// The domains siphon-sip treats as its own: every organisation's SIP domain, so it accepts their
+    /// phones' REGISTERs, plus the advertised address.
+    pub local_domains: Vec<String>,
     /// Where siphon-sip listens for SIP, over UDP and TCP.
     pub sip_listen: String,
-    /// The routing script siphon-sip 1.8.7 cannot start without: the temporary handover script.
+    /// The minimal REGISTER script siphon-sip runs. It handles REGISTER only; INVITEs fall through to
+    /// the control plane.
     pub script_path: String,
+    /// The libpq URL siphon-sip's credential backend reads the `sip_credentials` view through, as a
+    /// login role that is a member of `siphon_sip_auth` and can read nothing else.
+    pub credentials_url: String,
     /// Where siphon-sip's control plane listens.
     pub control_listen: String,
     /// The control application siphon-pbx connects as.
@@ -51,6 +70,9 @@ const REATTACH_GRACE_SECS: u64 = 10;
 const HANDOFF_DEADLINE_MS: u64 = 3_000;
 /// How long siphon-sip waits for the media engine to answer a command.
 const ENGINE_TIMEOUT_MS: u64 = 2_000;
+/// How long the credential backend caches a successful lookup: long enough that a registration storm
+/// does not become a query storm, short enough that a rotated password takes effect promptly.
+const CREDENTIAL_CACHE_TTL_SECS: u64 = 300;
 
 #[derive(Serialize)]
 struct Document<'a> {
@@ -58,6 +80,8 @@ struct Document<'a> {
     domain: Domain<'a>,
     advertised_address: &'a str,
     script: Script<'a>,
+    auth: Auth<'a>,
+    registrar: Registrar,
     control: Control<'a>,
     media: Media<'a>,
     tracing: Tracing<'a>,
@@ -81,9 +105,29 @@ struct Script<'a> {
 }
 
 #[derive(Serialize)]
+struct Auth<'a> {
+    backend: &'static str,
+    database: Database<'a>,
+}
+
+#[derive(Serialize)]
+struct Database<'a> {
+    url: &'a str,
+    query: &'static str,
+    ha1: bool,
+    cache_ttl_secs: u64,
+}
+
+#[derive(Serialize)]
+struct Registrar {
+    backend: &'static str,
+}
+
+#[derive(Serialize)]
 struct Control<'a> {
     listen: &'a str,
     apps: Vec<ControlApp<'a>>,
+    inbound: Inbound<'a>,
     limits: ControlLimits,
 }
 
@@ -93,6 +137,12 @@ struct ControlApp<'a> {
     token: &'a str,
     per_call_connect: bool,
     on_lost: &'static str,
+}
+
+#[derive(Serialize)]
+struct Inbound<'a> {
+    app: &'a str,
+    mode: &'static str,
 }
 
 #[derive(Serialize)]
@@ -139,10 +189,11 @@ struct Prometheus<'a> {
 
 /// Render siphon-sip's configuration.
 pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
-    for (field, value) in [
+    let mut fields: Vec<(&'static str, &str)> = vec![
         ("advertised address", &telephony.advertised_address),
         ("SIP listen address", &telephony.sip_listen),
         ("script path", &telephony.script_path),
+        ("credentials database URL", &telephony.credentials_url),
         ("control listen address", &telephony.control_listen),
         ("control application name", &telephony.control_app),
         ("control token", &telephony.control_token),
@@ -150,7 +201,11 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         ("media engine secret", &telephony.engine_secret),
         ("HEP endpoint", &telephony.hep_endpoint),
         ("metrics listen address", &telephony.metrics_listen),
-    ] {
+    ];
+    for domain in &telephony.local_domains {
+        fields.push(("local domain", domain));
+    }
+    for (field, value) in fields {
         if value.contains("${") {
             return Err(RenderError::Expansion { field });
         }
@@ -161,12 +216,22 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             tcp: vec![&telephony.sip_listen],
         },
         domain: Domain {
-            local: vec![&telephony.advertised_address],
+            local: telephony.local_domains.iter().map(String::as_str).collect(),
         },
         advertised_address: &telephony.advertised_address,
         script: Script {
             path: &telephony.script_path,
         },
+        auth: Auth {
+            backend: "database",
+            database: Database {
+                url: &telephony.credentials_url,
+                query: CREDENTIAL_QUERY,
+                ha1: true,
+                cache_ttl_secs: CREDENTIAL_CACHE_TTL_SECS,
+            },
+        },
+        registrar: Registrar { backend: "memory" },
         control: Control {
             listen: &telephony.control_listen,
             apps: vec![ControlApp {
@@ -175,6 +240,10 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 per_call_connect: false,
                 on_lost: "hangup",
             }],
+            inbound: Inbound {
+                app: &telephony.control_app,
+                mode: "deferred",
+            },
             limits: ControlLimits {
                 reattach_grace_secs: REATTACH_GRACE_SECS,
                 handoff_deadline_ms: HANDOFF_DEADLINE_MS,
@@ -217,8 +286,10 @@ mod tests {
     fn telephony() -> Telephony {
         Telephony {
             advertised_address: "192.0.2.10".to_owned(),
+            local_domains: vec!["office.example.com".to_owned(), "192.0.2.10".to_owned()],
             sip_listen: "0.0.0.0:5060".to_owned(),
-            script_path: "/etc/siphon/scripts/pbx_handover.py".to_owned(),
+            script_path: "/etc/siphon/scripts/pbx_register.py".to_owned(),
+            credentials_url: "postgresql://siphon_sip@postgres:5432/siphon_pbx".to_owned(),
             control_listen: "127.0.0.1:9092".to_owned(),
             control_app: "pbx".to_owned(),
             control_token: "3f9a0c5e7b1d".to_owned(),
@@ -245,18 +316,31 @@ mod tests {
         let config = rendered();
         assert_eq!(text(&config["listen"]["udp"][0]), "0.0.0.0:5060");
         assert_eq!(text(&config["listen"]["tcp"][0]), "0.0.0.0:5060");
-        assert_eq!(text(&config["domain"]["local"][0]), "192.0.2.10");
+        assert_eq!(text(&config["domain"]["local"][0]), "office.example.com");
+        assert_eq!(text(&config["domain"]["local"][1]), "192.0.2.10");
         assert_eq!(text(&config["advertised_address"]), "192.0.2.10");
         assert_eq!(
             text(&config["script"]["path"]),
-            "/etc/siphon/scripts/pbx_handover.py"
+            "/etc/siphon/scripts/pbx_register.py"
         );
+        // REGISTER authenticates against the sip_credentials view as pre-hashed HA1s.
+        assert_eq!(text(&config["auth"]["backend"]), "database");
+        assert_eq!(
+            text(&config["auth"]["database"]["url"]),
+            "postgresql://siphon_sip@postgres:5432/siphon_pbx"
+        );
+        assert_eq!(text(&config["auth"]["database"]["query"]), CREDENTIAL_QUERY);
+        assert_eq!(config["auth"]["database"]["ha1"].as_bool(), Some(true));
+        assert_eq!(text(&config["registrar"]["backend"]), "memory");
         assert_eq!(text(&config["control"]["listen"]), "127.0.0.1:9092");
         let app = &config["control"]["apps"][0];
         assert_eq!(text(&app["name"]), "pbx");
         assert_eq!(text(&app["token"]), "3f9a0c5e7b1d");
         assert_eq!(app["per_call_connect"].as_bool(), Some(false));
         assert_eq!(text(&app["on_lost"]), "hangup");
+        // Calls reach the control app with no script: the inbound handoff, un-answered.
+        assert_eq!(text(&config["control"]["inbound"]["app"]), "pbx");
+        assert_eq!(text(&config["control"]["inbound"]["mode"]), "deferred");
         assert_eq!(
             config["control"]["limits"]["handoff_deadline_ms"].as_u64(),
             Some(3_000)
@@ -295,11 +379,13 @@ mod tests {
             keys,
             vec![
                 "advertised_address",
+                "auth",
                 "control",
                 "domain",
                 "listen",
                 "media",
                 "metrics",
+                "registrar",
                 "script",
                 "tracing"
             ]
@@ -317,11 +403,13 @@ mod tests {
             })
         );
         let mut telephony = self::telephony();
-        telephony.engine_secret = "${SECRET:-x}".to_owned();
-        assert!(matches!(
+        telephony.local_domains = vec!["${DOMAIN}".to_owned()];
+        assert_eq!(
             render(&telephony),
-            Err(RenderError::Expansion { .. })
-        ));
+            Err(RenderError::Expansion {
+                field: "local domain"
+            })
+        );
     }
 
     #[test]

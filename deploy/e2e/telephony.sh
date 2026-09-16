@@ -149,6 +149,23 @@ place_call() {
   fi
 }
 
+# register_phone <sip domain> <extension> <password> [timeout]: a phone REGISTERs with digest auth.
+# Exit 0 when it gets the 200 OK, non-zero otherwise. siphon-sip challenges with the SIP domain as the
+# realm (the minimal REGISTER script) and verifies the digest against the sip_credentials view.
+register_phone() {
+  local domain="$1" extension="$2" password="$3" timeout="${4:-30s}"
+  cp "$here/register_uac.xml" "$work/scenarios/register_uac.xml"
+  # A token unique to this run goes in the Via branch (register_uac.xml explains why SIPp's own
+  # [branch] is not enough): without it, two runs from the same port are one SIP transaction and the
+  # registrar replays the first run's answer to the second, so a wrong password rides a prior success.
+  printf 'SEQUENTIAL\n%s;%s;r%s\n' "$domain" "$extension" "$(date +%s%N)" >"$work/scenarios/register.csv"
+  docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/register_uac.xml -inf /scenarios/register.csv -au "$extension" -ap "$password" \
+    -m 1 -timeout "$timeout" -i 127.0.0.1 -p 5071 127.0.0.1:5060 \
+    >"$work/sipp-register-$extension.log" 2>&1
+}
+
 # call_record <call id>: prints what siphon-pbx kept of the call.
 call_record() {
   local record
@@ -330,6 +347,18 @@ for _ in $(seq 20); do
   sleep 0.5
 done
 [ "$listed" = "$expected" ] || fail "the call log lists $listed, not $expected"
+
+step "a phone registers with digest auth against the sip_credentials view; a wrong password is refused"
+operator_call PUT "/operator/organisations/$organisation/sip-domain" '{"sip_domain": "office.test"}' >/dev/null
+password_201="$(api_call POST /extensions/201/credential | jq -r .password)"
+[ -n "$password_201" ] && [ "$password_201" != null ] || fail "no credential was issued for extension 201"
+register_phone office.test 201 "$password_201" || {
+  tail -n 40 "$work/sipp-register-201.log" >&2
+  fail "extension 201 did not register"
+}
+if register_phone office.test 201 "not-the-password" 5s; then
+  fail "a wrong password registered extension 201"
+fi
 
 step "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"
