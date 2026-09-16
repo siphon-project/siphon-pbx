@@ -195,7 +195,12 @@ mod tests {
     fn siphon_sip_is_configured_for_the_shared_namespace_with_the_stacks_secrets() {
         let scratch = Scratch::new("configured").with_secrets();
         assert_eq!(
-            init(&scratch.secrets(), &scratch.config(), " 192.0.2.10 ", Vec::new()),
+            init(
+                &scratch.secrets(),
+                &scratch.config(),
+                " 192.0.2.10 ",
+                Vec::new()
+            ),
             Ok(Written::Created)
         );
         let expected = render(&Telephony {
@@ -223,7 +228,13 @@ mod tests {
     fn only_its_owner_can_read_the_file() {
         use std::os::unix::fs::PermissionsExt;
         let scratch = Scratch::new("private").with_secrets();
-        init(&scratch.secrets(), &scratch.config(), "192.0.2.10", Vec::new()).expect("init");
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            "192.0.2.10",
+            Vec::new(),
+        )
+        .expect("init");
         let mode = std::fs::metadata(scratch.config().join(CONFIG_FILE))
             .expect("metadata")
             .permissions()
@@ -235,15 +246,30 @@ mod tests {
     fn the_file_is_left_alone_until_what_it_says_changes() {
         let scratch = Scratch::new("unchanged").with_secrets();
         assert_eq!(
-            init(&scratch.secrets(), &scratch.config(), "192.0.2.10", Vec::new()),
+            init(
+                &scratch.secrets(),
+                &scratch.config(),
+                "192.0.2.10",
+                Vec::new()
+            ),
             Ok(Written::Created)
         );
         assert_eq!(
-            init(&scratch.secrets(), &scratch.config(), "192.0.2.10", Vec::new()),
+            init(
+                &scratch.secrets(),
+                &scratch.config(),
+                "192.0.2.10",
+                Vec::new()
+            ),
             Ok(Written::Unchanged)
         );
         assert_eq!(
-            init(&scratch.secrets(), &scratch.config(), "198.51.100.7", Vec::new()),
+            init(
+                &scratch.secrets(),
+                &scratch.config(),
+                "198.51.100.7",
+                Vec::new()
+            ),
             Ok(Written::Replaced)
         );
         assert!(scratch.written().contains("198.51.100.7"));
@@ -259,8 +285,13 @@ mod tests {
     #[test]
     fn a_missing_secret_stops_it_and_names_the_file() {
         let scratch = Scratch::new("missing");
-        let error =
-            init(&scratch.secrets(), &scratch.config(), "192.0.2.10", Vec::new()).expect_err("no secrets yet");
+        let error = init(
+            &scratch.secrets(),
+            &scratch.config(),
+            "192.0.2.10",
+            Vec::new(),
+        )
+        .expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
         assert!(!scratch.config().join(CONFIG_FILE).exists());
     }
