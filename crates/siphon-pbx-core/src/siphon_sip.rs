@@ -74,6 +74,14 @@ const ENGINE_TIMEOUT_MS: u64 = 2_000;
 /// does not become a query storm, short enough that a rotated password takes effect promptly.
 const CREDENTIAL_CACHE_TTL_SECS: u64 = 300;
 
+/// The networks siphon-sip never auto-bans. The TLS proxy (Caddy) terminates SIP over TLS and forwards
+/// it, so siphon-sip sees the proxy's own private address as the source of every phone's REGISTER, not
+/// the phone's. Trusting the private ranges keeps a flood of bad-credential attempts arriving through the
+/// proxy from banning the proxy itself (which would take every phone offline). Auth is unaffected — a
+/// REGISTER still needs a valid digest. Once siphon-sip takes the PROXY protocol before TLS (upstream
+/// change request P13) and the real client address flows through, this narrows to the proxy alone.
+const TRUSTED_CIDRS: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+
 #[derive(Serialize)]
 struct Document<'a> {
     listen: Listen<'a>,
@@ -86,6 +94,12 @@ struct Document<'a> {
     media: Media<'a>,
     tracing: Tracing<'a>,
     metrics: Metrics<'a>,
+    security: Security,
+}
+
+#[derive(Serialize)]
+struct Security {
+    trusted_cidrs: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -270,6 +284,9 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 path: "/metrics",
             },
         },
+        security: Security {
+            trusted_cidrs: TRUSTED_CIDRS.to_vec(),
+        },
     };
     let yaml = serde_yaml_ng::to_string(&document)
         .map_err(|error| RenderError::Yaml(error.to_string()))?;
@@ -387,9 +404,22 @@ mod tests {
                 "metrics",
                 "registrar",
                 "script",
+                "security",
                 "tracing"
             ]
         );
+    }
+
+    #[test]
+    fn the_fronting_proxy_is_trusted_so_a_flood_through_it_does_not_ban_it() {
+        let config = rendered();
+        let cidrs: Vec<&str> = config["security"]["trusted_cidrs"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("trusted_cidrs is not a sequence"))
+            .iter()
+            .map(text)
+            .collect();
+        assert_eq!(cidrs, vec!["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]);
     }
 
     #[test]

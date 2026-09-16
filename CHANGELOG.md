@@ -15,7 +15,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   TLS on 5061. Media (SRTP) is negotiated end to end and never passes through the proxy. Until siphon-sip
   can take the PROXY protocol before TLS, the proxy-to-siphon-sip hop is plain on the internal network
   and siphon-sip sees the proxy as the client's address; preserving the real address is that upstream
-  change.
+  change. Meanwhile siphon-sip trusts the internal network (`security.trusted_cidrs`), so a flood of
+  bad-credential attempts arriving through the proxy cannot get the proxy itself auto-banned and take
+  every phone offline; authentication is unchanged, and this narrows once the real client address flows.
 - Call-flow model, validator, sans-IO executor, queue engine and deterministic simulator
   (`siphon-pbx-flow`).
 - The server: Postgres storage with embedded migrations, first-run setup behind a one-time code,
