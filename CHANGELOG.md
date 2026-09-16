@@ -18,6 +18,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   change. Meanwhile siphon-sip trusts the internal network (`security.trusted_cidrs`), so a flood of
   bad-credential attempts arriving through the proxy cannot get the proxy itself auto-banned and take
   every phone offline; authentication is unchanged, and this narrows once the real client address flows.
+- siphon-sip's configuration gains an `ivr_anchor` media profile, so a prompt leg (an announcement, an
+  IVR menu, a voicemail greeting) can be anchored at siphon-rtp for playback, DTMF and recording without
+  the WebSocket/AI-DSP flags of the built-in bridge, and without overriding the transport so an SRTP leg
+  is not downgraded to plaintext.
 - Call-flow model, validator, sans-IO executor, queue engine and deterministic simulator
   (`siphon-pbx-flow`).
 - The server: Postgres storage with embedded migrations, first-run setup behind a one-time code,

@@ -14,11 +14,19 @@
 //! escape it, so a value containing that sequence is refused here rather than silently changed there.
 
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// The SQL the database credential backend runs: the `sip_credentials` view, by username and realm.
 /// `$1` is the digest username (the extension number), `$2` the realm (the organisation's SIP domain).
 pub const CREDENTIAL_QUERY: &str =
     "SELECT ha1_md5, ha1_sha256 FROM sip_credentials WHERE username = $1 AND realm = $2";
+
+/// The media profile the control application answers a plain prompt leg with — an announcement, an IVR
+/// menu or a voicemail greeting. `answer_anchored(profile = ANCHOR_PROFILE, ws_uri = None)` anchors the
+/// single leg's audio at siphon-rtp so the app can play prompts, collect DTMF and record; it is the
+/// plain (no WebSocket, no AI DSP) counterpart of the built-in `voice_ai` bridge. Without this rendered
+/// entry the app would fall back to `voice_ai`, whose bridge and DSP flags do not belong on a prompt leg.
+pub const ANCHOR_PROFILE: &str = "ivr_anchor";
 
 /// What siphon-pbx sets in siphon-sip's configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +177,7 @@ struct ControlLimits {
 struct Media<'a> {
     backend: &'static str,
     siphon_rtp: Engine<'a>,
+    profiles: BTreeMap<&'static str, MediaProfile>,
 }
 
 #[derive(Serialize)]
@@ -176,6 +185,38 @@ struct Engine<'a> {
     address: &'a str,
     control_secret: &'a str,
     timeout_ms: u64,
+}
+
+/// A user-defined media profile: siphon-sip applies the `offer` flags to an incoming offer and the
+/// `answer` flags to the SDP it returns.
+#[derive(Serialize)]
+struct MediaProfile {
+    offer: NgFlags,
+    answer: NgFlags,
+}
+
+/// The subset of siphon-sip's NG flags the anchor profile sets. Every other flag keeps siphon-sip's
+/// default, so `transport_protocol` is deliberately left unset: the leg mirrors whatever the phone
+/// offered, and an SDES-SRTP phone keeps SRTP instead of being downgraded to plaintext RTP.
+#[derive(Serialize)]
+struct NgFlags {
+    ice: &'static str,
+    dtls: &'static str,
+    replace: Vec<&'static str>,
+}
+
+/// The plain single-leg anchor: strip ICE and DTLS (a SIP desk phone offers neither) and let siphon-rtp
+/// own the o= line, on both directions. See [`ANCHOR_PROFILE`].
+fn anchor_profile() -> MediaProfile {
+    let flags = || NgFlags {
+        ice: "remove",
+        dtls: "off",
+        replace: vec!["origin"],
+    };
+    MediaProfile {
+        offer: flags(),
+        answer: flags(),
+    }
 }
 
 #[derive(Serialize)]
@@ -270,6 +311,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 control_secret: &telephony.engine_secret,
                 timeout_ms: ENGINE_TIMEOUT_MS,
             },
+            profiles: BTreeMap::from([(ANCHOR_PROFILE, anchor_profile())]),
         },
         tracing: Tracing {
             hep: Hep {
@@ -420,6 +462,23 @@ mod tests {
             .map(text)
             .collect();
         assert_eq!(cidrs, vec!["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]);
+    }
+
+    #[test]
+    fn a_plain_anchor_profile_is_offered_for_prompt_legs() {
+        let config = rendered();
+        let profile = &config["media"]["profiles"][ANCHOR_PROFILE];
+        for direction in ["offer", "answer"] {
+            let flags = &profile[direction];
+            assert_eq!(text(&flags["ice"]), "remove", "{direction} ice");
+            assert_eq!(text(&flags["dtls"]), "off", "{direction} dtls");
+            assert_eq!(text(&flags["replace"][0]), "origin", "{direction} replace");
+            // transport_protocol is unset so an SDES-SRTP leg is not downgraded to plaintext RTP.
+            assert!(
+                flags["transport_protocol"].is_null(),
+                "{direction} must not force a transport protocol"
+            );
+        }
     }
 
     #[test]
