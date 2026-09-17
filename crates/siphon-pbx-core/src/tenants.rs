@@ -120,6 +120,23 @@ pub async fn with_sip_domain(database: &Database, domain: &Hostname) -> Result<O
     Ok(row.map(|row| TenantId::new(row.get::<_, String>(0))))
 }
 
+/// An organisation's SIP domain — the realm its phones register under — for building an extension's
+/// address-of-record `sip:<number>@<domain>`. `None` when the operator has not given it one. Stored in
+/// its canonical [`Hostname`] form, so it is returned as text ready to place in a URI.
+pub async fn sip_domain(database: &Database, id: &TenantId) -> Result<Option<String>> {
+    if !is_uuid(id.as_str()) {
+        return Ok(None);
+    }
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT sip_domain FROM tenants WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?;
+    Ok(row.and_then(|row| row.get::<_, Option<String>>(0)))
+}
+
 /// Give an organisation the SIP domain its phones register in, or take it away with `None`. An IP
 /// address and a domain another organisation has are refused. Credentials issued for an earlier
 /// domain stop being served, since their digests were made for that domain.

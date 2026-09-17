@@ -56,6 +56,52 @@ impl CallControl for LiveCall {
                 .map_err(verb_error)
         })
     }
+
+    fn dial(&self, aors: Vec<String>, timeout_ms: u64) -> VerbFuture<'_> {
+        Box::pin(async move {
+            let targets: Vec<serde_json::Value> = aors
+                .iter()
+                .map(|aor| serde_json::json!({ "aor": aor }))
+                .collect();
+            // siphon-sip's dial timeout is whole seconds, at least one; round up so a sub-second ring
+            // is not truncated to zero.
+            let timeout_secs = timeout_ms.div_ceil(1000).max(1);
+            self.call
+                .command(
+                    "dial",
+                    serde_json::json!({
+                        "targets": targets,
+                        "strategy": "parallel",
+                        "timeout": timeout_secs,
+                    }),
+                )
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+}
+
+/// Which ring outcome a `DialFailed` payload (`{code, reason, timed_out}`) is: a timeout is no answer,
+/// a busy code is busy, and anything else (unreachable, declined, no registered contact) is
+/// unreachable.
+fn dial_failed(payload: &serde_json::Value) -> CallInput {
+    let timed_out = payload
+        .get("timed_out")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let code = payload
+        .get("code")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if timed_out {
+        CallInput::RingNoAnswer
+    } else if code == 486 || code == 600 {
+        // 486 Busy Here, 600 Busy Everywhere.
+        CallInput::RingBusy
+    } else {
+        CallInput::RingUnavailable
+    }
 }
 
 /// What a control-plane error means for the call.
@@ -109,6 +155,22 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
                 // Stopped or superseded: the flow already moved on, so there is nothing to deliver.
                 _ => None,
             },
+            // A dial's failure or timeout: the caller stays parked, so the flow takes the ring's
+            // busy / unreachable / no-answer port.
+            SipEvent::Other(name) if name == "DialFailed" => Some(dial_failed(&event.payload)),
+            // A dial's success: siphon-sip answers the caller and bridges the pair, and (once it
+            // surfaces the answer on the caller leg — upstream P2 residual) reports it as a state
+            // change to "answered". Until it emits that on the dial path this never fires, so a ring
+            // shows no answer; the failure ports above already work.
+            SipEvent::ChannelStateChange
+                if event
+                    .payload
+                    .get("state")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("answered") =>
+            {
+                Some(CallInput::RingAnswered)
+            }
             other => {
                 tracing::debug!(
                     channel = call.channel_id(),
@@ -153,6 +215,28 @@ mod tests {
                 code: "InvalidState".to_owned(),
                 message: "already answered".to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn a_dial_failure_maps_to_the_right_ring_outcome() {
+        use serde_json::json;
+        assert_eq!(
+            dial_failed(&json!({ "code": 408, "reason": "timeout", "timed_out": true })),
+            CallInput::RingNoAnswer
+        );
+        assert_eq!(
+            dial_failed(&json!({ "code": 486, "reason": "Busy Here", "timed_out": false })),
+            CallInput::RingBusy
+        );
+        assert_eq!(
+            dial_failed(&json!({ "code": 480, "reason": "Unavailable", "timed_out": false })),
+            CallInput::RingUnavailable
+        );
+        // No registered contact reads as unreachable.
+        assert_eq!(
+            dial_failed(&json!({ "code": 404, "reason": "no contact", "timed_out": false })),
+            CallInput::RingUnavailable
         );
     }
 

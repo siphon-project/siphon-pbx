@@ -1,12 +1,14 @@
 //! What each flow command becomes on the control plane of the connected siphon-sip.
 //!
 //! siphon-sip 1.9.0 anchors a handed-over call's media on the engine, so a flow can answer, play
-//! prompts and collect keypresses. It still has no verb to ring a phone while the caller stays
-//! unanswered, and no recording verb, so those steps are refused here with the reason and the call
-//! ends as a flow error rather than getting a 200 with nothing behind it.
+//! prompts and collect keypresses; its `dial` verb rings a registered phone while the caller stays
+//! unanswered, so a ring becomes a dial to the extensions' addresses-of-record (the actor turns the
+//! extension numbers into those, since it knows the organisation). Recording has no verb yet, so
+//! voicemail and queues are refused here with the reason and the call ends as a flow error rather than
+//! getting a 200 with nothing behind it.
 
 use siphon_pbx_flow::executor::{Command, HangupCause, TimerId};
-use siphon_pbx_flow::ids::PromptId;
+use siphon_pbx_flow::ids::{ExtensionId, PromptId};
 
 /// What the adapter does for one command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +19,12 @@ pub enum Action {
     Play { prompt: PromptId },
     /// Stop whatever is playing.
     Stop,
+    /// Ring these extensions as B-legs of the unanswered caller for at most `timeout_ms`. The actor
+    /// resolves each extension to its address-of-record before dialling.
+    Ring {
+        targets: Vec<ExtensionId>,
+        timeout_ms: u64,
+    },
     /// End the call: hang up if it was answered, else reject with this final response.
     End {
         unanswered_code: u16,
@@ -32,11 +40,10 @@ pub enum Action {
     Unsupported { reason: &'static str },
 }
 
-const NO_RINGING: &str =
-    "the connected siphon-sip has no verb to ring a phone while the caller stays unanswered";
 const NO_RECORDING: &str =
     "the connected siphon-sip has no verb to record a call, so voicemail is not available";
-const NO_QUEUE: &str = "a queue rings agents to connect the caller, which needs the ring verb the connected siphon-sip does not offer for a handed-over call";
+const NO_QUEUE: &str =
+    "queues are not available yet: connecting a queued caller to an agent is not wired up";
 
 /// What `command` becomes on the connected siphon-sip.
 pub fn translate(command: &Command) -> Action {
@@ -72,7 +79,13 @@ pub fn translate(command: &Command) -> Action {
         Command::PlayTone { .. } | Command::Record { .. } => Action::Unsupported {
             reason: NO_RECORDING,
         },
-        Command::Ring { .. } => Action::Unsupported { reason: NO_RINGING },
+        Command::Ring {
+            targets,
+            timeout_ms,
+        } => Action::Ring {
+            targets: targets.clone(),
+            timeout_ms: *timeout_ms,
+        },
         Command::JoinQueue { .. } => Action::Unsupported { reason: NO_QUEUE },
         Command::CancelRing | Command::StopRecording | Command::LeaveQueue => Action::Nothing,
     }
@@ -143,15 +156,23 @@ mod tests {
     }
 
     #[test]
-    fn a_ringing_phone_a_recording_or_a_queue_is_refused_with_its_reason() {
+    fn ringing_extensions_becomes_a_dial_carrying_its_timeout() {
+        assert_eq!(
+            translate(&Command::Ring {
+                targets: vec![ExtensionId::from("201"), ExtensionId::from("202")],
+                timeout_ms: 20_000,
+            }),
+            Action::Ring {
+                targets: vec![ExtensionId::from("201"), ExtensionId::from("202")],
+                timeout_ms: 20_000,
+            }
+        );
+    }
+
+    #[test]
+    fn a_recording_or_a_queue_is_refused_with_its_reason() {
         let cases = [
             (Command::PlayTone { tone: Tone::Beep }, "voicemail"),
-            (
-                Command::Ring {
-                    targets: vec![ExtensionId::from("201")],
-                },
-                "ring",
-            ),
             (
                 Command::Record {
                     mailbox: MailboxId::from("general"),

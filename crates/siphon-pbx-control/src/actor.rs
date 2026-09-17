@@ -38,6 +38,16 @@ pub enum CallInput {
     PlaybackFinished,
     /// The prompt that was playing failed at the engine; the flow cannot wait for it.
     PlaybackFailed { reason: String },
+    /// A dialled extension answered; siphon-sip has answered the caller and bridged the pair. Which
+    /// extension is not carried (the control plane does not say yet), so the actor names the one it
+    /// dialled.
+    RingAnswered,
+    /// Every dialled extension was busy.
+    RingBusy,
+    /// No dialled extension could be reached (none registered, or all declined).
+    RingUnavailable,
+    /// The ring reached its timeout with nobody answering.
+    RingNoAnswer,
 }
 
 /// A call siphon-sip handed over, read and ready for its actor.
@@ -203,6 +213,7 @@ pub async fn run(
         sip_call_id,
         timers: Timers::default(),
         answered: false,
+        ringing: Vec::new(),
         final_code: None,
         unsupported: Vec::new(),
     };
@@ -211,7 +222,7 @@ pub async fn run(
         .await;
     while !executor.is_finished() {
         let event = tokio::select! {
-            input = mailbox.recv() => event_for(input),
+            input = mailbox.recv() => calling.event_for(input),
             () = sleep_until(calling.timers.next_deadline()) => {
                 match calling.timers.take_due(Instant::now()) {
                     Some(timer) => Event::TimerFired { timer },
@@ -276,6 +287,9 @@ struct Calling<'a> {
     timers: Timers,
     /// Whether the caller has been answered: once it has, ending the call is a hang-up, not a reject.
     answered: bool,
+    /// The extensions of the ring now under way, so an answer (which the control plane does not tag
+    /// with the extension) is recorded against the one that was dialled.
+    ringing: Vec<siphon_pbx_flow::ids::ExtensionId>,
     final_code: Option<u16>,
     unsupported: Vec<&'static str>,
 }
@@ -372,6 +386,48 @@ impl Calling<'_> {
                     );
                 }
                 Step::Next
+            }
+            Action::Ring {
+                targets,
+                timeout_ms,
+            } => {
+                let domain = match services.resolver.sip_domain(tenant).await {
+                    Ok(Some(domain)) => domain,
+                    Ok(None) => {
+                        tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            "the organisation has no SIP domain, so its extensions cannot be dialled"
+                        );
+                        return self.fail(
+                            "the organisation has no SIP domain, so its extensions cannot be dialled",
+                            executor,
+                            services,
+                            directory,
+                        );
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            %error,
+                            "cannot look up the organisation's SIP domain to dial an extension"
+                        );
+                        return self.fail(
+                            "the organisation's SIP domain could not be looked up",
+                            executor,
+                            services,
+                            directory,
+                        );
+                    }
+                };
+                let aors: Vec<String> = targets
+                    .iter()
+                    .map(|extension| format!("sip:{}@{domain}", extension.as_str()))
+                    .collect();
+                self.ringing = targets;
+                match self.control.dial(aors, timeout_ms).await {
+                    Ok(()) => Step::Next,
+                    Err(error) => self.verb_failed(command, error, executor, services, directory),
+                }
             }
             Action::End {
                 unanswered_code,
@@ -486,6 +542,42 @@ impl Calling<'_> {
             ),
         }
     }
+
+    /// What the executor hears for something that happened to a call it is still driving. A ring
+    /// answer is named against the extension being dialled, since the control plane does not carry it,
+    /// and marks the call answered: siphon-sip answered the caller and bridged the pair.
+    fn event_for(&mut self, input: Option<CallInput>) -> Event {
+        match input {
+            Some(CallInput::Ended { reason }) if reason == "cancelled" || reason == "bye" => {
+                Event::CallerHungUp
+            }
+            Some(CallInput::Ended { reason }) => Event::CommandFailed {
+                reason: format!("siphon-sip ended the call ({reason})"),
+            },
+            Some(CallInput::Digit { key }) => Event::Digit { key },
+            Some(CallInput::PlaybackFinished) => Event::PlaybackFinished,
+            Some(CallInput::PlaybackFailed { reason }) => Event::CommandFailed {
+                reason: format!("a prompt failed to play ({reason})"),
+            },
+            Some(CallInput::RingAnswered) => {
+                self.answered = true;
+                self.final_code = Some(200);
+                Event::RingAnswered {
+                    by: self
+                        .ringing
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| siphon_pbx_flow::ids::ExtensionId::from(String::new())),
+                }
+            }
+            Some(CallInput::RingBusy) => Event::RingBusy,
+            Some(CallInput::RingUnavailable) => Event::RingUnavailable,
+            Some(CallInput::RingNoAnswer) => Event::RingNoAnswer,
+            None => Event::CommandFailed {
+                reason: "the control connection closed".to_owned(),
+            },
+        }
+    }
 }
 
 /// End a call that never entered a flow.
@@ -501,6 +593,7 @@ async fn refuse(
         sip_call_id,
         timers: Timers::default(),
         answered: false,
+        ringing: Vec::new(),
         final_code: Some(code),
         unsupported: Vec::new(),
     };
@@ -509,26 +602,6 @@ async fn refuse(
         ending,
         final_code: Some(code),
         unsupported: Vec::new(),
-    }
-}
-
-/// What the executor hears for something that happened to a call it is still driving.
-fn event_for(input: Option<CallInput>) -> Event {
-    match input {
-        Some(CallInput::Ended { reason }) if reason == "cancelled" || reason == "bye" => {
-            Event::CallerHungUp
-        }
-        Some(CallInput::Ended { reason }) => Event::CommandFailed {
-            reason: format!("siphon-sip ended the call ({reason})"),
-        },
-        Some(CallInput::Digit { key }) => Event::Digit { key },
-        Some(CallInput::PlaybackFinished) => Event::PlaybackFinished,
-        Some(CallInput::PlaybackFailed { reason }) => Event::CommandFailed {
-            reason: format!("a prompt failed to play ({reason})"),
-        },
-        None => Event::CommandFailed {
-            reason: "the control connection closed".to_owned(),
-        },
     }
 }
 
@@ -619,6 +692,27 @@ mod tests {
         Stop,
         Hangup,
         Reject(u16, &'static str),
+        Dial(Vec<String>),
+    }
+
+    /// What a scripted ring leads to, delivered as the ring event after a successful dial.
+    #[derive(Debug, Clone, Copy)]
+    enum RingResult {
+        Answered,
+        Busy,
+        Unavailable,
+        NoAnswer,
+    }
+
+    impl RingResult {
+        fn input(self) -> CallInput {
+            match self {
+                RingResult::Answered => CallInput::RingAnswered,
+                RingResult::Busy => CallInput::RingBusy,
+                RingResult::Unavailable => CallInput::RingUnavailable,
+                RingResult::NoAnswer => CallInput::RingNoAnswer,
+            }
+        }
     }
 
     /// How a fake call behaves: which verbs it refuses, what the media backend does after a play, and
@@ -630,6 +724,9 @@ mod tests {
         play: Option<VerbError>,
         reject: Option<VerbError>,
         hangup: Option<VerbError>,
+        dial: Option<VerbError>,
+        /// What a successful dial's ring leads to, delivered as its ring event.
+        ring: Option<RingResult>,
         /// The events the media backend delivers after each successful play, in order; an empty list
         /// for a play means it just finishes.
         after_play: Vec<Vec<CallInput>>,
@@ -646,6 +743,8 @@ mod tests {
         stop: Result<(), VerbError>,
         hangup: Result<(), VerbError>,
         reject: Result<(), VerbError>,
+        dial: Result<(), VerbError>,
+        ring: Option<RingResult>,
     }
 
     impl FakeControl {
@@ -659,6 +758,8 @@ mod tests {
                 stop: Ok(()),
                 hangup: plan.hangup.clone().map_or(Ok(()), Err),
                 reject: plan.reject.clone().map_or(Ok(()), Err),
+                dial: plan.dial.clone().map_or(Ok(()), Err),
+                ring: plan.ring,
             }
         }
 
@@ -681,6 +782,16 @@ mod tests {
                 .into_iter()
                 .filter_map(|verb| match verb {
                     Verb::Reject(code, phrase) => Some((code, phrase)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn dials(&self) -> Vec<Vec<String>> {
+            self.verbs()
+                .into_iter()
+                .filter_map(|verb| match verb {
+                    Verb::Dial(aors) => Some(aors),
                     _ => None,
                 })
                 .collect()
@@ -750,6 +861,35 @@ mod tests {
             self.record(Verb::Reject(code, phrase));
             self.settle(self.reject.clone())
         }
+
+        fn dial(&self, aors: Vec<String>, _timeout_ms: u64) -> VerbFuture<'_> {
+            self.record(Verb::Dial(aors));
+            let result = self.dial.clone();
+            // An accepted dial is followed by its scripted ring outcome; an answered ring then bridges
+            // the pair, so the call runs until the caller hangs up (delivered here as its end). A dial
+            // that finds the call gone is followed by the call's end.
+            let bye = || CallInput::Ended {
+                reason: "bye".to_owned(),
+            };
+            let follow: Vec<CallInput> = if result.is_ok() {
+                match self.ring {
+                    Some(RingResult::Answered) => vec![CallInput::RingAnswered, bye()],
+                    Some(other) => vec![other.input()],
+                    None => Vec::new(),
+                }
+            } else if matches!(result, Err(VerbError::Gone)) {
+                vec![bye()]
+            } else {
+                Vec::new()
+            };
+            let events = self.events.clone();
+            Box::pin(async move {
+                for event in follow {
+                    let _ = events.send(event).await;
+                }
+                result
+            })
+        }
     }
 
     #[derive(Default)]
@@ -787,12 +927,31 @@ mod tests {
         NeverAnswers,
     }
 
-    struct FakeResolver(Lookup);
+    struct FakeResolver {
+        lookup: Lookup,
+        sip_domain: Option<String>,
+    }
+
+    impl FakeResolver {
+        fn new(lookup: Lookup) -> Self {
+            Self {
+                lookup,
+                sip_domain: Some("office.test".to_owned()),
+            }
+        }
+
+        fn without_sip_domain(lookup: Lookup) -> Self {
+            Self {
+                lookup,
+                sip_domain: None,
+            }
+        }
+    }
 
     impl FlowResolver for FakeResolver {
         fn resolve<'a>(&'a self, number: &'a str, _now: jiff::Timestamp) -> ResolveFuture<'a> {
             Box::pin(async move {
-                match &self.0 {
+                match &self.lookup {
                     Lookup::Live(flow) => Ok(Resolution::Live {
                         tenant: TenantId::new(TENANT),
                         flow_id: FlowId::new(FLOW),
@@ -809,6 +968,11 @@ mod tests {
                     }
                 }
             })
+        }
+
+        fn sip_domain<'a>(&'a self, _tenant: &'a TenantId) -> crate::resolve::SipDomainFuture<'a> {
+            let domain = self.sip_domain.clone();
+            Box::pin(async move { Ok(domain) })
         }
     }
 
@@ -1008,6 +1172,7 @@ mod tests {
         summary: CallSummary,
         verbs: Vec<Verb>,
         rejects: Vec<(u16, &'static str)>,
+        dials: Vec<Vec<String>>,
         prompts_played: Vec<PromptId>,
         records: Vec<CallRecord>,
         claims: Vec<(TenantId, String, jiff::Timestamp)>,
@@ -1019,6 +1184,15 @@ mod tests {
 
     async fn run_call(
         lookup: Lookup,
+        handover: Handover,
+        plan: Plan,
+        history: FakeHistory,
+    ) -> Finished {
+        run_call_with(FakeResolver::new(lookup), handover, plan, history).await
+    }
+
+    async fn run_call_with(
+        resolver: FakeResolver,
         handover: Handover,
         plan: Plan,
         history: FakeHistory,
@@ -1035,7 +1209,7 @@ mod tests {
         }
         let control = FakeControl::new(sender.clone(), &plan);
         let services = Services {
-            resolver: Arc::new(FakeResolver(lookup)),
+            resolver: Arc::new(resolver),
             history: Arc::clone(&history) as Arc<dyn CallHistory>,
             prompts: Arc::clone(&prompts) as Arc<dyn PromptSource>,
             clock: Arc::new(FixedClock),
@@ -1046,6 +1220,7 @@ mod tests {
             summary,
             verbs: control.verbs(),
             rejects: control.rejects(),
+            dials: control.dials(),
             prompts_played: prompts.requested(),
             records: history.records(),
             claims: history.claims(),
@@ -1268,10 +1443,120 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_ring_is_refused_with_500_and_leaves_no_timer_running() {
-        let finished = call(Lookup::Live(ring_flow()), handover(Some(NUMBER))).await;
+    async fn a_ring_dials_the_extensions_address_of_record_and_an_answer_connects_the_caller() {
+        let plan = Plan {
+            ring: Some(RingResult::Answered),
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        // The extension was dialled by its address-of-record in the organisation's SIP domain, and no
+        // reject was sent (siphon-sip answers the caller on the dial's first 2xx).
+        assert_eq!(finished.dials, vec![vec!["sip:201@office.test".to_owned()]]);
+        assert!(finished.rejects.is_empty(), "{:?}", finished.rejects);
+        assert!(finished.summary.unsupported.is_empty());
+        assert_eq!(finished.summary.final_code, Some(200));
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(record.final_code, Some(200));
+        assert_eq!(
+            record.outcome,
+            Outcome::Answered {
+                by: ExtensionId::from("201")
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_extension_takes_the_ring_to_its_busy_port() {
+        let plan = Plan {
+            ring: Some(RingResult::Busy),
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.dials, vec![vec!["sip:201@office.test".to_owned()]]);
+        // The busy port leads to a hang-up on the still-unanswered caller: a 480, not a BYE.
+        assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "desk", "bye"]);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_extension_takes_the_ring_to_its_unavailable_port() {
+        let plan = Plan {
+            ring: Some(RingResult::Unavailable),
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.dials, vec![vec!["sip:201@office.test".to_owned()]]);
+        assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "desk", "bye"]);
+    }
+
+    #[tokio::test]
+    async fn a_ring_nobody_answers_takes_the_no_answer_port() {
+        let plan = Plan {
+            ring: Some(RingResult::NoAnswer),
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);
+        assert!(finished.summary.unsupported.is_empty());
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(&record.outcome, Outcome::HungUp { node } if *node == NodeId::from("bye")),
+            "{:?}",
+            record.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ring_without_a_sip_domain_ends_as_a_flow_error() {
+        let finished = run_call_with(
+            FakeResolver::without_sip_domain(Lookup::Live(ring_flow())),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        // No SIP domain to build the address-of-record, so the ring never went out and the flow errors.
+        assert!(finished.dials.is_empty(), "{:?}", finished.dials);
         assert_eq!(finished.rejects, vec![(500, "Server Internal Error")]);
-        assert_eq!(finished.summary.unsupported, vec!["ring"]);
         let [record] = finished.records.as_slice() else {
             panic!("expected one record, got {:?}", finished.records);
         };
@@ -1279,7 +1564,7 @@ mod tests {
             matches!(
                 &record.outcome,
                 Outcome::FlowError { node: Some(node), message }
-                    if *node == NodeId::from("desk") && message.contains("ring")
+                    if *node == NodeId::from("desk") && message.contains("SIP domain")
             ),
             "{:?}",
             record.outcome

@@ -40,4 +40,10 @@ pub trait CallControl: Send + Sync + 'static {
     fn hangup(&self) -> VerbFuture<'_>;
     /// End the unanswered call with this final response.
     fn reject(&self, code: u16, phrase: &'static str) -> VerbFuture<'_>;
+    /// Ring these address-of-record targets as B-legs of the still-unanswered caller for at most
+    /// `timeout_ms`; siphon-sip forks to each registered contact and, on the first answer, answers the
+    /// caller and bridges the pair itself. The outcome arrives as events, not this reply: a ring event
+    /// ([`crate::actor::CallInput::RingAnswered`] / `RingBusy` / `RingUnavailable` / `RingNoAnswer`).
+    /// A reply of `Ok` only means the ring was accepted and is under way.
+    fn dial(&self, aors: Vec<String>, timeout_ms: u64) -> VerbFuture<'_>;
 }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use siphon_pbx_core::db::Database;
-use siphon_pbx_core::{FlowId, TenantId, directory, flows};
+use siphon_pbx_core::{FlowId, TenantId, directory, flows, tenants};
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::model::Flow;
 
@@ -33,10 +33,18 @@ pub enum Resolution {
 pub type ResolveFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Resolution, siphon_pbx_core::Error>> + Send + 'a>>;
 
-/// Finds the flow a dialled number enters.
+/// An organisation's SIP domain lookup, once it arrives.
+pub type SipDomainFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<String>, siphon_pbx_core::Error>> + Send + 'a>>;
+
+/// Finds the flow a dialled number enters, and how to reach an extension.
 pub trait FlowResolver: Send + Sync + 'static {
     /// The flow `number` enters, with the directory as it stands at `now`.
     fn resolve<'a>(&'a self, number: &'a str, now: Timestamp) -> ResolveFuture<'a>;
+    /// The organisation's SIP domain, for building an extension's address-of-record
+    /// `sip:<number>@<domain>` to dial. `None` when it has no SIP domain, so extensions cannot be
+    /// dialled.
+    fn sip_domain<'a>(&'a self, tenant: &'a TenantId) -> SipDomainFuture<'a>;
 }
 
 /// Resolves against the database.
@@ -66,5 +74,9 @@ impl FlowResolver for DatabaseResolver {
                 directory: Arc::new(directory),
             })
         })
+    }
+
+    fn sip_domain<'a>(&'a self, tenant: &'a TenantId) -> SipDomainFuture<'a> {
+        Box::pin(async move { tenants::sip_domain(&self.database, tenant).await })
     }
 }
