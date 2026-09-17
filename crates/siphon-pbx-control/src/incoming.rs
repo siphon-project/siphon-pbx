@@ -9,6 +9,9 @@
 pub struct IncomingCall {
     /// The user part of the Request-URI; none when the URI has no user part.
     pub dialled_number: Option<String>,
+    /// The host part of the Request-URI (the domain the call was placed to), lower-cased; none when
+    /// the URI has no host. It is how an internal call to an extension finds the organisation.
+    pub dialled_domain: Option<String>,
     /// The user part of the From URI, empty when it has none.
     pub caller_number: String,
     /// The From display name, empty when none was sent.
@@ -51,9 +54,26 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
     let (caller_name, from_uri) = name_addr(from);
     Ok(IncomingCall {
         dialled_number,
+        dialled_domain: uri_host(ruri),
         caller_number: uri_user(from_uri).flatten().unwrap_or_default(),
         caller_name,
     })
+}
+
+/// The host part of a sip or sips URI — the domain a call is going to — lower-cased, without a port or
+/// parameters. `None` for a tel URI, another scheme, or a URI with no host.
+fn uri_host(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once(':')?;
+    if !(scheme.eq_ignore_ascii_case("sip") || scheme.eq_ignore_ascii_case("sips")) {
+        return None;
+    }
+    let before_headers = rest.split('?').next().unwrap_or(rest);
+    let hostport = match before_headers.split_once('@') {
+        Some((_userinfo, hostport)) => hostport,
+        None => before_headers,
+    };
+    let host = hostport.split([':', ';']).next().unwrap_or_default();
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
 /// The user part of a sip, sips or tel URI: `Some(None)` when the URI has none, `None` when it is a
@@ -180,6 +200,19 @@ mod tests {
         ))
         .expect("parse");
         assert_eq!(call.dialled_number.as_deref(), Some("+15550100"));
+    }
+
+    #[test]
+    fn the_dialled_domain_is_the_host_of_the_request_uri_lower_cased_without_a_port() {
+        for (ruri, expected) in [
+            ("sip:202@Office.Test;transport=udp", Some("office.test")),
+            ("sips:202@pbx.example.com:5061", Some("pbx.example.com")),
+            ("sip:pbx.example.com", Some("pbx.example.com")),
+            ("tel:+15550100", None),
+        ] {
+            let call = parse(&payload(ruri, FROM)).expect("parse");
+            assert_eq!(call.dialled_domain.as_deref(), expected, "{ruri}");
+        }
     }
 
     #[test]

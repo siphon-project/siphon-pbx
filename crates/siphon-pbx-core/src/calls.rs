@@ -22,7 +22,9 @@ pub struct CallRecord {
     pub dialled_number: String,
     pub caller_number: String,
     pub caller_name: String,
-    pub flow_id: FlowId,
+    /// The stored flow the call ran, or `None` for a call an auto-generated flow handled (an internal
+    /// call to an extension), which is not stored. `flow_version` is 0 then.
+    pub flow_id: Option<FlowId>,
     pub flow_version: i32,
     pub started_at: jiff::Timestamp,
     pub ended_at: jiff::Timestamp,
@@ -80,6 +82,7 @@ pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
     let outcome = to_stored("call outcome", &call.outcome)?;
     let trace = to_stored("call trace", &call.trace)?;
     let final_code = call.final_code.map(i32::from);
+    let flow_id = call.flow_id.as_ref().map(FlowId::as_str);
     let connection = database.get().await?;
     connection
         .execute(
@@ -93,7 +96,7 @@ pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
                 &call.dialled_number,
                 &call.caller_number,
                 &call.caller_name,
-                &call.flow_id.as_str(),
+                &flow_id,
                 &call.flow_version,
                 &time::system_time(call.started_at),
                 &time::system_time(call.ended_at),

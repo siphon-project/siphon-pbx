@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Integration tests against a real Postgres; see siphon-pbx-core's feature of the same name.
+postgres-tests = ["siphon-pbx-core/postgres-tests"]
+
 [dependencies]
 jiff.workspace = true
 serde_json.workspace = true

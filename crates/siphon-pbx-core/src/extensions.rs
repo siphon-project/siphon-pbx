@@ -43,6 +43,19 @@ pub fn check_number(number: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether an extension with this number exists in the organisation. Used to decide whether a dialled
+/// internal number should be rung directly (an internal call needs no flow).
+pub async fn exists(database: &Database, tenant: &TenantId, number: &str) -> Result<bool> {
+    let connection = database.get().await?;
+    Ok(connection
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2)",
+            &[&tenant.as_str(), &number],
+        )
+        .await?
+        .get(0))
+}
+
 /// All extensions, by number.
 pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extension>> {
     let connection = database.get().await?;

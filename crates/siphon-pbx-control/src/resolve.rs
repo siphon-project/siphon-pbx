@@ -2,7 +2,10 @@
 //!
 //! A resolver is a trait so a call's actor can be tested without a database. The live resolver reads
 //! the number's live flow version and a fresh directory snapshot; both pieces are covered by the core
-//! crate's Postgres tests.
+//! crate's Postgres tests. A dialled number no flow claims that is an extension of the organisation the
+//! call was placed to is rung directly, through a flow synthesised here — an internal call needs no
+//! flow, and running it through the one executor keeps flows-are-data (this one is generated, not
+//! stored).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -10,22 +13,30 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use siphon_pbx_core::db::Database;
-use siphon_pbx_core::{FlowId, TenantId, directory, flows, tenants};
+use siphon_pbx_core::hostnames::Hostname;
+use siphon_pbx_core::{FlowId, TenantId, directory, extensions, flows, tenants};
 use siphon_pbx_flow::directory::StaticDirectory;
-use siphon_pbx_flow::model::Flow;
+use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId};
+use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, RingExtension, port};
+
+/// How long a directly-dialled extension rings before the call gives up.
+const AUTO_RING_SECS: u16 = 30;
 
 /// What a dialled number leads to.
 #[derive(Debug, Clone)]
 pub enum Resolution {
-    /// The live version of the flow claiming the number, and the directory it runs against.
+    /// The flow the number enters — a stored flow, or one synthesised to ring an extension — and the
+    /// directory it runs against.
     Live {
         tenant: TenantId,
-        flow_id: FlowId,
+        /// The stored flow's id, or `None` for a synthesised internal-ring flow.
+        flow_id: Option<FlowId>,
+        /// The stored flow's version, or 0 for a synthesised one.
         version: i32,
         flow: Arc<Flow>,
         directory: Arc<StaticDirectory>,
     },
-    /// No published flow claims the number.
+    /// No flow claims the number and it is not an extension to ring.
     Unknown,
 }
 
@@ -39,8 +50,15 @@ pub type SipDomainFuture<'a> =
 
 /// Finds the flow a dialled number enters, and how to reach an extension.
 pub trait FlowResolver: Send + Sync + 'static {
-    /// The flow `number` enters, with the directory as it stands at `now`.
-    fn resolve<'a>(&'a self, number: &'a str, now: Timestamp) -> ResolveFuture<'a>;
+    /// The flow `number` enters, with the directory as it stands at `now`. `domain` is the host part
+    /// of the Request-URI (the organisation the call was placed to), used to ring an internal
+    /// extension when no stored flow claims the number.
+    fn resolve<'a>(
+        &'a self,
+        number: &'a str,
+        domain: Option<&'a str>,
+        now: Timestamp,
+    ) -> ResolveFuture<'a>;
     /// The organisation's SIP domain, for building an extension's address-of-record
     /// `sip:<number>@<domain>` to dial. `None` when it has no SIP domain, so extensions cannot be
     /// dialled.
@@ -60,17 +78,40 @@ impl DatabaseResolver {
 }
 
 impl FlowResolver for DatabaseResolver {
-    fn resolve<'a>(&'a self, number: &'a str, now: Timestamp) -> ResolveFuture<'a> {
+    fn resolve<'a>(
+        &'a self,
+        number: &'a str,
+        domain: Option<&'a str>,
+        now: Timestamp,
+    ) -> ResolveFuture<'a> {
         Box::pin(async move {
-            let Some(live) = flows::live_for_number(&self.database, number).await? else {
+            if let Some(live) = flows::live_for_number(&self.database, number).await? {
+                let directory = directory::load(&self.database, &live.tenant, now).await?;
+                return Ok(Resolution::Live {
+                    tenant: live.tenant,
+                    flow_id: Some(live.flow_id),
+                    version: live.version,
+                    flow: Arc::new(live.document),
+                    directory: Arc::new(directory),
+                });
+            }
+            // No stored flow claims the number. If it is an extension of the organisation the call was
+            // placed to, ring it directly — an internal call needs no flow.
+            let Some(domain) = domain.and_then(|host| Hostname::parse(host).ok()) else {
                 return Ok(Resolution::Unknown);
             };
-            let directory = directory::load(&self.database, &live.tenant, now).await?;
+            let Some(tenant) = tenants::with_sip_domain(&self.database, &domain).await? else {
+                return Ok(Resolution::Unknown);
+            };
+            if !extensions::exists(&self.database, &tenant, number).await? {
+                return Ok(Resolution::Unknown);
+            }
+            let directory = directory::load(&self.database, &tenant, now).await?;
             Ok(Resolution::Live {
-                tenant: live.tenant,
-                flow_id: live.flow_id,
-                version: live.version,
-                flow: Arc::new(live.document),
+                tenant,
+                flow_id: None,
+                version: 0,
+                flow: Arc::new(auto_ring_flow(number)),
                 directory: Arc::new(directory),
             })
         })
@@ -78,5 +119,75 @@ impl FlowResolver for DatabaseResolver {
 
     fn sip_domain<'a>(&'a self, tenant: &'a TenantId) -> SipDomainFuture<'a> {
         Box::pin(async move { tenants::sip_domain(&self.database, tenant).await })
+    }
+}
+
+/// The flow an internal call to `number` runs: ring the extension, and hang up if it is not answered.
+/// An answered ring ends the flow on its own.
+pub fn auto_ring_flow(number: &str) -> Flow {
+    let node = |id: &str, block: Block| Node {
+        id: NodeId::from(id),
+        position: Position::default(),
+        label: None,
+        block,
+    };
+    let edge = |from: &str, name: &str, to: &str| Edge {
+        from: NodeId::from(from),
+        port: PortId::from(name),
+        to: NodeId::from(to),
+    };
+    Flow {
+        name: format!("Extension {number}"),
+        nodes: vec![
+            node(
+                "inbound",
+                Block::Inbound(Inbound {
+                    numbers: vec![number.to_owned()],
+                }),
+            ),
+            node(
+                "ring",
+                Block::RingExtension(RingExtension {
+                    extension: ExtensionId::from(number.to_owned()),
+                    timeout_secs: AUTO_RING_SECS,
+                }),
+            ),
+            node("done", Block::HangUp),
+        ],
+        edges: vec![
+            edge("inbound", port::NEXT, "ring"),
+            edge("ring", port::NO_ANSWER, "done"),
+            edge("ring", port::BUSY, "done"),
+            edge("ring", port::UNAVAILABLE, "done"),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_auto_ring_flow_rings_the_dialled_extension() {
+        let flow = auto_ring_flow("202");
+        assert_eq!(flow.name, "Extension 202");
+        let inbound = flow
+            .nodes
+            .iter()
+            .find_map(|node| match &node.block {
+                Block::Inbound(inbound) => Some(inbound),
+                _ => None,
+            })
+            .expect("an inbound block");
+        assert_eq!(inbound.numbers, vec!["202".to_owned()]);
+        let ring = flow
+            .nodes
+            .iter()
+            .find_map(|node| match &node.block {
+                Block::RingExtension(ring) => Some(ring),
+                _ => None,
+            })
+            .expect("a ring block");
+        assert_eq!(ring.extension.as_str(), "202");
     }
 }

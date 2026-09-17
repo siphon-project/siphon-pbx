@@ -146,7 +146,7 @@ pub async fn run(
                 unsupported: Vec::new(),
             };
         }
-        resolution = services.resolver.resolve(&number, started_at) => resolution,
+        resolution = services.resolver.resolve(&number, handover.call.dialled_domain.as_deref(), started_at) => resolution,
     };
     let (tenant, flow_id, version, flow, directory) = match resolution {
         Ok(Resolution::Live {
@@ -247,10 +247,10 @@ pub async fn run(
     };
     match &outcome {
         Outcome::FlowError { node, message } => {
-            tracing::error!(sip_call_id, %number, flow = %flow_id, version, ?node, message, "the call ended as a flow error");
+            tracing::error!(sip_call_id, %number, flow = ?flow_id, version, ?node, message, "the call ended as a flow error");
         }
         other => {
-            tracing::info!(sip_call_id, %number, flow = %flow_id, version, outcome = ?other, "the call ended");
+            tracing::info!(sip_call_id, %number, flow = ?flow_id, version, outcome = ?other, "the call ended");
         }
     }
     let ending = Ending::Flow(FlowEnding::of(&outcome));
@@ -937,6 +937,8 @@ mod tests {
 
     enum Lookup {
         Live(Flow),
+        /// A synthesised internal-ring flow (no stored flow, so no flow id).
+        Synthesised(Flow),
         Unknown,
         Fails,
         NeverAnswers,
@@ -964,13 +966,26 @@ mod tests {
     }
 
     impl FlowResolver for FakeResolver {
-        fn resolve<'a>(&'a self, number: &'a str, _now: jiff::Timestamp) -> ResolveFuture<'a> {
+        fn resolve<'a>(
+            &'a self,
+            number: &'a str,
+            _domain: Option<&'a str>,
+            _now: jiff::Timestamp,
+        ) -> ResolveFuture<'a> {
             Box::pin(async move {
                 match &self.lookup {
                     Lookup::Live(flow) => Ok(Resolution::Live {
                         tenant: TenantId::new(TENANT),
-                        flow_id: FlowId::new(FLOW),
+                        flow_id: Some(FlowId::new(FLOW)),
                         version: 3,
+                        flow: Arc::new(flow.clone()),
+                        directory: Arc::new(directory()),
+                    }),
+                    // A synthesised internal-ring flow: no stored flow, so no id and version 0.
+                    Lookup::Synthesised(flow) => Ok(Resolution::Live {
+                        tenant: TenantId::new(TENANT),
+                        flow_id: None,
+                        version: 0,
                         flow: Arc::new(flow.clone()),
                         directory: Arc::new(directory()),
                     }),
@@ -1177,6 +1192,7 @@ mod tests {
             sip_call_id: "e2e-1@example.invalid".to_owned(),
             call: IncomingCall {
                 dialled_number: dialled_number.map(str::to_owned),
+                dialled_domain: Some("office.test".to_owned()),
                 caller_number: "+15550142".to_owned(),
                 caller_name: "Test Caller".to_owned(),
             },
@@ -1316,7 +1332,7 @@ mod tests {
         assert_eq!(record.dialled_number, NUMBER);
         assert_eq!(record.caller_number, "+15550142");
         assert_eq!(record.caller_name, "Test Caller");
-        assert_eq!(record.flow_id, FlowId::new(FLOW));
+        assert_eq!(record.flow_id, Some(FlowId::new(FLOW)));
         assert_eq!(record.flow_version, 3);
         assert_eq!(record.final_code, Some(480));
         assert_eq!(
@@ -1609,6 +1625,40 @@ mod tests {
             ),
             "{:?}",
             record.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn a_directly_dialled_extension_rings_and_records_the_call_with_no_flow() {
+        // No stored flow claims 202, but it is an extension, so the resolver synthesises an internal-ring
+        // flow. The call rings the extension over the same dial path and records with no flow id.
+        let plan = Plan {
+            ring: Some(RingResult::Answered),
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::Synthesised(crate::resolve::auto_ring_flow("202")),
+            handover(Some("202")),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.dials, vec![vec!["sip:202@office.test".to_owned()]]);
+        assert!(finished.rejects.is_empty(), "{:?}", finished.rejects);
+        assert_eq!(finished.summary.final_code, Some(200));
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(record.dialled_number, "202");
+        // A synthesised flow is not stored, so the record names no flow.
+        assert_eq!(record.flow_id, None);
+        assert_eq!(record.flow_version, 0);
+        assert_eq!(
+            record.outcome,
+            Outcome::Answered {
+                by: ExtensionId::from("202")
+            }
         );
     }
 

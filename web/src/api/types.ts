@@ -538,7 +538,11 @@ export interface CallRecord {
   dialled_number: string;
   caller_number: string;
   caller_name: string;
-  /** The flow the call entered, while that flow still exists, and the name it has now. */
+  /**
+   * The flow the call entered, while that flow still exists, and the name it has now. Both are null
+   * for a call that entered no stored flow: a deleted flow (version kept) or an internal call to an
+   * extension, which is handled by an auto-generated flow and has version 0.
+   */
   flow_id: string | null;
   flow_name: string | null;
   flow_version: number;

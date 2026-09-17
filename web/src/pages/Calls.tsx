@@ -105,6 +105,11 @@ function OutcomePill({ call }: { call: CallRecord }) {
 
 /** The flow under the name it has now, and the version the call entered. */
 function FlowName({ call }: { call: CallRecord }) {
+  // A version-0 call with no flow entered no stored flow: it is an internal call to an extension,
+  // rung directly by an auto-generated flow (which is not stored, so it has no name or version).
+  if (call.flow_id === null && call.flow_version === 0) {
+    return <span className="faint">Direct to extension</span>;
+  }
   return (
     <span>
       {call.flow_name ?? <span className="faint">a deleted flow</span>}

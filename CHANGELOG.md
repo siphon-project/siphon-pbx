@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- Dial an extension and it rings, with no flow to build. When a number no stored flow claims is an
+  extension of the organisation the call was placed to, the resolver synthesises an internal-ring flow
+  (ring the extension, hang up if unanswered) and runs it through the same executor, so an internal call
+  needs no flow-builder work. A stored flow for a number still takes precedence. These calls record with
+  no flow, and the call log shows "Direct to extension".
+
 - Click an extension or a trunk to see its SIP layer. An extension opens its address-of-record, realm and
   password state, and, when its phone is registered, each contact with where it came from and when it
   expires. A trunk opens how it connects (carrier, transport), how it authenticates (digest username and
