@@ -32,6 +32,18 @@ export function ago(iso: string, now: number = Date.now()): string {
   return day(iso);
 }
 
+/** How long until a future moment, such as `in 58 min`; `expired` once it is past. */
+export function until(iso: string, now: number = Date.now()): string {
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return iso;
+  const seconds = Math.round((then - now) / 1000);
+  if (seconds <= 0) return "expired";
+  if (seconds < 60) return "in under a minute";
+  if (seconds < 3600) return `in ${Math.round(seconds / 60)} min`;
+  if (seconds < 86_400) return `in ${Math.round(seconds / 3600)} h`;
+  return day(iso);
+}
+
 /** A calendar day in the reader's language, such as `16 Sept 2026`. */
 export function day(iso: string): string {
   const then = Date.parse(iso);

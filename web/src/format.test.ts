@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ago, duration, initials, offset, weekdayTime } from "./format";
+import { ago, duration, initials, offset, until, weekdayTime } from "./format";
 
 describe("formatting", () => {
   it("reads lengths the way people say them", () => {
@@ -20,6 +20,14 @@ describe("formatting", () => {
     expect(ago("2026-09-16T15:27:40Z", now)).toBe("just now");
     expect(ago("2026-09-16T15:24:00Z", now)).toBe("4 min ago");
     expect(ago("2026-09-16T12:28:00Z", now)).toBe("3 h ago");
+  });
+
+  it("says how long until a future moment, and calls a past one expired", () => {
+    const now = Date.parse("2026-09-16T15:28:00Z");
+    expect(until("2026-09-16T16:26:00Z", now)).toBe("in 58 min");
+    expect(until("2026-09-16T16:28:00Z", now)).toBe("in 1 h");
+    expect(until("2026-09-16T15:28:30Z", now)).toBe("in under a minute");
+    expect(until("2026-09-16T15:27:00Z", now)).toBe("expired");
   });
 
   it("gives a moment in a zone on a 24-hour clock, even in a 12-hour locale", () => {

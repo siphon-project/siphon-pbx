@@ -9,6 +9,7 @@ import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
+import { ago, until } from "../format";
 import {
   DIRECTIONS,
   MAX_REGISTRATION_INTERVAL_SECS,
@@ -30,6 +31,7 @@ export function Trunks() {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<Trunk | null>(null);
   const [removing, setRemoving] = useState<Trunk | null>(null);
+  const [detail, setDetail] = useState<Trunk | null>(null);
 
   const load = useCallback(() => {
     api.trunks.list().then(setTrunks, toastError);
@@ -104,7 +106,13 @@ export function Trunks() {
               <tbody>
                 {trunks.map((trunk) => (
                   <tr key={trunk.id}>
-                    <td style={{ fontWeight: 500 }}>{trunk.name}</td>
+                    <td>
+                      <button type="button" className="rowlink" onClick={() => setDetail(trunk)} title="SIP details">
+                        <span className="rowlink-name" style={{ fontWeight: 500 }}>
+                          {trunk.name}
+                        </span>
+                      </button>
+                    </td>
                     <td className="muted">{DIRECTIONS.find((entry) => entry.value === trunk.direction)?.label}</td>
                     <td>
                       <span className="mono muted">{trunkAddress(trunk)}</span>{" "}
@@ -144,6 +152,9 @@ export function Trunks() {
           )}
         </div>
       </div>
+      {detail ? (
+        <TrunkDetail trunk={detail} registration={registrations.get(detail.id)} onClose={() => setDetail(null)} />
+      ) : null}
       {adding ? <TrunkEditor stored={null} onSaved={load} onClose={() => setAdding(false)} /> : null}
       {editing ? <TrunkEditor key={editing.id} stored={editing} onSaved={load} onClose={() => setEditing(null)} /> : null}
       {removing ? (
@@ -156,6 +167,138 @@ export function Trunks() {
         />
       ) : null}
     </>
+  );
+}
+
+/** The SIP layer behind one trunk: how it connects, how it authenticates, and its outbound registration. */
+function TrunkDetail({
+  trunk,
+  registration,
+  onClose,
+}: {
+  trunk: Trunk;
+  registration: TrunkRegistration | undefined;
+  onClose: () => void;
+}) {
+  const transport = TRANSPORTS.find((entry) => entry.value === trunk.transport)?.label ?? trunk.transport;
+  const direction = DIRECTIONS.find((entry) => entry.value === trunk.direction)?.label ?? trunk.direction;
+  return (
+    <Modal title={`Trunk “${trunk.name}”`} onClose={onClose} width={560}>
+      <div className="stack">
+        <div className="row" style={{ gap: 12, alignItems: "center" }}>
+          <span className="stack-tight" style={{ gap: 2 }}>
+            <span style={{ fontWeight: 600 }}>{trunk.name}</span>
+            <span className="faint">{direction}</span>
+          </span>
+          {trunk.registers ? (
+            <span style={{ marginLeft: "auto" }}>
+              <TrunkRegistrationCell trunk={trunk} registration={registration} />
+            </span>
+          ) : null}
+        </div>
+
+        <div className="stack-tight">
+          <span className="section-title">Connection</span>
+          <dl className="review">
+            <dt>Carrier</dt>
+            <dd className="mono">{trunkAddress(trunk)}</dd>
+            <dt>Transport</dt>
+            <dd className="mono">{transport}</dd>
+          </dl>
+        </div>
+
+        <div className="stack-tight">
+          <span className="section-title">Authentication</span>
+          {trunk.authentication === "digest" ? (
+            <dl className="review">
+              <dt>Method</dt>
+              <dd>Digest</dd>
+              <dt>Username</dt>
+              <dd className="mono">{trunk.username}</dd>
+              {trunk.realm ? (
+                <>
+                  <dt>Realm</dt>
+                  <dd className="mono">{trunk.realm}</dd>
+                </>
+              ) : null}
+              <dt>Password</dt>
+              <dd>{trunk.has_password ? <span className="pill ok">set</span> : <span className="pill warn">none</span>}</dd>
+            </dl>
+          ) : (
+            <div className="notice">
+              <span>
+                By source address — the carrier and this PBX know each other by the networks their calls come
+                from, not a username and password.
+              </span>
+            </div>
+          )}
+        </div>
+
+        {trunk.registers ? (
+          <div className="stack-tight">
+            <span className="section-title">Outbound registration</span>
+            <dl className="review">
+              <dt>Address of record</dt>
+              <dd className="mono">
+                sip:{trunk.username}@{trunk.host}
+              </dd>
+              <dt>Renews</dt>
+              <dd>{renewedEvery(trunk.registration_interval_secs)}</dd>
+              {registration?.expires_at ? (
+                <>
+                  <dt>Expires</dt>
+                  <dd>{until(registration.expires_at)}</dd>
+                </>
+              ) : null}
+              {registration?.state === "failed" && registration.status_code ? (
+                <>
+                  <dt>Last failure</dt>
+                  <dd className="mono">
+                    SIP {registration.status_code}
+                    {registration.failure_count > 1 ? ` (×${registration.failure_count})` : ""}
+                  </dd>
+                </>
+              ) : null}
+              {registration ? (
+                <>
+                  <dt>Reported</dt>
+                  <dd className="faint">{ago(registration.updated_at)}</dd>
+                </>
+              ) : (
+                <>
+                  <dt>State</dt>
+                  <dd className="faint">no report yet</dd>
+                </>
+              )}
+            </dl>
+          </div>
+        ) : null}
+
+        <div className="stack-tight">
+          <span className="section-title">Source networks</span>
+          {trunk.source_networks.length ? (
+            <span className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+              {trunk.source_networks.map((network) => (
+                <span key={network} className="mono" style={{ fontSize: 12.5 }}>
+                  {network}
+                </span>
+              ))}
+            </span>
+          ) : (
+            <span className="faint">None set.</span>
+          )}
+        </div>
+
+        <div className="row" style={{ gap: 8, alignItems: "baseline" }}>
+          <span className="faint" style={{ fontSize: 12.5 }}>
+            Contact user
+          </span>
+          <span className="mono faint" style={{ fontSize: 12.5 }}>
+            {trunk.contact_user}
+          </span>
+        </div>
+      </div>
+    </Modal>
   );
 }
 

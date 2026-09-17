@@ -8,6 +8,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- Click an extension or a trunk to see its SIP layer. An extension opens its address-of-record, realm and
+  password state, and, when its phone is registered, each contact with where it came from and when it
+  expires. A trunk opens how it connects (carrier, transport), how it authenticates (digest username and
+  realm, or by source address), and, for a registering trunk, its live outbound-registration state, when
+  it renews, and the last failure.
+
 - siphon-pbx sees which phones are registered, and whether each registering trunk's outbound
   registration to its carrier is up. siphon-sip's REGISTER script pushes every registration change to
   siphon-pbx over the http extension, authenticated with a shared token on internal routes that carry

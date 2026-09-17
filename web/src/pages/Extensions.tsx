@@ -7,7 +7,7 @@ import { Confirm, Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
-import { ago, avatarTint, initials } from "../format";
+import { ago, avatarTint, initials, until } from "../format";
 
 export function Extensions() {
   const directory = useDirectory();
@@ -17,6 +17,7 @@ export function Extensions() {
   const [rotating, setRotating] = useState<Extension | null>(null);
   const [revoking, setRevoking] = useState<Extension | null>(null);
   const [issued, setIssued] = useState<IssuedCredential | null>(null);
+  const [detail, setDetail] = useState<Extension | null>(null);
   const [credentials, setCredentials] = useState<Map<string, CredentialState>>(new Map());
   const [registrations, setRegistrations] = useState<Map<string, ExtensionRegistration>>(new Map());
   const [filter, setFilter] = useState("");
@@ -127,12 +128,14 @@ export function Extensions() {
                   return (
                     <tr key={extension.number}>
                       <td>
-                        <span className="row" style={{ gap: 10 }}>
+                        <button type="button" className="rowlink" onClick={() => setDetail(extension)} title="SIP details">
                           <span className="avatar" style={avatarTint(extension.number)}>
                             {initials(extension.name)}
                           </span>
-                          <span style={{ fontWeight: 500 }}>{extension.name}</span>
-                        </span>
+                          <span className="rowlink-name" style={{ fontWeight: 500 }}>
+                            {extension.name}
+                          </span>
+                        </button>
                       </td>
                       <td className="mono muted">{extension.number}</td>
                       <td>
@@ -169,6 +172,14 @@ export function Extensions() {
           )}
         </div>
       </div>
+      {detail ? (
+        <ExtensionDetail
+          extension={detail}
+          credential={credentials.get(detail.number)}
+          registration={registrations.get(detail.number)}
+          onClose={() => setDetail(null)}
+        />
+      ) : null}
       {adding ? <AddExtensions onClose={() => setAdding(false)} /> : null}
       {editing ? <RenameExtension extension={editing} onClose={() => setEditing(null)} /> : null}
       {issued ? <IssuedPassword credential={issued} onClose={() => setIssued(null)} /> : null}
@@ -200,6 +211,112 @@ export function Extensions() {
         />
       ) : null}
     </>
+  );
+}
+
+/** The SIP layer behind one extension: its identity, its password, and where its phone is registered. */
+function ExtensionDetail({
+  extension,
+  credential,
+  registration,
+  onClose,
+}: {
+  extension: Extension;
+  credential: CredentialState | undefined;
+  registration: ExtensionRegistration | undefined;
+  onClose: () => void;
+}) {
+  const contacts = registration?.contacts ?? [];
+  const registered = contacts.length > 0;
+  const realm = credential?.realm;
+  return (
+    <Modal title={`Extension ${extension.number}`} onClose={onClose} width={560}>
+      <div className="stack">
+        <div className="row" style={{ gap: 12, alignItems: "center" }}>
+          <span className="avatar" style={avatarTint(extension.number)}>
+            {initials(extension.name)}
+          </span>
+          <span className="stack-tight" style={{ gap: 2 }}>
+            <span style={{ fontWeight: 600 }}>{extension.name}</span>
+            <span className="faint mono">{extension.number}</span>
+          </span>
+          <span style={{ marginLeft: "auto" }}>
+            {registered ? <span className="pill ok">registered</span> : <span className="pill idle">offline</span>}
+          </span>
+        </div>
+
+        <div className="stack-tight">
+          <span className="section-title">SIP identity</span>
+          <dl className="review">
+            <dt>Address of record</dt>
+            <dd className="mono">
+              {realm ? (
+                `sip:${extension.number}@${realm}`
+              ) : (
+                <span className="faint">set a password to give it a SIP identity</span>
+              )}
+            </dd>
+            {realm ? (
+              <>
+                <dt>Realm</dt>
+                <dd className="mono">{realm}</dd>
+              </>
+            ) : null}
+            <dt>Registrar</dt>
+            <dd className="mono">port 5061, TLS</dd>
+            <dt>Password</dt>
+            <dd>
+              {credential ? (
+                credential.current ? (
+                  <span className="row" style={{ gap: 8 }}>
+                    <span className="pill ok">set</span>
+                    <span className="faint">{ago(credential.rotated_at)}</span>
+                  </span>
+                ) : (
+                  <span className="pill warn">needs a new password</span>
+                )
+              ) : (
+                <span className="faint">none</span>
+              )}
+            </dd>
+          </dl>
+        </div>
+
+        <div className="stack-tight">
+          <span className="section-title">Registration</span>
+          {registered ? (
+            <>
+              {contacts.map((contact) => (
+                <div key={contact.contact} className="card" style={{ padding: "10px 12px", boxShadow: "none" }}>
+                  <span className="stack-tight" style={{ gap: 4 }}>
+                    <span className="mono" style={{ wordBreak: "break-all" }}>
+                      {contact.contact}
+                    </span>
+                    <span className="row faint" style={{ gap: 12, fontSize: 12.5, flexWrap: "wrap" }}>
+                      <span className="mono">from {contact.source ?? "unknown"}</span>
+                      <span>expires {until(contact.expires_at)}</span>
+                    </span>
+                  </span>
+                </div>
+              ))}
+              {registration ? (
+                <span className="faint" style={{ fontSize: 12.5 }}>
+                  Last seen {ago(registration.last_seen)}.
+                </span>
+              ) : null}
+            </>
+          ) : (
+            <div className="notice">
+              <Icon name="warning" />
+              <span>
+                Its phone is not registered. It reaches this PBX at its SIP domain on port 5061 over TLS, with
+                the extension number as the username and its issued password.
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    </Modal>
   );
 }
 

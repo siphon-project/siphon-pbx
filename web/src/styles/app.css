@@ -223,6 +223,28 @@ h3 {
   color: #b91c1c;
 }
 
+/* A row of content that is itself a button (opens a detail): resets the button, and the name it wraps
+   underlines on hover to show it can be clicked. */
+.rowlink {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rowlink:hover .rowlink-name {
+  text-decoration: underline;
+  text-decoration-color: var(--border);
+  text-underline-offset: 3px;
+}
+
 /* Form controls */
 .field {
   display: flex;
