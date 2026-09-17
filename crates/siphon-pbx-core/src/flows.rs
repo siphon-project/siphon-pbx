@@ -536,9 +536,36 @@ pub struct LiveFlow {
     pub document: Flow,
 }
 
+/// The forms of a dialled number a flow may have been claimed under: the number as it arrived, and the
+/// same E.164 number with its leading `+` toggled. Carriers deliver a DID without the `+` in the
+/// Request-URI (`15550123`) while an operator naturally enters it with one (`+15550123`), so the
+/// two must reach the same flow. The exact form comes first, so it wins when both are claimed.
+///
+/// The extra form is added only for something that looks like an external number — already `+`-prefixed,
+/// or all digits and longer than an extension — so a short internal number (an extension) is never given
+/// a spurious `+` form that could shadow its auto-ring. National-prefix normalisation (a `0`/`00` trunk
+/// prefix) needs the organisation's dial plan and is not attempted here.
+pub fn dialled_number_forms(number: &str) -> Vec<String> {
+    if let Some(without) = number.strip_prefix('+') {
+        if !without.is_empty() && without.bytes().all(|byte| byte.is_ascii_digit()) {
+            return vec![number.to_owned(), without.to_owned()];
+        }
+        return vec![number.to_owned()];
+    }
+    let is_did = number.len() > *crate::extensions::NUMBER_DIGITS.end()
+        && number.bytes().all(|byte| byte.is_ascii_digit());
+    if is_did {
+        vec![number.to_owned(), format!("+{number}")]
+    } else {
+        vec![number.to_owned()]
+    }
+}
+
 /// The flow version a call to `number` enters, if a published flow claims the number. A number leads
-/// to one flow on the whole system, so the number alone also decides the tenant.
+/// to one flow on the whole system, so the number alone also decides the tenant. The number matches a
+/// flow claimed under either E.164 form (with or without the leading `+`); see [`dialled_number_forms`].
 pub async fn live_for_number(database: &Database, number: &str) -> Result<Option<LiveFlow>> {
+    let forms = dialled_number_forms(number);
     let connection = database.get().await?;
     let row = connection
         .query_opt(
@@ -548,8 +575,10 @@ pub async fn live_for_number(database: &Database, number: &str) -> Result<Option
              JOIN flows ON flows.id = flow_numbers.flow_id
              JOIN flow_versions ON flow_versions.flow_id = flows.id
                                AND flow_versions.version = flows.live_version
-             WHERE flow_numbers.number = $1",
-            &[&number],
+             WHERE flow_numbers.number = ANY($1)
+             ORDER BY array_position($1, flow_numbers.number)
+             LIMIT 1",
+            &[&forms],
         )
         .await?;
     row.map(|row| {
@@ -597,5 +626,23 @@ mod tests {
         let node = flow.nodes[1].clone();
         flow.nodes = vec![node; MAX_NODES + 1];
         assert!(cleaned(&flow).is_err());
+    }
+
+    #[test]
+    fn a_dialled_number_matches_either_e164_form_with_the_exact_one_first() {
+        // A carrier delivers a DID without the +, an operator enters it with one: both forms are tried,
+        // the exact one first so it wins when both are claimed.
+        assert_eq!(
+            dialled_number_forms("15550123"),
+            vec!["15550123".to_owned(), "+15550123".to_owned()]
+        );
+        assert_eq!(
+            dialled_number_forms("+15550123"),
+            vec!["+15550123".to_owned(), "15550123".to_owned()]
+        );
+        // An extension or a non-numeric target matches only itself: no + is invented for it.
+        assert_eq!(dialled_number_forms("201"), vec!["201".to_owned()]);
+        assert_eq!(dialled_number_forms("sales"), vec!["sales".to_owned()]);
+        assert_eq!(dialled_number_forms("+"), vec!["+".to_owned()]);
     }
 }

@@ -2286,6 +2286,59 @@ async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
 }
 
 #[tokio::test]
+async fn a_did_resolves_to_its_flow_whether_the_call_carries_the_plus_or_not() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+
+    // The operator claims the DID in E.164 with the leading +, as a person enters it.
+    let created = flows::create(database, by, &tenant, "Main line")
+        .await
+        .expect("flow");
+    let id = created.summary.id.clone();
+    flows::save_draft(
+        database,
+        &tenant,
+        &id,
+        1,
+        &ring_flow("Main line", "+15550123", "201"),
+    )
+    .await
+    .expect("save");
+    assert!(matches!(
+        flows::publish(database, by, &tenant, &id, 2, &seen)
+            .await
+            .expect("publish"),
+        PublishOutcome::Published { version: 1, .. }
+    ));
+
+    // A carrier delivers the DID without the +; it still reaches the flow, and the form with the + does too.
+    for dialled in ["15550123", "+15550123"] {
+        assert_eq!(
+            flows::live_for_number(database, dialled)
+                .await
+                .expect("lookup")
+                .expect("the DID leads to its flow")
+                .flow_id,
+            id,
+            "{dialled}"
+        );
+    }
+    // A different number is still nobody's.
+    assert!(
+        flows::live_for_number(database, "15550124")
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -9130,6 +9183,7 @@ async fn an_extension_registers_and_deregisters() {
         database,
         &tenant,
         "201",
+        "sip:201@sip.office.test:5061",
         &[Binding {
             contact: "sip:201@192.0.2.50:5061;transport=tls".to_owned(),
             source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
@@ -9149,16 +9203,36 @@ async fn an_extension_registers_and_deregisters() {
         live[0].contacts[0].source.as_deref(),
         Some("sip:192.0.2.50:5061;transport=tls")
     );
+    // A ring dials the exact AoR the registrar keyed, port included.
+    assert_eq!(
+        registrations::dial_aor(database, &tenant, "201")
+            .await
+            .expect("dial aor"),
+        Some("sip:201@sip.office.test:5061".to_owned())
+    );
 
     // A deregister (or an expiry) arrives as an event with no bindings, leaving it offline.
-    registrations::record_extension(database, &tenant, "201", &[])
-        .await
-        .expect("deregister");
+    registrations::record_extension(
+        database,
+        &tenant,
+        "201",
+        "sip:201@sip.office.test:5061",
+        &[],
+    )
+    .await
+    .expect("deregister");
     assert!(
         registrations::list_extensions(database, &tenant)
             .await
             .expect("list")
             .is_empty()
+    );
+    // With no live binding there is no AoR to dial; the caller falls back to the built one.
+    assert_eq!(
+        registrations::dial_aor(database, &tenant, "201")
+            .await
+            .expect("dial aor"),
+        None
     );
 
     test.finish().await.expect("cleanup");
@@ -9172,6 +9246,7 @@ async fn an_extensions_contacts_gather_under_one_number() {
         database,
         &tenant,
         "201",
+        "sip:201@sip.office.test",
         &[
             Binding {
                 contact: "sip:201@192.0.2.50:5061".to_owned(),
@@ -9205,6 +9280,7 @@ async fn a_lapsed_binding_is_not_listed_and_prunes_away() {
         database,
         &tenant,
         "201",
+        "sip:201@sip.office.test",
         &[Binding {
             contact: "sip:201@192.0.2.50".to_owned(),
             source: None,

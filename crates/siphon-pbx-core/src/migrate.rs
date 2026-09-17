@@ -171,6 +171,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0017_registration_state.sql"),
     },
+    // Expanding: it only adds a nullable column recording the registrar AoR of a binding, which a
+    // release that knows nothing of it never reads or writes.
+    Migration {
+        version: 18,
+        name: "registration aor",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0018_registration_aor.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

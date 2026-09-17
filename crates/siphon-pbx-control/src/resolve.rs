@@ -14,7 +14,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::hostnames::Hostname;
-use siphon_pbx_core::{FlowId, TenantId, directory, extensions, flows, tenants};
+use siphon_pbx_core::{FlowId, TenantId, directory, extensions, flows, registrations, tenants};
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId};
 use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, RingExtension, port};
@@ -48,6 +48,10 @@ pub type ResolveFuture<'a> =
 pub type SipDomainFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<String>, siphon_pbx_core::Error>> + Send + 'a>>;
 
+/// An extension's registered address-of-record lookup, once it arrives.
+pub type RegisteredAorFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<String>, siphon_pbx_core::Error>> + Send + 'a>>;
+
 /// Finds the flow a dialled number enters, and how to reach an extension.
 pub trait FlowResolver: Send + Sync + 'static {
     /// The flow `number` enters, with the directory as it stands at `now`. `domain` is the host part
@@ -63,6 +67,14 @@ pub trait FlowResolver: Send + Sync + 'static {
     /// `sip:<number>@<domain>` to dial. `None` when it has no SIP domain, so extensions cannot be
     /// dialled.
     fn sip_domain<'a>(&'a self, tenant: &'a TenantId) -> SipDomainFuture<'a>;
+    /// The exact address-of-record a live binding of `number` is registered under, to dial the phone as
+    /// the registrar keyed it (its transport port included). `None` when the extension has no live
+    /// binding, so the caller dials the built `sip:<number>@<domain>` instead.
+    fn registered_aor<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        number: &'a str,
+    ) -> RegisteredAorFuture<'a>;
 }
 
 /// Resolves against the database.
@@ -119,6 +131,14 @@ impl FlowResolver for DatabaseResolver {
 
     fn sip_domain<'a>(&'a self, tenant: &'a TenantId) -> SipDomainFuture<'a> {
         Box::pin(async move { tenants::sip_domain(&self.database, tenant).await })
+    }
+
+    fn registered_aor<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        number: &'a str,
+    ) -> RegisteredAorFuture<'a> {
+        Box::pin(async move { registrations::dial_aor(&self.database, tenant, number).await })
     }
 }
 

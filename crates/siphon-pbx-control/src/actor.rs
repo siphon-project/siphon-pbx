@@ -419,10 +419,32 @@ impl Calling<'_> {
                         );
                     }
                 };
-                let aors: Vec<String> = targets
-                    .iter()
-                    .map(|extension| format!("sip:{}@{domain}", extension.as_str()))
-                    .collect();
+                // Dial each extension by the exact AoR its phone registered under when it has a live
+                // binding (so a TLS phone's ported AoR is matched), falling back to the built
+                // `sip:<number>@<domain>` otherwise — which a dial then reports as unreachable, the right
+                // outcome for an extension whose phone is not registered.
+                let mut aors: Vec<String> = Vec::with_capacity(targets.len());
+                for extension in &targets {
+                    let built = format!("sip:{}@{domain}", extension.as_str());
+                    let aor = match services
+                        .resolver
+                        .registered_aor(tenant, extension.as_str())
+                        .await
+                    {
+                        Ok(Some(registered)) => registered,
+                        Ok(None) => built,
+                        Err(error) => {
+                            tracing::debug!(
+                                sip_call_id = self.sip_call_id,
+                                %error,
+                                extension = extension.as_str(),
+                                "looking up an extension's registered address-of-record failed; dialling the built one"
+                            );
+                            built
+                        }
+                    };
+                    aors.push(aor);
+                }
                 self.ringing = targets;
                 match self.control.dial(aors, timeout_ms).await {
                     Ok(()) => Step::Next,
@@ -947,6 +969,7 @@ mod tests {
     struct FakeResolver {
         lookup: Lookup,
         sip_domain: Option<String>,
+        registered_aor: Option<String>,
     }
 
     impl FakeResolver {
@@ -954,6 +977,7 @@ mod tests {
             Self {
                 lookup,
                 sip_domain: Some("office.test".to_owned()),
+                registered_aor: None,
             }
         }
 
@@ -961,7 +985,13 @@ mod tests {
             Self {
                 lookup,
                 sip_domain: None,
+                registered_aor: None,
             }
+        }
+
+        fn with_registered_aor(mut self, aor: &str) -> Self {
+            self.registered_aor = Some(aor.to_owned());
+            self
         }
     }
 
@@ -1003,6 +1033,15 @@ mod tests {
         fn sip_domain<'a>(&'a self, _tenant: &'a TenantId) -> crate::resolve::SipDomainFuture<'a> {
             let domain = self.sip_domain.clone();
             Box::pin(async move { Ok(domain) })
+        }
+
+        fn registered_aor<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            _number: &'a str,
+        ) -> crate::resolve::RegisteredAorFuture<'a> {
+            let aor = self.registered_aor.clone();
+            Box::pin(async move { Ok(aor) })
         }
     }
 
@@ -1597,6 +1636,29 @@ mod tests {
             panic!("expected one record, got {:?}", finished.records);
         };
         assert_eq!(visited(record), vec!["inbound", "desk", "bye"]);
+    }
+
+    #[tokio::test]
+    async fn a_registered_extension_is_dialled_by_the_exact_aor_it_registered_under() {
+        // The phone registered under an AoR carrying its transport port; the ring dials that exact AoR
+        // (not the built portless one), so the registrar matches it.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .with_registered_aor("sip:201@office.test:5061"),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.dials,
+            vec![vec!["sip:201@office.test:5061".to_owned()]]
+        );
+        assert!(finished.rejects.is_empty(), "{:?}", finished.rejects);
+        assert_eq!(finished.summary.final_code, Some(200));
     }
 
     #[tokio::test]

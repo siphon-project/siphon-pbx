@@ -118,6 +118,7 @@ pub async fn record_extension(
     database: &Database,
     tenant: &TenantId,
     number: &str,
+    aor: &str,
     bindings: &[Binding],
 ) -> Result<()> {
     let mut connection = database.get().await?;
@@ -131,20 +132,46 @@ pub async fn record_extension(
     for binding in bindings {
         transaction
             .execute(
-                "INSERT INTO extension_registrations (tenant_id, number, contact, source, expires_at)
-                 VALUES ($1::text::uuid, $2, $3, $4, now() + ($5::bigint * interval '1 second'))",
+                "INSERT INTO extension_registrations
+                    (tenant_id, number, contact, source, expires_at, aor)
+                 VALUES ($1::text::uuid, $2, $3, $4, now() + ($5::bigint * interval '1 second'), $6)",
                 &[
                     &tenant.as_str(),
                     &number,
                     &binding.contact,
                     &binding.source,
                     &binding.expires_secs,
+                    &aor,
                 ],
             )
             .await?;
     }
     transaction.commit().await?;
     Ok(())
+}
+
+/// The address-of-record to dial to reach `number`'s phone: the exact AoR the registrar keyed a live
+/// binding under, so a call reaches a phone that registered over TLS (whose AoR carries the transport
+/// port). `None` when the extension has no live binding, so the caller falls back to the built
+/// `sip:<number>@<sip domain>` — which a dial then reports as unreachable, the right outcome for an
+/// extension whose phone is not registered.
+pub async fn dial_aor(
+    database: &Database,
+    tenant: &TenantId,
+    number: &str,
+) -> Result<Option<String>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT aor FROM extension_registrations
+             WHERE tenant_id = $1::text::uuid AND number = $2 AND aor IS NOT NULL
+                   AND expires_at > now()
+             ORDER BY updated_at DESC
+             LIMIT 1",
+            &[&tenant.as_str(), &number],
+        )
+        .await?;
+    Ok(row.map(|row| row.get::<_, String>(0)))
 }
 
 /// Every extension of an organisation whose phone is registered right now, its live bindings gathered

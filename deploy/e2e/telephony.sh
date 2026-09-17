@@ -429,6 +429,14 @@ for _ in $(seq 20); do
 done
 [ "$listed" = "$expected" ] || fail "the call log lists $listed, not $expected"
 
+step "a call to the DID without its leading + still reaches the flow that claims the + form"
+# The hang-up flow claims +15550100; a carrier delivering 15550100 (no +) must reach it, not 404.
+call_id="e2e-noplus-$run@example.invalid"
+place_call 15550100 480 "$call_id"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .dialled_number == "15550100"' \
+  <<<"$record" >/dev/null || fail "the +-less DID was kept as $record"
+
 step "a phone registers with digest auth against the sip_credentials view; a wrong password is refused"
 password_201="$(api_call POST /extensions/201/credential | jq -r .password)"
 [ -n "$password_201" ] && [ "$password_201" != null ] || fail "no credential was issued for extension 201"

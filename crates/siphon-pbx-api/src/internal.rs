@@ -68,8 +68,16 @@ pub async fn extension(State(state): State<AppState>, headers: HeaderMap, body: 
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    if let Err(error) =
-        registrations::record_extension(&state.database, &tenant, &number, &push.contacts).await
+    // The AoR is stored as the registrar keyed it (its port included), so a ring dials exactly what the
+    // registrar will match rather than a reconstruction that would miss a TLS phone's ported AoR.
+    if let Err(error) = registrations::record_extension(
+        &state.database,
+        &tenant,
+        &number,
+        &push.aor,
+        &push.contacts,
+    )
+    .await
     {
         tracing::warn!(%error, organisation = %tenant, number, "storing an extension registration failed");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();

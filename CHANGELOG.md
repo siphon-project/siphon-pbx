@@ -6,6 +6,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- An inbound call reaches its flow whether or not the carrier delivers the number with a leading `+`. A DID
+  claimed in E.164 with the `+` is now also matched when the call arrives without one (and the reverse), so
+  a trunk that delivers E.164 without the `+` no longer 404s. A short internal number (an extension) is
+  never given a spurious `+` form. National-prefix normalisation is a separate, dial-plan-aware step.
+
+- Ringing a registered extension dials the exact address-of-record its phone registered under, port
+  included, instead of a rebuilt `sip:<number>@<domain>`. A phone that registers over TLS keys its AoR with
+  the transport port (`…:5061`), which the rebuilt portless form did not match, so the call could not be
+  placed; the registrar's own AoR is now stored and dialled.
+
 ### Added
 
 - Dial an extension and it rings, with no flow to build. When a number no stored flow claims is an
