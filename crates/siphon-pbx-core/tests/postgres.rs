@@ -3396,6 +3396,41 @@ async fn what_siphon_sip_reads(
 }
 
 #[tokio::test]
+async fn sip_domain_reads_the_organisations_domain_for_building_an_extension_aor() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+
+    // None until the operator gives the organisation one; then it comes back in its stored form.
+    assert_eq!(
+        tenants::sip_domain(database, &tenant).await.expect("read"),
+        None
+    );
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("Phones.Office.Test.").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    assert_eq!(
+        tenants::sip_domain(database, &tenant).await.expect("read"),
+        Some("phones.office.test".to_owned())
+    );
+
+    // An id that is not a UUID has no domain and does not error.
+    assert_eq!(
+        tenants::sip_domain(database, &TenantId::new("not-a-uuid"))
+            .await
+            .expect("read"),
+        None
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn with_sip_domain_finds_the_organisation_by_its_sip_domain() {
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;
