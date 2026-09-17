@@ -206,6 +206,15 @@ export interface IssuedCredential {
   password: string;
 }
 
+/** A provisioning link just issued: it works once, and only until it expires. */
+export interface IssuedProvisioningLink {
+  /** The URL that returns the phone's configuration. */
+  url: string;
+  /** The same URL behind the scheme that opens Linphone with it. */
+  linphone_url: string;
+  expires_at: string;
+}
+
 /** One live contact binding of a registered extension. */
 export interface RegisteredContact {
   contact: string;

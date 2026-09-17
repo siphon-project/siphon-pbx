@@ -18,6 +18,7 @@ import type {
   Invitation,
   IssuedApiToken,
   IssuedCredential,
+  IssuedProvisioningLink,
   InviteDetails,
   Mailbox,
   MailboxSettings,
@@ -271,6 +272,11 @@ export const api = {
     list: () => get<CredentialState[]>("/credentials"),
     issue: (number: string) => post<IssuedCredential>(`/extensions/${segment(number)}/credential`),
     revoke: (number: string) => remove(`/extensions/${segment(number)}/credential`),
+  },
+
+  /** One-time links that set a phone up with an extension's credential. */
+  provisioning: {
+    issue: (number: string) => post<IssuedProvisioningLink>(`/extensions/${segment(number)}/provisioning`),
   },
 
   /** The SIP connections to carriers. A trunk's password goes in and never comes back. */

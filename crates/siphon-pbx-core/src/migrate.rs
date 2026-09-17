@@ -179,6 +179,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0018_registration_aor.sql"),
     },
+    // Expanding: it only adds the provisioning tokens. A release that knows nothing of them issues
+    // no provisioning links and every phone is set up by hand, as before.
+    Migration {
+        version: 19,
+        name: "provisioning tokens",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0019_provisioning_tokens.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

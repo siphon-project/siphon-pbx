@@ -19,6 +19,8 @@
 #   siphon-pbx restarted             it reconnects, and calls reach the flows again
 #   siphon-sip restarted on its own  it reaches siphon-rtp again, siphon-pbx reconnects, calls get through
 #   the call log                     lists every call a flow took, newest first, and not the 404
+#   a provisioning link              returns the digest that stack just authenticated a REGISTER
+#                                    with, once, and is refused a second time
 #
 # The ring case proves the dial verb is wired end to end against the real stack (the extension is not
 # registered, so siphon-sip answers "no contact"). Ringing a phone that actually answers, and the media
@@ -463,6 +465,46 @@ done
 api_call GET /extensions/registrations |
   jq -e 'any(.[]; .number == "201" and (.contacts | length) >= 1)' >/dev/null ||
   fail "extension 201's registration reached siphon-pbx with no contact"
+
+step "a provisioning link hands a phone the very credential this stack just accepted, and only once"
+# The digest in the document has to be the one siphon-sip authenticated the REGISTER above against:
+# that is the whole claim of the feature, and nothing short of the real stack proves it.
+# The link is minted with the public URL the stack is configured with, exactly as an invite link is,
+# so the path is what this harness follows on the port compose published.
+provisioning_url="$(api_call POST /extensions/201/provisioning | jq -r .url)"
+case "$provisioning_url" in
+"http://office.test:8080/provision/"*) ;;
+*) fail "the provisioning link is not on the organisation's hostname: $provisioning_url" ;;
+esac
+provisioning_path="/provision/${provisioning_url##*/provision/}"
+provisioning_document="$(curl --silent --show-error --fail-with-body \
+  --resolve "office.test:$port:127.0.0.1" "http://office.test:$port$provisioning_path")" ||
+  fail "the provisioning link did not answer"
+expected_ha1="$(printf '201:office.test:%s' "$password_201" | md5sum | cut -d' ' -f1)"
+grep -qF "<entry name=\"ha1\" overwrite=\"true\">$expected_ha1</entry>" <<<"$provisioning_document" ||
+  fail "the provisioning document does not carry the digest siphon-sip just accepted"
+grep -qF "sip:201@office.test" <<<"$provisioning_document" ||
+  fail "the provisioning document does not identify the phone as extension 201"
+grep -qF "sip:office.test:5061;transport=tls" <<<"$provisioning_document" ||
+  fail "the provisioning document does not send the phone to the registrar over TLS"
+if grep -qF "$password_201" <<<"$provisioning_document"; then
+  fail "the provisioning document carries the password itself, not only its digest"
+fi
+# Spent on the way out: the same link a second time is nothing.
+if curl --silent --fail --resolve "office.test:$port:127.0.0.1" \
+  "http://office.test:$port$provisioning_path" >/dev/null 2>&1; then
+  fail "the provisioning link worked a second time"
+fi
+# And a browser page cannot quietly spend one.
+fresh_url="$(api_call POST /extensions/201/provisioning | jq -r .url)"
+fresh_path="/provision/${fresh_url##*/provision/}"
+if curl --silent --fail --resolve "office.test:$port:127.0.0.1" \
+  --header "origin: http://elsewhere.test" "http://office.test:$port$fresh_path" >/dev/null 2>&1; then
+  fail "a request carrying an Origin spent a provisioning link"
+fi
+curl --silent --show-error --fail-with-body --resolve "office.test:$port:127.0.0.1" \
+  "http://office.test:$port$fresh_path" >/dev/null ||
+  fail "the link a page could not spend stopped working"
 
 step "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"

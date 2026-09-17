@@ -26,6 +26,7 @@ use siphon_pbx_core::migrate::{
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::passkeys::{self, Finished, PasskeyRefusal, RelyingParty};
+use siphon_pbx_core::provisioning;
 use siphon_pbx_core::references::{self, FlowUse};
 use siphon_pbx_core::registrations::{self, Binding, TrunkState};
 use siphon_pbx_core::schedules::{self, OverrideRequest};
@@ -9381,6 +9382,258 @@ async fn a_registering_trunk_is_matched_by_its_aor_and_its_state_is_kept() {
     assert_eq!(listed[0].status_code, Some(403));
     assert_eq!(listed[0].failure_count, 3);
     assert_eq!(listed[0].expires_at, None);
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_provisioning_link_hands_a_phone_its_configuration_once_and_then_never_again() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let number = ExtensionId::from("201");
+
+    // Nothing to provision until the extension has a credential: the document is built from the
+    // digest, so without one there is nothing for a phone to register with.
+    assert!(matches!(
+        provisioning::issue(database, &administrator, &tenant, &number).await,
+        Err(Error::Conflict(_))
+    ));
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("office.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    assert!(
+        matches!(
+            provisioning::issue(database, &administrator, &tenant, &number).await,
+            Err(Error::Conflict(_))
+        ),
+        "a SIP domain alone is not a credential"
+    );
+    let credential = sip_credentials::issue(database, by, &tenant, &number)
+        .await
+        .expect("password");
+
+    // An extension that does not exist has no link either.
+    assert!(matches!(
+        provisioning::issue(database, &administrator, &tenant, &ExtensionId::from("299")).await,
+        Err(Error::NotFound("extension"))
+    ));
+
+    let link = provisioning::issue(database, &administrator, &tenant, &number)
+        .await
+        .expect("link");
+    assert_eq!(link.token.len(), 64, "32 random bytes in hex");
+    assert!(link.expires_at > now(), "not already expired");
+
+    // The token itself is not stored, only its hash, so the database cannot hand the link out again.
+    let connection = database.get().await.expect("connection");
+    let stored: String = connection
+        .query_one(
+            "SELECT row_to_json(extension_provisioning_tokens)::text
+             FROM extension_provisioning_tokens",
+            &[],
+        )
+        .await
+        .expect("stored token")
+        .get(0);
+    assert!(!stored.contains(&link.token), "{stored}");
+
+    // A wrong token, and another organisation's, are the same answer as no token at all.
+    let elsewhere = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("other organisation");
+    assert!(matches!(
+        provisioning::redeem(database, &tenant, &"0".repeat(64)).await,
+        Err(Error::NotFound("provisioning link"))
+    ));
+    assert!(matches!(
+        provisioning::redeem(database, &elsewhere, &link.token).await,
+        Err(Error::NotFound("provisioning link"))
+    ));
+
+    // Spent once, it returns exactly what the phone needs, and the digest is the one siphon-sip
+    // checks a REGISTER against.
+    let profile = provisioning::redeem(database, &tenant, &link.token)
+        .await
+        .expect("redeem");
+    assert_eq!(profile.number, "201");
+    assert_eq!(profile.sip_domain, "office.test");
+    assert_eq!(profile.realm, "office.test");
+    assert_eq!(
+        profile.ha1_md5,
+        sip_credentials::ha1_md5("201", "office.test", &credential.password)
+    );
+    assert_eq!(
+        what_siphon_sip_reads(&test, "201", "office.test").await,
+        vec![(
+            profile.ha1_md5.clone(),
+            sip_credentials::ha1_sha256("201", "office.test", &credential.password)
+        )]
+    );
+
+    // And never again.
+    assert!(matches!(
+        provisioning::redeem(database, &tenant, &link.token).await,
+        Err(Error::NotFound("provisioning link"))
+    ));
+
+    // Issuing a new link voids the one before it, used or not, so a link left in a chat window
+    // stops working the moment a fresh one is made.
+    let first = provisioning::issue(database, &administrator, &tenant, &number)
+        .await
+        .expect("first");
+    let second = provisioning::issue(database, &administrator, &tenant, &number)
+        .await
+        .expect("second");
+    assert!(matches!(
+        provisioning::redeem(database, &tenant, &first.token).await,
+        Err(Error::NotFound("provisioning link"))
+    ));
+    provisioning::redeem(database, &tenant, &second.token)
+        .await
+        .expect("the newest link works");
+
+    // A link that has run out of time is no different from one that never existed.
+    let expired = provisioning::issue(database, &administrator, &tenant, &number)
+        .await
+        .expect("link");
+    connection
+        .execute(
+            "UPDATE extension_provisioning_tokens
+             SET issued_at = now() - interval '2 hours', expires_at = now() - interval '1 hour'",
+            &[],
+        )
+        .await
+        .expect("age the link");
+    assert!(matches!(
+        provisioning::redeem(database, &tenant, &expired.token).await,
+        Err(Error::NotFound("provisioning link"))
+    ));
+
+    // Handing out a credential is an administrator's decision, so it is in the organisation's audit
+    // log; spending a link has no actor to record and is written on the token row instead.
+    let entries = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit log");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.action == "provisioning.issued" && entry.subject == "201"),
+        "{entries:?}"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.action == "provisioning.used"),
+        "a link is spent by whoever holds it, and there is nobody to name"
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_provisioning_link_stops_working_when_the_organisations_sip_domain_moves_on() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let number = ExtensionId::from("201");
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("office.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    sip_credentials::issue(database, Actor::User(&administrator), &tenant, &number)
+        .await
+        .expect("password");
+    let link = provisioning::issue(database, &administrator, &tenant, &number)
+        .await
+        .expect("link");
+
+    // The digest was made for the old realm, so it answers no challenge in the new one. A phone set
+    // up from this link would fail to register, so the link stops working rather than handing out a
+    // configuration that cannot work, and a new link is refused until the password is reissued.
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("new.office.test").unwrap()),
+    )
+    .await
+    .expect("new SIP domain");
+    assert!(matches!(
+        provisioning::redeem(database, &tenant, &link.token).await,
+        Err(Error::NotFound("provisioning link"))
+    ));
+    assert!(matches!(
+        provisioning::issue(database, &administrator, &tenant, &number).await,
+        Err(Error::Conflict(_))
+    ));
+
+    sip_credentials::issue(database, Actor::User(&administrator), &tenant, &number)
+        .await
+        .expect("new password");
+    let link = provisioning::issue(database, &administrator, &tenant, &number)
+        .await
+        .expect("link");
+    let profile = provisioning::redeem(database, &tenant, &link.token)
+        .await
+        .expect("redeem");
+    assert_eq!(profile.sip_domain, "new.office.test");
+    assert_eq!(profile.realm, "new.office.test");
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn deleting_an_extension_takes_its_provisioning_link_with_it() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let number = ExtensionId::from("201");
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("office.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    sip_credentials::issue(database, by, &tenant, &number)
+        .await
+        .expect("password");
+    let link = provisioning::issue(database, &administrator, &tenant, &number)
+        .await
+        .expect("link");
+
+    extensions::delete(database, by, &tenant, &number)
+        .await
+        .expect("delete");
+    assert!(matches!(
+        provisioning::redeem(database, &tenant, &link.token).await,
+        Err(Error::NotFound("provisioning link"))
+    ));
+    let left: i64 = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT count(*) FROM extension_provisioning_tokens", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(left, 0, "the token goes with the extension");
 
     test.finish().await.expect("cleanup");
 }

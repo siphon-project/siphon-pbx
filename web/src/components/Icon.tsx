@@ -125,6 +125,14 @@ const paths = {
     </>
   ),
   fit: <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" />,
+  qr: (
+    <>
+      <rect x="2" y="2" width="5" height="5" rx="1" />
+      <rect x="9" y="2" width="5" height="5" rx="1" />
+      <rect x="2" y="9" width="5" height="5" rx="1" />
+      <path d="M9.5 9.5h1.5M13 9.5h1M9.5 13h1.5M13 12v2" />
+    </>
+  ),
   play: <path d="M4.5 2.8v10.4L13 8z" fill="currentColor" stroke="none" />,
   stop: <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" stroke="none" />,
   check: <path d="M3 8.5 6.5 12 13 4.5" />,

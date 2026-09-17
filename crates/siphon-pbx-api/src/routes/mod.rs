@@ -9,6 +9,7 @@ pub mod mailboxes;
 pub mod operator;
 pub mod passkeys;
 pub mod prompts;
+pub mod provisioning;
 pub mod queues;
 pub mod schedules;
 pub mod second_factor;

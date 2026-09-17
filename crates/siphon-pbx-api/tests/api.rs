@@ -6394,3 +6394,137 @@ async fn a_pushed_registration_becomes_visible_to_the_organisation() {
 
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn a_provisioning_link_sets_a_phone_up_once_and_is_worth_nothing_afterwards() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+            json!({ "sip_domain": "phones.office.test" }),
+        )
+        .await;
+
+    // No credential yet, so there is nothing to provision a phone with.
+    let refused = office
+        .json("POST", "/api/v1/extensions/201/provisioning", Value::Null)
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    let password = office
+        .json("POST", "/api/v1/extensions/201/credential", Value::Null)
+        .await
+        .body["password"]
+        .as_str()
+        .expect("password")
+        .to_owned();
+
+    let issued = office
+        .json("POST", "/api/v1/extensions/201/provisioning", Value::Null)
+        .await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+    let url = issued.body["url"].as_str().expect("url").to_owned();
+    let path = url
+        .strip_prefix("http://office.test")
+        .expect("on the hostname the administrator is using")
+        .to_owned();
+    assert!(path.starts_with("/provision/"), "{path}");
+    assert_eq!(
+        issued.body["linphone_url"],
+        format!("linphone-config://{url}"),
+        "the link that hands the URL to Linphone rather than to a browser"
+    );
+    assert!(issued.body["expires_at"].is_string());
+
+    // A phone follows the link with no session at all, and gets a configuration carrying the digest
+    // siphon-sip checks a REGISTER against — never the password, which nobody kept.
+    let mut phone = office.at("office.test");
+    let fetched = phone.get(&path).await;
+    assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.body);
+    assert_eq!(
+        fetched.headers.get(header::CONTENT_TYPE).expect("type"),
+        "application/xml; charset=utf-8"
+    );
+    assert_eq!(fetched.cache_control.as_deref(), Some("no-store"));
+    let document = fetched.body.as_str().expect("document").to_owned();
+    let digest = siphon_pbx_core::sip_credentials::ha1_md5("201", "phones.office.test", &password);
+    assert!(document.contains(&digest), "{document}");
+    assert!(!document.contains(&password), "the password is not in it");
+    assert!(
+        document.contains("sip:201@phones.office.test"),
+        "{document}"
+    );
+    assert!(
+        document.contains("sip:phones.office.test:5061;transport=tls"),
+        "{document}"
+    );
+
+    // Once. A second fetch is the same answer as a link that never existed.
+    assert_eq!(phone.get(&path).await.status, StatusCode::NOT_FOUND);
+
+    // A page on another site cannot quietly spend a link: a browser fetch carries an Origin, a
+    // phone following a link does not.
+    let second = office
+        .json("POST", "/api/v1/extensions/201/provisioning", Value::Null)
+        .await;
+    let second_path = second.body["url"]
+        .as_str()
+        .expect("url")
+        .strip_prefix("http://office.test")
+        .expect("hostname")
+        .to_owned();
+    let request = phone
+        .builder("GET", &second_path)
+        .header(header::ORIGIN, "https://elsewhere.test")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(phone.send(request).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        phone.get(&second_path).await.status,
+        StatusCode::OK,
+        "and the link it could not spend still works"
+    );
+
+    // A link is only a link on its own organisation's hostnames.
+    let third = office
+        .json("POST", "/api/v1/extensions/201/provisioning", Value::Null)
+        .await;
+    let third_path = third.body["url"]
+        .as_str()
+        .expect("url")
+        .strip_prefix("http://office.test")
+        .expect("hostname")
+        .to_owned();
+    assert_eq!(
+        operator.get(&third_path).await.status,
+        StatusCode::NOT_FOUND,
+        "not at the operator address"
+    );
+    assert_eq!(
+        office.at("nobody.test").get(&third_path).await.status,
+        StatusCode::NOT_FOUND,
+        "not at a host that is no site"
+    );
+
+    // And nobody without a session issues one.
+    assert_eq!(
+        office
+            .at("office.test")
+            .json("POST", "/api/v1/extensions/201/provisioning", Value::Null)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        office
+            .json("POST", "/api/v1/extensions/299/provisioning", Value::Null)
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "an extension that does not exist has no link"
+    );
+
+    test.finish().await.expect("cleanup");
+}

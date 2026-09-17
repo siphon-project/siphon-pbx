@@ -291,6 +291,10 @@ pub fn router(state: AppState) -> Router {
                 .delete(routes::extensions::revoke_credential),
         )
         .route(
+            "/extensions/{number}/provisioning",
+            post(routes::provisioning::issue),
+        )
+        .route(
             "/trunks",
             get(routes::trunks::list).post(routes::trunks::create),
         )
@@ -415,10 +419,21 @@ pub fn router(state: AppState) -> Router {
             .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
     });
 
+    // The provisioning links a phone fetches. Resolved to a site like the API, so a token only
+    // works on the hostnames of the organisation it was issued for, but outside /api/v1 and outside
+    // the X-Requested-With gate: what follows the link is a phone, not our own page.
+    let provisioning = Router::new()
+        .route(
+            &format!("{}/{{token}}", routes::provisioning::PROVISIONING_PATH),
+            get(routes::provisioning::fetch),
+        )
+        .layer(middleware::from_fn_with_state(state.clone(), site::resolve));
+
     let mut top = Router::new()
         .nest("/api/v1", api)
         .merge(mcp)
-        .merge(well_known);
+        .merge(well_known)
+        .merge(provisioning);
     if let Some(internal) = internal {
         top = top.merge(internal);
     }

@@ -1,12 +1,20 @@
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
-import type { CredentialState, Extension, ExtensionRegistration, IssuedCredential } from "../api/types";
+import type {
+  CredentialState,
+  Extension,
+  ExtensionRegistration,
+  IssuedCredential,
+  IssuedProvisioningLink,
+} from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
+import { QrCodeImage } from "../components/QrCode";
 import { Confirm, Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
+import { encodeQr } from "../qr";
 import { ago, avatarTint, initials, until } from "../format";
 
 export function Extensions() {
@@ -17,6 +25,7 @@ export function Extensions() {
   const [rotating, setRotating] = useState<Extension | null>(null);
   const [revoking, setRevoking] = useState<Extension | null>(null);
   const [issued, setIssued] = useState<IssuedCredential | null>(null);
+  const [provisioned, setProvisioned] = useState<{ extension: Extension; link: IssuedProvisioningLink } | null>(null);
   const [detail, setDetail] = useState<Extension | null>(null);
   const [credentials, setCredentials] = useState<Map<string, CredentialState>>(new Map());
   const [registrations, setRegistrations] = useState<Map<string, ExtensionRegistration>>(new Map());
@@ -63,6 +72,16 @@ export function Extensions() {
       toastError(error);
     } finally {
       loadCredentials();
+    }
+  };
+
+  const provision = async (extension: Extension) => {
+    try {
+      const link = await api.provisioning.issue(extension.number);
+      setDetail(null);
+      setProvisioned({ extension, link });
+    } catch (error) {
+      toastError(error);
     }
   };
 
@@ -177,12 +196,20 @@ export function Extensions() {
           extension={detail}
           credential={credentials.get(detail.number)}
           registration={registrations.get(detail.number)}
+          onProvision={() => void provision(detail)}
           onClose={() => setDetail(null)}
         />
       ) : null}
       {adding ? <AddExtensions onClose={() => setAdding(false)} /> : null}
       {editing ? <RenameExtension extension={editing} onClose={() => setEditing(null)} /> : null}
       {issued ? <IssuedPassword credential={issued} onClose={() => setIssued(null)} /> : null}
+      {provisioned ? (
+        <ProvisioningCode
+          extension={provisioned.extension}
+          link={provisioned.link}
+          onClose={() => setProvisioned(null)}
+        />
+      ) : null}
       {removing ? (
         <Confirm
           title={`Delete extension ${removing.number}?`}
@@ -219,11 +246,13 @@ function ExtensionDetail({
   extension,
   credential,
   registration,
+  onProvision,
   onClose,
 }: {
   extension: Extension;
   credential: CredentialState | undefined;
   registration: ExtensionRegistration | undefined;
+  onProvision: () => void;
   onClose: () => void;
 }) {
   const contacts = registration?.contacts ?? [];
@@ -264,6 +293,17 @@ function ExtensionDetail({
             ) : null}
             <dt>Registrar</dt>
             <dd className="mono">port 5061, TLS</dd>
+            <dt>Phone</dt>
+            <dd>
+              {credential?.current ? (
+                <button className="btn small" type="button" onClick={onProvision}>
+                  <Icon name="qr" size={14} strokeWidth={1.6} />
+                  Set up a phone
+                </button>
+              ) : (
+                <span className="faint">set a password first</span>
+              )}
+            </dd>
             <dt>Password</dt>
             <dd>
               {credential ? (
@@ -351,6 +391,88 @@ function CredentialCell({ credential }: { credential: CredentialState | undefine
 }
 
 /** A password just issued, with what a phone is configured with. This is the only time it is shown. */
+/**
+ * A provisioning link, shown once: the QR code a phone's camera reads, and the same URL to send.
+ * Both are the credential, which is why this says so and why it does not last.
+ */
+function ProvisioningCode({
+  extension,
+  link,
+  onClose,
+}: {
+  extension: Extension;
+  link: IssuedProvisioningLink;
+  onClose: () => void;
+}) {
+  // The same encoder the two-step enrolment code is drawn with: the server sends the URL, not a
+  // picture of it. Only a URL longer than the largest QR code holds is refused, and then the link
+  // itself is still there to copy.
+  const code = useMemo(() => {
+    try {
+      return encodeQr(link.url);
+    } catch (failure) {
+      if (failure instanceof RangeError) return null;
+      throw failure;
+    }
+  }, [link.url]);
+  const canCopy = window.isSecureContext && typeof navigator.clipboard?.writeText === "function";
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(link.url);
+      toast("Provisioning link copied");
+    } catch (error) {
+      toastError(error);
+    }
+  };
+  return (
+    <Modal title={`Set up a phone for ${extension.number}`} onClose={onClose} width={520}>
+      <div className="stack">
+        <div className="scan">
+          {code ? <QrCodeImage code={code} label={`Provisioning code for extension ${extension.number}`} /> : null}
+          <div className="stack-tight">
+            <span>{code ? "Scan this in Linphone, under remote provisioning." : "Open this link in Linphone."}</span>
+            <span className="hint">
+              It sets the phone up as {extension.name}, and expires {until(link.expires_at)}. On the phone
+              itself, <a href={link.linphone_url}>open it in Linphone</a> instead of scanning.
+            </span>
+          </div>
+        </div>
+        <div className="notice info">
+          <Icon name="lock" />
+          <span>
+            The link works once, and anyone who opens it can register as this extension. Send it the way you
+            would send the password, and issue a new one rather than reusing this.
+          </span>
+        </div>
+        <dl className="review">
+          <dt>Link</dt>
+          <dd>
+            <span className="row">
+              <input
+                className="input mono"
+                readOnly
+                value={link.url}
+                onFocus={(event) => event.currentTarget.select()}
+                aria-label="Provisioning link"
+              />
+              {canCopy ? (
+                <button className="btn small" type="button" onClick={() => void copy()}>
+                  Copy
+                </button>
+              ) : null}
+            </span>
+          </dd>
+        </dl>
+        <div className="panel-foot" style={{ marginTop: 4 }}>
+          <button className="btn primary" type="button" onClick={onClose}>
+            Done
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 function IssuedPassword({ credential, onClose }: { credential: IssuedCredential; onClose: () => void }) {
   const canCopy = window.isSecureContext && typeof navigator.clipboard?.writeText === "function";
   const copy = async () => {

@@ -20,6 +20,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- Set a softphone up by scanning a code instead of typing a server, a transport, a username and a
+  password into it. An extension's SIP details now offer a provisioning link: a URL on the
+  organisation's own hostname that returns the phone's configuration as a remote-provisioning
+  document, shown as a QR code to scan and as a link to send or to open on the phone itself. What it
+  carries is the MD5 digest the PBX already stores, never a password, so a phone can be set up long
+  after its password was shown once and thrown away. The link is a credential in its own right and is
+  treated as one: it works once, expires in fifteen minutes, is stored only as a hash, is refused to
+  anything that presents a browser Origin, and issuing a new one voids the last. Handing one out is in
+  the organisation's audit log.
+
 - Dial an extension and it rings, with no flow to build. When a number no stored flow claims is an
   extension of the organisation the call was placed to, the resolver synthesises an internal-ring flow
   (ring the extension, hang up if unanswered) and runs it through the same executor, so an internal call
