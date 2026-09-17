@@ -12,6 +12,9 @@
 #   a flow that rings an offline     480: the ring dials the extension's address-of-record over the
 #     extension                        control plane's dial verb, siphon-sip finds no registered
 #                                       contact, and the flow takes the unavailable port to a hang up
+#   a directly-dialled extension     480: a number no stored flow claims that is an extension of the
+#     no flow owns                     organisation, placed to its SIP domain, is rung as an internal
+#                                       call through a synthesised flow; recorded with no flow
 #   a flow that plays a prompt       200, answered with anchored media, the prompt played, then hung up
 #   siphon-pbx restarted             it reconnects, and calls reach the flows again
 #   siphon-sip restarted on its own  it reaches siphon-rtp again, siphon-pbx reconnects, calls get through
@@ -360,6 +363,24 @@ jq -e --arg flow "$ring_flow" '.final_code == 480 and .flow_id == $flow
   and (.trace | map(.node) | any(. == "reception"))' \
   <<<"$record" >/dev/null || fail "the ring call was kept as $record"
 
+step "a directly-dialled extension no flow owns: it is rung as an internal call, recorded with no flow"
+call_id="e2e-ext-$run@example.invalid"
+# 202 is an extension of the organisation but no stored flow claims it. Placed to office.test, it is
+# recognised as an internal call and rung; the extension is offline, so the synthesised flow leaves by
+# its unavailable port to a 480. The record names no flow (flow_id null, version 0): "Direct to extension".
+cp "$here/invite_auto_ring_uac.xml" "$work/scenarios/invite_auto_ring_uac.xml"
+if ! docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf "/scenarios/invite_auto_ring_uac.xml" -i 127.0.0.1 -p 5073 -s 202 -cid_str "$call_id" \
+  -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "the directly-dialled extension did not end in 480"
+fi
+record="$(call_record "$call_id")"
+jq -e '.final_code == 480 and .flow_id == null and .flow_version == 0 and .dialled_number == "202"
+  and .outcome.outcome == "hung_up"' \
+  <<<"$record" >/dev/null || fail "the directly-dialled extension was kept as $record"
+
 step "a flow that answers and plays a prompt: 200, the prompt plays, then it hangs up"
 call_id="e2e-200-$run@example.invalid"
 place_answered_call +15550102 "$call_id"
@@ -394,6 +415,7 @@ expected="$(jq -cn --arg run "$run" '[
   ["e2e-480-after-sip-restart-\($run)@example.invalid", "Closed line"],
   ["e2e-480-again-\($run)@example.invalid", "Closed line"],
   ["e2e-200-\($run)@example.invalid", "Welcome line"],
+  ["e2e-ext-\($run)@example.invalid", null],
   ["e2e-ring-\($run)@example.invalid", "Reception line"],
   ["e2e-480-\($run)@example.invalid", "Closed line"]
 ]')"
