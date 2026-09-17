@@ -9,14 +9,17 @@
 #
 #   a number no flow owns            404, its SIP captured for the operator and for no organisation
 #   a flow that hangs up             480, kept in the call history with its path, its SIP captured
-#   a flow that rings an extension   500, kept as a flow error naming what siphon-sip cannot do yet
+#   a flow that rings an offline     480: the ring dials the extension's address-of-record over the
+#     extension                        control plane's dial verb, siphon-sip finds no registered
+#                                       contact, and the flow takes the unavailable port to a hang up
 #   a flow that plays a prompt       200, answered with anchored media, the prompt played, then hung up
 #   siphon-pbx restarted             it reconnects, and calls reach the flows again
 #   siphon-sip restarted on its own  it reaches siphon-rtp again, siphon-pbx reconnects, calls get through
 #   the call log                     lists every call a flow took, newest first, and not the 404
 #
-# The 500 is a gap assertion, not the ring block's validation: it becomes a ringing phone once
-# siphon-sip can ring one while the caller stays unanswered.
+# The ring case proves the dial verb is wired end to end against the real stack (the extension is not
+# registered, so siphon-sip answers "no contact"). Ringing a phone that actually answers, and the media
+# between the two, is proven once a registered SIPp UAS is added to this harness.
 #
 # Not covered, because siphon-sip 1.8.7 cannot do it: a call arriving while siphon-pbx is away.
 # siphon-sip means to answer it 503, but the response never leaves, its script executor stalls, and
@@ -287,6 +290,9 @@ api_call POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invit
   organisation: {name: "Example Office", time_zone: "Europe/Amsterdam"},
   administrator: {name: "Alex Morgan", password: "correct horse battery staple"},
   extensions: {first: "201", count: 3, names: ["Alex Morgan", "Sam Carter", "Reception"]}}}')" >/dev/null
+# The SIP domain the organisation's phones register in: needed to build an extension's address-of-record
+# to dial, and the realm the credential's digests are made for. Set once, up front.
+operator_call PUT "/operator/organisations/$organisation/sip-domain" '{"sip_domain": "office.test"}' >/dev/null
 
 step "publishing a flow that hangs up, one that rings an extension, and one that plays a prompt"
 prompt_id="$(upload_prompt "Welcome" "$here/prompt.wav")"
@@ -343,14 +349,16 @@ jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .
   <<<"$record" >/dev/null || fail "the 480 call was kept as $record"
 captured api_call /captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 480"))'
 
-step "a flow that rings an extension: 500, kept as a flow error naming what is missing"
-call_id="e2e-500-$run@example.invalid"
-place_call +15550101 500 "$call_id"
+step "a flow that rings an offline extension: the dial finds no contact, so it takes the unavailable port to a 480"
+call_id="e2e-ring-$run@example.invalid"
+place_call +15550101 480 "$call_id"
 record="$(call_record "$call_id")"
-jq -e --arg flow "$ring_flow" '.final_code == 500 and .flow_id == $flow
-  and .outcome.outcome == "flow_error" and .outcome.node == "reception"
-  and (.outcome.message | contains("ring a phone"))' \
-  <<<"$record" >/dev/null || fail "the 500 call was kept as $record"
+# The dial verb went out and siphon-sip answered "no registered contact", so the flow left the ring by
+# its unavailable port to the hang up. This proves the dial verb is wired against the real stack.
+jq -e --arg flow "$ring_flow" '.final_code == 480 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "bye"
+  and (.trace | map(.node) | any(. == "reception"))' \
+  <<<"$record" >/dev/null || fail "the ring call was kept as $record"
 
 step "a flow that answers and plays a prompt: 200, the prompt plays, then it hangs up"
 call_id="e2e-200-$run@example.invalid"
@@ -386,7 +394,7 @@ expected="$(jq -cn --arg run "$run" '[
   ["e2e-480-after-sip-restart-\($run)@example.invalid", "Closed line"],
   ["e2e-480-again-\($run)@example.invalid", "Closed line"],
   ["e2e-200-\($run)@example.invalid", "Welcome line"],
-  ["e2e-500-\($run)@example.invalid", "Reception line"],
+  ["e2e-ring-\($run)@example.invalid", "Reception line"],
   ["e2e-480-\($run)@example.invalid", "Closed line"]
 ]')"
 listed=""
@@ -400,7 +408,6 @@ done
 [ "$listed" = "$expected" ] || fail "the call log lists $listed, not $expected"
 
 step "a phone registers with digest auth against the sip_credentials view; a wrong password is refused"
-operator_call PUT "/operator/organisations/$organisation/sip-domain" '{"sip_domain": "office.test"}' >/dev/null
 password_201="$(api_call POST /extensions/201/credential | jq -r .password)"
 [ -n "$password_201" ] && [ "$password_201" != null ] || fail "no credential was issued for extension 201"
 register_phone office.test 201 "$password_201" || {

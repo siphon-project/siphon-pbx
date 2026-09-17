@@ -426,7 +426,22 @@ impl Calling<'_> {
                 self.ringing = targets;
                 match self.control.dial(aors, timeout_ms).await {
                     Ok(()) => Step::Next,
-                    Err(error) => self.verb_failed(command, error, executor, services, directory),
+                    // A dial refused up front — no registered contact for the extension, or any other
+                    // refusal — means it could not be reached: take the ring's unavailable port. (A
+                    // caller already gone is treated the same; the flow's next step then finds it gone
+                    // and does nothing, so no separate handling is needed.)
+                    Err(error) => {
+                        tracing::info!(
+                            sip_call_id = self.sip_call_id,
+                            %error,
+                            "the ring could not be placed; treating the extension as unreachable"
+                        );
+                        Step::Restart(executor.handle(
+                            services.clock.now(),
+                            Event::RingUnavailable,
+                            directory,
+                        ))
+                    }
                 }
             }
             Action::End {
@@ -1540,6 +1555,32 @@ mod tests {
             "{:?}",
             record.outcome
         );
+    }
+
+    #[tokio::test]
+    async fn a_dial_with_no_registered_contact_takes_the_unavailable_port() {
+        // siphon-sip refuses the dial up front when the extension has no registered contact.
+        let plan = Plan {
+            dial: Some(VerbError::Refused {
+                code: "NotFound".to_owned(),
+                message: "no registered contact for any target".to_owned(),
+            }),
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.dials, vec![vec!["sip:201@office.test".to_owned()]]);
+        assert_eq!(finished.rejects, vec![(480, "Temporarily Unavailable")]);
+        assert!(finished.summary.unsupported.is_empty());
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "desk", "bye"]);
     }
 
     #[tokio::test]
