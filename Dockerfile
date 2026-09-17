@@ -28,8 +28,10 @@ RUN touch crates/*/src/lib.rs crates/siphon-pbx/src/main.rs \
     && strip target/release/siphon-pbx
 
 FROM debian:bookworm-slim AS runtime
+# openssl: the telephony stack's init-sip-tls one-shot runs this image to generate the self-signed
+# certificate for the internal Caddy->siphon-sip TLS hop (deploy/docker-compose.telephony.yml).
 RUN apt-get update \
-    && apt-get install --no-install-recommends --yes ca-certificates \
+    && apt-get install --no-install-recommends --yes ca-certificates openssl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home /var/lib/siphon-pbx --create-home siphon-pbx
 COPY --from=build /src/target/release/siphon-pbx /usr/local/bin/siphon-pbx

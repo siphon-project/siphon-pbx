@@ -48,6 +48,28 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # One-shot: generates the self-signed certificate for the internal Caddy->siphon-sip TLS hop into a
+  # volume siphon-sip mounts, once (kept if it already exists). siphon-sip always renders a listen.tls
+  # backed by this certificate, because it is what lets a phone behind the TLS proxy be rung: the proxy
+  # re-encrypts onto that listener instead of forwarding plain TCP, so siphon-sip registers the inbound
+  # connection and can send the INVITE back down it. That is true in the base telephony stack as well
+  # as under docker-compose.tls.yml, so the certificate is generated here rather than in the tls layer.
+  # It never faces a phone (Caddy terminates the phone's own TLS) and secures only the loopback-
+  # equivalent internal hop, so a long-lived self-signed pair is enough and Caddy skips verifying it.
+  init-sip-tls:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    user: "0:0"
+    entrypoint:
+      - sh
+      - -c
+      - test -f /certs/tls.crt || openssl req -x509 -newkey rsa:2048 -nodes -keyout /certs/tls.key -out /certs/tls.crt -days 3650 -subj "/CN=siphon-sip-internal"
+    volumes:
+      - sip-tls:/certs
+    restart: "no"
+
   # Holds the network namespace the three share, and publishes their ports. A container that joins
   # another's namespace comes back into it when it restarts; the one that owns a namespace comes back
   # with a new one and strands everything that had joined. This one only waits, so it has nothing to
@@ -84,6 +106,9 @@ services:
       # Minimal http-extension config: its presence makes siphon-sip inject the `http` namespace the
       # register script pushes through (siphon.yaml points extensions.http here).
       - ./siphon-sip/http.yaml:/etc/siphon/http.yaml:ro
+      # The self-signed certificate for the internal TLS hop from the proxy (siphon.yaml points
+      # tls.certificate / tls.private_key here). Read-only; init-sip-tls fills the volume.
+      - sip-tls:/etc/siphon/tls:ro
       # Read-only, for the registration token the script presents (like siphon-rtp's secret).
       - secrets:/secrets:ro
     ulimits:
@@ -94,6 +119,8 @@ services:
       init-telephony:
         condition: service_completed_successfully
         restart: true
+      init-sip-tls:
+        condition: service_completed_successfully
       telephony-net:
         condition: service_started
     restart: unless-stopped
@@ -176,3 +203,5 @@ services:
 
 volumes:
   siphon-sip-config:
+  # The self-signed certificate for the internal Caddy->siphon-sip TLS hop, filled by init-sip-tls.
+  sip-tls:

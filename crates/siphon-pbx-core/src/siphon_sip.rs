@@ -106,6 +106,23 @@ const CREDENTIAL_CACHE_TTL_SECS: u64 = 300;
 /// `extensions.http` resolving to a loadable file). The compose stack mounts a minimal file there.
 const HTTP_EXTENSION_CONFIG: &str = "/etc/siphon/http.yaml";
 
+/// Where siphon-sip listens for SIP over TLS, inside the shared namespace. The TLS-terminating proxy
+/// (Caddy) re-encrypts each phone's SIP onto this listener instead of forwarding it as plain TCP: an
+/// inbound TLS connection is registered for reuse, so siphon-sip can ring the phone back down the same
+/// connection, whereas an inbound TCP connection is not registered and leaves siphon-sip with no route
+/// to a phone behind the proxy (it would try to open a fresh connection to the proxy's ephemeral port
+/// or the phone's NAT'd contact, both unreachable). Caddy reaches this as `siphon-pbx:5061` on the
+/// shared network; it does not collide with anything else in the namespace (siphon-sip's plain SIP is
+/// 5060, its metrics 8888, the control plane and the engine sit on loopback).
+const TLS_LISTEN: &str = "0.0.0.0:5061";
+/// The self-signed certificate chain and private key securing the internal Caddy->siphon-sip TLS hop,
+/// generated into a volume by the compose stack and mounted read-only here. It never faces a phone
+/// (Caddy terminates the phone's own TLS with its issued certificate); Caddy skips verification of this
+/// one, so a self-signed pair is enough. Read by siphon-sip as file paths (`tls.certificate` /
+/// `tls.private_key`).
+const TLS_CERTIFICATE: &str = "/etc/siphon/tls/tls.crt";
+const TLS_PRIVATE_KEY: &str = "/etc/siphon/tls/tls.key";
+
 /// The networks siphon-sip never auto-bans. The TLS proxy (Caddy) terminates SIP over TLS and forwards
 /// it, so siphon-sip sees the proxy's own private address as the source of every phone's REGISTER, not
 /// the phone's. Trusting the private ranges keeps a flood of bad-credential attempts arriving through the
@@ -117,6 +134,7 @@ const TRUSTED_CIDRS: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16
 #[derive(Serialize)]
 struct Document<'a> {
     listen: Listen<'a>,
+    tls: TlsServer,
     domain: Domain<'a>,
     advertised_address: &'a str,
     script: Script<'a>,
@@ -168,6 +186,15 @@ struct Security {
 struct Listen<'a> {
     udp: Vec<&'a str>,
     tcp: Vec<&'a str>,
+    /// SIP over TLS, for the re-encrypted hop from the TLS-terminating proxy. See [`TLS_LISTEN`].
+    tls: Vec<&'a str>,
+}
+
+/// The certificate `listen.tls` presents. siphon-sip reads both as file paths. See [`TLS_CERTIFICATE`].
+#[derive(Serialize)]
+struct TlsServer {
+    certificate: &'static str,
+    private_key: &'static str,
 }
 
 #[derive(Serialize)]
@@ -348,6 +375,11 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         listen: Listen {
             udp: vec![&telephony.sip_listen],
             tcp: vec![&telephony.sip_listen],
+            tls: vec![TLS_LISTEN],
+        },
+        tls: TlsServer {
+            certificate: TLS_CERTIFICATE,
+            private_key: TLS_PRIVATE_KEY,
         },
         domain: Domain {
             local: telephony.local_domains.iter().map(String::as_str).collect(),
@@ -521,6 +553,17 @@ mod tests {
         let config = rendered();
         assert_eq!(text(&config["listen"]["udp"][0]), "0.0.0.0:5060");
         assert_eq!(text(&config["listen"]["tcp"][0]), "0.0.0.0:5060");
+        // The re-encrypted hop from the TLS proxy lands on the TLS listener, whose certificate is the
+        // internal self-signed pair the compose stack generates.
+        assert_eq!(text(&config["listen"]["tls"][0]), "0.0.0.0:5061");
+        assert_eq!(
+            text(&config["tls"]["certificate"]),
+            "/etc/siphon/tls/tls.crt"
+        );
+        assert_eq!(
+            text(&config["tls"]["private_key"]),
+            "/etc/siphon/tls/tls.key"
+        );
         assert_eq!(text(&config["domain"]["local"][0]), "office.example.com");
         assert_eq!(text(&config["domain"]["local"][1]), "192.0.2.10");
         assert_eq!(text(&config["advertised_address"]), "192.0.2.10");
@@ -594,6 +637,7 @@ mod tests {
                 "registrar",
                 "script",
                 "security",
+                "tls",
                 "tracing"
             ]
         );
@@ -626,6 +670,30 @@ mod tests {
                 "{direction} must not force a transport protocol"
             );
         }
+    }
+
+    #[test]
+    fn a_tls_listener_backs_the_re_encrypted_hop_from_the_proxy() {
+        // The proxy terminates the phone's TLS and re-encrypts to this listener, rather than
+        // forwarding plain TCP: only a TLS (or WS) inbound connection is registered for reuse, so this
+        // is what lets siphon-sip ring a phone that registered through the proxy. The listener needs a
+        // certificate, so the block must always be present alongside it.
+        let config = rendered();
+        let tls_listeners: Vec<&str> = config["listen"]["tls"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("listen.tls is not a sequence"))
+            .iter()
+            .map(text)
+            .collect();
+        assert_eq!(tls_listeners, vec!["0.0.0.0:5061"]);
+        assert_eq!(
+            text(&config["tls"]["certificate"]),
+            "/etc/siphon/tls/tls.crt"
+        );
+        assert_eq!(
+            text(&config["tls"]["private_key"]),
+            "/etc/siphon/tls/tls.key"
+        );
     }
 
     #[test]

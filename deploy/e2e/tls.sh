@@ -25,6 +25,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 deploy="$(dirname "$here")"
 project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-tls-e2e}"
+sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
 
 export SIPHON_PBX_SIP_ADDRESS=127.0.0.1
 # "127.0.0.1:" as the port publishes on a free loopback port Docker picks (see telephony.sh).
@@ -43,6 +44,7 @@ http_port=""
 sips_port=""
 
 work="$(mktemp -d)"
+mkdir "$work/scenarios"
 root="$work/root.crt"
 # The image goes by the project's name too, so a stack never starts from an image another run built.
 image="siphon-pbx:$project"
@@ -53,6 +55,8 @@ services:
   siphon-pbx:
     image: $image
   init-telephony:
+    image: $image
+  init-sip-tls:
     image: $image
   telephony-ready:
     image: $image
@@ -74,6 +78,9 @@ fail() {
 
 finish() {
   local status=$?
+  if [ -n "${phone_pid:-}" ]; then
+    kill "$phone_pid" >/dev/null 2>&1 || true
+  fi
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
     printf 'logs of the stack are in %s\n' "$work" >&2
@@ -253,5 +260,68 @@ if sip_tls_certificate other.test; then
 fi
 sip_tls_register_challenged sip.office.test ||
   fail "a REGISTER over TLS was not forwarded to siphon-sip and challenged"
+
+step "a phone registered over TLS through the proxy can be rung: the INVITE returns over the re-encrypted hop"
+# The reason the Caddy->siphon-sip hop is re-encrypted rather than plain TCP. A phone behind the proxy
+# registers over TLS; siphon-sip registers that inbound (re-encrypted) connection and rings the phone by
+# sending the INVITE back down it. Over the old plain-TCP hop siphon-sip did not register the inbound
+# connection, so it had no route back to a phone behind the proxy and the ring never arrived.
+#
+# tls_phone.py is the phone (SIPp cannot be: its build drops a new-Call-ID INVITE on a scenario that
+# began with a REGISTER, so it cannot register and receive on one connection, and it sends no usable TLS
+# SNI). It keeps one TLS connection through Caddy, registers extension 201 with digest, and waits for
+# the INVITE. Its Contact is an unreachable documentation address, like a real phone's private address,
+# so the INVITE can reach it only by connection reuse — never by siphon-sip dialing the Contact.
+password_201="$(api_call POST /extensions/201/credential | jq -r .password)"
+[ -n "$password_201" ] && [ "$password_201" != null ] || fail "no credential was issued for extension 201"
+
+phone_result="$work/phone.result"
+rm -f "$phone_result"
+python3 "$here/tls_phone.py" --host 127.0.0.1 --port "$sips_port" --sni sip.office.test \
+  --user 201 --realm sip.office.test --password "$password_201" --result "$phone_result" \
+  --register-wait 25 --invite-wait 45 >"$work/phone.log" 2>&1 &
+phone_pid=$!
+
+# The phone's registration reaches siphon-pbx (so siphon-sip holds the binding and its connection too),
+# and the phone reports it registered. If the phone dies first, its log says why.
+registered=""
+for _ in $(seq 60); do
+  if ! kill -0 "$phone_pid" 2>/dev/null; then
+    cat "$work/phone.log" >&2
+    fail "the phone exited before it registered over TLS through the proxy"
+  fi
+  registered="$(api_call GET /extensions/registrations | jq -r 'any(.[]; .number == "201")')" || true
+  if [ "$registered" = true ] && grep -q REGISTERED "$phone_result" 2>/dev/null; then
+    break
+  fi
+  sleep 0.5
+done
+[ "$registered" = true ] || {
+  cat "$work/phone.log" >&2
+  fail "extension 201 did not register over TLS through the proxy"
+}
+
+# Ring it: a caller dials 201 at the SIP domain and the auto-ring path rings the registered phone. The
+# caller's own outcome is informational; the assertion is that the phone received the INVITE, since that
+# is what the re-encrypted hop makes possible. The SIPp run may not tear the call down cleanly, so its
+# exit status is not the gate.
+call_id="e2e-ring-tls-$(date +%s)@example.invalid"
+cp "$here/invite_ring_uac.xml" "$work/scenarios/invite_ring_uac.xml"
+docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf "/scenarios/invite_ring_uac.xml" -i 127.0.0.1 -p 5075 -s 201 -cid_str "$call_id" \
+  -m 1 -timeout 40s -timeout_error 127.0.0.1:5060 >"$work/sipp-ring.log" 2>&1 || true
+
+wait "$phone_pid" || true
+phone_pid=""
+result="$(cat "$phone_result" 2>/dev/null || true)"
+if [ "$result" != INVITE_RECEIVED ] && [ "$result" != ANSWERED ]; then
+  printf -- '--- phone log ---\n' >&2
+  cat "$work/phone.log" >&2
+  printf -- '--- caller log (tail) ---\n' >&2
+  tail -n 30 "$work/sipp-ring.log" >&2
+  fail "the ring did not reach the proxied phone (the phone reached: ${result:-nothing}); re-encrypting the hop is not enough on its own"
+fi
+printf 'the phone behind the proxy was rung over the re-encrypted hop: %s\n' "$result"
 
 step "passed"

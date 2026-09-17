@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""A minimal SIP-over-TLS phone for deploy/e2e/tls.sh.
+
+It registers one extension through the TLS-terminating proxy and then receives one inbound INVITE on
+the SAME connection, answers it, and exits. Receiving the INVITE on the registered connection is the
+whole point of the re-encrypted Caddy->siphon-sip hop: siphon-sip reuses the registered TLS connection
+to reach a phone behind the proxy, so the INVITE arriving here proves the ring reached a proxied phone.
+
+SIPp cannot stand in for this phone. Its pinned build (v3.5.1) drops a new-Call-ID INVITE that arrives
+on a scenario which began with a REGISTER (a client-mode call does not accept a fresh incoming call on
+its socket), so it cannot both register and receive on one connection. It also sends no usable TLS SNI,
+which the proxy's on-demand certificate issuance needs. This phone sets the SNI, keeps the one
+connection, and matches the inbound INVITE itself.
+
+The registered Contact is a documentation address (RFC 5737), deliberately unreachable, exactly like a
+real phone's own private address behind the proxy: the INVITE can only arrive by connection reuse, never
+by siphon-sip dialing the Contact directly. So a delivered INVITE isolates the fix under test.
+
+Usage:
+  tls_phone.py --host H --port P --sni NAME --user 201 --realm sip.example.test \
+               --password SECRET --result FILE [--register-wait 20] [--invite-wait 25]
+
+It prints progress markers (REGISTERED, INVITE_RECEIVED, ANSWERED) and writes the last one reached to
+--result, so the caller can assert exactly how far the exchange got. Exit status is 0 once the INVITE
+was received.
+"""
+
+import argparse
+import hashlib
+import re
+import secrets
+import socket
+import ssl
+import sys
+import time
+
+
+def md5_hex(value):
+    return hashlib.md5(value.encode()).hexdigest()
+
+
+def header(message, name):
+    match = re.search(r"^%s\s*:\s*(.*)$" % re.escape(name), message, re.IGNORECASE | re.MULTILINE)
+    return match.group(1).strip() if match else None
+
+
+def parse_challenge(message):
+    """Pull realm, nonce, qop, algorithm out of a WWW-Authenticate header."""
+    line = header(message, "WWW-Authenticate") or header(message, "Proxy-Authenticate") or ""
+    # re.findall with the alternation yields (key, quoted, bare) tuples; keep the non-empty value.
+    parsed = {}
+    for key, quoted, bare in re.findall(r'(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))', line):
+        parsed[key.lower()] = quoted if quoted else bare
+    return parsed
+
+
+def digest_authorization(user, password, method, uri, challenge):
+    realm = challenge.get("realm", "")
+    nonce = challenge.get("nonce", "")
+    qop = challenge.get("qop")
+    algorithm = challenge.get("algorithm", "MD5")
+    ha1 = md5_hex("%s:%s:%s" % (user, realm, password))
+    ha2 = md5_hex("%s:%s" % (method, uri))
+    parts = [
+        'username="%s"' % user,
+        'realm="%s"' % realm,
+        'nonce="%s"' % nonce,
+        'uri="%s"' % uri,
+        'algorithm=%s' % algorithm,
+    ]
+    if qop:
+        # siphon-sip may offer several; auth is the one this phone implements.
+        qop = "auth"
+        nc = "00000001"
+        cnonce = secrets.token_hex(8)
+        response = md5_hex("%s:%s:%s:%s:%s:%s" % (ha1, nonce, nc, cnonce, qop, ha2))
+        parts += ['qop=%s' % qop, 'nc=%s' % nc, 'cnonce="%s"' % cnonce, 'response="%s"' % response]
+    else:
+        response = md5_hex("%s:%s:%s" % (ha1, nonce, ha2))
+        parts.append('response="%s"' % response)
+    opaque = challenge.get("opaque")
+    if opaque is not None:
+        parts.append('opaque="%s"' % opaque)
+    return "Digest " + ", ".join(parts)
+
+
+class Connection:
+    """Reads whole SIP messages (headers plus Content-Length body) off one TLS stream."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buffer = b""
+
+    def send(self, message):
+        self.sock.sendall(message.encode())
+
+    def read_message(self):
+        while True:
+            split = self.buffer.find(b"\r\n\r\n")
+            if split != -1:
+                head = self.buffer[:split].decode(errors="replace")
+                length_value = header(head, "Content-Length")
+                body_length = int(length_value) if length_value and length_value.isdigit() else 0
+                total = split + 4 + body_length
+                if len(self.buffer) >= total:
+                    message = self.buffer[:total].decode(errors="replace")
+                    self.buffer = self.buffer[total:]
+                    if message.strip():
+                        return message
+                    continue  # a keepalive CRLF blob: skip it
+            chunk = self.sock.recv(65535)
+            if not chunk:
+                raise ConnectionError("the proxy closed the connection")
+            self.buffer += chunk
+
+
+def status_code(message):
+    match = re.match(r"SIP/2\.0\s+(\d{3})", message)
+    return int(match.group(1)) if match else None
+
+
+def request_method(message):
+    match = re.match(r"([A-Z]+)\s+\S+\s+SIP/2\.0", message)
+    return match.group(1) if match else None
+
+
+def record(result_path, marker):
+    print(marker, flush=True)
+    if result_path:
+        with open(result_path, "w") as handle:
+            handle.write(marker + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--sni", required=True)
+    parser.add_argument("--user", required=True)
+    parser.add_argument("--realm", required=True)
+    parser.add_argument("--password", required=True)
+    parser.add_argument("--result", default="")
+    parser.add_argument("--register-wait", type=float, default=20.0)
+    parser.add_argument("--invite-wait", type=float, default=25.0)
+    # RFC 5737 documentation address: unreachable on purpose (see the module docstring).
+    parser.add_argument("--contact-host", default="198.51.100.99")
+    parser.add_argument("--contact-port", type=int, default=5061)
+    args = parser.parse_args()
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+
+    raw = socket.create_connection((args.host, args.port), timeout=10)
+    sock = context.wrap_socket(raw, server_hostname=args.sni)
+    connection = Connection(sock)
+
+    aor = "sip:%s@%s" % (args.user, args.realm)
+    registrar_uri = "sip:%s" % args.realm
+    contact = "<sip:%s@%s:%d;transport=tls>" % (args.user, args.contact_host, args.contact_port)
+    call_id = "reg-%s@phone.invalid" % secrets.token_hex(6)
+    from_tag = secrets.token_hex(6)
+    branch = "z9hG4bK-%s" % secrets.token_hex(8)
+    local = "%s:%d" % (args.contact_host, args.contact_port)
+
+    def register(cseq, authorization=None):
+        lines = [
+            "REGISTER %s SIP/2.0" % registrar_uri,
+            "Via: SIP/2.0/TLS %s;branch=%s-%d" % (local, branch, cseq),
+            "Max-Forwards: 70",
+            "From: <%s>;tag=%s" % (aor, from_tag),
+            "To: <%s>" % aor,
+            "Call-ID: %s" % call_id,
+            "CSeq: %d REGISTER" % cseq,
+            "Contact: %s" % contact,
+            "Expires: 300",
+            "User-Agent: siphon-pbx-e2e-phone",
+        ]
+        if authorization:
+            lines.append("Authorization: %s" % authorization)
+        lines += ["Content-Length: 0", "", ""]
+        connection.send("\r\n".join(lines))
+
+    sock.settimeout(args.register_wait)
+    register(1)
+    reply = connection.read_message()
+    if status_code(reply) in (401, 407):
+        challenge = parse_challenge(reply)
+        authorization = digest_authorization(args.user, args.password, "REGISTER", registrar_uri, challenge)
+        register(2, authorization)
+        reply = connection.read_message()
+    if status_code(reply) != 200:
+        print("registration failed:\n%s" % reply, file=sys.stderr, flush=True)
+        return 2
+    record(args.result, "REGISTERED")
+
+    # Now wait for the ring on the very same connection.
+    sock.settimeout(args.invite_wait)
+    deadline = time.monotonic() + args.invite_wait
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print("no INVITE arrived within the wait", file=sys.stderr, flush=True)
+            return 3
+        sock.settimeout(remaining)
+        try:
+            message = connection.read_message()
+        except socket.timeout:
+            print("no INVITE arrived within the wait", file=sys.stderr, flush=True)
+            return 3
+        method = request_method(message)
+        if method == "INVITE":
+            record(args.result, "INVITE_RECEIVED")
+            invite_via = header(message, "Via")
+            invite_from = header(message, "From")
+            invite_to = header(message, "To")
+            invite_call_id = header(message, "Call-ID")
+            invite_cseq = header(message, "CSeq")
+            to_tag = secrets.token_hex(6)
+
+            def respond(status_line, with_sdp=False):
+                lines = [
+                    status_line,
+                    "Via: %s" % invite_via,
+                    "From: %s" % invite_from,
+                    "To: %s;tag=%s" % (invite_to, to_tag),
+                    "Call-ID: %s" % invite_call_id,
+                    "CSeq: %s" % invite_cseq,
+                    "Contact: %s" % contact,
+                ]
+                body = ""
+                if with_sdp:
+                    body = "\r\n".join([
+                        "v=0",
+                        "o=phone 1 1 IN IP4 %s" % args.contact_host,
+                        "s=-",
+                        "c=IN IP4 %s" % args.contact_host,
+                        "t=0 0",
+                        "m=audio 40000 RTP/AVP 0",
+                        "a=rtpmap:0 PCMU/8000",
+                        "",
+                    ])
+                    lines.append("Content-Type: application/sdp")
+                lines.append("Content-Length: %d" % len(body))
+                lines.append("")
+                lines.append(body)
+                connection.send("\r\n".join(lines))
+
+            respond("SIP/2.0 100 Trying")
+            respond("SIP/2.0 180 Ringing")
+            respond("SIP/2.0 200 OK", with_sdp=True)
+            record(args.result, "ANSWERED")
+
+            # Best effort from here: soak up the ACK, then a BYE if the caller hangs up. Reaching
+            # ANSWERED is already the proof; do not fail the run on the teardown.
+            try:
+                sock.settimeout(5.0)
+                while True:
+                    follow = connection.read_message()
+                    if request_method(follow) == "BYE":
+                        connection.send("\r\n".join([
+                            "SIP/2.0 200 OK",
+                            "Via: %s" % header(follow, "Via"),
+                            "From: %s" % header(follow, "From"),
+                            "To: %s" % header(follow, "To"),
+                            "Call-ID: %s" % header(follow, "Call-ID"),
+                            "CSeq: %s" % header(follow, "CSeq"),
+                            "Content-Length: 0",
+                            "",
+                            "",
+                        ]))
+                        break
+            except Exception:
+                pass
+            return 0
+        elif method == "OPTIONS":
+            connection.send("\r\n".join([
+                "SIP/2.0 200 OK",
+                "Via: %s" % header(message, "Via"),
+                "From: %s" % header(message, "From"),
+                "To: %s" % header(message, "To"),
+                "Call-ID: %s" % header(message, "Call-ID"),
+                "CSeq: %s" % header(message, "CSeq"),
+                "Content-Length: 0",
+                "",
+                "",
+            ]))
+        # anything else (a keepalive, a stray response): keep waiting for the INVITE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

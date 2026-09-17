@@ -21,16 +21,23 @@
 	# SIP over TLS for extensions (docker-compose.tls.yml publishes 5061). The layer4 app terminates the
 	# phone's TLS here — a per-SNI certificate issued on demand, through the same automation and the same
 	# on_demand_tls gate above, so an organisation's SIP domain gets its certificate on first connection —
-	# and forwards the decrypted SIP to siphon-sip as plain TCP. Media (RTP/SRTP) never passes through
-	# here. When siphon-sip can take the PROXY protocol before TLS (upstream change request P13), this
-	# re-encrypts to siphon-sip's own TLS listener and prepends the phone's real address; until then it is
-	# a plain hop on the internal network and siphon-sip sees this proxy as the source.
+	# and re-encrypts the decrypted SIP onto siphon-sip's own TLS listener (siphon-pbx:5061 on the shared
+	# network). Re-encrypting rather than forwarding plain TCP is what lets a phone here be rung: siphon-sip
+	# registers an inbound TLS connection for reuse and sends the INVITE back down it, whereas an inbound
+	# plain-TCP connection is not registered, so it has no route back to a phone behind this proxy. The
+	# internal certificate is a self-signed pair on a private volume, so its verification is skipped.
+	# Media (RTP/SRTP) never passes through here. When siphon-sip can take the PROXY protocol before TLS
+	# (upstream change request P13), this hop also prepends the phone's real address; until then siphon-sip
+	# sees this proxy as the source (security.trusted_cidrs keeps that from banning it).
 	layer4 {
 		:5061 {
 			route {
 				tls
 				proxy {
-					upstream siphon-pbx:5060
+					upstream siphon-pbx:5061 {
+						tls
+						tls_insecure_skip_verify
+					}
 				}
 			}
 		}
