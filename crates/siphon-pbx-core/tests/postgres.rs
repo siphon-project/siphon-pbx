@@ -1029,6 +1029,94 @@ async fn prompts_keep_their_audio_and_length() {
 }
 
 #[tokio::test]
+async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages() {
+    use siphon_pbx_core::voicemail;
+    let (test, tenant, _) = set_up().await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let mailbox = mailboxes::create(
+        &test.database,
+        Actor::User(&administrator),
+        &tenant,
+        &MailboxSettings {
+            name: "Inbox".to_owned(),
+            greeting: None,
+            max_message_secs: Some(30),
+        },
+    )
+    .await
+    .unwrap();
+    let recording = voicemail::Recording {
+        tenant: &tenant,
+        mailbox: &mailbox.id,
+        key: "unique-recording",
+        sip_call_id: "message@example.invalid",
+        caller_number: Some("+15550142"),
+        caller_name: Some("Caller"),
+    };
+    assert!(
+        voicemail::save(&test.database, &recording, b"unfinished")
+            .await
+            .is_err()
+    );
+    assert!(
+        voicemail::list(&test.database, &tenant, &mailbox.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let audio = wav(1500);
+    assert_eq!(
+        voicemail::save(&test.database, &recording, &audio)
+            .await
+            .unwrap(),
+        1500
+    );
+    voicemail::save(&test.database, &recording, &audio)
+        .await
+        .unwrap();
+    let messages = voicemail::list(&test.database, &tenant, &mailbox.id)
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 1, "completion is idempotent");
+    let message = &messages[0];
+    assert_eq!(message.caller_number.as_deref(), Some("+15550142"));
+    assert_eq!(message.duration_ms, 1500);
+    assert_eq!(
+        voicemail::audio(&test.database, &tenant, &mailbox.id, &message.id)
+            .await
+            .unwrap(),
+        audio
+    );
+    let other = TenantId::new("11111111-1111-1111-1111-111111111111");
+    assert!(matches!(
+        voicemail::list(&test.database, &other, &mailbox.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        voicemail::audio(&test.database, &other, &mailbox.id, &message.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        voicemail::delete(&test.database, &other, &mailbox.id, &message.id).await,
+        Err(Error::NotFound(_))
+    ));
+    voicemail::delete(&test.database, &tenant, &mailbox.id, &message.id)
+        .await
+        .unwrap();
+    assert!(
+        voicemail::list(&test.database, &tenant, &mailbox.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        voicemail::audio(&test.database, &tenant, &mailbox.id, &message.id).await,
+        Err(Error::NotFound(_))
+    ));
+    test.finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn prompts_in_other_encodings_are_stored_as_16_bit_pcm() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;

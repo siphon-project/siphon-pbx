@@ -303,6 +303,9 @@ export const api = {
   },
 
   mailboxes: {
+    messages: (id: string) => get<import("./types").VoicemailMessage[]>(`/mailboxes/${segment(id)}/messages`),
+    messageAudio: (id: string, message: string) => `/api/v1/mailboxes/${segment(id)}/messages/${segment(message)}/audio`,
+    removeMessage: (id: string, message: string) => remove(`/mailboxes/${segment(id)}/messages/${segment(message)}`),
     list: () => get<Mailbox[]>("/mailboxes"),
     create: (settings: MailboxSettings) => post<Mailbox>("/mailboxes", settings),
     update: (id: string, settings: MailboxSettings) => put<Mailbox>(`/mailboxes/${segment(id)}`, settings),

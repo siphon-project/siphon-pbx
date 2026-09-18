@@ -51,6 +51,7 @@ pub mod time;
 pub mod toggles;
 pub mod totp;
 pub mod trunks;
+pub mod voicemail;
 pub mod wav;
 pub mod webauthn;
 

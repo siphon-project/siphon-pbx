@@ -22,6 +22,7 @@ use crate::history::CallHistory;
 use crate::incoming::IncomingCall;
 use crate::mapping::{Action, translate};
 use crate::prompts::PromptSource;
+use crate::recordings::{self, Recordings};
 use crate::resolve::{FlowResolver, Resolution};
 
 /// How many inputs may wait for a call's actor before the sender has to wait too.
@@ -30,14 +31,24 @@ pub const MAILBOX_DEPTH: usize = 64;
 /// Something that happened to a call, delivered to its actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallInput {
+    RecordingFinished {
+        recording_id: String,
+        failed: bool,
+    },
     /// siphon-sip ended the call (`StasisEnd`), for this reason.
-    Ended { reason: String },
+    Ended {
+        reason: String,
+    },
     /// The caller pressed a key on the anchored leg.
-    Digit { key: char },
+    Digit {
+        key: char,
+    },
     /// The prompt that was playing finished on its own.
     PlaybackFinished,
     /// The prompt that was playing failed at the engine; the flow cannot wait for it.
-    PlaybackFailed { reason: String },
+    PlaybackFailed {
+        reason: String,
+    },
     /// A dialled extension answered; siphon-sip has answered the caller and bridged the pair. Which
     /// extension is not carried (the control plane does not say yet), so the actor names the one it
     /// dialled.
@@ -60,6 +71,7 @@ pub struct Handover {
 /// What a call's actor needs besides the call itself.
 #[derive(Clone)]
 pub struct Services {
+    pub recordings: Arc<dyn Recordings>,
     pub resolver: Arc<dyn FlowResolver>,
     pub history: Arc<dyn CallHistory>,
     pub prompts: Arc<dyn PromptSource>,
@@ -214,6 +226,9 @@ pub async fn run(
         timers: Timers::default(),
         answered: false,
         ringing: Vec::new(),
+        recording: None,
+        caller_number: handover.call.caller_number.clone(),
+        caller_name: handover.call.caller_name.clone(),
         final_code: None,
         unsupported: Vec::new(),
     };
@@ -222,7 +237,35 @@ pub async fn run(
         .await;
     while !executor.is_finished() {
         let event = tokio::select! {
-            input = mailbox.recv() => calling.event_for(input),
+            input = mailbox.recv() => {
+                if let Some(CallInput::RecordingFinished { recording_id, .. }) = &input
+                    && !calling.recording.as_ref().is_some_and(|recording| &recording.id == recording_id) {
+                    continue;
+                }
+                match &input {
+                    Some(CallInput::RecordingFinished { failed: true, .. }) => Event::CommandFailed {
+                        reason: "the media engine could not finish the voicemail recording".to_owned(),
+                    },
+                    Some(CallInput::RecordingFinished { .. } | CallInput::Ended { .. }) if calling.recording.is_some() => {
+                        calling.save_recording(services).await
+                    }
+                    _ => calling.event_for(input),
+                }
+            },
+            () = sleep_until(calling.recording.as_ref().map(|recording| recording.deadline)) => {
+                if let Some(recording) = &mut calling.recording {
+                    if recording.stopping {
+                        Event::CommandFailed { reason: "the media engine did not finish the voicemail recording".to_owned() }
+                    } else {
+                        recording.stopping = true;
+                        recording.deadline = Instant::now() + Duration::from_secs(5);
+                        match control.record_stop(&recording.id).await {
+                            Ok(()) => continue,
+                            Err(error) => Event::CommandFailed { reason: error.to_string() },
+                        }
+                    }
+                } else { continue; }
+            },
             () = sleep_until(calling.timers.next_deadline()) => {
                 match calling.timers.take_due(Instant::now()) {
                     Some(timer) => Event::TimerFired { timer },
@@ -290,8 +333,18 @@ struct Calling<'a> {
     /// The extensions of the ring now under way, so an answer (which the control plane does not tag
     /// with the extension) is recorded against the one that was dialled.
     ringing: Vec<siphon_pbx_flow::ids::ExtensionId>,
+    recording: Option<ActiveRecording>,
+    caller_number: String,
+    caller_name: String,
     final_code: Option<u16>,
     unsupported: Vec<&'static str>,
+}
+
+struct ActiveRecording {
+    id: String,
+    message: recordings::Message,
+    deadline: Instant,
+    stopping: bool,
 }
 
 /// What to do with the rest of a command batch after carrying one out.
@@ -305,6 +358,22 @@ enum Step {
 }
 
 impl Calling<'_> {
+    async fn save_recording(&mut self, services: &Services) -> Event {
+        let Some(recording) = self.recording.take() else {
+            return Event::CommandFailed {
+                reason: "no voicemail recording is active".to_owned(),
+            };
+        };
+        match services.recordings.save(&recording.message).await {
+            Ok(duration_ms) => Event::RecordingFinished { duration_ms },
+            Err(error) => {
+                tracing::error!(sip_call_id = self.sip_call_id, %error, "could not save voicemail; engine file retained");
+                Event::CommandFailed {
+                    reason: "the voicemail message could not be saved".to_owned(),
+                }
+            }
+        }
+    }
     /// Carry out a batch of commands in order. A command the connected siphon-sip cannot carry out,
     /// or a verb it refuses, is reported to the executor, and its answer replaces the rest of the
     /// batch, which assumed the step had happened. A caller already gone stops the batch.
@@ -344,6 +413,69 @@ impl Calling<'_> {
         tenant: &TenantId,
     ) -> Step {
         match translate(command) {
+            Action::Beep => match self.control.play(recordings::beep()).await {
+                Ok(()) => Step::Next,
+                Err(error) => self.verb_failed(command, error, executor, services, directory),
+            },
+            Action::Record { mailbox, max_secs } => {
+                let key = match siphon_pbx_core::password::random_hex(16) {
+                    Ok(key) => key,
+                    Err(error) => {
+                        tracing::error!(sip_call_id = self.sip_call_id, %error, "cannot create recording key");
+                        return self.fail(
+                            "cannot start voicemail recording",
+                            executor,
+                            services,
+                            directory,
+                        );
+                    }
+                };
+                match self
+                    .control
+                    .record_start(services.recordings.path(&key), max_secs)
+                    .await
+                {
+                    Ok(id) => {
+                        self.recording = Some(ActiveRecording {
+                            id,
+                            message: recordings::Message {
+                                tenant: tenant.clone(),
+                                mailbox,
+                                key,
+                                sip_call_id: self.sip_call_id.to_owned(),
+                                caller_number: Some(self.caller_number.clone()),
+                                caller_name: Some(self.caller_name.clone()),
+                            },
+                            deadline: Instant::now() + Duration::from_secs(u64::from(max_secs)),
+                            stopping: false,
+                        });
+                        Step::Next
+                    }
+                    Err(error) => {
+                        // Even Gone cannot count as voicemail left: recording never started.
+                        tracing::error!(sip_call_id = self.sip_call_id, %error, "cannot start voicemail recording");
+                        self.fail(
+                            "cannot start voicemail recording",
+                            executor,
+                            services,
+                            directory,
+                        )
+                    }
+                }
+            }
+            Action::StopRecording => {
+                if let Some(recording) = &mut self.recording {
+                    if recording.stopping {
+                        return Step::Next;
+                    }
+                    recording.stopping = true;
+                    recording.deadline = Instant::now() + Duration::from_secs(5);
+                    if let Err(error) = self.control.record_stop(&recording.id).await {
+                        return self.verb_failed(command, error, executor, services, directory);
+                    }
+                }
+                Step::Next
+            }
             Action::Answer => match self.control.answer_anchored().await {
                 Ok(()) => {
                     self.answered = true;
@@ -610,6 +742,9 @@ impl Calling<'_> {
             Some(CallInput::RingBusy) => Event::RingBusy,
             Some(CallInput::RingUnavailable) => Event::RingUnavailable,
             Some(CallInput::RingNoAnswer) => Event::RingNoAnswer,
+            Some(CallInput::RecordingFinished { .. }) => Event::CommandFailed {
+                reason: "unexpected recording completion".to_owned(),
+            },
             None => Event::CommandFailed {
                 reason: "the control connection closed".to_owned(),
             },
@@ -631,6 +766,9 @@ async fn refuse(
         timers: Timers::default(),
         answered: false,
         ringing: Vec::new(),
+        recording: None,
+        caller_number: String::new(),
+        caller_name: String::new(),
         final_code: Some(code),
         unsupported: Vec::new(),
     };
@@ -724,6 +862,8 @@ mod tests {
     /// One verb the adapter asked the connected siphon-sip to carry out.
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Verb {
+        Record,
+        StopRecording,
         Answer,
         Play,
         Stop,
@@ -757,6 +897,9 @@ mod tests {
     /// special": all verbs succeed and each play simply finishes.
     #[derive(Default)]
     struct Plan {
+        record_start: Option<VerbError>,
+        after_record: Option<Vec<CallInput>>,
+        save_fails: bool,
         answer: Option<VerbError>,
         play: Option<VerbError>,
         reject: Option<VerbError>,
@@ -772,6 +915,8 @@ mod tests {
     }
 
     struct FakeControl {
+        record_start: Result<(), VerbError>,
+        after_record: Option<Vec<CallInput>>,
         log: Mutex<Vec<Verb>>,
         events: mpsc::Sender<CallInput>,
         after_play: Mutex<std::collections::VecDeque<Vec<CallInput>>>,
@@ -787,6 +932,8 @@ mod tests {
     impl FakeControl {
         fn new(events: mpsc::Sender<CallInput>, plan: &Plan) -> Self {
             Self {
+                record_start: plan.record_start.clone().map_or(Ok(()), Err),
+                after_record: plan.after_record.clone(),
                 log: Mutex::new(Vec::new()),
                 events,
                 after_play: Mutex::new(plan.after_play.clone().into()),
@@ -852,6 +999,39 @@ mod tests {
     }
 
     impl CallControl for FakeControl {
+        fn record_start(
+            &self,
+            _path: String,
+            _max_secs: u32,
+        ) -> crate::control::RecordingFuture<'_> {
+            self.record(Verb::Record);
+            Box::pin(async move {
+                self.settle(self.record_start.clone()).await?;
+                let events = self.after_record.clone().unwrap_or_else(|| {
+                    vec![CallInput::RecordingFinished {
+                        recording_id: "test-recording".to_owned(),
+                        failed: false,
+                    }]
+                });
+                for event in events {
+                    let _ = self.events.send(event).await;
+                }
+                Ok("test-recording".to_owned())
+            })
+        }
+        fn record_stop(&self, _recording_id: &str) -> VerbFuture<'_> {
+            self.record(Verb::StopRecording);
+            Box::pin(async move {
+                let _ = self
+                    .events
+                    .send(CallInput::RecordingFinished {
+                        recording_id: "test-recording".to_owned(),
+                        failed: false,
+                    })
+                    .await;
+                Ok(())
+            })
+        }
         fn answer_anchored(&self) -> VerbFuture<'_> {
             self.record(Verb::Answer);
             self.settle(self.answer.clone())
@@ -925,6 +1105,25 @@ mod tests {
                     let _ = events.send(event).await;
                 }
                 result
+            })
+        }
+    }
+
+    struct FakeRecordings {
+        fail: bool,
+    }
+    impl Recordings for FakeRecordings {
+        fn path(&self, key: &str) -> String {
+            format!("/recordings/{key}.wav")
+        }
+        fn save<'a>(&'a self, message: &'a recordings::Message) -> recordings::SaveFuture<'a> {
+            assert_eq!(message.caller_number.as_deref(), Some("+15550142"));
+            Box::pin(async move {
+                if self.fail {
+                    Err(siphon_pbx_core::Error::Invalid("disk failed".to_owned()))
+                } else {
+                    Ok(1500)
+                }
             })
         }
     }
@@ -1117,6 +1316,10 @@ mod tests {
 
     fn directory() -> StaticDirectory {
         StaticDirectory::new()
+            .with_mailbox(
+                "inbox",
+                siphon_pbx_flow::directory::MailboxSettings::default(),
+            )
             .with_extension("201", true)
             .with_prompt("welcome", 3_000)
             .with_prompt("menu", 3_000)
@@ -1200,6 +1403,123 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn voicemail_answers_beeps_records_saves_and_hangs_up() {
+        let flow = flow(
+            vec![node(
+                "message",
+                Block::Voicemail(siphon_pbx_flow::model::Voicemail {
+                    mailbox: siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                }),
+            )],
+            vec![edge("inbound", port::NEXT, "message")],
+        );
+        let finished = call(Lookup::Live(flow), handover(Some(NUMBER))).await;
+        assert_eq!(
+            finished.verbs,
+            vec![Verb::Answer, Verb::Play, Verb::Record, Verb::Hangup]
+        );
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::VoicemailLeft)
+        );
+        assert!(matches!(
+            finished.records[0].outcome,
+            Outcome::VoicemailLeft {
+                duration_ms: 1500,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn voicemail_is_saved_on_hash_or_caller_hangup_but_never_on_failed_storage() {
+        for (inputs, save_fails, expected) in [
+            (
+                vec![CallInput::Digit { key: '#' }],
+                false,
+                FlowEnding::VoicemailLeft,
+            ),
+            (
+                vec![CallInput::Ended {
+                    reason: "bye".to_owned(),
+                }],
+                false,
+                FlowEnding::VoicemailLeft,
+            ),
+            (
+                vec![CallInput::RecordingFinished {
+                    recording_id: "test-recording".to_owned(),
+                    failed: false,
+                }],
+                true,
+                FlowEnding::FlowError,
+            ),
+            (
+                vec![CallInput::RecordingFinished {
+                    recording_id: "test-recording".to_owned(),
+                    failed: true,
+                }],
+                false,
+                FlowEnding::FlowError,
+            ),
+        ] {
+            let flow = flow(
+                vec![node(
+                    "message",
+                    Block::Voicemail(siphon_pbx_flow::model::Voicemail {
+                        mailbox: siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                    }),
+                )],
+                vec![edge("inbound", port::NEXT, "message")],
+            );
+            let hash = matches!(inputs.first(), Some(CallInput::Digit { key: '#' }));
+            let finished = run_call(
+                Lookup::Live(flow),
+                handover(Some(NUMBER)),
+                Plan {
+                    after_record: Some(inputs),
+                    save_fails,
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(finished.summary.ending, Ending::Flow(expected));
+            if hash {
+                assert!(finished.verbs.contains(&Verb::StopRecording));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_leaving_before_record_start_is_not_reported_as_a_saved_message() {
+        let flow = flow(
+            vec![node(
+                "message",
+                Block::Voicemail(siphon_pbx_flow::model::Voicemail {
+                    mailbox: siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                }),
+            )],
+            vec![edge("inbound", port::NEXT, "message")],
+        );
+        let finished = run_call(
+            Lookup::Live(flow),
+            handover(Some(NUMBER)),
+            Plan {
+                record_start: Some(VerbError::Gone),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::FlowError));
+        assert!(!matches!(
+            finished.records[0].outcome,
+            Outcome::VoicemailLeft { .. }
+        ));
+    }
+
     fn menu_flow() -> Flow {
         flow(
             vec![
@@ -1279,6 +1599,9 @@ mod tests {
         }
         let control = FakeControl::new(sender.clone(), &plan);
         let services = Services {
+            recordings: Arc::new(FakeRecordings {
+                fail: plan.save_fails,
+            }),
             resolver: Arc::new(resolver),
             history: Arc::clone(&history) as Arc<dyn CallHistory>,
             prompts: Arc::clone(&prompts) as Arc<dyn PromptSource>,

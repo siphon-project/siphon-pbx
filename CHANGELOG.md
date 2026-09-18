@@ -8,6 +8,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- Live-call status describes announcement, keypad-menu, extension-ringing and voicemail support.
+  Queue notices identify the remaining PBX implementation gap, and trunk settings explain
+  that applying registration changes requires configuration regeneration as well as a SIP restart.
+  An unavailable connection-status response no longer labels live calls as disabled.
+
 - An inbound call reaches its flow whether or not the carrier delivers the number with a leading `+`. A DID
   claimed in E.164 with the `+` is now also matched when the call arrives without one (and the reverse), so
   a trunk that delivers E.164 without the `+` no longer 404s. A short internal number (an extension) is
@@ -19,6 +24,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   placed; the registrar's own AoR is now stored and dialled.
 
 ### Added
+
+- Voicemail flows play a greeting and beep, record the caller, and save messages to the mailbox.
+  Open a mailbox to listen, download or delete messages. Recording finishes on `#`, caller hangup
+  or the mailbox's length limit. Messages and their audio are accessible only within their organisation.
 
 - Set a softphone up by scanning a code instead of typing a server, a transport, a username and a
   password into it. An extension's SIP details now offer a provisioning link: a URL on the

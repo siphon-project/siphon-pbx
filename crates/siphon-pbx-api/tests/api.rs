@@ -3321,6 +3321,93 @@ async fn a_hostname_taken_away_ends_its_sessions_there_but_not_the_calls_to_its_
 }
 
 #[tokio::test]
+async fn voicemail_audio_and_deletion_require_the_mailbox_owners_session() {
+    use siphon_pbx_core::voicemail;
+    use siphon_pbx_flow::ids::MailboxId;
+    let test = TestDatabase::migrated().await.unwrap();
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let mailbox = office
+        .json("POST", "/api/v1/mailboxes", json!({"name":"Inbox"}))
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED);
+    let id = mailbox.body["id"].as_str().unwrap();
+    let tenant = tenant_of(&test, "office.test").await;
+    voicemail::save(
+        &test.database,
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &MailboxId::from(id),
+            key: "api-recording",
+            sip_call_id: "test@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(),
+    )
+    .await
+    .unwrap();
+    let path = format!("/api/v1/mailboxes/{id}/messages");
+    let list = office.get(&path).await;
+    assert_eq!(list.status, StatusCode::OK);
+    let message = list.body[0]["id"].as_str().unwrap();
+    let audio_path = format!("{path}/{message}/audio");
+    let audio = office
+        .router
+        .clone()
+        .oneshot(
+            office
+                .builder("GET", &audio_path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audio.status(), StatusCode::OK);
+    assert_eq!(audio.headers()[header::CONTENT_TYPE], "audio/wav");
+    assert_eq!(audio.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(
+        to_bytes(audio.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .as_ref(),
+        wav()
+    );
+    assert_eq!(other.get(&path).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(other.get(&audio_path).await.status, StatusCode::NOT_FOUND);
+    let message_path = format!("{path}/{message}");
+    assert_eq!(
+        other
+            .json("DELETE", &message_path, Value::Null)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let anonymous = office.at("office.test");
+    let reply = anonymous
+        .router
+        .clone()
+        .oneshot(
+            anonymous
+                .builder("GET", &audio_path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        office
+            .json("DELETE", &message_path, Value::Null)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(office.get(&audio_path).await.status, StatusCode::NOT_FOUND);
+    test.finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn another_organisation_finds_none_of_the_offices_configuration_by_its_ids() {
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;

@@ -329,6 +329,15 @@ pub fn router(state: AppState) -> Router {
             "/mailboxes/{id}",
             put(routes::mailboxes::update).delete(routes::mailboxes::delete),
         )
+        .route("/mailboxes/{id}/messages", get(routes::mailboxes::messages))
+        .route(
+            "/mailboxes/{id}/messages/{message}/audio",
+            get(routes::mailboxes::message_audio),
+        )
+        .route(
+            "/mailboxes/{id}/messages/{message}",
+            delete(routes::mailboxes::delete_message),
+        )
         .route(
             "/schedules",
             get(routes::schedules::list).post(routes::schedules::create),

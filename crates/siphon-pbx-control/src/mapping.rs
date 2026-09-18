@@ -3,20 +3,27 @@
 //! siphon-sip 1.9.0 anchors a handed-over call's media on the engine, so a flow can answer, play
 //! prompts and collect keypresses; its `dial` verb rings a registered phone while the caller stays
 //! unanswered, so a ring becomes a dial to the extensions' addresses-of-record (the actor turns the
-//! extension numbers into those, since it knows the organisation). Recording has no verb yet, so
-//! voicemail and queues are refused here with the reason and the call ends as a flow error rather than
-//! getting a 200 with nothing behind it.
+//! extension numbers into those, since it knows the organisation). Voicemail plays a beep and records
+//! the caller through the media engine. The queue engine still needs a live adapter.
 
 use siphon_pbx_flow::executor::{Command, HangupCause, TimerId};
-use siphon_pbx_flow::ids::{ExtensionId, PromptId};
+use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId};
 
 /// What the adapter does for one command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    Beep,
+    Record {
+        mailbox: MailboxId,
+        max_secs: u32,
+    },
+    StopRecording,
     /// Answer the caller with media anchored at the engine.
     Answer,
     /// Play a prompt to the answered caller.
-    Play { prompt: PromptId },
+    Play {
+        prompt: PromptId,
+    },
     /// Stop whatever is playing.
     Stop,
     /// Ring these extensions as B-legs of the unanswered caller for at most `timeout_ms`. The actor
@@ -31,17 +38,22 @@ pub enum Action {
         unanswered_phrase: &'static str,
     },
     /// Start a local timer; the executor hears about it when it fires.
-    StartTimer { timer: TimerId, after_ms: u64 },
+    StartTimer {
+        timer: TimerId,
+        after_ms: u64,
+    },
     /// Forget a local timer.
-    CancelTimer { timer: TimerId },
+    CancelTimer {
+        timer: TimerId,
+    },
     /// Nothing to do: the command undoes something that never started.
     Nothing,
-    /// The connected siphon-sip cannot carry this out.
-    Unsupported { reason: &'static str },
+    /// The PBX adapter cannot carry this out.
+    Unsupported {
+        reason: &'static str,
+    },
 }
 
-const NO_RECORDING: &str =
-    "the connected siphon-sip has no verb to record a call, so voicemail is not available";
 const NO_QUEUE: &str =
     "queues are not available yet: connecting a queued caller to an agent is not wired up";
 
@@ -75,10 +87,12 @@ pub fn translate(command: &Command) -> Action {
             after_ms: *after_ms,
         },
         Command::CancelTimer { timer } => Action::CancelTimer { timer: *timer },
-        // The beep only precedes a voicemail recording, which the connected siphon-sip cannot take.
-        Command::PlayTone { .. } | Command::Record { .. } => Action::Unsupported {
-            reason: NO_RECORDING,
+        Command::PlayTone { .. } => Action::Beep,
+        Command::Record { mailbox, max_secs } => Action::Record {
+            mailbox: mailbox.clone(),
+            max_secs: *max_secs,
         },
+        Command::StopRecording => Action::StopRecording,
         Command::Ring {
             targets,
             timeout_ms,
@@ -87,7 +101,7 @@ pub fn translate(command: &Command) -> Action {
             timeout_ms: *timeout_ms,
         },
         Command::JoinQueue { .. } => Action::Unsupported { reason: NO_QUEUE },
-        Command::CancelRing | Command::StopRecording | Command::LeaveQueue => Action::Nothing,
+        Command::CancelRing | Command::LeaveQueue => Action::Nothing,
     }
 }
 
@@ -96,6 +110,25 @@ mod tests {
     use super::*;
     use siphon_pbx_flow::executor::{HangupCause, Tone};
     use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, QueueId};
+
+    #[test]
+    fn voicemail_commands_reach_the_live_recording_adapter() {
+        assert_eq!(
+            translate(&Command::PlayTone { tone: Tone::Beep }),
+            Action::Beep
+        );
+        assert_eq!(
+            translate(&Command::Record {
+                mailbox: MailboxId::from("inbox"),
+                max_secs: 30
+            }),
+            Action::Record {
+                mailbox: MailboxId::from("inbox"),
+                max_secs: 30
+            }
+        );
+        assert_eq!(translate(&Command::StopRecording), Action::StopRecording);
+    }
 
     #[test]
     fn answering_playing_and_stopping_are_carried_out() {
@@ -170,23 +203,13 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_or_a_queue_is_refused_with_its_reason() {
-        let cases = [
-            (Command::PlayTone { tone: Tone::Beep }, "voicemail"),
-            (
-                Command::Record {
-                    mailbox: MailboxId::from("general"),
-                    max_secs: 120,
-                },
-                "record",
-            ),
-            (
-                Command::JoinQueue {
-                    queue: QueueId::from("sales"),
-                },
-                "queue",
-            ),
-        ];
+    fn a_queue_is_refused_with_its_reason() {
+        let cases = [(
+            Command::JoinQueue {
+                queue: QueueId::from("sales"),
+            },
+            "queue",
+        )];
         for (command, mentions) in cases {
             match translate(&command) {
                 Action::Unsupported { reason } => {
@@ -199,11 +222,7 @@ mod tests {
 
     #[test]
     fn undoing_a_step_that_never_started_does_nothing() {
-        for command in [
-            Command::CancelRing,
-            Command::StopRecording,
-            Command::LeaveQueue,
-        ] {
+        for command in [Command::CancelRing, Command::LeaveQueue] {
             assert_eq!(translate(&command), Action::Nothing, "{command:?}");
         }
     }

@@ -73,16 +73,16 @@ export function Settings({ me }: { me: Me }) {
               <div className="panel-head">
                 <h2>Live calls</h2>
               </div>
-              <div className="notice warn">
-                <Icon name="warning" />
+              <div className={`notice ${system?.live_calls.connected ? "ok" : "warn"}`}>
+                <Icon name={system?.live_calls.connected ? "phone" : "warning"} />
                 <span>
                   {!system
                     ? "Checking…"
                     : !system.live_calls.configured
                       ? "This siphon-pbx takes no live calls: no siphon-sip control plane is configured. Flows are still validated, published, versioned and simulated against the same engine that runs live calls."
                       : !system.live_calls.connected
-                        ? "Live calls are configured, but siphon-sip's control plane is not answering. Until it does, siphon-sip answers calls itself with 503."
-                        : "Connected to siphon-sip's control plane. A call runs its flow's routing (schedules, overrides, variables) and ends; announcements, menus, ringing, queues and voicemail need media and ringing the connected siphon-sip cannot do yet, so a call reaching one ends with an error its trace explains."}
+                        ? "The call service is disconnected. New calls cannot run their flows until the connection is restored."
+                        : "The call service is connected. Live flows support schedules, announcements, keypad menus, ringing extensions and voicemail. Live queue handling is not implemented in this PBX release; a call reaching a queue block ends with an error shown in its call trace."}
                 </span>
               </div>
             </div>

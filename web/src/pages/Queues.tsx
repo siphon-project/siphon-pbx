@@ -28,7 +28,14 @@ export function Queues() {
           </button>
         }
       />
-      <div className="page">
+      <div className="page stack">
+        <div className="notice warn">
+          <Icon name="warning" />
+          <span>
+            You can configure queues and test them in simulated flows. Live queue handling is not implemented in this
+            PBX release. A live call reaching a queue block ends with an error shown in its call trace.
+          </span>
+        </div>
         {!directory.loaded ? (
           <div className="loading">Loading…</div>
         ) : directory.queues.length === 0 && opened !== "new" ? (

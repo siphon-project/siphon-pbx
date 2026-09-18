@@ -8,7 +8,7 @@ use siphon_pbx_core::siphon_sip::ANCHOR_PROFILE;
 use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
-use crate::control::{CallControl, VerbError, VerbFuture};
+use crate::control::{CallControl, RecordingFuture, VerbError, VerbFuture};
 
 /// A handed-over call on the control plane.
 pub struct LiveCall {
@@ -22,6 +22,43 @@ impl LiveCall {
 }
 
 impl CallControl for LiveCall {
+    fn record_start(&self, path: String, max_secs: u32) -> RecordingFuture<'_> {
+        Box::pin(async move {
+            let reply = self
+                .call
+                .command(
+                    "record_start",
+                    serde_json::json!({
+                        "direction": "ingress", "channels": "mono", "path": path,
+                        "max_duration_ms": u64::from(max_secs) * 1000,
+                    }),
+                )
+                .await
+                .map_err(verb_error)?;
+            reply
+                .get("recording_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| VerbError::Refused {
+                    code: "invalid_reply".to_owned(),
+                    message: "record_start returned no recording id".to_owned(),
+                })
+        })
+    }
+
+    fn record_stop(&self, recording_id: &str) -> VerbFuture<'_> {
+        let recording_id = recording_id.to_owned();
+        Box::pin(async move {
+            self.call
+                .command(
+                    "record_stop",
+                    serde_json::json!({"recording_id": recording_id}),
+                )
+                .await
+                .map(|_| ())
+                .map_err(verb_error)
+        })
+    }
     fn answer_anchored(&self) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
@@ -158,6 +195,21 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
             // A dial's failure or timeout: the caller stays parked, so the flow takes the ring's
             // busy / unreachable / no-answer port.
             SipEvent::Other(name) if name == "DialFailed" => Some(dial_failed(&event.payload)),
+            SipEvent::Other(name) if name == "RecordingFinished" => {
+                Some(CallInput::RecordingFinished {
+                    recording_id: event
+                        .payload
+                        .get("recording_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    failed: event
+                        .payload
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("error"),
+                })
+            }
             // A dial's success: siphon-sip answers the caller and bridges the pair, and (once it
             // surfaces the answer on the caller leg — upstream P2 residual) reports it as a state
             // change to "answered". Until it emits that on the dial path this never fires, so a ring

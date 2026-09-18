@@ -390,6 +390,12 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         Some(settings) => {
             tracing::info!(url = %settings.url, app = %settings.app, "taking calls from siphon-sip's control plane");
             let services = Services {
+                recordings: Arc::new(siphon_pbx_control::recordings::DatabaseRecordings::new(
+                    database.clone(),
+                    std::env::var_os("SIPHON_PBX_RECORDINGS_DIR")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| "/recordings".into()),
+                )),
                 resolver: Arc::new(DatabaseResolver::new(database.clone())),
                 history: Arc::new(DatabaseHistory::new(database.clone())),
                 prompts: Arc::new(DatabasePrompts::new(database.clone())),

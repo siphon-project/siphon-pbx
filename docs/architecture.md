@@ -104,7 +104,7 @@ On siphon-sip 1.9.0 that means:
 - a flow that hangs up before answering gets 480, not a 6xx, so a trunk can still try elsewhere;
 - an announcement or an IVR menu answers the call (200), plays its prompt on the media anchored at the
   engine, and an IVR menu branches on the key the caller presses;
-- a step that needs a ringing phone, recording or a queue gets 500, and the call's trace names the
+- a step that needs a live queue gets 500, and the call's trace names the
   missing capability;
 - a call that arrives while siphon-pbx is not connected is left to siphon-sip's own control-loss policy.
 

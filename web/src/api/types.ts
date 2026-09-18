@@ -332,6 +332,14 @@ export interface Prompt {
   created_at: string;
 }
 
+export interface VoicemailMessage {
+  id: string;
+  caller_number: string | null;
+  caller_name: string | null;
+  received_at: string;
+  duration_ms: number;
+}
+
 export interface Mailbox {
   id: string;
   name: string;

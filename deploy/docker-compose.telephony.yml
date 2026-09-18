@@ -20,6 +20,17 @@
 # Needs Docker Compose 2.24 or newer, for `!reset`.
 
 services:
+  init-recordings:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["chown 10001:10001 /recordings && chmod 0700 /recordings"]
+    volumes:
+      - recordings:/recordings
+    restart: "no"
   # One-shot: writes siphon-sip's siphon.yaml onto a volume only siphon-sip mounts, readable by root
   # alone, because it carries the control token and the engine secret (siphon-sip reads secrets only
   # literally or from its environment). Running it again rewrites the file only when
@@ -147,6 +158,7 @@ services:
       SIPHON_RTP_HEP_COLLECTOR: 127.0.0.1:9060
     volumes:
       - secrets:/secrets:ro
+      - recordings:/recordings
     ulimits:
       nofile:
         soft: 65536
@@ -154,9 +166,13 @@ services:
     depends_on:
       telephony-net:
         condition: service_started
+      init-recordings:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   siphon-pbx:
+    volumes:
+      - recordings:/recordings
     network_mode: "service:telephony-net"
     # Published by telephony-net instead; a service in another's network namespace cannot publish.
     ports: !reset []
@@ -172,6 +188,8 @@ services:
     depends_on:
       telephony-net:
         condition: service_started
+      init-recordings:
+        condition: service_completed_successfully
 
   # One-shot: exits once siphon-sip, siphon-rtp and siphon-pbx all answer on their metrics listeners.
   # The engine's image has no shell to run a health check with, so siphon-pbx's image does the asking.
@@ -202,6 +220,7 @@ services:
       - ./prometheus.telephony.yml:/etc/prometheus/prometheus.yml:ro
 
 volumes:
+  recordings:
   siphon-sip-config:
   # The self-signed certificate for the internal Caddy->siphon-sip TLS hop, filled by init-sip-tls.
   sip-tls:

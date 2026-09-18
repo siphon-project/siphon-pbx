@@ -58,6 +58,8 @@ services:
     image: $image
   init-sip-tls:
     image: $image
+  init-recordings:
+    image: $image
   telephony-ready:
     image: $image
 EOF

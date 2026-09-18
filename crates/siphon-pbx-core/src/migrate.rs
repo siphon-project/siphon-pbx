@@ -187,6 +187,12 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0019_provisioning_tokens.sql"),
     },
+    Migration {
+        version: 20,
+        name: "voicemail messages",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0020_voicemail_messages.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

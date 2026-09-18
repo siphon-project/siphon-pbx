@@ -1,6 +1,6 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Mailbox } from "../api/types";
+import type { Mailbox, VoicemailMessage } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
@@ -15,6 +15,7 @@ export function Mailboxes() {
   const directory = useDirectory();
   const [editing, setEditing] = useState<Mailbox | "new" | null>(null);
   const [removing, setRemoving] = useState<Mailbox | null>(null);
+  const [opened, setOpened] = useState<Mailbox | null>(null);
 
   const remove = async (mailbox: Mailbox) => {
     try {
@@ -39,14 +40,6 @@ export function Mailboxes() {
         }
       />
       <div className="page stack">
-        <div className="notice warn">
-          <Icon name="warning" />
-          <span>
-            Mailboxes can be built and reached by a flow in simulation. Recording messages needs a siphon-sip that can
-            answer a call with media and record it, which the connected version cannot do yet: a live call reaching a
-            voicemail block ends with an error its trace explains.
-          </span>
-        </div>
         <div className="card table-card">
           {!directory.loaded ? (
             <div className="loading">Loading…</div>
@@ -69,8 +62,8 @@ export function Mailboxes() {
                   const greeting = directory.prompts.find((prompt) => prompt.id === mailbox.greeting);
                   return (
                     <tr key={mailbox.id}>
-                      <td style={{ fontWeight: 500 }}>{mailbox.name}</td>
-                      <td className="muted">{greeting ? greeting.name : <span className="faint">the standard greeting</span>}</td>
+                      <td style={{ fontWeight: 500 }}><button className="link" type="button" onClick={() => setOpened(mailbox)}>{mailbox.name}</button></td>
+                      <td className="muted">{greeting ? greeting.name : <span className="faint">Beep only</span>}</td>
                       <td className="mono muted">
                         {duration((mailbox.max_message_secs ?? DEFAULT_MAX_SECS) * 1000)}
                         {mailbox.max_message_secs === null ? <span className="faint"> · default</span> : null}
@@ -92,10 +85,11 @@ export function Mailboxes() {
         </div>
       </div>
       {editing ? <MailboxForm mailbox={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} /> : null}
+      {opened ? <Inbox key={opened.id} mailbox={opened} onClose={() => setOpened(null)} /> : null}
       {removing ? (
         <Confirm
           title={`Delete “${removing.name}”?`}
-          message="A flow that records into it keeps it."
+          message="Its recorded messages will also be deleted. A mailbox used by a flow cannot be deleted."
           confirm="Delete"
           onConfirm={() => void remove(removing)}
           onClose={() => setRemoving(null)}
@@ -103,6 +97,51 @@ export function Mailboxes() {
       ) : null}
     </>
   );
+}
+
+function Inbox({ mailbox, onClose }: { mailbox: Mailbox; onClose: () => void }) {
+  const [messages, setMessages] = useState<VoicemailMessage[] | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<VoicemailMessage | null>(null);
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    let active = true;
+    const load = () => api.mailboxes.messages(mailbox.id).then(
+      (items) => { if (active) { setMessages(items); setProblem(null); } },
+      () => { if (active) setProblem("Messages could not be loaded. Retrying shortly…"); },
+    );
+    void load();
+    const timer = window.setInterval(() => void load(), 10000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [mailbox.id, revision]);
+  const remove = async (message: VoicemailMessage) => {
+    try {
+      await api.mailboxes.removeMessage(mailbox.id, message.id);
+      setMessages((items) => items?.filter((item) => item.id !== message.id) ?? null);
+      setRemoving(null);
+      setRevision((value) => value + 1);
+    } catch (error) { toastError(error); }
+  };
+  if (removing) return <Confirm title="Delete this message?" message="The recording will be permanently deleted." confirm="Delete"
+    onConfirm={() => void remove(removing)} onClose={() => setRemoving(null)} />;
+  return <Modal title={mailbox.name} onClose={onClose}>
+    <div className="stack">
+      {problem ? <div className="notice warn">{problem}</div> : null}
+      {messages === null ? <div className="loading">Loading messages…</div> : messages.length === 0 ?
+        <Empty title="No messages yet"><span>Choose this mailbox in a flow's voicemail block to collect messages.</span></Empty> :
+        messages.map((message) => <div className="card panel stack" key={message.id}>
+          <div><strong>{message.caller_name || message.caller_number || "Unknown caller"}</strong>
+            {message.caller_name && message.caller_number ? <span className="muted"> · {message.caller_number}</span> : null}</div>
+          <div className="muted">{new Date(message.received_at).toLocaleString()} · {duration(message.duration_ms)}</div>
+          <audio controls preload="none" src={api.mailboxes.messageAudio(mailbox.id, message.id)} style={{ width: "100%" }} aria-label="Recorded message" />
+          <div className="row">
+            <a className="link" href={api.mailboxes.messageAudio(mailbox.id, message.id)} download={`voicemail-${message.id}.wav`}>Download</a>
+            <button className="link danger" type="button" onClick={() => setRemoving(message)}>Delete</button>
+          </div>
+        </div>)}
+      {messages?.length === 200 ? <span className="hint">Showing the newest 200 messages. Delete messages to see older ones.</span> : null}
+    </div>
+  </Modal>;
 }
 
 function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: () => void }) {
@@ -133,9 +172,9 @@ function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: () => v
         <Field label="Name">
           <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus placeholder="Main mailbox" />
         </Field>
-        <Field label="Greeting" hint="Played before the beep. Without one the caller hears the standard greeting.">
+        <Field label="Greeting" hint="Played before the beep. Without a greeting the caller hears only the beep.">
           <select className="select" value={greeting} onChange={(event) => setGreeting(event.target.value)}>
-            <option value="">The standard greeting</option>
+            <option value="">Beep only</option>
             {directory.prompts.map((prompt) => (
               <option key={prompt.id} value={prompt.id}>
                 {prompt.name}

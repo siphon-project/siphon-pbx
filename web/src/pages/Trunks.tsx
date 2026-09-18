@@ -1,5 +1,5 @@
 // The organisation's trunks: the SIP connections to carriers its calls come in and go out through.
-// They are stored and checked here; siphon-sip is not configured from them yet, and the page says so.
+// Registration settings are applied by the deployment's configuration renderer.
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
@@ -78,8 +78,9 @@ export function Trunks() {
         <div className="notice warn">
           <Icon name="warning" />
           <span>
-            Registering trunks are configured into siphon-sip when it starts, so their inbound calls reach your flows. A
-            trunk you add or change takes effect after siphon-sip restarts.
+            Trunk registration changes are saved here but are not applied automatically. Your operator must regenerate
+            the telephony configuration and restart the SIP service to apply additions, edits or deletions. Outbound
+            calling through trunks is not implemented in this PBX release.
           </span>
         </div>
         <div className="card table-card">

@@ -25,9 +25,12 @@ pub enum VerbError {
 
 /// A verb's reply, once it arrives.
 pub type VerbFuture<'a> = Pin<Box<dyn Future<Output = Result<(), VerbError>> + Send + 'a>>;
+pub type RecordingFuture<'a> = Pin<Box<dyn Future<Output = Result<String, VerbError>> + Send + 'a>>;
 
 /// What the adapter can do to one handed-over call.
 pub trait CallControl: Send + Sync + 'static {
+    fn record_start(&self, path: String, max_secs: u32) -> RecordingFuture<'_>;
+    fn record_stop(&self, recording_id: &str) -> VerbFuture<'_>;
     /// Answer the caller with its media anchored at the engine, so prompts play to it and its
     /// keypresses are heard. The first thing a flow that plays or collects does.
     fn answer_anchored(&self) -> VerbFuture<'_>;

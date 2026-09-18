@@ -10,6 +10,8 @@ use siphon_pbx_flow::ids::MailboxId;
 use crate::AppState;
 use crate::error::ApiResult;
 use crate::session::{ApiJson, CurrentUser};
+use axum::response::IntoResponse;
+use siphon_pbx_core::voicemail;
 
 pub async fn list(
     State(state): State<AppState>,
@@ -58,6 +60,53 @@ pub async fn delete(
         Actor::User(&user),
         &user.tenant_id,
         &MailboxId::from(id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn messages(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<voicemail::Message>>> {
+    Ok(Json(
+        voicemail::list(&state.database, &user.tenant_id, &MailboxId::from(id)).await?,
+    ))
+}
+
+pub async fn message_audio(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path((mailbox, message)): Path<(String, String)>,
+) -> ApiResult<axum::response::Response> {
+    let audio = voicemail::audio(
+        &state.database,
+        &user.tenant_id,
+        &MailboxId::from(mailbox),
+        &message,
+    )
+    .await?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "audio/wav"),
+            (axum::http::header::CACHE_CONTROL, "private, no-store"),
+        ],
+        audio,
+    )
+        .into_response())
+}
+
+pub async fn delete_message(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path((mailbox, message)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    voicemail::delete(
+        &state.database,
+        &user.tenant_id,
+        &MailboxId::from(mailbox),
+        &message,
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)

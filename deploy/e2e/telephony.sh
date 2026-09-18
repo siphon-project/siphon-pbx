@@ -45,6 +45,8 @@ run="$(date +%s)"
 
 # Every call comes from inside the stack, so siphon-sip advertises loopback.
 export SIPHON_PBX_SIP_ADDRESS=127.0.0.1
+# The restart assertions observe the SDK handshake; a caller's warn-only filter hides it.
+export RUST_LOG=info
 # The compose files publish "<port>:<container port>"; "127.0.0.1:" as the port makes that
 # "127.0.0.1::<container port>", a free port on loopback that Docker picks.
 export SIPHON_PBX_PORT=127.0.0.1:
@@ -69,6 +71,8 @@ services:
   init-telephony:
     image: $image
   init-sip-tls:
+    image: $image
+  init-recordings:
     image: $image
   telephony-ready:
     image: $image
@@ -397,6 +401,50 @@ jq -e --arg flow "$announcement_flow" '.final_code == 200 and .flow_id == $flow
   and (.trace | map(.node) | any(. == "greeting"))' \
   <<<"$record" >/dev/null || fail "the answered call was kept as $record"
 
+step "voicemail: recording limit, hash key and caller hangup save playable messages"
+mailbox_id="$(api_call POST /mailboxes '{"name":"Messages","max_message_secs":10}' | jq -r .id)"
+publish_flow "$(jq -cn --arg mailbox "$mailbox_id" '{name:"Voicemail line",nodes:[
+  {id:"inbound",position:{x:0,y:0},block:{type:"inbound",numbers:["+15550103"]}},
+  {id:"message",position:{x:200,y:0},block:{type:"voicemail",mailbox:$mailbox}}],
+  edges:[{from:"inbound",port:"next",to:"message"}]}')" >/dev/null
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+cp "$here/voicemail_hash.pcap" "$work/scenarios/voicemail_hash.pcap"
+for ending in limit hash hangup; do
+  scenario=invite_voicemail_uac.xml
+  [ "$ending" = hangup ] && scenario=invite_voicemail_hangup_uac.xml
+  [ "$ending" = hash ] && scenario=invite_voicemail_hash_uac.xml
+  cp "$here/$scenario" "$work/scenarios/$scenario"
+  call_id="e2e-voicemail-$ending-$run@example.invalid"
+  docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/$scenario" -i 127.0.0.1 -p 5075 -mi 127.0.0.1 -mp 6075 \
+    -s +15550103 -cid_str "$call_id" -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 \
+    >"$work/sipp-voicemail-$ending.log" 2>&1 || fail "voicemail $ending SIP call failed"
+  record="$(call_record "$call_id")"
+  jq -e '.outcome.outcome == "voicemail_left" and .outcome.duration_ms > 1000' <<<"$record" >/dev/null ||
+    fail "voicemail $ending was kept as $record"
+  if [ "$ending" = hash ]; then
+    jq -e '.outcome.duration_ms < 5000' <<<"$record" >/dev/null || fail "hash did not finish recording early"
+  fi
+done
+messages="$(api_call GET "/mailboxes/$mailbox_id/messages")"
+[ "$(jq length <<<"$messages")" = 3 ] || fail "expected three saved messages: $messages"
+message_id="$(jq -r '.[0].id' <<<"$messages")"
+api_call GET "/mailboxes/$mailbox_id/messages/$message_id/audio" >"$work/message.wav"
+# Decode the served file independently of the Rust writer/parser; audio must be real, non-silent PCM.
+python3 - "$work/message.wav" <<'PY'
+import sys, wave
+with wave.open(sys.argv[1], 'rb') as message:
+    assert message.getnchannels() == 1
+    assert message.getsampwidth() == 2
+    assert message.getnframes() > message.getframerate()
+    assert any(message.readframes(message.getnframes()))
+PY
+api_call DELETE "/mailboxes/$mailbox_id/messages/$message_id" >/dev/null
+[ "$(office_status "/mailboxes/$mailbox_id/messages/$message_id/audio")" = 404 ] || fail "deleted message still plays"
+compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
+  'test -z "$(find /recordings -type f -name "*.wav" -print)"' || fail "completed recordings leaked engine files"
+
 step "siphon-pbx restarted: it reconnects, and calls reach the flows again"
 compose restart siphon-pbx >/dev/null
 wait_until_connected
@@ -418,6 +466,9 @@ step "the call log lists the calls flows took, newest first, and not the number 
 expected="$(jq -cn --arg run "$run" '[
   ["e2e-480-after-sip-restart-\($run)@example.invalid", "Closed line"],
   ["e2e-480-again-\($run)@example.invalid", "Closed line"],
+  ["e2e-voicemail-hangup-\($run)@example.invalid", "Voicemail line"],
+  ["e2e-voicemail-hash-\($run)@example.invalid", "Voicemail line"],
+  ["e2e-voicemail-limit-\($run)@example.invalid", "Voicemail line"],
   ["e2e-200-\($run)@example.invalid", "Welcome line"],
   ["e2e-ext-\($run)@example.invalid", null],
   ["e2e-ring-\($run)@example.invalid", "Reception line"],

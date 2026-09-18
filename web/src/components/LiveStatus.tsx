@@ -30,7 +30,9 @@ export function LiveStatus() {
   }, []);
 
   const [colour, label, title] =
-    live === null || !live.configured
+    live === null
+      ? ["var(--warn)", "live call status unknown", "The live call connection status is not available."]
+      : !live.configured
       ? [
           "var(--warn)",
           "live calls off",
@@ -40,7 +42,7 @@ export function LiveStatus() {
         ? [
             "var(--ok)",
             "live calls connected",
-            "Connected to siphon-sip's control plane. A step the connected siphon-sip cannot carry out yet ends the call with an error its trace explains.",
+            "The call service is connected. Live flows support schedules, announcements, keypad menus, ringing extensions and voicemail. Live queue handling is not implemented in this PBX release.",
           ]
         : [
             "var(--warn)",

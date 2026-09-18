@@ -12,6 +12,7 @@
 
 # Local tooling / editor scratch, never committed.
 CLAUDE.md
+AGENTS.md
 .claude/
 *.plan
 plans/
