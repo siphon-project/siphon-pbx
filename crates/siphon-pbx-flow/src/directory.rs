@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId};
+use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId};
 use crate::numbers::NumberPlan;
 use crate::queue::QueueSettings;
 use crate::schedule::{Schedule, ScheduleOverride};
@@ -63,6 +63,8 @@ pub trait Directory {
     fn queue(&self, queue: &QueueId) -> Option<&QueueSettings>;
     /// Whether a dynamic member is logged in to the queue.
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool;
+    /// Whether the trunk exists. The flow only names one; how it connects is the adapter's business.
+    fn has_trunk(&self, trunk: &TrunkId) -> bool;
     /// How the organisation's people dial, or `None` until an administrator has said. Without it a
     /// dialled number cannot be placed in a country, so every destination reads as `other`.
     ///
@@ -89,6 +91,7 @@ pub struct StaticDirectory {
     toggles: BTreeMap<ToggleId, bool>,
     queues: BTreeMap<QueueId, QueueSettings>,
     queue_logins: BTreeSet<(QueueId, ExtensionId)>,
+    trunks: BTreeSet<TrunkId>,
     number_plan: Option<NumberPlan>,
 }
 
@@ -172,6 +175,12 @@ impl StaticDirectory {
         self
     }
 
+    /// Add a trunk to a carrier.
+    pub fn with_trunk(mut self, trunk: impl Into<TrunkId>) -> Self {
+        self.trunks.insert(trunk.into());
+        self
+    }
+
     /// Say how this organisation's people dial.
     pub fn with_number_plan(mut self, plan: NumberPlan) -> Self {
         self.number_plan = Some(plan);
@@ -235,6 +244,10 @@ impl Directory for StaticDirectory {
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
         self.queue_logins
             .contains(&(queue.clone(), extension.clone()))
+    }
+
+    fn has_trunk(&self, trunk: &TrunkId) -> bool {
+        self.trunks.contains(trunk)
     }
 
     fn number_plan(&self) -> Option<&NumberPlan> {

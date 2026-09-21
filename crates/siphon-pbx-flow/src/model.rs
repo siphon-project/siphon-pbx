@@ -5,7 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId};
+use crate::ids::{
+    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId,
+};
+use crate::numbers::NumberForm;
 
 /// Port names shared by several blocks.
 pub mod port {
@@ -32,6 +35,8 @@ pub mod port {
     pub const INTERNATIONAL: &str = "international";
     pub const PREMIUM: &str = "premium";
     pub const OTHER: &str = "other";
+    pub const REJECTED: &str = "rejected";
+    pub const NO_ROUTE: &str = "no_route";
 }
 
 /// A call flow: one entry block and everything reachable from it.
@@ -107,6 +112,8 @@ pub enum Block {
     RingGroup(RingGroup),
     /// Wait in a call queue until an agent answers. A call that is answered ends the flow.
     Queue(QueueBlock),
+    /// Place the call out through a trunk. A call that is answered ends the flow.
+    DialOut(DialOut),
     /// Let the caller leave a message. Ends the flow.
     Voicemail(Voicemail),
     /// Refuse the call with a reason. Ends the flow.
@@ -131,6 +138,7 @@ pub enum BlockKind {
     RingExtension,
     RingGroup,
     Queue,
+    DialOut,
     Voicemail,
     Reject,
     HangUp,
@@ -138,7 +146,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 16] = [
+    pub const ALL: [BlockKind; 17] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -152,6 +160,7 @@ impl BlockKind {
         Self::RingExtension,
         Self::RingGroup,
         Self::Queue,
+        Self::DialOut,
         Self::Voicemail,
         Self::Reject,
         Self::HangUp,
@@ -173,6 +182,7 @@ impl BlockKind {
             Self::RingExtension => "ring_extension",
             Self::RingGroup => "ring_group",
             Self::Queue => "queue",
+            Self::DialOut => "dial_out",
             Self::Voicemail => "voicemail",
             Self::Reject => "reject",
             Self::HangUp => "hang_up",
@@ -213,6 +223,7 @@ impl Block {
             Self::RingExtension(_) => BlockKind::RingExtension,
             Self::RingGroup(_) => BlockKind::RingGroup,
             Self::Queue(_) => BlockKind::Queue,
+            Self::DialOut(_) => BlockKind::DialOut,
             Self::Voicemail(_) => BlockKind::Voicemail,
             Self::Reject(_) => BlockKind::Reject,
             Self::HangUp => BlockKind::HangUp,
@@ -255,6 +266,9 @@ impl Block {
                 .collect(),
             Self::RingExtension(_) | Self::RingGroup(_) => {
                 fixed(&[port::NO_ANSWER, port::BUSY, port::UNAVAILABLE])
+            }
+            Self::DialOut(_) => {
+                fixed(&[port::NO_ANSWER, port::BUSY, port::REJECTED, port::NO_ROUTE])
             }
             Self::Queue(block) => std::iter::once(PortId::from(port::FAILOVER))
                 .chain(block.breakout_key.map(|_| PortId::from(port::BREAKOUT)))
@@ -478,6 +492,37 @@ pub struct QueueBlock {
     pub breakout_key: Option<char>,
 }
 
+/// Place the call out through a trunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialOut {
+    /// The trunks to try, in the order they are tried. The first that takes the call wins, so a
+    /// second is a fallback for a carrier that is down, not a second call.
+    pub trunks: Vec<TrunkId>,
+    /// The form the number goes out in, which is the carrier's choice rather than the caller's.
+    pub number: NumberForm,
+    /// What the far end is told the call is from.
+    pub caller_id: CallerId,
+    /// How long to ring before giving up on the far end.
+    pub ring_secs: u16,
+}
+
+/// What a carrier is told an outbound call is from. A carrier will not present a number it did not
+/// assign, so anything but the trunk's own may arrive withheld instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum CallerId {
+    /// The number the trunk itself is known by. The carrier always accepts this one.
+    Trunk,
+    /// A number of the organisation's own.
+    Fixed { number: String },
+    /// The number of whoever is being sent out: the extension placing the call, or, on a diverted
+    /// call, the original caller. The diversion headers say where it really came from.
+    Caller,
+    /// Ask the carrier to withhold the number.
+    Withheld,
+}
+
 /// Leave a message in a mailbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -553,6 +598,7 @@ pub enum Reference<'a> {
     Schedule(&'a ScheduleId),
     Toggle(&'a ToggleId),
     Queue(&'a QueueId),
+    Trunk(&'a TrunkId),
 }
 
 impl Block {
@@ -578,6 +624,7 @@ impl Block {
             Self::RingExtension(block) => vec![Reference::Extension(&block.extension)],
             Self::RingGroup(block) => block.extensions.iter().map(Reference::Extension).collect(),
             Self::Queue(block) => vec![Reference::Queue(&block.queue)],
+            Self::DialOut(block) => block.trunks.iter().map(Reference::Trunk).collect(),
             Self::Voicemail(block) => vec![Reference::Mailbox(&block.mailbox)],
         }
     }

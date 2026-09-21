@@ -177,6 +177,14 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 field: "breakout_key",
             },
         ),
+        BlockKind::DialOut => (
+            "Dial out",
+            Family::People,
+            "Place the call out through a trunk.",
+            PortRule::Fixed {
+                ports: &[port::NO_ANSWER, port::BUSY, port::REJECTED, port::NO_ROUTE],
+            },
+        ),
         BlockKind::Voicemail => (
             "Voicemail",
             Family::Message,

@@ -28,6 +28,8 @@ export function outcomeView(outcome: Outcome): { label: string; tone: Tone } {
       return { label: "hung up", tone: "idle" };
     case "rejected":
       return { label: "rejected", tone: "warn" };
+    case "dialled_out":
+      return { label: "dialled out", tone: "ok" };
     case "caller_hung_up":
       return { label: "caller hung up", tone: "warn" };
     case "flow_error":
@@ -51,6 +53,8 @@ export function outcomeSentence(outcome: Outcome, directory: Directory): string 
       return "The flow hung up.";
     case "rejected":
       return `The flow refused the call: ${REJECT_CAUSE_LABELS[outcome.cause].toLowerCase()}.`;
+    case "dialled_out":
+      return `Placed out to ${outcome.number}, and answered.`;
     case "caller_hung_up":
       return "The caller hung up before the flow finished.";
     case "flow_error":

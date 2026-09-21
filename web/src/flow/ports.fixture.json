@@ -203,6 +203,27 @@
   },
   {
     "block": {
+      "caller_id": {
+        "from": "trunk"
+      },
+      "number": {
+        "form": "e164"
+      },
+      "ring_secs": 45,
+      "trunks": [
+        "carrier"
+      ],
+      "type": "dial_out"
+    },
+    "ports": [
+      "no_answer",
+      "busy",
+      "rejected",
+      "no_route"
+    ]
+  },
+  {
+    "block": {
       "mailbox": "general",
       "type": "voicemail"
     },

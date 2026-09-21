@@ -38,6 +38,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "ring_extension", name: "Ring extension", family: "people", icon: "phone", description: "Ring one person." },
   { type: "ring_group", name: "Ring group", family: "people", icon: "people", description: "Ring several people, together or in turn." },
   { type: "queue", name: "Queue", family: "people", icon: "queue", description: "Wait in line for the next free agent." },
+  { type: "dial_out", name: "Dial out", family: "people", icon: "outbound", description: "Place the call out through a trunk." },
   { type: "voicemail", name: "Voicemail", family: "message", icon: "voicemail", description: "Let the caller leave a message." },
   { type: "reject", name: "Reject", family: "end", icon: "reject", description: "Refuse the call and say why." },
   { type: "hang_up", name: "Hang up", family: "end", icon: "hangup", description: "End the call." },
@@ -66,7 +67,7 @@ export function blockInfo(type: BlockType): BlockInfo {
 /** What a new block of `type` starts as, naming the first matching thing that exists. */
 export function newBlock(
   type: BlockType,
-  first: { schedule?: string; toggle?: string; prompt?: string; extension?: string; queue?: string; mailbox?: string },
+  first: { schedule?: string; toggle?: string; prompt?: string; extension?: string; queue?: string; mailbox?: string; trunk?: string },
 ): Block {
   switch (type) {
     case "inbound":
@@ -102,6 +103,14 @@ export function newBlock(
       return { type, extensions: first.extension ? [first.extension] : [], strategy: "all", timeout_secs: 20 };
     case "queue":
       return { type, queue: first.queue ?? "", breakout_key: null };
+    case "dial_out":
+      return {
+        type,
+        trunks: first.trunk ? [first.trunk] : [],
+        number: { form: "e164" },
+        caller_id: { from: "trunk" },
+        ring_secs: 30,
+      };
     case "voicemail":
       return { type, mailbox: first.mailbox ?? "" };
     case "reject":

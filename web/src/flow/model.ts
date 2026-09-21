@@ -26,6 +26,34 @@ export interface IvrOption {
 
 export type RingStrategy = "all" | "sequential";
 
+/** The form a number goes out in, which is the carrier's choice rather than the caller's. */
+export type NumberForm =
+  | { form: "e164" }
+  | { form: "national_dialling" }
+  | { form: "as_dialled" }
+  | { form: "digits"; strip_prefix: string; prepend: string };
+
+/** What the far end is told an outbound call is from. */
+export type CallerId =
+  | { from: "trunk" }
+  | { from: "fixed"; number: string }
+  | { from: "caller" }
+  | { from: "withheld" };
+
+export const NUMBER_FORM_LABELS: Record<NumberForm["form"], string> = {
+  e164: "International (+31…)",
+  national_dialling: "As dialled at home (0…)",
+  as_dialled: "Exactly as the caller dialled",
+  digits: "Strip and prepend digits",
+};
+
+export const CALLER_ID_LABELS: Record<CallerId["from"], string> = {
+  trunk: "The trunk's own number",
+  fixed: "A number of ours",
+  caller: "Whoever is calling",
+  withheld: "Withheld",
+};
+
 /** Why a call is refused. Each is answered with the final response that says so. */
 export type RejectCause = "busy" | "not_allowed" | "unknown_number";
 
@@ -61,6 +89,7 @@ export type Block =
   | { type: "ring_extension"; extension: string; timeout_secs: number }
   | { type: "ring_group"; extensions: string[]; strategy: RingStrategy; timeout_secs: number }
   | { type: "queue"; queue: string; breakout_key: string | null }
+  | { type: "dial_out"; trunks: string[]; number: NumberForm; caller_id: CallerId; ring_secs: number }
   | { type: "voicemail"; mailbox: string }
   | { type: "reject"; cause: RejectCause }
   | { type: "hang_up" };
@@ -109,6 +138,8 @@ export function ports(block: Block): string[] {
     case "ring_extension":
     case "ring_group":
       return ["no_answer", "busy", "unavailable"];
+    case "dial_out":
+      return ["no_answer", "busy", "rejected", "no_route"];
     case "queue":
       return block.breakout_key ? ["failover", "breakout"] : ["failover"];
     case "voicemail":

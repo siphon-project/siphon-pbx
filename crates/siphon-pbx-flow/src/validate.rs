@@ -61,6 +61,8 @@ pub enum IssueCode {
     OutOfRange,
     MixedDirections,
     NoDiallingPlan,
+    NoTrunks,
+    UnknownTrunk,
 }
 
 /// One problem found in a flow.
@@ -443,6 +445,27 @@ fn check_block(
         Block::RingExtension(block) => {
             check_extension(node, &block.extension, directory, validation);
             check_ring_timeout(node, block.timeout_secs, validation);
+        }
+        Block::DialOut(block) => {
+            if block.trunks.is_empty() {
+                validation.error(
+                    IssueCode::NoTrunks,
+                    here,
+                    None,
+                    "a dial out needs at least one trunk to place the call through".to_owned(),
+                );
+            }
+            for trunk in &block.trunks {
+                if !directory.has_trunk(trunk) {
+                    validation.error(
+                        IssueCode::UnknownTrunk,
+                        here,
+                        None,
+                        format!("trunk {trunk} does not exist"),
+                    );
+                }
+            }
+            check_ring_timeout(node, block.ring_secs, validation);
         }
         Block::RingGroup(block) => {
             if block.extensions.is_empty() {

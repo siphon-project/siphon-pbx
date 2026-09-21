@@ -14,6 +14,7 @@ const directory: Directory = {
   schedules: [],
   toggles: [],
   queues: [],
+  trunks: [],
 };
 
 const started = "2026-09-16T15:28:00Z";

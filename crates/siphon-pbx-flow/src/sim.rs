@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::directory::{Directory, ExtensionState};
 use crate::executor::{CallExecutor, CallInfo, Command, Event, Outcome, TimerId, TraceEntry};
-use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId};
+use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId};
 use crate::model::Flow;
 use crate::numbers::NumberPlan;
 use crate::queue::{
@@ -92,6 +92,10 @@ pub struct Scenario {
     /// Which dynamic members are logged in to which queue. `None` takes the directory's logins.
     #[serde(default)]
     pub queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
+    /// What the carrier does with a call placed out through a trunk. Nothing said means the far end
+    /// never picks up, the way an extension not in `phones` cannot be reached.
+    #[serde(default)]
+    pub outside: Option<OutsideAnswer>,
     #[serde(default = "default_max_call_ms")]
     pub max_call_ms: u64,
 }
@@ -162,6 +166,10 @@ enum Pending {
     RingNoAnswer {
         generation: u64,
     },
+    DialOutSettled {
+        generation: u64,
+        event: Event,
+    },
     Timer(TimerId),
     RecordingFinished {
         generation: u64,
@@ -211,12 +219,28 @@ enum RingOutcome {
     Ringing,
 }
 
+/// What the far end of an outbound call does in this scenario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "does", rename_all = "snake_case")]
+pub enum OutsideAnswer {
+    /// Picks up this long after the call is placed. Later than the ring timeout reads as no answer.
+    Answers {
+        after_ms: u64,
+    },
+    Busy,
+    Rejects,
+    NoAnswer,
+    /// No trunk takes it: none is configured, or every one refuses it up front.
+    NoRoute,
+}
+
 struct World<'scenario> {
     scenario: &'scenario Scenario,
     pending: BTreeMap<(Timestamp, u64), Pending>,
     sequence: u64,
     playback: u64,
     ring: u64,
+    dial_out: u64,
     offer: u64,
     recording: u64,
     recording_started: Option<Timestamp>,
@@ -271,6 +295,28 @@ impl<'scenario> World<'scenario> {
                     targets,
                     timeout_ms,
                 } => self.ring_targets(now, targets, *timeout_ms)?,
+                Command::DialOut { timeout_ms, .. } => {
+                    self.dial_out += 1;
+                    let generation = self.dial_out;
+                    let (after_ms, event) = match self.scenario.outside {
+                        // Nothing said about the carrier: the far end simply never picks up, and the
+                        // backend gives up at the timeout it was given.
+                        None => (*timeout_ms, Event::DialOutNoAnswer),
+                        Some(OutsideAnswer::Answers { after_ms }) if after_ms <= *timeout_ms => {
+                            (after_ms, Event::DialOutAnswered)
+                        }
+                        Some(OutsideAnswer::Answers { .. }) | Some(OutsideAnswer::NoAnswer) => {
+                            (*timeout_ms, Event::DialOutNoAnswer)
+                        }
+                        Some(OutsideAnswer::Busy) => (0, Event::DialOutBusy),
+                        Some(OutsideAnswer::Rejects) => (0, Event::DialOutRejected),
+                        Some(OutsideAnswer::NoRoute) => (0, Event::DialOutNoRoute),
+                    };
+                    self.schedule(
+                        offset(now, after_ms)?,
+                        Pending::DialOutSettled { generation, event },
+                    );
+                }
                 Command::Record { max_secs, .. } => {
                     self.recording += 1;
                     let generation = self.recording;
@@ -486,6 +532,9 @@ impl<'scenario> World<'scenario> {
                     Pending::RingNoAnswer { generation } => {
                         (generation == self.ring).then_some(Delivery::Call(Event::RingNoAnswer))
                     }
+                    Pending::DialOutSettled { generation, event } => {
+                        (generation == self.dial_out).then_some(Delivery::Call(event))
+                    }
                     Pending::Timer(timer) => (!self.cancelled_timers.contains(&timer))
                         .then_some(Delivery::Call(Event::TimerFired { timer })),
                     Pending::RecordingFinished {
@@ -587,6 +636,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.queue(queue)
     }
 
+    fn has_trunk(&self, trunk: &TrunkId) -> bool {
+        self.inner.has_trunk(trunk)
+    }
+
     fn number_plan(&self) -> Option<&NumberPlan> {
         self.inner.number_plan()
     }
@@ -618,6 +671,7 @@ pub fn simulate(
         sequence: 0,
         playback: 0,
         ring: 0,
+        dial_out: 0,
         offer: 0,
         recording: 0,
         recording_started: None,

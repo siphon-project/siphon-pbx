@@ -13,6 +13,7 @@ const directory: Directory = {
   schedules: [],
   toggles: [],
   queues: [],
+  trunks: [],
 };
 
 const hoursNode: FlowNode = {

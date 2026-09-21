@@ -3,7 +3,7 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import { api } from "./api/client";
-import type { Extension, Mailbox, Prompt, QueueRecord, ScheduleRecord, Toggle } from "./api/types";
+import type { Extension, Mailbox, Prompt, QueueRecord, ScheduleRecord, Toggle, Trunk } from "./api/types";
 import { toastError } from "./components/Toasts";
 
 export interface Directory {
@@ -14,6 +14,7 @@ export interface Directory {
   schedules: ScheduleRecord[];
   toggles: Toggle[];
   queues: QueueRecord[];
+  trunks: Trunk[];
 }
 
 type Part = Exclude<keyof Directory, "loaded">;
@@ -26,6 +27,7 @@ let state: Directory = {
   schedules: [],
   toggles: [],
   queues: [],
+  trunks: [],
 };
 const listeners = new Set<() => void>();
 let loading: Promise<void> | null = null;
@@ -42,6 +44,7 @@ const loaders: Record<Part, () => Promise<Directory[Part]>> = {
   schedules: api.schedules.list,
   toggles: api.toggles.list,
   queues: api.queues.list,
+  trunks: api.trunks.list,
 };
 
 /** Reload some parts of the directory, or all of it. */

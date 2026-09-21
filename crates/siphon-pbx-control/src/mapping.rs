@@ -54,6 +54,9 @@ pub enum Action {
     },
 }
 
+const NO_OUTBOUND: &str = "placing a call out through a trunk is not wired up yet: the flow can be drawn and simulated, \
+     but the leg is not placed";
+
 const NO_QUEUE: &str =
     "queues are not available yet: connecting a queued caller to an agent is not wired up";
 
@@ -109,6 +112,9 @@ pub fn translate(command: &Command) -> Action {
             timeout_ms: *timeout_ms,
         },
         Command::JoinQueue { .. } => Action::Unsupported { reason: NO_QUEUE },
+        Command::DialOut { .. } => Action::Unsupported {
+            reason: NO_OUTBOUND,
+        },
         Command::CancelRing | Command::LeaveQueue => Action::Nothing,
     }
 }

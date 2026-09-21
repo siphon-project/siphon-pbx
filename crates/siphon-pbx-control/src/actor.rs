@@ -100,6 +100,7 @@ pub enum FlowEnding {
     Answered,
     VoicemailLeft,
     Rejected,
+    DialledOut,
 }
 
 impl FlowEnding {
@@ -111,6 +112,7 @@ impl FlowEnding {
             Outcome::Answered { .. } => Self::Answered,
             Outcome::VoicemailLeft { .. } => Self::VoicemailLeft,
             Outcome::Rejected { .. } => Self::Rejected,
+            Outcome::DialledOut { .. } => Self::DialledOut,
         }
     }
 }
@@ -829,6 +831,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::PlayTone { .. } => "play_tone",
         Command::StopPlayback => "stop_playback",
         Command::Ring { .. } => "ring",
+        Command::DialOut { .. } => "dial_out",
         Command::CancelRing => "cancel_ring",
         Command::Record { .. } => "record",
         Command::StopRecording => "stop_recording",

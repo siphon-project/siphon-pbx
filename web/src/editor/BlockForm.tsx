@@ -10,8 +10,8 @@ import { OverrideState, stateName } from "../components/OverrideState";
 import { toastError } from "../components/Toasts";
 import { type Directory, refresh } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
-import type { Block, Flow, FlowNode, IvrOption, MatchCase, Matcher, RejectCause } from "../flow/model";
-import { portId, REJECT_CAUSE_LABELS, REJECT_CAUSES, variablesIn } from "../flow/model";
+import type { Block, CallerId, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, RejectCause } from "../flow/model";
+import { CALLER_ID_LABELS, NUMBER_FORM_LABELS, portId, REJECT_CAUSE_LABELS, REJECT_CAUSES, variablesIn } from "../flow/model";
 import { flipOverride, makeOverride } from "../overrides";
 import { Link } from "../router";
 import { type OpenedResource, type ResourceField, resourceKind } from "./drawer";
@@ -607,6 +607,105 @@ function Settings({
                 </option>
               ))}
             </select>
+          </Field>
+        </>
+      );
+
+    case "dial_out":
+      return (
+        <>
+          <Field label="Trunks" hint="Tried in order. A second one is a fallback for a carrier that is down, not a second call.">
+            {directory.trunks.length ? (
+              <div className="stack-tight">
+                {directory.trunks.map((trunk) => (
+                  <SwitchRow
+                    key={trunk.id}
+                    label={trunk.name}
+                    on={block.trunks.includes(trunk.id)}
+                    onChange={(on) =>
+                      onChange({
+                        ...block,
+                        trunks: on
+                          ? [...block.trunks, trunk.id]
+                          : block.trunks.filter((id) => id !== trunk.id),
+                      })
+                    }
+                  />
+                ))}
+              </div>
+            ) : (
+              <Missing what="trunks" to="/trunks" />
+            )}
+          </Field>
+          <Field label="Send the number as" hint="What the carrier expects on the wire.">
+            <select
+              className="select"
+              value={block.number.form}
+              onChange={(event) => {
+                const form = event.target.value as NumberForm["form"];
+                onChange({
+                  ...block,
+                  number: form === "digits" ? { form, strip_prefix: "", prepend: "" } : { form },
+                });
+              }}
+            >
+              {(Object.keys(NUMBER_FORM_LABELS) as NumberForm["form"][]).map((form) => (
+                <option key={form} value={form}>
+                  {NUMBER_FORM_LABELS[form]}
+                </option>
+              ))}
+            </select>
+          </Field>
+          {block.number.form === "digits" ? (
+            <>
+              <Field label="Strip from the front">
+                <input
+                  className="input mono"
+                  value={block.number.strip_prefix}
+                  onChange={(event) =>
+                    onChange({ ...block, number: { form: "digits", strip_prefix: event.target.value, prepend: block.number.form === "digits" ? block.number.prepend : "" } })
+                  }
+                />
+              </Field>
+              <Field label="Put in front">
+                <input
+                  className="input mono"
+                  value={block.number.prepend}
+                  onChange={(event) =>
+                    onChange({ ...block, number: { form: "digits", strip_prefix: block.number.form === "digits" ? block.number.strip_prefix : "", prepend: event.target.value } })
+                  }
+                />
+              </Field>
+            </>
+          ) : null}
+          <Field label="Show the far end" hint="A carrier will not present a number it did not assign; anything else may arrive withheld.">
+            <select
+              className="select"
+              value={block.caller_id.from}
+              onChange={(event) => {
+                const from = event.target.value as CallerId["from"];
+                onChange({ ...block, caller_id: from === "fixed" ? { from, number: "" } : { from } });
+              }}
+            >
+              {(Object.keys(CALLER_ID_LABELS) as CallerId["from"][]).map((from) => (
+                <option key={from} value={from}>
+                  {CALLER_ID_LABELS[from]}
+                </option>
+              ))}
+            </select>
+          </Field>
+          {block.caller_id.from === "fixed" ? (
+            <Field label="The number to show">
+              <input
+                className="input mono"
+                value={block.caller_id.number}
+                placeholder="+15550100"
+                onChange={(event) => onChange({ ...block, caller_id: { from: "fixed", number: event.target.value } })}
+              />
+            </Field>
+          ) : null}
+          <Field label="Ring for">
+            <NumberInput value={block.ring_secs} min={1} max={600} suffix="seconds" onChange={(value) => onChange({ ...block, ring_secs: value ?? 30 })} />
           </Field>
         </>
       );

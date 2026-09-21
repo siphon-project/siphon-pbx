@@ -176,6 +176,21 @@
       "type": "queue"
     },
     {
+      "description": "Place the call out through a trunk.",
+      "family": "people",
+      "name": "Dial out",
+      "ports": {
+        "ports": [
+          "no_answer",
+          "busy",
+          "rejected",
+          "no_route"
+        ],
+        "rule": "fixed"
+      },
+      "type": "dial_out"
+    },
+    {
       "description": "Let the caller leave a message.",
       "family": "message",
       "name": "Voicemail",

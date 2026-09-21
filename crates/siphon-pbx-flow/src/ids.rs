@@ -77,6 +77,12 @@ string_id!(
     QueueId
 );
 
+string_id!(
+    /// A trunk to a carrier, as the organisation's storage knows it. The flow only ever names one;
+    /// how it connects is the adapter's business.
+    TrunkId
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

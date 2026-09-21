@@ -281,6 +281,9 @@ function Outcome({ simulation }: { simulation: Simulation }) {
     case "rejected":
       text = `Refused as ${REJECT_CAUSE_LABELS[outcome.cause].toLowerCase()} at ${offset(simulation.duration_ms)}`;
       break;
+    case "dialled_out":
+      text = `Placed out to ${outcome.number} at ${offset(simulation.duration_ms)}`;
+      break;
     case "flow_error":
       text = outcome.message;
       break;

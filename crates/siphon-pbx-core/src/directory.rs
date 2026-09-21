@@ -6,11 +6,11 @@
 //! says who is there, which is what a "what if" question needs anyway.
 
 use siphon_pbx_flow::directory::{ExtensionState, MailboxSettings, StaticDirectory};
-use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId};
+use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::{TenantId, organisation, queues, schedules};
+use crate::{TenantId, organisation, queues, schedules, trunks};
 
 /// Everything a flow can name, as it stands at `now`.
 pub async fn load(
@@ -84,6 +84,9 @@ pub async fn load(
     }
     for queue in queues::list(database, tenant).await? {
         directory = directory.with_queue(queue.id, queue.settings);
+    }
+    for trunk in trunks::list(database, tenant).await? {
+        directory = directory.with_trunk(TrunkId::from(trunk.id.to_string()));
     }
     if let Some(plan) = organisation::dialling_plan(database, tenant).await? {
         directory = directory.with_number_plan(plan);

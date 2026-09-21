@@ -17,22 +17,25 @@ use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
     CallExecutor, CallInfo, Command, Event, HangupCause, Outcome, Step,
 };
+use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
 };
 use siphon_pbx_flow::model::{
-    Announcement, Block, Edge, ExtensionStatus, Flow, FlowDirection, Inbound, IvrMenu, IvrOption,
-    MatchCase, MatchVariable, Matcher, Node, Override, Position, QueueBlock, Reject, RejectCause,
-    RingExtension, RingGroup, RingStrategy, SetVariable, TimeSchedule, ValueSource, Voicemail,
-    port, variable,
+    Announcement, Block, CallerId, DialOut, Edge, ExtensionStatus, Flow, FlowDirection, Inbound,
+    IvrMenu, IvrOption, MatchCase, MatchVariable, Matcher, Node, Override, Position, QueueBlock,
+    Reject, RejectCause, RingExtension, RingGroup, RingStrategy, SetVariable, TimeSchedule,
+    ValueSource, Voicemail, port, variable,
 };
-use siphon_pbx_flow::numbers::NumberPlan;
+use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{
     ClockTime, Day, Holiday, HolidayHours, OverrideReset, Schedule, ScheduleOutcome,
     ScheduleOverride, WeeklyRule, ZoneName,
 };
-use siphon_pbx_flow::sim::{BEEP_MS, KeyPress, Phone, PhoneState, Scenario, Simulation, simulate};
+use siphon_pbx_flow::sim::{
+    BEEP_MS, KeyPress, OutsideAnswer, Phone, PhoneState, Scenario, Simulation, simulate,
+};
 use siphon_pbx_flow::validate::{IssueCode, validate};
 
 // ── fixtures ────────────────────────────────────────────────────────────────────────────────────────
@@ -80,6 +83,8 @@ fn office_hours() -> Schedule {
 
 fn directory() -> StaticDirectory {
     StaticDirectory::new()
+        .with_trunk("carrier")
+        .with_trunk("backup")
         .with_extension("201", true)
         .with_extension("202", true)
         .with_extension("203", true)
@@ -243,6 +248,7 @@ fn scenario(start: &str) -> Scenario {
         phones: BTreeMap::new(),
         caller_hangs_up_at_ms: None,
         queue_logins: None,
+        outside: None,
         max_call_ms: 3_600_000,
     }
 }
@@ -2088,4 +2094,113 @@ fn a_flow_is_inbound_or_outbound_and_says_which() {
     let outbound = Build::outbound().finish();
     assert_eq!(inbound.direction(), Some(FlowDirection::Inbound));
     assert_eq!(outbound.direction(), Some(FlowDirection::Outbound));
+}
+
+fn dial_out_block() -> Block {
+    Block::DialOut(DialOut {
+        trunks: vec![TrunkId::from("carrier")],
+        number: NumberForm::E164,
+        caller_id: CallerId::Trunk,
+        ring_secs: 30,
+    })
+}
+
+fn with_trunk() -> StaticDirectory {
+    directory().with_number_plan(continental_plan())
+}
+
+/// The carrier does `does`, on a flow that dials out.
+fn outbound(does: Option<OutsideAnswer>) -> Simulation {
+    let flow = Build::outbound()
+        .node("out", dial_out_block())
+        .wire("in", port::NEXT, "out")
+        .finish();
+    let scenario = Scenario {
+        outside: does,
+        ..dialling("0015550100")
+    };
+    run_with(flow, &with_trunk(), &scenario)
+}
+
+#[test]
+fn a_call_the_far_end_answers_is_connected_and_the_flow_is_done() {
+    let simulation = outbound(Some(OutsideAnswer::Answers { after_ms: 4_000 }));
+    assert!(
+        matches!(&simulation.outcome, Outcome::DialledOut { number } if number == "+15550100"),
+        "ended as {:?}",
+        simulation.outcome
+    );
+}
+
+#[test]
+fn a_dial_out_leaves_by_the_port_that_says_what_the_far_end_did() {
+    for (does, expected) in [
+        (OutsideAnswer::Busy, port::BUSY),
+        (OutsideAnswer::Rejects, port::REJECTED),
+        (OutsideAnswer::NoAnswer, port::NO_ANSWER),
+        (OutsideAnswer::NoRoute, port::NO_ROUTE),
+    ] {
+        let simulation = outbound(Some(does));
+        assert_eq!(
+            ended_at_node(&simulation),
+            format!("end:out:{expected}"),
+            "when the far end {does:?}"
+        );
+    }
+}
+
+#[test]
+fn a_far_end_that_would_answer_after_the_ring_timeout_never_does() {
+    // The backend gives up at the timeout it was given, so a later answer cannot land.
+    let simulation = outbound(Some(OutsideAnswer::Answers { after_ms: 31_000 }));
+    assert_eq!(
+        ended_at_node(&simulation),
+        format!("end:out:{}", port::NO_ANSWER)
+    );
+}
+
+#[test]
+fn nothing_said_about_the_carrier_means_nobody_picks_up() {
+    let simulation = outbound(None);
+    assert_eq!(
+        ended_at_node(&simulation),
+        format!("end:out:{}", port::NO_ANSWER)
+    );
+}
+
+#[test]
+fn a_number_with_no_form_the_trunk_asked_for_takes_the_no_route_port() {
+    // 112 reaches the emergency services and has no E.164 form, so a trunk that wants E.164 has
+    // nothing to dial. Saying so beats sending the digits somewhere nobody asked for.
+    let flow = Build::outbound()
+        .node("out", dial_out_block())
+        .wire("in", port::NEXT, "out")
+        .finish();
+    let simulation = run_with(flow, &with_trunk(), &dialling("112"));
+    assert_eq!(
+        ended_at_node(&simulation),
+        format!("end:out:{}", port::NO_ROUTE)
+    );
+}
+
+#[test]
+fn the_caller_giving_up_while_the_far_end_rings_ends_the_call_there() {
+    let flow = Build::outbound()
+        .node("out", dial_out_block())
+        .wire("in", port::NEXT, "out")
+        .finish();
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 20_000 }),
+        caller_hangs_up_at_ms: Some(5_000),
+        ..dialling("0015550100")
+    };
+    let simulation = run_with(flow, &with_trunk(), &scenario);
+    assert!(
+        matches!(
+            &simulation.outcome,
+            Outcome::CallerHungUp { node: Some(node) } if node.as_str() == "out"
+        ),
+        "ended as {:?}",
+        simulation.outcome
+    );
 }

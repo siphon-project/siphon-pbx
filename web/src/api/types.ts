@@ -557,6 +557,7 @@ export type Outcome =
   | { outcome: "voicemail_left"; mailbox: string; duration_ms: number }
   | { outcome: "hung_up"; node: string }
   | { outcome: "rejected"; node: string; cause: RejectCause }
+  | { outcome: "dialled_out"; number: string }
   | { outcome: "caller_hung_up"; node?: string }
   | { outcome: "flow_error"; node?: string; message: string };
 

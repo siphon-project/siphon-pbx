@@ -40,6 +40,11 @@ export function blockTitle(block: Block, directory: Directory): string {
       return `${block.extensions.length} extensions`;
     case "queue":
       return directory.queues.find((queue) => queue.id === block.queue)?.name ?? "no queue";
+    case "dial_out": {
+      const first = directory.trunks.find((trunk) => trunk.id === block.trunks[0]);
+      if (!first) return "no trunk";
+      return block.trunks.length > 1 ? `${first.name} +${block.trunks.length - 1}` : first.name;
+    }
     case "voicemail":
       return directory.mailboxes.find((mailbox) => mailbox.id === block.mailbox)?.name ?? "no mailbox";
     case "outbound":
@@ -90,6 +95,8 @@ export function blockParams(block: Block, directory: Directory): string[] {
       if (!queue) return [];
       return [`${queue.members.length} agents`, `max wait ${duration(queue.max_wait_secs * 1000)}`];
     }
+    case "dial_out":
+      return [`${block.ring_secs} s`];
     case "voicemail": {
       const mailbox = directory.mailboxes.find((candidate) => candidate.id === block.mailbox);
       return mailbox?.greeting ? ["own greeting"] : [];

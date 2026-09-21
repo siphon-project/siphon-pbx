@@ -66,6 +66,7 @@
         { "$ref": "#/$defs/RingExtension" },
         { "$ref": "#/$defs/RingGroup" },
         { "$ref": "#/$defs/Queue" },
+        { "$ref": "#/$defs/DialOut" },
         { "$ref": "#/$defs/Voicemail" },
         { "$ref": "#/$defs/Reject" },
         { "$ref": "#/$defs/HangUp" }
@@ -298,6 +299,40 @@
           "pattern": "^[0-9*#]$",
           "description": "A key a waiting caller presses to leave the queue through breakout."
         }
+      }
+    },
+    "DialOut": {
+      "type": "object",
+      "description": "Place the call out through a trunk. A call that is answered ends the flow. Output ports: no_answer, busy, rejected, no_route.",
+      "required": ["type", "trunks", "number", "caller_id", "ring_secs"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "dial_out" },
+        "trunks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Id" },
+          "description": "The trunks to try, in order. The first that takes the call wins."
+        },
+        "number": {
+          "type": "object",
+          "description": "The form the number goes out in.",
+          "required": ["form"],
+          "properties": {
+            "form": { "enum": ["e164", "national_dialling", "as_dialled", "digits"] },
+            "strip_prefix": { "type": "string" },
+            "prepend": { "type": "string" }
+          }
+        },
+        "caller_id": {
+          "type": "object",
+          "description": "What the far end is told the call is from.",
+          "required": ["from"],
+          "properties": {
+            "from": { "enum": ["trunk", "fixed", "caller", "withheld"] },
+            "number": { "type": "string" }
+          }
+        },
+        "ring_secs": { "type": "integer", "minimum": 1, "maximum": 600 }
       }
     },
     "Voicemail": {

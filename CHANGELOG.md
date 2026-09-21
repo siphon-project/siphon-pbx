@@ -25,6 +25,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- An outbound flow places the call. The new Dial out block names the trunks to try in order, the form
+  the number goes out in, what the far end is told the call is from, and how long to ring, and it
+  branches on what happened: busy, no answer, refused, or no trunk would take it. A call that is
+  answered ends the flow, and the call log records what was dialled. Drawn and simulated only in this
+  release: the leg itself is not placed yet, and a flow that reaches the block says so plainly rather
+  than answering as if it had.
+
 - Outbound calling has its own flows. A new flow is for calls coming in or for calls going out, and an
   outbound one starts at an Outbound block instead of a number. A Destination block reads what was
   dialled against the organisation's dialling plan and branches on where it goes: the emergency

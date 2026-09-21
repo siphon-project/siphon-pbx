@@ -17,8 +17,10 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::directory::Directory;
-use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId};
-use crate::model::{Block, Flow, IvrMenu, RejectCause, RingStrategy, ValueSource, port, variable};
+use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, TrunkId};
+use crate::model::{
+    Block, CallerId, Flow, IvrMenu, RejectCause, RingStrategy, ValueSource, port, variable,
+};
 use crate::numbers;
 use crate::queue::FailoverReason;
 use crate::schedule::ScheduleOutcome;
@@ -82,6 +84,15 @@ pub enum Command {
     /// Stop ringing. Emitted when the flow abandons a ring for its own reason; the backend also stops
     /// ringing on its own timeout, so this is not the no-answer path.
     CancelRing,
+    /// Place the call out through the first trunk that takes it, ringing for at most `timeout_ms`.
+    /// The number is already in the form the carrier asked for, and the caller ID is what the far
+    /// end should be told; how a trunk is reached is the adapter's business.
+    DialOut {
+        trunks: Vec<TrunkId>,
+        number: String,
+        caller_id: CallerId,
+        timeout_ms: u64,
+    },
     /// Record the caller into a mailbox for at most `max_secs`.
     Record { mailbox: MailboxId, max_secs: u32 },
     /// Stop the recording early; [`Event::RecordingFinished`] follows.
@@ -114,6 +125,16 @@ pub enum Event {
     RingUnavailable,
     /// The ring reached its timeout with nobody answering (the backend gave up ringing).
     RingNoAnswer,
+    /// The far end answered an outbound call; the call is now connected to it.
+    DialOutAnswered,
+    /// The far end is busy.
+    DialOutBusy,
+    /// The far end refused the call.
+    DialOutRejected,
+    /// The outbound call rang out with nobody answering.
+    DialOutNoAnswer,
+    /// No trunk would take the call: none is configured, or every one of them refused it up front.
+    DialOutNoRoute,
     /// A timer fired.
     TimerFired { timer: TimerId },
     /// The recording ended (stopped, limit reached).
@@ -138,6 +159,8 @@ pub enum Event {
 pub enum Outcome {
     /// Connected to a person.
     Answered { by: ExtensionId },
+    /// The call was placed out through a trunk and answered.
+    DialledOut { number: String },
     /// The caller left a message.
     VoicemailLeft {
         mailbox: MailboxId,
@@ -198,6 +221,10 @@ enum Phase {
         breakout: Option<char>,
     },
     Connected,
+    DiallingOut {
+        node: NodeId,
+        number: String,
+    },
     Voicemail(VoicemailState),
     Finished,
 }
@@ -336,6 +363,9 @@ impl CallExecutor {
                     }
                     Phase::Queued { node, breakout } => {
                         self.queue_event(node, breakout, event, now, directory, &mut commands);
+                    }
+                    Phase::DiallingOut { node, number } => {
+                        self.dial_out_event(node, number, event, now, directory, &mut commands);
                     }
                     other => self.phase = other,
                 }
@@ -562,6 +592,44 @@ impl CallExecutor {
                         out,
                     );
                     return;
+                }
+                Block::DialOut(block) => {
+                    let dialled = self.variable(variable::DIALLED_NUMBER).to_owned();
+                    let read = match directory.number_plan() {
+                        Some(plan) => numbers::read(plan, &dialled),
+                        None => numbers::DialledNumber {
+                            dialled: dialled.clone(),
+                            e164: None,
+                            destination: numbers::Destination::Other,
+                        },
+                    };
+                    let number = directory
+                        .number_plan()
+                        .and_then(|plan| numbers::send_as(plan, &read, &block.number));
+                    match number {
+                        Some(number) => {
+                            out.push(Command::DialOut {
+                                trunks: block.trunks.clone(),
+                                number: number.clone(),
+                                caller_id: block.caller_id.clone(),
+                                timeout_ms: u64::from(block.ring_secs) * 1000,
+                            });
+                            self.phase = Phase::DiallingOut {
+                                node: node.id.clone(),
+                                number,
+                            };
+                            return;
+                        }
+                        // A number the carrier's chosen form cannot express is not a call we can
+                        // place, and guessing another form would send it somewhere nobody asked for.
+                        None => self.follow(
+                            &node.id,
+                            port::NO_ROUTE,
+                            format!("{dialled:?} has no form this trunk asked for"),
+                            now,
+                            out,
+                        ),
+                    }
                 }
                 Block::Queue(block) => {
                     if directory.queue(&block.queue).is_none() {
@@ -914,6 +982,47 @@ impl CallExecutor {
         });
     }
 
+    /// What became of an outbound call. Answered ends the flow, as a ring that is answered does;
+    /// anything else takes the port that says why, so the flow can try elsewhere or say sorry.
+    fn dial_out_event(
+        &mut self,
+        node: NodeId,
+        number: String,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        let (port, reason) = match event {
+            Event::DialOutAnswered => {
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("{number} answered"),
+                    },
+                );
+                self.outcome = Some(Outcome::DialledOut { number });
+                self.phase = Phase::Connected;
+                return;
+            }
+            Event::DialOutBusy => (port::BUSY, format!("{number} is busy")),
+            Event::DialOutRejected => (port::REJECTED, format!("{number} refused the call")),
+            Event::DialOutNoAnswer => (port::NO_ANSWER, format!("{number} did not answer")),
+            Event::DialOutNoRoute => (
+                port::NO_ROUTE,
+                format!("no trunk would take a call to {number}"),
+            ),
+            // Anything else is not about this dial; keep waiting for the one that is.
+            other => {
+                self.phase = Phase::DiallingOut { node, number };
+                let _ = other;
+                return;
+            }
+        };
+        self.exit(&node, port, reason, now, directory, out);
+    }
+
     fn ring_event(
         &mut self,
         mut state: RingState,
@@ -1122,9 +1231,9 @@ impl CallExecutor {
                     duration_ms,
                 }
             }
-            Phase::Voicemail(VoicemailState { node, .. }) | Phase::Announcement { node } => {
-                Outcome::CallerHungUp { node: Some(node) }
-            }
+            Phase::Voicemail(VoicemailState { node, .. })
+            | Phase::Announcement { node }
+            | Phase::DiallingOut { node, .. } => Outcome::CallerHungUp { node: Some(node) },
             Phase::Menu(state) => {
                 if let Some(timer) = state.timer {
                     out.push(Command::CancelTimer { timer });
@@ -1163,7 +1272,9 @@ impl CallExecutor {
                 self.close(now);
                 return;
             }
-            Phase::Announcement { node } | Phase::Voicemail(VoicemailState { node, .. }) => node,
+            Phase::Announcement { node }
+            | Phase::Voicemail(VoicemailState { node, .. })
+            | Phase::DiallingOut { node, .. } => node,
             Phase::Menu(state) => {
                 if let Some(timer) = state.timer {
                     out.push(Command::CancelTimer { timer });
@@ -1195,7 +1306,9 @@ impl CallExecutor {
         let node = match &outcome {
             Outcome::HungUp { node } | Outcome::Rejected { node, .. } => Some(node.clone()),
             Outcome::CallerHungUp { node } | Outcome::FlowError { node, .. } => node.clone(),
-            Outcome::Answered { .. } | Outcome::VoicemailLeft { .. } => None,
+            Outcome::Answered { .. }
+            | Outcome::VoicemailLeft { .. }
+            | Outcome::DialledOut { .. } => None,
         };
         self.record(
             now,

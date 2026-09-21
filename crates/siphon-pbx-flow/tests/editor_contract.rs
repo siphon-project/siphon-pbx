@@ -35,6 +35,8 @@ fn samples() -> Vec<Value> {
         json!({ "type": "ring_group", "extensions": ["201", "202"], "strategy": "sequential", "timeout_secs": 15 }),
         json!({ "type": "queue", "queue": "sales", "breakout_key": null }),
         json!({ "type": "queue", "queue": "sales", "breakout_key": "0" }),
+        json!({ "type": "dial_out", "trunks": ["carrier"], "number": { "form": "e164" },
+                "caller_id": { "from": "trunk" }, "ring_secs": 45 }),
         json!({ "type": "voicemail", "mailbox": "general" }),
         json!({ "type": "reject", "cause": "not_allowed" }),
         json!({ "type": "hang_up" }),
