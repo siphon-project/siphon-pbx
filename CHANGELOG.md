@@ -8,6 +8,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- Opening a flow, and going back from one, no longer blanks the console. The shell decides between the
+  full-screen editor and a page with an early return, and one piece of its own state was left below
+  that return, so React saw the component's hooks appear and disappear as flows were opened and closed
+  and stopped rendering altogether.
+
 - A call placed out through a trunk is anchored at the media relay, so the carrier is offered plain RTP
   at an address it can route to. Without it the phone's own SDP went out untouched: its crypto lines to
   a carrier that does not take SRTP, and its private connection address. Ringing a phone is anchored the

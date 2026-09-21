@@ -208,6 +208,10 @@ interface NavEntry {
 function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSignedOut: () => void }) {
   const { path } = useLocation();
   const directory = useDirectory();
+  // Every hook this component has runs before the full-screen editor is returned below. React counts
+  // hooks per component, so one left on the other side of that return would be skipped whenever a flow
+  // is open and run again when it closes, which is an error, not a warning: the app blanks.
+  const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
     if (path === "/" || path === "/setup" || path === "/sign-in") navigate("/flows", { replace: true });
@@ -261,8 +265,6 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
       ],
     },
   ];
-
-  const [menuOpen, setMenuOpen] = useState(false);
 
   let page: ReactNode;
   if (path.startsWith("/calls")) page = <Calls />;
