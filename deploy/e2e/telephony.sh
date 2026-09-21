@@ -30,8 +30,9 @@
 # siphon-sip means to answer it 503, but the response never leaves, its script executor stalls, and
 # siphon-sip stops itself 30 seconds later. That case joins this test when siphon-sip answers it.
 #
-# Needs Docker with Compose 2.24 or newer, curl and jq. Everything the stack publishes goes to free
-# ports on loopback, so it runs next to anything else on the machine. SIPHON_PBX_E2E_PROJECT names the
+# Needs Docker with Compose 2.24 or newer, curl and jq. Everything the stack publishes goes to
+# loopback, at a free port except for the media window, which has to keep its own numbers (see
+# below), so it runs next to anything else on the machine. SIPHON_PBX_E2E_PROJECT names the
 # compose project and the image it builds (siphon-pbx-e2e unless set), so two runs can share a Docker
 # host. KEEP=1 leaves the stack running afterwards.
 
@@ -52,6 +53,14 @@ export RUST_LOG=info
 export SIPHON_PBX_PORT=127.0.0.1:
 export SIPHON_PBX_SIP_PORT=127.0.0.1:
 export SIPHON_PBX_HEP_PORT=127.0.0.1:
+# Media ports cannot take a random host port the way the ports above do: the port the engine binds is
+# the port it advertises, so host and container port must be the same number. The project name picks
+# the window instead, keeping it below the ephemeral range, so this run, a tls.sh run and another
+# run of this script can all be up on one machine.
+media_base=$((30000 + $(cksum <<<"$project" | cut -d' ' -f1) % 160 * 16))
+export SIPHON_PBX_MEDIA_BIND=127.0.0.1:
+export SIPHON_PBX_MEDIA_PORT_MIN=$media_base
+export SIPHON_PBX_MEDIA_PORT_MAX=$((media_base + 15))
 export PROMETHEUS_PORT=127.0.0.1:
 # The operator address. The organisation answers on office.test; curl sends both names to the port
 # the stack is published on, so no name has to resolve.
@@ -405,6 +414,33 @@ jq -e --arg flow "$announcement_flow" '.final_code == 200 and .flow_id == $flow
   and .outcome.outcome == "hung_up" and .outcome.node == "bye"
   and (.trace | map(.node) | any(. == "greeting"))' \
   <<<"$record" >/dev/null || fail "the answered call was kept as $record"
+
+step "the engine allocates media inside the window the stack publishes"
+# A relayed call is passive: it forwards what it receives and never transmits first, the way a played
+# prompt does, so nothing opens a return mapping on its behalf. Its RTP arrives only if the port the
+# engine bound is a port the stack published, which holds only while the engine allocates from
+# --port-min/--port-max and those are the numbers telephony-net publishes. Asserted on the port the
+# engine says it bound, in its own call summary, rather than on the flags it was given.
+bound_ports=""
+escape="$(printf '\033')"
+for _ in $(seq 30); do
+  # --no-color is compose's own colouring; the engine writes its fields in ANSI too.
+  bound_ports="$(compose logs --no-color siphon-rtp | sed "s/${escape}\[[0-9;]*m//g" |
+    grep -o 'local=0\.0\.0\.0:[0-9]\+' | cut -d: -f2 | sort -u || true)"
+  [ -n "$bound_ports" ] && break
+  sleep 1
+done
+[ -n "$bound_ports" ] || fail "siphon-rtp bound no media port for a call that carried media"
+for media_port in $bound_ports; do
+  if [ "$media_port" -lt "$SIPHON_PBX_MEDIA_PORT_MIN" ] ||
+    [ "$media_port" -gt "$SIPHON_PBX_MEDIA_PORT_MAX" ]; then
+    fail "siphon-rtp bound media port $media_port, outside the published window \
+$SIPHON_PBX_MEDIA_PORT_MIN-$SIPHON_PBX_MEDIA_PORT_MAX"
+  fi
+done
+media_published="$(compose port --protocol udp telephony-net "$SIPHON_PBX_MEDIA_PORT_MIN" || true)"
+[ -n "$media_published" ] ||
+  fail "the stack publishes no host mapping for media port $SIPHON_PBX_MEDIA_PORT_MIN"
 
 step "voicemail: recording limit, hash key and caller hangup save playable messages"
 mailbox_id="$(api_call POST /mailboxes '{"name":"Messages","max_message_secs":10}' | jq -r .id)"

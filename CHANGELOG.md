@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- A relayed call carries audio. The stack publishes a bounded UDP media window and the engine is told
+  to allocate from exactly that window, where before it took whatever ephemeral port the OS gave it
+  and nothing published that, so a relayed call had no media in either direction. A call the PBX
+  answers itself was never affected, because playing a prompt transmits first and opens the return
+  path on its way out — which is why announcements, menus and voicemail worked while a call between
+  two parties was silent both ways. The window is 30000-30063 by default and moves with
+  `SIPHON_PBX_MEDIA_PORT_MIN` / `SIPHON_PBX_MEDIA_PORT_MAX`; it has to be open in the host firewall
+  too.
+
 - Opening a flow, and going back from one, no longer blanks the console. The shell decides between the
   full-screen editor and a page with an early return, and one piece of its own state was left below
   that return, so React saw the component's hooks appear and disappear as flows were opened and closed

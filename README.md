@@ -124,7 +124,7 @@ together.
 
 ### Taking calls
 
-`deploy/docker-compose.telephony.yml` adds siphon-sip 1.8.7 and siphon-rtp 0.7.0, both pinned by
+`deploy/docker-compose.telephony.yml` adds siphon-sip 1.9.1 and siphon-rtp 0.7.2, both pinned by
 digest, on top of the stack above:
 
 ```sh
@@ -136,9 +136,15 @@ docker compose -f docker-compose.yml -f docker-compose.telephony.yml run --rm te
 
 siphon-sip takes SIP on port 5060 (`SIPHON_PBX_SIP_PORT` publishes another) and hands every call to
 siphon-pbx, which runs the live flow of the dialled number, the Request-URI's user part. siphon-pbx
-writes siphon-sip's configuration itself, so there is nothing to edit. What a call can do with 1.8.7
+writes siphon-sip's configuration itself, so there is nothing to edit. What a call can do today
 is at the top of that file, and `deploy/e2e/telephony.sh` checks it against the running stack with
 SIPp.
+
+Media takes a bounded UDP window, 30000-30063 by default and moved with `SIPHON_PBX_MEDIA_PORT_MIN` /
+`SIPHON_PBX_MEDIA_PORT_MAX`. The stack publishes exactly those ports and the engine allocates from
+them, so open the same window in the host firewall. Each published port costs a `docker-proxy`
+process of its own unless the daemon runs with `"userland-proxy": false`, which is what a window
+wider than a few dozen ports wants.
 
 ### Capture
 

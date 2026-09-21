@@ -32,6 +32,11 @@ export SIPHON_PBX_SIP_ADDRESS=127.0.0.1
 export SIPHON_PBX_PORT=127.0.0.1:
 export SIPHON_PBX_SIP_PORT=127.0.0.1:
 export SIPHON_PBX_HEP_PORT=127.0.0.1:
+# Media keeps its own port numbers, picked from the project name (see telephony.sh).
+media_base=$((30000 + $(cksum <<<"$project" | cut -d' ' -f1) % 160 * 16))
+export SIPHON_PBX_MEDIA_BIND=127.0.0.1:
+export SIPHON_PBX_MEDIA_PORT_MIN=$media_base
+export SIPHON_PBX_MEDIA_PORT_MAX=$((media_base + 15))
 export PROMETHEUS_PORT=127.0.0.1:
 export SIPHON_PBX_HTTP_PORT=127.0.0.1:
 export SIPHON_PBX_HTTPS_PORT=127.0.0.1:

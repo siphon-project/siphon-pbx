@@ -4,15 +4,21 @@
 #   docker compose -f docker-compose.yml -f docker-compose.telephony.yml up -d --build
 #   docker compose -f docker-compose.yml -f docker-compose.telephony.yml run --rm telephony-ready
 #
-# What a caller gets on siphon-sip 1.8.7: a call to a number with a published flow runs the routing part
-# of that flow (schedules, overrides, variables) and ends with the flow's answer: 480 when the flow
-# hangs up, 404 for a number no flow owns. A step that needs audio or a ringing phone ends the call
-# with 500, and the call's trace names what was missing. Phones cannot register yet (REGISTER gets
-# 405), and no media port is published, because 1.8.7 cannot anchor a handed-over call's media on
-# siphon-rtp. docs/architecture.md has the full list.
+# A call to a number with a published flow runs that flow: it can be answered, play prompts, collect
+# digits, ring an extension and be relayed. docs/architecture.md has the full list.
 #
-# Restart siphon-pbx only while no calls are arriving: siphon-sip 1.8.7 does not answer a call it
-# cannot hand over, and stops itself 30 seconds later.
+# Media ports are published as a bounded UDP window, and the engine is told to allocate from exactly
+# that window (--port-min/--port-max). Without it the engine takes OS-ephemeral ports, which nothing
+# publishes, and a relayed call carries no audio in either direction: a relay only forwards what it
+# receives, so unlike a locally answered call (a prompt, a greeting) it never transmits first and
+# never opens a return mapping. Publish the same numbers on both sides of the colon; the port the
+# engine binds is the port it advertises in SDP. The window must also be open in the host firewall.
+#
+# The window costs one docker-proxy process per port (~4.5 MB) unless the daemon runs with
+# "userland-proxy": false. 64 ports is 16 concurrent relayed calls, at 2 ports per leg.
+#
+# Restart siphon-pbx only while no calls are arriving: siphon-sip does not answer a call it cannot
+# hand to the control plane, and stops itself 30 seconds later.
 #
 # siphon-sip, siphon-rtp and siphon-pbx share one network namespace and reach each other on loopback
 # (crates/siphon-pbx/src/telephony.rs explains why). A pause container holds that namespace and
@@ -98,6 +104,9 @@ services:
       # siphon-pbx's UI and HEP collector.
       - "${SIPHON_PBX_PORT:-8080}:8080"
       - "${SIPHON_PBX_HEP_PORT:-9060}:9060/udp"
+      # The media window siphon-rtp allocates from, published unchanged (see the header).
+      # SIPHON_PBX_MEDIA_BIND holds it to one address, as "127.0.0.1:" does for a test run.
+      - "${SIPHON_PBX_MEDIA_BIND:-}${SIPHON_PBX_MEDIA_PORT_MIN:-30000}-${SIPHON_PBX_MEDIA_PORT_MAX:-30063}:${SIPHON_PBX_MEDIA_PORT_MIN:-30000}-${SIPHON_PBX_MEDIA_PORT_MAX:-30063}/udp"
     restart: unless-stopped
 
   siphon-sip:
@@ -154,6 +163,12 @@ services:
       - 0.0.0.0
       - --advertise-ip
       - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
+      # Both or neither, and inverted is a fatal startup error. These two bound what telephony-net
+      # publishes, so a relayed call's RTP can reach the engine from outside the namespace.
+      - --port-min
+      - ${SIPHON_PBX_MEDIA_PORT_MIN:-30000}
+      - --port-max
+      - ${SIPHON_PBX_MEDIA_PORT_MAX:-30063}
     environment:
       SIPHON_RTP_HEP_COLLECTOR: 127.0.0.1:9060
     volumes:
