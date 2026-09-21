@@ -8,6 +8,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- A phone behind NAT can be heard, and can hear, on a call the relay carries. It answers with its LAN
+  address in `c=` and then sends its media from its NAT's public binding, and under the relay's
+  default source gate those two never match: the phone's audio was dropped instead of forwarded, and
+  the other party's was sent to the private address, where it went nowhere. Both directions silent,
+  on a call that looked healthy. The leg toward one of the organisation's own phones now latches onto
+  wherever its media actually arrives from. That is the weakest of the relay's gates, so it is set on
+  that leg alone — a carrier signals a routable address and keeps the strict one. The tighter fix
+  gates the leg to the source the proxy saw the SIP arrive from, and waits on the proxy passing the
+  phone's real address through rather than its own.
+
 - A relayed call carries audio. The stack publishes a bounded UDP media window and the engine is told
   to allocate from exactly that window, where before it took whatever ephemeral port the OS gave it
   and nothing published that, so a relayed call had no media in either direction. A call the PBX

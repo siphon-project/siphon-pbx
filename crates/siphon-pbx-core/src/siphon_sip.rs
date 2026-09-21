@@ -339,7 +339,25 @@ struct NgFlags {
     /// is what a single anchored leg wants; a bridged pair names it, so each side gets what it takes.
     #[serde(skip_serializing_if = "Option::is_none")]
     transport_protocol: Option<&'static str>,
+    /// Source-gate flags for the leg. Empty keeps siphon-rtp's default gate, which accepts media only
+    /// from the address the SDP signalled. See [`PHONE_GATE`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    flags: Vec<&'static str>,
 }
+
+/// The source gate a leg toward one of the organisation's own phones is dialled with.
+///
+/// A desk phone behind NAT answers with its LAN address in `c=`, then sends its media from its NAT's
+/// public binding. Under the default gate those two never match: the relay drops the phone's audio
+/// instead of forwarding it, and keeps sending the other party's audio to the private address, where
+/// it goes nowhere. Both directions are silent while the call itself looks healthy. `symmetric` lets
+/// the relay latch onto wherever the phone's media actually comes from.
+///
+/// It is the weakest of siphon-rtp's gates, so it is set on this profile only: a trunk signals a
+/// routable address and keeps the strict gate. The tighter fix is `received_from`, which gates the leg
+/// to the source the proxy saw — but the phone's SIP reaches siphon-sip through the TLS proxy, so that
+/// source is the proxy's own address, not the phone's, until the proxy passes the real one through.
+const PHONE_GATE: &str = "symmetric";
 
 /// The plain single-leg anchor: strip ICE and DTLS (a SIP desk phone offers neither) and let siphon-rtp
 /// own the o= line, on both directions. See [`ANCHOR_PROFILE`].
@@ -349,6 +367,7 @@ fn anchor_profile() -> MediaProfile {
         dtls: "off",
         replace: vec!["origin"],
         transport_protocol: None,
+        flags: Vec::new(),
     };
     MediaProfile {
         offer: flags(),
@@ -357,13 +376,15 @@ fn anchor_profile() -> MediaProfile {
 }
 
 /// A leg dialled toward `transport`, anchored at siphon-rtp so the relay owns the addresses and the
-/// crypto rather than passing the other leg's SDP through. See [`TRUNK_PROFILE`], [`PHONE_PROFILE`].
-fn bridged_profile(transport: &'static str) -> MediaProfile {
-    let flags = || NgFlags {
+/// crypto rather than passing the other leg's SDP through, gated by `gate` on ingress. See
+/// [`TRUNK_PROFILE`], [`PHONE_PROFILE`], [`PHONE_GATE`].
+fn bridged_profile(transport: &'static str, gate: Option<&'static str>) -> MediaProfile {
+    let flags = move || NgFlags {
         ice: "remove",
         dtls: "off",
         replace: vec!["origin", "session-connection"],
         transport_protocol: Some(transport),
+        flags: gate.into_iter().collect(),
     };
     MediaProfile {
         offer: flags(),
@@ -509,8 +530,8 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             },
             profiles: BTreeMap::from([
                 (ANCHOR_PROFILE, anchor_profile()),
-                (TRUNK_PROFILE, bridged_profile("RTP/AVP")),
-                (PHONE_PROFILE, bridged_profile("RTP/SAVP")),
+                (TRUNK_PROFILE, bridged_profile("RTP/AVP", None)),
+                (PHONE_PROFILE, bridged_profile("RTP/SAVP", Some(PHONE_GATE))),
             ]),
         },
         tracing: Tracing {
@@ -786,6 +807,33 @@ mod tests {
             profiles[ANCHOR_PROFILE]["offer"]["transport_protocol"].is_null(),
             "the prompt anchor does not force a transport"
         );
+    }
+
+    #[test]
+    fn a_phone_leg_latches_onto_where_its_media_really_comes_from() {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for direction in ["offer", "answer"] {
+            let gates: Vec<&str> = profiles[PHONE_PROFILE][direction]["flags"]
+                .as_sequence()
+                .unwrap_or_else(|| panic!("the phone leg names no flags ({direction})"))
+                .iter()
+                .map(text)
+                .collect();
+            assert!(
+                gates.contains(&PHONE_GATE),
+                "a phone behind NAT answers with its LAN address, so its leg latches ({direction})"
+            );
+            // The weakest gate is set on the one leg that cannot do without it, and nowhere else.
+            assert!(
+                profiles[TRUNK_PROFILE][direction]["flags"].is_null(),
+                "a carrier signals a routable address and keeps the strict gate ({direction})"
+            );
+            assert!(
+                profiles[ANCHOR_PROFILE][direction]["flags"].is_null(),
+                "the prompt anchor keeps the strict gate ({direction})"
+            );
+        }
     }
 
     #[test]
