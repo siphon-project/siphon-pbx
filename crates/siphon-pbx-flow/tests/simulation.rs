@@ -22,8 +22,9 @@ use siphon_pbx_flow::ids::{
 };
 use siphon_pbx_flow::model::{
     Announcement, Block, Edge, ExtensionStatus, Flow, Inbound, IvrMenu, IvrOption, MatchCase,
-    MatchVariable, Matcher, Node, Override, Position, QueueBlock, RingExtension, RingGroup,
-    RingStrategy, SetVariable, TimeSchedule, ValueSource, Voicemail, port, variable,
+    MatchVariable, Matcher, Node, Override, Position, QueueBlock, Reject, RejectCause,
+    RingExtension, RingGroup, RingStrategy, SetVariable, TimeSchedule, ValueSource, Voicemail,
+    port, variable,
 };
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{
@@ -1153,6 +1154,47 @@ fn hang_up_ends_the_call_there() {
         .finish();
     let simulation = run(flow, &scenario(WEDNESDAY_1728));
     assert_eq!(ended_at_node(&simulation), "bye");
+}
+
+#[test]
+fn reject_refuses_the_call_with_the_cause_it_was_given() {
+    for cause in RejectCause::ALL {
+        let flow = Build::new()
+            .node("no", Block::Reject(Reject { cause }))
+            .wire("in", port::NEXT, "no")
+            .finish();
+        let simulation = run(flow, &scenario(WEDNESDAY_1728));
+        assert!(
+            matches!(
+                &simulation.outcome,
+                Outcome::Rejected { node, cause: refused }
+                    if node.as_str() == "no" && *refused == cause
+            ),
+            "refusing with {cause} ended as {:?}",
+            simulation.outcome
+        );
+        assert!(
+            simulation.commands.iter().any(|timed| matches!(
+                timed.command,
+                Command::Hangup {
+                    cause: HangupCause::Rejected(refused)
+                } if refused == cause
+            )),
+            "refusing with {cause} must answer the caller, not leave them ringing"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_carries_a_final_response_a_trunk_can_act_on() {
+    // A 6xx is global: it would stop an upstream trunk from trying anywhere else (RFC 3261 §21.6).
+    for cause in RejectCause::ALL {
+        let code = cause.status_code();
+        assert!((400..500).contains(&code), "{cause} answers {code}");
+    }
+    assert_eq!(RejectCause::Busy.status_code(), 486);
+    assert_eq!(RejectCause::NotAllowed.status_code(), 403);
+    assert_eq!(RejectCause::UnknownNumber.status_code(), 404);
 }
 
 #[test]

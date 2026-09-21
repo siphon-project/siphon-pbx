@@ -189,6 +189,13 @@
   },
   {
     "block": {
+      "cause": "not_allowed",
+      "type": "reject"
+    },
+    "ports": []
+  },
+  {
+    "block": {
       "type": "hang_up"
     },
     "ports": []

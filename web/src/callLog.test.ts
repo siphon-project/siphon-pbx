@@ -85,6 +85,7 @@ describe("the call log", () => {
     expect(outcomeView({ outcome: "hung_up", node: "bye" })).toEqual({ label: "hung up", tone: "idle" });
     expect(outcomeView({ outcome: "caller_hung_up", node: "menu" })).toEqual({ label: "caller hung up", tone: "warn" });
     expect(outcomeView({ outcome: "flow_error", node: "desk", message: "no phone" })).toEqual({ label: "flow error", tone: "crit" });
+    expect(outcomeView({ outcome: "rejected", node: "no", cause: "not_allowed" })).toEqual({ label: "rejected", tone: "warn" });
   });
 
   it("keeps an outcome it does not know readable instead of failing", () => {
@@ -103,6 +104,12 @@ describe("the call log", () => {
     expect(outcomeSentence({ outcome: "caller_hung_up" }, directory)).toBe("The caller hung up before the flow finished.");
     expect(outcomeSentence({ outcome: "flow_error", message: "output busy is not connected" }, directory)).toBe(
       "The flow could not continue: output busy is not connected.",
+    );
+    expect(outcomeSentence({ outcome: "rejected", node: "no", cause: "not_allowed" }, directory)).toBe(
+      "The flow refused the call: not allowed.",
+    );
+    expect(outcomeSentence({ outcome: "rejected", node: "no", cause: "busy" }, directory)).toBe(
+      "The flow refused the call: busy.",
     );
   });
 

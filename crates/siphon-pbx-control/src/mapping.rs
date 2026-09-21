@@ -82,6 +82,14 @@ pub fn translate(command: &Command) -> Action {
             unanswered_code: 500,
             unanswered_phrase: "Server Internal Error",
         },
+        // A refusal carries its own final response. Once the call is answered there is nothing left
+        // to refuse with, so the adapter sends a BYE instead, as it does for any other ending.
+        Command::Hangup {
+            cause: HangupCause::Rejected(cause),
+        } => Action::End {
+            unanswered_code: cause.status_code(),
+            unanswered_phrase: cause.reason_phrase(),
+        },
         Command::StartTimer { timer, after_ms } => Action::StartTimer {
             timer: *timer,
             after_ms: *after_ms,
@@ -110,6 +118,7 @@ mod tests {
     use super::*;
     use siphon_pbx_flow::executor::{HangupCause, Tone};
     use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, QueueId};
+    use siphon_pbx_flow::model::RejectCause;
 
     #[test]
     fn voicemail_commands_reach_the_live_recording_adapter() {
@@ -155,6 +164,26 @@ mod tests {
                 unanswered_phrase: "Temporarily Unavailable"
             }
         );
+    }
+
+    #[test]
+    fn a_refused_call_is_answered_with_the_response_its_cause_names() {
+        for (cause, code, phrase) in [
+            (RejectCause::Busy, 486, "Busy Here"),
+            (RejectCause::NotAllowed, 403, "Forbidden"),
+            (RejectCause::UnknownNumber, 404, "Not Found"),
+        ] {
+            assert_eq!(
+                translate(&Command::Hangup {
+                    cause: HangupCause::Rejected(cause)
+                }),
+                Action::End {
+                    unanswered_code: code,
+                    unanswered_phrase: phrase
+                },
+                "refusing with {cause}"
+            );
+        }
     }
 
     #[test]

@@ -25,6 +25,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- A flow can refuse a call and say why, instead of hanging up on it without a reason. The new Reject
+  block answers the caller 486 when nobody is free, 403 when they may not reach that destination and
+  404 when nothing answers on the number, and the call log shows the refusal with its reason. A call
+  already answered when the flow refuses it is hung up, as any other ending is.
+
 - Voicemail flows play a greeting and beep, record the caller, and save messages to the mailbox.
   Open a mailbox to listen, download or delete messages. Recording finishes on `#`, caller hangup
   or the mailbox's length limit. Messages and their audio are accessible only within their organisation.

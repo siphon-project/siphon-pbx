@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::directory::Directory;
 use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId};
-use crate::model::{Block, Flow, IvrMenu, RingStrategy, ValueSource, port, variable};
+use crate::model::{Block, Flow, IvrMenu, RejectCause, RingStrategy, ValueSource, port, variable};
 use crate::queue::FailoverReason;
 use crate::schedule::ScheduleOutcome;
 
@@ -55,6 +55,8 @@ pub enum HangupCause {
     Normal,
     /// The flow could not continue (see the trace for why).
     FlowError,
+    /// The flow refused the call, and the caller is told why.
+    Rejected(RejectCause),
 }
 
 /// What the executor asks the backend to do.
@@ -142,6 +144,8 @@ pub enum Outcome {
     },
     /// The flow hung up on purpose.
     HungUp { node: NodeId },
+    /// The flow refused the call.
+    Rejected { node: NodeId, cause: RejectCause },
     /// The caller hung up before the flow finished.
     CallerHungUp {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -560,6 +564,19 @@ impl CallExecutor {
                         mailbox: block.mailbox.clone(),
                         stage,
                     });
+                    return;
+                }
+                Block::Reject(block) => {
+                    out.push(Command::Hangup {
+                        cause: HangupCause::Rejected(block.cause),
+                    });
+                    self.finish(
+                        Outcome::Rejected {
+                            node: node.id.clone(),
+                            cause: block.cause,
+                        },
+                        now,
+                    );
                     return;
                 }
                 Block::HangUp => {
@@ -1140,7 +1157,7 @@ impl CallExecutor {
 
     fn finish(&mut self, outcome: Outcome, now: Timestamp) {
         let node = match &outcome {
-            Outcome::HungUp { node } => Some(node.clone()),
+            Outcome::HungUp { node } | Outcome::Rejected { node, .. } => Some(node.clone()),
             Outcome::CallerHungUp { node } | Outcome::FlowError { node, .. } => node.clone(),
             Outcome::Answered { .. } | Outcome::VoicemailLeft { .. } => None,
         };

@@ -10,8 +10,8 @@ import { OverrideState, stateName } from "../components/OverrideState";
 import { toastError } from "../components/Toasts";
 import { type Directory, refresh } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
-import type { Block, Flow, FlowNode, IvrOption, MatchCase, Matcher } from "../flow/model";
-import { portId, variablesIn } from "../flow/model";
+import type { Block, Flow, FlowNode, IvrOption, MatchCase, Matcher, RejectCause } from "../flow/model";
+import { portId, REJECT_CAUSE_LABELS, REJECT_CAUSES, variablesIn } from "../flow/model";
 import { flipOverride, makeOverride } from "../overrides";
 import { Link } from "../router";
 import { type OpenedResource, type ResourceField, resourceKind } from "./drawer";
@@ -626,6 +626,23 @@ function Settings({
           ) : (
             <Missing what="mailboxes" to="/voicemail" />
           )}
+        </Field>
+      );
+
+    case "reject":
+      return (
+        <Field label="Reason" hint="The caller is answered with the response that says so, and the call ends here.">
+          <select
+            className="select"
+            value={block.cause}
+            onChange={(event) => onChange({ ...block, cause: event.target.value as RejectCause })}
+          >
+            {REJECT_CAUSES.map((cause) => (
+              <option key={cause} value={cause}>
+                {REJECT_CAUSE_LABELS[cause]}
+              </option>
+            ))}
+          </select>
         </Field>
       );
 

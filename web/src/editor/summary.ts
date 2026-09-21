@@ -3,6 +3,7 @@
 import type { Directory } from "../directory";
 import { blockInfo } from "../flow/catalogue";
 import type { Block, FlowNode } from "../flow/model";
+import { REJECT_CAUSE_LABELS } from "../flow/model";
 import { duration } from "../format";
 
 function promptName(directory: Directory, id: string): string {
@@ -41,6 +42,8 @@ export function blockTitle(block: Block, directory: Directory): string {
       return directory.queues.find((queue) => queue.id === block.queue)?.name ?? "no queue";
     case "voicemail":
       return directory.mailboxes.find((mailbox) => mailbox.id === block.mailbox)?.name ?? "no mailbox";
+    case "reject":
+      return REJECT_CAUSE_LABELS[block.cause];
     case "hang_up":
       return "Hang up";
   }
@@ -87,6 +90,10 @@ export function blockParams(block: Block, directory: Directory): string[] {
       const mailbox = directory.mailboxes.find((candidate) => candidate.id === block.mailbox);
       return mailbox?.greeting ? ["own greeting"] : [];
     }
+    // The title already says the reason, and the final response it becomes is the Rust model's to
+    // decide; repeating the number here would be a second copy of it with nothing holding the two
+    // together.
+    case "reject":
     case "hang_up":
       return [];
   }

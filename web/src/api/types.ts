@@ -1,6 +1,6 @@
 // Response and request shapes of /api/v1, as the Rust handlers serialize them.
 
-import type { Flow } from "../flow/model";
+import type { Flow, RejectCause } from "../flow/model";
 
 /** Which site this host is: the operator address, an organisation's hostname, or neither. */
 export type Status =
@@ -533,6 +533,7 @@ export type Outcome =
   | { outcome: "answered"; by: string }
   | { outcome: "voicemail_left"; mailbox: string; duration_ms: number }
   | { outcome: "hung_up"; node: string }
+  | { outcome: "rejected"; node: string; cause: RejectCause }
   | { outcome: "caller_hung_up"; node?: string }
   | { outcome: "flow_error"; node?: string; message: string };
 

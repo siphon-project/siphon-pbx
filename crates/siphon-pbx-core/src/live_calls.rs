@@ -29,11 +29,13 @@ pub enum CallOutcome {
     Answered,
     /// The caller left a message.
     VoicemailLeft,
+    /// The flow refused the call.
+    Rejected,
 }
 
 impl CallOutcome {
     /// Every outcome, in the order the counters keep them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::UnknownNumber,
         Self::LookupFailed,
         Self::Unreadable,
@@ -44,6 +46,7 @@ impl CallOutcome {
         Self::FlowError,
         Self::Answered,
         Self::VoicemailLeft,
+        Self::Rejected,
     ];
 
     /// The metrics label value.
@@ -59,6 +62,7 @@ impl CallOutcome {
             Self::FlowError => "flow_error",
             Self::Answered => "answered",
             Self::VoicemailLeft => "voicemail_left",
+            Self::Rejected => "rejected",
         }
     }
 

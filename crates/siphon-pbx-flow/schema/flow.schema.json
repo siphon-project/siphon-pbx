@@ -65,6 +65,7 @@
         { "$ref": "#/$defs/RingGroup" },
         { "$ref": "#/$defs/Queue" },
         { "$ref": "#/$defs/Voicemail" },
+        { "$ref": "#/$defs/Reject" },
         { "$ref": "#/$defs/HangUp" }
       ]
     },
@@ -291,6 +292,19 @@
       "properties": {
         "type": { "const": "voicemail" },
         "mailbox": { "$ref": "#/$defs/Id", "description": "The id of a mailbox." }
+      }
+    },
+    "Reject": {
+      "type": "object",
+      "description": "Refuse the call and say why. The call ends there; no output ports.",
+      "required": ["type", "cause"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "reject" },
+        "cause": {
+          "enum": ["busy", "not_allowed", "unknown_number"],
+          "description": "Why the call is refused, which decides the final response the caller is answered with."
+        }
       }
     },
     "HangUp": {

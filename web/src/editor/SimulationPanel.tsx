@@ -11,6 +11,7 @@ import { toastError } from "../components/Toasts";
 import type { Directory } from "../directory";
 import { blockInfo } from "../flow/catalogue";
 import type { Flow } from "../flow/model";
+import { REJECT_CAUSE_LABELS } from "../flow/model";
 import { duration, offset } from "../format";
 import { blockTitle } from "./summary";
 
@@ -276,6 +277,9 @@ function Outcome({ simulation }: { simulation: Simulation }) {
       break;
     case "caller_hung_up":
       text = `Caller hung up at ${offset(simulation.duration_ms)}`;
+      break;
+    case "rejected":
+      text = `Refused as ${REJECT_CAUSE_LABELS[outcome.cause].toLowerCase()} at ${offset(simulation.duration_ms)}`;
       break;
     case "flow_error":
       text = outcome.message;

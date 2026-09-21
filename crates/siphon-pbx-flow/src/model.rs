@@ -98,6 +98,8 @@ pub enum Block {
     Queue(QueueBlock),
     /// Let the caller leave a message. Ends the flow.
     Voicemail(Voicemail),
+    /// Refuse the call with a reason. Ends the flow.
+    Reject(Reject),
     /// Hang up. Ends the flow.
     HangUp,
 }
@@ -117,12 +119,13 @@ pub enum BlockKind {
     RingGroup,
     Queue,
     Voicemail,
+    Reject,
     HangUp,
 }
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 13] = [
+    pub const ALL: [BlockKind; 14] = [
         Self::Inbound,
         Self::TimeSchedule,
         Self::Override,
@@ -135,6 +138,7 @@ impl BlockKind {
         Self::RingGroup,
         Self::Queue,
         Self::Voicemail,
+        Self::Reject,
         Self::HangUp,
     ];
 
@@ -153,6 +157,7 @@ impl BlockKind {
             Self::RingGroup => "ring_group",
             Self::Queue => "queue",
             Self::Voicemail => "voicemail",
+            Self::Reject => "reject",
             Self::HangUp => "hang_up",
         }
     }
@@ -188,6 +193,7 @@ impl Block {
             Self::RingGroup(_) => BlockKind::RingGroup,
             Self::Queue(_) => BlockKind::Queue,
             Self::Voicemail(_) => BlockKind::Voicemail,
+            Self::Reject(_) => BlockKind::Reject,
             Self::HangUp => BlockKind::HangUp,
         }
     }
@@ -222,7 +228,7 @@ impl Block {
             Self::Queue(block) => std::iter::once(PortId::from(port::FAILOVER))
                 .chain(block.breakout_key.map(|_| PortId::from(port::BREAKOUT)))
                 .collect(),
-            Self::Voicemail(_) | Self::HangUp => Vec::new(),
+            Self::Voicemail(_) | Self::Reject(_) | Self::HangUp => Vec::new(),
         }
     }
 }
@@ -405,6 +411,65 @@ pub struct Voicemail {
     pub mailbox: MailboxId,
 }
 
+/// Refuse the call, telling the caller why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reject {
+    pub cause: RejectCause,
+}
+
+/// Why a call is refused. Each is answered with the final response that says so, chosen so a caller
+/// and a trunk both read the refusal the way it was meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectCause {
+    /// There is no one free to take it.
+    Busy,
+    /// The caller may not reach this destination.
+    NotAllowed,
+    /// Nothing here answers on that number.
+    UnknownNumber,
+}
+
+impl RejectCause {
+    /// Every cause, in the order the editor lists them.
+    pub const ALL: [RejectCause; 3] = [Self::Busy, Self::NotAllowed, Self::UnknownNumber];
+
+    /// The name of the cause, matching its JSON value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::NotAllowed => "not_allowed",
+            Self::UnknownNumber => "unknown_number",
+        }
+    }
+
+    /// The final response the caller is answered with. A 4xx and never a 6xx: a 6xx is global and
+    /// would stop an upstream trunk from trying anywhere else (RFC 3261 §21.6).
+    pub fn status_code(self) -> u16 {
+        match self {
+            Self::Busy => 486,
+            Self::NotAllowed => 403,
+            Self::UnknownNumber => 404,
+        }
+    }
+
+    /// The reason phrase that goes with [`RejectCause::status_code`].
+    pub fn reason_phrase(self) -> &'static str {
+        match self {
+            Self::Busy => "Busy Here",
+            Self::NotAllowed => "Forbidden",
+            Self::UnknownNumber => "Not Found",
+        }
+    }
+}
+
+impl std::fmt::Display for RejectCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// Something outside the flow that a block names, and must keep existing for the flow to work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reference<'a> {
@@ -420,9 +485,11 @@ impl Block {
     /// Everything outside the flow this block names, in the order its settings list them.
     pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
-            Self::Inbound(_) | Self::SetVariable(_) | Self::MatchVariable(_) | Self::HangUp => {
-                Vec::new()
-            }
+            Self::Inbound(_)
+            | Self::SetVariable(_)
+            | Self::MatchVariable(_)
+            | Self::Reject(_)
+            | Self::HangUp => Vec::new(),
             Self::TimeSchedule(block) => vec![Reference::Schedule(&block.schedule)],
             Self::Override(block) => vec![Reference::Toggle(&block.toggle)],
             Self::ExtensionStatus(block) => {

@@ -474,7 +474,8 @@ fn check_block(
                 );
             }
         }
-        Block::HangUp => {}
+        // A refusal names one of a fixed set of causes, so there is nothing left to check.
+        Block::Reject(_) | Block::HangUp => {}
     }
 }
 

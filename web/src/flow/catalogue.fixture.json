@@ -157,6 +157,16 @@
       "type": "voicemail"
     },
     {
+      "description": "Refuse the call and say why.",
+      "family": "end",
+      "name": "Reject",
+      "ports": {
+        "ports": [],
+        "rule": "fixed"
+      },
+      "type": "reject"
+    },
+    {
       "description": "End the call.",
       "family": "end",
       "name": "Hang up",

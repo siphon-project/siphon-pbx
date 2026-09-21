@@ -46,6 +46,9 @@ fn samples() -> Vec<Value> {
         json!({ "type": "queue", "queue": "sales", "breakout_key": null }),
         json!({ "type": "queue", "queue": "sales", "breakout_key": "0" }),
         json!({ "type": "voicemail", "mailbox": "general" }),
+        json!({ "type": "reject", "cause": "not_allowed" }),
+        json!({ "type": "reject", "cause": "busy" }),
+        json!({ "type": "reject", "cause": "unknown_number" }),
         json!({ "type": "hang_up" }),
     ]
 }

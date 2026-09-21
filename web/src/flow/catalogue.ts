@@ -37,6 +37,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "ring_group", name: "Ring group", family: "people", icon: "people", description: "Ring several people, together or in turn." },
   { type: "queue", name: "Queue", family: "people", icon: "queue", description: "Wait in line for the next free agent." },
   { type: "voicemail", name: "Voicemail", family: "message", icon: "voicemail", description: "Let the caller leave a message." },
+  { type: "reject", name: "Reject", family: "end", icon: "reject", description: "Refuse the call and say why." },
   { type: "hang_up", name: "Hang up", family: "end", icon: "hangup", description: "End the call." },
 ];
 
@@ -96,6 +97,8 @@ export function newBlock(
       return { type, queue: first.queue ?? "", breakout_key: null };
     case "voicemail":
       return { type, mailbox: first.mailbox ?? "" };
+    case "reject":
+      return { type, cause: "not_allowed" };
     case "hang_up":
       return { type };
   }

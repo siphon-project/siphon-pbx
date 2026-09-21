@@ -6,7 +6,7 @@ import type { IconName } from "./components/Icon";
 import type { Directory } from "./directory";
 import { nodeSummary } from "./editor/summary";
 import { CATALOGUE, type Family } from "./flow/catalogue";
-import { type Flow, portLabel } from "./flow/model";
+import { type Flow, portLabel, REJECT_CAUSE_LABELS } from "./flow/model";
 import { duration } from "./format";
 
 export type Tone = "ok" | "live" | "idle" | "warn" | "crit";
@@ -26,6 +26,8 @@ export function outcomeView(outcome: Outcome): { label: string; tone: Tone } {
       return { label: "voicemail left", tone: "live" };
     case "hung_up":
       return { label: "hung up", tone: "idle" };
+    case "rejected":
+      return { label: "rejected", tone: "warn" };
     case "caller_hung_up":
       return { label: "caller hung up", tone: "warn" };
     case "flow_error":
@@ -47,6 +49,8 @@ export function outcomeSentence(outcome: Outcome, directory: Directory): string 
     }
     case "hung_up":
       return "The flow hung up.";
+    case "rejected":
+      return `The flow refused the call: ${REJECT_CAUSE_LABELS[outcome.cause].toLowerCase()}.`;
     case "caller_hung_up":
       return "The caller hung up before the flow finished.";
     case "flow_error":

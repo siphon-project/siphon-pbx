@@ -99,6 +99,7 @@ pub enum FlowEnding {
     FlowError,
     Answered,
     VoicemailLeft,
+    Rejected,
 }
 
 impl FlowEnding {
@@ -109,6 +110,7 @@ impl FlowEnding {
             Outcome::FlowError { .. } => Self::FlowError,
             Outcome::Answered { .. } => Self::Answered,
             Outcome::VoicemailLeft { .. } => Self::VoicemailLeft,
+            Outcome::Rejected { .. } => Self::Rejected,
         }
     }
 }

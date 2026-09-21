@@ -26,6 +26,19 @@ export interface IvrOption {
 
 export type RingStrategy = "all" | "sequential";
 
+/** Why a call is refused. Each is answered with the final response that says so. */
+export type RejectCause = "busy" | "not_allowed" | "unknown_number";
+
+/** Every cause, in the order the editor lists them. */
+export const REJECT_CAUSES: RejectCause[] = ["busy", "not_allowed", "unknown_number"];
+
+/** What the editor calls a cause. */
+export const REJECT_CAUSE_LABELS: Record<RejectCause, string> = {
+  busy: "Busy",
+  not_allowed: "Not allowed",
+  unknown_number: "Unknown number",
+};
+
 export type Block =
   | { type: "inbound"; numbers: string[] }
   | { type: "time_schedule"; schedule: string }
@@ -47,6 +60,7 @@ export type Block =
   | { type: "ring_group"; extensions: string[]; strategy: RingStrategy; timeout_secs: number }
   | { type: "queue"; queue: string; breakout_key: string | null }
   | { type: "voicemail"; mailbox: string }
+  | { type: "reject"; cause: RejectCause }
   | { type: "hang_up" };
 
 export type BlockType = Block["type"];
@@ -93,6 +107,7 @@ export function ports(block: Block): string[] {
     case "queue":
       return block.breakout_key ? ["failover", "breakout"] : ["failover"];
     case "voicemail":
+    case "reject":
     case "hang_up":
       return [];
   }

@@ -160,6 +160,12 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
             "Let the caller leave a message.",
             PortRule::Fixed { ports: &[] },
         ),
+        BlockKind::Reject => (
+            "Reject",
+            Family::End,
+            "Refuse the call and say why.",
+            PortRule::Fixed { ports: &[] },
+        ),
         BlockKind::HangUp => (
             "Hang up",
             Family::End,

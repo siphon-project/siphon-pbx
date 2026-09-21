@@ -143,6 +143,12 @@ const paths = {
     </>
   ),
   close: <path d="M4 4l8 8M12 4l-8 8" />,
+  reject: (
+    <>
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M4.1 11.9 11.9 4.1" />
+    </>
+  ),
   trash: (
     <>
       <path d="M2.5 4.5h11M6 4.5V3h4v1.5" />
