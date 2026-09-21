@@ -40,6 +40,9 @@ pub struct FlowSummary {
     pub numbers: Vec<String>,
     /// Whether the draft differs from the newest published version (always true before the first).
     pub draft_changed: bool,
+    /// Which way its calls go, from the draft's entry block. Read in the query rather than by parsing
+    /// the document, so listing flows stays one round trip.
+    pub direction: FlowDirection,
     pub updated_at: jiff::Timestamp,
 }
 
@@ -149,7 +152,11 @@ const SUMMARY: &str = "
     COALESCE((SELECT array_agg(number ORDER BY number) FROM flow_numbers WHERE flow_id = flows.id), '{}'),
     flows.draft IS DISTINCT FROM latest.document,
     flows.updated_at,
-    flows.draft::text";
+    flows.draft::text,
+    CASE WHEN EXISTS (
+        SELECT 1 FROM jsonb_array_elements(flows.draft -> 'nodes') node
+        WHERE node -> 'block' ->> 'type' = 'outbound'
+    ) THEN 'outbound' ELSE 'inbound' END";
 
 const FROM: &str = "
     FROM flows
@@ -167,6 +174,10 @@ fn summary_from_row(row: &tokio_postgres::Row) -> Result<FlowSummary> {
         latest_version: row.get(4),
         numbers: row.get(5),
         draft_changed: row.get(6),
+        direction: match row.get::<_, String>(9).as_str() {
+            "outbound" => FlowDirection::Outbound,
+            _ => FlowDirection::Inbound,
+        },
         updated_at: time::timestamp(row.get::<_, SystemTime>(7))?,
     })
 }

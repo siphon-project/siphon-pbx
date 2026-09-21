@@ -8,6 +8,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- A call placed out through a trunk is anchored at the media relay, so the carrier is offered plain RTP
+  at an address it can route to. Without it the phone's own SDP went out untouched: its crypto lines to
+  a carrier that does not take SRTP, and its private connection address. Ringing a phone is anchored the
+  same way and offered the secure transport it expects, which is why an inbound call could reach a ring
+  group and be refused by every phone before it rang.
+
+- Dialling an extension reaches it whatever address the phone puts in the Request-URI. A softphone
+  configured with the server's address rather than the organisation's SIP domain dialled an extension
+  and got "user not found"; the caller's own organisation now decides what is internal, which is also
+  what stops an internal number ever being sent to a carrier.
+
 - Live-call status describes announcement, keypad-menu, extension-ringing and voicemail support.
   Queue notices identify the remaining PBX implementation gap, and trunk settings explain
   that applying registration changes requires configuration regeneration as well as a SIP restart.
@@ -24,6 +35,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   placed; the registrar's own AoR is now stored and dialled.
 
 ### Added
+
+- siphon-sip reads the carriers a call may go out through from siphon-pbx over HTTP, refreshed every
+  few seconds, so adding or changing a trunk applies without restarting the signalling. A carrier that
+  challenges a call is answered with its own credential, taken from the trunk's outbound registration
+  where it has one, so the secret is defined once. The Flows page marks which flow outbound calls run
+  with a switch, shown only on flows that are for calls going out.
+
+- siphon-sip presents this product in its `Server` and `User-Agent` headers rather than the SIP stack's
+  own name.
 
 - **Outbound calls go out.** A phone dials an external number, the organisation's outbound flow runs,
   and a Dial out block places the leg through a trunk. Choose which flow on the Flows page. The stack

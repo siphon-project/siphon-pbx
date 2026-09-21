@@ -433,6 +433,7 @@ pub fn router(state: AppState) -> Router {
         Router::new()
             .route("/internal/registrations", post(internal::extension))
             .route("/internal/trunk-registrations", post(internal::trunk))
+            .route("/internal/gateways", get(internal::gateways))
             .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
     });
 

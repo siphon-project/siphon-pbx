@@ -110,6 +110,9 @@ impl CallControl for LiveCall {
                         "targets": targets,
                         "strategy": "parallel",
                         "timeout": timeout_secs,
+                        // Anchored at siphon-rtp, so the phone is offered the relay's address and the
+                        // transport a desk phone expects rather than whatever the other leg sent.
+                        "profile": siphon_pbx_core::siphon_sip::PHONE_PROFILE,
                     }),
                 )
                 .await
@@ -147,6 +150,10 @@ impl CallControl for LiveCall {
                         "targets": targets,
                         "strategy": "sequential",
                         "timeout": timeout_secs,
+                        // A carrier takes plain RTP at an address it can route to. Without this the
+                        // phone's own SDP goes out untouched: its crypto lines and its private
+                        // connection address, neither of which the carrier can use.
+                        "profile": siphon_pbx_core::siphon_sip::TRUNK_PROFILE,
                     }),
                 )
                 .await

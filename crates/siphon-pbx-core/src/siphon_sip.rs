@@ -28,6 +28,15 @@ pub const CREDENTIAL_QUERY: &str =
 /// entry the app would fall back to `voice_ai`, whose bridge and DSP flags do not belong on a prompt leg.
 pub const ANCHOR_PROFILE: &str = "ivr_anchor";
 
+/// The profile a leg toward a carrier is dialled with. A trunk takes plain RTP, while a desk phone may
+/// insist on SRTP, so the call is anchored at siphon-rtp and the two are bridged: without it the
+/// phone's own SDP goes to the carrier untouched, crypto lines, private `c=` address and all.
+pub const TRUNK_PROFILE: &str = "trunk";
+
+/// The profile a leg toward one of the organisation's own phones is dialled with. Anchored for the
+/// same reason, and left on SRTP because that is what a phone that asked for it expects back.
+pub const PHONE_PROFILE: &str = "phone";
+
 /// What siphon-pbx sets in siphon-sip's configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Telephony {
@@ -59,6 +68,11 @@ pub struct Telephony {
     pub hep_endpoint: String,
     /// Where siphon-sip serves Prometheus metrics.
     pub metrics_listen: String,
+    /// Where siphon-sip polls for the carriers a call may go out through, served by siphon-pbx's
+    /// internal gateway route. `None` renders no `gateway` block, and no call can be placed out.
+    pub gateway_url: Option<String>,
+    /// What siphon-sip presents on that poll: the shared registration token as a bearer.
+    pub gateway_auth_header: String,
     /// The trunks siphon-sip registers to, one `registrant.entries` entry each. Empty renders no
     /// `registrant` block. Read from the database and their passwords opened, so this is not committed.
     pub registrants: Vec<RegistrantEntry>,
@@ -90,6 +104,15 @@ pub enum RenderError {
     #[error("cannot write siphon-sip's configuration: {0}")]
     Yaml(String),
 }
+
+/// What siphon-sip calls itself in its `Server` and `User-Agent` headers.
+const PRODUCT: &str = "SIPhon PBX";
+
+/// How often siphon-sip re-reads the carriers. Short: a trunk added in the UI should work within a
+/// poll, and the answer is a handful of rows from the same host.
+const GATEWAY_REFRESH_SECS: u64 = 15;
+/// How long siphon-sip waits for that answer.
+const GATEWAY_TIMEOUT_MS: u64 = 2_000;
 
 /// How long siphon-sip keeps a call for siphon-pbx after the control connection drops.
 const REATTACH_GRACE_SECS: u64 = 10;
@@ -140,8 +163,11 @@ struct Document<'a> {
     script: Script<'a>,
     auth: Auth<'a>,
     registrar: Registrar,
+    server: ServerIdentity,
     #[serde(skip_serializing_if = "Option::is_none")]
     registrant: Option<Registrant<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gateway: Option<Gateway<'a>>,
     control: Control<'a>,
     media: Media<'a>,
     tracing: Tracing<'a>,
@@ -226,6 +252,31 @@ struct Registrar {
     backend: &'static str,
 }
 
+/// What this product calls itself on the wire. A carrier and a phone both read it, and it is the PBX
+/// they are talking to, not the SIP stack inside it.
+#[derive(Serialize)]
+struct ServerIdentity {
+    server_header: &'static str,
+    user_agent_header: &'static str,
+}
+
+/// Where siphon-sip reads the carriers a call may be placed out through. An http source rather than
+/// this file, so adding or changing a trunk applies on the next poll instead of needing a restart.
+#[derive(Serialize)]
+struct Gateway<'a> {
+    backend: &'static str,
+    http: GatewaySource<'a>,
+}
+
+#[derive(Serialize)]
+struct GatewaySource<'a> {
+    url: String,
+    refresh_secs: u64,
+    timeout_ms: u64,
+    /// The same shared token the registration ingest takes, so one secret serves both directions.
+    auth_header: &'a str,
+}
+
 #[derive(Serialize)]
 struct Control<'a> {
     listen: &'a str,
@@ -284,6 +335,10 @@ struct NgFlags {
     ice: &'static str,
     dtls: &'static str,
     replace: Vec<&'static str>,
+    /// The transport the rewritten SDP offers. `None` leaves whatever the other side asked for, which
+    /// is what a single anchored leg wants; a bridged pair names it, so each side gets what it takes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transport_protocol: Option<&'static str>,
 }
 
 /// The plain single-leg anchor: strip ICE and DTLS (a SIP desk phone offers neither) and let siphon-rtp
@@ -293,6 +348,22 @@ fn anchor_profile() -> MediaProfile {
         ice: "remove",
         dtls: "off",
         replace: vec!["origin"],
+        transport_protocol: None,
+    };
+    MediaProfile {
+        offer: flags(),
+        answer: flags(),
+    }
+}
+
+/// A leg dialled toward `transport`, anchored at siphon-rtp so the relay owns the addresses and the
+/// crypto rather than passing the other leg's SDP through. See [`TRUNK_PROFILE`], [`PHONE_PROFILE`].
+fn bridged_profile(transport: &'static str) -> MediaProfile {
+    let flags = || NgFlags {
+        ice: "remove",
+        dtls: "off",
+        replace: vec!["origin", "session-connection"],
+        transport_protocol: Some(transport),
     };
     MediaProfile {
         offer: flags(),
@@ -398,7 +469,20 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             },
         },
         registrar: Registrar { backend: "memory" },
+        server: ServerIdentity {
+            server_header: PRODUCT,
+            user_agent_header: PRODUCT,
+        },
         registrant,
+        gateway: telephony.gateway_url.as_ref().map(|url| Gateway {
+            backend: "http",
+            http: GatewaySource {
+                url: url.clone(),
+                refresh_secs: GATEWAY_REFRESH_SECS,
+                timeout_ms: GATEWAY_TIMEOUT_MS,
+                auth_header: &telephony.gateway_auth_header,
+            },
+        }),
         control: Control {
             listen: &telephony.control_listen,
             apps: vec![ControlApp {
@@ -423,7 +507,11 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 control_secret: &telephony.engine_secret,
                 timeout_ms: ENGINE_TIMEOUT_MS,
             },
-            profiles: BTreeMap::from([(ANCHOR_PROFILE, anchor_profile())]),
+            profiles: BTreeMap::from([
+                (ANCHOR_PROFILE, anchor_profile()),
+                (TRUNK_PROFILE, bridged_profile("RTP/AVP")),
+                (PHONE_PROFILE, bridged_profile("RTP/SAVP")),
+            ]),
         },
         tracing: Tracing {
             hep: Hep {
@@ -471,6 +559,8 @@ mod tests {
             engine_secret: "a1b2c3d4e5f6".to_owned(),
             hep_endpoint: "127.0.0.1:9060".to_owned(),
             metrics_listen: "0.0.0.0:8888".to_owned(),
+            gateway_url: Some("http://127.0.0.1:8080/internal/gateways".to_owned()),
+            gateway_auth_header: "Bearer test-token".to_owned(),
             registrants: Vec::new(),
         }
     }
@@ -631,16 +721,78 @@ mod tests {
                 "control",
                 "domain",
                 "extensions",
+                "gateway",
                 "listen",
                 "media",
                 "metrics",
                 "registrar",
                 "script",
                 "security",
+                "server",
                 "tls",
                 "tracing"
             ]
         );
+    }
+
+    #[test]
+    fn the_carriers_are_read_from_siphon_pbx_rather_than_this_file() {
+        let config = rendered();
+        let gateway = &config["gateway"];
+        assert_eq!(text(&gateway["backend"]), "http");
+        assert_eq!(
+            text(&gateway["http"]["url"]),
+            "http://127.0.0.1:8080/internal/gateways"
+        );
+        assert_eq!(text(&gateway["http"]["auth_header"]), "Bearer test-token");
+        // Short enough that a trunk added in the UI works without anyone restarting anything.
+        assert!(
+            gateway["http"]["refresh_secs"]
+                .as_u64()
+                .is_some_and(|seconds| seconds <= 30),
+            "the carriers are re-read often enough to matter"
+        );
+    }
+
+    #[test]
+    fn a_carrier_leg_is_offered_plain_rtp_and_a_phone_leg_the_secure_one() {
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for direction in ["offer", "answer"] {
+            assert_eq!(
+                text(&profiles[TRUNK_PROFILE][direction]["transport_protocol"]),
+                "RTP/AVP",
+                "a carrier takes plain RTP ({direction})"
+            );
+            assert_eq!(
+                text(&profiles[PHONE_PROFILE][direction]["transport_protocol"]),
+                "RTP/SAVP",
+                "a phone that asked for SRTP gets it back ({direction})"
+            );
+            // Both replace the connection address, so a phone's private one never leaves the building.
+            let replaced: Vec<&str> = profiles[TRUNK_PROFILE][direction]["replace"]
+                .as_sequence()
+                .unwrap_or_else(|| panic!("replace is not a sequence"))
+                .iter()
+                .map(text)
+                .collect();
+            assert!(
+                replaced.contains(&"session-connection"),
+                "the relay owns the connection address ({direction})"
+            );
+        }
+        // The single anchored leg names no transport: it keeps whatever the one side asked for.
+        assert!(
+            profiles[ANCHOR_PROFILE]["offer"]["transport_protocol"].is_null(),
+            "the prompt anchor does not force a transport"
+        );
+    }
+
+    #[test]
+    fn the_product_names_itself_on_the_wire() {
+        let config = rendered();
+        assert_eq!(text(&config["server"]["server_header"]), "SIPhon PBX");
+        assert_eq!(text(&config["server"]["user_agent_header"]), "SIPhon PBX");
     }
 
     #[test]

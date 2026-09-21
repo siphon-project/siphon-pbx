@@ -37,6 +37,11 @@ const SCRIPT_PATH: &str = "/etc/siphon/scripts/pbx_register.py";
 const CREDENTIALS_ROLE: &str = "siphon_sip";
 /// Where siphon-sip reaches Postgres: the compose service, on the shared default network.
 const CREDENTIALS_DATABASE: &str = "postgres:5432/siphon_pbx";
+/// Where siphon-sip reaches siphon-pbx: the two share a network namespace in the telephony stack.
+const INTERNAL_URL: &str = "http://127.0.0.1:8080";
+/// The route siphon-sip polls for the carriers a call may go out through.
+const GATEWAY_PATH: &str = "/internal/gateways";
+
 /// The file siphon-sip is started with, inside the configuration directory.
 pub const CONFIG_FILE: &str = "siphon.yaml";
 
@@ -57,6 +62,8 @@ pub fn init(
     advertised_address: &str,
     registrants: Vec<RegistrantEntry>,
 ) -> Result<Written, String> {
+    // Best effort: an installation without the token simply serves no carriers.
+    let gateway_token = secret(secrets, "registration_token").ok();
     let advertised_address = advertised_address.trim();
     if advertised_address.is_empty()
         || advertised_address
@@ -88,6 +95,15 @@ pub fn init(
         engine_secret: secret(secrets, "media_engine_secret")?,
         hep_endpoint: HEP_ENDPOINT.to_owned(),
         metrics_listen: METRICS_LISTEN.to_owned(),
+        // siphon-sip reads the carriers from siphon-pbx over loopback, with the same shared token the
+        // REGISTER script pushes registration state with. Without the token there is no way to serve
+        // them safely, so no gateway block is rendered and no call can be placed out.
+        gateway_url: gateway_token
+            .is_some()
+            .then(|| format!("{INTERNAL_URL}{GATEWAY_PATH}")),
+        gateway_auth_header: gateway_token
+            .map(|token| format!("Bearer {token}"))
+            .unwrap_or_default(),
         registrants,
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
@@ -217,6 +233,10 @@ mod tests {
             engine_secret: "a1b2c3d4e5f6".to_owned(),
             hep_endpoint: "127.0.0.1:9060".to_owned(),
             metrics_listen: "0.0.0.0:8888".to_owned(),
+            // This scratch writes no registration token, so no carriers are served and no gateway
+            // block is rendered.
+            gateway_url: None,
+            gateway_auth_header: String::new(),
             registrants: Vec::new(),
         })
         .expect("render");

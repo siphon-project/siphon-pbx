@@ -1,7 +1,7 @@
 import { type FormEvent, useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { FlowDirection, FlowSummary } from "../api/types";
-import { Field } from "../components/Fields";
+import { Field, Switch } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
@@ -60,7 +60,7 @@ export function Flows() {
                 <tr>
                   <th>Flow</th>
                   <th>Numbers</th>
-                  <th style={{ width: 130 }}>Outbound</th>
+                  <th style={{ width: 120 }}>Calls out</th>
                   <th style={{ width: 150 }}>Live</th>
                   <th style={{ width: 150 }}>Draft</th>
                   <th style={{ width: 130 }}>Edited</th>
@@ -69,17 +69,20 @@ export function Flows() {
               <tbody>
                 {flows.map((flow) => (
                   <tr key={flow.id} className="clickable" onClick={() => navigate(`/flows/${flow.id}`)}>
-                    <td style={{ fontWeight: 500 }}>{flow.name}</td>
+                    <td style={{ fontWeight: 500 }}>
+                      {flow.name}
+                      {flow.direction === "outbound" ? <span className="pill idle" style={{ marginLeft: 8 }}>going out</span> : null}
+                    </td>
                     <td className="mono muted">{flow.numbers.length ? flow.numbers.join(", ") : <span className="faint">none live</span>}</td>
                     <td onClick={(event) => event.stopPropagation()}>
-                      {outbound === flow.id ? (
-                        <button className="btn small" type="button" onClick={() => void chooseOutbound(null)} title="Stop running outbound calls through this flow">
-                          <span className="pill ok">calls out</span>
-                        </button>
+                      {flow.direction === "outbound" ? (
+                        <Switch
+                          on={outbound === flow.id}
+                          onChange={(on) => void chooseOutbound(on ? flow.id : null)}
+                          label="Calls go out through this flow"
+                        />
                       ) : (
-                        <button className="btn small ghost" type="button" onClick={() => void chooseOutbound(flow.id)}>
-                          use for outbound
-                        </button>
+                        <span className="faint">—</span>
                       )}
                     </td>
                     <td>

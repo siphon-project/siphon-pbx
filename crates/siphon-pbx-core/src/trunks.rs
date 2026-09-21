@@ -782,6 +782,85 @@ fn opened(row: &Row, key: &MasterKey) -> Result<RegisteringTrunk> {
     })
 }
 
+/// A trunk a call can be placed out through, as siphon-sip's gateway source needs it. The password is
+/// opened here because siphon-sip answers the carrier's digest challenge with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundTrunk {
+    pub id: TrunkId,
+    pub tenant: TenantId,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub transport: Transport,
+    /// `None` for a trunk that authenticates by source address, which answers no challenge.
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// The address-of-record of this trunk's outbound registration, when it registers. A destination
+    /// linked to one answers a challenge with that registration's credential, so the secret is
+    /// defined once.
+    pub registers: Option<String>,
+}
+
+/// Every organisation's trunks that can place a call out, with their passwords opened under the master
+/// key. Served to siphon-sip's gateway source, so a trunk change applies without a restart. Never
+/// exposed to a tenant.
+pub async fn outbound(database: &Database, key: &MasterKey) -> Result<Vec<OutboundTrunk>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT id::text, tenant_id::text, name, host, port, transport, username, password,
+                    registers
+             FROM trunks
+             WHERE direction IN ('outbound', 'both')
+             ORDER BY tenant_id, name",
+            &[],
+        )
+        .await?;
+    rows.iter().map(|row| opened_outbound(row, key)).collect()
+}
+
+fn opened_outbound(row: &Row, key: &MasterKey) -> Result<OutboundTrunk> {
+    let corrupt = |reason: String| Error::Corrupt {
+        what: "trunk",
+        reason,
+    };
+    let id = TrunkId::new(row.get::<_, String>(0));
+    let username: Option<String> = row.get(6);
+    let sealed: Option<Vec<u8>> = row.get(7);
+    let password = match sealed {
+        Some(sealed) => {
+            let opened = seal::open(
+                key,
+                &Context::new(SEALED_TABLE, SEALED_COLUMN, id.as_str()),
+                &sealed,
+            )
+            .map_err(|error| corrupt(format!("its password will not open: {error}")))?;
+            Some(
+                String::from_utf8(opened)
+                    .map_err(|_| corrupt("its password is not text".to_owned()))?,
+            )
+        }
+        None => None,
+    };
+    let host: String = row.get(3);
+    let username_for_aor = username.clone();
+    Ok(OutboundTrunk {
+        tenant: TenantId::new(row.get::<_, String>(1)),
+        name: row.get(2),
+        port: u16::try_from(row.get::<_, i32>(4))
+            .map_err(|_| corrupt("the port is out of range".to_owned()))?,
+        transport: Transport::from_stored(row.get(5))?,
+        registers: row
+            .get::<_, bool>(8)
+            .then(|| username_for_aor.map(|user| format!("sip:{user}@{host}")))
+            .flatten(),
+        username,
+        password,
+        host,
+        id,
+    })
+}
+
 /// Create a trunk. A digest trunk needs a password and the master key to seal it under.
 pub async fn create(
     database: &Database,

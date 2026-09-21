@@ -13,11 +13,12 @@ use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::extensions::{self, Extension};
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
-use siphon_pbx_core::organisation::Organisation;
+use siphon_pbx_core::organisation::{self, Organisation};
+use siphon_pbx_core::registrations::{self, Binding};
 use siphon_pbx_core::testing::TestDatabase;
-use siphon_pbx_core::{TenantId, tenants};
+use siphon_pbx_core::{TenantId, flows, tenants};
 use siphon_pbx_flow::ids::ExtensionId;
-use siphon_pbx_flow::model::Block;
+use siphon_pbx_flow::model::{Block, FlowDirection};
 use siphon_pbx_flow::schedule::ZoneName;
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -142,6 +143,89 @@ async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
             .expect("resolve"),
         Resolution::Unknown
     ));
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = DatabaseResolver::new(database.clone());
+    extensions::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &Extension {
+            number: ExtensionId::from("203"),
+            name: "Alex Morgan".to_owned(),
+        },
+    )
+    .await
+    .expect("extension");
+
+    // 203's softphone is configured with the server's address rather than the organisation's SIP
+    // domain, so what it dials is `sip:202@198.51.100.7` and the Request-URI host names no
+    // organisation. It is still 203 calling 202.
+    let source = "sip:198.51.100.7:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &tenant,
+        "203",
+        "sip:203@office.test:5061",
+        &[Binding {
+            contact: "sip:203@198.51.100.7:47811;transport=tls".to_owned(),
+            source: Some(source.to_owned()),
+            expires_secs: 120,
+        }],
+    )
+    .await
+    .expect("record");
+
+    let resolution = resolver
+        .resolve("202", Some("198.51.100.7"), Some(source), now())
+        .await
+        .expect("resolve");
+    let Resolution::Live {
+        tenant: resolved,
+        flow_id,
+        flow,
+        ..
+    } = resolution
+    else {
+        panic!("expected the internal ring, got {resolution:?}");
+    };
+    assert_eq!(resolved, tenant);
+    assert_eq!(flow_id, None, "an internal call needs no stored flow");
+    assert_eq!(flow.name, "Extension 202");
+
+    // And it must not become a call out through a trunk, whatever the organisation's outbound flow
+    // says: an internal number is internal, and sending it to a carrier would be billed.
+    let outbound = flows::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        "Going out",
+        FlowDirection::Outbound,
+    )
+    .await
+    .expect("flow");
+    organisation::set_outbound_flow(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        Some(&outbound.summary.id),
+    )
+    .await
+    .expect("choose");
+    let resolution = resolver
+        .resolve("202", Some("198.51.100.7"), Some(source), now())
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(&resolution, Resolution::Live { flow_id: None, .. }),
+        "an extension is rung, never dialled out: {resolution:?}"
+    );
 
     test.finish().await.expect("cleanup");
 }

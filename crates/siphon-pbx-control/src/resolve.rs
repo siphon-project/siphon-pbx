@@ -120,8 +120,29 @@ impl FlowResolver for DatabaseResolver {
                     directory: Arc::new(directory),
                 });
             }
-            // No stored flow claims the number. If it is an extension of the organisation the call was
-            // placed to, ring it directly — an internal call needs no flow.
+            // No stored flow claims the number. Who is calling decides the rest, and the one thing
+            // that says so is the connection the INVITE arrived on: the caller's own organisation is
+            // what an internal number is looked up in, and what pays for a call that goes out. A
+            // phone that dials `sip:202@<the server's address>` instead of the organisation's SIP
+            // domain is still calling 202, and a Request-URI host is the sender's to write anyway.
+            let caller = match source {
+                Some(source) => registrations::extension_by_source(&self.database, source).await?,
+                None => None,
+            };
+            if let Some((tenant, _)) = &caller
+                && extensions::exists(&self.database, tenant, number).await?
+            {
+                let directory = directory::load(&self.database, tenant, now).await?;
+                return Ok(Resolution::Live {
+                    tenant: tenant.clone(),
+                    flow_id: None,
+                    version: 0,
+                    flow: Arc::new(auto_ring_flow(number)),
+                    directory: Arc::new(directory),
+                });
+            }
+            // A call from somewhere that is not one of our phones can still reach an extension of the
+            // organisation it was addressed to, which is how a trunk delivers one.
             if let Some(domain) = domain.and_then(|host| Hostname::parse(host).ok())
                 && let Some(tenant) = tenants::with_sip_domain(&self.database, &domain).await?
                 && extensions::exists(&self.database, &tenant, number).await?
@@ -135,17 +156,10 @@ impl FlowResolver for DatabaseResolver {
                     directory: Arc::new(directory),
                 });
             }
-            // Nothing here answers on that number. It may still be a call one of our own phones is
-            // placing to the outside, which is a call we pay for, so it is placed only for a caller
-            // we can tie to a live registration: the connection the INVITE arrived on must be the one
-            // a phone registered under. A spoofed From or R-URI gets nowhere, because neither is what
-            // is matched.
-            let Some(source) = source else {
-                return Ok(Resolution::Unknown);
-            };
-            let Some((tenant, extension)) =
-                registrations::extension_by_source(&self.database, source).await?
-            else {
+            // Nothing here answers on that number, so it is a call going out, which we pay for. It is
+            // placed only for a caller tied to a live registration; an unidentified caller reaches
+            // nothing, whatever it wrote in its From or Request-URI.
+            let Some((tenant, extension)) = caller else {
                 return Ok(Resolution::Unknown);
             };
             let Some(flow_id) = organisation::outbound_flow(&self.database, &tenant).await? else {

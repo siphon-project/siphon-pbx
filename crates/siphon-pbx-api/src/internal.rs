@@ -13,8 +13,8 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
-use siphon_pbx_core::{password, registrations, tenants};
+use serde::{Deserialize, Serialize};
+use siphon_pbx_core::{password, registrations, tenants, trunks};
 
 use crate::AppState;
 
@@ -172,4 +172,78 @@ fn unauthorized() -> Response {
         )],
     )
         .into_response()
+}
+
+/// One carrier siphon-sip may place a call out through, in the shape its gateway source reads
+/// (`docs/reference/gateway-api.md`). A destination linked to an outbound registration answers the
+/// carrier's `401`/`407` with that registration's credential, so a trunk's secret is defined once.
+#[derive(Debug, Serialize)]
+struct GatewayRow {
+    group: String,
+    uri: String,
+    transport: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registers: Option<String>,
+    enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct GatewayList {
+    version: &'static str,
+    gateways: Vec<GatewayRow>,
+}
+
+/// The carriers siphon-sip may place a call out through, polled by its gateway source. The complete
+/// desired state, not a delta: a trunk removed here is a destination siphon-sip drops.
+///
+/// Each trunk is its own group, named by its id, because a flow's Dial out block names the trunks it
+/// wants in the order it wants them; grouping several under one name would take that choice away.
+pub async fn gateways(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorised(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(key) = state.master_key.as_deref() else {
+        // Without the master key no password opens, and a destination with no credential would
+        // answer no challenge. Saying so beats serving carriers that cannot authenticate.
+        tracing::error!("no master key is configured, so no carrier can be served to siphon-sip");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let trunks = match trunks::outbound(&state.database, key).await {
+        Ok(trunks) => trunks,
+        Err(error) => {
+            tracing::error!(%error, "the carriers could not be read for siphon-sip");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    let gateways = trunks
+        .into_iter()
+        .map(|trunk| GatewayRow {
+            group: trunk.id.to_string(),
+            uri: format!("sip:{}:{}", trunk.host, trunk.port),
+            transport: trunk.transport.as_str().to_owned(),
+            // A destination that registers takes its credential from that registration; one that does
+            // not carries its own. Both forms answer a challenge.
+            username: trunk
+                .registers
+                .is_none()
+                .then_some(trunk.username)
+                .flatten(),
+            password: trunk
+                .registers
+                .is_none()
+                .then_some(trunk.password)
+                .flatten(),
+            registers: trunk.registers,
+            enabled: true,
+        })
+        .collect();
+    axum::Json(GatewayList {
+        version: "1",
+        gateways,
+    })
+    .into_response()
 }

@@ -509,6 +509,8 @@ export interface FlowSummary {
   numbers: string[];
   draft_changed: boolean;
   updated_at: string;
+  /** Which way its calls go, from its entry block. */
+  direction: FlowDirection;
 }
 
 export interface FlowRecord extends FlowSummary {
