@@ -15,9 +15,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 - A call placed out through a trunk is anchored at the media relay, so the carrier is offered plain RTP
   at an address it can route to. Without it the phone's own SDP went out untouched: its crypto lines to
-  a carrier that does not take SRTP, and its private connection address. Ringing a phone is anchored the
-  same way and offered the secure transport it expects, which is why an inbound call could reach a ring
-  group and be refused by every phone before it rang.
+  a carrier that does not take SRTP, and its private connection address.
+
+- Ringing a phone puts the relay in the middle only where that is the one thing that can carry the
+  call. A phone answers SRTP from an address on its own LAN, so a carrier on the other leg needs the
+  relay; two of the organisation's own phones do not, and must not have it, because the relay refuses
+  to sit between two SDES-SRTP parties and refuses at the moment the callee picks up — the call rang,
+  connected and died as a 500. A ring group is not anchored either: the relay takes one target per
+  call, and an anchored group call was refused before a single phone rang.
 
 - Dialling an extension reaches it whatever address the phone puts in the Request-URI. A softphone
   configured with the server's address rather than the organisation's SIP domain dialled an extension

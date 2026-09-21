@@ -38,6 +38,11 @@ pub enum Resolution {
         version: i32,
         flow: Arc<Flow>,
         directory: Arc<StaticDirectory>,
+        /// Whether the call arrived on the connection of one of the organisation's own registered
+        /// phones. It decides who pays for a call going out, and how a leg this flow rings is
+        /// carried: two phones talk to each other directly, anything else goes through the relay
+        /// (see [`crate::control::RingMedia`]).
+        from_registered_phone: bool,
     },
     /// No flow claims the number and it is not an extension to ring.
     Unknown,
@@ -110,6 +115,17 @@ impl FlowResolver for DatabaseResolver {
         now: Timestamp,
     ) -> ResolveFuture<'a> {
         Box::pin(async move {
+            // Who is calling is settled first, because every branch below wants it: it decides which
+            // organisation an internal number is looked up in, who pays for a call that goes out, and
+            // whether a leg the flow rings is anchored at the relay or left to the two phones. The one
+            // thing that says so is the connection the INVITE arrived on. A phone that dials
+            // `sip:202@<the server's address>` instead of the organisation's SIP domain is still
+            // calling 202, and a Request-URI host is the sender's to write anyway.
+            let caller = match source {
+                Some(source) => registrations::extension_by_source(&self.database, source).await?,
+                None => None,
+            };
+            let from_registered_phone = caller.is_some();
             if let Some(live) = flows::live_for_number(&self.database, number).await? {
                 let directory = directory::load(&self.database, &live.tenant, now).await?;
                 return Ok(Resolution::Live {
@@ -118,17 +134,10 @@ impl FlowResolver for DatabaseResolver {
                     version: live.version,
                     flow: Arc::new(live.document),
                     directory: Arc::new(directory),
+                    from_registered_phone,
                 });
             }
-            // No stored flow claims the number. Who is calling decides the rest, and the one thing
-            // that says so is the connection the INVITE arrived on: the caller's own organisation is
-            // what an internal number is looked up in, and what pays for a call that goes out. A
-            // phone that dials `sip:202@<the server's address>` instead of the organisation's SIP
-            // domain is still calling 202, and a Request-URI host is the sender's to write anyway.
-            let caller = match source {
-                Some(source) => registrations::extension_by_source(&self.database, source).await?,
-                None => None,
-            };
+            // No stored flow claims the number.
             if let Some((tenant, _)) = &caller
                 && extensions::exists(&self.database, tenant, number).await?
             {
@@ -139,6 +148,7 @@ impl FlowResolver for DatabaseResolver {
                     version: 0,
                     flow: Arc::new(auto_ring_flow(number)),
                     directory: Arc::new(directory),
+                    from_registered_phone,
                 });
             }
             // A call from somewhere that is not one of our phones can still reach an extension of the
@@ -154,6 +164,7 @@ impl FlowResolver for DatabaseResolver {
                     version: 0,
                     flow: Arc::new(auto_ring_flow(number)),
                     directory: Arc::new(directory),
+                    from_registered_phone,
                 });
             }
             // Nothing here answers on that number, so it is a call going out, which we pay for. It is
@@ -185,6 +196,7 @@ impl FlowResolver for DatabaseResolver {
                 version: live.version,
                 flow: Arc::new(live.document),
                 directory: Arc::new(directory),
+                from_registered_phone,
             })
         })
     }

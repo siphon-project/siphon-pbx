@@ -190,6 +190,7 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
         tenant: resolved,
         flow_id,
         flow,
+        from_registered_phone,
         ..
     } = resolution
     else {
@@ -198,6 +199,31 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     assert_eq!(resolved, tenant);
     assert_eq!(flow_id, None, "an internal call needs no stored flow");
     assert_eq!(flow.name, "Extension 202");
+    // The caller was matched to its registration, which is what keeps the two phones' media off the
+    // relay: it refuses to sit between two SDES-SRTP parties.
+    assert!(from_registered_phone);
+
+    // The same extension reached from a connection nobody registered — a trunk delivering a call to
+    // the organisation's own SIP domain — is not one of our phones, so its ring is anchored.
+    let resolution = resolver
+        .resolve(
+            "202",
+            Some("office.test"),
+            Some("sip:203.0.113.9:5060;transport=udp"),
+            now(),
+        )
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(
+            &resolution,
+            Resolution::Live {
+                from_registered_phone: false,
+                ..
+            }
+        ),
+        "an unregistered source is not one of our phones: {resolution:?}"
+    );
 
     // And it must not become a call out through a trunk, whatever the organisation's outbound flow
     // says: an internal number is internal, and sending it to a carrier would be billed.

@@ -8,7 +8,7 @@ use siphon_pbx_core::siphon_sip::ANCHOR_PROFILE;
 use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
-use crate::control::{CallControl, OutboundLeg, RecordingFuture, VerbError, VerbFuture};
+use crate::control::{CallControl, OutboundLeg, RecordingFuture, RingMedia, VerbError, VerbFuture};
 
 /// A handed-over call on the control plane.
 pub struct LiveCall {
@@ -94,7 +94,7 @@ impl CallControl for LiveCall {
         })
     }
 
-    fn dial(&self, aors: Vec<String>, timeout_ms: u64) -> VerbFuture<'_> {
+    fn dial(&self, aors: Vec<String>, timeout_ms: u64, media: RingMedia) -> VerbFuture<'_> {
         Box::pin(async move {
             let targets: Vec<serde_json::Value> = aors
                 .iter()
@@ -103,18 +103,21 @@ impl CallControl for LiveCall {
             // siphon-sip's dial timeout is whole seconds, at least one; round up so a sub-second ring
             // is not truncated to zero.
             let timeout_secs = timeout_ms.div_ceil(1000).max(1);
+            let mut arguments = serde_json::json!({
+                "targets": targets,
+                "strategy": "parallel",
+                "timeout": timeout_secs,
+            });
+            if media == RingMedia::Anchored {
+                // Anchored at siphon-rtp, so the phone is offered the relay's address and the
+                // transport a desk phone expects rather than whatever the other leg sent. Named only
+                // for a leg that needs it: a profile on a phone-to-phone call asks the relay for a
+                // transcrypt it refuses, and the call dies as the callee answers.
+                arguments["profile"] =
+                    serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_PROFILE);
+            }
             self.call
-                .command(
-                    "dial",
-                    serde_json::json!({
-                        "targets": targets,
-                        "strategy": "parallel",
-                        "timeout": timeout_secs,
-                        // Anchored at siphon-rtp, so the phone is offered the relay's address and the
-                        // transport a desk phone expects rather than whatever the other leg sent.
-                        "profile": siphon_pbx_core::siphon_sip::PHONE_PROFILE,
-                    }),
-                )
+                .command("dial", arguments)
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
