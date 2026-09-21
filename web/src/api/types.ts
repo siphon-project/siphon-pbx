@@ -13,6 +13,26 @@ export interface Organisation {
   time_zone: string;
 }
 
+/** How an organisation's people dial: the country they are in, the prefixes that take a call out of it,
+ *  and the numbers that mean something special. Mirrors `siphon_pbx_flow::numbers::NumberPlan`. */
+export interface NumberPlan {
+  /** The organisation's own country calling code, without a `+`. */
+  country_code: string;
+  /** What is dialled before a number in the same country, empty in a country that has none. */
+  national_prefix: string;
+  /** What is dialled before a number in another country. */
+  international_prefix: string;
+  /** Numbers that reach the emergency services, exactly as they are dialled. */
+  emergency_numbers: string[];
+  /** Prefixes of the national number that charge the caller a premium. */
+  premium_prefixes: string[];
+}
+
+/** The organisation's dialling plan, null until an administrator has set one. */
+export interface DiallingPlanState {
+  plan: NumberPlan | null;
+}
+
 export interface User {
   user_id: string;
   name: string;

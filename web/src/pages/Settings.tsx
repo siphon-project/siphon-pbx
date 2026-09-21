@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { Me, Organisation, OrganisationSystem } from "../api/types";
 import { ChangePassword } from "../components/ChangePassword";
+import { DiallingPlan } from "../components/DiallingPlan";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Topbar } from "../components/Page";
@@ -68,6 +69,8 @@ export function Settings({ me }: { me: Me }) {
                 </button>
               </div>
             </div>
+
+            <DiallingPlan />
 
             <div className="card panel stack">
               <div className="panel-head">

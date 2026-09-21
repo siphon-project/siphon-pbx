@@ -9,6 +9,7 @@ import type {
   CallView,
   CreationOptionsJSON,
   CredentialState,
+  DiallingPlanState,
   Enrolment,
   Extension,
   ExtensionRegistration,
@@ -25,6 +26,7 @@ import type {
   MakeLiveOutcome,
   Me,
   NewApiToken,
+  NumberPlan,
   OperatorMe,
   Organisation,
   OrganisationRecord,
@@ -211,6 +213,9 @@ export const api = {
   organisation: {
     get: () => get<Organisation>("/organisation"),
     update: (organisation: Organisation) => put<Organisation>("/organisation", organisation),
+    diallingPlan: () => get<DiallingPlanState>("/organisation/dialling-plan"),
+    setDiallingPlan: (plan: NumberPlan | null) =>
+      put<DiallingPlanState>("/organisation/dialling-plan", { plan }),
   },
   system: () => get<OrganisationSystem>("/system"),
 

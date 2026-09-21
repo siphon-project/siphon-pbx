@@ -193,6 +193,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0020_voicemail_messages.sql"),
     },
+    // Expanding: it only adds a nullable column holding the organisation's dialling conventions, which
+    // a release that knows nothing of it never reads or writes.
+    Migration {
+        version: 21,
+        name: "dialling plan",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0021_dialling_plan.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -6615,3 +6615,77 @@ async fn a_provisioning_link_sets_a_phone_up_once_and_is_worth_nothing_afterward
 
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn an_organisation_sets_its_dialling_plan_and_keeps_it_to_itself() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    // Nothing is assumed about where an organisation is.
+    let before = office.get("/api/v1/organisation/dialling-plan").await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert_eq!(before.body["plan"], Value::Null);
+
+    let plan = json!({
+        "country_code": "99",
+        "national_prefix": "0",
+        "international_prefix": "00",
+        "emergency_numbers": ["112"],
+        "premium_prefixes": ["90"],
+    });
+    let saved = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/dialling-plan",
+            json!({ "plan": plan }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["plan"]["country_code"], "99");
+    assert_eq!(
+        office.get("/api/v1/organisation/dialling-plan").await.body["plan"]["international_prefix"],
+        "00"
+    );
+
+    // A plan nothing could be dialled under is refused, and the stored one stays.
+    let refused = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/dialling-plan",
+            json!({ "plan": { "country_code": "abc", "national_prefix": "0",
+                              "international_prefix": "00" } }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert_eq!(
+        office.get("/api/v1/organisation/dialling-plan").await.body["plan"]["country_code"],
+        "99"
+    );
+
+    // The other organisation has its own, and never sees this one's.
+    assert_eq!(
+        other.get("/api/v1/organisation/dialling-plan").await.body["plan"],
+        Value::Null
+    );
+
+    // Signed out, it is nobody's business.
+    assert_eq!(
+        office.delete("/api/v1/session").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .get("/api/v1/organisation/dialling-plan")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    test.finish().await.expect("cleanup");
+}

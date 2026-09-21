@@ -16,6 +16,7 @@ use siphon_pbx_core::second_factor::SignedIn;
 use siphon_pbx_core::sessions::{self, SESSION_LIFETIME, SessionUser};
 use siphon_pbx_core::setup::TenantSetup;
 use siphon_pbx_core::{TenantId, operators};
+use siphon_pbx_flow::numbers::NumberPlan;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -240,6 +241,39 @@ pub async fn update_organisation(
     Ok(Json(
         organisation::update(&state.database, Actor::User(&user), &user.tenant_id, &body).await?,
     ))
+}
+
+/// How the organisation's people dial. `plan` is null until an administrator has said.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiallingPlanState {
+    #[serde(default)]
+    pub plan: Option<NumberPlan>,
+}
+
+/// The organisation's dialling conventions.
+pub async fn dialling_plan(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<DiallingPlanState>> {
+    let plan = organisation::dialling_plan(&state.database, &user.tenant_id).await?;
+    Ok(Json(DiallingPlanState { plan }))
+}
+
+/// Set the organisation's dialling conventions, or clear them with a null plan.
+pub async fn update_dialling_plan(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiJson(body): ApiJson<DiallingPlanState>,
+) -> ApiResult<Json<DiallingPlanState>> {
+    let plan = organisation::set_dialling_plan(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        body.plan.as_ref(),
+    )
+    .await?;
+    Ok(Json(DiallingPlanState { plan }))
 }
 
 #[derive(Serialize)]

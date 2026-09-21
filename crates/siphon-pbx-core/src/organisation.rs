@@ -1,11 +1,12 @@
 //! The organisation (tenant) itself: its name and its time zone.
 
 use serde::{Deserialize, Serialize};
+use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::schedule::ZoneName;
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, parse_stored, to_stored};
 use crate::{TenantId, clean_name};
 
 /// An organisation's own settings.
@@ -47,6 +48,62 @@ pub async fn get(database: &Database, tenant: &TenantId) -> Result<Organisation>
         name: row.get(0),
         time_zone: zone(row.get(1))?,
     })
+}
+
+/// How the organisation's people dial, or `None` until an administrator has said.
+///
+/// Kept apart from [`Organisation`], which is also built for an invite page and for the operator's
+/// list, neither of which reads this column: a struct that carried it would answer `None` there and
+/// be believed.
+pub async fn dialling_plan(database: &Database, tenant: &TenantId) -> Result<Option<NumberPlan>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT dialling_plan::text FROM tenants WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    row.get::<_, Option<String>>(0)
+        .map(|json| parse_stored("dialling plan", &json))
+        .transpose()
+}
+
+/// Set the organisation's dialling conventions, or clear them with `None`.
+pub async fn set_dialling_plan(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    plan: Option<&NumberPlan>,
+) -> Result<Option<NumberPlan>> {
+    if let Some(plan) = plan {
+        plan.check()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+    }
+    let stored = plan
+        .map(|plan| to_stored("dialling plan", plan))
+        .transpose()?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let updated = transaction
+        .execute(
+            "UPDATE tenants SET dialling_plan = $2::text::jsonb WHERE id = $1::text::uuid",
+            &[&tenant.as_str(), &stored],
+        )
+        .await?;
+    if updated == 0 {
+        return Err(Error::NotFound("organisation"));
+    }
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "organisation.dialling_plan_updated",
+        plan.map_or("cleared", |plan| plan.country_code.as_str()),
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(plan.cloned())
 }
 
 /// Change the organisation's settings.

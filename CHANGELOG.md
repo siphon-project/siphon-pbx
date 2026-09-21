@@ -25,6 +25,12 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- An organisation says how its people dial: the country it is in, the prefix that takes a call to a
+  number at home, the one that takes it abroad, the emergency numbers that stay reachable whatever else
+  a caller may dial, and the prefixes that charge a premium. Settings holds it, and a dialled number is
+  read against it, so what a flow branches on is where a number goes rather than which digits it starts
+  with. Nothing routes on it yet; it is what outbound calling is built on.
+
 - A flow can refuse a call and say why, instead of hanging up on it without a reason. The new Reject
   block answers the caller 486 when nobody is free, 403 when they may not reach that destination and
   404 when nothing answers on the number, and the call log shows the refusal with its reason. A call

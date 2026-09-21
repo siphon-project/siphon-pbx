@@ -56,6 +56,7 @@ use siphon_pbx_flow::model::{
     Announcement, Block, Edge, Flow, Inbound, Node, Override, Position, Reference, RingExtension,
     port,
 };
+use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{
     OverrideReset, Schedule, ScheduleOutcome, ScheduleOverride, ZoneName,
@@ -9722,6 +9723,91 @@ async fn deleting_an_extension_takes_its_provisioning_link_with_it() {
         .expect("count")
         .get(0);
     assert_eq!(left, 0, "the token goes with the extension");
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_keeps_its_dialling_plan_and_refuses_one_it_could_not_use() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    // Until someone says, there is none: a flow that branches on where a number goes says so rather
+    // than guessing a country.
+    assert_eq!(
+        organisation::dialling_plan(database, &tenant)
+            .await
+            .expect("read"),
+        None
+    );
+
+    let plan = NumberPlan {
+        country_code: "99".to_owned(),
+        national_prefix: "0".to_owned(),
+        international_prefix: "00".to_owned(),
+        emergency_numbers: vec!["112".to_owned()],
+        premium_prefixes: vec!["90".to_owned()],
+    };
+    assert_eq!(
+        organisation::set_dialling_plan(database, by, &tenant, Some(&plan))
+            .await
+            .expect("set")
+            .as_ref(),
+        Some(&plan)
+    );
+    assert_eq!(
+        organisation::dialling_plan(database, &tenant)
+            .await
+            .expect("read")
+            .as_ref(),
+        Some(&plan),
+        "it survives the round trip through storage"
+    );
+
+    // A plan nothing could be dialled under is refused before it is stored, and the stored one stays.
+    let unusable = NumberPlan {
+        international_prefix: String::new(),
+        ..plan.clone()
+    };
+    assert!(matches!(
+        organisation::set_dialling_plan(database, by, &tenant, Some(&unusable)).await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        organisation::dialling_plan(database, &tenant)
+            .await
+            .expect("read")
+            .as_ref(),
+        Some(&plan)
+    );
+
+    // Another organisation has none of this one's.
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    assert_eq!(
+        organisation::dialling_plan(database, &other)
+            .await
+            .expect("read"),
+        None
+    );
+
+    // And it can be taken away again.
+    assert_eq!(
+        organisation::set_dialling_plan(database, by, &tenant, None)
+            .await
+            .expect("clear"),
+        None
+    );
+    assert_eq!(
+        organisation::dialling_plan(database, &tenant)
+            .await
+            .expect("read"),
+        None
+    );
 
     test.finish().await.expect("cleanup");
 }

@@ -265,6 +265,10 @@ pub fn router(state: AppState) -> Router {
             "/organisation",
             get(routes::system::organisation).put(routes::system::update_organisation),
         )
+        .route(
+            "/organisation/dialling-plan",
+            get(routes::system::dialling_plan).put(routes::system::update_dialling_plan),
+        )
         .route("/system", get(routes::system::system))
         .route("/audit", get(routes::audit::list))
         .route(

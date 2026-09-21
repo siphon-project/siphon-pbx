@@ -7,6 +7,8 @@
 # the binary at compile time and is never committed.
 /web/node_modules
 /web/dist
+# Test-run reports the runner writes beside the sources.
+/web/.vitest
 # The MCP client the end-to-end check installs from its lockfile; CI only, never committed.
 /deploy/e2e/mcp-client/node_modules
 
