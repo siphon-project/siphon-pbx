@@ -8,7 +8,7 @@ use siphon_pbx_core::siphon_sip::ANCHOR_PROFILE;
 use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
-use crate::control::{CallControl, RecordingFuture, VerbError, VerbFuture};
+use crate::control::{CallControl, OutboundLeg, RecordingFuture, VerbError, VerbFuture};
 
 /// A handed-over call on the control plane.
 pub struct LiveCall {
@@ -109,6 +109,43 @@ impl CallControl for LiveCall {
                     serde_json::json!({
                         "targets": targets,
                         "strategy": "parallel",
+                        "timeout": timeout_secs,
+                    }),
+                )
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
+    fn dial_out(&self, legs: Vec<OutboundLeg>, timeout_ms: u64) -> VerbFuture<'_> {
+        Box::pin(async move {
+            let targets: Vec<serde_json::Value> = legs
+                .iter()
+                .map(|leg| {
+                    let headers: serde_json::Map<String, serde_json::Value> = leg
+                        .headers
+                        .iter()
+                        .map(|(name, value)| {
+                            (name.clone(), serde_json::Value::String(value.clone()))
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "uri": leg.uri,
+                        "next_hop": leg.next_hop,
+                        "headers": headers,
+                    })
+                })
+                .collect();
+            let timeout_secs = timeout_ms.div_ceil(1000).max(1);
+            // Sequential, not parallel: the trunks are a fallback list, and ringing a carrier on
+            // every one of them at once would place the same call several times over.
+            self.call
+                .command(
+                    "dial",
+                    serde_json::json!({
+                        "targets": targets,
+                        "strategy": "sequential",
                         "timeout": timeout_secs,
                     }),
                 )

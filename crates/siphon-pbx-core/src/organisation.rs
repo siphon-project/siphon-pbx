@@ -7,7 +7,7 @@ use siphon_pbx_flow::schedule::ZoneName;
 use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, parse_stored, to_stored};
-use crate::{TenantId, clean_name};
+use crate::{FlowId, TenantId, clean_name};
 
 /// An organisation's own settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +67,68 @@ pub async fn dialling_plan(database: &Database, tenant: &TenantId) -> Result<Opt
     row.get::<_, Option<String>>(0)
         .map(|json| parse_stored("dialling plan", &json))
         .transpose()
+}
+
+/// The flow a call one of the organisation's own phones places runs, or `None` until an
+/// administrator has chosen one. Without it the organisation places no outbound calls.
+pub async fn outbound_flow(database: &Database, tenant: &TenantId) -> Result<Option<FlowId>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT outbound_flow_id::text FROM tenants WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?;
+    Ok(row.get::<_, Option<String>>(0).map(FlowId::new))
+}
+
+/// Choose the flow outbound calls run, or take it away with `None`.
+pub async fn set_outbound_flow(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    flow: Option<&FlowId>,
+) -> Result<Option<FlowId>> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    // Only this organisation's own flow. The foreign key alone would take anybody's, and an outbound
+    // flow belonging to another organisation would place these calls through their trunks.
+    let updated = transaction
+        .execute(
+            "UPDATE tenants SET outbound_flow_id = (
+                 SELECT id FROM flows
+                 WHERE id = $2::text::uuid AND tenant_id = $1::text::uuid
+             )
+             WHERE id = $1::text::uuid",
+            &[&tenant.as_str(), &flow.map(FlowId::as_str)],
+        )
+        .await?;
+    if updated == 0 {
+        return Err(Error::NotFound("organisation"));
+    }
+    let stored = transaction
+        .query_one(
+            "SELECT outbound_flow_id::text FROM tenants WHERE id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?
+        .get::<_, Option<String>>(0)
+        .map(FlowId::new);
+    // Asked for one and got none: it was not this organisation's flow, or it does not exist.
+    if flow.is_some() && stored.is_none() {
+        return Err(Error::NotFound("flow"));
+    }
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "organisation.outbound_flow_set",
+        stored.as_ref().map_or("none", FlowId::as_str),
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(stored)
 }
 
 /// Set the organisation's dialling conventions, or clear them with `None`.

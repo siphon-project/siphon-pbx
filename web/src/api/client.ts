@@ -29,6 +29,7 @@ import type {
   NewApiToken,
   NumberPlan,
   OperatorMe,
+  OutboundFlowState,
   Organisation,
   OrganisationRecord,
   OrganisationSystem,
@@ -215,6 +216,9 @@ export const api = {
     get: () => get<Organisation>("/organisation"),
     update: (organisation: Organisation) => put<Organisation>("/organisation", organisation),
     diallingPlan: () => get<DiallingPlanState>("/organisation/dialling-plan"),
+    outboundFlow: () => get<OutboundFlowState>("/organisation/outbound-flow"),
+    setOutboundFlow: (flow_id: string | null) =>
+      put<OutboundFlowState>("/organisation/outbound-flow", { flow_id }),
     setDiallingPlan: (plan: NumberPlan | null) =>
       put<DiallingPlanState>("/organisation/dialling-plan", { plan }),
   },

@@ -49,4 +49,19 @@ pub trait CallControl: Send + Sync + 'static {
     /// ([`crate::actor::CallInput::RingAnswered`] / `RingBusy` / `RingUnavailable` / `RingNoAnswer`).
     /// A reply of `Ok` only means the ring was accepted and is under way.
     fn dial(&self, aors: Vec<String>, timeout_ms: u64) -> VerbFuture<'_>;
+    /// Place the call out through the trunks in `legs`, trying them in order until one takes it. The
+    /// outcome arrives as the same events a ring does; which family the flow reads them as is the
+    /// caller's business.
+    fn dial_out(&self, legs: Vec<OutboundLeg>, timeout_ms: u64) -> VerbFuture<'_>;
+}
+
+/// One attempt at placing a call out: the number as the carrier wants it, the trunk to send it to,
+/// and the headers that branch carries (the caller ID, and a diverted call's history).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundLeg {
+    /// The request URI, which keeps its shape whatever the next hop is.
+    pub uri: String,
+    /// Where the INVITE actually goes: the trunk's host, port and transport.
+    pub next_hop: String,
+    pub headers: Vec<(String, String)>,
 }

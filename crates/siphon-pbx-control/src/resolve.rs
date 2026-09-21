@@ -14,7 +14,10 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::hostnames::Hostname;
-use siphon_pbx_core::{FlowId, TenantId, directory, extensions, flows, registrations, tenants};
+use siphon_pbx_core::{
+    FlowId, TenantId, TrunkId, directory, extensions, flows, organisation, registrations, tenants,
+    trunks,
+};
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId};
 use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, RingExtension, port};
@@ -52,6 +55,10 @@ pub type SipDomainFuture<'a> =
 pub type RegisteredAorFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<String>, siphon_pbx_core::Error>> + Send + 'a>>;
 
+/// Where a trunk's calls are sent, once it has been looked up.
+pub type TrunkRouteFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<String>, siphon_pbx_core::Error>> + Send + 'a>>;
+
 /// Finds the flow a dialled number enters, and how to reach an extension.
 pub trait FlowResolver: Send + Sync + 'static {
     /// The flow `number` enters, with the directory as it stands at `now`. `domain` is the host part
@@ -61,6 +68,7 @@ pub trait FlowResolver: Send + Sync + 'static {
         &'a self,
         number: &'a str,
         domain: Option<&'a str>,
+        source: Option<&'a str>,
         now: Timestamp,
     ) -> ResolveFuture<'a>;
     /// The organisation's SIP domain, for building an extension's address-of-record
@@ -75,6 +83,10 @@ pub trait FlowResolver: Send + Sync + 'static {
         tenant: &'a TenantId,
         number: &'a str,
     ) -> RegisteredAorFuture<'a>;
+    /// Where a call placed through this trunk is sent: `sip:<host>:<port>;transport=<proto>`, the
+    /// next hop the INVITE goes to while the request URI keeps the dialled number's shape. `None`
+    /// when the trunk no longer exists.
+    fn trunk_route<'a>(&'a self, tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a>;
 }
 
 /// Resolves against the database.
@@ -94,6 +106,7 @@ impl FlowResolver for DatabaseResolver {
         &'a self,
         number: &'a str,
         domain: Option<&'a str>,
+        source: Option<&'a str>,
         now: Timestamp,
     ) -> ResolveFuture<'a> {
         Box::pin(async move {
@@ -109,21 +122,54 @@ impl FlowResolver for DatabaseResolver {
             }
             // No stored flow claims the number. If it is an extension of the organisation the call was
             // placed to, ring it directly — an internal call needs no flow.
-            let Some(domain) = domain.and_then(|host| Hostname::parse(host).ok()) else {
-                return Ok(Resolution::Unknown);
-            };
-            let Some(tenant) = tenants::with_sip_domain(&self.database, &domain).await? else {
-                return Ok(Resolution::Unknown);
-            };
-            if !extensions::exists(&self.database, &tenant, number).await? {
-                return Ok(Resolution::Unknown);
+            if let Some(domain) = domain.and_then(|host| Hostname::parse(host).ok())
+                && let Some(tenant) = tenants::with_sip_domain(&self.database, &domain).await?
+                && extensions::exists(&self.database, &tenant, number).await?
+            {
+                let directory = directory::load(&self.database, &tenant, now).await?;
+                return Ok(Resolution::Live {
+                    tenant,
+                    flow_id: None,
+                    version: 0,
+                    flow: Arc::new(auto_ring_flow(number)),
+                    directory: Arc::new(directory),
+                });
             }
+            // Nothing here answers on that number. It may still be a call one of our own phones is
+            // placing to the outside, which is a call we pay for, so it is placed only for a caller
+            // we can tie to a live registration: the connection the INVITE arrived on must be the one
+            // a phone registered under. A spoofed From or R-URI gets nowhere, because neither is what
+            // is matched.
+            let Some(source) = source else {
+                return Ok(Resolution::Unknown);
+            };
+            let Some((tenant, extension)) =
+                registrations::extension_by_source(&self.database, source).await?
+            else {
+                return Ok(Resolution::Unknown);
+            };
+            let Some(flow_id) = organisation::outbound_flow(&self.database, &tenant).await? else {
+                tracing::info!(
+                    organisation = %tenant,
+                    extension = extension.as_str(),
+                    "an extension dialled out, but the organisation has no outbound flow"
+                );
+                return Ok(Resolution::Unknown);
+            };
+            let Some(live) = flows::live_by_id(&self.database, &tenant, &flow_id).await? else {
+                tracing::warn!(
+                    organisation = %tenant,
+                    flow = flow_id.as_str(),
+                    "the organisation's outbound flow has never been published"
+                );
+                return Ok(Resolution::Unknown);
+            };
             let directory = directory::load(&self.database, &tenant, now).await?;
             Ok(Resolution::Live {
                 tenant,
-                flow_id: None,
-                version: 0,
-                flow: Arc::new(auto_ring_flow(number)),
+                flow_id: Some(flow_id),
+                version: live.version,
+                flow: Arc::new(live.document),
                 directory: Arc::new(directory),
             })
         })
@@ -139,6 +185,23 @@ impl FlowResolver for DatabaseResolver {
         number: &'a str,
     ) -> RegisteredAorFuture<'a> {
         Box::pin(async move { registrations::dial_aor(&self.database, tenant, number).await })
+    }
+
+    fn trunk_route<'a>(&'a self, tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a> {
+        Box::pin(async move {
+            match trunks::get(&self.database, tenant, &TrunkId::new(trunk)).await {
+                Ok(trunk) => Ok(Some(format!(
+                    "sip:{}:{};transport={}",
+                    trunk.host,
+                    trunk.port,
+                    trunk.transport.as_str()
+                ))),
+                // A trunk deleted while a flow still names it is a route that no longer exists, not
+                // an error to end the call on: the flow takes its no-route port and says so.
+                Err(siphon_pbx_core::Error::NotFound(_)) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
     }
 }
 

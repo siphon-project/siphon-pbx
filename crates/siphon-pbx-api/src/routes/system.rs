@@ -15,7 +15,7 @@ use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::second_factor::SignedIn;
 use siphon_pbx_core::sessions::{self, SESSION_LIFETIME, SessionUser};
 use siphon_pbx_core::setup::TenantSetup;
-use siphon_pbx_core::{TenantId, operators};
+use siphon_pbx_core::{FlowId, TenantId, operators};
 use siphon_pbx_flow::numbers::NumberPlan;
 
 use crate::AppState;
@@ -241,6 +241,40 @@ pub async fn update_organisation(
     Ok(Json(
         organisation::update(&state.database, Actor::User(&user), &user.tenant_id, &body).await?,
     ))
+}
+
+/// The flow outbound calls run. `flow_id` is null until an administrator has chosen one, and until
+/// then the organisation places no outbound calls.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundFlowState {
+    #[serde(default)]
+    pub flow_id: Option<FlowId>,
+}
+
+/// Which flow the organisation's outbound calls run.
+pub async fn outbound_flow(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<OutboundFlowState>> {
+    let flow_id = organisation::outbound_flow(&state.database, &user.tenant_id).await?;
+    Ok(Json(OutboundFlowState { flow_id }))
+}
+
+/// Choose the flow outbound calls run, or take it away with a null id.
+pub async fn set_outbound_flow(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiJson(body): ApiJson<OutboundFlowState>,
+) -> ApiResult<Json<OutboundFlowState>> {
+    let flow_id = organisation::set_outbound_flow(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        body.flow_id.as_ref(),
+    )
+    .await?;
+    Ok(Json(OutboundFlowState { flow_id }))
 }
 
 /// How the organisation's people dial. `plan` is null until an administrator has said.

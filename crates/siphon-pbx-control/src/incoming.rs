@@ -16,6 +16,10 @@ pub struct IncomingCall {
     pub caller_number: String,
     /// The From display name, empty when none was sent.
     pub caller_name: String,
+    /// Where the INVITE came from, written the way the registrar records a binding's source
+    /// (`sip:<ip>:<port>;transport=<proto>`), so a call can be matched to the connection a phone
+    /// registered on. `None` when the handover did not say.
+    pub source: Option<String>,
 }
 
 /// Why a `StasisStart` payload could not be read.
@@ -57,7 +61,24 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         dialled_domain: uri_host(ruri),
         caller_number: uri_user(from_uri).flatten().unwrap_or_default(),
         caller_name,
+        source: source_of(payload),
     })
+}
+
+/// Where the handover says the INVITE came from, written the way the registrar records a binding's
+/// source, so the two can be compared without either side guessing at the other's format.
+fn source_of(payload: &serde_json::Value) -> Option<String> {
+    let ip = payload
+        .get("source_ip")
+        .and_then(serde_json::Value::as_str)?;
+    let port = payload
+        .get("source_port")
+        .and_then(serde_json::Value::as_u64)?;
+    let transport = payload
+        .get("transport")
+        .and_then(serde_json::Value::as_str)?
+        .to_ascii_lowercase();
+    Some(format!("sip:{ip}:{port};transport={transport}"))
 }
 
 /// The host part of a sip or sips URI — the domain a call is going to — lower-cased, without a port or

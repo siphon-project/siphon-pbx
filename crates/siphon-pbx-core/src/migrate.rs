@@ -201,6 +201,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0021_dialling_plan.sql"),
     },
+    // Expanding: it only adds a nullable column naming the organisation's outbound flow, which a
+    // release that knows nothing of it never reads or writes.
+    Migration {
+        version: 22,
+        name: "outbound flow",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0022_outbound_flow.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

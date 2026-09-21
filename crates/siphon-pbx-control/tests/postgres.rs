@@ -84,7 +84,7 @@ async fn a_directly_dialled_extension_resolves_to_a_synthesised_ring_flow() {
     // 202 is an extension of the organisation the call was placed to, and no stored flow claims it, so
     // the resolver synthesises a ring flow with no stored flow id and version 0.
     let resolution = resolver
-        .resolve("202", Some("office.test"), now())
+        .resolve("202", Some("office.test"), None, now())
         .await
         .expect("resolve");
     let Resolution::Live {
@@ -118,7 +118,7 @@ async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
     // 999 is no extension and no stored flow claims it.
     assert!(matches!(
         resolver
-            .resolve("999", Some("office.test"), now())
+            .resolve("999", Some("office.test"), None, now())
             .await
             .expect("resolve"),
         Resolution::Unknown
@@ -128,7 +128,7 @@ async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
     // organisation's internal call.
     assert!(matches!(
         resolver
-            .resolve("202", Some("elsewhere.test"), now())
+            .resolve("202", Some("elsewhere.test"), None, now())
             .await
             .expect("resolve"),
         Resolution::Unknown
@@ -136,7 +136,10 @@ async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
 
     // With no dialled domain there is no organisation to place the extension in.
     assert!(matches!(
-        resolver.resolve("202", None, now()).await.expect("resolve"),
+        resolver
+            .resolve("202", None, None, now())
+            .await
+            .expect("resolve"),
         Resolution::Unknown
     ));
 

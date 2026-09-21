@@ -17,7 +17,9 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::clock::Clock;
-use crate::control::{CallControl, VerbError};
+use siphon_pbx_flow::model::CallerId;
+
+use crate::control::{CallControl, OutboundLeg, VerbError};
 use crate::history::CallHistory;
 use crate::incoming::IncomingCall;
 use crate::mapping::{Action, translate};
@@ -162,7 +164,12 @@ pub async fn run(
                 unsupported: Vec::new(),
             };
         }
-        resolution = services.resolver.resolve(&number, handover.call.dialled_domain.as_deref(), started_at) => resolution,
+        resolution = services.resolver.resolve(
+            &number,
+            handover.call.dialled_domain.as_deref(),
+            handover.call.source.as_deref(),
+            started_at,
+        ) => resolution,
     };
     let (tenant, flow_id, version, flow, directory) = match resolution {
         Ok(Resolution::Live {
@@ -230,6 +237,7 @@ pub async fn run(
         timers: Timers::default(),
         answered: false,
         ringing: Vec::new(),
+        dialling_out: false,
         recording: None,
         caller_number: handover.call.caller_number.clone(),
         caller_name: handover.call.caller_name.clone(),
@@ -337,6 +345,9 @@ struct Calling<'a> {
     /// The extensions of the ring now under way, so an answer (which the control plane does not tag
     /// with the extension) is recorded against the one that was dialled.
     ringing: Vec<siphon_pbx_flow::ids::ExtensionId>,
+    /// Whether the dial now under way is a call going out a trunk rather than a phone ringing. The
+    /// control plane reports both the same way, so this says which outcome the flow is waiting for.
+    dialling_out: bool,
     recording: Option<ActiveRecording>,
     caller_number: String,
     caller_name: String,
@@ -602,6 +613,68 @@ impl Calling<'_> {
                     }
                 }
             }
+            Action::DialOut {
+                trunks,
+                number,
+                caller_id,
+                timeout_ms,
+            } => {
+                let mut legs = Vec::with_capacity(trunks.len());
+                for trunk in &trunks {
+                    match services.resolver.trunk_route(tenant, trunk.as_str()).await {
+                        Ok(Some(next_hop)) => legs.push(OutboundLeg {
+                            uri: format!("sip:{number}@{}", host_of(&next_hop)),
+                            next_hop,
+                            headers: caller_id_headers(&caller_id, &self.caller_number),
+                        }),
+                        // A trunk a flow still names but storage no longer has is one route gone,
+                        // not the end of the call: the others are still worth trying.
+                        Ok(None) => tracing::warn!(
+                            sip_call_id = self.sip_call_id,
+                            trunk = trunk.as_str(),
+                            "a dial out names a trunk that no longer exists; skipping it"
+                        ),
+                        Err(error) => {
+                            tracing::error!(
+                                sip_call_id = self.sip_call_id,
+                                trunk = trunk.as_str(),
+                                %error,
+                                "a trunk could not be looked up to place a call out"
+                            );
+                        }
+                    }
+                }
+                if legs.is_empty() {
+                    tracing::info!(
+                        sip_call_id = self.sip_call_id,
+                        number,
+                        "no trunk of this dial out can be reached; taking its no-route port"
+                    );
+                    return Step::Restart(executor.handle(
+                        services.clock.now(),
+                        Event::DialOutNoRoute,
+                        directory,
+                    ));
+                }
+                self.dialling_out = true;
+                match self.control.dial_out(legs, timeout_ms).await {
+                    Ok(()) => Step::Next,
+                    // Refused up front: no carrier took it, which is the no-route port, not an error.
+                    Err(error) => {
+                        tracing::info!(
+                            sip_call_id = self.sip_call_id,
+                            %error,
+                            number,
+                            "the call could not be placed out through any trunk"
+                        );
+                        Step::Restart(executor.handle(
+                            services.clock.now(),
+                            Event::DialOutNoRoute,
+                            directory,
+                        ))
+                    }
+                }
+            }
             Action::End {
                 unanswered_code,
                 unanswered_phrase,
@@ -732,17 +805,24 @@ impl Calling<'_> {
             Some(CallInput::PlaybackFailed { reason }) => Event::CommandFailed {
                 reason: format!("a prompt failed to play ({reason})"),
             },
+            // siphon-sip reports a dial the same way whether it rang a phone or went out a trunk, so
+            // which family the outcome belongs to is what this call last asked for.
             Some(CallInput::RingAnswered) => {
                 self.answered = true;
                 self.final_code = Some(200);
-                Event::RingAnswered {
-                    by: self
-                        .ringing
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| siphon_pbx_flow::ids::ExtensionId::from(String::new())),
+                if self.dialling_out {
+                    Event::DialOutAnswered
+                } else {
+                    Event::RingAnswered {
+                        by: self.ringing.first().cloned().unwrap_or_else(|| {
+                            siphon_pbx_flow::ids::ExtensionId::from(String::new())
+                        }),
+                    }
                 }
             }
+            Some(CallInput::RingBusy) if self.dialling_out => Event::DialOutBusy,
+            Some(CallInput::RingUnavailable) if self.dialling_out => Event::DialOutRejected,
+            Some(CallInput::RingNoAnswer) if self.dialling_out => Event::DialOutNoAnswer,
             Some(CallInput::RingBusy) => Event::RingBusy,
             Some(CallInput::RingUnavailable) => Event::RingUnavailable,
             Some(CallInput::RingNoAnswer) => Event::RingNoAnswer,
@@ -770,6 +850,7 @@ async fn refuse(
         timers: Timers::default(),
         answered: false,
         ringing: Vec::new(),
+        dialling_out: false,
         recording: None,
         caller_number: String::new(),
         caller_name: String::new(),
@@ -824,6 +905,31 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
+/// The host and port of a next hop, for building the request URI that goes with it. A URI keeps the
+/// dialled number's shape, so it names the trunk's host even though the INVITE is sent to `next_hop`.
+fn host_of(next_hop: &str) -> &str {
+    let without_scheme = next_hop.strip_prefix("sip:").unwrap_or(next_hop);
+    without_scheme.split(';').next().unwrap_or(without_scheme)
+}
+
+/// The headers one outbound branch carries. A carrier will not present a number it did not assign,
+/// so anything but the trunk's own may still arrive withheld; that is the carrier's call, not ours.
+fn caller_id_headers(caller_id: &CallerId, caller_number: &str) -> Vec<(String, String)> {
+    match caller_id {
+        // Nothing to say: the trunk's own identity is what siphon-sip puts on it.
+        CallerId::Trunk => Vec::new(),
+        CallerId::Fixed { number } => {
+            vec![("P-Asserted-Identity".to_owned(), format!("<sip:{number}>"))]
+        }
+        CallerId::Caller if !caller_number.is_empty() => vec![(
+            "P-Asserted-Identity".to_owned(),
+            format!("<sip:{caller_number}>"),
+        )],
+        CallerId::Caller => Vec::new(),
+        CallerId::Withheld => vec![("Privacy".to_owned(), "id".to_owned())],
+    }
+}
+
 fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Answer => "answer",
@@ -846,6 +952,7 @@ fn command_name(command: &Command) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::OutboundLeg;
     use std::sync::{Mutex, PoisonError};
 
     use siphon_pbx_core::FlowId;
@@ -875,6 +982,7 @@ mod tests {
         Hangup,
         Reject(u16, &'static str),
         Dial(Vec<String>),
+        DialOut(Vec<String>),
     }
 
     /// What a scripted ring leads to, delivered as the ring event after a successful dial.
@@ -1084,6 +1192,13 @@ mod tests {
             self.settle(self.reject.clone())
         }
 
+        fn dial_out(&self, legs: Vec<OutboundLeg>, timeout_ms: u64) -> VerbFuture<'_> {
+            let uris: Vec<String> = legs.iter().map(|leg| leg.uri.clone()).collect();
+            self.record(Verb::DialOut(uris.clone()));
+            // The outcome arrives the same way a ring's does, so the scripted result serves both.
+            self.dial(Vec::new(), timeout_ms)
+        }
+
         fn dial(&self, aors: Vec<String>, _timeout_ms: u64) -> VerbFuture<'_> {
             self.record(Verb::Dial(aors));
             let result = self.dial.clone();
@@ -1174,6 +1289,8 @@ mod tests {
         lookup: Lookup,
         sip_domain: Option<String>,
         registered_aor: Option<String>,
+        /// `{trunk}` stands for the trunk's own id, so one fixture serves any of them.
+        trunk_route: Option<String>,
     }
 
     impl FakeResolver {
@@ -1182,14 +1299,14 @@ mod tests {
                 lookup,
                 sip_domain: Some("office.test".to_owned()),
                 registered_aor: None,
+                trunk_route: Some("sip:carrier.test:5060;transport=udp".to_owned()),
             }
         }
 
         fn without_sip_domain(lookup: Lookup) -> Self {
             Self {
-                lookup,
                 sip_domain: None,
-                registered_aor: None,
+                ..Self::new(lookup)
             }
         }
 
@@ -1204,6 +1321,7 @@ mod tests {
             &'a self,
             number: &'a str,
             _domain: Option<&'a str>,
+            _source: Option<&'a str>,
             _now: jiff::Timestamp,
         ) -> ResolveFuture<'a> {
             Box::pin(async move {
@@ -1246,6 +1364,15 @@ mod tests {
         ) -> crate::resolve::RegisteredAorFuture<'a> {
             let aor = self.registered_aor.clone();
             Box::pin(async move { Ok(aor) })
+        }
+
+        fn trunk_route<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            trunk: &'a str,
+        ) -> crate::resolve::TrunkRouteFuture<'a> {
+            let known = self.trunk_route.clone();
+            Box::pin(async move { Ok(known.map(|route| route.replace("{trunk}", trunk))) })
         }
     }
 
@@ -1559,6 +1686,7 @@ mod tests {
                 dialled_domain: Some("office.test".to_owned()),
                 caller_number: "+15550142".to_owned(),
                 caller_name: "Test Caller".to_owned(),
+                source: None,
             },
         }
     }

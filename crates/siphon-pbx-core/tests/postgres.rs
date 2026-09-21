@@ -9836,3 +9836,126 @@ async fn an_organisation_keeps_its_dialling_plan_and_refuses_one_it_could_not_us
 
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn an_outbound_call_is_tied_to_the_connection_its_phone_registered_on() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+
+    let source = "sip:198.51.100.7:47676;transport=tls";
+    registrations::record_extension(
+        database,
+        &tenant,
+        "201",
+        "sip:201@office.test:5061",
+        &[Binding {
+            contact: "sip:201@198.51.100.7:47676;transport=tls".to_owned(),
+            source: Some(source.to_owned()),
+            expires_secs: 120,
+        }],
+    )
+    .await
+    .expect("record");
+
+    // The connection names the extension that registered on it, and its organisation.
+    assert_eq!(
+        registrations::extension_by_source(database, source)
+            .await
+            .expect("lookup"),
+        Some((tenant.clone(), ExtensionId::from("201")))
+    );
+    // Another connection is nobody: one digit of the port off is a different connection.
+    assert_eq!(
+        registrations::extension_by_source(database, "sip:198.51.100.7:47677;transport=tls")
+            .await
+            .expect("lookup"),
+        None,
+        "a source nothing registered on names no one, so it can place no call"
+    );
+    // A binding that has lapsed names nobody either, so a phone that stopped registering stops
+    // being able to call out.
+    registrations::record_extension(
+        database,
+        &tenant,
+        "201",
+        "sip:201@office.test:5061",
+        &[Binding {
+            contact: "sip:201@198.51.100.7:47676;transport=tls".to_owned(),
+            source: Some(source.to_owned()),
+            expires_secs: -1,
+        }],
+    )
+    .await
+    .expect("record");
+    assert_eq!(
+        registrations::extension_by_source(database, source)
+            .await
+            .expect("lookup"),
+        None
+    );
+
+    // The organisation's outbound flow.
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    assert_eq!(
+        organisation::outbound_flow(database, &tenant)
+            .await
+            .expect("read"),
+        None,
+        "until one is chosen, the organisation places no outbound calls"
+    );
+    let ours = flows::create(database, by, &tenant, "Going out", FlowDirection::Outbound)
+        .await
+        .expect("flow");
+    assert_eq!(
+        organisation::set_outbound_flow(database, by, &tenant, Some(&ours.summary.id))
+            .await
+            .expect("set"),
+        Some(ours.summary.id.clone())
+    );
+    assert_eq!(
+        organisation::outbound_flow(database, &tenant)
+            .await
+            .expect("read"),
+        Some(ours.summary.id.clone())
+    );
+
+    // Another organisation's flow is refused: theirs would place our calls through their trunks.
+    let theirs = flows::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        "Theirs",
+        FlowDirection::Outbound,
+    )
+    .await
+    .expect("flow");
+    assert!(matches!(
+        organisation::set_outbound_flow(database, by, &tenant, Some(&theirs.summary.id)).await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(
+        organisation::outbound_flow(database, &tenant)
+            .await
+            .expect("read"),
+        Some(ours.summary.id.clone()),
+        "the refused change left the chosen flow alone"
+    );
+
+    // Deleting the flow leaves the organisation without one rather than deleting the organisation.
+    flows::delete(database, by, &tenant, &ours.summary.id)
+        .await
+        .expect("delete");
+    assert_eq!(
+        organisation::outbound_flow(database, &tenant)
+            .await
+            .expect("read"),
+        None
+    );
+
+    test.finish().await.expect("cleanup");
+}

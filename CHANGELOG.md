@@ -25,6 +25,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Outbound calls go out.** A phone dials an external number, the organisation's outbound flow runs,
+  and a Dial out block places the leg through a trunk. Choose which flow on the Flows page. The stack
+  moves to siphon-sip 1.9.1, which answers a carrier's digest challenge on a call siphon originated.
+
+  The call is only placed for a caller tied to a live registration: the connection the INVITE arrived
+  on must be the one a phone registered under. A spoofed From or Request-URI reaches nothing, because
+  neither is what is matched, and a lapsed registration stops being able to call out. Until an
+  organisation chooses an outbound flow it places no outbound calls at all.
+
 - An outbound flow places the call. The new Dial out block names the trunks to try in order, the form
   the number goes out in, what the far end is told the call is from, and how long to ring, and it
   branches on what happened: busy, no answer, refused, or no trunk would take it. A call that is

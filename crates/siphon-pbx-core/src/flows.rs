@@ -566,6 +566,37 @@ pub fn dialled_number_forms(number: &str) -> Vec<String> {
 /// The flow version a call to `number` enters, if a published flow claims the number. A number leads
 /// to one flow on the whole system, so the number alone also decides the tenant. The number matches a
 /// flow claimed under either E.164 form (with or without the leading `+`); see [`dialled_number_forms`].
+/// The live version of one flow of this organisation, whatever numbers it claims. How an outbound
+/// flow is found: it claims no number, so it is named rather than matched.
+pub async fn live_by_id(
+    database: &Database,
+    tenant: &TenantId,
+    id: &FlowId,
+) -> Result<Option<LiveFlow>> {
+    check_id(id)?;
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT flows.tenant_id::text, flows.id::text, flows.live_version,
+                    flow_versions.document::text
+             FROM flows
+             JOIN flow_versions ON flow_versions.flow_id = flows.id
+                               AND flow_versions.version = flows.live_version
+             WHERE flows.id = $1::text::uuid AND flows.tenant_id = $2::text::uuid",
+            &[&id.as_str(), &tenant.as_str()],
+        )
+        .await?;
+    row.map(|row| {
+        Ok(LiveFlow {
+            tenant: TenantId::new(row.get::<_, String>(0)),
+            flow_id: FlowId::new(row.get::<_, String>(1)),
+            version: row.get(2),
+            document: parse_stored("flow version", row.get(3))?,
+        })
+    })
+    .transpose()
+}
+
 pub async fn live_for_number(database: &Database, number: &str) -> Result<Option<LiveFlow>> {
     let forms = dialled_number_forms(number);
     let connection = database.get().await?;

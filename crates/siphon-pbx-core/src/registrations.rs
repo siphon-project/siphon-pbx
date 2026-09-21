@@ -174,6 +174,35 @@ pub async fn dial_aor(
     Ok(row.map(|row| row.get::<_, String>(0)))
 }
 
+/// Which extension holds the connection a request arrived on, from the source the registrar recorded
+/// for its binding (`sip:<ip>:<port>;transport=<proto>`).
+///
+/// This is how an outbound call is tied to the phone that placed it. Over TCP and TLS the source port
+/// identifies the connection, so a match means the request came in on the one that registered; over
+/// UDP it does not, and the caller is asked for separately rather than trusted here. A binding that
+/// has lapsed matches nothing, so a phone that stopped registering stops being able to call out.
+pub async fn extension_by_source(
+    database: &Database,
+    source: &str,
+) -> Result<Option<(TenantId, ExtensionId)>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT tenant_id::text, number FROM extension_registrations
+             WHERE source = $1 AND expires_at > now()
+             ORDER BY updated_at DESC
+             LIMIT 1",
+            &[&source],
+        )
+        .await?;
+    Ok(row.map(|row| {
+        (
+            TenantId::new(row.get::<_, String>(0)),
+            ExtensionId::from(row.get::<_, String>(1)),
+        )
+    }))
+}
+
 /// Every extension of an organisation whose phone is registered right now, its live bindings gathered
 /// under it, by number.
 pub async fn list_extensions(

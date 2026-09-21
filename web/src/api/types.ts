@@ -28,6 +28,11 @@ export interface NumberPlan {
   premium_prefixes: string[];
 }
 
+/** The flow outbound calls run, null until an administrator has chosen one. */
+export interface OutboundFlowState {
+  flow_id: string | null;
+}
+
 /** The organisation's dialling plan, null until an administrator has set one. */
 export interface DiallingPlanState {
   plan: NumberPlan | null;

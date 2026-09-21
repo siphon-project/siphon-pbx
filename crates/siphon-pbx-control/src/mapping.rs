@@ -7,7 +7,8 @@
 //! the caller through the media engine. The queue engine still needs a live adapter.
 
 use siphon_pbx_flow::executor::{Command, HangupCause, TimerId};
-use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId};
+use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, TrunkId};
+use siphon_pbx_flow::model::CallerId;
 
 /// What the adapter does for one command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +33,13 @@ pub enum Action {
         targets: Vec<ExtensionId>,
         timeout_ms: u64,
     },
+    /// Place the call out through these trunks, in order, ringing for at most `timeout_ms`.
+    DialOut {
+        trunks: Vec<TrunkId>,
+        number: String,
+        caller_id: CallerId,
+        timeout_ms: u64,
+    },
     /// End the call: hang up if it was answered, else reject with this final response.
     End {
         unanswered_code: u16,
@@ -53,9 +61,6 @@ pub enum Action {
         reason: &'static str,
     },
 }
-
-const NO_OUTBOUND: &str = "placing a call out through a trunk is not wired up yet: the flow can be drawn and simulated, \
-     but the leg is not placed";
 
 const NO_QUEUE: &str =
     "queues are not available yet: connecting a queued caller to an agent is not wired up";
@@ -112,8 +117,16 @@ pub fn translate(command: &Command) -> Action {
             timeout_ms: *timeout_ms,
         },
         Command::JoinQueue { .. } => Action::Unsupported { reason: NO_QUEUE },
-        Command::DialOut { .. } => Action::Unsupported {
-            reason: NO_OUTBOUND,
+        Command::DialOut {
+            trunks,
+            number,
+            caller_id,
+            timeout_ms,
+        } => Action::DialOut {
+            trunks: trunks.clone(),
+            number: number.clone(),
+            caller_id: caller_id.clone(),
+            timeout_ms: *timeout_ms,
         },
         Command::CancelRing | Command::LeaveQueue => Action::Nothing,
     }

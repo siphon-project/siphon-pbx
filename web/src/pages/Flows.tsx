@@ -5,17 +5,30 @@ import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
-import { toastError } from "../components/Toasts";
+import { toast, toastError } from "../components/Toasts";
 import { ago } from "../format";
 import { navigate } from "../router";
 
 export function Flows() {
   const [flows, setFlows] = useState<FlowSummary[] | null>(null);
   const [creating, setCreating] = useState(false);
+  const [outbound, setOutbound] = useState<string | null>(null);
 
   useEffect(() => {
     api.flows.list().then(setFlows, toastError);
+    api.organisation.outboundFlow().then((state) => setOutbound(state.flow_id), toastError);
   }, []);
+
+  /** Choose the flow this organisation's outbound calls run, or take it away. */
+  const chooseOutbound = async (id: string | null) => {
+    try {
+      const state = await api.organisation.setOutboundFlow(id);
+      setOutbound(state.flow_id);
+      toast(id ? "Outbound calls run this flow" : "Outbound calls have no flow");
+    } catch (error) {
+      toastError(error);
+    }
+  };
 
   const live = flows?.filter((flow) => flow.live_version !== null).length ?? 0;
   return (
@@ -47,6 +60,7 @@ export function Flows() {
                 <tr>
                   <th>Flow</th>
                   <th>Numbers</th>
+                  <th style={{ width: 130 }}>Outbound</th>
                   <th style={{ width: 150 }}>Live</th>
                   <th style={{ width: 150 }}>Draft</th>
                   <th style={{ width: 130 }}>Edited</th>
@@ -57,6 +71,17 @@ export function Flows() {
                   <tr key={flow.id} className="clickable" onClick={() => navigate(`/flows/${flow.id}`)}>
                     <td style={{ fontWeight: 500 }}>{flow.name}</td>
                     <td className="mono muted">{flow.numbers.length ? flow.numbers.join(", ") : <span className="faint">none live</span>}</td>
+                    <td onClick={(event) => event.stopPropagation()}>
+                      {outbound === flow.id ? (
+                        <button className="btn small" type="button" onClick={() => void chooseOutbound(null)} title="Stop running outbound calls through this flow">
+                          <span className="pill ok">calls out</span>
+                        </button>
+                      ) : (
+                        <button className="btn small ghost" type="button" onClick={() => void chooseOutbound(flow.id)}>
+                          use for outbound
+                        </button>
+                      )}
+                    </td>
                     <td>
                       {flow.live_version !== null ? (
                         <span className="pill ok">
