@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId};
+use crate::numbers::NumberPlan;
 use crate::queue::QueueSettings;
 use crate::schedule::{Schedule, ScheduleOverride};
 
@@ -62,6 +63,12 @@ pub trait Directory {
     fn queue(&self, queue: &QueueId) -> Option<&QueueSettings>;
     /// Whether a dynamic member is logged in to the queue.
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool;
+    /// How the organisation's people dial, or `None` until an administrator has said. Without it a
+    /// dialled number cannot be placed in a country, so every destination reads as `other`.
+    ///
+    /// Required rather than defaulted: a wrapper that forwards the other methods and forgets this one
+    /// would quietly answer `None`, and every call would leave by the same port.
+    fn number_plan(&self) -> Option<&NumberPlan>;
 }
 
 /// A mailbox as the flow sees it.
@@ -82,6 +89,7 @@ pub struct StaticDirectory {
     toggles: BTreeMap<ToggleId, bool>,
     queues: BTreeMap<QueueId, QueueSettings>,
     queue_logins: BTreeSet<(QueueId, ExtensionId)>,
+    number_plan: Option<NumberPlan>,
 }
 
 impl StaticDirectory {
@@ -163,6 +171,12 @@ impl StaticDirectory {
         self.toggles.insert(toggle.into(), on);
         self
     }
+
+    /// Say how this organisation's people dial.
+    pub fn with_number_plan(mut self, plan: NumberPlan) -> Self {
+        self.number_plan = Some(plan);
+        self
+    }
 }
 
 impl Directory for StaticDirectory {
@@ -221,6 +235,10 @@ impl Directory for StaticDirectory {
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
         self.queue_logins
             .contains(&(queue.clone(), extension.clone()))
+    }
+
+    fn number_plan(&self) -> Option<&NumberPlan> {
+        self.number_plan.as_ref()
     }
 }
 

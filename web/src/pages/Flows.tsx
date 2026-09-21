@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { FlowSummary } from "../api/types";
+import type { FlowDirection, FlowSummary } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
@@ -82,12 +82,13 @@ export function Flows() {
 
 function NewFlow({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState("");
+  const [direction, setDirection] = useState<FlowDirection>("inbound");
   const [busy, setBusy] = useState(false);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
     try {
-      const flow = await api.flows.create(name);
+      const flow = await api.flows.create(name, direction);
       navigate(`/flows/${flow.id}`);
     } catch (error) {
       toastError(error);
@@ -97,8 +98,21 @@ function NewFlow({ onClose }: { onClose: () => void }) {
   return (
     <Modal title="New flow" onClose={onClose}>
       <form className="stack" onSubmit={submit}>
-        <Field label="Name" hint="It starts with an inbound block cabled to a hang-up.">
+        <Field label="Name">
           <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus placeholder="Main line" />
+        </Field>
+        <Field
+          label="Calls"
+          hint={
+            direction === "inbound"
+              ? "Calls arriving on one of your numbers. It starts with an inbound block cabled to a hang-up."
+              : "Calls your people place, and calls an inbound flow diverts back out. It starts with an outbound block cabled to a hang-up."
+          }
+        >
+          <select className="select" value={direction} onChange={(event) => setDirection(event.target.value as FlowDirection)}>
+            <option value="inbound">Coming in</option>
+            <option value="outbound">Going out</option>
+          </select>
         </Field>
         <div className="panel-foot" style={{ marginTop: 4 }}>
           <button className="btn" type="button" onClick={onClose}>

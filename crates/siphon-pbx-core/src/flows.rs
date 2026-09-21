@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use serde::Serialize;
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::ids::NodeId;
-use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, port};
+use siphon_pbx_flow::model::{Block, Edge, Flow, FlowDirection, Node, Position, port};
 use siphon_pbx_flow::validate::{Validation, validate};
 use tokio_postgres::GenericClient;
 
@@ -83,16 +83,17 @@ fn check_id(id: &FlowId) -> Result<()> {
     }
 }
 
-/// A new flow's first draft: an inbound block cabled to a hang-up, ready for numbers and blocks.
-pub fn starter(name: &str) -> Flow {
+/// A new flow's first draft: its entry block cabled to a hang-up, ready for blocks. Which entry it
+/// gets is what makes the flow inbound or outbound; nothing else records the direction.
+pub fn starter(name: &str, direction: FlowDirection) -> Flow {
     Flow {
         name: name.to_owned(),
         nodes: vec![
             Node {
-                id: NodeId::from("inbound"),
+                id: NodeId::from(direction.as_str()),
                 position: Position { x: 40.0, y: 160.0 },
                 label: None,
-                block: Block::Inbound(Inbound { numbers: vec![] }),
+                block: direction.entry(),
             },
             Node {
                 id: NodeId::from("hang-up"),
@@ -102,7 +103,7 @@ pub fn starter(name: &str) -> Flow {
             },
         ],
         edges: vec![Edge {
-            from: NodeId::from("inbound"),
+            from: NodeId::from(direction.as_str()),
             port: port::NEXT.into(),
             to: NodeId::from("hang-up"),
         }],
@@ -219,9 +220,10 @@ pub async fn create(
     by: Actor<'_>,
     tenant: &TenantId,
     name: &str,
+    direction: FlowDirection,
 ) -> Result<FlowRecord> {
     let name = clean_name("flow", name)?;
-    let draft = to_stored("flow", &starter(&name))?;
+    let draft = to_stored("flow", &starter(&name, direction))?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let id: String = transaction
@@ -596,11 +598,12 @@ pub async fn live_for_number(database: &Database, number: &str) -> Result<Option
 mod tests {
     use super::*;
     use siphon_pbx_flow::directory::StaticDirectory;
+    use siphon_pbx_flow::model::Inbound;
     use siphon_pbx_flow::validate::IssueCode;
 
     #[test]
     fn a_new_flow_starts_cabled_but_asks_for_a_number() {
-        let flow = starter("Main line");
+        let flow = starter("Main line", FlowDirection::Inbound);
         let validation = validate(&flow, &StaticDirectory::new());
         assert_eq!(validation.with_code(IssueCode::NoNumbers).count(), 1);
         assert!(!validation.is_publishable());
@@ -608,8 +611,17 @@ mod tests {
     }
 
     #[test]
+    fn a_new_outbound_flow_needs_no_number_and_is_ready_to_publish() {
+        let flow = starter("Outbound", FlowDirection::Outbound);
+        assert_eq!(flow.direction(), Some(FlowDirection::Outbound));
+        assert!(inbound_numbers(&flow).is_empty(), "it claims no numbers");
+        let validation = validate(&flow, &StaticDirectory::new());
+        assert!(validation.is_publishable(), "{:?}", validation.issues);
+    }
+
+    #[test]
     fn inbound_numbers_are_listed_once_each_in_order() {
-        let mut flow = starter("Main line");
+        let mut flow = starter("Main line", FlowDirection::Inbound);
         flow.nodes[0].block = Block::Inbound(Inbound {
             numbers: vec![
                 "+15550101".to_owned(),
@@ -622,7 +634,7 @@ mod tests {
 
     #[test]
     fn oversized_flows_are_refused() {
-        let mut flow = starter("Big");
+        let mut flow = starter("Big", FlowDirection::Inbound);
         let node = flow.nodes[1].clone();
         flow.nodes = vec![node; MAX_NODES + 1];
         assert!(cleaned(&flow).is_err());

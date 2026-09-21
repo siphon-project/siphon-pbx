@@ -26,6 +26,8 @@ export const FAMILY_NAMES: Record<Family, string> = {
 
 export const CATALOGUE: BlockInfo[] = [
   { type: "inbound", name: "Inbound number", family: "start", icon: "inbound", description: "Where calls to your numbers start." },
+  { type: "outbound", name: "Outbound call", family: "start", icon: "outbound", description: "Where calls your people place start." },
+  { type: "destination", name: "Destination", family: "route", icon: "destination", description: "Branch on where the dialled number goes." },
   { type: "time_schedule", name: "Time schedule", family: "route", icon: "clock", description: "Inside hours, outside hours or a holiday." },
   { type: "override", name: "Override", family: "route", icon: "toggle", description: "A switch you flip, such as night service." },
   { type: "set_variable", name: "Set variable", family: "route", icon: "braces", description: "Remember a value for later in the call." },
@@ -51,6 +53,8 @@ export const CALL_VARIABLES: CallVariable[] = [
   { name: "caller.number", description: "The caller's number." },
   { name: "caller.name", description: "The caller's display name, if they sent one." },
   { name: "dialled.number", description: "The number the caller dialled." },
+  { name: "dialled.destination", description: "Where the dialled number goes, once a Destination block has read it." },
+  { name: "dialled.e164", description: "The dialled number in E.164, once a Destination block has read it." },
 ];
 
 export function blockInfo(type: BlockType): BlockInfo {
@@ -67,6 +71,9 @@ export function newBlock(
   switch (type) {
     case "inbound":
       return { type, numbers: [] };
+    case "outbound":
+    case "destination":
+      return { type };
     case "time_schedule":
       return { type, schedule: first.schedule ?? "" };
     case "override":

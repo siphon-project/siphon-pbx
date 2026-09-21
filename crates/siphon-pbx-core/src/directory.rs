@@ -10,7 +10,7 @@ use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::{TenantId, queues, schedules};
+use crate::{TenantId, organisation, queues, schedules};
 
 /// Everything a flow can name, as it stands at `now`.
 pub async fn load(
@@ -84,6 +84,9 @@ pub async fn load(
     }
     for queue in queues::list(database, tenant).await? {
         directory = directory.with_queue(queue.id, queue.settings);
+    }
+    if let Some(plan) = organisation::dialling_plan(database, tenant).await? {
+        directory = directory.with_number_plan(plan);
     }
     Ok(directory)
 }

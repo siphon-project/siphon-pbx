@@ -16,6 +16,7 @@ use crate::directory::{Directory, ExtensionState};
 use crate::executor::{CallExecutor, CallInfo, Command, Event, Outcome, TimerId, TraceEntry};
 use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId};
 use crate::model::Flow;
+use crate::numbers::NumberPlan;
 use crate::queue::{
     CallKey, FailoverReason, QueueAction, QueueEngine, QueueSettings, QueueTimerId,
 };
@@ -584,6 +585,10 @@ impl Directory for ScenarioDirectory<'_> {
 
     fn queue(&self, queue: &QueueId) -> Option<&QueueSettings> {
         self.inner.queue(queue)
+    }
+
+    fn number_plan(&self) -> Option<&NumberPlan> {
+        self.inner.number_plan()
     }
 
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {

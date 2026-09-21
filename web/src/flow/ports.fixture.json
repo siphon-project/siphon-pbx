@@ -12,6 +12,27 @@
   },
   {
     "block": {
+      "type": "outbound"
+    },
+    "ports": [
+      "next"
+    ]
+  },
+  {
+    "block": {
+      "type": "destination"
+    },
+    "ports": [
+      "emergency",
+      "internal",
+      "national",
+      "international",
+      "premium",
+      "other"
+    ]
+  },
+  {
+    "block": {
       "schedule": "office",
       "type": "time_schedule"
     },

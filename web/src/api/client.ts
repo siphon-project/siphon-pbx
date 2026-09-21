@@ -13,6 +13,7 @@ import type {
   Enrolment,
   Extension,
   ExtensionRegistration,
+  FlowDirection,
   FlowRecord,
   FlowSummary,
   FlowVersion,
@@ -346,7 +347,8 @@ export const api = {
   flows: {
     list: () => get<FlowSummary[]>("/flows"),
     get: (id: string) => get<FlowRecord>(`/flows/${segment(id)}`),
-    create: (name: string) => post<FlowRecord>("/flows", { name }),
+    create: (name: string, direction: FlowDirection) =>
+      post<FlowRecord>("/flows", { name, direction }),
     saveDraft: (id: string, revision: number, flow: Flow) =>
       put<FlowRecord>(`/flows/${segment(id)}/draft`, { revision, flow }),
     publish: (id: string, revision: number) =>

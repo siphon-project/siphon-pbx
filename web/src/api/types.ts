@@ -492,6 +492,9 @@ export interface Validation {
   issues: Issue[];
 }
 
+/** Which way the calls a flow handles are going. Its entry block decides it. */
+export type FlowDirection = "inbound" | "outbound";
+
 export interface FlowSummary {
   id: string;
   name: string;

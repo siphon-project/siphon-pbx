@@ -54,6 +54,8 @@
       "description": "What a node does. Its type decides its settings and its output ports.",
       "oneOf": [
         { "$ref": "#/$defs/Inbound" },
+        { "$ref": "#/$defs/Outbound" },
+        { "$ref": "#/$defs/Destination" },
         { "$ref": "#/$defs/TimeSchedule" },
         { "$ref": "#/$defs/Override" },
         { "$ref": "#/$defs/SetVariable" },
@@ -82,6 +84,20 @@
           "description": "Dialled numbers, digits with an optional leading +. A number leads to one flow on the whole system."
         }
       }
+    },
+    "Outbound": {
+      "type": "object",
+      "description": "Where calls your people place start, and where an inbound flow's divert hands a call over. Output port: next.",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": { "type": { "const": "outbound" } }
+    },
+    "Destination": {
+      "type": "object",
+      "description": "Branch on where the dialled number goes, read against the organisation's dialling plan. Output ports: emergency, internal, national, international, premium, other.",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": { "type": { "const": "destination" } }
     },
     "TimeSchedule": {
       "type": "object",

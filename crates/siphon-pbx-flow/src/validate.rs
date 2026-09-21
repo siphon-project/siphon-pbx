@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::directory::Directory;
 use crate::ids::{NodeId, PortId};
-use crate::model::{Block, BlockKind, Flow, IvrMenu, MatchVariable, ValueSource, variable};
+use crate::model::{Block, BlockKind, Flow, IvrMenu, MatchVariable, Node, ValueSource, variable};
 
 /// The longest a ring or menu timeout may be configured to, in seconds.
 pub const MAX_RING_SECS: u16 = 600;
@@ -59,6 +59,8 @@ pub enum IssueCode {
     AmbiguousDigits,
     NoExtensions,
     OutOfRange,
+    MixedDirections,
+    NoDiallingPlan,
 }
 
 /// One problem found in a flow.
@@ -215,33 +217,45 @@ fn check_edges(flow: &Flow, nodes: &BTreeMap<&NodeId, &Block>, validation: &mut 
 }
 
 fn check_entry(flow: &Flow, validation: &mut Validation) {
-    let entries: Vec<&NodeId> = flow.entries().map(|node| &node.id).collect();
+    let entries: Vec<&Node> = flow.entries().collect();
+    let ids: Vec<&NodeId> = entries.iter().map(|node| &node.id).collect();
     match entries.as_slice() {
         [] => validation.error(
             IssueCode::NoEntry,
             None,
             None,
-            "the flow has no inbound block, so no call can enter it".to_owned(),
+            "the flow has no entry block, so no call can enter it".to_owned(),
         ),
         [_] => {}
-        [_, rest @ ..] => {
+        [first, rest @ ..] => {
             for entry in rest {
-                validation.error(
-                    IssueCode::MultipleEntries,
-                    Some(entry),
-                    None,
-                    "a flow has exactly one inbound block; use a second flow instead".to_owned(),
-                );
+                // A flow going both ways would have two places a call could start and no single
+                // answer to what it is, so the two are named apart.
+                let mixed = entry.block.kind() != first.block.kind();
+                let (code, message) = if mixed {
+                    (
+                        IssueCode::MixedDirections,
+                        "a flow is either inbound or outbound, not both: an outbound call is a \
+                         separate flow, which an inbound one can divert to"
+                            .to_owned(),
+                    )
+                } else {
+                    (
+                        IssueCode::MultipleEntries,
+                        "a flow has exactly one entry block; use a second flow instead".to_owned(),
+                    )
+                };
+                validation.error(code, Some(&entry.id), None, message);
             }
         }
     }
     for edge in &flow.edges {
-        if entries.contains(&&edge.to) {
+        if ids.contains(&&edge.to) {
             validation.error(
                 IssueCode::EntryHasInput,
                 Some(&edge.to),
                 None,
-                "nothing can lead into an inbound block".to_owned(),
+                "nothing can lead into an entry block".to_owned(),
             );
         }
     }
@@ -474,8 +488,20 @@ fn check_block(
                 );
             }
         }
-        // A refusal names one of a fixed set of causes, so there is nothing left to check.
-        Block::Reject(_) | Block::HangUp => {}
+        Block::Destination => {
+            if directory.number_plan().is_none() {
+                validation.warning(
+                    IssueCode::NoDiallingPlan,
+                    here,
+                    "the organisation has no dialling plan, so every call leaves by the other port; \
+                     set the country and its prefixes in Settings"
+                        .to_owned(),
+                );
+            }
+        }
+        // An entry block carries no settings, and a refusal names one of a fixed set of causes, so
+        // there is nothing left to check on either.
+        Block::Outbound | Block::Reject(_) | Block::HangUp => {}
     }
 }
 

@@ -41,6 +41,8 @@ export const REJECT_CAUSE_LABELS: Record<RejectCause, string> = {
 
 export type Block =
   | { type: "inbound"; numbers: string[] }
+  | { type: "outbound" }
+  | { type: "destination" }
   | { type: "time_schedule"; schedule: string }
   | { type: "override"; toggle: string }
   | { type: "set_variable"; name: string; value: ValueSource }
@@ -88,9 +90,12 @@ export interface Flow {
 export function ports(block: Block): string[] {
   switch (block.type) {
     case "inbound":
+    case "outbound":
     case "set_variable":
     case "announcement":
       return ["next"];
+    case "destination":
+      return ["emergency", "internal", "national", "international", "premium", "other"];
     case "time_schedule":
       return ["inside", "outside", "holiday"];
     case "override":
@@ -115,7 +120,7 @@ export function ports(block: Block): string[] {
 
 /** Whether cables may plug into the block. The entry block is where calls start; nothing leads to it. */
 export function hasInput(block: Block): boolean {
-  return block.type !== "inbound";
+  return block.type !== "inbound" && block.type !== "outbound";
 }
 
 const PORT_LABELS: Record<string, string> = {

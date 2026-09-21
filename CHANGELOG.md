@@ -25,6 +25,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- Outbound calling has its own flows. A new flow is for calls coming in or for calls going out, and an
+  outbound one starts at an Outbound block instead of a number. A Destination block reads what was
+  dialled against the organisation's dialling plan and branches on where it goes: the emergency
+  services, an extension, a number at home, one abroad, a premium number, or anything else. What it
+  read is left in `dialled.destination` and `dialled.e164` for the rest of the call. Placing the call
+  is the next step; an outbound flow can be drawn, validated and simulated now.
+
 - An organisation says how its people dial: the country it is in, the prefix that takes a call to a
   number at home, the one that takes it abroad, the emergency numbers that stay reachable whatever else
   a caller may dial, and the prefixes that charge a premium. Settings holds it, and a dialled number is

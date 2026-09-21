@@ -13,6 +13,35 @@
       "type": "inbound"
     },
     {
+      "description": "Where calls your people place start.",
+      "family": "start",
+      "name": "Outbound call",
+      "ports": {
+        "ports": [
+          "next"
+        ],
+        "rule": "fixed"
+      },
+      "type": "outbound"
+    },
+    {
+      "description": "Branch on where the dialled number goes.",
+      "family": "route",
+      "name": "Destination",
+      "ports": {
+        "ports": [
+          "emergency",
+          "internal",
+          "national",
+          "international",
+          "premium",
+          "other"
+        ],
+        "rule": "fixed"
+      },
+      "type": "destination"
+    },
+    {
       "description": "Inside hours, outside hours or a holiday.",
       "family": "route",
       "name": "Time schedule",
@@ -189,6 +218,14 @@
     {
       "description": "The number the caller dialled.",
       "name": "dialled.number"
+    },
+    {
+      "description": "Where the dialled number goes, once a Destination block has read it.",
+      "name": "dialled.destination"
+    },
+    {
+      "description": "The dialled number in E.164, once a Destination block has read it.",
+      "name": "dialled.e164"
     }
   ]
 }

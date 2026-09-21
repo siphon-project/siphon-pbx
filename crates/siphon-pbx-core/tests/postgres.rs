@@ -52,6 +52,7 @@ use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
 use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PromptId, QueueId, ScheduleId, ToggleId,
 };
+use siphon_pbx_flow::model::FlowDirection;
 use siphon_pbx_flow::model::{
     Announcement, Block, Edge, Flow, Inbound, Node, Override, Position, Reference, RingExtension,
     port,
@@ -942,7 +943,7 @@ async fn extensions_are_unique_and_kept_while_a_flow_rings_them() {
     .expect("rename");
     assert_eq!(renamed.name, "Robin Hale");
 
-    let flow = flows::create(database, by, &tenant, "Main line")
+    let flow = flows::create(database, by, &tenant, "Main line", FlowDirection::Inbound)
         .await
         .expect("flow");
     flows::save_draft(
@@ -1166,7 +1167,7 @@ async fn a_prompts_audio_is_replaced_keeping_its_id_its_name_and_every_use() {
     let prompt = prompts::create(database, by, &tenant, "Welcome", &wav(2500))
         .await
         .expect("upload");
-    let flow = flows::create(database, by, &tenant, "Main line")
+    let flow = flows::create(database, by, &tenant, "Main line", FlowDirection::Inbound)
         .await
         .expect("flow");
     flows::save_draft(
@@ -1744,7 +1745,7 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
     let database = &test.database;
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
-    let created = flows::create(database, by, &tenant, "Main line")
+    let created = flows::create(database, by, &tenant, "Main line", FlowDirection::Inbound)
         .await
         .expect("flow");
     let id = created.summary.id.clone();
@@ -1795,9 +1796,15 @@ async fn a_flow_goes_from_draft_to_live_and_back() {
     assert!(!listed[0].draft_changed);
 
     // A second flow cannot take the same number.
-    let other = flows::create(database, by, &tenant, "Support line")
-        .await
-        .expect("flow");
+    let other = flows::create(
+        database,
+        by,
+        &tenant,
+        "Support line",
+        FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow");
     flows::save_draft(
         database,
         &tenant,
@@ -1934,7 +1941,7 @@ async fn a_toggle_lists_the_flows_whose_draft_or_live_version_branches_on_it() {
 
     // One flow for each way of naming it: in the draft only, in the live version only, in both, and
     // in neither.
-    let draft_only = flows::create(database, by, &tenant, "Night line")
+    let draft_only = flows::create(database, by, &tenant, "Night line", FlowDirection::Inbound)
         .await
         .expect("flow")
         .summary
@@ -1948,11 +1955,17 @@ async fn a_toggle_lists_the_flows_whose_draft_or_live_version_branches_on_it() {
     )
     .await
     .expect("save");
-    let live_only = flows::create(database, by, &tenant, "Support line")
-        .await
-        .expect("flow")
-        .summary
-        .id;
+    let live_only = flows::create(
+        database,
+        by,
+        &tenant,
+        "Support line",
+        FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow")
+    .summary
+    .id;
     flows::save_draft(
         database,
         &tenant,
@@ -1976,7 +1989,7 @@ async fn a_toggle_lists_the_flows_whose_draft_or_live_version_branches_on_it() {
     )
     .await
     .expect("save");
-    let both = flows::create(database, by, &tenant, "Main line")
+    let both = flows::create(database, by, &tenant, "Main line", FlowDirection::Inbound)
         .await
         .expect("flow")
         .summary
@@ -1995,7 +2008,7 @@ async fn a_toggle_lists_the_flows_whose_draft_or_live_version_branches_on_it() {
             .await
             .expect("publish")
     ));
-    let neither = flows::create(database, by, &tenant, "Sales line")
+    let neither = flows::create(database, by, &tenant, "Sales line", FlowDirection::Inbound)
         .await
         .expect("flow")
         .summary
@@ -2020,11 +2033,17 @@ async fn a_toggle_lists_the_flows_whose_draft_or_live_version_branches_on_it() {
     let other = tenants::create(database, &operator, &amsterdam("Other Office"))
         .await
         .expect("second organisation");
-    let stranger = flows::create(database, Actor::Operator(&operator), &other, "Main line")
-        .await
-        .expect("flow")
-        .summary
-        .id;
+    let stranger = flows::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        "Main line",
+        FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow")
+    .summary
+    .id;
     flows::save_draft(
         database,
         &other,
@@ -2280,7 +2299,7 @@ async fn a_dialled_number_resolves_to_the_live_version_of_its_flow() {
         "nothing is published yet"
     );
 
-    let created = flows::create(database, by, &tenant, "Main line")
+    let created = flows::create(database, by, &tenant, "Main line", FlowDirection::Inbound)
         .await
         .expect("flow");
     let id = created.summary.id.clone();
@@ -2386,7 +2405,7 @@ async fn a_did_resolves_to_its_flow_whether_the_call_carries_the_plus_or_not() {
         .expect("directory");
 
     // The operator claims the DID in E.164 with the leading +, as a person enters it.
-    let created = flows::create(database, by, &tenant, "Main line")
+    let created = flows::create(database, by, &tenant, "Main line", FlowDirection::Inbound)
         .await
         .expect("flow");
     let id = created.summary.id.clone();
@@ -2437,7 +2456,7 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
     let seen = directory::load(database, &tenant, now())
         .await
         .expect("directory");
-    let created = flows::create(database, by, &tenant, "Main line")
+    let created = flows::create(database, by, &tenant, "Main line", FlowDirection::Inbound)
         .await
         .expect("flow");
     let id = created.summary.id.clone();
@@ -2547,7 +2566,7 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
     let database = &test.database;
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
-    let flow = flows::create(database, by, &tenant, "Main line")
+    let flow = flows::create(database, by, &tenant, "Main line", FlowDirection::Inbound)
         .await
         .expect("flow")
         .summary
@@ -2556,11 +2575,17 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
     let other = tenants::create(database, &issuer, &amsterdam("Other Office"))
         .await
         .expect("organisation");
-    let other_flow = flows::create(database, Actor::Operator(&issuer), &other, "Other line")
-        .await
-        .expect("flow")
-        .summary
-        .id;
+    let other_flow = flows::create(
+        database,
+        Actor::Operator(&issuer),
+        &other,
+        "Other line",
+        FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow")
+    .summary
+    .id;
 
     let at = |text: &str| -> jiff::Timestamp { text.parse().expect("timestamp") };
     let call = |tenant: &TenantId, flow_id: &FlowId, sip_call_id: &str, started_at: &str| {

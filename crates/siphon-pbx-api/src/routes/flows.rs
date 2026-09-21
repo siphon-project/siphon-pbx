@@ -9,7 +9,7 @@ use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::flows::{self, FlowRecord, FlowSummary, FlowVersion, PublishOutcome};
 use siphon_pbx_core::{FlowId, TenantId, directory};
-use siphon_pbx_flow::model::Flow;
+use siphon_pbx_flow::model::{Flow, FlowDirection};
 use siphon_pbx_flow::validate::{Validation, validate as validate_flow};
 
 use crate::AppState;
@@ -68,6 +68,14 @@ pub async fn get(
 #[serde(deny_unknown_fields)]
 pub struct NewFlow {
     name: String,
+    /// Which way its calls go. Inbound when a client does not say, so a client written before
+    /// outbound flows existed keeps making the flows it meant to.
+    #[serde(default = "inbound")]
+    direction: FlowDirection,
+}
+
+fn inbound() -> FlowDirection {
+    FlowDirection::Inbound
 }
 
 pub async fn create(
@@ -80,6 +88,7 @@ pub async fn create(
         Actor::User(&user),
         &user.tenant_id,
         &body.name,
+        body.direction,
     )
     .await?;
     Ok((

@@ -21,11 +21,12 @@ use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
 };
 use siphon_pbx_flow::model::{
-    Announcement, Block, Edge, ExtensionStatus, Flow, Inbound, IvrMenu, IvrOption, MatchCase,
-    MatchVariable, Matcher, Node, Override, Position, QueueBlock, Reject, RejectCause,
+    Announcement, Block, Edge, ExtensionStatus, Flow, FlowDirection, Inbound, IvrMenu, IvrOption,
+    MatchCase, MatchVariable, Matcher, Node, Override, Position, QueueBlock, Reject, RejectCause,
     RingExtension, RingGroup, RingStrategy, SetVariable, TimeSchedule, ValueSource, Voicemail,
     port, variable,
 };
+use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
 use siphon_pbx_flow::schedule::{
     ClockTime, Day, Holiday, HolidayHours, OverrideReset, Schedule, ScheduleOutcome,
@@ -156,6 +157,16 @@ impl Build {
                 numbers: vec!["+15550100".to_owned()],
             }),
         );
+        build
+    }
+
+    /// A flow for calls the organisation places, entered through an outbound block.
+    fn outbound() -> Self {
+        let mut build = Self {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        build.node("in", Block::Outbound);
         build
     }
 
@@ -1960,4 +1971,121 @@ fn a_failed_command_serialises_with_its_reason() {
         json,
         serde_json::json!({ "event": "command_failed", "reason": "no such verb" })
     );
+}
+
+// ── outbound flows ──────────────────────────────────────────────────────────────────────────────
+
+/// A continental plan. Country code 99 is reserved and assigned to no country.
+fn continental_plan() -> NumberPlan {
+    NumberPlan {
+        country_code: "99".to_owned(),
+        national_prefix: "0".to_owned(),
+        international_prefix: "00".to_owned(),
+        emergency_numbers: vec!["112".to_owned()],
+        premium_prefixes: vec!["90".to_owned()],
+    }
+}
+
+/// Someone at a desk dials `number`.
+fn dialling(number: &str) -> Scenario {
+    Scenario {
+        dialled_number: number.to_owned(),
+        caller_number: "201".to_owned(),
+        ..scenario(WEDNESDAY_1728)
+    }
+}
+
+#[test]
+fn an_outbound_flow_starts_at_its_own_entry_block() {
+    let flow = Build::outbound().finish();
+    let directory = directory().with_number_plan(continental_plan());
+    let simulation = run_with(flow, &directory, &dialling("0343555010"));
+    assert_eq!(ended_at_node(&simulation), "end:in:next");
+}
+
+#[test]
+fn a_destination_block_sends_each_kind_of_number_out_its_own_port() {
+    let flow = Build::outbound()
+        .node("where", Block::Destination)
+        .wire("in", port::NEXT, "where")
+        .finish();
+    let directory = directory().with_number_plan(continental_plan());
+    for (dialled, expected) in [
+        ("112", port::EMERGENCY),
+        ("201", port::INTERNAL),
+        ("0343555010", port::NATIONAL),
+        ("0015550100", port::INTERNATIONAL),
+        ("0905550100", port::PREMIUM),
+        ("*21", port::OTHER),
+    ] {
+        let simulation = run_with(Arc::clone(&flow), &directory, &dialling(dialled));
+        assert_eq!(
+            ended_at_node(&simulation),
+            format!("end:where:{expected}"),
+            "dialling {dialled}"
+        );
+    }
+}
+
+#[test]
+fn without_a_dialling_plan_nothing_can_be_placed_in_a_country() {
+    let flow = Build::outbound()
+        .node("where", Block::Destination)
+        .wire("in", port::NEXT, "where")
+        .finish();
+    // The default directory has no plan: rather than guess a country, every number leaves by other.
+    let simulation = run_with(flow, &directory(), &dialling("0343555010"));
+    assert_eq!(
+        ended_at_node(&simulation),
+        format!("end:where:{}", port::OTHER)
+    );
+}
+
+#[test]
+fn what_a_destination_block_read_is_left_in_the_calls_variables() {
+    let flow = Build::outbound()
+        .node("where", Block::Destination)
+        .node(
+            "kind",
+            Block::MatchVariable(MatchVariable {
+                name: variable::DIALLED_DESTINATION.to_owned(),
+                cases: vec![MatchCase {
+                    port: PortId::from("abroad"),
+                    matcher: Matcher::Equals {
+                        value: "international".to_owned(),
+                    },
+                }],
+            }),
+        )
+        .node(
+            "number",
+            Block::MatchVariable(MatchVariable {
+                name: variable::DIALLED_E164.to_owned(),
+                cases: vec![MatchCase {
+                    port: PortId::from("normalised"),
+                    matcher: Matcher::Equals {
+                        value: "+15550100".to_owned(),
+                    },
+                }],
+            }),
+        )
+        .wire("in", port::NEXT, "where")
+        .wire("where", port::INTERNATIONAL, "kind")
+        .wire("kind", "abroad", "number")
+        .finish();
+    let directory = directory().with_number_plan(continental_plan());
+    let simulation = run_with(flow, &directory, &dialling("0015550100"));
+    assert_eq!(
+        ended_at_node(&simulation),
+        "end:number:normalised",
+        "the destination and the E.164 form are both readable as variables"
+    );
+}
+
+#[test]
+fn a_flow_is_inbound_or_outbound_and_says_which() {
+    let inbound = Build::new().finish();
+    let outbound = Build::outbound().finish();
+    assert_eq!(inbound.direction(), Some(FlowDirection::Inbound));
+    assert_eq!(outbound.direction(), Some(FlowDirection::Outbound));
 }

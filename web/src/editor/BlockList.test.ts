@@ -18,9 +18,11 @@ describe("the list of blocks to add", () => {
     expect(blockGroups("nothing is called this")).toEqual([]);
   });
 
-  it("leaves out the inbound block when the block is for a cable, since nothing may lead to it", () => {
+  it("leaves out the entry blocks when the block is for a cable, since nothing may lead to one", () => {
     const groups = blockGroups("", { withInput: true });
-    expect(groups.flatMap(([, entries]) => entries)).toEqual(CATALOGUE.filter((entry) => entry.type !== "inbound"));
+    expect(groups.flatMap(([, entries]) => entries)).toEqual(
+      CATALOGUE.filter((entry) => entry.type !== "inbound" && entry.type !== "outbound"),
+    );
     expect(groups.map(([family]) => family)).not.toContain("start");
   });
 });

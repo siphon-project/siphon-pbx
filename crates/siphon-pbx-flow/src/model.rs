@@ -26,6 +26,12 @@ pub mod port {
     pub const UNAVAILABLE: &str = "unavailable";
     pub const FAILOVER: &str = "failover";
     pub const BREAKOUT: &str = "breakout";
+    pub const EMERGENCY: &str = "emergency";
+    pub const INTERNAL: &str = "internal";
+    pub const NATIONAL: &str = "national";
+    pub const INTERNATIONAL: &str = "international";
+    pub const PREMIUM: &str = "premium";
+    pub const OTHER: &str = "other";
 }
 
 /// A call flow: one entry block and everything reachable from it.
@@ -76,6 +82,11 @@ pub struct Edge {
 pub enum Block {
     /// Entry point: a call to one of these numbers starts the flow here.
     Inbound(Inbound),
+    /// Entry point of an outbound flow: a call one of the organisation's own phones places starts
+    /// here, as does one an inbound flow diverts back out.
+    Outbound,
+    /// Branch on where the dialled number goes, read against the organisation's dialling plan.
+    Destination,
     /// Branch on a time schedule: inside hours, outside hours, or a holiday.
     TimeSchedule(TimeSchedule),
     /// Branch on a manual toggle: the normal route, or the override route while it is switched on.
@@ -108,6 +119,8 @@ pub enum Block {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
     Inbound,
+    Outbound,
+    Destination,
     TimeSchedule,
     Override,
     SetVariable,
@@ -125,8 +138,10 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 14] = [
+    pub const ALL: [BlockKind; 16] = [
         Self::Inbound,
+        Self::Outbound,
+        Self::Destination,
         Self::TimeSchedule,
         Self::Override,
         Self::SetVariable,
@@ -146,6 +161,8 @@ impl BlockKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Inbound => "inbound",
+            Self::Outbound => "outbound",
+            Self::Destination => "destination",
             Self::TimeSchedule => "time_schedule",
             Self::Override => "override",
             Self::SetVariable => "set_variable",
@@ -168,6 +185,8 @@ impl BlockKind {
         matches!(
             self,
             Self::Inbound
+                | Self::Outbound
+                | Self::Destination
                 | Self::TimeSchedule
                 | Self::Override
                 | Self::SetVariable
@@ -182,6 +201,8 @@ impl Block {
     pub fn kind(&self) -> BlockKind {
         match self {
             Self::Inbound(_) => BlockKind::Inbound,
+            Self::Outbound => BlockKind::Outbound,
+            Self::Destination => BlockKind::Destination,
             Self::TimeSchedule(_) => BlockKind::TimeSchedule,
             Self::Override(_) => BlockKind::Override,
             Self::SetVariable(_) => BlockKind::SetVariable,
@@ -202,7 +223,17 @@ impl Block {
     pub fn ports(&self) -> Vec<PortId> {
         let fixed = |names: &[&str]| names.iter().map(|&name| PortId::from(name)).collect();
         match self {
-            Self::Inbound(_) | Self::SetVariable(_) | Self::Announcement(_) => fixed(&[port::NEXT]),
+            Self::Inbound(_) | Self::Outbound | Self::SetVariable(_) | Self::Announcement(_) => {
+                fixed(&[port::NEXT])
+            }
+            Self::Destination => fixed(&[
+                port::EMERGENCY,
+                port::INTERNAL,
+                port::NATIONAL,
+                port::INTERNATIONAL,
+                port::PREMIUM,
+                port::OTHER,
+            ]),
             Self::TimeSchedule(_) => fixed(&[port::INSIDE, port::OUTSIDE, port::HOLIDAY]),
             Self::Override(_) => fixed(&[port::NORMAL, port::OVERRIDE]),
             Self::MatchVariable(block) => block
@@ -230,6 +261,43 @@ impl Block {
                 .collect(),
             Self::Voicemail(_) | Self::Reject(_) | Self::HangUp => Vec::new(),
         }
+    }
+}
+
+/// Which way the calls a flow handles are going. Decided by the flow's entry block, never stored
+/// beside it: the graph says what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowDirection {
+    /// Calls arriving from outside, on a number the organisation owns.
+    Inbound,
+    /// Calls the organisation places, and calls an inbound flow diverts back out.
+    Outbound,
+}
+
+impl FlowDirection {
+    /// The name of the direction, matching its JSON value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbound => "inbound",
+            Self::Outbound => "outbound",
+        }
+    }
+
+    /// The entry block a flow of this direction starts with.
+    pub fn entry(self) -> Block {
+        match self {
+            Self::Inbound => Block::Inbound(Inbound {
+                numbers: Vec::new(),
+            }),
+            Self::Outbound => Block::Outbound,
+        }
+    }
+}
+
+impl std::fmt::Display for FlowDirection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -263,6 +331,12 @@ pub mod variable {
     pub const CALLER_NAME: &str = "caller.name";
     /// The number the caller dialled.
     pub const DIALLED_NUMBER: &str = "dialled.number";
+    /// Where the dialled number goes, once a Destination block has read it: `emergency`, `internal`,
+    /// `national`, `international`, `premium` or `other`. Empty before then.
+    pub const DIALLED_DESTINATION: &str = "dialled.destination";
+    /// The dialled number in E.164, once a Destination block has read it. Empty when it does not
+    /// normalise, and before the block has run.
+    pub const DIALLED_E164: &str = "dialled.e164";
     /// Prefixes reserved for built-in variables.
     pub const RESERVED_PREFIXES: [&str; 2] = ["caller.", "dialled."];
 }
@@ -486,6 +560,8 @@ impl Block {
     pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
             Self::Inbound(_)
+            | Self::Outbound
+            | Self::Destination
             | Self::SetVariable(_)
             | Self::MatchVariable(_)
             | Self::Reject(_)
@@ -521,11 +597,21 @@ impl Flow {
         self.nodes.iter().find(|node| &node.id == id)
     }
 
-    /// The entry nodes (a valid flow has exactly one).
+    /// The entry nodes (a valid flow has exactly one, and so exactly one direction).
     pub fn entries(&self) -> impl Iterator<Item = &Node> {
         self.nodes
             .iter()
-            .filter(|node| node.block.kind() == BlockKind::Inbound)
+            .filter(|node| matches!(node.block.kind(), BlockKind::Inbound | BlockKind::Outbound))
+    }
+
+    /// Which way the calls this flow handles are going, from its entry block. `None` for a flow with
+    /// no entry, which the validator refuses; a flow with more than one takes the first entry's
+    /// direction, and the validator refuses that too.
+    pub fn direction(&self) -> Option<FlowDirection> {
+        Some(match self.entries().next()?.block.kind() {
+            BlockKind::Outbound => FlowDirection::Outbound,
+            _ => FlowDirection::Inbound,
+        })
     }
 
     /// Where the cable on `node`'s `port` leads, if it is connected.

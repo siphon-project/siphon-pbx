@@ -16,6 +16,8 @@ use siphon_pbx_flow::model::Block;
 fn samples() -> Vec<Value> {
     vec![
         json!({ "type": "inbound", "numbers": ["+15550100"] }),
+        json!({ "type": "outbound" }),
+        json!({ "type": "destination" }),
         json!({ "type": "time_schedule", "schedule": "office" }),
         json!({ "type": "override", "toggle": "night" }),
         json!({ "type": "set_variable", "name": "language", "value": { "from": "static", "value": "nl" } }),

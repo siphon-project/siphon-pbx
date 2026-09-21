@@ -70,6 +70,29 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 ports: &[port::NEXT],
             },
         ),
+        BlockKind::Outbound => (
+            "Outbound call",
+            Family::Start,
+            "Where calls your people place start.",
+            PortRule::Fixed {
+                ports: &[port::NEXT],
+            },
+        ),
+        BlockKind::Destination => (
+            "Destination",
+            Family::Route,
+            "Branch on where the dialled number goes.",
+            PortRule::Fixed {
+                ports: &[
+                    port::EMERGENCY,
+                    port::INTERNAL,
+                    port::NATIONAL,
+                    port::INTERNATIONAL,
+                    port::PREMIUM,
+                    port::OTHER,
+                ],
+            },
+        ),
         BlockKind::TimeSchedule => (
             "Time schedule",
             Family::Route,
@@ -203,7 +226,7 @@ pub struct CallVariable {
 
 /// The call's own variables, in the order the editor lists them. The flow contract test fails when
 /// [`variable`] declares one this does not list.
-pub const CALL_VARIABLES: [CallVariable; 3] = [
+pub const CALL_VARIABLES: [CallVariable; 5] = [
     CallVariable {
         name: variable::CALLER_NUMBER,
         description: "The caller's number.",
@@ -215,5 +238,13 @@ pub const CALL_VARIABLES: [CallVariable; 3] = [
     CallVariable {
         name: variable::DIALLED_NUMBER,
         description: "The number the caller dialled.",
+    },
+    CallVariable {
+        name: variable::DIALLED_DESTINATION,
+        description: "Where the dialled number goes, once a Destination block has read it.",
+    },
+    CallVariable {
+        name: variable::DIALLED_E164,
+        description: "The dialled number in E.164, once a Destination block has read it.",
     },
 ];

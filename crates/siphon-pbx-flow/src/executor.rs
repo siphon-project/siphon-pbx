@@ -19,6 +19,7 @@ use serde::Serialize;
 use crate::directory::Directory;
 use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId};
 use crate::model::{Block, Flow, IvrMenu, RejectCause, RingStrategy, ValueSource, port, variable};
+use crate::numbers;
 use crate::queue::FailoverReason;
 use crate::schedule::ScheduleOutcome;
 
@@ -411,6 +412,41 @@ impl CallExecutor {
                         self.variable(variable::CALLER_NUMBER)
                     );
                     self.follow(&node.id, port::NEXT, reason, now, out)
+                }
+                Block::Outbound => {
+                    let reason = format!(
+                        "call to {} from {}",
+                        self.variable(variable::DIALLED_NUMBER),
+                        self.variable(variable::CALLER_NUMBER)
+                    );
+                    self.follow(&node.id, port::NEXT, reason, now, out)
+                }
+                Block::Destination => {
+                    let dialled = self.variable(variable::DIALLED_NUMBER).to_owned();
+                    let read = match directory.number_plan() {
+                        Some(plan) => numbers::read(plan, &dialled),
+                        // Without a plan nothing places the number in a country. Saying so beats
+                        // guessing one, and the validator warns about it on the canvas.
+                        None => numbers::DialledNumber {
+                            dialled: dialled.clone(),
+                            e164: None,
+                            destination: numbers::Destination::Other,
+                        },
+                    };
+                    let reason = match &read.e164 {
+                        Some(e164) => format!("{dialled} is {e164}, {}", read.destination),
+                        None => format!("{dialled} is {}", read.destination),
+                    };
+                    let port = read.destination.as_str();
+                    self.variables.insert(
+                        variable::DIALLED_DESTINATION.to_owned(),
+                        read.destination.as_str().to_owned(),
+                    );
+                    self.variables.insert(
+                        variable::DIALLED_E164.to_owned(),
+                        read.e164.clone().unwrap_or_default(),
+                    );
+                    self.follow(&node.id, port, reason, now, out)
                 }
                 Block::TimeSchedule(block) => {
                     let Some(schedule) = directory.schedule(&block.schedule) else {

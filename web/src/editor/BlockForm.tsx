@@ -646,6 +646,22 @@ function Settings({
         </Field>
       );
 
+    case "outbound":
+      return (
+        <span className="hint">
+          Calls your people place start here, as do calls an inbound flow diverts back out. Nothing to
+          set.
+        </span>
+      );
+
+    case "destination":
+      return (
+        <span className="hint">
+          Reads the dialled number against the organisation's dialling plan and branches on where it
+          goes. Set the plan in Settings.
+        </span>
+      );
+
     case "hang_up":
       return <span className="hint">The call ends here. Nothing to set.</span>;
   }

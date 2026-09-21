@@ -6689,3 +6689,51 @@ async fn an_organisation_sets_its_dialling_plan_and_keeps_it_to_itself() {
 
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn a_flow_is_made_either_for_calls_coming_in_or_for_calls_going_out() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+
+    // A client that says nothing still gets the inbound flow it has always got.
+    let inbound = office
+        .json("POST", "/api/v1/flows", json!({ "name": "Main line" }))
+        .await;
+    assert_eq!(inbound.status, StatusCode::CREATED, "{}", inbound.body);
+    assert_eq!(
+        inbound.body["draft"]["nodes"][0]["block"]["type"],
+        "inbound"
+    );
+
+    let outbound = office
+        .json(
+            "POST",
+            "/api/v1/flows",
+            json!({ "name": "Going out", "direction": "outbound" }),
+        )
+        .await;
+    assert_eq!(outbound.status, StatusCode::CREATED, "{}", outbound.body);
+    assert_eq!(
+        outbound.body["draft"]["nodes"][0]["block"]["type"],
+        "outbound"
+    );
+    // It claims no numbers, so unlike an inbound flow it has nothing left to ask for.
+    assert_eq!(outbound.body["numbers"], json!([]));
+    assert_eq!(
+        outbound.body["validation"]["issues"],
+        json!([]),
+        "a new outbound flow is ready to publish"
+    );
+
+    // A direction that is not one of the two is refused rather than guessed at.
+    let nonsense = office
+        .json(
+            "POST",
+            "/api/v1/flows",
+            json!({ "name": "Sideways", "direction": "sideways" }),
+        )
+        .await;
+    assert_eq!(nonsense.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    test.finish().await.expect("cleanup");
+}
