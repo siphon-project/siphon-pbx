@@ -108,6 +108,11 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
+# A cancelled or timed-out job kills this script with a signal, and bash runs an EXIT trap for one
+# only if the signal itself is trapped. Without these the stack is left running on the runner,
+# holding volumes no prune can reclaim.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # request <host> <cookie jar> <method> <path> [json body]
 request() {

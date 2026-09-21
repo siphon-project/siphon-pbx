@@ -170,6 +170,11 @@ jobs:
       - run: deploy/e2e/telephony.sh
         env:
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      # Runs even when the job is cancelled or times out, which is the one case the script's own
+      # trap cannot cover, and sweeps what an earlier run left behind.
+      - name: tear the stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
   # HTTPS in front of the telephony stack: Caddy from its digest-pinned official image, issuing from
   # its own authority through the gate siphon-pbx answers, so a certificate goes only to a name
@@ -183,6 +188,9 @@ jobs:
       - run: deploy/e2e/tls.sh
         env:
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-tls-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: tear the stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-tls-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
   # The MCP endpoint driven by the official MCP client, in each protocol generation the client speaks,
   # against a siphon-pbx built from this commit and a real Postgres. The client is pinned by its
