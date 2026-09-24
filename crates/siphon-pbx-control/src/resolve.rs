@@ -39,9 +39,9 @@ pub enum Resolution {
         flow: Arc<Flow>,
         directory: Arc<StaticDirectory>,
         /// Whether the call arrived on the connection of one of the organisation's own registered
-        /// phones. It decides who pays for a call going out, and how a leg this flow rings is
-        /// carried: two phones talk to each other directly, anything else goes through the relay
-        /// (see [`crate::control::RingMedia`]).
+        /// phones, which is what says a call going out belongs to this organisation, and who pays for
+        /// it. It decided how a rung leg carried its media too, until every ring became anchored at
+        /// the relay.
         from_registered_phone: bool,
     },
     /// No flow claims the number and it is not an extension to ring.
