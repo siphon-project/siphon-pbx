@@ -126,7 +126,7 @@ if registration is not None:
 
 
 @proxy.on_request("REGISTER")
-def register(request):
+async def register(request):
     # Every REGISTER is logged, with the organisation it belongs to, so a phone that fails to register
     # is not invisible and each tenant's registrations are told apart.
     to_uri = request.to_uri
@@ -142,7 +142,10 @@ def register(request):
         f"{'with credentials' if credentialed else 'unauthenticated'} ua={request.user_agent}"
     )
 
-    if not auth.require_digest(request, realm=realm):
+    # `await`, not a bare call: from 1.10.0 this API is awaitable, and an un-awaited call returns a
+    # coroutine, which is truthy — so `if not ...` would never be taken and every REGISTER would be
+    # treated as authenticated. The handler is `async def` for the same reason.
+    if not await auth.require_digest(request, realm=realm):
         # A 401 challenge has been sent; the phone retries with credentials. A REGISTER that already
         # carried credentials and still fails is a wrong password or a misconfigured authentication
         # name (a common one: an empty auth username) — the failure worth seeing, not a silent 401.
