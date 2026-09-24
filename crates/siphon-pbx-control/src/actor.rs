@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use crate::clock::Clock;
 use siphon_pbx_flow::model::CallerId;
 
-use crate::control::{CallControl, OutboundLeg, RingMedia, VerbError};
+use crate::control::{CallControl, OutboundLeg, VerbError};
 use crate::history::CallHistory;
 use crate::incoming::IncomingCall;
 use crate::mapping::{Action, translate};
@@ -171,22 +171,15 @@ pub async fn run(
             started_at,
         ) => resolution,
     };
-    let (tenant, flow_id, version, flow, directory, from_registered_phone) = match resolution {
+    let (tenant, flow_id, version, flow, directory) = match resolution {
         Ok(Resolution::Live {
             tenant,
             flow_id,
             version,
             flow,
             directory,
-            from_registered_phone,
-        }) => (
-            tenant,
-            flow_id,
-            version,
-            flow,
-            directory,
-            from_registered_phone,
-        ),
+            ..
+        }) => (tenant, flow_id, version, flow, directory),
         Ok(Resolution::Unknown) => {
             tracing::warn!(sip_call_id, %number, "no published flow claims the dialled number; rejecting the call 404");
             return refuse(
@@ -245,7 +238,6 @@ pub async fn run(
         timers: Timers::default(),
         answered: false,
         ringing: Vec::new(),
-        from_registered_phone,
         dialling_out: false,
         recording: None,
         caller_number: handover.call.caller_number.clone(),
@@ -354,9 +346,6 @@ struct Calling<'a> {
     /// The extensions of the ring now under way, so an answer (which the control plane does not tag
     /// with the extension) is recorded against the one that was dialled.
     ringing: Vec<siphon_pbx_flow::ids::ExtensionId>,
-    /// Whether this call came from one of the organisation's own registered phones, which decides
-    /// how a leg it rings is carried. See [`Calling::ring_media`].
-    from_registered_phone: bool,
     /// Whether the dial now under way is a call going out a trunk rather than a phone ringing. The
     /// control plane reports both the same way, so this says which outcome the flow is waiting for.
     dialling_out: bool,
@@ -605,8 +594,7 @@ impl Calling<'_> {
                     aors.push(aor);
                 }
                 self.ringing = targets;
-                let media = self.ring_media(&aors);
-                match self.control.dial(aors, timeout_ms, media).await {
+                match self.control.dial(aors, timeout_ms).await {
                     Ok(()) => Step::Next,
                     // A dial refused up front — no registered contact for the extension, or any other
                     // refusal — means it could not be reached: take the ring's unavailable port. (A
@@ -753,38 +741,6 @@ impl Calling<'_> {
         }
     }
 
-    /// How a ring of these addresses-of-record carries its media.
-    ///
-    /// Anchoring puts siphon-rtp between the two ends, which is the only way a carrier and a desk
-    /// phone can hear each other: the carrier takes plain RTP at a routable address, the phone offers
-    /// SRTP from a private one. It is refused in two shapes, and both of them ring and then fail
-    /// rather than saying so up front, so they are decided here instead:
-    ///
-    /// - **Two of our own phones.** siphon-rtp will not sit between two SDES-SRTP parties, because
-    ///   re-keying one into the other is a transcrypt it does not implement. It refuses as the callee
-    ///   answers, so the call rings, connects and dies as a 500. Passed through, the two phones
-    ///   negotiate with each other exactly as they would have without us.
-    /// - **More than one target.** siphon-sip refuses an anchored dial that resolves to more than one
-    ///   branch ("a two-party allocation cannot safely represent competing fork answers"), so a ring
-    ///   group from outside cannot be anchored at all. It is passed through so the phones at least
-    ///   ring; the caller and whoever answers may not hear each other, and that is an upstream gap,
-    ///   not something to paper over here.
-    fn ring_media(&self, aors: &[String]) -> RingMedia {
-        if self.from_registered_phone {
-            return RingMedia::PassedThrough;
-        }
-        if aors.len() > 1 {
-            tracing::warn!(
-                sip_call_id = self.sip_call_id,
-                targets = aors.len(),
-                "a ring group cannot be anchored at the media relay, which takes one target per \
-                 call; the phones ring but their media is not relayed"
-            );
-            return RingMedia::PassedThrough;
-        }
-        RingMedia::Anchored
-    }
-
     /// Tell the executor the current step could not be carried out; its answer replaces the batch.
     fn fail(
         &self,
@@ -895,8 +851,6 @@ async fn refuse(
         timers: Timers::default(),
         answered: false,
         ringing: Vec::new(),
-        // Nothing is rung on a call that never entered a flow.
-        from_registered_phone: false,
         dialling_out: false,
         recording: None,
         caller_number: String::new(),
@@ -999,7 +953,7 @@ fn command_name(command: &Command) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::{OutboundLeg, RingMedia};
+    use crate::control::OutboundLeg;
     use std::sync::{Mutex, PoisonError};
 
     use siphon_pbx_core::FlowId;
@@ -1028,7 +982,7 @@ mod tests {
         Stop,
         Hangup,
         Reject(u16, &'static str),
-        Dial(Vec<String>, RingMedia),
+        Dial(Vec<String>),
         DialOut(Vec<String>),
     }
 
@@ -1135,18 +1089,7 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::Dial(aors, _) => Some(aors),
-                    _ => None,
-                })
-                .collect()
-        }
-
-        /// How each ring's media was asked to be carried, in the order the rings were placed.
-        fn ring_media(&self) -> Vec<RingMedia> {
-            self.verbs()
-                .into_iter()
-                .filter_map(|verb| match verb {
-                    Verb::Dial(_, media) => Some(media),
+                    Verb::Dial(aors) => Some(aors),
                     _ => None,
                 })
                 .collect()
@@ -1254,11 +1197,11 @@ mod tests {
             let uris: Vec<String> = legs.iter().map(|leg| leg.uri.clone()).collect();
             self.record(Verb::DialOut(uris.clone()));
             // The outcome arrives the same way a ring's does, so the scripted result serves both.
-            self.dial(Vec::new(), timeout_ms, RingMedia::Anchored)
+            self.dial(Vec::new(), timeout_ms)
         }
 
-        fn dial(&self, aors: Vec<String>, _timeout_ms: u64, media: RingMedia) -> VerbFuture<'_> {
-            self.record(Verb::Dial(aors, media));
+        fn dial(&self, aors: Vec<String>, _timeout_ms: u64) -> VerbFuture<'_> {
+            self.record(Verb::Dial(aors));
             let result = self.dial.clone();
             // An accepted dial is followed by its scripted ring outcome; an answered ring then bridges
             // the pair, so the call runs until the caller hangs up (delivered here as its end). A dial
@@ -1788,8 +1731,6 @@ mod tests {
         verbs: Vec<Verb>,
         rejects: Vec<(u16, &'static str)>,
         dials: Vec<Vec<String>>,
-        /// How each ring asked for its media to be carried.
-        ring_media: Vec<RingMedia>,
         prompts_played: Vec<PromptId>,
         records: Vec<CallRecord>,
         claims: Vec<(TenantId, String, jiff::Timestamp)>,
@@ -1841,7 +1782,6 @@ mod tests {
             verbs: control.verbs(),
             rejects: control.rejects(),
             dials: control.dials(),
-            ring_media: control.ring_media(),
             prompts_played: prompts.requested(),
             records: history.records(),
             claims: history.claims(),
@@ -2096,11 +2036,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_ring_for_a_caller_on_one_of_our_own_phones_leaves_the_media_to_the_phones() {
-        // Two desk phones both insist on SDES-SRTP. The relay refuses to sit between two secure
-        // parties (re-keying one into the other is a transcrypt it does not do) and refuses at the
-        // moment the callee answers, so an anchored internal ring rings, connects and then dies as a
-        // 500. The two phones are left to negotiate with each other instead.
+    async fn a_ring_for_a_caller_on_one_of_our_own_phones_is_rung_and_answered() {
+        // An internal call is rung like any other. It used to be the one case left unanchored,
+        // because the relay would not sit between two SDES-SRTP parties; it transcrypts them now, so
+        // there is no shape of ring this executor treats differently. That every ring names the
+        // profile is asserted where the arguments are built (`live::tests`).
         let plan = Plan {
             ring: Some(RingResult::Answered),
             ..Plan::default()
@@ -2113,15 +2053,14 @@ mod tests {
             FakeHistory::default(),
         )
         .await;
-        assert_eq!(finished.ring_media, vec![RingMedia::PassedThrough]);
         assert_eq!(finished.summary.final_code, Some(200));
         assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
     }
 
     #[tokio::test]
-    async fn a_ring_for_a_caller_a_trunk_delivered_is_anchored_at_the_relay() {
+    async fn a_ring_for_a_caller_a_trunk_delivered_is_rung_and_answered() {
         // A carrier takes plain RTP at a routable address and the phone answers SRTP from a private
-        // one, so this pair only works with the relay between them.
+        // one, so this pair only works with the relay between them — which every ring now gets.
         let plan = Plan {
             ring: Some(RingResult::Answered),
             ..Plan::default()
@@ -2133,15 +2072,14 @@ mod tests {
             FakeHistory::default(),
         )
         .await;
-        assert_eq!(finished.ring_media, vec![RingMedia::Anchored]);
         assert_eq!(finished.summary.final_code, Some(200));
     }
 
     #[tokio::test]
-    async fn a_ring_group_from_outside_is_not_anchored_because_the_relay_takes_one_target() {
-        // siphon-sip refuses an anchored dial that resolves to more than one branch, and it refuses
-        // it as a dial failure — so an anchored ring group does not ring at all, it falls straight to
-        // whatever the flow does next.
+    async fn a_ring_group_rings_every_member_in_one_dial() {
+        // Every member goes out as a target of the one dial, which siphon-sip forks. It used to have
+        // to choose between forking and naming a media profile, so a group rang without being heard;
+        // it can do both now.
         let plan = Plan {
             ring: Some(RingResult::Answered),
             ..Plan::default()
@@ -2160,7 +2098,6 @@ mod tests {
                 "sip:202@office.test".to_owned(),
             ]]
         );
-        assert_eq!(finished.ring_media, vec![RingMedia::PassedThrough]);
     }
 
     #[tokio::test]

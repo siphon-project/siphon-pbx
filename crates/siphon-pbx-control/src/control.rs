@@ -47,30 +47,13 @@ pub trait CallControl: Send + Sync + 'static {
     /// `timeout_ms`; siphon-sip forks to each registered contact and, on the first answer, answers the
     /// caller and bridges the pair itself. The outcome arrives as events, not this reply: a ring event
     /// ([`crate::actor::CallInput::RingAnswered`] / `RingBusy` / `RingUnavailable` / `RingNoAnswer`).
-    /// A reply of `Ok` only means the ring was accepted and is under way. `media` says whether the
-    /// leg is anchored at the relay or passed through; see [`RingMedia`].
-    fn dial(&self, aors: Vec<String>, timeout_ms: u64, media: RingMedia) -> VerbFuture<'_>;
+    /// A reply of `Ok` only means the ring was accepted and is under way. Every ring is anchored at
+    /// the relay, whatever it rings and however many targets it resolves to.
+    fn dial(&self, aors: Vec<String>, timeout_ms: u64) -> VerbFuture<'_>;
     /// Place the call out through the trunks in `legs`, trying them in order until one takes it. The
     /// outcome arrives as the same events a ring does; which family the flow reads them as is the
     /// caller's business.
     fn dial_out(&self, legs: Vec<OutboundLeg>, timeout_ms: u64) -> VerbFuture<'_>;
-}
-
-/// Whether a rung leg's media goes through the relay or straight between the two ends.
-///
-/// A leg is anchored when the two ends cannot use each other's media as sent: a carrier takes plain
-/// RTP at a routable address, while a desk phone offers SRTP from a private one, so the relay has to
-/// sit in the middle and own both. Two of the organisation's own phones need none of that — and must
-/// not have it. siphon-rtp refuses to bridge two SDES-SRTP parties, because re-keying one into the
-/// other is a transcrypt it does not implement, and it refuses at the moment the callee answers: the
-/// call rings, the callee picks up and the call is then torn down as a 500. So an internal call is
-/// passed through, and the two phones negotiate with each other as they would have anyway.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RingMedia {
-    /// Put the leg through siphon-rtp, which owns the addresses and the crypto on both sides.
-    Anchored,
-    /// Leave the SDP as sent and let the two ends negotiate with each other.
-    PassedThrough,
 }
 
 /// One attempt at placing a call out: the number as the carrier wants it, the trunk to send it to,

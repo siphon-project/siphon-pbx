@@ -6,7 +6,24 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The telephony stack runs siphon-sip 1.10.0 and siphon-rtp 0.8.0. 1.10.0 makes every scripting API
+  that waits on the network awaitable, so the REGISTER handler is `async def` and awaits the digest
+  check. That `await` is load-bearing rather than cosmetic: an un-awaited call returns a coroutine,
+  which is truthy, so `if not ...` would never be taken and every REGISTER would be treated as
+  authenticated. The end-to-end test that refuses a wrong password is what holds it.
+
 ### Fixed
+
+- Every ring is anchored at the media relay, so both ends of a call can hear each other whatever they
+  are. Two of the organisation's own phones were passed through to each other, and a ring group was
+  passed through as well, because the relay refused a pair of SDES-SRTP parties and refused a dial
+  that both named a media profile and forked. Passing through works only while both phones can reach
+  each other directly: two phones at different sites were handed each other's private address, so an
+  internal call set up perfectly and was silent in both directions. Both refusals are gone upstream,
+  so the executor no longer has a shape of ring it treats differently, and the conditional that chose
+  between them is gone with them.
 
 - A phone behind NAT can be heard, and can hear, on a call the relay carries. It answers with its LAN
   address in `c=` and then sends its media from its NAT's public binding, and under the relay's

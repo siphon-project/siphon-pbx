@@ -8,7 +8,7 @@ use siphon_pbx_core::siphon_sip::ANCHOR_PROFILE;
 use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
-use crate::control::{CallControl, OutboundLeg, RecordingFuture, RingMedia, VerbError, VerbFuture};
+use crate::control::{CallControl, OutboundLeg, RecordingFuture, VerbError, VerbFuture};
 
 /// A handed-over call on the control plane.
 pub struct LiveCall {
@@ -94,30 +94,10 @@ impl CallControl for LiveCall {
         })
     }
 
-    fn dial(&self, aors: Vec<String>, timeout_ms: u64, media: RingMedia) -> VerbFuture<'_> {
+    fn dial(&self, aors: Vec<String>, timeout_ms: u64) -> VerbFuture<'_> {
         Box::pin(async move {
-            let targets: Vec<serde_json::Value> = aors
-                .iter()
-                .map(|aor| serde_json::json!({ "aor": aor }))
-                .collect();
-            // siphon-sip's dial timeout is whole seconds, at least one; round up so a sub-second ring
-            // is not truncated to zero.
-            let timeout_secs = timeout_ms.div_ceil(1000).max(1);
-            let mut arguments = serde_json::json!({
-                "targets": targets,
-                "strategy": "parallel",
-                "timeout": timeout_secs,
-            });
-            if media == RingMedia::Anchored {
-                // Anchored at siphon-rtp, so the phone is offered the relay's address and the
-                // transport a desk phone expects rather than whatever the other leg sent. Named only
-                // for a leg that needs it: a profile on a phone-to-phone call asks the relay for a
-                // transcrypt it refuses, and the call dies as the callee answers.
-                arguments["profile"] =
-                    serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_PROFILE);
-            }
             self.call
-                .command("dial", arguments)
+                .command("dial", ring_arguments(&aors, timeout_ms))
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -288,9 +268,72 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
     }
 }
 
+/// The `dial` arguments for ringing `aors` as B-legs, for at most `timeout_ms`.
+///
+/// Always anchored at siphon-rtp: the phone is offered the relay's address and the transport a desk
+/// phone expects rather than whatever the other leg sent. Every ring needs it. A phone answers SRTP
+/// from an address on its own LAN, which another site cannot reach and a carrier cannot use, so the
+/// relay has to own both sides — including between two of the organisation's own phones, which sit
+/// behind different NATs as often as not. Both of the reasons this used to be conditional were
+/// upstream refusals that no longer hold: siphon-rtp bridges two SDES-SRTP parties as a transcrypt
+/// (0.8.0), and a dial naming a profile can fork to more than one branch (siphon-sip 1.10.0).
+fn ring_arguments(aors: &[String], timeout_ms: u64) -> serde_json::Value {
+    let targets: Vec<serde_json::Value> = aors
+        .iter()
+        .map(|aor| serde_json::json!({ "aor": aor }))
+        .collect();
+    // siphon-sip's dial timeout is whole seconds, at least one; round up so a sub-second ring is not
+    // truncated to zero.
+    let timeout_secs = timeout_ms.div_ceil(1000).max(1);
+    serde_json::json!({
+        "targets": targets,
+        "strategy": "parallel",
+        "timeout": timeout_secs,
+        "profile": siphon_pbx_core::siphon_sip::PHONE_PROFILE,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_ring_is_anchored_at_the_relay() {
+        let arguments = ring_arguments(&["sip:201@office.test".to_owned()], 20_000);
+        assert_eq!(
+            arguments["profile"],
+            serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_PROFILE),
+            "a phone answers SRTP from its own LAN, so the relay owns both sides"
+        );
+        assert_eq!(arguments["strategy"], "parallel");
+        assert_eq!(arguments["timeout"], 20);
+    }
+
+    #[test]
+    fn a_ring_group_is_anchored_too_and_keeps_every_target() {
+        // siphon-sip 1.10.0 forks a profiled dial, offering the one anchored body to every branch, so
+        // a group no longer has to choose between ringing and being heard.
+        let arguments = ring_arguments(
+            &[
+                "sip:201@office.test".to_owned(),
+                "sip:202@office.test".to_owned(),
+            ],
+            20_000,
+        );
+        assert_eq!(
+            arguments["profile"],
+            serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_PROFILE)
+        );
+        assert_eq!(
+            arguments["targets"],
+            serde_json::json!([{ "aor": "sip:201@office.test" }, { "aor": "sip:202@office.test" }])
+        );
+    }
+
+    #[test]
+    fn a_sub_second_ring_is_not_truncated_to_no_ring_at_all() {
+        let arguments = ring_arguments(&["sip:201@office.test".to_owned()], 400);
+        assert_eq!(arguments["timeout"], 1);
+    }
 
     #[test]
     fn a_call_that_no_longer_exists_is_gone_not_a_failure() {
