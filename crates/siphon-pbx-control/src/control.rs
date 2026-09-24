@@ -57,12 +57,25 @@ pub trait CallControl: Send + Sync + 'static {
 }
 
 /// One attempt at placing a call out: the number as the carrier wants it, the trunk to send it to,
-/// and the headers that branch carries (the caller ID, and a diverted call's history).
+/// the identity the branch presents, and the headers it carries (a diverted call's history).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundLeg {
     /// The request URI, which keeps its shape whatever the next hop is.
     pub uri: String,
     /// Where the INVITE actually goes: the trunk's host, port and transport.
     pub next_hop: String,
+    /// The `From` user this branch presents: the identity the trunk authenticates as.
+    ///
+    /// Per branch rather than per call, because the identity a carrier accepts belongs to that
+    /// carrier: a hunt down a list of trunks presents a different one on each. Left unset, the
+    /// framework puts the caller there — an extension, which a carrier that looks its account up by
+    /// the `From` user does not recognise, so it challenges the INVITE and goes on challenging it
+    /// however correct the digest is.
+    pub from: Option<String>,
+    /// The number to show the called party, asserted rather than claimed. A bare SIP URI.
+    pub p_asserted_identity: Option<String>,
+    /// A withheld caller rides a `Privacy` header here rather than the control plane's typed
+    /// `privacy`, which anonymises `From` — and an anonymous `From` is one a carrier keying on that
+    /// user does not recognise, which is the whole fault this identity exists to fix.
     pub headers: Vec<(String, String)>,
 }

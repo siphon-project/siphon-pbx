@@ -623,11 +623,12 @@ impl Calling<'_> {
                 let mut legs = Vec::with_capacity(trunks.len());
                 for trunk in &trunks {
                     match services.resolver.trunk_route(tenant, trunk.as_str()).await {
-                        Ok(Some(next_hop)) => legs.push(OutboundLeg {
-                            uri: format!("sip:{number}@{}", host_of(&next_hop)),
-                            next_hop,
-                            headers: caller_id_headers(&caller_id, &self.caller_number),
-                        }),
+                        Ok(Some(route)) => legs.push(outbound_leg(
+                            &number,
+                            route,
+                            &caller_id,
+                            &self.caller_number,
+                        )),
                         // A trunk a flow still names but storage no longer has is one route gone,
                         // not the end of the call: the others are still worth trying.
                         Ok(None) => tracing::warn!(
@@ -913,21 +914,75 @@ fn host_of(next_hop: &str) -> &str {
     without_scheme.split(';').next().unwrap_or(without_scheme)
 }
 
-/// The headers one outbound branch carries. A carrier will not present a number it did not assign,
-/// so anything but the trunk's own may still arrive withheld; that is the carrier's call, not ours.
-fn caller_id_headers(caller_id: &CallerId, caller_number: &str) -> Vec<(String, String)> {
+/// The host alone, for an identity URI.
+///
+/// An account is `user@host`: the port the INVITE happens to be sent to is not part of who the call
+/// says it is, and a carrier matching the `From` host has no reason to expect one. The request URI
+/// keeps [`host_of`], port and all, which is the shape carriers already take from us.
+fn hostname_of(next_hop: &str) -> &str {
+    let host = host_of(next_hop);
+    // An IPv6 literal carries its own colons inside brackets, so only a port after `]` is dropped.
+    match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((literal, _port)) => &host[..literal.len() + 2],
+            None => host,
+        },
+        None => host.split(':').next().unwrap_or(host),
+    }
+}
+
+/// One branch of a call going out: where it goes, and who it says it is.
+///
+/// The `From` user is the trunk's own account, not the caller: a carrier looks its account up there,
+/// and the extension the framework would otherwise put there matches nothing, so the INVITE is
+/// challenged however correct the digest is. The number to show the called party is asserted beside
+/// it. A trunk authenticating by source address has no account to present and names no identity —
+/// naming an empty one would be refused as a malformed URI before anything rang.
+fn outbound_leg(
+    number: &str,
+    route: crate::resolve::TrunkRoute,
+    caller_id: &CallerId,
+    caller_number: &str,
+) -> OutboundLeg {
+    let host = host_of(&route.next_hop).to_owned();
+    let hostname = hostname_of(&route.next_hop).to_owned();
+    OutboundLeg {
+        uri: format!("sip:{number}@{host}"),
+        from: route
+            .identity
+            .as_deref()
+            .map(|identity| format!("sip:{identity}@{hostname}")),
+        p_asserted_identity: asserted_identity(caller_id, caller_number, &hostname),
+        headers: caller_id_headers(caller_id),
+        next_hop: route.next_hop,
+    }
+}
+
+/// The number a branch out `host` asserts as the caller, for the caller-ID policy the flow chose.
+///
+/// This is what the called party is shown. It is not what the carrier authenticates: that is the
+/// trunk's own identity in `From` (see [`crate::control::OutboundLeg::from`]), and asserting a number
+/// here never replaces it — a carrier keying on the `From` user is not looking at this header at all.
+fn asserted_identity(caller_id: &CallerId, caller_number: &str, host: &str) -> Option<String> {
     match caller_id {
-        // Nothing to say: the trunk's own identity is what siphon-sip puts on it.
-        CallerId::Trunk => Vec::new(),
-        CallerId::Fixed { number } => {
-            vec![("P-Asserted-Identity".to_owned(), format!("<sip:{number}>"))]
+        // Nothing to assert: the number the trunk's own account presents is the carrier's to choose.
+        CallerId::Trunk | CallerId::Withheld => None,
+        CallerId::Fixed { number } => Some(format!("sip:{number}@{host}")),
+        CallerId::Caller if !caller_number.is_empty() => {
+            Some(format!("sip:{caller_number}@{host}"))
         }
-        CallerId::Caller if !caller_number.is_empty() => vec![(
-            "P-Asserted-Identity".to_owned(),
-            format!("<sip:{caller_number}>"),
-        )],
-        CallerId::Caller => Vec::new(),
+        CallerId::Caller => None,
+    }
+}
+
+/// The headers a branch carries for its caller-ID policy, beside the identity fields.
+fn caller_id_headers(caller_id: &CallerId) -> Vec<(String, String)> {
+    match caller_id {
+        // RFC 3323: ask the next hop to withhold the identity. Deliberately a header rather than the
+        // control plane's typed `privacy`, whose `restricted` anonymises `From` as well — which would
+        // take the trunk's identity off the one header the carrier looks its account up in.
         CallerId::Withheld => vec![("Privacy".to_owned(), "id".to_owned())],
+        CallerId::Trunk | CallerId::Fixed { .. } | CallerId::Caller => Vec::new(),
     }
 }
 
@@ -954,6 +1009,102 @@ fn command_name(command: &Command) -> &'static str {
 mod tests {
     use super::*;
     use crate::control::OutboundLeg;
+
+    #[test]
+    fn an_identity_uri_names_the_host_without_the_port() {
+        assert_eq!(
+            hostname_of("sip:carrier.test:5060;transport=udp"),
+            "carrier.test"
+        );
+        assert_eq!(
+            hostname_of("sip:carrier.test;transport=tcp"),
+            "carrier.test"
+        );
+        assert_eq!(
+            hostname_of("sip:[2001:db8::1]:5060;transport=udp"),
+            "[2001:db8::1]"
+        );
+        assert_eq!(
+            hostname_of("sip:[2001:db8::1];transport=udp"),
+            "[2001:db8::1]"
+        );
+    }
+
+    /// A trunk reachable at `carrier.test`, authenticating as `account`.
+    fn carrier_route() -> crate::resolve::TrunkRoute {
+        crate::resolve::TrunkRoute {
+            next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
+            identity: Some("account".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_call_out_says_it_comes_from_the_trunks_own_account() {
+        let leg = outbound_leg("+15550100", carrier_route(), &CallerId::Trunk, "203");
+        assert_eq!(
+            leg.from.as_deref(),
+            Some("sip:account@carrier.test"),
+            "the carrier keys its account lookup on this user, not on the extension"
+        );
+        assert_eq!(
+            leg.uri, "sip:+15550100@carrier.test:5060",
+            "the request URI keeps the next hop's port, as it already did"
+        );
+        assert_eq!(leg.p_asserted_identity, None);
+    }
+
+    #[test]
+    fn a_trunk_authenticating_by_address_presents_no_identity() {
+        let route = crate::resolve::TrunkRoute {
+            identity: None,
+            ..carrier_route()
+        };
+        let leg = outbound_leg("+15550100", route, &CallerId::Trunk, "203");
+        assert_eq!(leg.from, None);
+    }
+
+    #[test]
+    fn the_caller_id_the_flow_chose_is_asserted_beside_the_account() {
+        let fixed = outbound_leg(
+            "+15550100",
+            carrier_route(),
+            &CallerId::Fixed {
+                number: "+15550123".to_owned(),
+            },
+            "203",
+        );
+        assert_eq!(fixed.from.as_deref(), Some("sip:account@carrier.test"));
+        assert_eq!(
+            fixed.p_asserted_identity.as_deref(),
+            Some("sip:+15550123@carrier.test")
+        );
+
+        let caller = outbound_leg("+15550100", carrier_route(), &CallerId::Caller, "+15550199");
+        assert_eq!(
+            caller.p_asserted_identity.as_deref(),
+            Some("sip:+15550199@carrier.test")
+        );
+
+        // Nothing to pass on: asserting an empty number would be a malformed URI.
+        let unknown = outbound_leg("+15550100", carrier_route(), &CallerId::Caller, "");
+        assert_eq!(unknown.p_asserted_identity, None);
+    }
+
+    #[test]
+    fn a_withheld_caller_asks_the_carrier_to_withhold_but_keeps_the_account_visible() {
+        let leg = outbound_leg("+15550100", carrier_route(), &CallerId::Withheld, "203");
+        assert_eq!(
+            leg.headers,
+            vec![("Privacy".to_owned(), "id".to_owned())],
+            "RFC 3323 asks the next hop to withhold it"
+        );
+        assert_eq!(
+            leg.from.as_deref(),
+            Some("sip:account@carrier.test"),
+            "the typed privacy would anonymise From and take the account with it"
+        );
+        assert_eq!(leg.p_asserted_identity, None);
+    }
     use std::sync::{Mutex, PoisonError};
 
     use siphon_pbx_core::FlowId;
@@ -1292,6 +1443,8 @@ mod tests {
         registered_aor: Option<String>,
         /// `{trunk}` stands for the trunk's own id, so one fixture serves any of them.
         trunk_route: Option<String>,
+        /// The user the trunk authenticates as, which a call out presents as its `From`.
+        trunk_identity: Option<String>,
         /// Whether the call came from one of the organisation's own registered phones.
         from_registered_phone: bool,
     }
@@ -1303,6 +1456,7 @@ mod tests {
                 sip_domain: Some("office.test".to_owned()),
                 registered_aor: None,
                 trunk_route: Some("sip:carrier.test:5060;transport=udp".to_owned()),
+                trunk_identity: Some("account".to_owned()),
                 from_registered_phone: false,
             }
         }
@@ -1384,7 +1538,13 @@ mod tests {
             trunk: &'a str,
         ) -> crate::resolve::TrunkRouteFuture<'a> {
             let known = self.trunk_route.clone();
-            Box::pin(async move { Ok(known.map(|route| route.replace("{trunk}", trunk))) })
+            let identity = self.trunk_identity.clone();
+            Box::pin(async move {
+                Ok(known.map(|route| crate::resolve::TrunkRoute {
+                    next_hop: route.replace("{trunk}", trunk),
+                    identity,
+                }))
+            })
         }
     }
 

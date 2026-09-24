@@ -62,7 +62,21 @@ pub type RegisteredAorFuture<'a> =
 
 /// Where a trunk's calls are sent, once it has been looked up.
 pub type TrunkRouteFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<String>, siphon_pbx_core::Error>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<Option<TrunkRoute>, siphon_pbx_core::Error>> + Send + 'a>>;
+
+/// How to reach a trunk, and who the call says it is coming from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrunkRoute {
+    /// The next hop the INVITE goes to: `sip:<host>:<port>;transport=<proto>`.
+    pub next_hop: String,
+    /// The user part the trunk authenticates as, when it has one.
+    ///
+    /// A carrier looks its account up by the `From` user, so a call that presents the extension —
+    /// which is what the framework puts there when nobody says otherwise — matches no account and is
+    /// challenged however correct the digest is. The identity the trunk registers with is the one the
+    /// carrier knows; the number to show the called party rides `P-Asserted-Identity` beside it.
+    pub identity: Option<String>,
+}
 
 /// Finds the flow a dialled number enters, and how to reach an extension.
 pub trait FlowResolver: Send + Sync + 'static {
@@ -88,9 +102,8 @@ pub trait FlowResolver: Send + Sync + 'static {
         tenant: &'a TenantId,
         number: &'a str,
     ) -> RegisteredAorFuture<'a>;
-    /// Where a call placed through this trunk is sent: `sip:<host>:<port>;transport=<proto>`, the
-    /// next hop the INVITE goes to while the request URI keeps the dialled number's shape. `None`
-    /// when the trunk no longer exists.
+    /// Where a call placed through this trunk is sent, and the identity it presents. The request
+    /// URI keeps the dialled number's shape. `None` when the trunk no longer exists.
     fn trunk_route<'a>(&'a self, tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a>;
 }
 
@@ -216,12 +229,15 @@ impl FlowResolver for DatabaseResolver {
     fn trunk_route<'a>(&'a self, tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a> {
         Box::pin(async move {
             match trunks::get(&self.database, tenant, &TrunkId::new(trunk)).await {
-                Ok(trunk) => Ok(Some(format!(
-                    "sip:{}:{};transport={}",
-                    trunk.host,
-                    trunk.port,
-                    trunk.transport.as_str()
-                ))),
+                Ok(trunk) => Ok(Some(TrunkRoute {
+                    next_hop: format!(
+                        "sip:{}:{};transport={}",
+                        trunk.host,
+                        trunk.port,
+                        trunk.transport.as_str()
+                    ),
+                    identity: trunk.username,
+                })),
                 // A trunk deleted while a flow still names it is a route that no longer exists, not
                 // an error to end the call on: the flow takes its no-route port and says so.
                 Err(siphon_pbx_core::Error::NotFound(_)) => Ok(None),

@@ -6,6 +6,19 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A call out a trunk says it comes from the trunk's own account, so a carrier that looks its account up
+  by the `From` user recognises it. A B-leg's `From` is the framework's to manage, and left alone it
+  carries the caller — on a call out, the internal extension. A carrier keyed on that user matched no
+  account and challenged the INVITE for ever, however correct the digest was, and asserting the caller
+  ID did not help because that is not the header such a carrier reads. The identity is set per branch,
+  because the number a carrier accepts belongs to that carrier: a hunt down a list of trunks presents
+  each one's own. The caller ID the flow chose is asserted beside it, for the called party. A withheld
+  caller keeps asking through a `Privacy` header rather than the control plane's typed `privacy`,
+  whose `restricted` anonymises `From` — which would take the account off the one header that has to
+  carry it. A trunk that authenticates by source address has no account to present and names nothing.
+
 ### Changed
 
 - The telephony stack runs siphon-sip 1.10.0 and siphon-rtp 0.8.0. 1.10.0 makes every scripting API

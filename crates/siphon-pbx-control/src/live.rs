@@ -106,39 +106,8 @@ impl CallControl for LiveCall {
 
     fn dial_out(&self, legs: Vec<OutboundLeg>, timeout_ms: u64) -> VerbFuture<'_> {
         Box::pin(async move {
-            let targets: Vec<serde_json::Value> = legs
-                .iter()
-                .map(|leg| {
-                    let headers: serde_json::Map<String, serde_json::Value> = leg
-                        .headers
-                        .iter()
-                        .map(|(name, value)| {
-                            (name.clone(), serde_json::Value::String(value.clone()))
-                        })
-                        .collect();
-                    serde_json::json!({
-                        "uri": leg.uri,
-                        "next_hop": leg.next_hop,
-                        "headers": headers,
-                    })
-                })
-                .collect();
-            let timeout_secs = timeout_ms.div_ceil(1000).max(1);
-            // Sequential, not parallel: the trunks are a fallback list, and ringing a carrier on
-            // every one of them at once would place the same call several times over.
             self.call
-                .command(
-                    "dial",
-                    serde_json::json!({
-                        "targets": targets,
-                        "strategy": "sequential",
-                        "timeout": timeout_secs,
-                        // A carrier takes plain RTP at an address it can route to. Without this the
-                        // phone's own SDP goes out untouched: its crypto lines and its private
-                        // connection address, neither of which the carrier can use.
-                        "profile": siphon_pbx_core::siphon_sip::TRUNK_PROFILE,
-                    }),
-                )
+                .command("dial", outbound_arguments(&legs, timeout_ms))
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -293,9 +262,115 @@ fn ring_arguments(aors: &[String], timeout_ms: u64) -> serde_json::Value {
     })
 }
 
+/// The `dial` arguments for placing a call out through `legs`, trying them in order.
+///
+/// Sequential, not parallel: the trunks are a fallback list, and ringing a carrier on every one of
+/// them at once would place the same call several times over.
+///
+/// Each branch carries its own identity rather than the dial carrying one, because the identity a
+/// carrier accepts belongs to that carrier: a hunt down two trunks presents a different `From` on
+/// each, and presenting the wrong one leaves the carrier challenging the INVITE however correct the
+/// digest is. siphon-sip resolves a target's identity against the dial's field by field, and injects
+/// the asserted identity after the header policy, so a preset that strips `P-*` cannot drop it.
+fn outbound_arguments(legs: &[OutboundLeg], timeout_ms: u64) -> serde_json::Value {
+    let targets: Vec<serde_json::Value> = legs
+        .iter()
+        .map(|leg| {
+            let headers: serde_json::Map<String, serde_json::Value> = leg
+                .headers
+                .iter()
+                .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+                .collect();
+            let mut target = serde_json::json!({
+                "uri": leg.uri,
+                "next_hop": leg.next_hop,
+                "headers": headers,
+            });
+            for (field, value) in [
+                ("from", leg.from.as_ref()),
+                ("p_asserted_identity", leg.p_asserted_identity.as_ref()),
+            ] {
+                if let Some(value) = value {
+                    target[field] = serde_json::json!(value);
+                }
+            }
+            target
+        })
+        .collect();
+    serde_json::json!({
+        "targets": targets,
+        "strategy": "sequential",
+        "timeout": timeout_ms.div_ceil(1000).max(1),
+        // A carrier takes plain RTP at an address it can route to. Without this the phone's own SDP
+        // goes out untouched: its crypto lines and its private connection address, neither of which
+        // the carrier can use.
+        "profile": siphon_pbx_core::siphon_sip::TRUNK_PROFILE,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_out_presents_the_trunks_own_identity_as_its_from() {
+        // The carrier looks its account up by the From user. Left to the framework that is the
+        // extension, which matches no account, so the INVITE is challenged for ever.
+        let arguments = outbound_arguments(
+            &[OutboundLeg {
+                uri: "sip:+15550100@carrier.test".to_owned(),
+                next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
+                from: Some("sip:account@carrier.test".to_owned()),
+                p_asserted_identity: Some("sip:+15550123@carrier.test".to_owned()),
+                headers: Vec::new(),
+            }],
+            30_000,
+        );
+        let target = &arguments["targets"][0];
+        assert_eq!(target["from"], "sip:account@carrier.test");
+        assert_eq!(target["p_asserted_identity"], "sip:+15550123@carrier.test");
+        assert_eq!(arguments["strategy"], "sequential");
+        assert_eq!(
+            arguments["profile"],
+            serde_json::json!(siphon_pbx_core::siphon_sip::TRUNK_PROFILE)
+        );
+    }
+
+    #[test]
+    fn each_branch_of_a_hunt_presents_its_own_carriers_identity() {
+        let leg = |host: &str, account: &str| OutboundLeg {
+            uri: format!("sip:+15550100@{host}"),
+            next_hop: format!("sip:{host}:5060;transport=udp"),
+            from: Some(format!("sip:{account}@{host}")),
+            p_asserted_identity: None,
+            headers: Vec::new(),
+        };
+        let arguments = outbound_arguments(
+            &[leg("first.test", "one"), leg("second.test", "two")],
+            30_000,
+        );
+        assert_eq!(arguments["targets"][0]["from"], "sip:one@first.test");
+        assert_eq!(arguments["targets"][1]["from"], "sip:two@second.test");
+    }
+
+    #[test]
+    fn a_trunk_with_no_account_of_its_own_names_no_identity_at_all() {
+        // Authentication by source address: there is no account to present, and naming an empty
+        // `from` would be refused as a malformed URI before anything rang.
+        let arguments = outbound_arguments(
+            &[OutboundLeg {
+                uri: "sip:+15550100@carrier.test".to_owned(),
+                next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
+                from: None,
+                p_asserted_identity: None,
+                headers: Vec::new(),
+            }],
+            30_000,
+        );
+        let target = &arguments["targets"][0];
+        assert!(target.get("from").is_none(), "no from: {target}");
+        assert!(target.get("p_asserted_identity").is_none());
+    }
     #[test]
     fn a_ring_is_anchored_at_the_relay() {
         let arguments = ring_arguments(&["sip:201@office.test".to_owned()], 20_000);
