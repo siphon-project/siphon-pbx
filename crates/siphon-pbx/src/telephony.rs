@@ -87,13 +87,15 @@ pub enum Written {
 /// Write siphon-sip's configuration into `config_directory`, taking the secrets from `secrets`.
 /// `advertised_address` is the address phones and trunks reach this machine at, and
 /// `sip_tls_proxy_cidrs` the networks the TLS proxy opens the re-encrypted SIP hop from (see
-/// [`sip_tls_proxy_cidrs`]).
+/// [`sip_tls_proxy_cidrs`]). `trunk_networks` are the networks the configured trunks are reached at or
+/// send from, which the abuse controls exempt because a carrier cannot clear its own ban score.
 pub fn init(
     secrets: &Path,
     config_directory: &Path,
     advertised_address: &str,
     registrants: Vec<RegistrantEntry>,
     sip_tls_proxy_cidrs: Vec<String>,
+    trunk_networks: Vec<String>,
 ) -> Result<Written, String> {
     // Best effort: an installation without the token simply serves no carriers.
     let gateway_token = secret(secrets, "registration_token").ok();
@@ -144,6 +146,7 @@ pub fn init(
             .unwrap_or_default(),
         registrants,
         sip_tls_proxy_cidrs,
+        trunk_networks,
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
 
@@ -342,11 +345,19 @@ mod tests {
                 &scratch.config(),
                 " 192.0.2.10 ",
                 Vec::new(),
-                proxy_cidrs()
+                proxy_cidrs(),
+                Vec::new()
             ),
             Ok(Written::Created)
         );
-        let expected = render(&Telephony {
+        let expected = render(&rendered_telephony()).expect("render");
+        assert_eq!(scratch.written(), expected);
+    }
+
+    /// What a scratch with secrets and no registration token renders to, so a test that changes one
+    /// setting can say only that.
+    fn rendered_telephony() -> Telephony {
+        Telephony {
             advertised_address: "192.0.2.10".to_owned(),
             local_domains: vec!["192.0.2.10".to_owned()],
             sip_listen: "0.0.0.0:5060".to_owned(),
@@ -367,9 +378,8 @@ mod tests {
             gateway_auth_header: String::new(),
             registrants: Vec::new(),
             sip_tls_proxy_cidrs: proxy_cidrs(),
-        })
-        .expect("render");
-        assert_eq!(scratch.written(), expected);
+            trunk_networks: Vec::new(),
+        }
     }
 
     #[cfg(unix)]
@@ -383,6 +393,7 @@ mod tests {
             "192.0.2.10",
             Vec::new(),
             proxy_cidrs(),
+            Vec::new(),
         )
         .expect("init");
         let mode = std::fs::metadata(scratch.config().join(CONFIG_FILE))
@@ -390,6 +401,36 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_configured_carriers_network_reaches_the_rendered_file() {
+        // The whole point of reading the trunks here: a carrier cannot clear its own ban score, so it
+        // has to be exempt before the abuse controls ever score it. What the exemption then means in the
+        // file — in `security.trusted_cidrs` and pointedly not in the PROXY allowlist — is asserted
+        // where the document is built, in `siphon_sip`'s own tests.
+        let scratch = Scratch::new("carrier-exempt").with_secrets();
+        let carriers = vec!["198.51.100.0/24".to_owned()];
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            "192.0.2.10",
+            Vec::new(),
+            proxy_cidrs(),
+            carriers.clone(),
+        )
+        .expect("init");
+        assert!(
+            scratch.written().contains("198.51.100.0/24"),
+            "the carrier's network never reached the file"
+        );
+        // And it got there as the renderer would write it, rather than by some path of its own.
+        let expected = render(&Telephony {
+            trunk_networks: carriers,
+            ..rendered_telephony()
+        })
+        .expect("render");
+        assert_eq!(scratch.written(), expected);
     }
 
     #[test]
@@ -401,7 +442,8 @@ mod tests {
                 &scratch.config(),
                 "192.0.2.10",
                 Vec::new(),
-                proxy_cidrs()
+                proxy_cidrs(),
+                Vec::new()
             ),
             Ok(Written::Created)
         );
@@ -411,7 +453,8 @@ mod tests {
                 &scratch.config(),
                 "192.0.2.10",
                 Vec::new(),
-                proxy_cidrs()
+                proxy_cidrs(),
+                Vec::new()
             ),
             Ok(Written::Unchanged)
         );
@@ -423,7 +466,8 @@ mod tests {
                 &scratch.config(),
                 "192.0.2.10",
                 Vec::new(),
-                vec!["198.51.100.0/24".to_owned()]
+                vec!["198.51.100.0/24".to_owned()],
+                Vec::new()
             ),
             Ok(Written::Replaced)
         );
@@ -434,7 +478,8 @@ mod tests {
                 &scratch.config(),
                 "198.51.100.7",
                 Vec::new(),
-                proxy_cidrs()
+                proxy_cidrs(),
+                Vec::new()
             ),
             Ok(Written::Replaced)
         );
@@ -457,6 +502,7 @@ mod tests {
             "192.0.2.10",
             Vec::new(),
             proxy_cidrs(),
+            Vec::new(),
         )
         .expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
@@ -473,7 +519,8 @@ mod tests {
                     &scratch.config(),
                     address,
                     Vec::new(),
-                    proxy_cidrs()
+                    proxy_cidrs(),
+                    Vec::new()
                 )
                 .is_err(),
                 "{address:?}"
@@ -491,6 +538,7 @@ mod tests {
             "192.0.2.10",
             Vec::new(),
             vec!["192.0.2.7".to_owned()],
+            Vec::new(),
         )
         .expect_err("a bare address is not a CIDR");
         assert!(error.contains("192.0.2.7"), "{error}");

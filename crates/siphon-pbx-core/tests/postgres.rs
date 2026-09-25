@@ -8941,6 +8941,71 @@ fn network_texts(trunk: &Trunk) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn every_network_a_carrier_is_configured_at_is_collected_for_the_abuse_control_exemption() {
+    // A carrier cannot clear its own ban score — a successful digest is what resets one and a trunk
+    // never presents us with one — so siphon-sip's abuse controls have to exempt it, and this is the
+    // fact that exemption is rendered from.
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([9; 32]);
+
+    // An address-authenticated carrier: its source networks are its identity, and the case that matters
+    // most, since it has no credentials at all.
+    trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &TrunkSettings {
+            host: "carrier.example.com".to_owned(),
+            ..ip_trunk("By address", &["198.51.100.0/24", "2001:db8::/32"])
+        },
+    )
+    .await
+    .expect("the address-authenticated trunk");
+    // A digest carrier configured at a literal address and no source networks: the shape the renderer
+    // would otherwise miss entirely.
+    trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            host: "203.0.113.9".to_owned(),
+            source_networks: Vec::new(),
+            ..digest_trunk("By address and digest", Some("carrier secret"))
+        },
+    )
+    .await
+    .expect("the digest trunk at an address");
+    // A digest carrier known only by name: nothing to collect, and nothing invented for it.
+    trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            host: "registrar.example.com".to_owned(),
+            source_networks: Vec::new(),
+            ..digest_trunk("By name", Some("another carrier secret"))
+        },
+    )
+    .await
+    .expect("the digest trunk at a name");
+
+    let networks = trunks::peer_networks(database)
+        .await
+        .expect("the trunk networks");
+    assert_eq!(
+        networks,
+        vec!["198.51.100.0/24", "2001:db8::/32", "203.0.113.9/32"],
+        "ordered, deduplicated, and nothing resolved for the trunk known by name"
+    );
+}
+
+#[tokio::test]
 async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;

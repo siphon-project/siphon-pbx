@@ -104,6 +104,19 @@ pub struct Telephony {
     /// nothing is rendered: a PROXY header lets its sender claim to be any address, so an empty or
     /// unparseable allowlist is the one failure that must not be silent.
     pub sip_tls_proxy_cidrs: Vec<String>,
+    /// Every network a trunk is configured at, as CIDRs, from `trunks::peer_networks`.
+    ///
+    /// Exempt from the abuse controls, and from those alone: they join `security.trusted_cidrs` and
+    /// **not** `listen.tls[].proxy_protocol.from`, because a carrier is a peer we chose to answer, not a
+    /// front entitled to say which phone a request came from. That is the one place the two lists, which
+    /// [`Telephony::sip_tls_proxy_cidrs`] writes together, deliberately differ.
+    ///
+    /// Empty is normal and not an error, unlike the proxy's list: it means no trunk is configured at an
+    /// address yet, and the consequence is a carrier that can be banned rather than a listener that
+    /// drops every connection. An entry that is not a usable CIDR is dropped rather than refused, since
+    /// one malformed row must not stop siphon-sip from starting; the producer validates, so a dropped
+    /// entry is a bug here and not an operator's typo.
+    pub trunk_networks: Vec<String>,
 }
 
 /// A trunk siphon-sip registers to, for `registrant.entries`. The URIs are already formed; the contact
@@ -402,7 +415,8 @@ struct RegistrantYaml<'a> {
     transport: &'a str,
 }
 
-/// The networks siphon-sip exempts from its abuse controls: the TLS proxy's own, and nothing else.
+/// The networks siphon-sip exempts from its abuse controls: the TLS proxy's own, and every network a
+/// trunk is configured at.
 ///
 /// **Kept, narrowly, and for one reason that survives the PROXY protocol.** With the header carrying the
 /// phone's address, a flood of bad digests through the proxy now scores against the phone that sent it,
@@ -422,7 +436,37 @@ struct RegistrantYaml<'a> {
 /// that was only ever about one container.
 ///
 /// Not a substitute for the allowlist next to it: [`ProxyProtocol::from`] does not inherit this list,
-/// because "exempt from abuse controls" must never imply "may claim to be any phone".
+/// because "exempt from abuse controls" must never imply "may claim to be any phone". That distinction
+/// is now load-bearing rather than theoretical — the trunk networks are in this list and **not** in that
+/// one, so a carrier is never scored and also never entitled to say which phone a request came from.
+///
+/// **Why a trunk is here at all.** It is the one peer that cannot clear its own score. A successful
+/// digest resets a source's count, and a carrier never presents one: a trunk authenticated by address
+/// has no credentials, and a registering trunk authenticates to *us*, not the other way round. So any
+/// signal that ever scores a trunk accumulates with nothing to reset it, and the ban that follows costs
+/// every inbound call for its duration — arriving, from the operator's side, as "the carrier stopped
+/// sending us calls". A carrier is a peer the operator configured, so it is exempted the way the front
+/// is, and for a stronger reason: a phone can clear itself, and a trunk cannot. Derived from
+/// [`Telephony::trunk_networks`], which reads the trunks already stored rather than adding a list to
+/// keep in step.
+///
+/// **What that costs, said plainly: a per-organisation setting now reaches a box-wide security control.**
+/// A trunk is created through the authenticated API by a user of one organisation, and siphon-sip has a
+/// single `security:` block, so whoever may add a trunk may put an address of their choosing in this
+/// list. It grants no access on its own — a REGISTER still needs a digest and still has to match its own
+/// AoR — but it does take the ban backstop off that one address, so credentials could be guessed at from
+/// it without the source ever being banned. It is rendered anyway because the alternative was a carrier
+/// that gets banned and takes every inbound call with it, and because the list is only as wide as the
+/// trunks an operator can already see. Narrowing it is a question about who may configure a trunk, not
+/// about this file.
+///
+/// This exempts a trunk from the whole filter, not the ban store alone, because siphon-sip has no
+/// narrower control: `AutoBanStore::new` takes `trusted_cidrs` and nothing else, and the transport ACL's
+/// own allow list cannot serve — it is whitelist-only (a non-empty one drops every source not in it) and
+/// it is consulted *after* the ban check, so an entry there would not exempt anything. What a trunk
+/// therefore also escapes is `rate_limit` and `scanner_block`, and both are acceptable on this peer: a
+/// carrier is the one legitimate source that could ever approach the request ceiling, and it will never
+/// send a scanner's `User-Agent`.
 ///
 /// **What the exemption means for each guard below, now that there are guards.** The list is consulted
 /// with whatever address the caller is being judged by, and on the TLS hop that is the phone's, because
@@ -473,17 +517,20 @@ struct ScannerBlock {
 /// load-bearing — a REGISTER carrying no credentials is the RFC 3261 §22.2 opening leg of
 /// challenge-response, so counting it would ban phones for behaving correctly.
 ///
-/// **One signal reaches this store from the transaction layer, and on this deployment that is a hazard
-/// worth naming.** A non-ACK INVITE server-transaction timeout (Timer H) scores 1 against the
-/// originator. siphon-sip answers a `CANCEL` with `481` here and cancels nothing — its B2BUA cancel
-/// route is gated on a script being present and this PBX is script-free (upstream P24) — so an
-/// abandoned ring runs to the dial timeout and the caller is sent a final it has already stopped
-/// expecting. A caller that does not `ACK` that final scores 1. Every inbound call shares the carrier's
-/// one address, and an IP-identified trunk never authenticates, so nothing ever resets its count: ten
-/// such calls inside `window_secs` would ban the trunk and stop inbound calling for
-/// [`FAILED_AUTH_BAN_DURATION_SECS`]. Weight 1 against a threshold of 10 is the margin, not a guarantee
-/// — **P24 is the fix, and until it lands `siphon_auth_failures_total` on the trunk's address is the
-/// thing to watch.**
+/// **A carrier is never scored at all, and that is not a nicety.** It is the one peer that cannot clear
+/// its own count: a successful digest is what resets a source, and a trunk never presents us with one —
+/// authenticated by address it has no credentials, and registering it authenticates to *us*. So any
+/// signal that ever reached a trunk would accumulate with nothing to reset it, every inbound call shares
+/// that one address, and the ban would read from the outside as "the carrier stopped sending us calls".
+/// Every configured trunk network is therefore in [`Security::trusted_cidrs`], derived from
+/// [`Telephony::trunk_networks`].
+///
+/// One signal does reach this store from the transaction layer — a non-ACK INVITE server-transaction
+/// timeout (Timer H) scores 1 against the originator — and the abandoned-ring path that looked like a way
+/// into it turns out not to be one. Timer H is armed only after a **non-2xx** final has been sent; with
+/// the `CANCEL` gate of upstream P24 a script-free deployment answers the abandoned call at its voicemail
+/// step instead, so the final is a `200 OK`, captured twice as ACKed within 1.5 ms. What P24 costs there
+/// is a recorded silence and a CDR claiming an answer, not a ban.
 #[derive(Serialize)]
 struct FailedAuthBan {
     threshold: u32,
@@ -864,6 +911,9 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     for cidr in &telephony.sip_tls_proxy_cidrs {
         fields.push(("TLS proxy network", cidr));
     }
+    for cidr in &telephony.trunk_networks {
+        fields.push(("trunk network", cidr));
+    }
     for entry in &telephony.registrants {
         fields.push(("trunk address of record", &entry.aor));
         fields.push(("trunk registrar", &entry.registrar));
@@ -896,6 +946,18 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         .iter()
         .map(String::as_str)
         .collect();
+    // Who the abuse controls never score: the front, and every network a trunk is configured at. The
+    // front is here because it holds a connection slot per phone in the accept loop; a trunk is here
+    // because it is the one peer that cannot clear its own score — a successful digest is what resets
+    // one, and a carrier never presents us with one — so any signal against it accumulates until it is
+    // banned and every inbound call stops. The order is the proxy first, then the trunks as read, so the
+    // same settings always render the same file.
+    let mut exempt_networks: Vec<&str> = proxy_networks.clone();
+    for cidr in &telephony.trunk_networks {
+        if is_usable_cidr(cidr) && !exempt_networks.contains(&cidr.as_str()) {
+            exempt_networks.push(cidr);
+        }
+    }
     let registrant = (!telephony.registrants.is_empty()).then(|| Registrant {
         entries: telephony
             .registrants
@@ -1027,7 +1089,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             },
         },
         security: Security {
-            trusted_cidrs: proxy_networks,
+            trusted_cidrs: exempt_networks,
             rate_limit: RateLimit {
                 window_secs: RATE_LIMIT_WINDOW_SECS,
                 max_requests: RATE_LIMIT_MAX_REQUESTS,
@@ -1078,6 +1140,15 @@ mod tests {
             gateway_auth_header: "Bearer test-token".to_owned(),
             registrants: Vec::new(),
             sip_tls_proxy_cidrs: vec!["192.0.2.7/32".to_owned()],
+            trunk_networks: Vec::new(),
+        }
+    }
+
+    /// The same settings with one carrier configured at `198.51.100.0/24` and another at one address.
+    fn telephony_with_trunk_networks() -> Telephony {
+        Telephony {
+            trunk_networks: vec!["198.51.100.0/24".to_owned(), "203.0.113.9/32".to_owned()],
+            ..telephony()
         }
     }
 
@@ -1592,6 +1663,100 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_carrier_is_never_banned_by_the_abuse_controls() {
+        // A carrier cannot clear its own score — a successful digest is what resets one and it never
+        // presents us with one — so a ban would hold until it expired and cost every inbound call.
+        let yaml = render(&telephony_with_trunk_networks())
+            .unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value =
+            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+        let exempt = trusted_cidrs(&config);
+        assert!(exempt.contains(&"198.51.100.0/24"), "{exempt:?}");
+        assert!(exempt.contains(&"203.0.113.9/32"), "{exempt:?}");
+        // The front keeps its own exemption alongside them.
+        assert!(exempt.contains(&"192.0.2.7/32"), "{exempt:?}");
+    }
+
+    #[test]
+    fn an_address_no_trunk_is_configured_at_is_not_exempt() {
+        let yaml = render(&telephony_with_trunk_networks())
+            .unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value =
+            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+        let exempt = trusted_cidrs(&config);
+        for stranger in [
+            "198.51.100.0/16",
+            "203.0.113.10/32",
+            "192.0.2.8/32",
+            "0.0.0.0/0",
+        ] {
+            assert!(
+                !exempt.contains(&stranger),
+                "{stranger} is exempt and nothing configured it"
+            );
+        }
+        // And the exemption is only as wide as what was configured: three entries, not a range around
+        // them.
+        assert_eq!(exempt.len(), 3, "{exempt:?}");
+    }
+
+    #[test]
+    fn a_carrier_is_exempt_from_the_controls_but_may_not_speak_for_a_phone() {
+        // The two lists answer different questions and this is where they part: a PROXY header lets its
+        // sender claim to be any address, so only the front we terminate TLS at is in `from`. A carrier
+        // in there could assert a phone's address and inherit that phone's identity.
+        let yaml = render(&telephony_with_trunk_networks())
+            .unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value =
+            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+        assert_eq!(proxy_protocol_from(&config), vec!["192.0.2.7/32"]);
+        for carrier in ["198.51.100.0/24", "203.0.113.9/32"] {
+            assert!(
+                !proxy_protocol_from(&config).contains(&carrier),
+                "{carrier} may assert a phone's address"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trunk_network_that_is_not_a_usable_cidr_is_left_out_rather_than_stopping_the_stack() {
+        // The opposite choice from the proxy's list, which refuses to render at all: one malformed trunk
+        // row must not keep siphon-sip from starting, and the cost of dropping it is one carrier that
+        // can be banned rather than a listener that drops every connection.
+        let mut telephony = telephony();
+        telephony.trunk_networks = vec![
+            "198.51.100.7".to_owned(), // an address with no prefix
+            "not-a-network".to_owned(),
+            "0.0.0.0/0".to_owned(),      // would exempt the whole internet
+            "203.0.113.9/32".to_owned(), // the one usable entry
+        ];
+        let yaml = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value =
+            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+        assert_eq!(
+            trusted_cidrs(&config),
+            vec!["192.0.2.7/32", "203.0.113.9/32"]
+        );
+    }
+
+    #[test]
+    fn the_same_trunks_always_render_the_same_exemptions() {
+        // `trusted_cidrs` is built by appending to the proxy's list, so its order has to come from the
+        // input and not from a set.
+        assert_eq!(
+            render(&telephony_with_trunk_networks()),
+            render(&telephony_with_trunk_networks())
+        );
+        let mut duplicated = telephony_with_trunk_networks();
+        duplicated.trunk_networks.push("192.0.2.7/32".to_owned());
+        let yaml = render(&duplicated).unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value =
+            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+        // A trunk configured at the front's own address does not double the entry.
+        assert_eq!(trusted_cidrs(&config).len(), 3);
+    }
+
+    #[test]
     fn only_the_fronting_proxy_is_exempt_from_the_abuse_controls() {
         // Not the private address space it happens to sit in. The proxy still holds a connection slot
         // per inbound connection while its PROXY header is read, so it keeps the exemption; nothing
@@ -1621,9 +1786,12 @@ mod tests {
     }
 
     #[test]
-    fn the_allowlist_and_the_exemption_are_written_from_the_same_networks() {
+    fn every_front_is_written_into_both_the_allowlist_and_the_exemption() {
         // Two different powers granted to the same front. siphon-sip will not let one stand in for the
-        // other — its `from` has no fallback to trusted_cidrs — so both are rendered explicitly.
+        // other — its `from` has no fallback to trusted_cidrs — so both are rendered explicitly. The
+        // exemption also holds the trunk networks, which the allowlist must never (see
+        // `a_carrier_is_exempt_from_the_controls_but_may_not_speak_for_a_phone`); with none configured
+        // the two lists coincide, and this is the case that pins the front into both.
         let mut telephony = telephony();
         telephony.sip_tls_proxy_cidrs =
             vec!["192.0.2.7/32".to_owned(), "2001:db8::7/128".to_owned()];
@@ -1635,6 +1803,16 @@ mod tests {
             vec!["192.0.2.7/32", "2001:db8::7/128"]
         );
         assert_eq!(trusted_cidrs(&config), proxy_protocol_from(&config));
+        // And a front stays in both once a carrier is configured, rather than being displaced by it.
+        let mut with_carrier = telephony;
+        with_carrier.trunk_networks = vec!["198.51.100.0/24".to_owned()];
+        let yaml = render(&with_carrier).unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value =
+            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+        for front in ["192.0.2.7/32", "2001:db8::7/128"] {
+            assert!(proxy_protocol_from(&config).contains(&front), "{front}");
+            assert!(trusted_cidrs(&config).contains(&front), "{front}");
+        }
     }
 
     #[test]

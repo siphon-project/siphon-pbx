@@ -107,6 +107,17 @@ All notable changes to siphon-pbx are documented here. The format follows
   runs, and a scanner on plain UDP has each probe dropped but earns no ban, since a forgeable source
   address must never let one datagram get somebody else's blocked.
 
+  **A configured carrier is never scored by any of it**, because it is the one peer that cannot clear its
+  own score: a successful digest is what resets a source, and a trunk never presents one — authenticated
+  by address it has no credentials, and a registering trunk authenticates to us rather than the other way
+  round. Left scorable, any signal that ever reached a trunk would accumulate with nothing to reset it,
+  every inbound call shares that one address, and the ban would show up as "the carrier stopped sending
+  us calls". The exemption is read from the trunks already stored — the source networks declared for a
+  trunk, and its host where that host is an address — so there is no second list to keep in step, and a
+  carrier known only by a DNS name is exempt once its source networks are filled in, since resolving here
+  would freeze one lookup into a file that outlives it. A carrier is exempt from the abuse controls and
+  is still not allowed to say which phone a request came from: that stays the fronting proxy's alone.
+
 - **A host-network deployment shape**, `deploy/docker-compose.host.yml` (with
   `deploy/docker-compose.tls-host.yml` for the proxy), where every service binds the
   machine's own namespace instead of publishing ports into it. A published port costs a `docker-proxy`

@@ -826,6 +826,67 @@ fn opened(row: &Row, key: &MasterKey) -> Result<RegisteringTrunk> {
     })
 }
 
+/// Every network a trunk of any organisation is configured at, as CIDRs, ordered and without
+/// duplicates. Needs no master key: nothing here is sealed.
+///
+/// **What it is for.** siphon-sip's abuse controls ban a source that keeps failing, and a carrier is the
+/// one peer that can never clear its own score: a successful digest resets it, and a trunk
+/// authenticated by address never presents one — nor does a registering trunk, which authenticates to
+/// *us* and not the other way round. Any signal that ever scores a trunk therefore accumulates with
+/// nothing to reset it, and the ban costs every inbound call for its duration. A carrier is a peer the
+/// operator chose, so it is exempted from those controls the way the fronting proxy is; this is the fact
+/// that exemption is derived from, rather than a second list to keep in step.
+///
+/// **Two sources, both already stored.** The source networks an operator declared for the trunk, which
+/// is what an address-authenticated trunk is identified by and so always has, and the trunk's `host`
+/// where that host is an address rather than a name — the address siphon-pbx already sends this trunk's
+/// SIP to, which covers a trunk configured by address with no source networks declared.
+///
+/// **A host that is a DNS name contributes nothing, deliberately.** There is no resolver here and
+/// adding one would be worse than the gap: it would freeze one lookup into a file that outlives it, so a
+/// carrier that moved would be exempt at its old address and banned at its new one, silently. Such a
+/// trunk is exempt only once its source networks are declared, which the trunk page already takes.
+pub async fn peer_networks(database: &Database) -> Result<Vec<String>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT trunks.host,
+                    ARRAY(SELECT network::text FROM trunk_source_networks
+                          WHERE trunk_source_networks.tenant_id = trunks.tenant_id
+                            AND trunk_source_networks.trunk_id = trunks.id
+                          ORDER BY trunk_source_networks.network)
+             FROM trunks
+             ORDER BY trunks.tenant_id, trunks.name",
+            &[],
+        )
+        .await?;
+    let mut networks: Vec<String> = Vec::new();
+    for row in &rows {
+        networks.extend(row.get::<_, Vec<String>>(1));
+        if let Some(network) = host_network(row.get::<_, &str>(0)) {
+            networks.push(network);
+        }
+    }
+    networks.sort();
+    networks.dedup();
+    Ok(networks)
+}
+
+/// A host as the network holding that one address, or `None` when it is a DNS name and so names no
+/// address here. IPv6 is stored in brackets ([`checked_host`]), which a parser does not take.
+fn host_network(host: &str) -> Option<String> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    match unbracketed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(address)) => Some(format!("{address}/32")),
+        Ok(IpAddr::V6(address)) => Some(format!("{address}/128")),
+        Err(_) => None,
+    }
+}
+
 /// A trunk a call can be placed out through, as siphon-sip's gateway source needs it. The password is
 /// opened here because siphon-sip answers the carrier's digest challenge with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1074,6 +1135,32 @@ mod tests {
             Err(Error::Invalid(message)) => message,
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_trunk_reached_at_an_address_names_the_network_of_that_address_alone() {
+        // What the abuse-control exemption is built from, so it must be the one address and not a
+        // neighbourhood: a wider prefix would exempt hosts the operator never configured.
+        assert_eq!(host_network("198.51.100.7"), Some("198.51.100.7/32".into()));
+        assert_eq!(
+            host_network("  198.51.100.7  "),
+            Some("198.51.100.7/32".into())
+        );
+        // IPv6 is stored bracketed, and a parser does not take the brackets.
+        assert_eq!(
+            host_network("[2001:db8::1]"),
+            Some("2001:db8::1/128".into())
+        );
+        assert_eq!(host_network("2001:db8::1"), Some("2001:db8::1/128".into()));
+    }
+
+    #[test]
+    fn a_trunk_reached_by_name_names_no_network_rather_than_a_resolved_one() {
+        // Deliberate: resolving here would freeze one lookup into a file that outlives it, so a carrier
+        // that moved would be exempt at its old address and banned at its new one, with nothing said.
+        assert_eq!(host_network("sip.example.com"), None);
+        assert_eq!(host_network("carrier.example.test"), None);
+        assert_eq!(host_network(""), None);
     }
 
     fn settings(authentication: Authentication) -> TrunkSettings {
