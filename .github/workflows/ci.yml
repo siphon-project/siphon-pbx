@@ -176,26 +176,6 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
-  # The same stack in the shape the deployment runs: every service on the host's own network namespace,
-  # nothing published. It takes the machine's real ports (5060, 8080, 9090, the media window), so only
-  # one of these fits on a runner at a time and the group below serialises them. Worth its own job
-  # rather than a variant of the one above: the shape that ships is the shape that should be tested,
-  # and the two differ in exactly the places a deployment goes wrong — what binds, and what resolves.
-  telephony-host:
-    name: telephony stack (host namespace)
-    runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 45
-    concurrency: telephony-host-e2e
-    steps:
-      - uses: actions/checkout@v7
-      - run: deploy/e2e/telephony.sh
-        env:
-          HOST_NETWORK: 1
-          SIPHON_PBX_E2E_PROJECT: siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: tear the stack down
-        if: always()
-        run: deploy/e2e/teardown.sh siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
-
   # HTTPS in front of the telephony stack: Caddy from its digest-pinned official image, issuing from
   # its own authority through the gate siphon-pbx answers, so a certificate goes only to a name
   # siphon-pbx serves. The script asserts the handshakes, the cookies and the redirect.
@@ -212,23 +192,31 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-tls-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
-  # The TLS front in the shape the deployment runs: proxy and stack on the host's own namespace. It
-  # takes the machine's real 80, 443 and 5061, so it runs alone. Worth its own job because the proxy
-  # and siphon-sip's own TLS listener only keep out of each other's way while they are in separate
-  # namespaces — a collision there answers phones with the wrong certificate, and nothing in the
-  # published-port shape can show that.
-  tls-host:
-    name: tls proxy (host namespace)
+  # The whole stack in the shape the deployment runs: every service on the host's own network
+  # namespace, nothing published. Both end-to-end suites live in ONE job because host mode takes the
+  # machine's real ports: they cannot run beside each other, and two jobs sharing a concurrency group
+  # cancel each other rather than queueing (a pending job is cancelled when another claims the group).
+  # This shape is the one that ships, and the only one that can show a collision between the proxy and
+  # siphon-sip's own TLS listener.
+  host-namespace:
+    name: stack on the host namespace (telephony, then tls)
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 45
-    concurrency: telephony-host-e2e
+    timeout-minutes: 60
+    concurrency: host-namespace-e2e
     steps:
       - uses: actions/checkout@v7
+      - run: deploy/e2e/telephony.sh
+        env:
+          HOST_NETWORK: 1
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: tear the telephony stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
       - run: deploy/e2e/tls.sh
         env:
           HOST_NETWORK: 1
           SIPHON_PBX_E2E_PROJECT: siphon-pbx-tls-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: tear the stack down
+      - name: tear the tls stack down
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-tls-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
@@ -273,7 +261,7 @@ jobs:
   ci:
     name: CI passed
     if: always()
-    needs: [fmt, clippy, test, docs, deny, web, sbom, telephony, telephony-host, tls, tls-host, mcp-client]
+    needs: [fmt, clippy, test, docs, deny, web, sbom, telephony, tls, host-namespace, mcp-client]
     runs-on: [self-hosted, linux, x64]
     steps:
       - name: All jobs succeeded
