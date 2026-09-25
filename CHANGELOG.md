@@ -22,6 +22,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   end-to-end test grows a `HOST_NETWORK=1` mode plus a CI job that runs alone to prove that shape
   rather than only the published one.
 
+### Changed
+
+- A dial out may leave its failure ports unconnected, and one left so tells the caller what the far
+  end said. A carrier's answer is final — there is nowhere else for the call to go and nothing left
+  for the flow to decide — so requiring all four to be wired only made an author send them to a
+  single refusal, which is how a carrier's "unknown number" reached the caller as "forbidden".
+  Wiring a port still wins: that is how a flow says it has something better to do with that case.
+  Left unconnected, a refusal relays the carrier's own code, and busy, no answer and no route answer
+  486, 408 and 503.
+
 ### Fixed
 
 - A call out presents the number the flow chose, in `From`, where it used to present the trunk's

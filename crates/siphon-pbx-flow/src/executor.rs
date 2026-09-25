@@ -50,6 +50,13 @@ pub enum Tone {
     Beep,
 }
 
+/// The final response a dial-out port stands for, when the flow leaves it unconnected and the far
+/// end's own answer is what the caller is told. A rejection carries the carrier's code instead.
+const BUSY_HERE: u16 = 486;
+const REQUEST_TIMEOUT: u16 = 408;
+const DECLINE: u16 = 603;
+const SERVICE_UNAVAILABLE: u16 = 503;
+
 /// Why the executor ends a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +67,11 @@ pub enum HangupCause {
     FlowError,
     /// The flow refused the call, and the caller is told why.
     Rejected(RejectCause),
+    /// The call went out and the far end refused it, and the flow does not catch that: the caller
+    /// hears what the carrier said rather than something this PBX made up in its place. A carrier's
+    /// answer is final — there is nowhere else for the call to go — so relaying it is more use to the
+    /// caller than any fixed refusal, which is why those ports may be left unconnected.
+    Relayed { code: u16 },
 }
 
 /// What the executor asks the backend to do.
@@ -130,7 +142,7 @@ pub enum Event {
     /// The far end is busy.
     DialOutBusy,
     /// The far end refused the call.
-    DialOutRejected,
+    DialOutRejected { code: Option<u16> },
     /// The outbound call rang out with nobody answering.
     DialOutNoAnswer,
     /// No trunk would take the call: none is configured, or every one of them refused it up front.
@@ -170,6 +182,9 @@ pub enum Outcome {
     HungUp { node: NodeId },
     /// The flow refused the call.
     Rejected { node: NodeId, cause: RejectCause },
+    /// The call went out, the far end refused it, and the flow left that port unconnected: the
+    /// caller was told what the far end said.
+    Relayed { number: String, code: u16 },
     /// The caller hung up before the flow finished.
     CallerHungUp {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -993,7 +1008,7 @@ impl CallExecutor {
         directory: &dyn Directory,
         out: &mut Vec<Command>,
     ) {
-        let (port, reason) = match event {
+        let (port, reason, code) = match event {
             Event::DialOutAnswered => {
                 self.record(
                     now,
@@ -1006,12 +1021,24 @@ impl CallExecutor {
                 self.phase = Phase::Connected;
                 return;
             }
-            Event::DialOutBusy => (port::BUSY, format!("{number} is busy")),
-            Event::DialOutRejected => (port::REJECTED, format!("{number} refused the call")),
-            Event::DialOutNoAnswer => (port::NO_ANSWER, format!("{number} did not answer")),
+            Event::DialOutBusy => (port::BUSY, format!("{number} is busy"), BUSY_HERE),
+            Event::DialOutRejected { code } => (
+                port::REJECTED,
+                match code {
+                    Some(code) => format!("{number} refused the call ({code})"),
+                    None => format!("{number} refused the call"),
+                },
+                code.unwrap_or(DECLINE),
+            ),
+            Event::DialOutNoAnswer => (
+                port::NO_ANSWER,
+                format!("{number} did not answer"),
+                REQUEST_TIMEOUT,
+            ),
             Event::DialOutNoRoute => (
                 port::NO_ROUTE,
                 format!("no trunk would take a call to {number}"),
+                SERVICE_UNAVAILABLE,
             ),
             // Anything else is not about this dial; keep waiting for the one that is.
             other => {
@@ -1020,6 +1047,23 @@ impl CallExecutor {
                 return;
             }
         };
+        // Unconnected, this port relays the far end's answer instead of failing the call: a carrier's
+        // refusal is final, so there is nothing for a flow to decide and nowhere else to send it.
+        if self.flow.next(&node, &PortId::from(port)).is_none() {
+            self.record(
+                now,
+                Some(&node),
+                Step::Left {
+                    port: PortId::from(port),
+                    reason,
+                },
+            );
+            out.push(Command::Hangup {
+                cause: HangupCause::Relayed { code },
+            });
+            self.finish(Outcome::Relayed { number, code }, now);
+            return;
+        }
         self.exit(&node, port, reason, now, directory, out);
     }
 
@@ -1308,7 +1352,8 @@ impl CallExecutor {
             Outcome::CallerHungUp { node } | Outcome::FlowError { node, .. } => node.clone(),
             Outcome::Answered { .. }
             | Outcome::VoicemailLeft { .. }
-            | Outcome::DialledOut { .. } => None,
+            | Outcome::DialledOut { .. }
+            | Outcome::Relayed { .. } => None,
         };
         self.record(
             now,

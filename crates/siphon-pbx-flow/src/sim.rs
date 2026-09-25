@@ -228,7 +228,12 @@ pub enum OutsideAnswer {
         after_ms: u64,
     },
     Busy,
-    Rejects,
+    /// Refuses it, with the final response it gave. A scenario naming one is saying what the carrier
+    /// answered, which is what an unconnected `rejected` port relays to the caller.
+    Rejects {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<u16>,
+    },
     NoAnswer,
     /// No trunk takes it: none is configured, or every one refuses it up front.
     NoRoute,
@@ -309,7 +314,9 @@ impl<'scenario> World<'scenario> {
                             (*timeout_ms, Event::DialOutNoAnswer)
                         }
                         Some(OutsideAnswer::Busy) => (0, Event::DialOutBusy),
-                        Some(OutsideAnswer::Rejects) => (0, Event::DialOutRejected),
+                        Some(OutsideAnswer::Rejects { code }) => {
+                            (0, Event::DialOutRejected { code })
+                        }
                         Some(OutsideAnswer::NoRoute) => (0, Event::DialOutNoRoute),
                     };
                     self.schedule(

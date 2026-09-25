@@ -2136,7 +2136,7 @@ fn a_call_the_far_end_answers_is_connected_and_the_flow_is_done() {
 fn a_dial_out_leaves_by_the_port_that_says_what_the_far_end_did() {
     for (does, expected) in [
         (OutsideAnswer::Busy, port::BUSY),
-        (OutsideAnswer::Rejects, port::REJECTED),
+        (OutsideAnswer::Rejects { code: None }, port::REJECTED),
         (OutsideAnswer::NoAnswer, port::NO_ANSWER),
         (OutsideAnswer::NoRoute, port::NO_ROUTE),
     ] {
@@ -2147,6 +2147,101 @@ fn a_dial_out_leaves_by_the_port_that_says_what_the_far_end_did() {
             "when the far end {does:?}"
         );
     }
+}
+
+/// A flow whose dial out catches nothing: every failure port left unconnected, which the validator
+/// allows because the far end's own answer is what such a call ends on.
+fn outbound_uncaught(does: Option<OutsideAnswer>) -> Simulation {
+    let flow = Arc::new(Flow {
+        name: "uncaught".to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("in"),
+                position: Position::default(),
+                label: None,
+                block: Block::Outbound,
+            },
+            Node {
+                id: NodeId::from("out"),
+                position: Position::default(),
+                label: None,
+                block: dial_out_block(),
+            },
+        ],
+        edges: vec![Edge {
+            from: NodeId::from("in"),
+            port: PortId::from(port::NEXT),
+            to: NodeId::from("out"),
+        }],
+    });
+    assert!(
+        validate(&flow, &with_trunk()).is_publishable(),
+        "a dial out may leave its failure ports unconnected"
+    );
+    let scenario = Scenario {
+        outside: does,
+        ..dialling("0015550100")
+    };
+    run_with(flow, &with_trunk(), &scenario)
+}
+
+#[test]
+fn an_uncaught_refusal_tells_the_caller_what_the_carrier_said() {
+    // The carrier does not know the number. Nothing in the flow catches that, and there is nowhere
+    // else for the call to go, so the caller is told 404 rather than a refusal of this PBX's own.
+    let simulation = outbound_uncaught(Some(OutsideAnswer::Rejects { code: Some(404) }));
+    assert!(
+        matches!(
+            &simulation.outcome,
+            Outcome::Relayed { code: 404, number } if number == "+15550100"
+        ),
+        "expected the carrier's own answer, got {:?}",
+        simulation.outcome
+    );
+    assert!(
+        simulation.commands.iter().any(|timed| timed.command
+            == Command::Hangup {
+                cause: HangupCause::Relayed { code: 404 }
+            }),
+        "the caller is answered with it: {:?}",
+        simulation.commands
+    );
+}
+
+#[test]
+fn an_uncaught_port_with_nothing_said_falls_back_to_the_response_it_stands_for() {
+    for (does, expected) in [
+        (OutsideAnswer::Busy, 486),
+        (OutsideAnswer::NoAnswer, 408),
+        (OutsideAnswer::NoRoute, 503),
+        (OutsideAnswer::Rejects { code: None }, 603),
+    ] {
+        let simulation = outbound_uncaught(Some(does));
+        assert!(
+            matches!(&simulation.outcome, Outcome::Relayed { code, .. } if *code == expected),
+            "when the far end {does:?}, expected {expected}, got {:?}",
+            simulation.outcome
+        );
+    }
+}
+
+#[test]
+fn a_caught_port_still_wins_over_relaying() {
+    // Wiring the port is how a flow says it has something better to do than pass the answer on.
+    let flow = Build::outbound()
+        .node("out", dial_out_block())
+        .wire("in", port::NEXT, "out")
+        .finish();
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Rejects { code: Some(404) }),
+        ..dialling("0015550100")
+    };
+    let simulation = run_with(flow, &with_trunk(), &scenario);
+    assert_eq!(
+        ended_at_node(&simulation),
+        format!("end:out:{}", port::REJECTED),
+        "the flow's own wiring decides, not the carrier"
+    );
 }
 
 #[test]

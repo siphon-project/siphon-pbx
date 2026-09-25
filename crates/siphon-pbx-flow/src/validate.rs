@@ -203,8 +203,10 @@ fn check_edges(flow: &Flow, nodes: &BTreeMap<&NodeId, &Block>, validation: &mut 
         }
     }
     for node in &flow.nodes {
+        // A port the block answers for itself may be left unconnected; see `Block::optional_ports`.
+        let optional = node.block.optional_ports();
         for port in node.block.ports() {
-            if !connected.contains(&(&node.id, &port)) {
+            if !connected.contains(&(&node.id, &port)) && !optional.contains(&port) {
                 validation.error(
                     IssueCode::UnconnectedPort,
                     Some(&node.id),

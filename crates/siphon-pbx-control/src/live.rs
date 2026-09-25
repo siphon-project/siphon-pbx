@@ -126,14 +126,16 @@ fn dial_failed(payload: &serde_json::Value) -> CallInput {
     let code = payload
         .get("code")
         .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+        .and_then(|code| u16::try_from(code).ok());
     if timed_out {
         CallInput::RingNoAnswer
-    } else if code == 486 || code == 600 {
+    } else if matches!(code, Some(486 | 600)) {
         // 486 Busy Here, 600 Busy Everywhere.
         CallInput::RingBusy
     } else {
-        CallInput::RingUnavailable
+        // The far end's own response rides along: a call going out whose flow catches nothing tells
+        // the caller what the carrier said rather than a refusal this PBX made up.
+        CallInput::RingUnavailable { code }
     }
 }
 
@@ -448,12 +450,13 @@ mod tests {
         );
         assert_eq!(
             dial_failed(&json!({ "code": 480, "reason": "Unavailable", "timed_out": false })),
-            CallInput::RingUnavailable
+            CallInput::RingUnavailable { code: Some(480) }
         );
         // No registered contact reads as unreachable.
         assert_eq!(
             dial_failed(&json!({ "code": 404, "reason": "no contact", "timed_out": false })),
-            CallInput::RingUnavailable
+            CallInput::RingUnavailable { code: Some(404) },
+            "the far end's own answer is kept, for a flow that relays it"
         );
     }
 

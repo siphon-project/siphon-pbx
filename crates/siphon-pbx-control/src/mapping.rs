@@ -65,6 +65,22 @@ pub enum Action {
 const NO_QUEUE: &str =
     "queues are not available yet: connecting a queued caller to an agent is not wired up";
 
+/// The reason phrase for a relayed final response.
+///
+/// A phrase is decoration — the code is what a caller's phone reads (RFC 3261 §7.2) — but a wrong one
+/// misleads whoever reads the trace, so an unfamiliar code gets a neutral phrase rather than a guess.
+fn relayed_phrase(code: u16) -> &'static str {
+    match code {
+        404 => "Not Found",
+        408 => "Request Timeout",
+        486 => "Busy Here",
+        480 => "Temporarily Unavailable",
+        503 => "Service Unavailable",
+        603 => "Decline",
+        _ => "Declined",
+    }
+}
+
 /// What `command` becomes on the connected siphon-sip.
 pub fn translate(command: &Command) -> Action {
     match command {
@@ -97,6 +113,14 @@ pub fn translate(command: &Command) -> Action {
         } => Action::End {
             unanswered_code: cause.status_code(),
             unanswered_phrase: cause.reason_phrase(),
+        },
+        // The far end's own answer, passed on unchanged: the flow caught nothing, and a carrier's
+        // refusal is final, so the caller is better served by what it said than by a code of ours.
+        Command::Hangup {
+            cause: HangupCause::Relayed { code },
+        } => Action::End {
+            unanswered_code: *code,
+            unanswered_phrase: relayed_phrase(*code),
         },
         Command::StartTimer { timer, after_ms } => Action::StartTimer {
             timer: *timer,
@@ -273,5 +297,38 @@ mod tests {
         for command in [Command::CancelRing, Command::LeaveQueue] {
             assert_eq!(translate(&command), Action::Nothing, "{command:?}");
         }
+    }
+
+    #[test]
+    fn a_relayed_refusal_answers_with_the_far_ends_own_code() {
+        // The flow left the port unconnected, so the caller hears what the carrier said. A carrier
+        // 404 reaching the phone as 403 is what this exists to stop.
+        assert_eq!(
+            translate(&Command::Hangup {
+                cause: HangupCause::Relayed { code: 404 }
+            }),
+            Action::End {
+                unanswered_code: 404,
+                unanswered_phrase: "Not Found"
+            }
+        );
+    }
+
+    #[test]
+    fn a_relayed_code_nobody_has_a_phrase_for_still_goes_out_with_its_code() {
+        let Action::End {
+            unanswered_code,
+            unanswered_phrase,
+        } = translate(&Command::Hangup {
+            cause: HangupCause::Relayed { code: 484 },
+        })
+        else {
+            panic!("a relayed refusal ends the call");
+        };
+        assert_eq!(unanswered_code, 484);
+        assert_eq!(
+            unanswered_phrase, "Declined",
+            "neutral rather than a wrong guess"
+        );
     }
 }

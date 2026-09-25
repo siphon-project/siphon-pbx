@@ -230,6 +230,22 @@ impl Block {
         }
     }
 
+    /// The ports a flow may leave unconnected, because the block already has an answer for them.
+    ///
+    /// Only a dial out has any. A carrier's refusal is final — there is nowhere else for the call to
+    /// go and nothing left for the flow to decide — so an unconnected one tells the caller what the
+    /// far end said. Requiring them to be wired is what makes an author send all four to a single
+    /// refusal, which turns a carrier's "unknown number" into whatever that refusal says.
+    pub fn optional_ports(&self) -> Vec<PortId> {
+        match self {
+            Self::DialOut(_) => [port::NO_ANSWER, port::BUSY, port::REJECTED, port::NO_ROUTE]
+                .iter()
+                .map(|&name| PortId::from(name))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The block's output ports, in the order the editor draws them.
     pub fn ports(&self) -> Vec<PortId> {
         let fixed = |names: &[&str]| names.iter().map(|&name| PortId::from(name)).collect();

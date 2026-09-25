@@ -57,8 +57,12 @@ pub enum CallInput {
     RingAnswered,
     /// Every dialled extension was busy.
     RingBusy,
-    /// No dialled extension could be reached (none registered, or all declined).
-    RingUnavailable,
+    /// No dialled extension could be reached (none registered, or all declined), or — on a call
+    /// going out — the far end refused it. `code` is the final response it gave, where there was one:
+    /// a flow that catches nothing relays it to the caller rather than inventing a refusal.
+    RingUnavailable {
+        code: Option<u16>,
+    },
     /// The ring reached its timeout with nobody answering.
     RingNoAnswer,
 }
@@ -115,6 +119,8 @@ impl FlowEnding {
             Outcome::VoicemailLeft { .. } => Self::VoicemailLeft,
             Outcome::Rejected { .. } => Self::Rejected,
             Outcome::DialledOut { .. } => Self::DialledOut,
+            // The far end refused it and the flow passed that on: a refusal either way.
+            Outcome::Relayed { .. } => Self::Rejected,
         }
     }
 }
@@ -839,10 +845,12 @@ impl Calling<'_> {
                 }
             }
             Some(CallInput::RingBusy) if self.dialling_out => Event::DialOutBusy,
-            Some(CallInput::RingUnavailable) if self.dialling_out => Event::DialOutRejected,
+            Some(CallInput::RingUnavailable { code }) if self.dialling_out => {
+                Event::DialOutRejected { code }
+            }
             Some(CallInput::RingNoAnswer) if self.dialling_out => Event::DialOutNoAnswer,
             Some(CallInput::RingBusy) => Event::RingBusy,
-            Some(CallInput::RingUnavailable) => Event::RingUnavailable,
+            Some(CallInput::RingUnavailable { .. }) => Event::RingUnavailable,
             Some(CallInput::RingNoAnswer) => Event::RingNoAnswer,
             Some(CallInput::RecordingFinished { .. }) => Event::CommandFailed {
                 reason: "unexpected recording completion".to_owned(),
@@ -1210,7 +1218,7 @@ mod tests {
             match self {
                 RingResult::Answered => CallInput::RingAnswered,
                 RingResult::Busy => CallInput::RingBusy,
-                RingResult::Unavailable => CallInput::RingUnavailable,
+                RingResult::Unavailable => CallInput::RingUnavailable { code: None },
                 RingResult::NoAnswer => CallInput::RingNoAnswer,
             }
         }
