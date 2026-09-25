@@ -15,15 +15,20 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
-- The re-encrypted hop from the TLS proxy has its own port, 5062, instead of sharing 5061 with the
-  proxy itself. The two only kept out of each other's way while they sat in different network
-  namespaces: bound to the host's own namespace they are the same port on the same machine, and
-  siphon-sip won it, so a phone opening 5061 was answered with the internal self-signed certificate
-  instead of the organisation's and could not register at all. One port for that hop in either shape
-  beats a number that depends on how the stack happens to be networked. On the host namespace it binds
-  loopback, because there the proxy is the same machine and nothing else has business reaching it. The
-  TLS end-to-end test gains a host-namespace mode and asserts which certificate answers 5061, and a CI
-  job runs it — the published-port shape cannot show this fault, which is how it reached a deployment.
+- The port the TLS proxy re-encrypts onto is configurable, and a stack on the host's own network
+  namespace moves it, because there the proxy holds the port a phone dials and siphon-sip would win it
+  — answering phones with the internal self-signed certificate instead of the organisation's, so none
+  could register. On the compose network it stays on that same port, deliberately: siphon-sip writes the
+  port it *bound* into the Contact and Record-Route it hands a phone, so a hop with a port of its own
+  names one the proxy does not serve, and the phone can then reach it only by reusing the connection its
+  ring arrived on. Separate namespaces make the number free on both sides, so nothing has to be traded
+  there; only the host shape pays that cost, and both ends are overridden together.
+- The TLS end-to-end test proves a proxied phone can **end** the call it answered, not just receive it.
+  It sends its own BYE up the connection the ring arrived on and requires siphon-sip to answer it, which
+  is the half a ring cannot show: a phone that can answer but never hang up leaves the leg up with
+  nothing driving it. The test phone also answers the media it is actually offered, SRTP included —
+  answering an anchored ring's SAVP offer with plain RTP made the relay reject the answer and the call
+  conclude 500, which is the relay being right and the test phone being wrong.
 
 ### Added
 
@@ -38,8 +43,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   stack resolves are mapped to loopback with `extra_hosts` — which keeps siphon-sip's rendered
   configuration, the Caddyfile and the Prometheus scrape config identical in both shapes instead of
   forking each of them. Because it takes the machine's real ports, one stack fits per machine, and the
-  end-to-end test grows a `HOST_NETWORK=1` mode plus a CI job that runs alone to prove that shape
-  rather than only the published one.
+  end-to-end test grows a `HOST_NETWORK=1` mode for it. **That shape is not yet proven and should not be
+  deployed:** taking the machine's real ports is exactly what stops it running on a shared machine, where
+  it finds the console's port already held and the controller cannot start, so it has no CI job until
+  every bind derives from a per-run loopback address.
 
 ### Changed
 

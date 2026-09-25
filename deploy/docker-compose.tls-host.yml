@@ -12,5 +12,11 @@ services:
   caddy:
     network_mode: host
     ports: !reset []
+    environment:
+      # The other half of docker-compose.host.yml's SIPHON_PBX_SIP_TLS_LISTEN. Both sides move together
+      # or the hop does not connect at all: 5061 is this proxy's own port here, so siphon-sip's hop
+      # cannot have it. The cost is that a phone is handed a Contact naming a port nothing serves, and
+      # can reach the hop only by reusing the connection its ring arrived on (upstream P23).
+      SIPHON_PBX_SIP_TLS_UPSTREAM_PORT: "5062"
     extra_hosts:
       - "siphon-pbx:127.0.0.1"

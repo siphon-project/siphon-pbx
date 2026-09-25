@@ -31,10 +31,18 @@ const HEP_ENDPOINT: &str = "127.0.0.1:9060";
 /// siphon-sip's Prometheus listener, for the stack's Prometheus (the compose file publishes it nowhere).
 const METRICS_LISTEN: &str = "0.0.0.0:8888";
 /// Where siphon-sip takes the proxy's re-encrypted SIP/TLS when nothing says otherwise: every
-/// interface of the compose network, which is how the proxy reaches it from its own container. A
-/// stack on the host's own namespace sets the variable below to loopback instead, because there the
-/// proxy is the same machine and nothing else has any business reaching this hop.
-const TLS_LISTEN: &str = "0.0.0.0:5062";
+/// interface of the compose network, on the same port a phone dials, which is how the proxy reaches it
+/// from its own container.
+///
+/// Sharing the phone's port is deliberate here and is why it stays. siphon-sip writes the port it
+/// **bound** into the Contact and Record-Route it hands a phone (`advertise` sets the host only), so a
+/// hop on a port of its own tells a phone to send in-dialog requests somewhere the proxy does not
+/// listen. On the compose network the proxy and this hop are in different namespaces, so the same
+/// number is free on both and the phone is told a port that is actually served. A stack on the host's
+/// own namespace has no such luxury — there the proxy holds that port — so it overrides the variable
+/// below, and accepts that a phone can only reach this hop by reusing the connection its ring arrived
+/// on (upstream P23 asks for an advertised port so that compromise can go away).
+const TLS_LISTEN: &str = "0.0.0.0:5061";
 /// What overrides it.
 const TLS_LISTEN_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_LISTEN";
 /// Where the compose file mounts the minimal REGISTER script. Calls need no script (`control.inbound`).

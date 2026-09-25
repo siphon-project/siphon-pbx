@@ -68,9 +68,18 @@ pub struct Telephony {
     pub hep_endpoint: String,
     /// Where siphon-sip serves Prometheus metrics.
     pub metrics_listen: String,
-    /// Where siphon-sip takes the proxy's re-encrypted SIP/TLS. On the compose network the proxy
-    /// reaches it across the bridge, so it binds every interface; on the host's own namespace the
-    /// proxy is the same machine and it binds loopback.
+    /// Where siphon-sip takes the proxy's re-encrypted SIP/TLS. The proxy re-encrypts onto this
+    /// listener rather than forwarding plain TCP because only an inbound TLS connection is registered
+    /// for reuse, which is what lets siphon-sip ring a phone that registered through the proxy; an
+    /// inbound plain-TCP connection is not, leaving no route back to it.
+    ///
+    /// On the compose network the proxy reaches it across the bridge, so it binds every interface, **on
+    /// the same port a phone dials** — siphon-sip writes the port it bound into the Contact and
+    /// Record-Route it hands the phone (`advertise` sets the host only), so a port of its own would name
+    /// one the proxy does not serve. Being in separate namespaces, the number is free on both sides. On
+    /// the host's own namespace the proxy is the same machine and holds that port, so this binds
+    /// loopback on a port of its own and the phone can reach it only by reusing the connection its ring
+    /// arrived on; the proxy's upstream must be overridden to match.
     pub tls_listen: String,
     /// Where siphon-sip polls for the carriers a call may go out through, served by siphon-pbx's
     /// internal gateway route. `None` renders no `gateway` block, and no call can be placed out.
@@ -133,19 +142,6 @@ const CREDENTIAL_CACHE_TTL_SECS: u64 = 300;
 /// `extensions.http` resolving to a loadable file). The compose stack mounts a minimal file there.
 const HTTP_EXTENSION_CONFIG: &str = "/etc/siphon/http.yaml";
 
-/// Where siphon-sip listens for SIP over TLS, inside the shared namespace. The TLS-terminating proxy
-/// (Caddy) re-encrypts each phone's SIP onto this listener instead of forwarding it as plain TCP: an
-/// inbound TLS connection is registered for reuse, so siphon-sip can ring the phone back down the same
-/// connection, whereas an inbound TCP connection is not registered and leaves siphon-sip with no route
-/// to a phone behind the proxy (it would try to open a fresh connection to the proxy's ephemeral port
-/// or the phone's NAT'd contact, both unreachable). Caddy reaches this as `siphon-pbx:5062`.
-///
-/// Deliberately **not** 5061, which is the port a phone reaches and therefore the proxy's. The two
-/// only keep out of each other's way while they are in different network namespaces: bound to the
-/// host's own namespace they are the same port on the same machine, and siphon-sip won it — a phone
-/// opening 5061 was answered with this internal self-signed certificate instead of the
-/// organisation's, so no phone could register. One port for this hop in either shape beats a number
-/// that depends on how the stack happens to be networked.
 /// The self-signed certificate chain and private key securing the internal Caddy->siphon-sip TLS hop,
 /// generated into a volume by the compose stack and mounted read-only here. It never faces a phone
 /// (Caddy terminates the phone's own TLS with its issued certificate); Caddy skips verification of this
@@ -590,7 +586,7 @@ mod tests {
             engine_secret: "a1b2c3d4e5f6".to_owned(),
             hep_endpoint: "127.0.0.1:9060".to_owned(),
             metrics_listen: "0.0.0.0:8888".to_owned(),
-            tls_listen: "0.0.0.0:5062".to_owned(),
+            tls_listen: "0.0.0.0:5061".to_owned(),
             gateway_url: Some("http://127.0.0.1:8080/internal/gateways".to_owned()),
             gateway_auth_header: "Bearer test-token".to_owned(),
             registrants: Vec::new(),
@@ -677,7 +673,7 @@ mod tests {
         assert_eq!(text(&config["listen"]["tcp"][0]), "0.0.0.0:5060");
         // The re-encrypted hop from the TLS proxy lands on the TLS listener, whose certificate is the
         // internal self-signed pair the compose stack generates.
-        assert_eq!(text(&config["listen"]["tls"][0]), "0.0.0.0:5062");
+        assert_eq!(text(&config["listen"]["tls"][0]), "0.0.0.0:5061");
         assert_eq!(
             text(&config["tls"]["certificate"]),
             "/etc/siphon/tls/tls.crt"
@@ -884,11 +880,13 @@ mod tests {
     }
 
     #[test]
-    fn the_internal_hop_does_not_take_the_port_a_phone_reaches() {
-        // 5061 is the proxy's: it is what a phone opens. The two only keep out of each other's way
-        // while they are in different network namespaces — on the host's own namespace they are the
-        // same port on the same machine, and siphon-sip won it, answering phones with the internal
-        // self-signed certificate instead of the organisation's.
+    fn the_internal_hop_shares_the_port_a_phone_reaches_by_default() {
+        // Deliberate, and the reason it is asserted: siphon-sip writes the port it BOUND into the
+        // Contact and Record-Route it hands a phone — `advertise` sets the host only — so a hop on a
+        // port of its own tells the phone to send in-dialog requests where the proxy does not listen.
+        // On the compose network the proxy is in another namespace, so the same number is free on both
+        // and the phone is handed a port that is really served. Only a stack sharing the host's
+        // namespace has to diverge, and then both sides move together (the test below).
         let config = rendered();
         let listeners: Vec<&str> = config["listen"]["tls"]
             .as_sequence()
@@ -896,15 +894,13 @@ mod tests {
             .iter()
             .map(text)
             .collect();
-        assert!(
-            !listeners.iter().any(|listener| listener.ends_with(":5061")),
-            "the internal hop must not sit on the port a phone reaches: {listeners:?}"
-        );
-        assert_eq!(listeners, vec!["0.0.0.0:5062"]);
+        assert_eq!(listeners, vec!["0.0.0.0:5061"]);
     }
 
     #[test]
     fn a_stack_on_the_host_namespace_keeps_the_internal_hop_to_loopback() {
+        // There the proxy holds 5061 on this very machine, so the hop takes a port of its own and a
+        // phone can reach it only by reusing the connection its ring arrived on (upstream P23).
         let mut telephony = telephony();
         telephony.tls_listen = "127.0.0.1:5062".to_owned();
         let config: Value = serde_yaml_ng::from_str(&render(&telephony).expect("render"))
@@ -925,7 +921,7 @@ mod tests {
             .iter()
             .map(text)
             .collect();
-        assert_eq!(tls_listeners, vec!["0.0.0.0:5062"]);
+        assert_eq!(tls_listeners, vec!["0.0.0.0:5061"]);
         assert_eq!(
             text(&config["tls"]["certificate"]),
             "/etc/siphon/tls/tls.crt"

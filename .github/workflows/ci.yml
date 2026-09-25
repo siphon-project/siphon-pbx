@@ -192,33 +192,14 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-tls-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
-  # The whole stack in the shape the deployment runs: every service on the host's own network
-  # namespace, nothing published. Both end-to-end suites live in ONE job because host mode takes the
-  # machine's real ports: they cannot run beside each other, and two jobs sharing a concurrency group
-  # cancel each other rather than queueing (a pending job is cancelled when another claims the group).
-  # This shape is the one that ships, and the only one that can show a collision between the proxy and
-  # siphon-sip's own TLS listener.
-  host-namespace:
-    name: stack on the host namespace (telephony, then tls)
-    runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 60
-    concurrency: host-namespace-e2e
-    steps:
-      - uses: actions/checkout@v7
-      - run: deploy/e2e/telephony.sh
-        env:
-          HOST_NETWORK: 1
-          SIPHON_PBX_E2E_PROJECT: siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: tear the telephony stack down
-        if: always()
-        run: deploy/e2e/teardown.sh siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
-      - run: deploy/e2e/tls.sh
-        env:
-          HOST_NETWORK: 1
-          SIPHON_PBX_E2E_PROJECT: siphon-pbx-tls-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: tear the tls stack down
-        if: always()
-        run: deploy/e2e/teardown.sh siphon-pbx-tls-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+  # NOTE: the host-namespace shape (docker-compose.host.yml) has NO job here yet, so nothing proves it.
+  # A first attempt failed for a reason inherent to the shape rather than to the stack: host mode binds
+  # the machine's real ports, so siphon-pbx died with "cannot listen on 127.0.0.1:8080: Address already
+  # in use" against whatever else held 8080 on a shared runner. A concurrency group keeps two host jobs
+  # apart but cannot keep them away from the bridge-mode jobs or anything else on the box. Giving each
+  # run its own loopback address (127.0.0.0/8 is all local, so 127.0.0.N:8080 is free when
+  # 127.0.0.1:8080 is not) and deriving every bind from it is the fix, and it is its own change. Until
+  # that job is green, the host-network layer is unproven and must not be deployed.
 
   # The MCP endpoint driven by the official MCP client, in each protocol generation the client speaks,
   # against a siphon-pbx built from this commit and a real Postgres. The client is pinned by its
@@ -261,7 +242,7 @@ jobs:
   ci:
     name: CI passed
     if: always()
-    needs: [fmt, clippy, test, docs, deny, web, sbom, telephony, tls, host-namespace, mcp-client]
+    needs: [fmt, clippy, test, docs, deny, web, sbom, telephony, tls, mcp-client]
     runs-on: [self-hosted, linux, x64]
     steps:
       - name: All jobs succeeded
