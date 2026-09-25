@@ -17,7 +17,12 @@ services:
     # Stock Caddy plus the layer4 (caddy-l4) app, so the same process that terminates HTTPS on 443 also
     # terminates SIP over TLS on 5061 and forwards it to siphon-sip (caddy/Caddyfile). Built and published
     # from siphon-project/caddy-siphon; pinned by digest like every other image here.
-    image: ghcr.io/siphon-project/caddy-siphon:0.1.0@sha256:45bf4c9b19c381bd827c41b2e4f298da14654047cf0300673ff0fc8636b34da7
+    #
+    # 0.2.0 is the floor, not a preference: it carries the caddy-l4 patch that writes the PROXY header
+    # to the raw connection before the upstream TLS handshake (`proxy_protocol v2 before_tls`). On 0.1.0
+    # the header went inside the TLS session, where siphon-sip — which reads it ahead of the handshake —
+    # could not see it, and every phone's connection was dropped.
+    image: ghcr.io/siphon-project/caddy-siphon:0.2.0@sha256:edf74b8b250444c6a5c719c8ae1f46352f648ac9df101413b233d18cbaf1aed7
     environment:
       SIPHON_PBX_CERTIFICATE_ISSUER: ${SIPHON_PBX_CERTIFICATE_ISSUER:-acme}
     ports:

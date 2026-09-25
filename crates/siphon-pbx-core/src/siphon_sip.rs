@@ -2,7 +2,10 @@
 //!
 //! An operator never edits siphon-sip's YAML: siphon-pbx renders it. This is the pure part, a typed
 //! rendering of exactly the settings siphon-pbx controls, under the keys siphon-sip 1.9.0 reads.
-//! Everything else is left to siphon-sip's defaults.
+//! Everything else is left to siphon-sip's defaults, with one floor above 1.9.0:
+//! `listen.tls[].proxy_protocol` is read from **1.10.0** on, and an older siphon-sip parses the same
+//! listener with the option silently off — which drops every connection the TLS proxy opens, because
+//! each one now begins with a PROXY header.
 //!
 //! On siphon-sip 1.9.0 calls reach siphon-pbx with no script: `control.inbound` hands every INVITE to
 //! the control application. REGISTER still needs a script, so a minimal one challenges each REGISTER
@@ -89,11 +92,17 @@ pub struct Telephony {
     /// The trunks siphon-sip registers to, one `registrant.entries` entry each. Empty renders no
     /// `registrant` block. Read from the database and their passwords opened, so this is not committed.
     pub registrants: Vec<RegistrantEntry>,
-    /// The networks the TLS proxy opens the re-encrypted SIP hop from, as CIDRs. They become
-    /// `security.trusted_cidrs`, whose rendered type says what that exempts and why the proxy needs it.
+    /// The networks the TLS proxy opens the re-encrypted SIP hop from, as CIDRs.
+    ///
+    /// They are rendered twice, for two different powers granted to the same front, and the rendered
+    /// types say what each one is: `listen.tls[].proxy_protocol.from` (may speak for a phone) and
+    /// `security.trusted_cidrs` (exempt from the abuse controls). siphon-sip refuses to let one stand in
+    /// for the other — its `from` has no fallback to that list, deliberately — so they are written from
+    /// one fact here rather than one inheriting the other.
+    ///
     /// Must not be empty, and each entry must be a CIDR (`198.51.100.7/32`, not `198.51.100.7`), or
-    /// nothing is rendered — siphon-sip drops an entry it cannot parse without saying so, which would
-    /// leave the proxy scoring against the ceilings it fronts every phone through.
+    /// nothing is rendered: a PROXY header lets its sender claim to be any address, so an empty or
+    /// unparseable allowlist is the one failure that must not be silent.
     pub sip_tls_proxy_cidrs: Vec<String>,
 }
 
@@ -123,11 +132,11 @@ pub enum RenderError {
     #[error("cannot write siphon-sip's configuration: {0}")]
     Yaml(String),
     #[error(
-        "name the networks the TLS proxy reaches siphon-sip's TLS listener from: every phone's SIP arrives through it, so without them siphon-sip's per-source ceilings bind on the proxy rather than on anything abusive"
+        "name the networks the TLS proxy reaches siphon-sip's TLS listener from: without them siphon-sip refuses every connection the proxy opens, and no phone can register"
     )]
     NoProxyNetworks,
     #[error(
-        "the TLS proxy network \"{value}\" is not a usable CIDR: write a single host as \"198.51.100.7/32\", and never a whole address family (\"0.0.0.0/0\"), which would exempt every caller from the abuse controls"
+        "the TLS proxy network \"{value}\" is not a usable CIDR: write a single host as \"198.51.100.7/32\", and never a whole address family (\"0.0.0.0/0\"), which would let anyone claim to be any phone"
     )]
     ProxyNetwork { value: String },
 }
@@ -237,24 +246,25 @@ struct RegistrantYaml<'a> {
 
 /// The networks siphon-sip exempts from its abuse controls: the TLS proxy's own, and nothing else.
 ///
-/// The exemption is needed because the proxy terminates each phone's TLS and opens its own connection, so
-/// it is the source of every phone's SIP. `security.connection_limits` is always on and keys on the
-/// source, and its per-source ceilings would bind on the proxy — one address fronting every phone — long
-/// before they bound on anything abusive; `failed_auth_ban`, were it configured, would ban the proxy
-/// rather than the phone flooding it. Authentication is unaffected either way: a REGISTER still needs a
-/// valid digest.
+/// **Kept, narrowly, and for one reason that survives the PROXY protocol.** With the header carrying the
+/// phone's address, a flood of bad digests through the proxy now scores against the phone that sent it,
+/// and `failed_auth_ban` would ban that phone rather than the proxy — so the original reason for this
+/// list is gone. What remains is `security.connection_limits`, which is **always on** (every field
+/// defaults, `ConnectionLimiter` is installed unconditionally) and is checked twice: once in the accept
+/// loop against the *connecting* address, which is still the proxy's, and again in the spawned task
+/// against the client the header named, which releases the first. So the proxy holds a connection and a
+/// handshake slot for as long as each PROXY header takes to read, on every phone's connection, and
+/// `max_handshakes_per_source` is 32. Exempting it costs nothing — it is our own front, on a network
+/// nothing else can join — and not exempting it puts a registration storm one burst away from refusals
+/// nobody would think to look for.
 ///
 /// What it deliberately does **not** cover any more is the private address space at large. It used to be
 /// `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, on the grounds that the proxy's own address was
 /// somewhere in there — which also exempted every other host on any of those networks, for a decision
-/// that was only ever about one container. This is the proxy's network and nothing else. Narrowing it
-/// changes nothing for phones, trunks or the internal stack: a phone reaches siphon-sip through the proxy
-/// and a carrier from a public address, and neither was exempt before or is now.
+/// that was only ever about one container.
 ///
-/// The phone's own address is still not what siphon-sip sees. That needs the PROXY protocol on the hop,
-/// which siphon-sip 1.10.0 reads on a `listen.tls` entry, and which the front does not yet write where a
-/// server can read it: it completes the upstream TLS handshake first and puts the header inside the
-/// session, so siphon-sip sees a ClientHello and drops the connection.
+/// Not a substitute for the allowlist next to it: [`ProxyProtocol::from`] does not inherit this list,
+/// because "exempt from abuse controls" must never imply "may claim to be any phone".
 #[derive(Serialize)]
 struct Security<'a> {
     trusted_cidrs: Vec<&'a str>,
@@ -264,9 +274,36 @@ struct Security<'a> {
 struct Listen<'a> {
     udp: Vec<&'a str>,
     tcp: Vec<&'a str>,
-    /// SIP over TLS, for the re-encrypted hop from the TLS-terminating proxy. See
-    /// [`Telephony::tls_listen`].
-    tls: Vec<&'a str>,
+    /// SIP over TLS, for the re-encrypted hop from the TLS-terminating proxy. Its address is
+    /// [`Telephony::tls_listen`]; see [`TlsListener`] for what else it carries.
+    tls: Vec<TlsListener<'a>>,
+}
+
+/// siphon-sip's TLS listener, in the extended form, because it takes the PROXY protocol.
+///
+/// The proxy terminates the phone's TLS and opens its own connection here, so without this the source of
+/// every phone's SIP is the proxy: `failed_auth_ban` scores the proxy rather than the phone flooding it,
+/// NAT return-routing writes the proxy into `received=`/`rport=`, a media source hint names the proxy
+/// (see [`PHONE_GATE`]), and the capture and the CDR record one address for every subscriber. The header
+/// carries the phone's own endpoints ahead of this hop's ClientHello, in cleartext, so siphon-sip reads
+/// them before the handshake and no hop carries cleartext SIP.
+///
+/// It also closes the listener to everything else, which is all it was ever for. A connection from
+/// outside `proxy_protocol.from`, and one from inside it that does not begin with a header, are both
+/// dropped at accept, and neither scores a ban — siphon-sip's deliberate choice, since a second front
+/// nobody listed is likelier than an attack and banning your own ingress is the worse outage.
+#[derive(Serialize)]
+struct TlsListener<'a> {
+    address: &'a str,
+    proxy_protocol: ProxyProtocol<'a>,
+}
+
+/// Who may assert a phone's address on the hop: mandatory, no default, and no inheritance from
+/// `security.trusted_cidrs`. A PROXY header lets its sender claim to be **any** address, including one
+/// the abuse controls exempt, so this list is the security control and it names the front alone.
+#[derive(Serialize)]
+struct ProxyProtocol<'a> {
+    from: Vec<&'a str>,
 }
 
 /// The certificate `listen.tls` presents. siphon-sip reads both as file paths. See [`TLS_CERTIFICATE`].
@@ -396,6 +433,14 @@ struct NgFlags {
     /// from the address the SDP signalled. See [`PHONE_GATE`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     flags: Vec<&'static str>,
+    /// Carry the address siphon-sip saw this party's signalling arrive from to the media engine, as
+    /// rtpengine's `received-from`. See [`PHONE_RECEIVED_FROM`].
+    #[serde(skip_serializing_if = "is_false")]
+    received_from: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The source gate a leg toward one of the organisation's own phones is dialled with.
@@ -409,14 +454,32 @@ struct NgFlags {
 /// It is the weakest of siphon-rtp's gates, so it is set on this profile only: a trunk signals a
 /// routable address and keeps the strict gate.
 ///
-/// The tighter setting is `received_from`, which hands siphon-rtp the address siphon-sip saw the phone's
-/// signalling arrive from. It would gate the leg to `Exact(that address)` — the port is never gated, so a
-/// NAT rebinding one is still fine — and it would also aim the relay there for the pre-latch window
-/// instead of at the LAN address the phone signalled. Both need the address to be the *phone's*, and
-/// through the TLS proxy it is the proxy's, until the hop carries a PROXY header siphon-sip can read.
-/// Handing the engine the proxy's address as a phone's media source would be a worse guess than the
-/// private one it has now, so the hint stays off, and `symmetric` carries the leg until then.
+/// It is kept **beside** [`PHONE_RECEIVED_FROM`] rather than replaced by it, deliberately: see there.
 const PHONE_GATE: &str = "symmetric";
+
+/// Whether a leg toward one of the organisation's own phones carries `received-from`: the address
+/// siphon-sip saw that phone's signalling arrive from.
+///
+/// Worth carrying now that the hop prepends the phone's real address (see [`TlsListener`]); before that
+/// the hint was the proxy's own, which is no phone's media source and a worse guess than the private one.
+/// siphon-rtp uses it for two things, and only the first is taken here:
+///
+/// - **Where the relay aims before that phone's first packet.** A phone's `c=` is its LAN address, so the
+///   opening destination used to be unroutable and the other party's audio went nowhere for the whole
+///   pre-latch window (~400 ms at 20 ms ptime). With the hint it aims at `(the phone's public address,
+///   the signalled port)` and the latch corrects the port on the first accepted packet.
+/// - **The ingress gate.** Without [`PHONE_GATE`] the hint would gate the leg to `Exact(that address)` —
+///   the port is never gated, so a NAT rebinding one is still fine — which is the gate siphon-rtp's own
+///   security notes recommend over `symmetric`, and it closes off-path media injection on the one leg
+///   that has it open.
+///
+/// **`symmetric` stays for now.** Dropping it takes the gate from "any source" to "exactly the address
+/// this phone's SIP came from", and a phone whose media leaves a different public address than its
+/// signalling — a dual-uplink site, a carrier NAT pool that picks per flow — would go silent with every
+/// counter reading healthy. Nothing on a loopback stack can prove that does not happen; one live call
+/// from a NATed phone can, and that is the order to do it in. The hint costs nothing while the gate is
+/// open: it can only change where the relay aims before the latch takes over, never what it accepts.
+const PHONE_RECEIVED_FROM: bool = true;
 
 /// The plain single-leg anchor: strip ICE and DTLS (a SIP desk phone offers neither) and let siphon-rtp
 /// own the o= line, on both directions. See [`ANCHOR_PROFILE`].
@@ -427,6 +490,7 @@ fn anchor_profile() -> MediaProfile {
         replace: vec!["origin"],
         transport_protocol: None,
         flags: Vec::new(),
+        received_from: false,
     };
     MediaProfile {
         offer: flags(),
@@ -435,15 +499,21 @@ fn anchor_profile() -> MediaProfile {
 }
 
 /// A leg dialled toward `transport`, anchored at siphon-rtp so the relay owns the addresses and the
-/// crypto rather than passing the other leg's SDP through, gated by `gate` on ingress. See
-/// [`TRUNK_PROFILE`], [`PHONE_PROFILE`], [`PHONE_GATE`].
-fn bridged_profile(transport: &'static str, gate: Option<&'static str>) -> MediaProfile {
+/// crypto rather than passing the other leg's SDP through, gated by `gate` on ingress and optionally
+/// carrying the address that party's signalling arrived from. See [`TRUNK_PROFILE`], [`PHONE_PROFILE`],
+/// [`PHONE_GATE`], [`PHONE_RECEIVED_FROM`].
+fn bridged_profile(
+    transport: &'static str,
+    gate: Option<&'static str>,
+    received_from: bool,
+) -> MediaProfile {
     let flags = move || NgFlags {
         ice: "remove",
         dtls: "off",
         replace: vec!["origin", "session-connection"],
         transport_protocol: Some(transport),
         flags: gate.into_iter().collect(),
+        received_from,
     };
     MediaProfile {
         offer: flags(),
@@ -547,7 +617,12 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         listen: Listen {
             udp: vec![&telephony.sip_listen],
             tcp: vec![&telephony.sip_listen],
-            tls: vec![&telephony.tls_listen],
+            tls: vec![TlsListener {
+                address: &telephony.tls_listen,
+                proxy_protocol: ProxyProtocol {
+                    from: proxy_networks.clone(),
+                },
+            }],
         },
         tls: TlsServer {
             certificate: TLS_CERTIFICATE,
@@ -610,8 +685,13 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             },
             profiles: BTreeMap::from([
                 (ANCHOR_PROFILE, anchor_profile()),
-                (TRUNK_PROFILE, bridged_profile("RTP/AVP", None)),
-                (PHONE_PROFILE, bridged_profile("RTP/SAVP", Some(PHONE_GATE))),
+                // A carrier's media often leaves a different address than its signalling, so no hint
+                // there: it would aim the relay at the wrong host for the whole pre-latch window.
+                (TRUNK_PROFILE, bridged_profile("RTP/AVP", None, false)),
+                (
+                    PHONE_PROFILE,
+                    bridged_profile("RTP/SAVP", Some(PHONE_GATE), PHONE_RECEIVED_FROM),
+                ),
             ]),
         },
         tracing: Tracing {
@@ -673,6 +753,16 @@ mod tests {
         config["security"]["trusted_cidrs"]
             .as_sequence()
             .unwrap_or_else(|| panic!("trusted_cidrs is not a sequence"))
+            .iter()
+            .map(text)
+            .collect()
+    }
+
+    /// The strings under `listen.tls[0].proxy_protocol.from`.
+    fn proxy_protocol_from(config: &Value) -> Vec<&str> {
+        config["listen"]["tls"][0]["proxy_protocol"]["from"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("listen.tls[0].proxy_protocol.from is not a sequence"))
             .iter()
             .map(text)
             .collect()
@@ -758,7 +848,7 @@ mod tests {
         assert_eq!(text(&config["listen"]["tcp"][0]), "0.0.0.0:5060");
         // The re-encrypted hop from the TLS proxy lands on the TLS listener, whose certificate is the
         // internal self-signed pair the compose stack generates.
-        assert_eq!(text(&config["listen"]["tls"][0]), "0.0.0.0:5061");
+        assert_eq!(text(&config["listen"]["tls"][0]["address"]), "0.0.0.0:5061");
         assert_eq!(
             text(&config["tls"]["certificate"]),
             "/etc/siphon/tls/tls.crt"
@@ -929,19 +1019,37 @@ mod tests {
     }
 
     #[test]
-    fn no_leg_is_handed_a_source_hint_while_the_proxy_is_the_source() {
-        // `received_from` would tell the engine where a party's signalling came from. Through the TLS
-        // proxy that is the proxy, not the phone, so the hint would aim the relay at the proxy for the
-        // pre-latch window — a worse guess than the private address the phone signalled. See PHONE_GATE.
+    fn a_phone_leg_is_aimed_at_the_address_its_signalling_came_from() {
         let config = rendered();
         let profiles = &config["media"]["profiles"];
-        for profile in [ANCHOR_PROFILE, TRUNK_PROFILE, PHONE_PROFILE] {
-            for direction in ["offer", "answer"] {
-                assert!(
-                    profiles[profile][direction]["received_from"].is_null(),
-                    "{profile} carries no source hint ({direction})"
-                );
-            }
+        for direction in ["offer", "answer"] {
+            assert_eq!(
+                profiles[PHONE_PROFILE][direction]["received_from"].as_bool(),
+                Some(true),
+                "the relay aims at the phone's real address, not the LAN address it signalled \
+                 ({direction})"
+            );
+            // A carrier's media often leaves a different address than its signalling, and a prompt leg
+            // is answered locally, so neither takes the hint.
+            assert!(
+                profiles[TRUNK_PROFILE][direction]["received_from"].is_null(),
+                "a carrier leg carries no source hint ({direction})"
+            );
+            assert!(
+                profiles[ANCHOR_PROFILE][direction]["received_from"].is_null(),
+                "the prompt anchor carries no source hint ({direction})"
+            );
+        }
+        // The hint tightens where the relay aims; it does not tighten the gate, which stays open until a
+        // live NATed call proves a phone's media leaves the address its signalling did.
+        for direction in ["offer", "answer"] {
+            let gates: Vec<&str> = profiles[PHONE_PROFILE][direction]["flags"]
+                .as_sequence()
+                .unwrap_or_else(|| panic!("the phone leg names no flags ({direction})"))
+                .iter()
+                .map(text)
+                .collect();
+            assert!(gates.contains(&PHONE_GATE), "{direction}");
         }
     }
 
@@ -954,8 +1062,9 @@ mod tests {
 
     #[test]
     fn only_the_fronting_proxy_is_exempt_from_the_abuse_controls() {
-        // Not the private address space it happens to sit in. Every phone's SIP arrives through the
-        // proxy, so the proxy needs the exemption; nothing else on 10/8 or 192.168/16 ever did.
+        // Not the private address space it happens to sit in. The proxy still holds a connection slot
+        // per inbound connection while its PROXY header is read, so it keeps the exemption; nothing
+        // else on 10/8 or 192.168/16 ever needed one.
         let config = rendered();
         assert_eq!(trusted_cidrs(&config), vec!["192.0.2.7/32"]);
         for wider in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
@@ -967,7 +1076,23 @@ mod tests {
     }
 
     #[test]
-    fn several_proxy_networks_are_all_exempt() {
+    fn the_tls_listener_takes_the_proxys_word_for_a_phones_address_and_nobody_elses() {
+        let config = rendered();
+        assert_eq!(proxy_protocol_from(&config), vec!["192.0.2.7/32"]);
+        // The plaintext listeners face phones and carriers directly, and on UDP siphon-sip refuses the
+        // option outright (a reply goes to the peer address), so they stay plain strings.
+        for transport in ["udp", "tcp"] {
+            assert!(
+                config["listen"][transport][0].as_str().is_some(),
+                "{transport} carries no PROXY protocol option"
+            );
+        }
+    }
+
+    #[test]
+    fn the_allowlist_and_the_exemption_are_written_from_the_same_networks() {
+        // Two different powers granted to the same front. siphon-sip will not let one stand in for the
+        // other — its `from` has no fallback to trusted_cidrs — so both are rendered explicitly.
         let mut telephony = telephony();
         telephony.sip_tls_proxy_cidrs =
             vec!["192.0.2.7/32".to_owned(), "2001:db8::7/128".to_owned()];
@@ -975,15 +1100,16 @@ mod tests {
         let config: Value =
             serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
         assert_eq!(
-            trusted_cidrs(&config),
+            proxy_protocol_from(&config),
             vec!["192.0.2.7/32", "2001:db8::7/128"]
         );
+        assert_eq!(trusted_cidrs(&config), proxy_protocol_from(&config));
     }
 
     #[test]
-    fn an_exemption_siphon_sip_would_drop_or_stretch_too_far_is_refused() {
-        // siphon-sip drops an entry it cannot parse without a word, and would take a /0 at face value.
-        // Both are silent in the running stack, so they stop here.
+    fn a_proxy_allowlist_that_would_let_anyone_speak_for_a_phone_is_refused() {
+        // Each of these renders a listener that either refuses the proxy itself or takes a forged source
+        // from anywhere, and both are silent in the running stack, so they stop here.
         for value in [
             "198.51.100.7",
             "0.0.0.0/0",
@@ -1038,7 +1164,7 @@ mod tests {
             .as_sequence()
             .unwrap_or_else(|| panic!("listen.tls is not a sequence"))
             .iter()
-            .map(text)
+            .map(|entry| text(&entry["address"]))
             .collect();
         assert_eq!(listeners, vec!["0.0.0.0:5061"]);
     }
@@ -1051,7 +1177,12 @@ mod tests {
         telephony.tls_listen = "127.0.0.1:5062".to_owned();
         let config: Value = serde_yaml_ng::from_str(&render(&telephony).expect("render"))
             .expect("the rendered configuration parses");
-        assert_eq!(text(&config["listen"]["tls"][0]), "127.0.0.1:5062");
+        assert_eq!(
+            text(&config["listen"]["tls"][0]["address"]),
+            "127.0.0.1:5062"
+        );
+        // The hop still takes the PROXY header, whichever port it is on.
+        assert_eq!(proxy_protocol_from(&config), vec!["192.0.2.7/32"]);
     }
 
     #[test]
@@ -1065,7 +1196,7 @@ mod tests {
             .as_sequence()
             .unwrap_or_else(|| panic!("listen.tls is not a sequence"))
             .iter()
-            .map(text)
+            .map(|entry| text(&entry["address"]))
             .collect();
         assert_eq!(tls_listeners, vec!["0.0.0.0:5061"]);
         assert_eq!(

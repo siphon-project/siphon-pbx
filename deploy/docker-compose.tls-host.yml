@@ -4,15 +4,6 @@
 #
 # Separate from that file because it is the only host-mode override for a service the TLS layer adds: a
 # stack composed without the proxy must not inherit a Caddy with no image behind it.
-#
-# SIP over TLS does not work in this shape yet, and it is not a setting away from working: Caddy's SIP
-# front and siphon-sip's own TLS listener are both on 5061, which is one port on one machine here, so
-# whichever binds second fails. They cannot simply be given a port each, because siphon-sip writes the
-# port it *bound* into the Via and Record-Route a phone reads, and a per-listener advertised address sets
-# the host only — an internal port of its own would send every in-dialog request from a phone to a port
-# nothing serves. Moving the internal hop off 5061 needs siphon-sip to be able to advertise the front's
-# port; until then run the proxy in the bridge shape, where the two 5061s are in different namespaces.
-# Everything else in this layer (80, 443, and HTTPS to the console) works.
 
 services:
   # 80, 443 and 5061 are what a browser and a phone reach, bound rather than published. Docker's DNS

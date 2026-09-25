@@ -50,17 +50,39 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
-- **siphon-sip's abuse controls now exempt the TLS proxy's own network, not the private address space.**
-  They used to exempt all of `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, because the proxy's
-  container address was somewhere in there and the always-on per-source connection ceilings would
-  otherwise bind on it — one address fronting every phone's SIP. The exemption is now exactly the
-  networks the proxy reaches siphon-sip from, read off the routing table of the container that renders
-  the configuration, since Docker is what picks that subnet. `SIPHON_PBX_SIP_TLS_PROXY_CIDR` names them
-  instead where the shape is already known: the host-network layer sets loopback, and a deployment that
-  has pinned the proxy's address can narrow it to one `/32`. Nothing changes for phones, trunks or the
-  internal stack — a phone reaches siphon-sip through the proxy and a carrier from a public address, and
-  neither was exempt before or is now. A CIDR siphon-sip would drop unparsed, or one covering a whole
-  address family, is refused at render rather than exempting nobody or everybody in silence.
+- **siphon-sip sees each phone's own address again, instead of the TLS proxy's.** The proxy terminates a
+  phone's SIP over TLS and opens its own connection to siphon-sip, so one address was the source of every
+  subscriber's signalling: `failed_auth_ban` could only ban the proxy or nobody, NAT return-routing wrote
+  the proxy into `received=`/`rport=`, a media source hint would have named it, and the capture and the
+  call records showed it for every call. The hop now opens with a PROXY protocol v2 header naming the
+  phone (`proxy_protocol v2 before_tls`, needing caddy-siphon 0.2.0, which writes it to the raw connection
+  ahead of its own ClientHello — written inside the TLS session it is unreadable by design, since
+  siphon-sip reads the header before the handshake, as HAProxy and nginx send it). siphon-sip accepts it
+  on its own `listen.tls` from the proxy's networks alone, and refuses a connection from anywhere else, or
+  one arriving without a header — so that listener now answers the proxy and nothing else, which is all it
+  was ever for. Needs siphon-sip 1.10.0, which the stack already pins. The end-to-end test asserts the
+  address siphon-sip recorded for a proxied phone's REGISTER, and fails if it is the proxy's.
+
+- **The abuse controls exempt the TLS proxy's own network, not the private address space.** They used to
+  exempt all of `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, because the proxy's container address
+  was somewhere in there. The exemption is now exactly the networks the proxy reaches siphon-sip from,
+  read off the routing table of the container that renders the configuration, since Docker is what picks
+  that subnet; `SIPHON_PBX_SIP_TLS_PROXY_CIDR` names them instead where the shape is known (the
+  host-network layer sets loopback), or narrows them to one `/32` where the proxy's address is pinned.
+  What the proxy still needs it for is narrower than before: a flood of bad digests through it now scores
+  against the phone that sent it, but the always-on per-source connection ceilings are checked once
+  against the connecting address, and the proxy holds a slot on every phone's connection until its header
+  has been read. A CIDR siphon-sip would drop unparsed, or one covering a whole address family, is refused
+  at render rather than exempting nobody or everybody in silence.
+
+- **A leg toward one of the organisation's own phones is aimed at where that phone's signalling came
+  from.** With the phone's real address arriving, the relay's opening destination is
+  `(that address, the signalled port)` instead of the LAN address in the phone's `c=`, which was
+  unroutable — so the other party's audio went nowhere until the latch moved it, about 400 ms into the
+  call at 20 ms ptime. The ingress gate stays as it was, `symmetric`: the same hint would tighten it to
+  that one address, and a phone whose media leaves a different public address than its signalling would go
+  silent with every counter reading healthy, which no loopback test can rule out and one live call can.
+  A carrier leg carries no hint — a carrier's media plane often is a different address.
 
 - A dial out may leave its failure ports unconnected, and one left so tells the caller what the far
   end said. A carrier's answer is final — there is nowhere else for the call to go and nothing left
