@@ -24,6 +24,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- A call out presents the number the flow chose, in `From`, where it used to present the trunk's
+  account. A carrier looks its source up by that user and an account name is not a number: one
+  answered `404 No network found for src number` to a `From` carrying the account, so a call that
+  authenticated and reached the carrier still got nowhere. The account is what the digest identifies
+  us by, which is a separate header, so presenting a number there costs nothing — except at a carrier
+  that identifies an endpoint by the `From` user rather than by address, which has to identify us the
+  other way instead. A flow asking for the trunk's own identity, or naming no number, still falls back
+  to the account. The number is named in the organisation's own SIP domain rather than the carrier's
+  host, for the asserted identity too: it is our identity, not theirs.
+
+### Fixed
+
 - A call out a trunk says it comes from the trunk's own account, so a carrier that looks its account up
   by the `From` user recognises it. A B-leg's `From` is the framework's to manage, and left alone it
   carries the caller — on a call out, the internal extension. A carrier keyed on that user matched no

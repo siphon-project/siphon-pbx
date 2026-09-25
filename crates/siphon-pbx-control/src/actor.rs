@@ -620,6 +620,21 @@ impl Calling<'_> {
                 caller_id,
                 timeout_ms,
             } => {
+                // The number a call out presents belongs to this organisation, so it is named
+                // in the organisation's own SIP domain rather than the carrier's host. Unknown, the
+                // branch falls back to naming it at the carrier, which is better than not at all.
+                let local_domain = match services.resolver.sip_domain(tenant).await {
+                    Ok(domain) => domain,
+                    Err(error) => {
+                        tracing::warn!(
+                            sip_call_id = self.sip_call_id,
+                            %error,
+                            "the organisation's SIP domain could not be read; a call out will name \
+                             its number at the carrier instead"
+                        );
+                        None
+                    }
+                };
                 let mut legs = Vec::with_capacity(trunks.len());
                 for trunk in &trunks {
                     match services.resolver.trunk_route(tenant, trunk.as_str()).await {
@@ -628,6 +643,7 @@ impl Calling<'_> {
                             route,
                             &caller_id,
                             &self.caller_number,
+                            local_domain.as_deref(),
                         )),
                         // A trunk a flow still names but storage no longer has is one route gone,
                         // not the end of the call: the others are still worth trying.
@@ -943,34 +959,40 @@ fn outbound_leg(
     route: crate::resolve::TrunkRoute,
     caller_id: &CallerId,
     caller_number: &str,
+    local_domain: Option<&str>,
 ) -> OutboundLeg {
     let host = host_of(&route.next_hop).to_owned();
     let hostname = hostname_of(&route.next_hop).to_owned();
+    let presented = presented_number(caller_id, caller_number)
+        .map(|number| format!("sip:{number}@{}", local_domain.unwrap_or(&hostname)));
     OutboundLeg {
         uri: format!("sip:{number}@{host}"),
-        from: route
-            .identity
-            .as_deref()
-            .map(|identity| format!("sip:{identity}@{hostname}")),
-        p_asserted_identity: asserted_identity(caller_id, caller_number, &hostname),
+        // The number the flow chose to present, because a carrier looks its source up there and an
+        // account name is not a number: one answered `404 No network found for src number` to a
+        // `From` carrying the account. The account is what the *digest* identifies us by, which is a
+        // separate header, so presenting a number here costs nothing — except at a carrier that
+        // identifies an endpoint by the `From` user instead of by address, which then has to identify
+        // us the other way. With no number to present, the account is all there is.
+        from: presented.clone().or_else(|| {
+            route
+                .identity
+                .as_deref()
+                .map(|identity| format!("sip:{identity}@{hostname}"))
+        }),
+        p_asserted_identity: presented,
         headers: caller_id_headers(caller_id),
         next_hop: route.next_hop,
     }
 }
 
-/// The number a branch out `host` asserts as the caller, for the caller-ID policy the flow chose.
-///
-/// This is what the called party is shown. It is not what the carrier authenticates: that is the
-/// trunk's own identity in `From` (see [`crate::control::OutboundLeg::from`]), and asserting a number
-/// here never replaces it — a carrier keying on the `From` user is not looking at this header at all.
-fn asserted_identity(caller_id: &CallerId, caller_number: &str, host: &str) -> Option<String> {
+/// The number a branch presents as the caller, for the caller-ID policy the flow chose. `None` where
+/// the flow names none, and the trunk's own account is presented instead.
+fn presented_number<'a>(caller_id: &'a CallerId, caller_number: &'a str) -> Option<&'a str> {
     match caller_id {
-        // Nothing to assert: the number the trunk's own account presents is the carrier's to choose.
+        // The number the trunk is known by is the carrier's to choose, so nothing is named here.
         CallerId::Trunk | CallerId::Withheld => None,
-        CallerId::Fixed { number } => Some(format!("sip:{number}@{host}")),
-        CallerId::Caller if !caller_number.is_empty() => {
-            Some(format!("sip:{caller_number}@{host}"))
-        }
+        CallerId::Fixed { number } => Some(number),
+        CallerId::Caller if !caller_number.is_empty() => Some(caller_number),
         CallerId::Caller => None,
     }
 }
@@ -1039,72 +1061,109 @@ mod tests {
     }
 
     #[test]
-    fn a_call_out_says_it_comes_from_the_trunks_own_account() {
-        let leg = outbound_leg("+15550100", carrier_route(), &CallerId::Trunk, "203");
-        assert_eq!(
-            leg.from.as_deref(),
-            Some("sip:account@carrier.test"),
-            "the carrier keys its account lookup on this user, not on the extension"
-        );
-        assert_eq!(
-            leg.uri, "sip:+15550100@carrier.test:5060",
-            "the request URI keeps the next hop's port, as it already did"
-        );
-        assert_eq!(leg.p_asserted_identity, None);
-    }
-
-    #[test]
-    fn a_trunk_authenticating_by_address_presents_no_identity() {
-        let route = crate::resolve::TrunkRoute {
-            identity: None,
-            ..carrier_route()
-        };
-        let leg = outbound_leg("+15550100", route, &CallerId::Trunk, "203");
-        assert_eq!(leg.from, None);
-    }
-
-    #[test]
-    fn the_caller_id_the_flow_chose_is_asserted_beside_the_account() {
-        let fixed = outbound_leg(
+    fn a_call_out_presents_the_number_the_flow_chose_as_its_from() {
+        // A carrier looks its source up by the From user, and an account name is not a number: one
+        // answered "404 No network found for src number" to a From carrying the account.
+        let leg = outbound_leg(
             "+15550100",
             carrier_route(),
             &CallerId::Fixed {
                 number: "+15550123".to_owned(),
             },
             "203",
+            Some("office.test"),
         );
-        assert_eq!(fixed.from.as_deref(), Some("sip:account@carrier.test"));
         assert_eq!(
-            fixed.p_asserted_identity.as_deref(),
-            Some("sip:+15550123@carrier.test")
+            leg.from.as_deref(),
+            Some("sip:+15550123@office.test"),
+            "the presented number, named in the organisation's own domain"
         );
-
-        let caller = outbound_leg("+15550100", carrier_route(), &CallerId::Caller, "+15550199");
         assert_eq!(
-            caller.p_asserted_identity.as_deref(),
-            Some("sip:+15550199@carrier.test")
+            leg.p_asserted_identity.as_deref(),
+            Some("sip:+15550123@office.test")
         );
-
-        // Nothing to pass on: asserting an empty number would be a malformed URI.
-        let unknown = outbound_leg("+15550100", carrier_route(), &CallerId::Caller, "");
-        assert_eq!(unknown.p_asserted_identity, None);
+        assert_eq!(leg.uri, "sip:+15550100@carrier.test:5060");
     }
 
     #[test]
-    fn a_withheld_caller_asks_the_carrier_to_withhold_but_keeps_the_account_visible() {
-        let leg = outbound_leg("+15550100", carrier_route(), &CallerId::Withheld, "203");
+    fn a_call_out_presenting_the_caller_names_the_extensions_own_number() {
+        let leg = outbound_leg(
+            "+15550100",
+            carrier_route(),
+            &CallerId::Caller,
+            "+15550199",
+            Some("office.test"),
+        );
+        assert_eq!(leg.from.as_deref(), Some("sip:+15550199@office.test"));
+    }
+
+    #[test]
+    fn with_no_number_to_present_a_call_out_falls_back_to_the_trunks_account() {
+        // The flow asked for the trunk's own identity, so there is no number of ours to name and the
+        // account is all there is. Named at the carrier, which is where that account lives.
+        let leg = outbound_leg(
+            "+15550100",
+            carrier_route(),
+            &CallerId::Trunk,
+            "203",
+            Some("office.test"),
+        );
+        assert_eq!(leg.from.as_deref(), Some("sip:account@carrier.test"));
+        assert_eq!(leg.p_asserted_identity, None);
+    }
+
+    #[test]
+    fn a_trunk_authenticating_by_address_with_nothing_to_present_names_no_identity() {
+        let route = crate::resolve::TrunkRoute {
+            identity: None,
+            ..carrier_route()
+        };
+        let leg = outbound_leg(
+            "+15550100",
+            route,
+            &CallerId::Trunk,
+            "203",
+            Some("office.test"),
+        );
+        assert_eq!(leg.from, None);
+    }
+
+    #[test]
+    fn an_organisation_with_no_sip_domain_names_its_number_at_the_carrier() {
+        let leg = outbound_leg(
+            "+15550100",
+            carrier_route(),
+            &CallerId::Fixed {
+                number: "+15550123".to_owned(),
+            },
+            "203",
+            None,
+        );
+        assert_eq!(leg.from.as_deref(), Some("sip:+15550123@carrier.test"));
+    }
+
+    #[test]
+    fn a_withheld_caller_asks_the_carrier_to_withhold_and_presents_no_number() {
+        let leg = outbound_leg(
+            "+15550100",
+            carrier_route(),
+            &CallerId::Withheld,
+            "203",
+            Some("office.test"),
+        );
         assert_eq!(
             leg.headers,
             vec![("Privacy".to_owned(), "id".to_owned())],
             "RFC 3323 asks the next hop to withhold it"
         );
+        assert_eq!(leg.p_asserted_identity, None);
         assert_eq!(
             leg.from.as_deref(),
             Some("sip:account@carrier.test"),
-            "the typed privacy would anonymise From and take the account with it"
+            "the account still identifies the trunk"
         );
-        assert_eq!(leg.p_asserted_identity, None);
     }
+
     use std::sync::{Mutex, PoisonError};
 
     use siphon_pbx_core::FlowId;
