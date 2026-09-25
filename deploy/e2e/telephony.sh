@@ -40,6 +40,11 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 deploy="$(dirname "$here")"
+# HOST_NETWORK=1 runs the stack the way the deployment does: every service on the host's own network
+# namespace, nothing published (deploy/docker-compose.host.yml). That shape takes the machine's real
+# ports, so only one such run fits on a machine at a time — the CI job that uses it runs alone, and a
+# developer with anything on 5060, 8080, 9090 or the media window will see it refuse to bind.
+host_network="${HOST_NETWORK:-0}"
 project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-e2e}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
 run="$(date +%s)"
@@ -90,9 +95,19 @@ operator_cookies="$work/operator-cookies"
 office_cookies="$work/office-cookies"
 
 compose() {
-  docker compose --project-name "$project" \
-    -f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml" \
-    -f "$work/image.yml" "$@"
+  local layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml")
+  [ "$host_network" = 1 ] && layers+=(-f "$deploy/docker-compose.host.yml")
+  docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
+}
+
+# The arguments that put a SIPp container where it can reach the stack: inside the shared namespace
+# when the stack has one, on the host's own when every service is already there.
+sipp_network() {
+  if [ "$host_network" = 1 ]; then
+    printf '%s' "--network host"
+  else
+    printf '%s' "--network container:$(compose ps --quiet telephony-net)"
+  fi
 }
 
 step() { printf '== %s\n' "$*"; }
@@ -178,7 +193,7 @@ place_call() {
   local number="$1" status="$2" call_id="$3"
   local scenario="invite_$status.xml" log="$work/sipp-$call_id.log"
   sed "s/EXPECTED_STATUS/$status/" "$here/invite_final_uac.xml" >"$work/scenarios/$scenario"
-  if ! docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
+  if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$scenario" -i 127.0.0.1 -p 5070 -s "$number" -cid_str "$call_id" \
     -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$log" 2>&1; then
@@ -192,7 +207,7 @@ place_call() {
 place_answered_call() {
   local number="$1" call_id="$2" log="$work/sipp-$call_id.log"
   cp "$here/invite_answered_uac.xml" "$work/scenarios/invite_answered_uac.xml"
-  if ! docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
+  if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/invite_answered_uac.xml" -i 127.0.0.1 -p 5072 -s "$number" -cid_str "$call_id" \
     -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$log" 2>&1; then
@@ -211,7 +226,7 @@ register_phone() {
   # [branch] is not enough): without it, two runs from the same port are one SIP transaction and the
   # registrar replays the first run's answer to the second, so a wrong password rides a prior success.
   printf 'SEQUENTIAL\n%s;%s;r%s\n' "$domain" "$extension" "$(date +%s%N)" >"$work/scenarios/register.csv"
-  docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
+  docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf /scenarios/register_uac.xml -inf /scenarios/register.csv -au "$extension" -ap "$password" \
     -m 1 -timeout "$timeout" -i 127.0.0.1 -p 5071 127.0.0.1:5060 \
@@ -287,8 +302,13 @@ step "starting the telephony stack"
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 compose up --detach --build --quiet-pull
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
-published="$(compose port telephony-net 8080)"
-port="${published##*:}"
+if [ "$host_network" = 1 ]; then
+  # Bound, not published, so there is no mapping to look up.
+  port=8080
+else
+  published="$(compose port telephony-net 8080)"
+  port="${published##*:}"
+fi
 
 step "setting siphon-pbx up through its API: the first operator, then an organisation on its hostname and its administrator by invite"
 code=""
@@ -391,7 +411,7 @@ call_id="e2e-ext-$run@example.invalid"
 # recognised as an internal call and rung; the extension is offline, so the synthesised flow leaves by
 # its unavailable port to a 480. The record names no flow (flow_id null, version 0): "Direct to extension".
 cp "$here/invite_auto_ring_uac.xml" "$work/scenarios/invite_auto_ring_uac.xml"
-if ! docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
+if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf "/scenarios/invite_auto_ring_uac.xml" -i 127.0.0.1 -p 5073 -s 202 -cid_str "$call_id" \
   -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
@@ -438,9 +458,15 @@ for media_port in $bound_ports; do
 $SIPHON_PBX_MEDIA_PORT_MIN-$SIPHON_PBX_MEDIA_PORT_MAX"
   fi
 done
-media_published="$(compose port --protocol udp telephony-net "$SIPHON_PBX_MEDIA_PORT_MIN" || true)"
-[ -n "$media_published" ] ||
-  fail "the stack publishes no host mapping for media port $SIPHON_PBX_MEDIA_PORT_MIN"
+if [ "$host_network" = 1 ]; then
+  # Host namespace: the engine binds the machine's own port, so there is no mapping in front of it —
+  # which is the point of that shape. The in-window assertion above is the whole check here.
+  printf '   (host namespace: the window is bound, not published)\n'
+else
+  media_published="$(compose port --protocol udp telephony-net "$SIPHON_PBX_MEDIA_PORT_MIN" || true)"
+  [ -n "$media_published" ] ||
+    fail "the stack publishes no host mapping for media port $SIPHON_PBX_MEDIA_PORT_MIN"
+fi
 
 step "voicemail: recording limit, hash key and caller hangup save playable messages"
 mailbox_id="$(api_call POST /mailboxes '{"name":"Messages","max_message_secs":10}' | jq -r .id)"
@@ -456,7 +482,7 @@ for ending in limit hash hangup; do
   [ "$ending" = hash ] && scenario=invite_voicemail_hash_uac.xml
   cp "$here/$scenario" "$work/scenarios/$scenario"
   call_id="e2e-voicemail-$ending-$run@example.invalid"
-  docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
+  docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$scenario" -i 127.0.0.1 -p 5075 -mi 127.0.0.1 -mp 6075 \
     -s +15550103 -cid_str "$call_id" -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 \

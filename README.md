@@ -146,6 +146,20 @@ them, so open the same window in the host firewall. Each published port costs a 
 process of its own unless the daemon runs with `"userland-proxy": false`, which is what a window
 wider than a few dozen ports wants.
 
+`deploy/docker-compose.host.yml` is the other shape, and the one to deploy: every service binds the
+machine's own network namespace instead of publishing into it. There is no `docker-proxy` and no
+address translation in front of the media, so the window costs nothing and defaults to 1000 ports —
+250 relayed calls at two ports a leg. Add it last:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.telephony.yml -f docker-compose.host.yml up -d
+```
+
+Only what a phone, a carrier or a browser must reach binds a public address: SIP, the media window,
+and 80/443/5061 from the TLS layer. Everything else — the console, the control plane, the metrics, the
+database — binds loopback and says so in that file. Because it takes the machine's real ports, one
+stack fits per machine: it will refuse to bind next to anything already on 5060, 8080 or 9090.
+
 ### Capture
 
 siphon-pbx is also the capture collector: siphon-sip and siphon-rtp send every SIP message and RTCP

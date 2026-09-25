@@ -6,6 +6,21 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A host-network deployment shape**, `deploy/docker-compose.host.yml`, where every service binds the
+  machine's own namespace instead of publishing ports into it. A published port costs a `docker-proxy`
+  process each, which is what kept the media window at 64 ports — measured at ~140 MB of real memory —
+  so bound directly the window costs nothing and defaults to 1000 ports, 250 relayed calls. Media also
+  reaches the engine with no address translation in front of it. Only what a phone, a carrier or a
+  browser must reach binds a public address; the console, the control plane, the metrics and the
+  database all bind loopback. Docker's DNS does not exist on the host network, so the three names the
+  stack resolves are mapped to loopback with `extra_hosts` — which keeps siphon-sip's rendered
+  configuration, the Caddyfile and the Prometheus scrape config identical in both shapes instead of
+  forking each of them. Because it takes the machine's real ports, one stack fits per machine, and the
+  end-to-end test grows a `HOST_NETWORK=1` mode plus a CI job that runs alone to prove that shape
+  rather than only the published one.
+
 ### Fixed
 
 - A call out a trunk says it comes from the trunk's own account, so a carrier that looks its account up

@@ -1,0 +1,108 @@
+# Host networking: the stack binds the machine's own interfaces instead of publishing ports into it.
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml:docker-compose.host.yml
+#
+# Why. A published port costs a `docker-proxy` process per port, which is what kept the media window
+# small: 64 ports measured ~140 MB of real memory, and a window worth having is a thousand. Bound
+# directly there is no proxy, no DNAT and no per-port cost, so the window below is 1000 ports — 250
+# concurrent relayed calls at two ports a leg — and costs nothing. Media also reaches the engine as
+# sent, with no address translation in front of it.
+#
+# What it costs. Every port a service binds is a port on the machine, so each one says which address it
+# binds rather than relying on a publish to keep it private. The rule here: **only what a phone, a
+# carrier or a browser must reach binds a public address** — SIP on 5060, the media window, and (in the
+# TLS layer) 80, 443 and 5061. Everything else binds loopback, and says so below.
+#
+# Service names. Docker's DNS does not exist on the host network, so the three names the stack resolves
+# — `postgres`, `telephony-net` and `siphon-pbx` — are mapped to loopback through `extra_hosts`. That
+# keeps siphon-sip's rendered configuration, the Caddyfile and the Prometheus scrape config identical
+# in both shapes, rather than forking each of them for this one.
+#
+# `telephony-net` stays as a container but holds nothing: with every service on the host namespace
+# there is no namespace to share, and nothing joins it. A compose override cannot remove a service, so
+# its ports are reset and it idles. The name still resolves, for the configs that use it.
+
+services:
+  # Loopback only: nothing outside this machine reads the database.
+  postgres:
+    network_mode: host
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1"]
+
+  init:
+    network_mode: host
+
+  init-recordings:
+    network_mode: host
+
+  init-sip-tls:
+    network_mode: host
+
+  init-telephony:
+    network_mode: host
+    extra_hosts:
+      - "postgres:127.0.0.1"
+
+  # Holds nothing now. See the header.
+  telephony-net:
+    ports: !reset []
+
+  siphon-pbx:
+    network_mode: host
+    ports: !reset []
+    environment:
+      # The console is reached through the TLS proxy, which is on this machine too.
+      SIPHON_PBX_LISTEN: 127.0.0.1:8080
+      SIPHON_PBX_METRICS_LISTEN: 127.0.0.1:9109
+      SIPHON_PBX_HEP_LISTEN: 127.0.0.1:9060
+    extra_hosts:
+      - "postgres:127.0.0.1"
+
+  # SIP on 5060 faces the world; its control plane and its metrics are already loopback in the
+  # configuration siphon-pbx renders, and its credential backend reaches Postgres by name.
+  siphon-sip:
+    network_mode: host
+    extra_hosts:
+      - "postgres:127.0.0.1"
+
+  # The media window is bound, not published: that is the whole point of this layer. Restated in full
+  # because a command is a list — keep it in step with docker-compose.telephony.yml, from which it
+  # differs only in the metrics address, which has no reason to leave this machine.
+  siphon-rtp:
+    network_mode: host
+    command:
+      - --control
+      - 127.0.0.1:8081
+      - --control-secret-file
+      - /secrets/media_engine_secret
+      - --metrics-addr
+      - 127.0.0.1:9091
+      - --relay-bind-ip
+      - 0.0.0.0
+      - --advertise-ip
+      - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
+      - --port-min
+      - ${SIPHON_PBX_MEDIA_PORT_MIN:-30000}
+      - --port-max
+      - ${SIPHON_PBX_MEDIA_PORT_MAX:-30999}
+
+  telephony-ready:
+    network_mode: host
+
+  prometheus:
+    network_mode: host
+    ports: !reset []
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-lifecycle
+      - --web.listen-address=127.0.0.1:9090
+    extra_hosts:
+      - "telephony-net:127.0.0.1"
+
+  # 80, 443 and 5061 are what a browser and a phone reach; it finds siphon-pbx on loopback.
+  caddy:
+    network_mode: host
+    ports: !reset []
+    extra_hosts:
+      - "siphon-pbx:127.0.0.1"
