@@ -179,8 +179,20 @@ async def register(request):
         return
 
     request.fix_nated_register()  # store the source the REGISTER really came from, not a NATed Contact
-    registrar.save(request)  # sends the 200 OK with the granted Expires
-    log.info(f"REGISTER {aor} tenant={realm} from {source} accepted")
+    # `save()` answers the REGISTER either way, and says which it did by what it returns: the 200 OK with
+    # the granted Expires when it stored the binding, or its own refusal when the registrar declined one —
+    # 403 for a Contact registered under another extension's address-of-record, 423 below the shortest
+    # registration, 503 past the contacts an extension may hold, 404 for an unusable AoR. It is
+    # synchronous, so there is nothing to await here; it is the return value that must not be dropped.
+    # This log is the only place a refused REGISTER is visible in this deployment, so it says refused when
+    # it was refused: a phone that cannot register is debugged from here.
+    if registrar.save(request):
+        log.info(f"REGISTER {aor} tenant={realm} from {source} accepted")
+    else:
+        log.warn(
+            f"REGISTER {aor} tenant={realm} from {source} refused by the registrar; "
+            f"its own warning says which rule"
+        )
 
 
 

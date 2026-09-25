@@ -1,10 +1,11 @@
-"""What siphon-sip's script does with a SUBSCRIBE, and with a mailbox siphon-pbx says has changed.
+"""What siphon-sip's script does with a REGISTER, with a SUBSCRIBE, and with a changed mailbox.
 
 The live SIP behaviour (the dialog, the tags, the transport, the real bodies) is proven by the SIPp
 scenarios in deploy/e2e/telephony.sh against the real stack. What is proven here is the part that has no
 wire: which subscriptions are accepted, what each refusal is, that every accepted one is recorded with
-siphon-pbx before the phone is told anything, and that a push arriving on the script's own route becomes
-exactly one NOTIFY — or a status that makes siphon-pbx drop a dialog that has gone.
+siphon-pbx before the phone is told anything, that a push arriving on the script's own route becomes
+exactly one NOTIFY — or a status that makes siphon-pbx drop a dialog that has gone — and that a REGISTER
+the registrar refused is logged as refused rather than as accepted.
 
 The stand-ins below mirror `siphon_sdk` (the `siphon-sip` package, whose `HttpTestHarness` does the same
 job for a real installation) rather than importing it: this suite runs in CI with no network and no pip
@@ -121,7 +122,12 @@ class Script:
                 accept=Mock(), get=AsyncMock(), local_count=0
             ),
         )
-        module.registrar = SimpleNamespace(on_change=lambda handler: handler, save=Mock())
+        # `registrar.save` is synchronous at siphon-sip 1.10.0 (`fn save(...) -> PyResult<bool>`) and
+        # returns False when the registrar refused the binding and answered the REGISTER itself, so the
+        # stand-in is a plain Mock over a bool rather than an AsyncMock.
+        module.registrar = SimpleNamespace(
+            on_change=lambda handler: handler, save=Mock(return_value=True)
+        )
         module.registration = SimpleNamespace(on_change=lambda handler: handler)
         module.http = SimpleNamespace(
             route=self._route, Client=self.exchange.client, Response=Response
@@ -176,6 +182,24 @@ class Script:
         return await handler(request)
 
 
+def register_request(extension="201", realm="office.test", credentialed=True):
+    headers = {"Expires": "3600"}
+    if credentialed:
+        headers["Authorization"] = 'Digest username="201"'
+    return SimpleNamespace(
+        to_uri=SimpleNamespace(user=extension, host=realm),
+        auth_user=extension,
+        source_ip="192.0.2.20",
+        source_port=5061,
+        transport="tls",
+        user_agent="Test Phone 1.0",
+        get_header=lambda name: headers.get(name),
+        has_header=lambda name: name in headers,
+        fix_nated_register=Mock(),
+        reply=Mock(),
+    )
+
+
 def request(
     event="message-summary",
     extension="201",
@@ -200,6 +224,71 @@ def request(
         reply=Mock(),
         set_reply_header=Mock(),
     )
+
+
+class Registrations(unittest.IsolatedAsyncioTestCase):
+    """What the log says about a REGISTER, which is the only place a refused one is visible here."""
+
+    def setUp(self):
+        warnings.filterwarnings("error", message="coroutine .* was never awaited")
+        self.script = Script()
+        self.policy = self.script.module
+        self.log = self.script.siphon.log
+
+    def tearDown(self):
+        warnings.resetwarnings()
+
+    @property
+    def save(self):
+        return self.script.siphon.registrar.save
+
+    def logged(self, level):
+        """Every line logged at that level, as one string."""
+        return " | ".join(
+            str(call.args[0]) for call in getattr(self.log, level).call_args_list if call.args
+        )
+
+    async def test_a_register_the_registrar_stored_is_logged_as_accepted(self):
+        message = register_request()
+        await self.policy.register(message)
+        self.save.assert_called_once_with(message)
+        message.fix_nated_register.assert_called_once()
+        self.assertIn("REGISTER 201@office.test tenant=office.test", self.logged("info"))
+        self.assertIn("from 192.0.2.20:5061/tls accepted", self.logged("info"))
+        self.assertEqual(self.logged("warn"), "")
+
+    async def test_a_register_the_registrar_refused_is_never_logged_as_accepted(self):
+        # save() answers the REGISTER itself — 403 for an address-of-record that is not the authenticated
+        # extension's, 423 below the shortest registration, 503 past the contacts it may hold — and says
+        # so by returning False. Reading "accepted" for one of those sends whoever is debugging a phone
+        # that cannot register to look everywhere but here.
+        self.save.return_value = False
+        message = register_request()
+        await self.policy.register(message)
+        refusal = self.logged("warn")
+        self.assertIn("REGISTER 201@office.test tenant=office.test", refusal)
+        self.assertIn("from 192.0.2.20:5061/tls refused by the registrar", refusal)
+        self.assertNotIn("accepted", self.logged("info"))
+        # The refusal is already on the wire: a second response here would be a second answer.
+        message.reply.assert_not_called()
+
+    async def test_a_register_that_does_not_authenticate_is_never_stored(self):
+        self.script.siphon.auth.require_digest.return_value = False
+        message = register_request()
+        await self.policy.register(message)
+        self.script.siphon.auth.require_digest.assert_awaited_once()
+        self.save.assert_not_called()
+        message.fix_nated_register.assert_not_called()
+        self.assertIn("credentials not accepted", self.logged("warn"))
+        self.assertNotIn("accepted\n", self.logged("info"))
+
+    async def test_an_unauthenticated_register_is_challenged_without_a_warning(self):
+        # The first REGISTER of every phone carries no credentials: a 401 is the normal handshake, not a
+        # failure worth warning about. Only one that came with credentials and was still refused is.
+        self.script.siphon.auth.require_digest.return_value = False
+        await self.policy.register(register_request(credentialed=False))
+        self.assertEqual(self.logged("warn"), "")
+        self.assertIn("unauthenticated", self.logged("info"))
 
 
 class Subscriptions(unittest.IsolatedAsyncioTestCase):

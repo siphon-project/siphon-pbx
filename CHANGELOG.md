@@ -92,6 +92,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- A REGISTER the registrar refuses is logged as refused, where the log used to say accepted whatever
+  happened. The registrar answers such a REGISTER itself — a Contact registered under another
+  extension's address-of-record, an expiry below the shortest registration, more contacts than an
+  extension may hold — and says so by what it returns, which was thrown away. That log line is the only
+  place a rejected REGISTER is visible in this deployment, so it claimed success for a phone that had
+  just been turned away, and whoever was debugging the phone looked everywhere else. The wire is
+  unchanged: the registrar's own response was always correct.
+
 - A call out presents the number the flow chose, in `From`, where it used to present the trunk's
   account. A carrier looks its source up by that user and an account name is not a number: one
   answered `404 No network found for src number` to a `From` carrying the account, so a call that
