@@ -7,7 +7,7 @@
 //! listener with the option silently off — which drops every connection the TLS proxy opens, because
 //! each one now begins with a PROXY header.
 //!
-//! On siphon-sip 1.9.0 calls reach siphon-pbx with no script: `control.inbound` hands every INVITE to
+//! On siphon-sip 1.10.0 calls reach siphon-pbx with no script: `control.inbound` hands every INVITE to
 //! the control application. REGISTER still needs a script, so a minimal one challenges each REGISTER
 //! against the database credential backend (the `sip_credentials` view) with the request's own SIP
 //! domain as the realm, and stores the binding; it registers no `on_invite`, so INVITEs fall through
@@ -195,6 +195,162 @@ fn is_usable_cidr(value: &str) -> bool {
     }
 }
 
+/// The scanner `User-Agent` substrings siphon-sip drops a request on, matched case-insensitively.
+///
+/// These are the published signatures of SIP enumeration tools, and none of them is a substring of any
+/// desk phone's, softphone's or carrier's product string — which is the whole test a signature has to
+/// pass, because the match is a substring and the request is dropped in silence.
+///
+/// The verdict is reached on the `User-Agent` alone, so it holds whatever address the request arrives
+/// from, and the matching request is dropped without a response — a scanner is never told the box is
+/// here.
+///
+/// Now that [`FailedAuthBan`] is configured there is a ban store for this verdict to escalate into, and
+/// siphon-sip does: a scanner signature scores a strong signal, **but only over a connection-oriented
+/// transport**, where the handshake proves the source address. It deliberately does not ban on UDP, since
+/// a source there is forgeable and banning on it would let one datagram get somebody else's address
+/// blocked. So a scanner on the TLS hop is banned in a few probes, and the same scanner on 5060/UDP has
+/// each probe dropped but earns no ban.
+const SCANNER_USER_AGENTS: [&str; 7] = [
+    "friendly-scanner",
+    "sipvicious",
+    "sipcli",
+    "VaxSIPUserAgent",
+    "sundayddr",
+    "pplsip",
+    "sip-scan",
+];
+
+/// The per-source request ceiling: at most [`RATE_LIMIT_MAX_REQUESTS`] in this many seconds.
+///
+/// A capacity guard, not a verdict on intent — which is why the two numbers sit an order of magnitude
+/// above real traffic. A call is about six requests end to end and a registration is one, so a few dozen
+/// phones and a couple of trunks never approach ten a second from any single address, while an
+/// enumeration run does hundreds a second from one. The phones are judged individually now that the
+/// PROXY header carries their own addresses; before it they shared the proxy's and this was unsettable.
+const RATE_LIMIT_WINDOW_SECS: u32 = 10;
+const RATE_LIMIT_MAX_REQUESTS: u32 = 100;
+/// How long a rate-limited source is dropped for.
+///
+/// Ten minutes, against siphon-sip's own suggested hour, because of who can be wrong here. This ban does
+/// not slide, and the one legitimate source that could ever reach the ceiling is a carrier delivering
+/// inbound calls from a single address — so a mistaken verdict costs inbound calling, and ten minutes
+/// bounds that. It is also the window in which a mis-sized limit is noticeable rather than mysterious.
+const RATE_LIMIT_BAN_SECS: u32 = 600;
+
+/// Weighted authentication failures from one source, within [`FAILED_AUTH_BAN_WINDOW_SECS`], before it
+/// is banned.
+///
+/// Ten, with siphon-sip's default weight of 3 on a present-but-wrong credential, is four wrong passwords
+/// — enough that an administrator mistyping one while provisioning a handset has room to get it right
+/// (a success resets the count to zero), few enough that credential stuffing stops almost immediately.
+/// The blast radius is now one handset rather than the estate, which is what made this settable at all;
+/// the handset an administrator does lock out is unregistered for [`FAILED_AUTH_BAN_DURATION_SECS`].
+const FAILED_AUTH_BAN_THRESHOLD: u32 = 10;
+const FAILED_AUTH_BAN_WINDOW_SECS: u32 = 600;
+/// How long a ban lasts, and the ceiling on how far continued abuse may slide its expiry.
+///
+/// Half an hour, sliding to at most six hours. siphon-sip's suggestion is an hour sliding to a day; both
+/// are shortened here because a wrong verdict on this deployment lands on a handset somebody is holding,
+/// or on a trunk, and neither should wait out a working day. Six hours still pins a scanner across the
+/// span of one run, and the cap is what stops a handset with a stale password from being banned forever.
+const FAILED_AUTH_BAN_DURATION_SECS: u32 = 1_800;
+const FAILED_AUTH_BAN_MAX_DURATION_SECS: u32 = 21_600;
+
+/// The RFC 4028 session interval siphon-sip negotiates on each dialog of a call, in seconds.
+///
+/// This is what ends a call whose BYE never arrived. A carrier leg that goes silent — the far end
+/// crashed, a NAT dropped the binding mid-call, someone pulled a cable — leaves the dialog up with a
+/// call actor, a media anchor and an RTP port pair behind it, and before this nothing took them back:
+/// siphon-sip negotiates no session timer at all unless the `session_timer:` block is present, whatever
+/// the values inside it.
+///
+/// 30 minutes is RFC 4028 §4's own default and what carriers and desk phones are provisioned for. It is
+/// a backstop, not a liveness check: a refresh every half hour costs one in-dialog request per call and
+/// bounds a stuck call at 30 minutes instead of forever.
+const SESSION_EXPIRES_SECS: u32 = 1800;
+/// The floor siphon-sip refuses a shorter session interval with (422 and this value in `Min-SE`).
+///
+/// RFC 4028 §4's own minimum. Without a floor a peer can negotiate a few seconds and turn every call
+/// into a refresh loop, which on a two-core box is a cheap way to spend all of it.
+const SESSION_MIN_SE_SECS: u32 = 90;
+/// Who siphon-sip asks to refresh each dialog where RFC 4028 §9 leaves it the choice.
+///
+/// `uac`: siphon-sip refreshes the leg it dialled, and the caller refreshes its own. The alternative,
+/// `b2bua`, has siphon-sip refresh both, which puts a re-INVITE or UPDATE on every phone's dialog every
+/// half hour for no gain — a party that stops answering its own refresh is detected either way, and a
+/// caller that cannot refresh at all is already handed the timer by §9 Table 2.
+const SESSION_REFRESHER: &str = "uac";
+
+/// The ceiling on an answered call, in seconds, for every call that does not set its own.
+///
+/// The backstop under the session timer, and the one that does not depend on the far end honouring an
+/// extension: siphon-sip's dispatcher sweeps answered calls on its own timer and tears both legs down
+/// through the ordinary path (BYE with `Reason: Q.850;cause=102`, CDR, media released). That matters for
+/// two cases the session timer does not cover — a peer that negotiated a timer and then simply keeps
+/// answering the refresh while nobody is on the call, and a hijacked extension left off-hook to a
+/// premium destination, which is how toll fraud is actually billed.
+///
+/// Four hours: an all-day conference bridge is not what this PBX is, the longest real office call is
+/// well under it, and a fraud run cut at four hours is bounded rather than open-ended.
+const MAX_CALL_DURATION_SECS: u32 = 14_400;
+
+/// The header policy every B-leg is built under.
+///
+/// `sip-trunk-edge@2026` is siphon-sip's own preset for a plain SIP trunk with no trust domain behind
+/// it: it strips `P-*`, `X-*`, `History-Info`, `Diversion`, `Allow-Events` and the caller's
+/// `Authorization` off the outbound INVITE, and rewrites `User-Agent` to ours. Unset, siphon-sip falls
+/// back to `transparent-b2bua@2026`, under which a desk phone's own headers cross to the carrier
+/// verbatim — the phone's make and firmware, whatever `P-*` it asserted about itself, any `X-*` its
+/// provisioning left on.
+///
+/// Set as the default rather than per dial because the control plane's `dial` takes no policy argument:
+/// `resolve_header_policy` gives a call the per-call policy a Python script attached, and there is no
+/// script here, so the configured default is the only lever this PBX has.
+///
+/// It applies to a leg toward one of our own phones too, which is wanted: the same strip list is what
+/// keeps an inbound carrier's `P-*` assertions and the caller's credentials from reaching the phone, and
+/// the number to display still arrives in `From`, which no policy may touch. The identity a call out
+/// presents survives it — siphon-pbx sends `p_asserted_identity` per dial target and siphon-sip injects
+/// that after the policy has run — and `b2bua.assert_identity` stays at its default `true`, which is
+/// what rebuilds `P-Asserted-Identity` from the `From` for a leg that carries none.
+const HEADER_POLICY: &str = "sip-trunk-edge@2026";
+
+/// How many contacts one extension may bind at once.
+///
+/// siphon-sip's default is unlimited. On a registrar reachable from the internet that is a slow leak
+/// with a fan-out at the end of it: every source an extension's credential registers from adds a
+/// binding, and a call to that extension then rings all of them. Three leaves room for the devices an
+/// office extension really has — a desk phone, a softphone, a mobile client — and answers the fourth
+/// `503` with `Retry-After` rather than growing.
+const MAX_CONTACTS_PER_EXTENSION: u32 = 3;
+
+/// The shortest registration interval siphon-sip grants, in seconds; shorter is answered `423`.
+///
+/// Without a floor a phone (or a script pointed at one) can ask for a one-second registration and have
+/// the registrar agree, which turns one phone into a REGISTER flood that authenticates every time. One
+/// minute is far below any phone's provisioned interval, so no real client ever meets it.
+const MIN_EXPIRES_SECS: u32 = 60;
+
+/// What siphon-sip does with a binding once liveness declares it dead.
+///
+/// `local_only`: drop the binding and emit `@registrar.on_change`, which is what the REGISTER script
+/// pushes registration state to siphon-pbx from. The default, `network_dereg`, additionally synthesises
+/// a de-REGISTER toward a registrar of record, which this box is, and whose routing siphon-sip's own
+/// readiness matrix records as needing a split P-CSCF/S-CSCF lab to validate. There is nothing upstream
+/// of us to tell, so there is nothing to gain from the path we cannot test.
+const LIVENESS_DEREG_MODE: &str = "local_only";
+
+/// The identity siphon-sip claims to the media engine and stamps on each accepted registration.
+///
+/// Unset, siphon-sip falls back to `$HOSTNAME`, which in a container is the container id and so changes
+/// every time the stack is recreated. siphon-rtp 0.8.0 scopes a controller to this identity: the calls a
+/// connection owns, and the calls a reconnecting siphon-sip may enumerate and reclaim, are the ones
+/// claimed under it. A value that changes on every recreate makes a restarted siphon-sip a stranger to
+/// its own calls. A constant is right here because siphon-pbx renders one siphon-sip per stack; a
+/// deployment that ever ran two would need one value each.
+const INSTANCE_ID: &str = "siphon-pbx";
+
 #[derive(Serialize)]
 struct Document<'a> {
     listen: Listen<'a>,
@@ -211,6 +367,8 @@ struct Document<'a> {
     gateway: Option<Gateway<'a>>,
     control: Control<'a>,
     media: Media<'a>,
+    b2bua: B2bua,
+    session_timer: SessionTimer,
     tracing: Tracing<'a>,
     metrics: Metrics<'a>,
     security: Security<'a>,
@@ -265,9 +423,98 @@ struct RegistrantYaml<'a> {
 ///
 /// Not a substitute for the allowlist next to it: [`ProxyProtocol::from`] does not inherit this list,
 /// because "exempt from abuse controls" must never imply "may claim to be any phone".
+///
+/// **What the exemption means for each guard below, now that there are guards.** The list is consulted
+/// with whatever address the caller is being judged by, and on the TLS hop that is the phone's, because
+/// the PROXY header has already replaced the proxy's at accept. So neither [`RateLimit`] nor
+/// [`FailedAuthBan`] is disarmed by it: every phone is scored on its own address, and a banned phone's
+/// next connection is refused in `admit_proxied_client`, which re-runs the ACL and the ban against the
+/// client the header named while the proxy itself stays admitted. The exemption reaches exactly one
+/// thing — the connection and handshake slots the proxy holds in the accept loop, where the address is
+/// still its own — which is the whole reason it survives. It shields the front, never a phone behind it.
+///
+/// Two of siphon-sip's remaining guards stay unset, for reasons that are not about addressing. `apiban`
+/// takes an `api_key` that has no default, so the block cannot be rendered without a per-deployment key
+/// and there is nowhere to carry one — no setting, no secret, nothing in [`Telephony`]; it is a feature,
+/// not a line here. `firewall`, the nf_tables path, needs `CAP_NET_ADMIN`, which the siphon-sip container
+/// does not have, and siphon-sip falls back to the userspace ACL when it cannot get it — which is the
+/// path the settings above already use.
 #[derive(Serialize)]
 struct Security<'a> {
     trusted_cidrs: Vec<&'a str>,
+    rate_limit: RateLimit,
+    scanner_block: ScannerBlock,
+    failed_auth_ban: FailedAuthBan,
+}
+
+/// Per-source request ceiling. See [`RATE_LIMIT_WINDOW_SECS`].
+///
+/// **Interacts with teardown, and that is why the call bounds in this file are not optional.** A source
+/// over the limit has its requests dropped in silence, and that includes its `BYE` and its `ACK` — so a
+/// party that trips the limit mid-call leaves a dialog nothing is driving. [`SessionTimer`] and
+/// `b2bua.max_call_duration_secs` are what recover it. The limit is set high enough that a phone or a
+/// carrier never reaches it, so this is the scanner's case, not a subscriber's.
+#[derive(Serialize)]
+struct RateLimit {
+    window_secs: u32,
+    max_requests: u32,
+    ban_duration_secs: u32,
+}
+
+#[derive(Serialize)]
+struct ScannerBlock {
+    user_agents: Vec<&'static str>,
+}
+
+/// Ban a source that keeps failing authentication. See [`FAILED_AUTH_BAN_THRESHOLD`].
+///
+/// `strong_signal_weight` (3) and `missing_credentials_weight` (0) are left at siphon-sip's defaults
+/// rather than restated: 3 is what makes present-but-wrong credentials bite in four attempts, and 0 is
+/// load-bearing — a REGISTER carrying no credentials is the RFC 3261 §22.2 opening leg of
+/// challenge-response, so counting it would ban phones for behaving correctly.
+///
+/// **One signal reaches this store from the transaction layer, and on this deployment that is a hazard
+/// worth naming.** A non-ACK INVITE server-transaction timeout (Timer H) scores 1 against the
+/// originator. siphon-sip answers a `CANCEL` with `481` here and cancels nothing — its B2BUA cancel
+/// route is gated on a script being present and this PBX is script-free (upstream P24) — so an
+/// abandoned ring runs to the dial timeout and the caller is sent a final it has already stopped
+/// expecting. A caller that does not `ACK` that final scores 1. Every inbound call shares the carrier's
+/// one address, and an IP-identified trunk never authenticates, so nothing ever resets its count: ten
+/// such calls inside `window_secs` would ban the trunk and stop inbound calling for
+/// [`FAILED_AUTH_BAN_DURATION_SECS`]. Weight 1 against a threshold of 10 is the margin, not a guarantee
+/// — **P24 is the fix, and until it lands `siphon_auth_failures_total` on the trunk's address is the
+/// thing to watch.**
+#[derive(Serialize)]
+struct FailedAuthBan {
+    threshold: u32,
+    window_secs: u32,
+    ban_duration_secs: u32,
+    max_ban_duration_secs: u32,
+}
+
+/// B2BUA-wide settings. See [`HEADER_POLICY`] and [`MAX_CALL_DURATION_SECS`].
+///
+/// `accept_replaces` is deliberately left at its default (off), so an INVITE carrying `Replaces` is
+/// declined `603` rather than taking over the dialog it names. It is the transferee half of attended
+/// transfer, and siphon-sip documents the thing that makes it safe as a proxy-digest challenge in an
+/// `@b2bua.on_invite` handler — a Python script, which this PBX does not have. Worse, on a control-plane
+/// deployment enabling it buys nothing: the takeover runs only when a script admitted the INVITE, and
+/// with no script the call is handed to the control plane as an ordinary new one, so the knob would
+/// silence the `603` without performing the transfer. Written up as siphon-sip P19.
+#[derive(Serialize)]
+struct B2bua {
+    default_header_policy: &'static str,
+    max_call_duration_secs: u32,
+}
+
+/// RFC 4028 session timers. Present at all because absent means off: siphon-sip holds this block as an
+/// `Option` and negotiates no timer on any dialog when it is missing. See [`SESSION_EXPIRES_SECS`].
+#[derive(Serialize)]
+struct SessionTimer {
+    enabled: bool,
+    session_expires: u32,
+    min_se: u32,
+    refresher: &'static str,
 }
 
 #[derive(Serialize)]
@@ -337,17 +584,53 @@ struct Database<'a> {
     cache_ttl_secs: u64,
 }
 
+/// The registrar. The store is in memory because siphon-pbx keeps the registration state it cares about
+/// itself, pushed over the http extension; everything else here is the hardening siphon-sip's own
+/// defaults leave off for the benefit of IMS and single-device deployments, neither of which this is.
+///
+/// See [`MAX_CONTACTS_PER_EXTENSION`], [`MIN_EXPIRES_SECS`] and [`RegistrarLiveness`].
 #[derive(Serialize)]
 struct Registrar {
     backend: &'static str,
+    max_contacts: u32,
+    min_expires: u32,
+    /// Refuse (403) a REGISTER whose AoR is not the extension that authenticated.
+    ///
+    /// siphon-sip defaults this off, which on a multi-tenant registrar means any phone holding one
+    /// valid credential can bind a contact under another extension's AoR and be rung in its place, or
+    /// clear that extension's bindings outright. The default exists for IMS, where the public identity
+    /// deliberately differs from the private one; here the two are the same by construction — the
+    /// `sip_credentials` view is keyed on the extension number and the SIP domain, and that is exactly
+    /// the AoR a phone registers under.
+    enforce_auth_aor_match: bool,
+    liveness: RegistrarLiveness,
+}
+
+/// Deregister a binding when the connection it arrived on closes (RFC 5626 §4.2.2 flow failure).
+///
+/// Off in siphon-sip. On here because a binding whose connection is gone is a binding that cannot
+/// receive a call: a phone reaches this box through a TLS proxy and is rung back down the very
+/// connection it registered on, so once that connection dies there is no second route to it. Left
+/// registered, the extension is advertised as reachable for up to its full `Expires` and every call to
+/// it is sent into nothing; deregistered, siphon-pbx reports it offline and a flow takes its unavailable
+/// port.
+///
+/// The same switch also arms siphon-sip's IPsec idle sweep, whose eligibility is by kernel XFRM SA
+/// match. There are no SAs here, so it finds nothing to probe. See [`LIVENESS_DEREG_MODE`].
+#[derive(Serialize)]
+struct RegistrarLiveness {
+    enabled: bool,
+    dereg_mode: &'static str,
 }
 
 /// What this product calls itself on the wire. A carrier and a phone both read it, and it is the PBX
-/// they are talking to, not the SIP stack inside it.
+/// they are talking to, not the SIP stack inside it. See [`INSTANCE_ID`] for the third field, which
+/// nothing on the wire reads and the media engine does.
 #[derive(Serialize)]
 struct ServerIdentity {
     server_header: &'static str,
     user_agent_header: &'static str,
+    instance_id: &'static str,
 }
 
 /// Where siphon-sip reads the carriers a call may be placed out through. An http source rather than
@@ -399,6 +682,21 @@ struct ControlLimits {
 struct Media<'a> {
     backend: &'static str,
     siphon_rtp: Engine<'a>,
+    /// Delete the media sessions the engine still holds for calls this siphon-sip no longer has, once,
+    /// at startup.
+    ///
+    /// siphon-sip is restarted whenever a setting that needs it changes — a listener, the internal TLS
+    /// certificate, a trunk that has to be re-rendered — while siphon-rtp keeps running and keeps
+    /// relaying. Those calls are dead the moment siphon-sip loses its dialogs, but their RTP port pairs
+    /// and recordings are held until something removes them, and nothing else does: the engine's own
+    /// media timeout only fires for a stream that went quiet, and a bridged relay that is still being
+    /// fed by one side never does.
+    ///
+    /// Off in siphon-sip because of rtpengine, whose enumeration is unscoped and would hand back another
+    /// node's live calls. The native engine scopes it to the controller identity instead, so the reap
+    /// can only ever reach calls this node created — which is what makes [`INSTANCE_ID`] a prerequisite
+    /// rather than a nicety.
+    reap_orphans_at_startup: bool,
     profiles: BTreeMap<&'static str, MediaProfile>,
 }
 
@@ -644,10 +942,20 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 cache_ttl_secs: CREDENTIAL_CACHE_TTL_SECS,
             },
         },
-        registrar: Registrar { backend: "memory" },
+        registrar: Registrar {
+            backend: "memory",
+            max_contacts: MAX_CONTACTS_PER_EXTENSION,
+            min_expires: MIN_EXPIRES_SECS,
+            enforce_auth_aor_match: true,
+            liveness: RegistrarLiveness {
+                enabled: true,
+                dereg_mode: LIVENESS_DEREG_MODE,
+            },
+        },
         server: ServerIdentity {
             server_header: PRODUCT,
             user_agent_header: PRODUCT,
+            instance_id: INSTANCE_ID,
         },
         registrant,
         gateway: telephony.gateway_url.as_ref().map(|url| Gateway {
@@ -683,6 +991,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 control_secret: &telephony.engine_secret,
                 timeout_ms: ENGINE_TIMEOUT_MS,
             },
+            reap_orphans_at_startup: true,
             profiles: BTreeMap::from([
                 (ANCHOR_PROFILE, anchor_profile()),
                 // A carrier's media often leaves a different address than its signalling, so no hint
@@ -693,6 +1002,16 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                     bridged_profile("RTP/SAVP", Some(PHONE_GATE), PHONE_RECEIVED_FROM),
                 ),
             ]),
+        },
+        b2bua: B2bua {
+            default_header_policy: HEADER_POLICY,
+            max_call_duration_secs: MAX_CALL_DURATION_SECS,
+        },
+        session_timer: SessionTimer {
+            enabled: true,
+            session_expires: SESSION_EXPIRES_SECS,
+            min_se: SESSION_MIN_SE_SECS,
+            refresher: SESSION_REFRESHER,
         },
         tracing: Tracing {
             hep: Hep {
@@ -709,6 +1028,20 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         },
         security: Security {
             trusted_cidrs: proxy_networks,
+            rate_limit: RateLimit {
+                window_secs: RATE_LIMIT_WINDOW_SECS,
+                max_requests: RATE_LIMIT_MAX_REQUESTS,
+                ban_duration_secs: RATE_LIMIT_BAN_SECS,
+            },
+            scanner_block: ScannerBlock {
+                user_agents: SCANNER_USER_AGENTS.to_vec(),
+            },
+            failed_auth_ban: FailedAuthBan {
+                threshold: FAILED_AUTH_BAN_THRESHOLD,
+                window_secs: FAILED_AUTH_BAN_WINDOW_SECS,
+                ban_duration_secs: FAILED_AUTH_BAN_DURATION_SECS,
+                max_ban_duration_secs: FAILED_AUTH_BAN_MAX_DURATION_SECS,
+            },
         },
         extensions: Extensions {
             http: HTTP_EXTENSION_CONFIG,
@@ -921,6 +1254,7 @@ mod tests {
             vec![
                 "advertised_address",
                 "auth",
+                "b2bua",
                 "control",
                 "domain",
                 "extensions",
@@ -932,6 +1266,7 @@ mod tests {
                 "script",
                 "security",
                 "server",
+                "session_timer",
                 "tls",
                 "tracing"
             ]
@@ -1058,6 +1393,202 @@ mod tests {
         let config = rendered();
         assert_eq!(text(&config["server"]["server_header"]), "SIPhon PBX");
         assert_eq!(text(&config["server"]["user_agent_header"]), "SIPhon PBX");
+    }
+
+    #[test]
+    fn a_call_whose_bye_never_arrives_is_ended_by_a_session_timer() {
+        // The block's presence is the setting: siphon-sip holds `session_timer` as an Option and
+        // negotiates no timer at all when it is absent, so a silent carrier leg would hold its call
+        // actor, media anchor and port pair until the process restarted.
+        let config = rendered();
+        let timer = &config["session_timer"];
+        assert_eq!(timer["enabled"].as_bool(), Some(true));
+        assert_eq!(timer["session_expires"].as_u64(), Some(1_800));
+        assert_eq!(text(&timer["refresher"]), "uac");
+    }
+
+    #[test]
+    fn a_peer_cannot_negotiate_a_session_so_short_that_refreshing_it_is_the_load() {
+        let config = rendered();
+        assert_eq!(config["session_timer"]["min_se"].as_u64(), Some(90));
+    }
+
+    #[test]
+    fn an_answered_call_is_bounded_even_when_both_peers_keep_answering_the_refresh() {
+        // The backstop the session timer cannot be: a dispatcher sweep, independent of any extension the
+        // far end has to honour, which is what caps a call left off-hook to a premium destination.
+        let config = rendered();
+        assert_eq!(
+            config["b2bua"]["max_call_duration_secs"].as_u64(),
+            Some(14_400)
+        );
+    }
+
+    #[test]
+    fn a_phones_own_headers_do_not_cross_to_the_carrier() {
+        // Unset, every B-leg runs `transparent-b2bua@2026` and the phone's make, firmware and whatever
+        // `P-*` / `X-*` its provisioning left on go out with the call. The control plane's `dial` takes
+        // no policy of its own, so the configured default is the only lever there is.
+        let config = rendered();
+        assert_eq!(
+            text(&config["b2bua"]["default_header_policy"]),
+            "sip-trunk-edge@2026"
+        );
+    }
+
+    #[test]
+    fn a_phone_cannot_bind_a_contact_under_another_extensions_address() {
+        // siphon-sip defaults this off for IMS, where the public identity differs from the private one.
+        // Here they are the same by construction, and off means one valid credential is enough to be
+        // rung in another extension's place, or to clear its bindings.
+        let config = rendered();
+        assert_eq!(
+            config["registrar"]["enforce_auth_aor_match"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn one_extension_cannot_accumulate_unbounded_bindings() {
+        let config = rendered();
+        let contacts = config["registrar"]["max_contacts"].as_u64();
+        assert_eq!(contacts, Some(3), "an office extension has a few devices");
+    }
+
+    #[test]
+    fn a_phone_cannot_ask_for_a_registration_so_short_that_it_becomes_a_flood() {
+        let config = rendered();
+        assert_eq!(config["registrar"]["min_expires"].as_u64(), Some(60));
+    }
+
+    #[test]
+    fn a_phone_whose_connection_died_stops_being_advertised_as_reachable() {
+        // A phone here is rung back down the very connection it registered on, so a binding whose
+        // connection is gone has no second route to the phone. Left registered it swallows every call to
+        // that extension until its Expires runs out.
+        let config = rendered();
+        let liveness = &config["registrar"]["liveness"];
+        assert_eq!(liveness["enabled"].as_bool(), Some(true));
+        // Nothing upstream of this box holds the registration, and the network-dereg path's routing is
+        // the one siphon-sip records as unproven outside a split-node lab.
+        assert_eq!(text(&liveness["dereg_mode"]), "local_only");
+    }
+
+    #[test]
+    fn siphon_sip_keeps_the_same_identity_to_the_media_engine_across_a_recreate() {
+        // Unset, the identity falls back to $HOSTNAME, which is the container id: the engine scopes the
+        // calls a controller owns to this value, so a name that changes on every recreate makes a
+        // restarted siphon-sip a stranger to its own calls.
+        let config = rendered();
+        assert_eq!(text(&config["server"]["instance_id"]), "siphon-pbx");
+        assert!(
+            !text(&config["server"]["instance_id"]).contains('$'),
+            "the identity must not be resolved from the environment"
+        );
+    }
+
+    #[test]
+    fn the_media_a_restart_abandoned_is_released_instead_of_holding_its_ports() {
+        // siphon-sip is restarted for a listener or certificate change while the engine keeps relaying,
+        // and nothing else takes those sessions back: the engine's media timeout only fires for a stream
+        // that went quiet, and a relay still fed by one side never does.
+        let config = rendered();
+        assert_eq!(
+            config["media"]["reap_orphans_at_startup"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_known_scanner_is_dropped_without_being_told_the_box_is_here() {
+        let config = rendered();
+        let agents: Vec<&str> = config["security"]["scanner_block"]["user_agents"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("scanner_block names no user agents"))
+            .iter()
+            .map(text)
+            .collect();
+        assert!(agents.contains(&"friendly-scanner"));
+        assert!(agents.contains(&"sipvicious"));
+        // The match is a case-insensitive substring and the request is dropped in silence, so a
+        // signature that appears inside a product string takes that product off the air. The shapes a
+        // real `User-Agent` comes in: our own, the harness's, a desk phone naming a model and a
+        // firmware, a softphone with a version, a switch on the far end of a trunk.
+        for product in [
+            PRODUCT,
+            "siphon-pbx-e2e",
+            "siphon-pbx-e2e-phone",
+            "Deskphone T40 fw 96.2.1",
+            "Softphone/5.2.5 (linux)",
+            "Carrier Switch 20.5.0",
+        ] {
+            let lowered = product.to_lowercase();
+            for agent in &agents {
+                assert!(
+                    !lowered.contains(&agent.to_lowercase()),
+                    "{agent:?} matches {product:?}, which is not a scanner"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_that_keeps_failing_authentication_is_banned_rather_than_left_guessing() {
+        // The guard that answers credential stuffing against a registrar. It could only be set once the
+        // PROXY header made the score a phone's own: judged on the proxy's address it was the estate's
+        // shared total, and a handful of bad digests from anywhere would have banned every phone at once.
+        let config = rendered();
+        let ban = &config["security"]["failed_auth_ban"];
+        assert_eq!(ban["threshold"].as_u64(), Some(10));
+        assert_eq!(ban["window_secs"].as_u64(), Some(600));
+        assert_eq!(ban["ban_duration_secs"].as_u64(), Some(1_800));
+        // The slide is capped, or one source stuck in a retry loop is banned for good.
+        assert_eq!(ban["max_ban_duration_secs"].as_u64(), Some(21_600));
+        assert!(
+            ban["max_ban_duration_secs"].as_u64() > ban["ban_duration_secs"].as_u64(),
+            "the cap on the slide cannot sit below one ban"
+        );
+        // Left at siphon-sip's defaults on purpose: 3 makes wrong credentials bite in four attempts, and
+        // counting a credential-less REGISTER (weight 0) would ban phones for opening the RFC 3261
+        // §22.2 exchange correctly.
+        for defaulted in ["strong_signal_weight", "missing_credentials_weight"] {
+            assert!(
+                ban.get(defaulted).is_none(),
+                "{defaulted} is siphon-sip's default, not ours to pin"
+            );
+        }
+    }
+
+    #[test]
+    fn one_source_cannot_spend_the_whole_box_on_requests() {
+        let config = rendered();
+        let limit = &config["security"]["rate_limit"];
+        assert_eq!(limit["window_secs"].as_u64(), Some(10));
+        assert_eq!(limit["max_requests"].as_u64(), Some(100));
+        // A rate-limited source has every request dropped, its BYE included, so the ban is short: the
+        // cost of a wrong verdict here is a carrier's inbound calls, and 10 minutes bounds it.
+        assert_eq!(limit["ban_duration_secs"].as_u64(), Some(600));
+        let (window, max) = (
+            limit["window_secs"].as_u64().unwrap_or_default(),
+            limit["max_requests"].as_u64().unwrap_or_default(),
+        );
+        // Ten a second. A call is about six requests and a registration one, so neither a few dozen
+        // phones nor a couple of trunks comes near it; an enumeration run does hundreds a second.
+        assert!(
+            max / window >= 10,
+            "the limit must sit far above a busy office, not at it"
+        );
+    }
+
+    #[test]
+    fn a_dialog_takeover_is_not_accepted_from_anything_that_reaches_the_listener() {
+        // `b2bua.accept_replaces` stays absent (off), so an INVITE carrying Replaces is declined 603
+        // rather than ending someone else's call. What siphon-sip documents as making it safe is a
+        // proxy-digest challenge in a Python `@b2bua.on_invite` handler, and there is no script here; the
+        // takeover is also gated on a script admitting the INVITE, so enabling it on a control-plane
+        // deployment would silence the 603 without performing the transfer (siphon-sip P19).
+        let config = rendered();
+        assert!(config["b2bua"].get("accept_replaces").is_none());
     }
 
     #[test]
