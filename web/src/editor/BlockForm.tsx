@@ -11,13 +11,29 @@ import { toastError } from "../components/Toasts";
 import { type Directory, refresh } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
 import type { Block, CallerId, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, RejectCause } from "../flow/model";
-import { CALLER_ID_LABELS, NUMBER_FORM_LABELS, portId, REJECT_CAUSE_LABELS, REJECT_CAUSES, variablesIn } from "../flow/model";
+import {
+  CALLER_ID_LABELS,
+  isOwnMailbox,
+  MAILBOX_OWNER_LABELS,
+  NUMBER_FORM_LABELS,
+  portId,
+  REJECT_CAUSE_LABELS,
+  REJECT_CAUSES,
+  RINGING_EXTENSION,
+  variablesIn,
+} from "../flow/model";
 import { flipOverride, makeOverride } from "../overrides";
 import { Link } from "../router";
 import { type OpenedResource, type ResourceField, resourceKind } from "./drawer";
 import { ResourceDrawer } from "./ResourceDrawer";
 
 const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "#"];
+
+/**
+ * The option standing for the ringing extension's own mailbox. A mailbox id is a UUID, so this
+ * cannot collide with one.
+ */
+const OWN_MAILBOX = "own:ringing_extension";
 
 /** The variables the flow sets, for the variable pickers. */
 interface FlowVariables {
@@ -710,12 +726,31 @@ function Settings({
         </>
       );
 
-    case "voicemail":
+    case "voicemail": {
+      const chosen = isOwnMailbox(block.mailbox) ? OWN_MAILBOX : block.mailbox;
+      const own = chosen === OWN_MAILBOX;
       return (
-        <Field label="Mailbox" hint="The caller hears its greeting, a beep, then records until they hang up or press #.">
+        <Field
+          label="Mailbox"
+          hint={
+            own
+              ? "Whoever was ringing when the call gave up: in a group rung in turn, its last member. Each extension has a mailbox of its own on the Extensions page."
+              : "The caller hears its greeting, a beep, then records until they hang up or press #."
+          }
+        >
           {directory.mailboxes.length ? (
-            <select className="select" value={block.mailbox} onChange={(event) => onChange({ ...block, mailbox: event.target.value })}>
+            <select
+              className="select"
+              value={chosen}
+              onChange={(event) =>
+                onChange({
+                  ...block,
+                  mailbox: event.target.value === OWN_MAILBOX ? RINGING_EXTENSION : event.target.value,
+                })
+              }
+            >
               <option value="">Choose a mailbox…</option>
+              <option value={OWN_MAILBOX}>{MAILBOX_OWNER_LABELS.ringing_extension}</option>
               {directory.mailboxes.map((mailbox) => (
                 <option key={mailbox.id} value={mailbox.id}>
                   {mailbox.name}
@@ -727,6 +762,7 @@ function Settings({
           )}
         </Field>
       );
+    }
 
     case "reject":
       return (

@@ -6,7 +6,8 @@ use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use siphon_pbx_core::audit::Actor;
-use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate};
+use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate, NewExtension};
+use siphon_pbx_core::mailboxes::{self, Mailbox};
 use siphon_pbx_core::registrations::{self, ExtensionRegistration};
 use siphon_pbx_core::sip_credentials::{self, CredentialState};
 use siphon_pbx_flow::ids::ExtensionId;
@@ -27,7 +28,7 @@ pub async fn list(
 pub async fn create(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
-    ApiJson(body): ApiJson<Extension>,
+    ApiJson(body): ApiJson<NewExtension>,
 ) -> ApiResult<(StatusCode, Json<Extension>)> {
     let created =
         extensions::create(&state.database, Actor::User(&user), &user.tenant_id, &body).await?;
@@ -66,6 +67,24 @@ pub async fn delete(
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Give the extension the mailbox of its own back, after an administrator took it away. An extension
+/// is created with one, so this is the way back rather than the way in; taking it away is deleting the
+/// mailbox, messages and all.
+pub async fn create_mailbox(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(number): Path<String>,
+) -> ApiResult<(StatusCode, Json<Mailbox>)> {
+    let mailbox = mailboxes::create_for_extension(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &ExtensionId::from(number),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(mailbox)))
 }
 
 /// Which extensions have a credential, and whether it still matches the organisation's SIP domain.

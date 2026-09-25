@@ -405,23 +405,51 @@ jq -e --arg flow "$ring_flow" '.final_code == 480 and .flow_id == $flow
   and (.trace | map(.node) | any(. == "reception"))' \
   <<<"$record" >/dev/null || fail "the ring call was kept as $record"
 
-step "a directly-dialled extension no flow owns: it is rung as an internal call, recorded with no flow"
+step "a directly-dialled extension no flow owns: it is rung as an internal call, and its own mailbox takes the message"
 call_id="e2e-ext-$run@example.invalid"
 # 202 is an extension of the organisation but no stored flow claims it. Placed to office.test, it is
-# recognised as an internal call and rung; the extension is offline, so the synthesised flow leaves by
-# its unavailable port to a 480. The record names no flow (flow_id null, version 0): "Direct to extension".
+# recognised as an internal call and rung; the extension is offline, so the synthesised flow falls
+# through to the mailbox 202 was created with, which answers and records. The record names no flow
+# (flow_id null, version 0): "Direct to extension", and the message lands in 202's own mailbox — the
+# whole point of a personal mailbox, with no flow drawn for it.
+own_mailbox="$(api_call GET /extensions | jq -r '.[] | select(.number == "202") | .mailbox')"
+[ -n "$own_mailbox" ] && [ "$own_mailbox" != null ] || fail "extension 202 has no mailbox of its own"
+cp "$here/invite_auto_ring_voicemail_uac.xml" "$work/scenarios/invite_auto_ring_voicemail_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf "/scenarios/invite_auto_ring_voicemail_uac.xml" -i 127.0.0.1 -p 5073 -mi 127.0.0.1 -mp 6073 \
+  -s 202 -cid_str "$call_id" \
+  -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "the directly-dialled extension did not reach its own mailbox"
+fi
+record="$(call_record "$call_id")"
+jq -e --arg mailbox "$own_mailbox" '.final_code == 200 and .flow_id == null and .flow_version == 0
+  and .dialled_number == "202" and .outcome.outcome == "voicemail_left"
+  and .outcome.mailbox == $mailbox and .outcome.duration_ms > 1000' \
+  <<<"$record" >/dev/null || fail "the directly-dialled extension was kept as $record"
+own_messages="$(api_call GET "/mailboxes/$own_mailbox/messages")"
+[ "$(jq length <<<"$own_messages")" = 1 ] || fail "202's own mailbox holds $own_messages"
+api_call DELETE "/mailboxes/$own_mailbox/messages/$(jq -r '.[0].id' <<<"$own_messages")" >/dev/null
+
+step "an extension with no mailbox of its own: a call nobody answers ends there instead of recording"
+# The few extensions that want no mailbox (a lift, a door entry). The same internal call as above ends
+# at the hang up the synthesised flow draws instead of a mailbox, so nothing answers and nothing records.
+api_call POST /extensions '{"number":"204","name":"Goods lift","voicemail":false}' >/dev/null
+call_id="e2e-ext-no-mailbox-$run@example.invalid"
 cp "$here/invite_auto_ring_uac.xml" "$work/scenarios/invite_auto_ring_uac.xml"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf "/scenarios/invite_auto_ring_uac.xml" -i 127.0.0.1 -p 5073 -s 202 -cid_str "$call_id" \
+  -sf "/scenarios/invite_auto_ring_uac.xml" -i 127.0.0.1 -p 5074 -s 204 -cid_str "$call_id" \
   -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
-  fail "the directly-dialled extension did not end in 480"
+  fail "the call to an extension with no mailbox did not end in 480"
 fi
 record="$(call_record "$call_id")"
-jq -e '.final_code == 480 and .flow_id == null and .flow_version == 0 and .dialled_number == "202"
+jq -e '.final_code == 480 and .flow_id == null and .flow_version == 0 and .dialled_number == "204"
   and .outcome.outcome == "hung_up"' \
-  <<<"$record" >/dev/null || fail "the directly-dialled extension was kept as $record"
+  <<<"$record" >/dev/null || fail "the call to an extension with no mailbox was kept as $record"
 
 step "a flow that answers and plays a prompt: 200, the prompt plays, then it hangs up"
 call_id="e2e-200-$run@example.invalid"
@@ -537,6 +565,7 @@ expected="$(jq -cn --arg run "$run" '[
   ["e2e-voicemail-hash-\($run)@example.invalid", "Voicemail line"],
   ["e2e-voicemail-limit-\($run)@example.invalid", "Voicemail line"],
   ["e2e-200-\($run)@example.invalid", "Welcome line"],
+  ["e2e-ext-no-mailbox-\($run)@example.invalid", null],
   ["e2e-ext-\($run)@example.invalid", null],
   ["e2e-ring-\($run)@example.invalid", "Reception line"],
   ["e2e-480-\($run)@example.invalid", "Closed line"]

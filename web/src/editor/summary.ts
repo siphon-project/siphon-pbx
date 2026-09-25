@@ -3,7 +3,7 @@
 import type { Directory } from "../directory";
 import { blockInfo } from "../flow/catalogue";
 import type { Block, FlowNode } from "../flow/model";
-import { REJECT_CAUSE_LABELS } from "../flow/model";
+import { isOwnMailbox, MAILBOX_OWNER_LABELS, REJECT_CAUSE_LABELS } from "../flow/model";
 import { duration } from "../format";
 
 function promptName(directory: Directory, id: string): string {
@@ -46,6 +46,7 @@ export function blockTitle(block: Block, directory: Directory): string {
       return block.trunks.length > 1 ? `${first.name} +${block.trunks.length - 1}` : first.name;
     }
     case "voicemail":
+      if (isOwnMailbox(block.mailbox)) return MAILBOX_OWNER_LABELS[block.mailbox.of];
       return directory.mailboxes.find((mailbox) => mailbox.id === block.mailbox)?.name ?? "no mailbox";
     case "outbound":
       return "Outbound call";
@@ -98,6 +99,9 @@ export function blockParams(block: Block, directory: Directory): string[] {
     case "dial_out":
       return [`${block.ring_secs} s`];
     case "voicemail": {
+      // The title already says whose mailbox it is; a greeting is the mailbox's own, and which
+      // mailbox that is is only known while the call runs.
+      if (isOwnMailbox(block.mailbox)) return [];
       const mailbox = directory.mailboxes.find((candidate) => candidate.id === block.mailbox);
       return mailbox?.greeting ? ["own greeting"] : [];
     }

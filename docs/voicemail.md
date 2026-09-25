@@ -1,17 +1,41 @@
 # Voicemail
 
-Create a mailbox on the Voicemail page and select it in a flow's voicemail block. An optional prompt
-plays before the beep; without a prompt the caller hears only the beep. The message finishes when the
-caller presses `#`, hangs up, or reaches the mailbox's maximum length (180 seconds by default).
+A flow's voicemail block records into either a mailbox chosen when the flow is drawn, or the mailbox of
+the extension the call was ringing. An optional prompt plays before the beep; without a prompt the
+caller hears only the beep. The message finishes when the caller presses `#`, hangs up, or reaches the
+mailbox's maximum length (180 seconds by default).
 
 Click a mailbox name to see its newest 200 messages, including caller details and duration. Messages
 can be played, downloaded as WAV, and deleted. The inbox refreshes every ten seconds. Deleting an
 unused mailbox also deletes its messages. Email delivery, transcription and message-waiting lamps
 are not implemented yet.
 
+## A mailbox of one extension's own
+
+Every extension is created with a mailbox of its own, named after it and renamed with it. It is a
+mailbox like any other: it has its own greeting and length limit, its inbox is on the Voicemail page,
+and a flow may name it outright. Which extension it belongs to is recorded on the mailbox, so there is
+one answer to whether an extension has one: taking a mailbox away is deleting it, from the Voicemail
+page or from the extension's own panel, and giving one back is `POST /api/v1/extensions/{number}/mailbox`.
+An extension that wants none from the start is created with `"voicemail": false`.
+
+A call dialled straight to an extension needs no flow: it rings the phone and falls through to that
+extension's own mailbox, or hangs up when the extension has none.
+
+In a flow, `{"type": "voicemail", "mailbox": {"of": "ringing_extension"}}` records into the mailbox of
+whichever extension the call was ringing when it gave up: the one phone that was ringing, which in a
+group rung one at a time is its last member. Every path to the block has to establish one, so a flow is
+refused (`no_ringing_extension`) when a call could reach it with nothing having rung, after a group rung
+all at once, or after a queue rang its agents. An extension whose mailbox was taken away is a warning
+instead (`no_extension_mailbox`), since an administrator can give it one back without republishing; a
+call that gets there anyway ends as a flow error with the reason in the log, rather than pretending to
+take a message.
+
 ## Storage and deployment
 
 Migration 0020 adds message metadata and audio in Postgres, so database backups include voicemail.
+Migration 0023 records the extension a mailbox belongs to and gives every extension that already
+exists one, so an upgraded organisation takes messages per person without being reconfigured.
 The telephony compose stack supplies a private `recordings` volume shared with the media engine.
 `init-recordings` sets directory ownership; the engine writes a random filename there. PBX imports
 only the finalised, non-empty WAV, then removes the temporary file after the database write succeeds.
@@ -37,4 +61,6 @@ Deletion requires the same `X-Requested-With` header as other mutations. A mailb
 by another organisation returns 404.
 
 `deploy/e2e/telephony.sh` sends non-silent RTP with SIPp, checks saved messages after the recording
-limit, `#` key and caller hangup, decodes the downloaded WAV independently, and verifies deletion.
+limit, `#` key and caller hangup, decodes the downloaded WAV independently, and verifies deletion. It
+also dials an extension directly and asserts the message lands in that extension's own mailbox, and
+that an extension created without one hangs up instead.

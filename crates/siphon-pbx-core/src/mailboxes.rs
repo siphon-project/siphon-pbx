@@ -2,7 +2,7 @@
 //! length limit.
 
 use serde::{Deserialize, Serialize};
-use siphon_pbx_flow::ids::{MailboxId, PromptId};
+use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId};
 use siphon_pbx_flow::model::Reference;
 use tokio_postgres::GenericClient;
 
@@ -23,6 +23,9 @@ pub struct Mailbox {
     pub greeting: Option<PromptId>,
     /// `None` takes the default length.
     pub max_message_secs: Option<u32>,
+    /// The extension this mailbox belongs to, or `None` for one a team shares. A flow reaches this
+    /// one by ringing its extension as well as by naming it.
+    pub extension: Option<ExtensionId>,
 }
 
 /// A mailbox as created or changed.
@@ -96,10 +99,97 @@ fn from_row(row: &tokio_postgres::Row) -> Mailbox {
         max_message_secs: row
             .get::<_, Option<i32>>(3)
             .and_then(|secs| u32::try_from(secs).ok()),
+        extension: row.get::<_, Option<String>>(4).map(ExtensionId::from),
     }
 }
 
-const COLUMNS: &str = "id::text, name, greeting_prompt_id::text, max_message_secs";
+const COLUMNS: &str =
+    "id::text, name, greeting_prompt_id::text, max_message_secs, extension_number";
+
+/// The name a mailbox of one extension's own carries: the extension's name and its number, so the
+/// voicemail list and a flow's mailbox picker read like the directory does. Kept inside the same 80
+/// characters any other mailbox name has, so its settings can still be saved unchanged.
+pub fn personal_name(extension_name: &str, number: &ExtensionId) -> String {
+    let suffix = format!(" ({number})");
+    let room = 80usize.saturating_sub(suffix.chars().count());
+    let name: String = extension_name.trim().chars().take(room).collect();
+    format!("{name}{suffix}")
+}
+
+/// Give `number` the mailbox of its own, in a transaction that has just created or is changing the
+/// extension. The caller records the audit line, since this is part of what it is doing.
+pub(crate) async fn insert_personal(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    extension_name: &str,
+) -> Result<Mailbox> {
+    let name = personal_name(extension_name, number);
+    let row = client
+        .query_one(
+            &format!(
+                "INSERT INTO mailboxes (tenant_id, name, extension_number)
+                 VALUES ($1::text::uuid, $2, $3) RETURNING {COLUMNS}"
+            ),
+            &[&tenant.as_str(), &name, &number.as_str()],
+        )
+        .await
+        .map_err(conflict_on_duplicate(|| {
+            format!("extension {number} already has a mailbox of its own")
+        }))?;
+    Ok(from_row(&row))
+}
+
+/// Rename the mailbox `number` owns, if it has one, to follow the extension's new name.
+pub(crate) async fn rename_personal(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    extension_name: &str,
+) -> Result<()> {
+    client
+        .execute(
+            "UPDATE mailboxes SET name = $3 WHERE tenant_id = $1::text::uuid AND extension_number = $2",
+            &[
+                &tenant.as_str(),
+                &number.as_str(),
+                &personal_name(extension_name, number),
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Give an extension the mailbox of its own back, after an administrator took it away. Every
+/// extension is created with one, so this is the way back rather than the way in.
+pub async fn create_for_extension(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<Mailbox> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let extension_name: String = transaction
+        .query_opt(
+            "SELECT name FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2",
+            &[&tenant.as_str(), &number.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("extension"))?
+        .get(0);
+    let mailbox = insert_personal(&transaction, tenant, number, &extension_name).await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "mailbox.created",
+        &mailbox.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(mailbox)
+}
 
 /// All mailboxes, by name.
 pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Mailbox>> {
@@ -142,7 +232,8 @@ pub async fn create(
     Ok(from_row(&row))
 }
 
-/// Change a mailbox.
+/// Change a mailbox. A mailbox of an extension's own keeps its name: it follows the extension, so
+/// renaming it here would last until the next time the extension is renamed and no longer.
 pub async fn update(
     database: &Database,
     by: Actor<'_>,
@@ -154,6 +245,21 @@ pub async fn update(
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let (name, greeting, max) = checked(&transaction, tenant, settings).await?;
+    let existing = transaction
+        .query_opt(
+            "SELECT name, extension_number FROM mailboxes
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("mailbox"))?;
+    if let Some(number) = existing.get::<_, Option<String>>(1)
+        && name != existing.get::<_, String>(0)
+    {
+        return Err(Error::Invalid(format!(
+            "this mailbox belongs to extension {number} and is named after it; rename the extension"
+        )));
+    }
     let row = transaction
         .query_opt(
             &format!(

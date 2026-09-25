@@ -4,12 +4,13 @@
 //! fixed once created; renumbering is creating the new number and deleting the old one.
 
 use serde::{Deserialize, Serialize};
-use siphon_pbx_flow::ids::ExtensionId;
+use siphon_pbx_flow::ids::{ExtensionId, MailboxId};
 use siphon_pbx_flow::model::Reference;
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
+use crate::mailboxes;
 use crate::references::ensure_unused;
 use crate::{TenantId, clean_name};
 
@@ -22,6 +23,27 @@ pub const NUMBER_DIGITS: std::ops::RangeInclusive<usize> = 2..=6;
 pub struct Extension {
     pub number: ExtensionId,
     pub name: String,
+    /// The mailbox of its own, or `None` when an administrator took it away. Every extension is
+    /// created with one; a flow sends a caller to it by ringing the extension and falling through to
+    /// the ringing extension's mailbox.
+    #[serde(default)]
+    pub mailbox: Option<MailboxId>,
+}
+
+/// An extension as created.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewExtension {
+    pub number: ExtensionId,
+    pub name: String,
+    /// Whether it gets a mailbox of its own. Left out, it does: an extension without one is the
+    /// exception (a doorphone, a lift), and an administrator can take it away afterwards.
+    #[serde(default = "with_voicemail")]
+    pub voicemail: bool,
+}
+
+fn with_voicemail() -> bool {
+    true
 }
 
 /// The changeable part of an extension.
@@ -56,13 +78,17 @@ pub async fn exists(database: &Database, tenant: &TenantId, number: &str) -> Res
         .get(0))
 }
 
-/// All extensions, by number.
+/// All extensions, by number, each with the mailbox of its own.
 pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extension>> {
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT number, name FROM extensions WHERE tenant_id = $1::text::uuid
-             ORDER BY length(number), number",
+            "SELECT extensions.number, extensions.name, mailboxes.id::text
+             FROM extensions LEFT JOIN mailboxes
+               ON mailboxes.tenant_id = extensions.tenant_id
+              AND mailboxes.extension_number = extensions.number
+             WHERE extensions.tenant_id = $1::text::uuid
+             ORDER BY length(extensions.number), extensions.number",
             &[&tenant.as_str()],
         )
         .await?;
@@ -71,16 +97,17 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extensio
         .map(|row| Extension {
             number: ExtensionId::from(row.get::<_, String>(0)),
             name: row.get(1),
+            mailbox: row.get::<_, Option<String>>(2).map(MailboxId::from),
         })
         .collect())
 }
 
-/// Create an extension.
+/// Create an extension, with the mailbox of its own unless it is one of the few that wants none.
 pub async fn create(
     database: &Database,
     by: Actor<'_>,
     tenant: &TenantId,
-    extension: &Extension,
+    extension: &NewExtension,
 ) -> Result<Extension> {
     check_number(extension.number.as_str())?;
     let name = clean_name("extension", &extension.name)?;
@@ -95,6 +122,13 @@ pub async fn create(
         .map_err(conflict_on_duplicate(|| {
             format!("extension {} already exists", extension.number)
         }))?;
+    let mailbox = if extension.voicemail {
+        let mailbox =
+            mailboxes::insert_personal(&transaction, tenant, &extension.number, &name).await?;
+        Some(mailbox.id)
+    } else {
+        None
+    };
     audit::record(
         &transaction,
         Some(tenant),
@@ -107,10 +141,27 @@ pub async fn create(
     Ok(Extension {
         number: extension.number.clone(),
         name,
+        mailbox,
     })
 }
 
-/// Rename an extension.
+/// The mailbox `number` owns, if it still has one.
+async fn personal_mailbox(
+    client: &impl tokio_postgres::GenericClient,
+    tenant: &TenantId,
+    number: &ExtensionId,
+) -> Result<Option<MailboxId>> {
+    Ok(client
+        .query_opt(
+            "SELECT id::text FROM mailboxes
+             WHERE tenant_id = $1::text::uuid AND extension_number = $2",
+            &[&tenant.as_str(), &number.as_str()],
+        )
+        .await?
+        .map(|row| MailboxId::from(row.get::<_, String>(0))))
+}
+
+/// Rename an extension. The mailbox of its own is named after it, so it is renamed with it.
 pub async fn update(
     database: &Database,
     by: Actor<'_>,
@@ -130,6 +181,8 @@ pub async fn update(
     if updated == 0 {
         return Err(Error::NotFound("extension"));
     }
+    mailboxes::rename_personal(&transaction, tenant, number, &name).await?;
+    let mailbox = personal_mailbox(&transaction, tenant, number).await?;
     audit::record(
         &transaction,
         Some(tenant),
@@ -142,10 +195,13 @@ pub async fn update(
     Ok(Extension {
         number: number.clone(),
         name,
+        mailbox,
     })
 }
 
-/// Delete an extension no flow or queue uses.
+/// Delete an extension no flow or queue uses. Its own mailbox goes with it, messages and all; a
+/// flow that names that mailbox outright holds the extension back, since deleting the extension would
+/// take the mailbox the flow records into.
 pub async fn delete(
     database: &Database,
     by: Actor<'_>,
@@ -161,6 +217,18 @@ pub async fn delete(
         "extension",
     )
     .await?;
+    // Deleting the extension takes its own mailbox with it, so a flow that records into that mailbox
+    // holds the extension back as surely as one that rings it: otherwise publishing would have been
+    // checked against a mailbox that no longer exists.
+    if let Some(mailbox) = personal_mailbox(&transaction, tenant, number).await? {
+        ensure_unused(
+            &transaction,
+            tenant,
+            Reference::Mailbox(&mailbox),
+            "extension's mailbox",
+        )
+        .await?;
+    }
     let deleted = transaction
         .execute(
             "DELETE FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2",
@@ -185,6 +253,17 @@ pub async fn delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_extension_is_created_with_a_mailbox_unless_it_says_otherwise() {
+        let default: NewExtension =
+            serde_json::from_str(r#"{ "number": "204", "name": "Reception" }"#).expect("parse");
+        assert!(default.voicemail);
+        let without: NewExtension =
+            serde_json::from_str(r#"{ "number": "700", "name": "Lift", "voicemail": false }"#)
+                .expect("parse");
+        assert!(!without.voicemail);
+    }
 
     #[test]
     fn extension_numbers_are_short_digit_strings() {

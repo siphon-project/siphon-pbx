@@ -7,13 +7,14 @@ import type {
   IssuedCredential,
   IssuedProvisioningLink,
 } from "../api/types";
-import { Field } from "../components/Fields";
+import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { QrCodeImage } from "../components/QrCode";
 import { Confirm, Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
+import { Link } from "../router";
 import { encodeQr } from "../qr";
 import { ago, avatarTint, initials, until } from "../format";
 
@@ -27,6 +28,7 @@ export function Extensions() {
   const [issued, setIssued] = useState<IssuedCredential | null>(null);
   const [provisioned, setProvisioned] = useState<{ extension: Extension; link: IssuedProvisioningLink } | null>(null);
   const [detail, setDetail] = useState<Extension | null>(null);
+  const [unmailing, setUnmailing] = useState<Extension | null>(null);
   const [credentials, setCredentials] = useState<Map<string, CredentialState>>(new Map());
   const [registrations, setRegistrations] = useState<Map<string, ExtensionRegistration>>(new Map());
   const [filter, setFilter] = useState("");
@@ -85,6 +87,31 @@ export function Extensions() {
     }
   };
 
+  const addMailbox = async (extension: Extension) => {
+    try {
+      await api.extensions.createMailbox(extension.number);
+      await refresh("extensions");
+      await refresh("mailboxes");
+      setDetail(null);
+      toast(`Extension ${extension.number} has a mailbox of its own again`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
+  const removeMailbox = async (extension: Extension) => {
+    if (!extension.mailbox) return;
+    try {
+      await api.mailboxes.remove(extension.mailbox);
+      await refresh("extensions");
+      await refresh("mailboxes");
+      setDetail(null);
+      toast(`Extension ${extension.number} no longer takes messages`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
   const revoke = async (extension: Extension) => {
     try {
       await api.credentials.revoke(extension.number);
@@ -138,6 +165,7 @@ export function Extensions() {
                   <th style={{ width: 120 }}>Extension</th>
                   <th style={{ width: 230 }}>Phone</th>
                   <th style={{ width: 120 }}>Status</th>
+                  <th style={{ width: 130 }}>Voicemail</th>
                   <th />
                 </tr>
               </thead>
@@ -162,6 +190,9 @@ export function Extensions() {
                       </td>
                       <td>
                         <RegistrationCell registration={registrations.get(extension.number)} />
+                      </td>
+                      <td className="muted">
+                        {extension.mailbox ? "own mailbox" : <span className="faint">none</span>}
                       </td>
                       <td className="actions">
                         <button
@@ -197,6 +228,8 @@ export function Extensions() {
           credential={credentials.get(detail.number)}
           registration={registrations.get(detail.number)}
           onProvision={() => void provision(detail)}
+          onAddMailbox={() => void addMailbox(detail)}
+          onRemoveMailbox={() => setUnmailing(detail)}
           onClose={() => setDetail(null)}
         />
       ) : null}
@@ -217,6 +250,15 @@ export function Extensions() {
           confirm="Delete"
           onConfirm={() => void remove(removing)}
           onClose={() => setRemoving(null)}
+        />
+      ) : null}
+      {unmailing ? (
+        <Confirm
+          title={`Take extension ${unmailing.number}'s mailbox away?`}
+          message="Its recorded messages will also be deleted, and a caller nobody answers hears nothing. A flow that records into this mailbox keeps it."
+          confirm="Take it away"
+          onConfirm={() => void removeMailbox(unmailing)}
+          onClose={() => setUnmailing(null)}
         />
       ) : null}
       {rotating ? (
@@ -247,12 +289,16 @@ function ExtensionDetail({
   credential,
   registration,
   onProvision,
+  onAddMailbox,
+  onRemoveMailbox,
   onClose,
 }: {
   extension: Extension;
   credential: CredentialState | undefined;
   registration: ExtensionRegistration | undefined;
   onProvision: () => void;
+  onAddMailbox: () => void;
+  onRemoveMailbox: () => void;
   onClose: () => void;
 }) {
   const contacts = registration?.contacts ?? [];
@@ -320,6 +366,33 @@ function ExtensionDetail({
               )}
             </dd>
           </dl>
+        </div>
+
+        <div className="stack-tight">
+          <span className="section-title">Voicemail</span>
+          {extension.mailbox ? (
+            <span className="row" style={{ gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+              <span className="muted">
+                It has a mailbox of its own. A flow that rings it can send the caller there without
+                naming a mailbox.
+              </span>
+              <Link className="link" to="/voicemail">
+                Messages
+              </Link>
+              <button className="link danger" type="button" onClick={onRemoveMailbox}>
+                Take it away
+              </button>
+            </span>
+          ) : (
+            <span className="row" style={{ gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+              <span className="muted">
+                It has no mailbox, so a caller nobody answers cannot leave a message.
+              </span>
+              <button className="btn small" type="button" onClick={onAddMailbox}>
+                Give it a mailbox
+              </button>
+            </span>
+          )}
         </div>
 
         <div className="stack-tight">
@@ -523,6 +596,7 @@ function AddExtensions({ onClose }: { onClose: () => void }) {
   const [first, setFirst] = useState("");
   const [count, setCount] = useState(1);
   const [names, setNames] = useState("");
+  const [voicemail, setVoicemail] = useState(true);
   const [busy, setBusy] = useState(false);
 
   const numbers = /^[1-9][0-9]{1,5}$/.test(first)
@@ -538,7 +612,7 @@ function AddExtensions({ onClose }: { onClose: () => void }) {
     let created = 0;
     try {
       for (const [index, number] of numbers.entries()) {
-        await api.extensions.create({ number, name: nameList[index] || `Extension ${number}` });
+        await api.extensions.create({ number, name: nameList[index] || `Extension ${number}`, voicemail });
         created += 1;
       }
       toast(created === 1 ? `Extension ${numbers[0]} added` : `${created} extensions added`);
@@ -572,6 +646,12 @@ function AddExtensions({ onClose }: { onClose: () => void }) {
         <Field label={<>Names <span className="faint">optional, one per line</span></>}>
           <textarea className="textarea" rows={3} value={names} onChange={(event) => setNames(event.target.value)} />
         </Field>
+        <SwitchRow
+          label="A mailbox each"
+          hint="A flow can then send a caller nobody answers to that extension's own mailbox. A door phone or a lift needs none."
+          on={voicemail}
+          onChange={setVoicemail}
+        />
         <div className="panel-foot" style={{ marginTop: 4 }}>
           <button className="btn" type="button" onClick={onClose}>
             Cancel

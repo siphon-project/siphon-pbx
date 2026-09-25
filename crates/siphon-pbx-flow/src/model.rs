@@ -543,7 +543,92 @@ pub enum CallerId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Voicemail {
-    pub mailbox: MailboxId,
+    /// Which mailbox the message goes in.
+    pub mailbox: VoicemailTarget,
+}
+
+/// The mailbox a voicemail block records into.
+///
+/// Written either as the mailbox's own id, the shape every flow drawn before a personal mailbox
+/// existed has, or as `{"of": "ringing_extension"}`. Untagged for that reason: a published flow
+/// version is immutable, so a document stored before this existed has to read back unchanged, and a
+/// named mailbox has to keep serialising as the bare id it always was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VoicemailTarget {
+    /// One mailbox, chosen when the flow was drawn. Right for a mailbox a team shares; a person's
+    /// own mailbox can be named this way too, since every extension's mailbox is a mailbox.
+    Mailbox(MailboxId),
+    /// The mailbox of a party of the call, whoever that turns out to be, resolved while it runs.
+    Own(OwnMailbox),
+}
+
+/// Somebody's own mailbox, as a voicemail block names it: `{"of": "ringing_extension"}`. A type of
+/// its own so that a misspelt field inside it is refused rather than read as a named mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnMailbox {
+    pub of: MailboxOwner,
+}
+
+impl VoicemailTarget {
+    /// The mailbox of the extension the call was ringing.
+    pub const RINGING_EXTENSION: Self = Self::Own(OwnMailbox {
+        of: MailboxOwner::RingingExtension,
+    });
+
+    /// The mailbox this target names outright, or `None` when it is somebody's own: what the flow
+    /// depends on existing, and what the editor shows as chosen.
+    pub fn named(&self) -> Option<&MailboxId> {
+        match self {
+            Self::Mailbox(mailbox) => Some(mailbox),
+            Self::Own(_) => None,
+        }
+    }
+}
+
+/// Whose own mailbox a message goes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxOwner {
+    /// The extension the call was ringing when it gave up: the one phone that was ringing, which in
+    /// a group rung one at a time is the last member to ring. Every extension has a mailbox of its
+    /// own unless an administrator took it away.
+    RingingExtension,
+}
+
+impl MailboxOwner {
+    /// Every owner a block can name, in the order the editor lists them.
+    pub const ALL: [MailboxOwner; 1] = [Self::RingingExtension];
+
+    /// The name of the owner, matching its JSON value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RingingExtension => "ringing_extension",
+        }
+    }
+}
+
+impl std::fmt::Display for MailboxOwner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Which extension a call that leaves a block was ringing, as far as a later block can tell. It is
+/// what a voicemail block aimed at [`MailboxOwner::RingingExtension`] records into, and the one
+/// definition of it: the executor sets the call's ringing extension from this, and the validator
+/// refuses a flow whose paths cannot establish one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ringing<'a> {
+    /// The block does not ring, so whatever rang before it still stands.
+    Unchanged,
+    /// The block rings this one extension at a time, so a call leaving it through a failure port was
+    /// ringing exactly this one.
+    One(&'a ExtensionId),
+    /// The block rang something other than a single phone — several at once, or a queue's agents —
+    /// so no single extension was ringing when it gave up.
+    Several,
 }
 
 /// Refuse the call, telling the caller why.
@@ -641,7 +726,32 @@ impl Block {
             Self::RingGroup(block) => block.extensions.iter().map(Reference::Extension).collect(),
             Self::Queue(block) => vec![Reference::Queue(&block.queue)],
             Self::DialOut(block) => block.trunks.iter().map(Reference::Trunk).collect(),
-            Self::Voicemail(block) => vec![Reference::Mailbox(&block.mailbox)],
+            // A mailbox resolved while the call runs is nobody's to keep: the extension whose
+            // mailbox it is is named by the ring block, and that reference already holds it.
+            Self::Voicemail(block) => block
+                .mailbox
+                .named()
+                .map(Reference::Mailbox)
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Which extension a call leaving this block was ringing; see [`Ringing`].
+    pub fn ringing(&self) -> Ringing<'_> {
+        match self {
+            Self::RingExtension(block) => Ringing::One(&block.extension),
+            // One at a time is the last member to ring: a sequential group only gives up once it has
+            // tried them all, so that is the phone that was ringing when it did.
+            Self::RingGroup(block) => match (block.extensions.as_slice(), block.strategy) {
+                ([one], _) => Ringing::One(one),
+                ([.., last], RingStrategy::Sequential) => Ringing::One(last),
+                // A group with no members rings nothing at all; the validator refuses it.
+                _ => Ringing::Several,
+            },
+            // A queue rings its own agents, none of whom is the one the call was for.
+            Self::Queue(_) => Ringing::Several,
+            _ => Ringing::Unchanged,
         }
     }
 }
@@ -754,7 +864,7 @@ mod tests {
                 breakout_key: None,
             }),
             Block::Voicemail(Voicemail {
-                mailbox: MailboxId::from("m"),
+                mailbox: VoicemailTarget::Mailbox(MailboxId::from("m")),
             }),
             Block::HangUp,
         ];
@@ -923,7 +1033,7 @@ mod tests {
                     position: Position::default(),
                     label: None,
                     block: Block::Voicemail(Voicemail {
-                        mailbox: MailboxId::from("general"),
+                        mailbox: VoicemailTarget::Mailbox(MailboxId::from("general")),
                     }),
                 },
                 Node {
@@ -960,5 +1070,111 @@ mod tests {
         assert!(serde_json::from_str::<Block>(typo).is_err());
         let unknown_type = r#"{ "type": "teleport" }"#;
         assert!(serde_json::from_str::<Block>(unknown_type).is_err());
+    }
+
+    #[test]
+    fn a_voicemail_block_naming_a_mailbox_keeps_reading_and_writing_the_bare_id() {
+        let stored = r#"{ "type": "voicemail", "mailbox": "general" }"#;
+        let block: Block = serde_json::from_str(stored).expect("parse");
+        assert_eq!(
+            block,
+            Block::Voicemail(Voicemail {
+                mailbox: VoicemailTarget::Mailbox(MailboxId::from("general")),
+            })
+        );
+        let json = serde_json::to_value(&block).expect("serialize");
+        assert_eq!(json["mailbox"], "general");
+    }
+
+    #[test]
+    fn a_voicemail_block_can_name_the_ringing_extensions_own_mailbox_instead() {
+        let written = r#"{ "type": "voicemail", "mailbox": { "of": "ringing_extension" } }"#;
+        let block: Block = serde_json::from_str(written).expect("parse");
+        assert_eq!(
+            block,
+            Block::Voicemail(Voicemail {
+                mailbox: VoicemailTarget::RINGING_EXTENSION,
+            })
+        );
+        let json = serde_json::to_value(&block).expect("serialize");
+        assert_eq!(
+            json["mailbox"],
+            serde_json::json!({ "of": "ringing_extension" })
+        );
+        assert!(
+            serde_json::from_str::<Block>(
+                r#"{ "type": "voicemail", "mailbox": { "of": "the_caller" } }"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_mailbox_resolved_while_the_call_runs_is_not_a_reference_the_flow_keeps() {
+        let named = Block::Voicemail(Voicemail {
+            mailbox: VoicemailTarget::Mailbox(MailboxId::from("general")),
+        });
+        let general = MailboxId::from("general");
+        assert_eq!(named.references(), vec![Reference::Mailbox(&general)]);
+        let own = Block::Voicemail(Voicemail {
+            mailbox: VoicemailTarget::RINGING_EXTENSION,
+        });
+        assert!(own.references().is_empty());
+    }
+
+    #[test]
+    fn a_block_that_rings_one_phone_at_a_time_says_which_one_it_is() {
+        let one = Block::RingExtension(RingExtension {
+            extension: ExtensionId::from("204"),
+            timeout_secs: 20,
+        });
+        assert_eq!(one.ringing(), Ringing::One(&ExtensionId::from("204")));
+        let group = |members: &[&str], strategy| {
+            Block::RingGroup(RingGroup {
+                extensions: members
+                    .iter()
+                    .map(|&member| ExtensionId::from(member))
+                    .collect(),
+                strategy,
+                timeout_secs: 20,
+            })
+        };
+        let alone = group(&["202"], RingStrategy::All);
+        assert_eq!(alone.ringing(), Ringing::One(&ExtensionId::from("202")));
+        let in_turn = group(&["201", "202", "203"], RingStrategy::Sequential);
+        assert_eq!(in_turn.ringing(), Ringing::One(&ExtensionId::from("203")));
+    }
+
+    #[test]
+    fn a_block_that_rings_several_phones_or_a_queue_leaves_no_single_extension_ringing() {
+        let together = Block::RingGroup(RingGroup {
+            extensions: vec![ExtensionId::from("201"), ExtensionId::from("202")],
+            strategy: RingStrategy::All,
+            timeout_secs: 20,
+        });
+        assert_eq!(together.ringing(), Ringing::Several);
+        let empty = Block::RingGroup(RingGroup {
+            extensions: Vec::new(),
+            strategy: RingStrategy::Sequential,
+            timeout_secs: 20,
+        });
+        assert_eq!(empty.ringing(), Ringing::Several);
+        let queue = Block::Queue(QueueBlock {
+            queue: QueueId::from("sales"),
+            breakout_key: None,
+        });
+        assert_eq!(queue.ringing(), Ringing::Several);
+    }
+
+    #[test]
+    fn a_block_that_does_not_ring_leaves_the_ringing_extension_as_it_found_it() {
+        assert_eq!(Block::HangUp.ringing(), Ringing::Unchanged);
+        assert_eq!(
+            Block::Announcement(Announcement {
+                prompt: PromptId::from("closed"),
+            })
+            .ringing(),
+            Ringing::Unchanged
+        );
     }
 }

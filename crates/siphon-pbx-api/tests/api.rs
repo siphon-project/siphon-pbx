@@ -3570,9 +3570,16 @@ async fn another_organisation_finds_none_of_the_offices_configuration_by_its_ids
         office.get("/api/v1/prompts").await.body[0]["name"],
         "Greeting"
     );
-    assert_eq!(
-        office.get("/api/v1/mailboxes").await.body[0]["name"],
-        "Reception"
+    let mailboxes = office.get("/api/v1/mailboxes").await;
+    assert!(
+        mailboxes
+            .body
+            .as_array()
+            .expect("list")
+            .iter()
+            .any(|entry| entry["name"] == "Reception"),
+        "{}",
+        mailboxes.body
     );
     assert_eq!(
         office
@@ -4409,6 +4416,222 @@ async fn an_organisations_changes_to_its_own_setup_are_logged_under_the_signed_i
             ("extension.created", "4711", "Alex Morgan"),
         ]
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// A flow answering +15550100 by ringing `extension`, falling through every failure port to the
+/// mailbox of whoever was ringing.
+fn ring_then_own_mailbox(extension: &str) -> Value {
+    json!({
+        "name": "Desk line",
+        "nodes": [
+            { "id": "inbound", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": ["+15550100"] } },
+            { "id": "desk", "position": { "x": 200, "y": 0 },
+              "block": { "type": "ring_extension", "extension": extension, "timeout_secs": 20 } },
+            { "id": "message", "position": { "x": 400, "y": 0 },
+              "block": { "type": "voicemail", "mailbox": { "of": "ringing_extension" } } }
+        ],
+        "edges": [
+            { "from": "inbound", "port": "next", "to": "desk" },
+            { "from": "desk", "port": "no_answer", "to": "message" },
+            { "from": "desk", "port": "busy", "to": "message" },
+            { "from": "desk", "port": "unavailable", "to": "message" }
+        ]
+    })
+}
+
+#[tokio::test]
+async fn an_extension_comes_with_a_mailbox_of_its_own_that_a_flow_can_send_a_caller_to() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+
+    // The extensions the organisation was set up with each have one, named after them.
+    let extensions = office.get("/api/v1/extensions").await;
+    let listed: Vec<(&str, Option<&str>)> = extensions
+        .body
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|entry| {
+            (
+                entry["name"].as_str().expect("name"),
+                entry["mailbox"].as_str(),
+            )
+        })
+        .collect();
+    assert!(
+        listed.iter().all(|(_, mailbox)| mailbox.is_some()),
+        "{:?}",
+        listed
+    );
+    let mailboxes = office.get("/api/v1/mailboxes").await;
+    let alex = mailboxes
+        .body
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|entry| entry["extension"] == "201")
+        .expect("201's own mailbox")
+        .clone();
+    assert_eq!(alex["name"], "Alex Morgan (201)");
+
+    // A flow may send a caller to the mailbox of whoever it was ringing.
+    let created = office
+        .json("POST", "/api/v1/flows", json!({ "name": "Desk line" }))
+        .await;
+    let flow = created.body["id"].as_str().expect("id").to_owned();
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": 1, "flow": ring_then_own_mailbox("201") }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(
+        saved.body["validation"]["issues"],
+        json!([]),
+        "{}",
+        saved.body
+    );
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow}/publish"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+
+    // A flow where nothing rang before the block is refused, with the reason on the block.
+    let straight = json!({
+        "name": "Desk line",
+        "nodes": [
+            { "id": "inbound", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": ["+15550100"] } },
+            { "id": "message", "position": { "x": 200, "y": 0 },
+              "block": { "type": "voicemail", "mailbox": { "of": "ringing_extension" } } }
+        ],
+        "edges": [ { "from": "inbound", "port": "next", "to": "message" } ]
+    });
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": 2, "flow": straight }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let issues = saved.body["validation"]["issues"]
+        .as_array()
+        .expect("issues")
+        .clone();
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue["code"] == "no_ringing_extension"
+                && issue["node"] == "message"
+                && issue["severity"] == "error"),
+        "{}",
+        saved.body["validation"]
+    );
+    let refused = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow}/publish"),
+            json!({ "revision": 3 }),
+        )
+        .await;
+    assert_eq!(refused.body["result"], "refused", "{}", refused.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_administrator_takes_an_extensions_mailbox_away_and_gives_it_back() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+
+    // One of the few extensions that wants no mailbox: a lift phone, a door entry.
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "4711", "name": "Lift", "voicemail": false }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["mailbox"], Value::Null);
+
+    // And it can have one after all.
+    let given = office
+        .json("POST", "/api/v1/extensions/4711/mailbox", Value::Null)
+        .await;
+    assert_eq!(given.status, StatusCode::CREATED, "{}", given.body);
+    assert_eq!(given.body["name"], "Lift (4711)");
+    assert_eq!(given.body["extension"], "4711");
+    let mailbox = given.body["id"].as_str().expect("id").to_owned();
+    // Twice over is a conflict rather than a second mailbox.
+    assert_eq!(
+        office
+            .json("POST", "/api/v1/extensions/4711/mailbox", Value::Null)
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    // An extension nobody has is not a mailbox to create.
+    assert_eq!(
+        office
+            .json("POST", "/api/v1/extensions/4712/mailbox", Value::Null)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Renaming the extension renames the mailbox with it; renaming the mailbox itself is refused.
+    let renamed = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/4711",
+            json!({ "name": "Goods lift" }),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(renamed.body["mailbox"], json!(mailbox));
+    let settings = json!({ "name": "Goods lift (4711)", "greeting": null, "max_message_secs": 60 });
+    let saved = office
+        .json("PUT", &format!("/api/v1/mailboxes/{mailbox}"), settings)
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["max_message_secs"], 60);
+    let wrong_name =
+        json!({ "name": "Somewhere else", "greeting": null, "max_message_secs": null });
+    let refused = office
+        .json("PUT", &format!("/api/v1/mailboxes/{mailbox}"), wrong_name)
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+
+    // Taking it away is deleting it, and the extension then has none.
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/mailboxes/{mailbox}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    let extensions = office.get("/api/v1/extensions").await;
+    let lift = extensions
+        .body
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|entry| entry["number"] == "4711")
+        .expect("the lift")
+        .clone();
+    assert_eq!(lift["mailbox"], Value::Null);
     test.finish().await.expect("cleanup");
 }
 

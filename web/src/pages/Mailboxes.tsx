@@ -45,13 +45,17 @@ export function Mailboxes() {
             <div className="loading">Loading…</div>
           ) : directory.mailboxes.length === 0 ? (
             <Empty title="No mailboxes yet">
-              <span>A voicemail block records into a mailbox, with its own greeting and length limit.</span>
+              <span>
+                Every extension has a mailbox of its own; one made here is for a team to share, with its own
+                greeting and length limit.
+              </span>
             </Empty>
           ) : (
             <table className="table">
               <thead>
                 <tr>
                   <th>Mailbox</th>
+                  <th style={{ width: 150 }}>Belongs to</th>
                   <th style={{ width: 220 }}>Greeting</th>
                   <th style={{ width: 160 }}>Longest message</th>
                   <th />
@@ -63,6 +67,11 @@ export function Mailboxes() {
                   return (
                     <tr key={mailbox.id}>
                       <td style={{ fontWeight: 500 }}><button className="link" type="button" onClick={() => setOpened(mailbox)}>{mailbox.name}</button></td>
+                      <td className="muted">
+                        {mailbox.extension
+                          ? <span className="mono">{mailbox.extension}</span>
+                          : <span className="faint">shared</span>}
+                      </td>
                       <td className="muted">{greeting ? greeting.name : <span className="faint">Beep only</span>}</td>
                       <td className="mono muted">
                         {duration((mailbox.max_message_secs ?? DEFAULT_MAX_SECS) * 1000)}
@@ -89,7 +98,11 @@ export function Mailboxes() {
       {removing ? (
         <Confirm
           title={`Delete “${removing.name}”?`}
-          message="Its recorded messages will also be deleted. A mailbox used by a flow cannot be deleted."
+          message={
+            removing.extension
+              ? `Its recorded messages will also be deleted, and extension ${removing.extension} stops taking messages until it is given a mailbox again. A mailbox used by a flow cannot be deleted.`
+              : "Its recorded messages will also be deleted. A mailbox used by a flow cannot be deleted."
+          }
           confirm="Delete"
           onConfirm={() => void remove(removing)}
           onClose={() => setRemoving(null)}
@@ -169,9 +182,15 @@ function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: () => v
   return (
     <Modal title={mailbox ? "Mailbox" : "New mailbox"} onClose={onClose}>
       <form className="stack" onSubmit={submit}>
-        <Field label="Name">
-          <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus placeholder="Main mailbox" />
-        </Field>
+        {mailbox?.extension ? (
+          <Field label="Name" hint={`Extension ${mailbox.extension} owns this mailbox and names it. Rename the extension to rename it.`}>
+            <input className="input" value={name} disabled readOnly />
+          </Field>
+        ) : (
+          <Field label="Name">
+            <input className="input" value={name} onChange={(event) => setName(event.target.value)} autoFocus placeholder="Main mailbox" />
+          </Field>
+        )}
         <Field label="Greeting" hint="Played before the beep. Without a greeting the caller hears only the beep.">
           <select className="select" value={greeting} onChange={(event) => setGreeting(event.target.value)}>
             <option value="">Beep only</option>

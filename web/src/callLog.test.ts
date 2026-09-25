@@ -6,11 +6,14 @@ import type { Flow } from "./flow/model";
 
 const directory: Directory = {
   loaded: true,
-  extensions: [{ number: "201", name: "Alex Morgan" }],
+  extensions: [{ number: "201", name: "Alex Morgan", mailbox: "vm-201" }],
   prompts: [
     { id: "welcome", name: "Welcome", duration_ms: 4800, sample_rate: 8000, channels: 1, size_bytes: 38_444, created_at: "2026-09-01T09:00:00Z" },
   ],
-  mailboxes: [{ id: "office", name: "Office", greeting: null, max_message_secs: null }],
+  mailboxes: [
+    { id: "office", name: "Office", greeting: null, max_message_secs: null, extension: null },
+    { id: "vm-201", name: "Alex Morgan (201)", greeting: null, max_message_secs: null, extension: "201" },
+  ],
   schedules: [],
   toggles: [],
   queues: [],

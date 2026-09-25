@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
 import fixture from "./ports.fixture.json";
-import { type Block, type Flow, type FlowNode, newNodeId, portId, portLabel, ports, variablesIn } from "./model";
+import {
+  type Block,
+  type Flow,
+  type FlowNode,
+  isOwnMailbox,
+  newNodeId,
+  portId,
+  portLabel,
+  ports,
+  RINGING_EXTENSION,
+  variablesIn,
+} from "./model";
 
 describe("port rules", () => {
   it("match the Rust model for every block in the shared fixture", () => {
@@ -16,6 +27,23 @@ describe("port rules", () => {
       expect(portLabel(menu.block, "sales")).toBe("1 · sales");
       expect(portLabel(menu.block, "no_input")).toBe("no input");
     }
+  });
+});
+
+describe("a voicemail block's mailbox", () => {
+  const targets = (fixture as { block: Block }[])
+    .filter((entry) => entry.block.type === "voicemail")
+    .map((entry) => (entry.block.type === "voicemail" ? entry.block.mailbox : null));
+
+  it("comes both ways in the shared fixture", () => {
+    expect(targets).toContainEqual("general");
+    expect(targets).toContainEqual(RINGING_EXTENSION);
+  });
+
+  it("tells a mailbox named here from somebody's own", () => {
+    expect(isOwnMailbox("general")).toBe(false);
+    expect(isOwnMailbox(RINGING_EXTENSION)).toBe(true);
+    expect(isOwnMailbox({ of: "ringing_extension" })).toBe(true);
   });
 });
 

@@ -1691,6 +1691,13 @@ mod tests {
                 "inbox",
                 siphon_pbx_flow::directory::MailboxSettings::default(),
             )
+            // 201 has the mailbox of its own every extension is created with; 202 is one an
+            // administrator took it away from.
+            .with_mailbox(
+                "vm-201",
+                siphon_pbx_flow::directory::MailboxSettings::default(),
+            )
+            .with_extension_mailbox("201", "vm-201")
             .with_extension("201", true)
             .with_prompt("welcome", 3_000)
             .with_prompt("menu", 3_000)
@@ -1803,7 +1810,9 @@ mod tests {
             vec![node(
                 "message",
                 Block::Voicemail(siphon_pbx_flow::model::Voicemail {
-                    mailbox: siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                    mailbox: siphon_pbx_flow::model::VoicemailTarget::Mailbox(
+                        siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                    ),
                 }),
             )],
             vec![edge("inbound", port::NEXT, "message")],
@@ -1824,6 +1833,119 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_ring_nobody_answers_records_into_the_ringing_extensions_own_mailbox() {
+        // What the block names is resolved while the call runs, against the same directory the
+        // simulator uses: the flow never mentions 201's mailbox, and the message still lands in it.
+        let flow = flow(
+            vec![
+                node(
+                    "desk",
+                    Block::RingExtension(RingExtension {
+                        extension: ExtensionId::from("201"),
+                        timeout_secs: 20,
+                    }),
+                ),
+                node(
+                    "message",
+                    Block::Voicemail(siphon_pbx_flow::model::Voicemail {
+                        mailbox: siphon_pbx_flow::model::VoicemailTarget::RINGING_EXTENSION,
+                    }),
+                ),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "desk"),
+                edge("desk", port::NO_ANSWER, "message"),
+                edge("desk", port::BUSY, "message"),
+                edge("desk", port::UNAVAILABLE, "message"),
+            ],
+        );
+        let finished = run_call(
+            Lookup::Live(flow),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::VoicemailLeft)
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(
+                &record.outcome,
+                Outcome::VoicemailLeft { mailbox, .. }
+                    if mailbox == &siphon_pbx_flow::ids::MailboxId::from("vm-201")
+            ),
+            "{:?}",
+            record.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ring_into_a_mailbox_an_administrator_took_away_ends_as_a_flow_error() {
+        // 202 has no mailbox of its own. The call is refused rather than left up, and the reason is
+        // on the record for whoever has to put it right.
+        let flow = flow(
+            vec![
+                node(
+                    "desk",
+                    Block::RingExtension(RingExtension {
+                        extension: ExtensionId::from("202"),
+                        timeout_secs: 20,
+                    }),
+                ),
+                node(
+                    "message",
+                    Block::Voicemail(siphon_pbx_flow::model::Voicemail {
+                        mailbox: siphon_pbx_flow::model::VoicemailTarget::RINGING_EXTENSION,
+                    }),
+                ),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "desk"),
+                edge("desk", port::NO_ANSWER, "message"),
+                edge("desk", port::BUSY, "message"),
+                edge("desk", port::UNAVAILABLE, "message"),
+            ],
+        );
+        let finished = run_call(
+            Lookup::Live(flow),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::FlowError));
+        assert!(
+            !finished.verbs.contains(&Verb::Record),
+            "{:?}",
+            finished.verbs
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(
+                &record.outcome,
+                Outcome::FlowError { node: Some(node), message }
+                    if *node == NodeId::from("message")
+                        && message.contains("no mailbox of its own")
+            ),
+            "{:?}",
+            record.outcome
+        );
     }
 
     #[tokio::test]
@@ -1862,7 +1984,9 @@ mod tests {
                 vec![node(
                     "message",
                     Block::Voicemail(siphon_pbx_flow::model::Voicemail {
-                        mailbox: siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                        mailbox: siphon_pbx_flow::model::VoicemailTarget::Mailbox(
+                            siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                        ),
                     }),
                 )],
                 vec![edge("inbound", port::NEXT, "message")],
@@ -1892,7 +2016,9 @@ mod tests {
             vec![node(
                 "message",
                 Block::Voicemail(siphon_pbx_flow::model::Voicemail {
-                    mailbox: siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                    mailbox: siphon_pbx_flow::model::VoicemailTarget::Mailbox(
+                        siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                    ),
                 }),
             )],
             vec![edge("inbound", port::NEXT, "message")],
@@ -2273,8 +2399,11 @@ mod tests {
             ..Plan::default()
         };
         let finished = run_call_with(
-            FakeResolver::new(Lookup::Synthesised(crate::resolve::auto_ring_flow("202")))
-                .called_by_a_registered_phone(),
+            FakeResolver::new(Lookup::Synthesised(crate::resolve::auto_ring_flow(
+                "202",
+                &directory(),
+            )))
+            .called_by_a_registered_phone(),
             handover(Some("202")),
             plan,
             FakeHistory::default(),
@@ -2482,7 +2611,7 @@ mod tests {
             ..Plan::default()
         };
         let finished = run_call(
-            Lookup::Synthesised(crate::resolve::auto_ring_flow("202")),
+            Lookup::Synthesised(crate::resolve::auto_ring_flow("202", &directory())),
             handover(Some("202")),
             plan,
             FakeHistory::default(),

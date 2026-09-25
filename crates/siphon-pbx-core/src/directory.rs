@@ -49,14 +49,21 @@ pub async fn load(
     }
     for row in connection
         .query(
-            "SELECT id::text, greeting_prompt_id::text, max_message_secs FROM mailboxes
-             WHERE tenant_id = $1::text::uuid",
+            "SELECT id::text, greeting_prompt_id::text, max_message_secs, extension_number
+             FROM mailboxes WHERE tenant_id = $1::text::uuid",
             &[&tenant_param],
         )
         .await?
     {
+        let mailbox = MailboxId::from(row.get::<_, String>(0));
+        // A mailbox of one extension's own is a mailbox like any other, and the extension it belongs
+        // to as well: that is what a flow aimed at the ringing extension's mailbox resolves through.
+        if let Some(extension) = row.get::<_, Option<String>>(3) {
+            directory =
+                directory.with_extension_mailbox(ExtensionId::from(extension), mailbox.clone());
+        }
         directory = directory.with_mailbox(
-            MailboxId::from(row.get::<_, String>(0)),
+            mailbox,
             MailboxSettings {
                 greeting: row.get::<_, Option<String>>(1).map(PromptId::from),
                 max_secs: row

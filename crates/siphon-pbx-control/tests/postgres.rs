@@ -10,7 +10,7 @@
 
 use siphon_pbx_control::resolve::{DatabaseResolver, FlowResolver, Resolution};
 use siphon_pbx_core::audit::Actor;
-use siphon_pbx_core::extensions::{self, Extension};
+use siphon_pbx_core::extensions::{self, NewExtension};
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
@@ -67,9 +67,10 @@ async fn set_up() -> (TestDatabase, TenantId, SessionOperator) {
         database,
         Actor::Operator(&operator),
         &tenant,
-        &Extension {
+        &NewExtension {
             number: ExtensionId::from("202"),
             name: "Sam Carter".to_owned(),
+            voicemail: true,
         },
     )
     .await
@@ -156,9 +157,10 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
         database,
         Actor::Operator(&operator),
         &tenant,
-        &Extension {
+        &NewExtension {
             number: ExtensionId::from("203"),
             name: "Alex Morgan".to_owned(),
+            voicemail: true,
         },
     )
     .await

@@ -209,6 +209,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0022_outbound_flow.sql"),
     },
+    // Expanding: it adds a nullable column saying which extension a mailbox belongs to, and gives the
+    // extensions there already are one each. A release that knows nothing of it keeps creating and
+    // listing mailboxes; the name it holds unique is now unique among the mailboxes it can create.
+    Migration {
+        version: 23,
+        name: "extension mailboxes",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0023_extension_mailboxes.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

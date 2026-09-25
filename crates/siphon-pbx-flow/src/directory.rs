@@ -47,6 +47,14 @@ pub trait Directory {
     }
     /// Whether the mailbox exists.
     fn has_mailbox(&self, mailbox: &MailboxId) -> bool;
+    /// The mailbox that belongs to this extension, if it still has one. Every extension has a mailbox
+    /// of its own unless an administrator took it away, so `None` means a caller sent to its owner's
+    /// mailbox has nowhere to leave a message.
+    ///
+    /// Required rather than defaulted, as [`Directory::number_plan`] is: a wrapper that forwards the
+    /// other methods and forgets this one would answer `None` for everybody, and every call that rang
+    /// a phone would end without the message it was about to leave.
+    fn extension_mailbox(&self, extension: &ExtensionId) -> Option<MailboxId>;
     /// The mailbox's own greeting, if it has one.
     fn mailbox_greeting(&self, mailbox: &MailboxId) -> Option<PromptId>;
     /// The longest message the mailbox accepts, in seconds.
@@ -84,6 +92,7 @@ pub struct MailboxSettings {
 #[derive(Debug, Clone, Default)]
 pub struct StaticDirectory {
     extensions: BTreeMap<ExtensionId, ExtensionState>,
+    extension_mailboxes: BTreeMap<ExtensionId, MailboxId>,
     prompts: BTreeMap<PromptId, u64>,
     mailboxes: BTreeMap<MailboxId, MailboxSettings>,
     schedules: BTreeMap<ScheduleId, Schedule>,
@@ -140,6 +149,18 @@ impl StaticDirectory {
     /// Add a prompt with its playing time in milliseconds (the simulator uses it for timing).
     pub fn with_prompt(mut self, prompt: impl Into<PromptId>, duration_ms: u64) -> Self {
         self.prompts.insert(prompt.into(), duration_ms);
+        self
+    }
+
+    /// Give an extension the mailbox of its own. The mailbox itself is added with
+    /// [`StaticDirectory::with_mailbox`], as any other is.
+    pub fn with_extension_mailbox(
+        mut self,
+        extension: impl Into<ExtensionId>,
+        mailbox: impl Into<MailboxId>,
+    ) -> Self {
+        self.extension_mailboxes
+            .insert(extension.into(), mailbox.into());
         self
     }
 
@@ -206,6 +227,10 @@ impl Directory for StaticDirectory {
 
     fn has_mailbox(&self, mailbox: &MailboxId) -> bool {
         self.mailboxes.contains_key(mailbox)
+    }
+
+    fn extension_mailbox(&self, extension: &ExtensionId) -> Option<MailboxId> {
+        self.extension_mailboxes.get(extension).cloned()
     }
 
     fn mailbox_greeting(&self, mailbox: &MailboxId) -> Option<PromptId> {
@@ -302,6 +327,21 @@ mod tests {
             directory.mailbox_greeting(&MailboxId::from("general")),
             None
         );
+    }
+
+    #[test]
+    fn an_extension_has_the_mailbox_of_its_own_and_nobody_elses() {
+        let directory = StaticDirectory::new()
+            .with_mailbox("vm-204", MailboxSettings::default())
+            .with_extension("204", true)
+            .with_extension("205", true)
+            .with_extension_mailbox("204", "vm-204");
+        assert_eq!(
+            directory.extension_mailbox(&ExtensionId::from("204")),
+            Some(MailboxId::from("vm-204"))
+        );
+        assert_eq!(directory.extension_mailbox(&ExtensionId::from("205")), None);
+        assert_eq!(directory.extension_mailbox(&ExtensionId::from("999")), None);
     }
 
     #[test]

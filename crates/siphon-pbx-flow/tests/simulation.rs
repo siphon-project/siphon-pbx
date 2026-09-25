@@ -25,7 +25,7 @@ use siphon_pbx_flow::model::{
     Announcement, Block, CallerId, DialOut, Edge, ExtensionStatus, Flow, FlowDirection, Inbound,
     IvrMenu, IvrOption, MatchCase, MatchVariable, Matcher, Node, Override, Position, QueueBlock,
     Reject, RejectCause, RingExtension, RingGroup, RingStrategy, SetVariable, TimeSchedule,
-    ValueSource, Voicemail, port, variable,
+    ValueSource, Voicemail, VoicemailTarget, port, variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -101,6 +101,18 @@ fn directory() -> StaticDirectory {
             },
         )
         .with_mailbox("bare", MailboxSettings::default())
+        // 204 and 203 have a mailbox of their own, as every extension does until an administrator
+        // takes it away; 201 and 202 are the two it was taken from.
+        .with_mailbox(
+            "vm-204",
+            MailboxSettings {
+                greeting: None,
+                max_secs: Some(60),
+            },
+        )
+        .with_mailbox("vm-203", MailboxSettings::default())
+        .with_extension_mailbox("204", "vm-204")
+        .with_extension_mailbox("203", "vm-203")
         .with_schedule("office", office_hours())
         .with_toggle("night", false)
         .with_toggle("storm", true)
@@ -343,7 +355,7 @@ fn group_block(members: &[&str], strategy: RingStrategy, timeout_secs: u16) -> B
 
 fn voicemail_block(mailbox: &str) -> Block {
     Block::Voicemail(Voicemail {
-        mailbox: MailboxId::from(mailbox),
+        mailbox: VoicemailTarget::Mailbox(MailboxId::from(mailbox)),
     })
 }
 
@@ -1159,6 +1171,315 @@ fn a_mailbox_without_a_greeting_goes_straight_to_the_beep() {
         simulation.commands[1].command,
         Command::PlayTone { .. }
     ));
+}
+
+// ── voicemail: the ringing extension's own mailbox ───────────────────────────────────────────────────
+
+fn own_mailbox_block() -> Block {
+    Block::Voicemail(Voicemail {
+        mailbox: VoicemailTarget::RINGING_EXTENSION,
+    })
+}
+
+/// in -> `ring` -> (no answer, busy, unreachable) the ringing extension's own mailbox.
+fn ring_then_own_mailbox_flow(ring: Block) -> Arc<Flow> {
+    Build::new()
+        .node("desk", ring)
+        .node("vm", own_mailbox_block())
+        .wire("in", port::NEXT, "desk")
+        .wire("desk", port::NO_ANSWER, "vm")
+        .wire("desk", port::BUSY, "vm")
+        .wire("desk", port::UNAVAILABLE, "vm")
+        .finish()
+}
+
+fn node_of(id: &str, block: Block) -> Node {
+    Node {
+        id: NodeId::from(id),
+        position: Position::default(),
+        label: None,
+        block,
+    }
+}
+
+fn edge_of(from: &str, port: &str, to: &str) -> Edge {
+    Edge {
+        from: NodeId::from(from),
+        port: PortId::from(port),
+        to: NodeId::from(to),
+    }
+}
+
+/// The mailbox the call recorded into, and the longest message it was allowed.
+fn recorded_into(simulation: &Simulation) -> (MailboxId, u32) {
+    simulation
+        .commands
+        .iter()
+        .find_map(|timed| match &timed.command {
+            Command::Record { mailbox, max_secs } => Some((mailbox.clone(), *max_secs)),
+            _ => None,
+        })
+        .expect("a recording")
+}
+
+fn failed_with(simulation: &Simulation, node: &str, reason: &str) -> bool {
+    matches!(
+        &simulation.outcome,
+        Outcome::FlowError { node: Some(at), message }
+            if at == &NodeId::from(node) && message.contains(reason)
+    )
+}
+
+#[test]
+fn a_call_that_rang_one_extension_leaves_its_message_in_that_extensions_own_mailbox() {
+    // 204 is not in the scenario's phones, so the ring takes the unreachable port.
+    let simulation = run(
+        ring_then_own_mailbox_flow(ring_block("204", 20)),
+        &scenario(WEDNESDAY_1805),
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::VoicemailLeft {
+            mailbox: MailboxId::from("vm-204"),
+            duration_ms: 60_000,
+        }
+    );
+    // 204's own mailbox settings, not the default: its 60 second limit, and no greeting of its own.
+    assert_eq!(recorded_into(&simulation), (MailboxId::from("vm-204"), 60));
+    assert!(
+        simulation
+            .trace
+            .iter()
+            .any(|entry| matches!(&entry.step, Step::Note { text } if text == "extension 204's own mailbox")),
+        "the trace says whose mailbox it was: {:#?}",
+        simulation.trace
+    );
+}
+
+#[test]
+fn a_busy_extension_still_gets_the_message_in_its_own_mailbox() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1805),
+        &[("204", phone(PhoneState::Busy, None))],
+    );
+    let simulation = run(ring_then_own_mailbox_flow(ring_block("204", 20)), &scenario);
+    assert_eq!(recorded_into(&simulation).0, MailboxId::from("vm-204"));
+}
+
+#[test]
+fn an_extension_that_rang_out_unanswered_gets_the_message_in_its_own_mailbox() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1805),
+        &[("204", phone(PhoneState::Available, None))],
+    );
+    let simulation = run(ring_then_own_mailbox_flow(ring_block("204", 20)), &scenario);
+    assert_eq!(recorded_into(&simulation).0, MailboxId::from("vm-204"));
+    // The ring had its full 20 seconds before the mailbox answered.
+    assert!(
+        simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(&timed.command, Command::Record { .. })
+                && timed.at.duration_since(scenario.start).as_millis() >= 20_000),
+        "{:#?}",
+        simulation.commands
+    );
+}
+
+#[test]
+fn an_answered_call_leaves_no_message_at_all() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1805),
+        &[("204", phone(PhoneState::Available, Some(4_000)))],
+    );
+    let simulation = run(ring_then_own_mailbox_flow(ring_block("204", 20)), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        }
+    );
+    assert!(
+        !simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(&timed.command, Command::Record { .. })),
+        "{:#?}",
+        simulation.commands
+    );
+}
+
+#[test]
+fn a_group_rung_one_at_a_time_leaves_the_message_with_the_last_member_to_ring() {
+    let simulation = run(
+        ring_then_own_mailbox_flow(group_block(
+            &["201", "202", "203"],
+            RingStrategy::Sequential,
+            15,
+        )),
+        &scenario(WEDNESDAY_1805),
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::VoicemailLeft {
+            mailbox: MailboxId::from("vm-203"),
+            duration_ms: 180_000,
+        }
+    );
+}
+
+#[test]
+fn a_group_of_one_leaves_the_message_with_that_one() {
+    let simulation = run(
+        ring_then_own_mailbox_flow(group_block(&["204"], RingStrategy::All, 15)),
+        &scenario(WEDNESDAY_1805),
+    );
+    assert_eq!(recorded_into(&simulation).0, MailboxId::from("vm-204"));
+}
+
+#[test]
+fn a_prompt_between_the_ring_and_the_mailbox_does_not_lose_whose_mailbox_it_is() {
+    let flow = Build::new()
+        .node("desk", ring_block("204", 20))
+        .node("sorry", announcement_block("closed"))
+        .node("vm", own_mailbox_block())
+        .wire("in", port::NEXT, "desk")
+        .wire("desk", port::NO_ANSWER, "sorry")
+        .wire("desk", port::BUSY, "sorry")
+        .wire("desk", port::UNAVAILABLE, "sorry")
+        .wire("sorry", port::NEXT, "vm")
+        .finish();
+    let simulation = run(flow, &scenario(WEDNESDAY_1805));
+    assert_eq!(recorded_into(&simulation).0, MailboxId::from("vm-204"));
+}
+
+#[test]
+fn a_caller_pressing_hash_ends_a_message_left_in_an_extensions_own_mailbox() {
+    let press_hash_at = BEEP_MS + 9_000;
+    let scenario = with_keys(scenario(WEDNESDAY_1805), &[(press_hash_at, '#')]);
+    let simulation = run(ring_then_own_mailbox_flow(ring_block("204", 20)), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::VoicemailLeft {
+            mailbox: MailboxId::from("vm-204"),
+            duration_ms: 9_000,
+        }
+    );
+}
+
+#[test]
+fn an_extension_whose_mailbox_was_taken_away_ends_the_call_as_a_flow_error() {
+    // 201 has no mailbox of its own. The flow is still publishable — the validator warns, because an
+    // administrator can give 201 a mailbox back without republishing — so this is the live ending.
+    let flow = ring_then_own_mailbox_flow(ring_block("201", 20));
+    let validation = validate(&flow, &directory());
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+    assert_eq!(
+        validation.with_code(IssueCode::NoExtensionMailbox).count(),
+        1
+    );
+    let simulation = run(flow, &scenario(WEDNESDAY_1805));
+    assert!(
+        failed_with(&simulation, "vm", "extension 201 has no mailbox of its own"),
+        "{:?}",
+        simulation.outcome
+    );
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    assert!(
+        commands.last()
+            == Some(&&Command::Hangup {
+                cause: HangupCause::FlowError
+            }),
+        "{commands:?}"
+    );
+    // Nothing was recorded, and the caller was never answered just to be hung up on.
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::Record { .. } | Command::Answer)),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn a_call_that_rang_nothing_cannot_leave_a_message_in_the_ringing_extensions_mailbox() {
+    // Hand-built: the validator refuses this flow, which is what stops an author drawing it. The
+    // executor still has to end such a call rather than leave it with nothing driving it.
+    let flow = Arc::new(Flow {
+        name: "Straight to the message".to_owned(),
+        nodes: vec![
+            node_of(
+                "in",
+                Block::Inbound(Inbound {
+                    numbers: vec!["+15550100".to_owned()],
+                }),
+            ),
+            node_of("vm", own_mailbox_block()),
+        ],
+        edges: vec![edge_of("in", port::NEXT, "vm")],
+    });
+    let validation = validate(&flow, &directory());
+    assert_eq!(
+        validation.with_code(IssueCode::NoRingingExtension).count(),
+        1
+    );
+    assert!(!validation.is_publishable());
+    let simulation = run(flow, &scenario(WEDNESDAY_1805));
+    assert!(
+        failed_with(&simulation, "vm", "nothing was ringing"),
+        "{:?}",
+        simulation.outcome
+    );
+}
+
+#[test]
+fn a_queue_between_the_ring_and_the_mailbox_leaves_no_extension_ringing() {
+    // Also hand-built, and refused for the same reason: a queue rings its own agents, so the phone
+    // that rang before it is not the one the call was for any more.
+    let flow = Arc::new(Flow {
+        name: "Queue then a message".to_owned(),
+        nodes: vec![
+            node_of(
+                "in",
+                Block::Inbound(Inbound {
+                    numbers: vec!["+15550100".to_owned()],
+                }),
+            ),
+            node_of("desk", ring_block("204", 20)),
+            node_of(
+                "line",
+                Block::Queue(QueueBlock {
+                    queue: QueueId::from("strict_q"),
+                    breakout_key: None,
+                }),
+            ),
+            node_of("vm", own_mailbox_block()),
+        ],
+        edges: vec![
+            edge_of("in", port::NEXT, "desk"),
+            edge_of("desk", port::NO_ANSWER, "line"),
+            edge_of("desk", port::BUSY, "line"),
+            edge_of("desk", port::UNAVAILABLE, "line"),
+            edge_of("line", port::FAILOVER, "vm"),
+        ],
+    });
+    assert_eq!(
+        validate(&flow, &directory())
+            .with_code(IssueCode::NoRingingExtension)
+            .count(),
+        1
+    );
+    // strict_q refuses a caller when no agent is logged in, so the call falls straight through.
+    let simulation = run(flow, &scenario(WEDNESDAY_1805));
+    assert!(
+        failed_with(&simulation, "vm", "nothing was ringing"),
+        "{:?}",
+        simulation.outcome
+    );
 }
 
 // ── hang up, errors, determinism ────────────────────────────────────────────────────────────────────

@@ -53,6 +53,7 @@ fn samples() -> Vec<Value> {
                 "number": { "form": "digits", "strip_prefix": "0", "prepend": "+99" },
                 "caller_id": { "from": "fixed", "number": "+15550100" }, "ring_secs": 30 }),
         json!({ "type": "voicemail", "mailbox": "general" }),
+        json!({ "type": "voicemail", "mailbox": { "of": "ringing_extension" } }),
         json!({ "type": "reject", "cause": "not_allowed" }),
         json!({ "type": "reject", "cause": "busy" }),
         json!({ "type": "reject", "cause": "unknown_number" }),
@@ -301,6 +302,8 @@ fn a_shape_the_model_refuses_the_schema_refuses_too() {
         json!({ "type": "match_variable", "name": "x", "cases": [ { "port": "a", "matcher": { "kind": "equals" } } ] }),
         json!({ "type": "extension_status", "extensions": "201", "threshold_percent": 50 }),
         json!({ "type": "voicemail" }),
+        json!({ "type": "voicemail", "mailbox": { "of": "the_caller" } }),
+        json!({ "type": "voicemail", "mailbox": { "of": "ringing_extension", "mailbox": "general" } }),
     ] {
         assert!(
             serde_json::from_value::<Block>(refused.clone()).is_err(),

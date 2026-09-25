@@ -203,6 +203,9 @@ pub async fn accept(
                 &[&tenant.as_str(), &number.as_str(), name],
             )
             .await?;
+        // Each with the mailbox of its own, as an extension created afterwards gets: an organisation
+        // that has just been set up takes messages without anybody configuring it to.
+        crate::mailboxes::insert_personal(&transaction, tenant, number, name).await?;
     }
     transaction
         .execute(

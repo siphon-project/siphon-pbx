@@ -342,7 +342,24 @@
       "additionalProperties": false,
       "properties": {
         "type": { "const": "voicemail" },
-        "mailbox": { "$ref": "#/$defs/Id", "description": "The id of a mailbox." }
+        "mailbox": {
+          "description": "Which mailbox the message goes in: the id of a mailbox, or the mailbox of a party of the call.",
+          "oneOf": [
+            { "$ref": "#/$defs/Id", "description": "The id of a mailbox." },
+            {
+              "type": "object",
+              "description": "The mailbox belonging to a party of the call, resolved while it runs.",
+              "required": ["of"],
+              "additionalProperties": false,
+              "properties": {
+                "of": {
+                  "enum": ["ringing_extension"],
+                  "description": "ringing_extension is the one phone that was ringing when the call gave up, which in a group rung one at a time is its last member. The flow is refused unless every path to the block rings one."
+                }
+              }
+            }
+          ]
+        }
       }
     },
     "Reject": {

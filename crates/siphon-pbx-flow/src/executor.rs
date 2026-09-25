@@ -19,7 +19,8 @@ use serde::Serialize;
 use crate::directory::Directory;
 use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, TrunkId};
 use crate::model::{
-    Block, CallerId, Flow, IvrMenu, RejectCause, RingStrategy, ValueSource, port, variable,
+    Block, CallerId, Flow, IvrMenu, MailboxOwner, OwnMailbox, RejectCause, RingStrategy, Ringing,
+    ValueSource, VoicemailTarget, port, variable,
 };
 use crate::numbers;
 use crate::queue::FailoverReason;
@@ -290,6 +291,10 @@ enum VoicemailStage {
 pub struct CallExecutor {
     flow: Arc<Flow>,
     variables: BTreeMap<String, String>,
+    /// The extension the call rings, or last rang: what a voicemail block sent to its owner's
+    /// mailbox records into. Set from [`Block::ringing`] as each block is entered, so the executor
+    /// and the validator read one definition of it.
+    ringing: Option<ExtensionId>,
     answered: bool,
     phase: Phase,
     next_timer: u64,
@@ -321,6 +326,7 @@ impl CallExecutor {
         let mut executor = Self {
             flow,
             variables,
+            ringing: None,
             answered: false,
             phase: Phase::Finished,
             next_timer: 0,
@@ -449,6 +455,11 @@ impl CallExecutor {
                     block: node.block.kind().as_str(),
                 },
             );
+            match node.block.ringing() {
+                Ringing::One(extension) => self.ringing = Some(extension.clone()),
+                Ringing::Several => self.ringing = None,
+                Ringing::Unchanged => {}
+            }
             let next = match &node.block {
                 Block::Inbound(_) => {
                     let reason = format!(
@@ -667,8 +678,46 @@ impl CallExecutor {
                     return;
                 }
                 Block::Voicemail(block) => {
+                    let mailbox = match &block.mailbox {
+                        VoicemailTarget::Mailbox(mailbox) => mailbox.clone(),
+                        VoicemailTarget::Own(OwnMailbox {
+                            of: MailboxOwner::RingingExtension,
+                        }) => {
+                            // Both endings are a flow error rather than a quiet hang-up: the caller
+                            // was told a message was coming, and an administrator who took a
+                            // mailbox away or drew a path where nothing rings has to see it.
+                            let Some(extension) = self.ringing.clone() else {
+                                self.fail(
+                                    Some(node.id.clone()),
+                                    "nothing was ringing, so there is no extension whose own \
+                                     mailbox to record into"
+                                        .to_owned(),
+                                    now,
+                                    out,
+                                );
+                                return;
+                            };
+                            let Some(mailbox) = directory.extension_mailbox(&extension) else {
+                                self.fail(
+                                    Some(node.id.clone()),
+                                    format!("extension {extension} has no mailbox of its own"),
+                                    now,
+                                    out,
+                                );
+                                return;
+                            };
+                            self.record(
+                                now,
+                                Some(&node.id),
+                                Step::Note {
+                                    text: format!("extension {extension}'s own mailbox"),
+                                },
+                            );
+                            mailbox
+                        }
+                    };
                     self.ensure_answered(out);
-                    let stage = match directory.mailbox_greeting(&block.mailbox) {
+                    let stage = match directory.mailbox_greeting(&mailbox) {
                         Some(greeting) => {
                             out.push(Command::Play { prompt: greeting });
                             VoicemailStage::Greeting
@@ -680,7 +729,7 @@ impl CallExecutor {
                     };
                     self.phase = Phase::Voicemail(VoicemailState {
                         node: node.id.clone(),
-                        mailbox: block.mailbox.clone(),
+                        mailbox,
                         stage,
                     });
                     return;

@@ -27,6 +27,7 @@ import type {
   MakeLiveOutcome,
   Me,
   NewApiToken,
+  NewExtension,
   NumberPlan,
   OperatorMe,
   OutboundFlowState,
@@ -264,9 +265,11 @@ export const api = {
 
   extensions: {
     list: () => get<Extension[]>("/extensions"),
-    create: (extension: Extension) => post<Extension>("/extensions", extension),
+    create: (extension: NewExtension) => post<Extension>("/extensions", extension),
     rename: (number: string, name: string) => put<Extension>(`/extensions/${segment(number)}`, { name }),
     remove: (number: string) => remove(`/extensions/${segment(number)}`),
+    /** Give the extension the mailbox of its own back; taking it away is deleting the mailbox. */
+    createMailbox: (number: string) => post<Mailbox>(`/extensions/${segment(number)}/mailbox`, {}),
     /** Which extensions' phones are registered right now; one not listed is offline. */
     registrations: () => get<ExtensionRegistration[]>("/extensions/registrations"),
   },

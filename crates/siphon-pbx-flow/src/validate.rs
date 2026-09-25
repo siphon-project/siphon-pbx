@@ -9,8 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::directory::Directory;
-use crate::ids::{NodeId, PortId};
-use crate::model::{Block, BlockKind, Flow, IvrMenu, MatchVariable, Node, ValueSource, variable};
+use crate::ids::{ExtensionId, NodeId, PortId};
+use crate::model::{
+    Block, BlockKind, Flow, IvrMenu, MatchVariable, Node, Ringing, ValueSource, VoicemailTarget,
+    variable,
+};
 
 /// The longest a ring or menu timeout may be configured to, in seconds.
 pub const MAX_RING_SECS: u16 = 600;
@@ -63,6 +66,8 @@ pub enum IssueCode {
     NoDiallingPlan,
     NoTrunks,
     UnknownTrunk,
+    NoRingingExtension,
+    NoExtensionMailbox,
 }
 
 /// One problem found in a flow.
@@ -134,11 +139,13 @@ pub fn validate(flow: &Flow, directory: &dyn Directory) -> Validation {
     let nodes = check_nodes(flow, &mut validation);
     check_edges(flow, &nodes, &mut validation);
     check_entry(flow, &mut validation);
-    check_reachability(flow, &nodes, &mut validation);
+    let reached = reachable(flow, &nodes);
+    check_reachability(flow, &reached, &mut validation);
     check_instant_cycles(flow, &nodes, &mut validation);
     for node in &flow.nodes {
         check_block(&node.id, &node.block, directory, &mut validation);
     }
+    check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
     validation
 }
 
@@ -265,7 +272,11 @@ fn check_entry(flow: &Flow, validation: &mut Validation) {
     }
 }
 
-fn check_reachability(flow: &Flow, nodes: &BTreeMap<&NodeId, &Block>, validation: &mut Validation) {
+/// The nodes a call can reach from an entry block.
+fn reachable<'flow>(
+    flow: &'flow Flow,
+    nodes: &BTreeMap<&NodeId, &Block>,
+) -> BTreeSet<&'flow NodeId> {
     let mut reached: BTreeSet<&NodeId> = BTreeSet::new();
     let mut pending: Vec<&NodeId> = flow.entries().map(|node| &node.id).collect();
     while let Some(node) = pending.pop() {
@@ -279,6 +290,10 @@ fn check_reachability(flow: &Flow, nodes: &BTreeMap<&NodeId, &Block>, validation
                 .map(|edge| &edge.to),
         );
     }
+    reached
+}
+
+fn check_reachability(flow: &Flow, reached: &BTreeSet<&NodeId>, validation: &mut Validation) {
     for node in &flow.nodes {
         if node.block.kind() != BlockKind::Inbound && !reached.contains(&node.id) {
             validation.warning(
@@ -286,6 +301,138 @@ fn check_reachability(flow: &Flow, nodes: &BTreeMap<&NodeId, &Block>, validation
                 Some(&node.id),
                 "no call can reach this block".to_owned(),
             );
+        }
+    }
+}
+
+/// Which extension a call arriving at each node was ringing, for every reachable node: the ones it
+/// could be (a flow can reach the same block from two different rings), or `None` when a call can get
+/// there with no single phone having rung.
+///
+/// A forward walk to a fixed point, so a block after a ring keeps the answer across an announcement
+/// or a menu on the way, and a loop settles instead of spinning: every node starts at "nothing rang
+/// yet" and only ever gains possibilities, and `None` spreads from the entry along every path that
+/// rings nothing.
+fn ringing_extensions<'flow>(
+    flow: &'flow Flow,
+    nodes: &BTreeMap<&NodeId, &'flow Block>,
+    reached: &BTreeSet<&NodeId>,
+) -> BTreeMap<&'flow NodeId, Option<BTreeSet<&'flow ExtensionId>>> {
+    let entries: BTreeSet<&NodeId> = flow.entries().map(|node| &node.id).collect();
+    let mut known: BTreeMap<&NodeId, Option<BTreeSet<&ExtensionId>>> = flow
+        .nodes
+        .iter()
+        .map(|node| {
+            let start = if entries.contains(&node.id) {
+                // A call that has just arrived has rung nothing.
+                None
+            } else {
+                Some(BTreeSet::new())
+            };
+            (&node.id, start)
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for node in &flow.nodes {
+            if entries.contains(&node.id) || !reached.contains(&node.id) {
+                continue;
+            }
+            let mut arriving: Option<BTreeSet<&ExtensionId>> = Some(BTreeSet::new());
+            let mut any = false;
+            for edge in &flow.edges {
+                if edge.to != node.id || !reached.contains(&edge.from) {
+                    continue;
+                }
+                let Some(source) = nodes.get(&edge.from) else {
+                    continue;
+                };
+                any = true;
+                let carried = match source.ringing() {
+                    Ringing::One(extension) => Some(BTreeSet::from([extension])),
+                    Ringing::Several => None,
+                    Ringing::Unchanged => known.get(&edge.from).cloned().flatten(),
+                };
+                arriving = match (arriving, carried) {
+                    (Some(mut sofar), Some(more)) => {
+                        sofar.extend(more);
+                        Some(sofar)
+                    }
+                    _ => None,
+                };
+            }
+            // A reachable node with no cable into it is an entry the flow has more than one of,
+            // which `check_entry` refuses; nothing rang before it either way.
+            if !any {
+                arriving = None;
+            }
+            if known.get(&node.id) != Some(&arriving) {
+                known.insert(&node.id, arriving);
+                changed = true;
+            }
+        }
+        if !changed {
+            return known;
+        }
+    }
+}
+
+/// A voicemail block sent to its owner's mailbox needs an owner: refuse a flow where a call can reach
+/// one without a single phone having rung, and say so when an extension that could have been ringing
+/// has no mailbox of its own.
+fn check_own_mailboxes(
+    flow: &Flow,
+    nodes: &BTreeMap<&NodeId, &Block>,
+    reached: &BTreeSet<&NodeId>,
+    directory: &dyn Directory,
+    validation: &mut Validation,
+) {
+    let targets: Vec<&Node> = flow
+        .nodes
+        .iter()
+        .filter(|node| {
+            reached.contains(&node.id)
+                && matches!(
+                    &node.block,
+                    Block::Voicemail(block) if block.mailbox == VoicemailTarget::RINGING_EXTENSION
+                )
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let known = ringing_extensions(flow, nodes, reached);
+    for node in targets {
+        // An empty set is no owner either: a reachable node arrives at one only through a block that
+        // rings, and nothing rang means nothing to name.
+        let arriving = known
+            .get(&node.id)
+            .cloned()
+            .flatten()
+            .filter(|extensions| !extensions.is_empty());
+        match arriving {
+            None => validation.error(
+                IssueCode::NoRingingExtension,
+                Some(&node.id),
+                None,
+                "this records into the mailbox of the extension that was ringing, but a call can \
+                 reach it with no one phone having rung: name a mailbox, or ring people one at a time"
+                    .to_owned(),
+            ),
+            Some(extensions) => {
+                for extension in extensions {
+                    if directory.extension_mailbox(extension).is_none() {
+                        validation.warning(
+                            IssueCode::NoExtensionMailbox,
+                            Some(&node.id),
+                            format!(
+                                "extension {extension} has no mailbox of its own, so a call that \
+                                 rang it reaches this block with nowhere to leave a message"
+                            ),
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -503,13 +650,17 @@ fn check_block(
                 );
             }
         }
+        // The mailbox a call resolves for itself is checked against the graph instead, by
+        // `check_own_mailboxes`: there is no mailbox named here to look up.
         Block::Voicemail(block) => {
-            if !directory.has_mailbox(&block.mailbox) {
+            if let Some(mailbox) = block.mailbox.named()
+                && !directory.has_mailbox(mailbox)
+            {
                 validation.error(
                     IssueCode::UnknownMailbox,
                     here,
                     None,
-                    format!("mailbox {} does not exist", block.mailbox),
+                    format!("mailbox {mailbox} does not exist"),
                 );
             }
         }
@@ -789,7 +940,7 @@ mod tests {
                 node(
                     "vm",
                     Block::Voicemail(Voicemail {
-                        mailbox: MailboxId::from("general"),
+                        mailbox: VoicemailTarget::Mailbox(MailboxId::from("general")),
                     }),
                 ),
             ],
@@ -962,7 +1113,7 @@ mod tests {
                 node(
                     "v",
                     Block::Voicemail(Voicemail {
-                        mailbox: MailboxId::from("nope"),
+                        mailbox: VoicemailTarget::Mailbox(MailboxId::from("nope")),
                     }),
                 ),
             ],
@@ -1164,6 +1315,247 @@ mod tests {
         let validation = validate(&flow, &directory());
         assert_eq!(validation.with_code(IssueCode::NoExtensions).count(), 2);
         assert_eq!(validation.with_code(IssueCode::OutOfRange).count(), 2);
+    }
+
+    fn directory_with_own_mailboxes() -> StaticDirectory {
+        directory()
+            .with_extension("201", true)
+            .with_extension("202", true)
+            .with_mailbox("vm-204", MailboxSettings::default())
+            .with_mailbox("vm-201", MailboxSettings::default())
+            .with_extension_mailbox("204", "vm-204")
+            .with_extension_mailbox("201", "vm-201")
+    }
+
+    fn own_mailbox() -> Block {
+        Block::Voicemail(Voicemail {
+            mailbox: VoicemailTarget::RINGING_EXTENSION,
+        })
+    }
+
+    /// inbound -> ring `extension` -> (every failure port) the ringing extension's own mailbox.
+    fn ring_then_own_mailbox(extension: &str) -> Flow {
+        Flow {
+            name: "Desk".to_owned(),
+            nodes: vec![
+                node("in", inbound()),
+                node(
+                    "desk",
+                    Block::RingExtension(RingExtension {
+                        extension: ExtensionId::from(extension),
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("vm", own_mailbox()),
+            ],
+            edges: vec![
+                edge("in", port::NEXT, "desk"),
+                edge("desk", port::NO_ANSWER, "vm"),
+                edge("desk", port::BUSY, "vm"),
+                edge("desk", port::UNAVAILABLE, "vm"),
+            ],
+        }
+    }
+
+    #[test]
+    fn the_ringing_extensions_own_mailbox_is_publishable_after_a_ring() {
+        let validation = validate(
+            &ring_then_own_mailbox("204"),
+            &directory_with_own_mailboxes(),
+        );
+        assert_eq!(validation.issues, vec![]);
+        assert!(validation.is_publishable());
+    }
+
+    #[test]
+    fn the_ringing_extensions_own_mailbox_survives_a_prompt_on_the_way() {
+        let mut flow = ring_then_own_mailbox("204");
+        flow.nodes.push(node(
+            "sorry",
+            Block::Announcement(Announcement {
+                prompt: PromptId::from("closed"),
+            }),
+        ));
+        for edge in &mut flow.edges {
+            if edge.to.as_str() == "vm" {
+                edge.to = NodeId::from("sorry");
+            }
+        }
+        flow.edges.push(edge("sorry", port::NEXT, "vm"));
+        assert_eq!(
+            validate(&flow, &directory_with_own_mailboxes()).issues,
+            vec![]
+        );
+    }
+
+    #[test]
+    fn the_ringing_extensions_own_mailbox_is_refused_where_nothing_rang() {
+        let flow = Flow {
+            name: "Straight to the message".to_owned(),
+            nodes: vec![node("in", inbound()), node("vm", own_mailbox())],
+            edges: vec![edge("in", port::NEXT, "vm")],
+        };
+        let validation = validate(&flow, &directory_with_own_mailboxes());
+        let issue = validation
+            .with_code(IssueCode::NoRingingExtension)
+            .next()
+            .expect("a no-ringing-extension issue");
+        assert_eq!(issue.node, Some(NodeId::from("vm")));
+        assert!(!validation.is_publishable());
+    }
+
+    #[test]
+    fn the_ringing_extensions_own_mailbox_is_refused_when_one_path_there_rings_nothing() {
+        let mut flow = good_flow();
+        for node in &mut flow.nodes {
+            if node.id.as_str() == "vm" {
+                node.block = own_mailbox();
+            }
+        }
+        // The ring reaches it, but so does the closed announcement, and that path rang nobody.
+        let validation = validate(&flow, &directory_with_own_mailboxes());
+        assert!(codes(&validation).contains(&IssueCode::NoRingingExtension));
+        flow.edges
+            .retain(|edge| !(edge.from.as_str() == "closed" && edge.to.as_str() == "vm"));
+        flow.nodes.push(node("bye", Block::HangUp));
+        flow.edges.push(edge("closed", port::NEXT, "bye"));
+        assert_eq!(
+            validate(&flow, &directory_with_own_mailboxes()).issues,
+            vec![]
+        );
+    }
+
+    #[test]
+    fn the_ringing_extensions_own_mailbox_is_refused_after_a_group_rung_all_at_once() {
+        let mut flow = ring_then_own_mailbox("204");
+        for node in &mut flow.nodes {
+            if node.id.as_str() == "desk" {
+                node.block = Block::RingGroup(RingGroup {
+                    extensions: vec![ExtensionId::from("201"), ExtensionId::from("204")],
+                    strategy: RingStrategy::All,
+                    timeout_secs: 20,
+                });
+            }
+        }
+        assert!(
+            codes(&validate(&flow, &directory_with_own_mailboxes()))
+                .contains(&IssueCode::NoRingingExtension)
+        );
+    }
+
+    #[test]
+    fn a_group_rung_one_at_a_time_leaves_its_last_member_ringing() {
+        let mut flow = ring_then_own_mailbox("204");
+        for node in &mut flow.nodes {
+            if node.id.as_str() == "desk" {
+                node.block = Block::RingGroup(RingGroup {
+                    extensions: vec![ExtensionId::from("201"), ExtensionId::from("204")],
+                    strategy: RingStrategy::Sequential,
+                    timeout_secs: 20,
+                });
+            }
+        }
+        assert_eq!(
+            validate(&flow, &directory_with_own_mailboxes()).issues,
+            vec![]
+        );
+    }
+
+    #[test]
+    fn the_ringing_extensions_own_mailbox_is_refused_after_a_queue() {
+        let flow = Flow {
+            name: "Queue".to_owned(),
+            nodes: vec![
+                node("in", inbound()),
+                node(
+                    "desk",
+                    Block::RingExtension(RingExtension {
+                        extension: ExtensionId::from("204"),
+                        timeout_secs: 20,
+                    }),
+                ),
+                node(
+                    "line",
+                    Block::Queue(crate::model::QueueBlock {
+                        queue: crate::ids::QueueId::from("sales"),
+                        breakout_key: None,
+                    }),
+                ),
+                node("vm", own_mailbox()),
+            ],
+            edges: vec![
+                edge("in", port::NEXT, "desk"),
+                edge("desk", port::NO_ANSWER, "line"),
+                edge("desk", port::BUSY, "line"),
+                edge("desk", port::UNAVAILABLE, "line"),
+                edge("line", port::FAILOVER, "vm"),
+            ],
+        };
+        let directory = directory_with_own_mailboxes().with_queue(
+            "sales",
+            crate::queue::QueueSettings {
+                name: "Sales".to_owned(),
+                strategy: crate::queue::QueueStrategy::Linear,
+                max_wait_secs: 60,
+                join_when_empty: true,
+                leave_when_empty: false,
+                hold_music: None,
+                announcements: None,
+                agent_ring_secs: 10,
+                agent_retry_secs: 5,
+                wrap_up_secs: 10,
+                members: vec![],
+            },
+        );
+        assert!(codes(&validate(&flow, &directory)).contains(&IssueCode::NoRingingExtension));
+    }
+
+    #[test]
+    fn an_extension_whose_mailbox_was_taken_away_is_a_warning_not_a_refusal() {
+        let validation = validate(
+            &ring_then_own_mailbox("202"),
+            &directory_with_own_mailboxes(),
+        );
+        let issue = validation
+            .with_code(IssueCode::NoExtensionMailbox)
+            .next()
+            .expect("a no-extension-mailbox issue");
+        assert_eq!(issue.node, Some(NodeId::from("vm")));
+        assert_eq!(issue.severity, Severity::Warning);
+        assert!(validation.is_publishable());
+    }
+
+    #[test]
+    fn a_loop_back_to_a_block_after_a_ring_settles_instead_of_spinning() {
+        // in -> desk -> (no answer) menu -> (option) menu again, (no input) the ringing extension's.
+        let flow = Flow {
+            name: "Loop".to_owned(),
+            nodes: vec![
+                node("in", inbound()),
+                node(
+                    "desk",
+                    Block::RingExtension(RingExtension {
+                        extension: ExtensionId::from("204"),
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("menu", menu(&[("again", "1")])),
+                node("vm", own_mailbox()),
+            ],
+            edges: vec![
+                edge("in", port::NEXT, "desk"),
+                edge("desk", port::NO_ANSWER, "menu"),
+                edge("desk", port::BUSY, "menu"),
+                edge("desk", port::UNAVAILABLE, "menu"),
+                edge("menu", "again", "menu"),
+                edge("menu", port::NO_INPUT, "vm"),
+                edge("menu", port::INVALID, "vm"),
+            ],
+        };
+        assert_eq!(
+            validate(&flow, &directory_with_own_mailboxes()).issues,
+            vec![]
+        );
     }
 
     #[test]

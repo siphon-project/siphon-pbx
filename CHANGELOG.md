@@ -8,6 +8,21 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Every extension has a mailbox of its own**, and a flow can send a caller to "the mailbox of the
+  extension this call was ringing" instead of one mailbox chosen when the flow was drawn. A ring group
+  of four people could only fall back to one shared box before, which is not what a mailbox is for. The
+  extension a mailbox belongs to is recorded on the mailbox, so there is a single answer to whether an
+  extension has one and every mailbox feature (greeting, length limit, the inbox, naming it in a flow)
+  works on a personal one with no second code path: taking one away is deleting it, and an extension
+  that wants none is created with `"voicemail": false`. The extensions an organisation already has are
+  given one by the migration. A call dialled straight to an extension now falls through to that
+  extension's own mailbox instead of hanging up.
+
+  Which extension was ringing is one definition shared by the executor and the validator, so a flow is
+  refused rather than guessed at: the mailbox is the one phone that was ringing when the call gave up,
+  which in a group rung one at a time is its last member, and a path where nothing rang, a group rung
+  all at once, or a queue that rang its agents leaves no single extension to name.
+
 - **A host-network deployment shape**, `deploy/docker-compose.host.yml` (with
   `deploy/docker-compose.tls-host.yml` for the proxy), where every service binds the
   machine's own namespace instead of publishing ports into it. A published port costs a `docker-proxy`

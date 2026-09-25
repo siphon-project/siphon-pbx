@@ -615,6 +615,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.has_mailbox(mailbox)
     }
 
+    fn extension_mailbox(&self, extension: &ExtensionId) -> Option<MailboxId> {
+        self.inner.extension_mailbox(extension)
+    }
+
     fn mailbox_greeting(&self, mailbox: &MailboxId) -> Option<PromptId> {
         self.inner.mailbox_greeting(mailbox)
     }

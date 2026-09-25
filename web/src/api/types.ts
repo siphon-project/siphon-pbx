@@ -212,6 +212,15 @@ export interface SystemInfo {
 export interface Extension {
   number: string;
   name: string;
+  /** The mailbox of its own, or null when an administrator took it away. */
+  mailbox: string | null;
+}
+
+/** An extension as created. It gets a mailbox of its own unless `voicemail` says otherwise. */
+export interface NewExtension {
+  number: string;
+  name: string;
+  voicemail?: boolean;
 }
 
 /** An extension's SIP credential, never its password. */
@@ -370,6 +379,8 @@ export interface Mailbox {
   name: string;
   greeting: string | null;
   max_message_secs: number | null;
+  /** The extension this mailbox belongs to, or null for one a team shares. */
+  extension: string | null;
 }
 
 export interface MailboxSettings {

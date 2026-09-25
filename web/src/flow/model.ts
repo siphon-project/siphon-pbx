@@ -54,6 +54,28 @@ export const CALLER_ID_LABELS: Record<CallerId["from"], string> = {
   withheld: "Withheld",
 };
 
+/**
+ * Which mailbox a voicemail block records into: a mailbox chosen here by its id, or the mailbox of
+ * whoever the call was ringing, resolved while the call runs.
+ */
+export type MailboxTarget = string | { of: MailboxOwner };
+
+/** Whose own mailbox a message goes in. */
+export type MailboxOwner = "ringing_extension";
+
+/** The mailbox of whoever was ringing, as the block writes it. */
+export const RINGING_EXTENSION: MailboxTarget = { of: "ringing_extension" };
+
+/** Whether the target is somebody's own mailbox rather than one named here. */
+export function isOwnMailbox(target: MailboxTarget): target is { of: MailboxOwner } {
+  return typeof target !== "string";
+}
+
+/** What the editor calls each owner. */
+export const MAILBOX_OWNER_LABELS: Record<MailboxOwner, string> = {
+  ringing_extension: "The extension that was ringing",
+};
+
 /** Why a call is refused. Each is answered with the final response that says so. */
 export type RejectCause = "busy" | "not_allowed" | "unknown_number";
 
@@ -90,7 +112,7 @@ export type Block =
   | { type: "ring_group"; extensions: string[]; strategy: RingStrategy; timeout_secs: number }
   | { type: "queue"; queue: string; breakout_key: string | null }
   | { type: "dial_out"; trunks: string[]; number: NumberForm; caller_id: CallerId; ring_secs: number }
-  | { type: "voicemail"; mailbox: string }
+  | { type: "voicemail"; mailbox: MailboxTarget }
   | { type: "reject"; cause: RejectCause }
   | { type: "hang_up" };
 

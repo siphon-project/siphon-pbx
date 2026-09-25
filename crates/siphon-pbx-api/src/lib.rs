@@ -299,6 +299,10 @@ pub fn router(state: AppState) -> Router {
                 .delete(routes::extensions::revoke_credential),
         )
         .route(
+            "/extensions/{number}/mailbox",
+            post(routes::extensions::create_mailbox),
+        )
+        .route(
             "/extensions/{number}/provisioning",
             post(routes::provisioning::issue),
         )

@@ -15,7 +15,7 @@ use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture::{self, CaptureScope, Packet};
 use siphon_pbx_core::cose::Algorithm;
 use siphon_pbx_core::error::Error;
-use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate};
+use siphon_pbx_core::extensions::{self, ExtensionUpdate, NewExtension};
 use siphon_pbx_core::flows::{self, PublishOutcome};
 use siphon_pbx_core::hostnames::{self, Hostname, PublicAddress};
 use siphon_pbx_core::invites;
@@ -55,7 +55,7 @@ use siphon_pbx_flow::ids::{
 use siphon_pbx_flow::model::FlowDirection;
 use siphon_pbx_flow::model::{
     Announcement, Block, Edge, Flow, Inbound, Node, Override, Position, Reference, RingExtension,
-    port,
+    Voicemail, VoicemailTarget, port,
 };
 use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
@@ -913,6 +913,332 @@ async fn an_invited_administrator_signs_in_only_for_their_own_organisation() {
     test.finish().await.expect("cleanup");
 }
 
+/// A flow answering `number` by leaving a message in `mailbox`, which it names outright.
+fn named_mailbox_flow(name: &str, number: &str, mailbox: &MailboxId) -> Flow {
+    Flow {
+        name: name.to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("inbound"),
+                position: Position::default(),
+                label: None,
+                block: Block::Inbound(Inbound {
+                    numbers: vec![number.to_owned()],
+                }),
+            },
+            Node {
+                id: NodeId::from("message"),
+                position: Position::default(),
+                label: None,
+                block: Block::Voicemail(Voicemail {
+                    mailbox: VoicemailTarget::Mailbox(mailbox.clone()),
+                }),
+            },
+        ],
+        edges: vec![Edge {
+            from: NodeId::from("inbound"),
+            port: port::NEXT.into(),
+            to: NodeId::from("message"),
+        }],
+    }
+}
+
+#[tokio::test]
+async fn every_extension_has_a_mailbox_of_its_own_that_follows_its_name() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    // The extensions the organisation was set up with have one each, named after them.
+    let created = extensions::list(database, &tenant)
+        .await
+        .expect("extensions");
+    assert!(
+        created.iter().all(|extension| extension.mailbox.is_some()),
+        "{created:?}"
+    );
+    let mailboxes = mailboxes::list(database, &tenant).await.expect("mailboxes");
+    let alex = mailboxes
+        .iter()
+        .find(|mailbox| mailbox.extension.as_ref() == Some(&ExtensionId::from("201")))
+        .expect("201's own mailbox")
+        .clone();
+    assert_eq!(alex.name, "Alex Morgan (201)");
+
+    // The one it belongs to is what a flow ringing it resolves through.
+    let directory = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        directory.extension_mailbox(&ExtensionId::from("201")),
+        Some(alex.id.clone())
+    );
+
+    // Renaming the extension renames its mailbox; renaming the mailbox itself is refused, since the
+    // next rename of the extension would undo it.
+    let renamed = extensions::update(
+        database,
+        by,
+        &tenant,
+        &ExtensionId::from("201"),
+        &ExtensionUpdate {
+            name: "Alex Moreno".to_owned(),
+        },
+    )
+    .await
+    .expect("rename");
+    assert_eq!(renamed.mailbox.as_ref(), Some(&alex.id));
+    let after = mailboxes::list(database, &tenant).await.expect("mailboxes");
+    assert!(
+        after
+            .iter()
+            .any(|mailbox| mailbox.name == "Alex Moreno (201)"),
+        "{after:?}"
+    );
+    let elsewhere = mailboxes::update(
+        database,
+        by,
+        &tenant,
+        &alex.id,
+        &MailboxSettings {
+            name: "Somewhere else".to_owned(),
+            greeting: None,
+            max_message_secs: None,
+        },
+    )
+    .await;
+    assert!(matches!(elsewhere, Err(Error::Invalid(_))), "{elsewhere:?}");
+    let kept = mailboxes::update(
+        database,
+        by,
+        &tenant,
+        &alex.id,
+        &MailboxSettings {
+            name: "Alex Moreno (201)".to_owned(),
+            greeting: None,
+            max_message_secs: Some(45),
+        },
+    )
+    .await
+    .expect("its own settings can still be changed");
+    assert_eq!(kept.max_message_secs, Some(45));
+    assert_eq!(kept.extension, Some(ExtensionId::from("201")));
+
+    // An extension can be created without one, and given one afterwards; twice is a conflict.
+    let lift = extensions::create(
+        database,
+        by,
+        &tenant,
+        &NewExtension {
+            number: ExtensionId::from("4711"),
+            name: "Lift".to_owned(),
+            voicemail: false,
+        },
+    )
+    .await
+    .expect("extension");
+    assert_eq!(lift.mailbox, None);
+    let given = mailboxes::create_for_extension(database, by, &tenant, &ExtensionId::from("4711"))
+        .await
+        .expect("a mailbox after all");
+    assert_eq!(given.name, "Lift (4711)");
+    assert!(matches!(
+        mailboxes::create_for_extension(database, by, &tenant, &ExtensionId::from("4711")).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        mailboxes::create_for_extension(database, by, &tenant, &ExtensionId::from("4712")).await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Taking a mailbox away is deleting it: one answer to whether an extension has one.
+    mailboxes::delete(database, by, &tenant, &given.id)
+        .await
+        .expect("the mailbox goes");
+    let listed = extensions::list(database, &tenant)
+        .await
+        .expect("extensions");
+    let lift = listed
+        .iter()
+        .find(|extension| extension.number == ExtensionId::from("4711"))
+        .expect("the lift");
+    assert_eq!(lift.mailbox, None);
+
+    // Two extensions may share a name; their mailboxes are told apart by the number.
+    extensions::create(
+        database,
+        by,
+        &tenant,
+        &NewExtension {
+            number: ExtensionId::from("4712"),
+            name: "Alex Moreno".to_owned(),
+            voicemail: true,
+        },
+    )
+    .await
+    .expect("a namesake");
+    let names: Vec<String> = mailboxes::list(database, &tenant)
+        .await
+        .expect("mailboxes")
+        .into_iter()
+        .map(|mailbox| mailbox.name)
+        .collect();
+    assert!(names.contains(&"Alex Moreno (201)".to_owned()), "{names:?}");
+    assert!(
+        names.contains(&"Alex Moreno (4712)".to_owned()),
+        "{names:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_extensions_mailbox_goes_with_it_unless_a_flow_records_into_it() {
+    use siphon_pbx_core::voicemail;
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let mailbox = extensions::list(database, &tenant)
+        .await
+        .expect("extensions")
+        .into_iter()
+        .find(|extension| extension.number == ExtensionId::from("204"))
+        .expect("204")
+        .mailbox
+        .expect("204's own mailbox");
+    voicemail::save(
+        database,
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &mailbox,
+            key: "a-message",
+            sip_call_id: "message@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(1_000),
+    )
+    .await
+    .expect("a message");
+    assert_eq!(
+        voicemail::list(database, &tenant, &mailbox)
+            .await
+            .expect("inbox")
+            .len(),
+        1
+    );
+
+    // A flow recording into it holds the extension back: deleting the extension would take the
+    // mailbox that flow names.
+    let flow = flows::create(database, by, &tenant, "Desk line", FlowDirection::Inbound)
+        .await
+        .expect("flow");
+    flows::save_draft(
+        database,
+        &tenant,
+        &flow.summary.id,
+        1,
+        &named_mailbox_flow("Desk line", "+15550100", &mailbox),
+    )
+    .await
+    .expect("save");
+    match extensions::delete(database, by, &tenant, &ExtensionId::from("204")).await {
+        Err(Error::Conflict(message)) => {
+            assert!(message.contains("Desk line"), "{message}");
+        }
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    flows::delete(database, by, &tenant, &flow.summary.id)
+        .await
+        .expect("the flow goes");
+
+    extensions::delete(database, by, &tenant, &ExtensionId::from("204"))
+        .await
+        .expect("the extension goes");
+    assert!(
+        mailboxes::list(database, &tenant)
+            .await
+            .expect("mailboxes")
+            .iter()
+            .all(|listed| listed.id != mailbox),
+        "the mailbox goes with the extension"
+    );
+    assert!(matches!(
+        voicemail::list(database, &tenant, &mailbox).await,
+        Err(Error::NotFound(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
+    // Schema 22 is the last whose release knew nothing of a mailbox belonging to an extension.
+    let test = TestDatabase::migrated_to(22).await.expect("test database");
+    let mut connection = test.database.get().await.expect("connection");
+    let tenant = TenantId::new(
+        connection
+            .query_one(
+                "INSERT INTO tenants (name, time_zone) VALUES ('Example Office', 'UTC')
+                 RETURNING id::text",
+                &[],
+            )
+            .await
+            .expect("organisation")
+            .get::<_, String>(0),
+    );
+    for (number, name) in [("201", "Alex Morgan"), ("202", "Sam Carter")] {
+        connection
+            .execute(
+                "INSERT INTO extensions (tenant_id, number, name) VALUES ($1::text::uuid, $2, $3)",
+                &[&tenant.as_str(), &number, &name],
+            )
+            .await
+            .expect("extension as an older release stored it");
+    }
+    // A mailbox that release's administrator made by hand, named as a personal one would be.
+    connection
+        .execute(
+            "INSERT INTO mailboxes (tenant_id, name) VALUES ($1::text::uuid, 'Alex Morgan (201)')",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("a shared mailbox");
+
+    let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    assert_eq!(report.applied, vec![23]);
+    drop(connection);
+
+    let listed = extensions::list(&test.database, &tenant)
+        .await
+        .expect("extensions");
+    assert!(
+        listed.iter().all(|extension| extension.mailbox.is_some()),
+        "{listed:?}"
+    );
+    let mailboxes = mailboxes::list(&test.database, &tenant)
+        .await
+        .expect("mailboxes");
+    // Three: the two the migration made and the one that was there, which keeps its name and
+    // belongs to nobody.
+    assert_eq!(mailboxes.len(), 3);
+    assert_eq!(
+        mailboxes
+            .iter()
+            .filter(|mailbox| mailbox.name == "Alex Morgan (201)")
+            .count(),
+        2
+    );
+    assert_eq!(
+        mailboxes
+            .iter()
+            .filter(|mailbox| mailbox.extension.is_none())
+            .count(),
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn extensions_are_unique_and_kept_while_a_flow_rings_them() {
     let (test, tenant, _) = set_up().await;
@@ -923,9 +1249,10 @@ async fn extensions_are_unique_and_kept_while_a_flow_rings_them() {
         database,
         by,
         &tenant,
-        &Extension {
+        &NewExtension {
             number: ExtensionId::from("201"),
             name: "Again".to_owned(),
+            voicemail: true,
         },
     )
     .await;
@@ -1239,10 +1566,13 @@ async fn a_prompts_audio_is_replaced_keeping_its_id_its_name_and_every_use() {
         .expect("flow")
         .draft;
     assert_eq!(validate(&draft, &seen).issues, vec![]);
-    assert_eq!(
-        mailboxes::list(database, &tenant).await.expect("mailboxes")[0].greeting,
-        Some(prompt.id.clone())
-    );
+    let general = mailboxes::list(database, &tenant)
+        .await
+        .expect("mailboxes")
+        .into_iter()
+        .find(|mailbox| mailbox.name == "General")
+        .expect("the mailbox that plays it");
+    assert_eq!(general.greeting, Some(prompt.id.clone()));
 
     // Audio that does not convert, or comes to too much once converted, changes nothing.
     assert!(matches!(
@@ -3748,9 +4078,10 @@ async fn a_phones_credential_is_kept_only_as_digests_that_siphon_sip_reads_by_us
         database,
         by_operator,
         &other,
-        &Extension {
+        &NewExtension {
             number: number.clone(),
             name: "Front desk".to_owned(),
+            voicemail: true,
         },
     )
     .await
@@ -4294,9 +4625,10 @@ async fn what_an_organisation_changes_in_its_own_setup_is_in_its_audit_log() {
         database,
         by,
         &tenant,
-        &Extension {
+        &NewExtension {
             number: number.clone(),
             name: "Front desk".to_owned(),
+            voicemail: true,
         },
     )
     .await
@@ -4437,9 +4769,10 @@ async fn what_an_organisation_changes_in_its_own_setup_is_in_its_audit_log() {
             database,
             by,
             &tenant,
-            &Extension {
+            &NewExtension {
                 number: number.clone(),
                 name: "Again".to_owned(),
+                voicemail: true,
             },
         )
         .await,

@@ -18,9 +18,11 @@ use siphon_pbx_core::{
     FlowId, TenantId, TrunkId, directory, extensions, flows, organisation, registrations, tenants,
     trunks,
 };
-use siphon_pbx_flow::directory::StaticDirectory;
+use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId};
-use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, Position, RingExtension, port};
+use siphon_pbx_flow::model::{
+    Block, Edge, Flow, Inbound, Node, Position, RingExtension, Voicemail, VoicemailTarget, port,
+};
 
 /// How long a directly-dialled extension rings before the call gives up.
 const AUTO_RING_SECS: u16 = 30;
@@ -155,11 +157,12 @@ impl FlowResolver for DatabaseResolver {
                 && extensions::exists(&self.database, tenant, number).await?
             {
                 let directory = directory::load(&self.database, tenant, now).await?;
+                let flow = auto_ring_flow(number, &directory);
                 return Ok(Resolution::Live {
                     tenant: tenant.clone(),
                     flow_id: None,
                     version: 0,
-                    flow: Arc::new(auto_ring_flow(number)),
+                    flow: Arc::new(flow),
                     directory: Arc::new(directory),
                     from_registered_phone,
                 });
@@ -171,11 +174,12 @@ impl FlowResolver for DatabaseResolver {
                 && extensions::exists(&self.database, &tenant, number).await?
             {
                 let directory = directory::load(&self.database, &tenant, now).await?;
+                let flow = auto_ring_flow(number, &directory);
                 return Ok(Resolution::Live {
                     tenant,
                     flow_id: None,
                     version: 0,
-                    flow: Arc::new(auto_ring_flow(number)),
+                    flow: Arc::new(flow),
                     directory: Arc::new(directory),
                     from_registered_phone,
                 });
@@ -247,9 +251,16 @@ impl FlowResolver for DatabaseResolver {
     }
 }
 
-/// The flow an internal call to `number` runs: ring the extension, and hang up if it is not answered.
-/// An answered ring ends the flow on its own.
-pub fn auto_ring_flow(number: &str) -> Flow {
+/// The flow an internal call to `number` runs: ring the extension, and take a message when it does
+/// not answer. An answered ring ends the flow on its own.
+///
+/// The mailbox is the extension's own, and the block is only drawn when it has one: an extension whose
+/// mailbox an administrator took away hangs up instead, rather than ending the call as a flow error
+/// over a mailbox nobody asked for.
+pub fn auto_ring_flow(number: &str, directory: &dyn Directory) -> Flow {
+    let mailbox = directory
+        .extension_mailbox(&ExtensionId::from(number))
+        .is_some();
     let node = |id: &str, block: Block| Node {
         id: NodeId::from(id),
         position: Position::default(),
@@ -261,29 +272,39 @@ pub fn auto_ring_flow(number: &str) -> Flow {
         port: PortId::from(name),
         to: NodeId::from(to),
     };
+    let unanswered = if mailbox { "voicemail" } else { "done" };
+    let mut nodes = vec![
+        node(
+            "inbound",
+            Block::Inbound(Inbound {
+                numbers: vec![number.to_owned()],
+            }),
+        ),
+        node(
+            "ring",
+            Block::RingExtension(RingExtension {
+                extension: ExtensionId::from(number.to_owned()),
+                timeout_secs: AUTO_RING_SECS,
+            }),
+        ),
+        node("done", Block::HangUp),
+    ];
+    if mailbox {
+        nodes.push(node(
+            "voicemail",
+            Block::Voicemail(Voicemail {
+                mailbox: VoicemailTarget::RINGING_EXTENSION,
+            }),
+        ));
+    }
     Flow {
         name: format!("Extension {number}"),
-        nodes: vec![
-            node(
-                "inbound",
-                Block::Inbound(Inbound {
-                    numbers: vec![number.to_owned()],
-                }),
-            ),
-            node(
-                "ring",
-                Block::RingExtension(RingExtension {
-                    extension: ExtensionId::from(number.to_owned()),
-                    timeout_secs: AUTO_RING_SECS,
-                }),
-            ),
-            node("done", Block::HangUp),
-        ],
+        nodes,
         edges: vec![
             edge("inbound", port::NEXT, "ring"),
-            edge("ring", port::NO_ANSWER, "done"),
-            edge("ring", port::BUSY, "done"),
-            edge("ring", port::UNAVAILABLE, "done"),
+            edge("ring", port::NO_ANSWER, unanswered),
+            edge("ring", port::BUSY, unanswered),
+            edge("ring", port::UNAVAILABLE, unanswered),
         ],
     }
 }
@@ -292,9 +313,23 @@ pub fn auto_ring_flow(number: &str) -> Flow {
 mod tests {
     use super::*;
 
+    fn directory_with(mailbox: bool) -> StaticDirectory {
+        let directory = StaticDirectory::new().with_extension("202", true);
+        if mailbox {
+            directory
+                .with_mailbox(
+                    "vm-202",
+                    siphon_pbx_flow::directory::MailboxSettings::default(),
+                )
+                .with_extension_mailbox("202", "vm-202")
+        } else {
+            directory
+        }
+    }
+
     #[test]
     fn the_auto_ring_flow_rings_the_dialled_extension() {
-        let flow = auto_ring_flow("202");
+        let flow = auto_ring_flow("202", &directory_with(true));
         assert_eq!(flow.name, "Extension 202");
         let inbound = flow
             .nodes
@@ -314,5 +349,41 @@ mod tests {
             })
             .expect("a ring block");
         assert_eq!(ring.extension.as_str(), "202");
+    }
+
+    #[test]
+    fn an_internal_call_nobody_answers_reaches_the_extensions_own_mailbox() {
+        let flow = auto_ring_flow("202", &directory_with(true));
+        let validation = siphon_pbx_flow::validate::validate(&flow, &directory_with(true));
+        assert!(validation.is_publishable(), "{:#?}", validation.issues);
+        for port in [port::NO_ANSWER, port::BUSY, port::UNAVAILABLE] {
+            assert_eq!(
+                flow.next(&NodeId::from("ring"), &PortId::from(port)),
+                Some(&NodeId::from("voicemail")),
+                "{port}"
+            );
+        }
+        let voicemail = flow
+            .node(&NodeId::from("voicemail"))
+            .expect("a voicemail block");
+        assert_eq!(
+            voicemail.block,
+            Block::Voicemail(Voicemail {
+                mailbox: VoicemailTarget::RINGING_EXTENSION,
+            })
+        );
+    }
+
+    #[test]
+    fn an_extension_whose_mailbox_was_taken_away_hangs_up_instead() {
+        let flow = auto_ring_flow("202", &directory_with(false));
+        assert!(flow.node(&NodeId::from("voicemail")).is_none());
+        for port in [port::NO_ANSWER, port::BUSY, port::UNAVAILABLE] {
+            assert_eq!(
+                flow.next(&NodeId::from("ring"), &PortId::from(port)),
+                Some(&NodeId::from("done")),
+                "{port}"
+            );
+        }
     }
 }
