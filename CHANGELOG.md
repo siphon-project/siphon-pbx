@@ -8,7 +8,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
-- **A host-network deployment shape**, `deploy/docker-compose.host.yml`, where every service binds the
+- **A host-network deployment shape**, `deploy/docker-compose.host.yml` (with
+  `deploy/docker-compose.tls-host.yml` for the proxy), where every service binds the
   machine's own namespace instead of publishing ports into it. A published port costs a `docker-proxy`
   process each, which is what kept the media window at 64 ports — measured at ~140 MB of real memory —
   so bound directly the window costs nothing and defaults to 1000 ports, 250 relayed calls. Media also

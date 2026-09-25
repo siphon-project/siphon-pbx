@@ -155,6 +155,10 @@ address translation in front of the media, so the window costs nothing and defau
 docker compose -f docker-compose.yml -f docker-compose.telephony.yml -f docker-compose.host.yml up -d
 ```
 
+With the TLS proxy, add `docker-compose.tls-host.yml` after `docker-compose.tls.yml`: Caddy's
+host-mode override lives there so that a stack composed without the proxy does not inherit a Caddy
+with no image behind it.
+
 Only what a phone, a carrier or a browser must reach binds a public address: SIP, the media window,
 and 80/443/5061 from the TLS layer. Everything else — the console, the control plane, the metrics, the
 database — binds loopback and says so in that file. Because it takes the machine's real ports, one

@@ -1,0 +1,16 @@
+# The TLS proxy on the host's own network namespace, to pair with docker-compose.host.yml.
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml:docker-compose.host.yml:docker-compose.tls-host.yml
+#
+# Separate from that file because it is the only host-mode override for a service the TLS layer adds: a
+# stack composed without the proxy must not inherit a Caddy with no image behind it.
+
+services:
+  # 80, 443 and 5061 are what a browser and a phone reach, bound rather than published. Docker's DNS
+  # does not exist here, so the name the Caddyfile reaches siphon-pbx by is mapped to loopback — which
+  # is why that file needs no host-mode variant of its own.
+  caddy:
+    network_mode: host
+    ports: !reset []
+    extra_hosts:
+      - "siphon-pbx:127.0.0.1"

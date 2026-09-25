@@ -1,6 +1,10 @@
 # Host networking: the stack binds the machine's own interfaces instead of publishing ports into it.
 #
-#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.tls.yml:docker-compose.host.yml
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.host.yml
+#
+# With the TLS proxy, add `docker-compose.tls-host.yml` after `docker-compose.tls.yml`: this file holds
+# only services the base and telephony layers define, so that a stack without the proxy — the telephony
+# end-to-end test, for one — can take this layer without inheriting a Caddy that has no image.
 #
 # Why. A published port costs a `docker-proxy` process per port, which is what kept the media window
 # small: 64 ports measured ~140 MB of real memory, and a window worth having is a thousand. Bound
@@ -99,10 +103,3 @@ services:
       - --web.listen-address=127.0.0.1:9090
     extra_hosts:
       - "telephony-net:127.0.0.1"
-
-  # 80, 443 and 5061 are what a browser and a phone reach; it finds siphon-pbx on loopback.
-  caddy:
-    network_mode: host
-    ports: !reset []
-    extra_hosts:
-      - "siphon-pbx:127.0.0.1"
