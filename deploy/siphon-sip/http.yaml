@@ -17,8 +17,22 @@
 # The address is written out rather than taken from the environment: siphon-http reads this file straight
 # into serde_yaml and expands nothing (`siphon-http/src/config.rs`), whatever its own documentation says,
 # and an unexpanded `${...}` fails as "listener failed: invalid socket address syntax" while the process
-# carries on with no listener at all. Filed upstream. Keep it in step with SIPHON_PBX_SIP_NOTIFY_URL in
-# docker-compose.telephony.yml, which is what siphon-pbx pushes to.
+# carries on with no listener at all. So this port is written twice and the two must agree: here, and as
+# SIPHON_PBX_SIP_NOTIFY_URL in docker-compose.telephony.yml, which is what siphon-pbx pushes to.
+#
+# THIS IS TEMPORARY, AND HERE IS ITS END. Both gaps are fixed upstream and ship with a later siphon-sip
+# image. When docker-compose.telephony.yml's `siphon-sip:` image is bumped to one carrying the fixed
+# siphon-http, do this:
+#
+#   1. put the address back in the environment here — `listen: "${SIPHON_PBX_SIP_HTTP_LISTEN:-127.0.0.1:8090}"`;
+#   2. set SIPHON_PBX_SIP_HTTP_LISTEN once in docker-compose.telephony.yml and derive
+#      SIPHON_PBX_SIP_NOTIFY_URL from the same value, so nothing has to agree by hand any more;
+#   3. then the host-namespace shape can override that one variable in docker-compose.host.yml, exactly
+#      as it does SIPHON_PBX_SIP_TLS_LISTEN, which takes one more fixed host port out of the shape that
+#      has to bind the machine's own.
+#
+# Until that image is in, leave it written out: an unexpanded value here costs the message-waiting light
+# with nothing but one line in siphon-sip's log to say so.
 servers:
   - listen: "127.0.0.1:8090"
     # A push carries one rendered message-summary body, so a few hundred bytes. Anything larger is not

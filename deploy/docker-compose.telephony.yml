@@ -202,9 +202,14 @@ services:
       # this shared token. Without it those routes are not served.
       SIPHON_PBX_REGISTRATION_TOKEN_FILE: /secrets/registration_token
       # The other direction of that hop: where siphon-sip's script serves the route a changed mailbox is
-      # pushed to, so a phone's message-waiting light follows it. Same shared token, same namespace. The
-      # port is the one ./siphon-sip/http.yaml binds; that file cannot take it from the environment
-      # (see the comment there), so the two are kept in step by hand.
+      # pushed to, so a phone's message-waiting light follows it. Same shared token, same namespace.
+      #
+      # The port is written twice on purpose, here and in ./siphon-sip/http.yaml, because the siphon-http
+      # in siphon-sip 1.10.0 expands no variables in its own config. That is fixed upstream and ships with
+      # a later image: **when the `siphon-sip:` image above is bumped, take the duplication out** — give
+      # http.yaml back its `${SIPHON_PBX_SIP_HTTP_LISTEN:-127.0.0.1:8090}`, set that variable here, and
+      # build this URL from it. The step-by-step is in http.yaml's header, which is the other end of the
+      # pair; either end leads to it.
       SIPHON_PBX_SIP_NOTIFY_URL: http://127.0.0.1:8090
     depends_on:
       telephony-net:
