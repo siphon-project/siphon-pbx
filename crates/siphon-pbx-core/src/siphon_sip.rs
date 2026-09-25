@@ -89,6 +89,12 @@ pub struct Telephony {
     /// The trunks siphon-sip registers to, one `registrant.entries` entry each. Empty renders no
     /// `registrant` block. Read from the database and their passwords opened, so this is not committed.
     pub registrants: Vec<RegistrantEntry>,
+    /// The networks the TLS proxy opens the re-encrypted SIP hop from, as CIDRs. They become
+    /// `security.trusted_cidrs`, whose rendered type says what that exempts and why the proxy needs it.
+    /// Must not be empty, and each entry must be a CIDR (`198.51.100.7/32`, not `198.51.100.7`), or
+    /// nothing is rendered — siphon-sip drops an entry it cannot parse without saying so, which would
+    /// leave the proxy scoring against the ceilings it fronts every phone through.
+    pub sip_tls_proxy_cidrs: Vec<String>,
 }
 
 /// A trunk siphon-sip registers to, for `registrant.entries`. The URIs are already formed; the contact
@@ -116,6 +122,14 @@ pub enum RenderError {
     Expansion { field: &'static str },
     #[error("cannot write siphon-sip's configuration: {0}")]
     Yaml(String),
+    #[error(
+        "name the networks the TLS proxy reaches siphon-sip's TLS listener from: every phone's SIP arrives through it, so without them siphon-sip's per-source ceilings bind on the proxy rather than on anything abusive"
+    )]
+    NoProxyNetworks,
+    #[error(
+        "the TLS proxy network \"{value}\" is not a usable CIDR: write a single host as \"198.51.100.7/32\", and never a whole address family (\"0.0.0.0/0\"), which would exempt every caller from the abuse controls"
+    )]
+    ProxyNetwork { value: String },
 }
 
 /// What siphon-sip calls itself in its `Server` and `User-Agent` headers.
@@ -150,13 +164,27 @@ const HTTP_EXTENSION_CONFIG: &str = "/etc/siphon/http.yaml";
 const TLS_CERTIFICATE: &str = "/etc/siphon/tls/tls.crt";
 const TLS_PRIVATE_KEY: &str = "/etc/siphon/tls/tls.key";
 
-/// The networks siphon-sip never auto-bans. The TLS proxy (Caddy) terminates SIP over TLS and forwards
-/// it, so siphon-sip sees the proxy's own private address as the source of every phone's REGISTER, not
-/// the phone's. Trusting the private ranges keeps a flood of bad-credential attempts arriving through the
-/// proxy from banning the proxy itself (which would take every phone offline). Auth is unaffected — a
-/// REGISTER still needs a valid digest. Once siphon-sip takes the PROXY protocol before TLS (upstream
-/// change request P13) and the real client address flows through, this narrows to the proxy alone.
-const TRUSTED_CIDRS: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+/// Whether `value` is a CIDR siphon-sip will accept, and narrow enough to mean something. It parses the
+/// same shapes `ipnet::IpNet` does, which is what siphon-sip reads a CIDR with: an address, a `/`, and a
+/// prefix length the family allows. A bare address (`198.51.100.7` where `198.51.100.7/32` was meant) is
+/// the documented mistake, and each consumer of `security.trusted_cidrs` drops an entry it cannot parse
+/// *silently*, so a typo would read as a working exemption and behave as none.
+///
+/// A prefix of zero is refused on top of that: siphon-sip would take it, and it would exempt every
+/// caller on the internet from the abuse controls.
+fn is_usable_cidr(value: &str) -> bool {
+    let Some((address, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => (1..=32).contains(&prefix),
+        Ok(std::net::IpAddr::V6(_)) => (1..=128).contains(&prefix),
+        Err(_) => false,
+    }
+}
 
 #[derive(Serialize)]
 struct Document<'a> {
@@ -176,7 +204,7 @@ struct Document<'a> {
     media: Media<'a>,
     tracing: Tracing<'a>,
     metrics: Metrics<'a>,
-    security: Security,
+    security: Security<'a>,
     extensions: Extensions,
 }
 
@@ -207,9 +235,29 @@ struct RegistrantYaml<'a> {
     transport: &'a str,
 }
 
+/// The networks siphon-sip exempts from its abuse controls: the TLS proxy's own, and nothing else.
+///
+/// The exemption is needed because the proxy terminates each phone's TLS and opens its own connection, so
+/// it is the source of every phone's SIP. `security.connection_limits` is always on and keys on the
+/// source, and its per-source ceilings would bind on the proxy — one address fronting every phone — long
+/// before they bound on anything abusive; `failed_auth_ban`, were it configured, would ban the proxy
+/// rather than the phone flooding it. Authentication is unaffected either way: a REGISTER still needs a
+/// valid digest.
+///
+/// What it deliberately does **not** cover any more is the private address space at large. It used to be
+/// `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, on the grounds that the proxy's own address was
+/// somewhere in there — which also exempted every other host on any of those networks, for a decision
+/// that was only ever about one container. This is the proxy's network and nothing else. Narrowing it
+/// changes nothing for phones, trunks or the internal stack: a phone reaches siphon-sip through the proxy
+/// and a carrier from a public address, and neither was exempt before or is now.
+///
+/// The phone's own address is still not what siphon-sip sees. That needs the PROXY protocol on the hop,
+/// which siphon-sip 1.10.0 reads on a `listen.tls` entry, and which the front does not yet write where a
+/// server can read it: it completes the upstream TLS handshake first and puts the header inside the
+/// session, so siphon-sip sees a ClientHello and drops the connection.
 #[derive(Serialize)]
-struct Security {
-    trusted_cidrs: Vec<&'static str>,
+struct Security<'a> {
+    trusted_cidrs: Vec<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -359,9 +407,15 @@ struct NgFlags {
 /// the relay latch onto wherever the phone's media actually comes from.
 ///
 /// It is the weakest of siphon-rtp's gates, so it is set on this profile only: a trunk signals a
-/// routable address and keeps the strict gate. The tighter fix is `received_from`, which gates the leg
-/// to the source the proxy saw — but the phone's SIP reaches siphon-sip through the TLS proxy, so that
-/// source is the proxy's own address, not the phone's, until the proxy passes the real one through.
+/// routable address and keeps the strict gate.
+///
+/// The tighter setting is `received_from`, which hands siphon-rtp the address siphon-sip saw the phone's
+/// signalling arrive from. It would gate the leg to `Exact(that address)` — the port is never gated, so a
+/// NAT rebinding one is still fine — and it would also aim the relay there for the pre-latch window
+/// instead of at the LAN address the phone signalled. Both need the address to be the *phone's*, and
+/// through the TLS proxy it is the proxy's, until the hop carries a PROXY header siphon-sip can read.
+/// Handing the engine the proxy's address as a phone's media source would be a worse guess than the
+/// private one it has now, so the hint stays off, and `symmetric` carries the leg until then.
 const PHONE_GATE: &str = "symmetric";
 
 /// The plain single-leg anchor: strip ICE and DTLS (a SIP desk phone offers neither) and let siphon-rtp
@@ -439,6 +493,9 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     for domain in &telephony.local_domains {
         fields.push(("local domain", domain));
     }
+    for cidr in &telephony.sip_tls_proxy_cidrs {
+        fields.push(("TLS proxy network", cidr));
+    }
     for entry in &telephony.registrants {
         fields.push(("trunk address of record", &entry.aor));
         fields.push(("trunk registrar", &entry.registrar));
@@ -454,6 +511,23 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             return Err(RenderError::Expansion { field });
         }
     }
+    if telephony.sip_tls_proxy_cidrs.is_empty() {
+        return Err(RenderError::NoProxyNetworks);
+    }
+    if let Some(value) = telephony
+        .sip_tls_proxy_cidrs
+        .iter()
+        .find(|cidr| !is_usable_cidr(cidr))
+    {
+        return Err(RenderError::ProxyNetwork {
+            value: value.clone(),
+        });
+    }
+    let proxy_networks: Vec<&str> = telephony
+        .sip_tls_proxy_cidrs
+        .iter()
+        .map(String::as_str)
+        .collect();
     let registrant = (!telephony.registrants.is_empty()).then(|| Registrant {
         entries: telephony
             .registrants
@@ -554,7 +628,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             },
         },
         security: Security {
-            trusted_cidrs: TRUSTED_CIDRS.to_vec(),
+            trusted_cidrs: proxy_networks,
         },
         extensions: Extensions {
             http: HTTP_EXTENSION_CONFIG,
@@ -590,7 +664,18 @@ mod tests {
             gateway_url: Some("http://127.0.0.1:8080/internal/gateways".to_owned()),
             gateway_auth_header: "Bearer test-token".to_owned(),
             registrants: Vec::new(),
+            sip_tls_proxy_cidrs: vec!["192.0.2.7/32".to_owned()],
         }
+    }
+
+    /// The strings under `security.trusted_cidrs`.
+    fn trusted_cidrs(config: &Value) -> Vec<&str> {
+        config["security"]["trusted_cidrs"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("trusted_cidrs is not a sequence"))
+            .iter()
+            .map(text)
+            .collect()
     }
 
     fn rendered() -> Value {
@@ -844,6 +929,23 @@ mod tests {
     }
 
     #[test]
+    fn no_leg_is_handed_a_source_hint_while_the_proxy_is_the_source() {
+        // `received_from` would tell the engine where a party's signalling came from. Through the TLS
+        // proxy that is the proxy, not the phone, so the hint would aim the relay at the proxy for the
+        // pre-latch window — a worse guess than the private address the phone signalled. See PHONE_GATE.
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for profile in [ANCHOR_PROFILE, TRUNK_PROFILE, PHONE_PROFILE] {
+            for direction in ["offer", "answer"] {
+                assert!(
+                    profiles[profile][direction]["received_from"].is_null(),
+                    "{profile} carries no source hint ({direction})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_product_names_itself_on_the_wire() {
         let config = rendered();
         assert_eq!(text(&config["server"]["server_header"]), "SIPhon PBX");
@@ -851,15 +953,59 @@ mod tests {
     }
 
     #[test]
-    fn the_fronting_proxy_is_trusted_so_a_flood_through_it_does_not_ban_it() {
+    fn only_the_fronting_proxy_is_exempt_from_the_abuse_controls() {
+        // Not the private address space it happens to sit in. Every phone's SIP arrives through the
+        // proxy, so the proxy needs the exemption; nothing else on 10/8 or 192.168/16 ever did.
         let config = rendered();
-        let cidrs: Vec<&str> = config["security"]["trusted_cidrs"]
-            .as_sequence()
-            .unwrap_or_else(|| panic!("trusted_cidrs is not a sequence"))
-            .iter()
-            .map(text)
-            .collect();
-        assert_eq!(cidrs, vec!["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]);
+        assert_eq!(trusted_cidrs(&config), vec!["192.0.2.7/32"]);
+        for wider in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+            assert!(
+                !trusted_cidrs(&config).contains(&wider),
+                "{wider} is no longer exempt wholesale"
+            );
+        }
+    }
+
+    #[test]
+    fn several_proxy_networks_are_all_exempt() {
+        let mut telephony = telephony();
+        telephony.sip_tls_proxy_cidrs =
+            vec!["192.0.2.7/32".to_owned(), "2001:db8::7/128".to_owned()];
+        let yaml = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value =
+            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+        assert_eq!(
+            trusted_cidrs(&config),
+            vec!["192.0.2.7/32", "2001:db8::7/128"]
+        );
+    }
+
+    #[test]
+    fn an_exemption_siphon_sip_would_drop_or_stretch_too_far_is_refused() {
+        // siphon-sip drops an entry it cannot parse without a word, and would take a /0 at face value.
+        // Both are silent in the running stack, so they stop here.
+        for value in [
+            "198.51.100.7",
+            "0.0.0.0/0",
+            "::/0",
+            "192.0.2.0/33",
+            "not a cidr",
+            "192.0.2.0/",
+            "/24",
+        ] {
+            let mut telephony = telephony();
+            telephony.sip_tls_proxy_cidrs = vec![value.to_owned()];
+            assert_eq!(
+                render(&telephony),
+                Err(RenderError::ProxyNetwork {
+                    value: value.to_owned()
+                }),
+                "{value} must not reach siphon-sip"
+            );
+        }
+        let mut telephony = telephony();
+        telephony.sip_tls_proxy_cidrs = Vec::new();
+        assert_eq!(render(&telephony), Err(RenderError::NoProxyNetworks));
     }
 
     #[test]

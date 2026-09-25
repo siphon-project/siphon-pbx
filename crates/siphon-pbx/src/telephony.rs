@@ -12,9 +12,18 @@
 //! engine secret are written into the file itself. It is created readable by its owner alone, on a
 //! volume only siphon-sip mounts. The file is replaced when what it would say has changed, and left
 //! untouched otherwise.
+//!
+//! One setting is not a constant and not an operator's to know: which networks the TLS proxy reaches
+//! siphon-sip from, which is what siphon-sip exempts from its abuse controls (every phone's SIP arrives
+//! through that one address). In the compose stack it is the project's own bridge network, whose subnet
+//! Docker picks, so this reads it off the container's own routing table rather than asking for it.
+//! `SIPHON_PBX_SIP_TLS_PROXY_CIDR` overrides it where the shape is known instead — on the host network
+//! namespace the proxy reaches siphon-sip over loopback, and an operator who has pinned the proxy's
+//! address can name that one host.
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use siphon_pbx_core::config::DEFAULT_CONTROL_APP;
@@ -56,6 +65,12 @@ const CREDENTIALS_DATABASE: &str = "postgres:5432/siphon_pbx";
 const INTERNAL_URL: &str = "http://127.0.0.1:8080";
 /// The route siphon-sip polls for the carriers a call may go out through.
 const GATEWAY_PATH: &str = "/internal/gateways";
+/// Where an operator (or a compose layer that knows the shape) names the networks the TLS proxy reaches
+/// siphon-sip's TLS listener from, comma-separated CIDRs. Unset means: read them off this container's own
+/// routing table.
+const PROXY_CIDR_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_PROXY_CIDR";
+/// The routing table this reads the container's own networks from. Linux only, which the container is.
+const ROUTE_TABLE: &str = "/proc/net/route";
 
 /// The file siphon-sip is started with, inside the configuration directory.
 pub const CONFIG_FILE: &str = "siphon.yaml";
@@ -70,12 +85,15 @@ pub enum Written {
 }
 
 /// Write siphon-sip's configuration into `config_directory`, taking the secrets from `secrets`.
-/// `advertised_address` is the address phones and trunks reach this machine at.
+/// `advertised_address` is the address phones and trunks reach this machine at, and
+/// `sip_tls_proxy_cidrs` the networks the TLS proxy opens the re-encrypted SIP hop from (see
+/// [`sip_tls_proxy_cidrs`]).
 pub fn init(
     secrets: &Path,
     config_directory: &Path,
     advertised_address: &str,
     registrants: Vec<RegistrantEntry>,
+    sip_tls_proxy_cidrs: Vec<String>,
 ) -> Result<Written, String> {
     // Best effort: an installation without the token simply serves no carriers.
     let gateway_token = secret(secrets, "registration_token").ok();
@@ -125,6 +143,7 @@ pub fn init(
             .map(|token| format!("Bearer {token}"))
             .unwrap_or_default(),
         registrants,
+        sip_tls_proxy_cidrs,
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
 
@@ -162,6 +181,87 @@ pub fn init(
     std::fs::rename(&partial, &path)
         .map_err(|error| format!("cannot move {} into place: {error}", path.display()))?;
     Ok(written)
+}
+
+/// The networks the TLS proxy reaches siphon-sip from, which are the ones its abuse controls exempt.
+///
+/// `SIPHON_PBX_SIP_TLS_PROXY_CIDR` wins when it is set: a compose layer that knows the topology says it
+/// outright (loopback, on the host network namespace), and so does an operator who pinned the proxy's
+/// address. Otherwise it is the networks this container is attached to, which in the compose stack is the
+/// project's own bridge — the proxy's network, and the only one from which anything reaches siphon-sip's
+/// TLS listener, since nothing publishes it.
+///
+/// Discovering it beats naming an address family it is probably in: Docker picks the subnet, and the
+/// alternative was exempting all of `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` to be sure of
+/// covering one container. It also re-derives itself, because this runs on every `compose up` and the
+/// file is rewritten when what it says has changed.
+pub fn sip_tls_proxy_cidrs() -> Result<Vec<String>, String> {
+    if let Some(configured) = std::env::var(PROXY_CIDR_VARIABLE).ok().and_then(|value| {
+        let cidrs: Vec<String> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect();
+        (!cidrs.is_empty()).then_some(cidrs)
+    }) {
+        return Ok(configured);
+    }
+    let table = std::fs::read_to_string(ROUTE_TABLE)
+        .map_err(|error| format!("cannot read {ROUTE_TABLE}: {error}"))?;
+    let networks = attached_networks(&table);
+    if networks.is_empty() {
+        return Err(format!(
+            "cannot tell which network the TLS proxy reaches siphon-sip from: {ROUTE_TABLE} names no \
+             attached network. Set {PROXY_CIDR_VARIABLE} to the proxy's CIDR"
+        ));
+    }
+    Ok(networks)
+}
+
+/// The IPv4 networks a `/proc/net/route` table says its host is directly attached to, as CIDRs.
+///
+/// An attached network is a route with a mask and no gateway: the kernel reaches it over the link
+/// itself. The default route (no mask) and the loopback interface are skipped — the former is not a
+/// network anyone is on, the latter is not a network a proxy connects over unless the compose layer
+/// says so, which it does through [`PROXY_CIDR_VARIABLE`].
+///
+/// Destination and mask are printed as the little-endian reading of the address bytes, so
+/// `000200C0` under `00FFFFFF` is `192.0.2.0` masked by `255.255.255.0`. A mask whose ones are not
+/// contiguous is not a prefix and is skipped rather than rounded into one.
+fn attached_networks(table: &str) -> Vec<String> {
+    let mut networks: Vec<String> = Vec::new();
+    for line in table.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (Some(interface), Some(destination), Some(gateway), Some(mask)) =
+            (fields.first(), fields.get(1), fields.get(2), fields.get(7))
+        else {
+            continue;
+        };
+        if *interface == "lo" {
+            continue;
+        }
+        let (Ok(destination), Ok(gateway), Ok(mask)) = (
+            u32::from_str_radix(destination, 16),
+            u32::from_str_radix(gateway, 16),
+            u32::from_str_radix(mask, 16),
+        ) else {
+            continue;
+        };
+        if gateway != 0 {
+            continue;
+        }
+        let mask = u32::from_be_bytes(mask.to_le_bytes());
+        let prefix = mask.leading_ones();
+        if prefix == 0 || prefix + mask.trailing_zeros() != u32::BITS {
+            continue;
+        }
+        let network = format!("{}/{prefix}", Ipv4Addr::from(destination.to_le_bytes()));
+        if !networks.contains(&network) {
+            networks.push(network);
+        }
+    }
+    networks
 }
 
 fn secret(secrets: &Path, name: &str) -> Result<String, String> {
@@ -227,6 +327,12 @@ mod tests {
         }
     }
 
+    /// The proxy networks a test renders with, so what `init` writes does not depend on the machine's
+    /// own routing table.
+    fn proxy_cidrs() -> Vec<String> {
+        vec!["192.0.2.7/32".to_owned()]
+    }
+
     #[test]
     fn siphon_sip_is_configured_for_the_shared_namespace_with_the_stacks_secrets() {
         let scratch = Scratch::new("configured").with_secrets();
@@ -235,7 +341,8 @@ mod tests {
                 &scratch.secrets(),
                 &scratch.config(),
                 " 192.0.2.10 ",
-                Vec::new()
+                Vec::new(),
+                proxy_cidrs()
             ),
             Ok(Written::Created)
         );
@@ -259,6 +366,7 @@ mod tests {
             gateway_url: None,
             gateway_auth_header: String::new(),
             registrants: Vec::new(),
+            sip_tls_proxy_cidrs: proxy_cidrs(),
         })
         .expect("render");
         assert_eq!(scratch.written(), expected);
@@ -274,6 +382,7 @@ mod tests {
             &scratch.config(),
             "192.0.2.10",
             Vec::new(),
+            proxy_cidrs(),
         )
         .expect("init");
         let mode = std::fs::metadata(scratch.config().join(CONFIG_FILE))
@@ -291,7 +400,8 @@ mod tests {
                 &scratch.secrets(),
                 &scratch.config(),
                 "192.0.2.10",
-                Vec::new()
+                Vec::new(),
+                proxy_cidrs()
             ),
             Ok(Written::Created)
         );
@@ -300,16 +410,31 @@ mod tests {
                 &scratch.secrets(),
                 &scratch.config(),
                 "192.0.2.10",
-                Vec::new()
+                Vec::new(),
+                proxy_cidrs()
             ),
             Ok(Written::Unchanged)
         );
+        // A network Docker moved the stack onto is a change like any other, so the file follows it and
+        // siphon-sip is restarted onto it rather than refusing the proxy's connections.
+        assert_eq!(
+            init(
+                &scratch.secrets(),
+                &scratch.config(),
+                "192.0.2.10",
+                Vec::new(),
+                vec!["198.51.100.0/24".to_owned()]
+            ),
+            Ok(Written::Replaced)
+        );
+        assert!(scratch.written().contains("198.51.100.0/24"));
         assert_eq!(
             init(
                 &scratch.secrets(),
                 &scratch.config(),
                 "198.51.100.7",
-                Vec::new()
+                Vec::new(),
+                proxy_cidrs()
             ),
             Ok(Written::Replaced)
         );
@@ -331,6 +456,7 @@ mod tests {
             &scratch.config(),
             "192.0.2.10",
             Vec::new(),
+            proxy_cidrs(),
         )
         .expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
@@ -342,10 +468,85 @@ mod tests {
         let scratch = Scratch::new("address").with_secrets();
         for address in ["", "   ", "192.0.2.10 198.51.100.7", "${HOSTNAME}"] {
             assert!(
-                init(&scratch.secrets(), &scratch.config(), address, Vec::new()).is_err(),
+                init(
+                    &scratch.secrets(),
+                    &scratch.config(),
+                    address,
+                    Vec::new(),
+                    proxy_cidrs()
+                )
+                .is_err(),
                 "{address:?}"
             );
         }
         assert!(!scratch.config().join(CONFIG_FILE).exists());
+    }
+
+    #[test]
+    fn a_proxy_network_siphon_sip_would_refuse_stops_the_render() {
+        let scratch = Scratch::new("proxy-network").with_secrets();
+        let error = init(
+            &scratch.secrets(),
+            &scratch.config(),
+            "192.0.2.10",
+            Vec::new(),
+            vec!["192.0.2.7".to_owned()],
+        )
+        .expect_err("a bare address is not a CIDR");
+        assert!(error.contains("192.0.2.7"), "{error}");
+        assert!(!scratch.config().join(CONFIG_FILE).exists());
+    }
+
+    /// The header line the kernel writes, so a fixture is the file's real shape.
+    const ROUTE_HEADER: &str =
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+
+    #[test]
+    fn the_stacks_own_network_is_read_off_the_routing_table() {
+        // A container on one bridge: the default route through the gateway, then the bridge itself.
+        // Only the second is a network anything reaches this container over. Both columns are the
+        // little-endian reading of the address bytes, which is how the kernel writes them.
+        let table = format!(
+            "{ROUTE_HEADER}\
+             eth0\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+             eth0\t000200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+        );
+        assert_eq!(attached_networks(&table), vec!["192.0.2.0/24"]);
+    }
+
+    #[test]
+    fn loopback_and_gatewayed_routes_are_not_networks_a_proxy_reaches_over() {
+        let table = format!(
+            "{ROUTE_HEADER}\
+             lo\t0000007F\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n\
+             eth0\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+             eth0\t006433C6\t020200C0\t0003\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+        );
+        assert!(attached_networks(&table).is_empty());
+    }
+
+    #[test]
+    fn every_network_the_stack_is_attached_to_is_named_once() {
+        let table = format!(
+            "{ROUTE_HEADER}\
+             eth0\t000200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
+             eth1\t006433C6\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
+             eth0\t000200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+        );
+        assert_eq!(
+            attached_networks(&table),
+            vec!["192.0.2.0/24", "198.51.100.0/24"]
+        );
+    }
+
+    #[test]
+    fn a_mask_that_is_not_a_prefix_is_not_turned_into_one() {
+        // 255.0.255.0: the kernel does not write this, and rounding it to /8 or /24 would either refuse
+        // the proxy or trust more than was asked for. Neither is a guess worth making.
+        let table = format!(
+            "{ROUTE_HEADER}\
+             eth0\t000200C0\t00000000\t0001\t0\t0\t0\t00FF00FF\t0\t0\t0\n"
+        );
+        assert!(attached_networks(&table).is_empty());
     }
 }

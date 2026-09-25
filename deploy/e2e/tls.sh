@@ -11,6 +11,8 @@
 #   office.test serves its related origins document for passkeys through Caddy, as application/json
 #   a name siphon-pbx does not serve fails the TLS handshake, and no certificate is issued for it
 #   plain HTTP is redirected to HTTPS
+#   a phone registers over SIP/TLS through the proxy and is rung back down that connection
+#   siphon-sip's abuse controls exempt the proxy's own network, matching the subnet Docker assigned
 #
 # A certificate from Let's Encrypt itself needs a name the internet resolves to the machine, so that is
 # checked where siphon-pbx is deployed, not here.
@@ -351,6 +353,43 @@ done
   cat "$work/phone.log" >&2
   fail "extension 201 did not register over TLS through the proxy"
 }
+
+step "siphon-sip exempts the proxy's own network from its abuse controls, and nothing wider"
+# The proxy terminates each phone's TLS and opens its own connection, so it is the source siphon-sip sees
+# for every phone's SIP: the per-source connection ceilings (always on) would bind on the proxy long
+# before they bound on anything abusive. The exemption it needs is its own network, which used to be
+# written as all of 10/8, 172.16/12 and 192.168/16 on the grounds that the proxy was in there somewhere.
+# What it is instead is read off init-telephony's own routing table, so this checks that reading against
+# the subnet Docker actually assigned, which is the part no unit test can cover. The proxy's own address
+# is on that network by construction, so the subnet matching is what there is to assert.
+caddy_container="$(compose ps --quiet caddy)"
+[ -n "$caddy_container" ] || fail "the TLS proxy is not running"
+caddy_address="$(docker inspect \
+  --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$caddy_container" |
+  grep -m 1 '\.')"
+stack_network="$(docker inspect \
+  --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
+  "$caddy_container" | grep -m 1 .)"
+stack_subnet="$(docker network inspect \
+  --format '{{range .IPAM.Config}}{{println .Subnet}}{{end}}' "$stack_network" | grep -m 1 '\.')"
+[ -n "$caddy_address" ] && [ -n "$stack_subnet" ] ||
+  fail "could not read the proxy's address ($caddy_address) or its network ($stack_subnet)"
+# The rendered configuration is root-owned on a volume only siphon-sip mounts, so it is read with a
+# throwaway container rather than assuming siphon-sip's image has a shell.
+rendered="$(docker run --rm --user 0:0 --entrypoint /bin/sh \
+  --volume "${project}_siphon-sip-config:/rendered:ro" "$image" \
+  -c 'cat /rendered/siphon.yaml')" || fail "could not read the rendered siphon.yaml"
+exempt="$(awk '/^security:/ { in_security = 1; next }
+  in_security && /^[^ ]/ { in_security = 0 }
+  in_security && /^  - / { print $2 }' <<<"$rendered")"
+[ "$exempt" = "$stack_subnet" ] ||
+  fail "siphon-sip exempts \"$exempt\", not the network the proxy is on ($stack_subnet)"
+case "$exempt" in
+  10.0.0.0/8 | 172.16.0.0/12 | 192.168.0.0/16)
+    fail "siphon-sip still exempts a whole private address family ($exempt)"
+    ;;
+esac
+printf 'the proxy on %s is exempt as %s\n' "$caddy_address" "$exempt"
 
 # Ring it: a caller dials 201 at the SIP domain and the auto-ring path rings the registered phone. The
 # caller's own outcome is informational; the assertion is that the phone received the INVITE, since that

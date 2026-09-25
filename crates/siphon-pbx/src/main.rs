@@ -200,7 +200,17 @@ fn main() -> ExitCode {
                     Vec::new()
                 }
             };
-            match telephony::init(&secrets, &config, &address, registrants) {
+            // Which networks may name a phone's real address on the proxy's hop. Not best-effort: a
+            // wrong or missing answer here is a TLS listener that refuses the proxy, so no phone
+            // registers at all.
+            let proxy_cidrs = match telephony::sip_tls_proxy_cidrs() {
+                Ok(cidrs) => cidrs,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match telephony::init(&secrets, &config, &address, registrants, proxy_cidrs) {
                 Ok(written) => {
                     let path = config.join(telephony::CONFIG_FILE);
                     match written {

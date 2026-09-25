@@ -50,6 +50,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **siphon-sip's abuse controls now exempt the TLS proxy's own network, not the private address space.**
+  They used to exempt all of `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, because the proxy's
+  container address was somewhere in there and the always-on per-source connection ceilings would
+  otherwise bind on it — one address fronting every phone's SIP. The exemption is now exactly the
+  networks the proxy reaches siphon-sip from, read off the routing table of the container that renders
+  the configuration, since Docker is what picks that subnet. `SIPHON_PBX_SIP_TLS_PROXY_CIDR` names them
+  instead where the shape is already known: the host-network layer sets loopback, and a deployment that
+  has pinned the proxy's address can narrow it to one `/32`. Nothing changes for phones, trunks or the
+  internal stack — a phone reaches siphon-sip through the proxy and a carrier from a public address, and
+  neither was exempt before or is now. A CIDR siphon-sip would drop unparsed, or one covering a whole
+  address family, is refused at render rather than exempting nobody or everybody in silence.
+
 - A dial out may leave its failure ports unconnected, and one left so tells the caller what the far
   end said. A carrier's answer is final — there is nowhere else for the call to go and nothing left
   for the flow to decide — so requiring all four to be wired only made an author send them to a

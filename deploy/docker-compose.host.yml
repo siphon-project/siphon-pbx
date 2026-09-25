@@ -49,6 +49,10 @@ services:
       # The proxy is this machine here, so the hop it re-encrypts onto has no business being reachable
       # from anywhere else — and 5061 is the proxy's, because that is the port a phone opens.
       SIPHON_PBX_SIP_TLS_LISTEN: 127.0.0.1:5062
+      # And the proxy reaches it over loopback, so that is the only address to exempt from the abuse
+      # controls. Said outright, because reading it off the routing table here would name the machine's
+      # own LAN instead.
+      SIPHON_PBX_SIP_TLS_PROXY_CIDR: ${SIPHON_PBX_SIP_TLS_PROXY_CIDR:-127.0.0.1/32}
 
   # Holds nothing now. See the header.
   telephony-net:

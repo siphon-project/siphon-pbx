@@ -55,6 +55,12 @@ services:
       SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
       SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
       SIPHON_PBX_MASTER_KEY_FILE: /secrets/master_key
+      # Which networks the TLS proxy reaches siphon-sip from, as CIDRs: the only addresses siphon-sip
+      # exempts from its abuse controls, because every phone's SIP arrives through that one address.
+      # Left empty it reads the networks this container is attached to, which here is the project's own
+      # bridge — the proxy's network. Docker picks that subnet, so it is read rather than guessed. Set
+      # it to narrow further, one /32 per proxy, where the proxy's address is pinned.
+      SIPHON_PBX_SIP_TLS_PROXY_CIDR: ${SIPHON_PBX_SIP_TLS_PROXY_CIDR:-}
     volumes:
       - secrets:/secrets:ro
       - siphon-sip-config:/siphon-sip
