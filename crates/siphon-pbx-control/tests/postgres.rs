@@ -15,7 +15,11 @@ use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::registrations::{self, Binding};
+use siphon_pbx_core::seal::MasterKey;
 use siphon_pbx_core::testing::TestDatabase;
+use siphon_pbx_core::trunks::{
+    self, Authentication, Direction, Identification, Password, Transport, TrunkSettings,
+};
 use siphon_pbx_core::{TenantId, flows, tenants};
 use siphon_pbx_flow::ids::ExtensionId;
 use siphon_pbx_flow::model::{Block, FlowDirection};
@@ -254,6 +258,70 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
         matches!(&resolution, Resolution::Live { flow_id: None, .. }),
         "an extension is rung, never dialled out: {resolution:?}"
     );
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
+    // The last link of the outbound identity: what an administrator stored on the trunk is what the
+    // route a call out is built from carries. The builder's two modes are covered by the actor's own
+    // tests; this proves the setting reaches it from storage rather than being defaulted on the way.
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = DatabaseResolver::new(database.clone());
+    let key = MasterKey::new([7; 32]);
+    let settings = |carrier_identifies_us_by| TrunkSettings {
+        name: "Registrar".to_owned(),
+        direction: Direction::Outbound,
+        host: "registrar.example.com".to_owned(),
+        port: None,
+        transport: Transport::Udp,
+        authentication: Authentication::Digest,
+        carrier_identifies_us_by,
+        username: Some("office-pbx".to_owned()),
+        password: Some(Password::new("carrier secret for the office")),
+        realm: None,
+        registers: false,
+        registration_interval_secs: None,
+        source_networks: Vec::new(),
+    };
+    let trunk = trunks::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        Some(&key),
+        &settings(Identification::PresentedNumber),
+    )
+    .await
+    .expect("trunk");
+
+    for expected in [
+        Identification::PresentedNumber,
+        Identification::TrunkAccount,
+    ] {
+        trunks::update(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            Some(&key),
+            &trunk.id,
+            &settings(expected),
+        )
+        .await
+        .expect("update");
+        let route = resolver
+            .trunk_route(&tenant, trunk.id.as_str())
+            .await
+            .expect("look the trunk up")
+            .expect("a trunk that exists");
+        assert_eq!(route.carrier_identifies_us_by, expected);
+        assert_eq!(route.identity.as_deref(), Some("office-pbx"));
+        assert_eq!(
+            route.next_hop,
+            "sip:registrar.example.com:5060;transport=udp"
+        );
+    }
 
     test.finish().await.expect("cleanup");
 }

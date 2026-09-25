@@ -23,6 +23,9 @@ const digestForm: TrunkForm = {
   registers: true,
 };
 
+/** The same trunk at a carrier that recognises us by the account instead of the number. */
+const keyedOnTheAccount: TrunkForm = { ...digestForm, carrierIdentifiesUsBy: "account" };
+
 /** A digest trunk as the API reads it back. */
 const storedRegistrar: Trunk = {
   id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
@@ -32,6 +35,7 @@ const storedRegistrar: Trunk = {
   port: 5061,
   transport: "tls",
   authentication: "digest",
+  carrier_identifies_us_by: "account",
   username: "office@pbx.example.com",
   has_password: true,
   realm: "registrar.example.com",
@@ -59,6 +63,7 @@ describe("a trunk form as settings", () => {
       port: null,
       transport: "udp",
       authentication: "ip",
+      carrier_identifies_us_by: "number",
       username: null,
       password: null,
       realm: null,
@@ -66,6 +71,14 @@ describe("a trunk form as settings", () => {
       registration_interval_secs: 3600,
       source_networks: ["198.51.100.0/24"],
     });
+  });
+
+  it("sends what the carrier recognises us by, and the number for a trunk with no account", () => {
+    expect(trunkSettings(digestForm).carrier_identifies_us_by).toBe("number");
+    expect(trunkSettings(keyedOnTheAccount).carrier_identifies_us_by).toBe("account");
+    // A trunk known by its addresses has no account to be recognised by, whatever was chosen before
+    // switching to it.
+    expect(trunkSettings({ ...keyedOnTheAccount, authentication: "ip" }).carrier_identifies_us_by).toBe("number");
   });
 
   it("trims names and addresses but sends the password exactly as typed", () => {
@@ -116,6 +129,7 @@ describe("a stored trunk as a form", () => {
       port: "",
       transport: "tls",
       authentication: "digest",
+      carrierIdentifiesUsBy: "account",
       username: "office@pbx.example.com",
       password: "",
       realm: "registrar.example.com",
@@ -139,6 +153,7 @@ describe("a stored trunk as a form", () => {
       port: null,
       transport: "tls",
       authentication: "digest",
+      carrier_identifies_us_by: "account",
       username: "office@pbx.example.com",
       password: null,
       realm: "registrar.example.com",

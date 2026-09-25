@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::calls::CallRecord;
+use siphon_pbx_core::trunks::Identification;
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::executor::{CallExecutor, CallInfo, Command, Event, Outcome, TimerId};
 use tokio::sync::mpsc;
@@ -957,11 +958,18 @@ fn hostname_of(next_hop: &str) -> &str {
 
 /// One branch of a call going out: where it goes, and who it says it is.
 ///
-/// The `From` user is the trunk's own account, not the caller: a carrier looks its account up there,
-/// and the extension the framework would otherwise put there matches nothing, so the INVITE is
-/// challenged however correct the digest is. The number to show the called party is asserted beside
-/// it. A trunk authenticating by source address has no account to present and names no identity —
-/// naming an empty one would be refused as a malformed URI before anything rang.
+/// What the `From` user carries is the trunk's own setting, because it is a property of the carrier
+/// behind that trunk and no default suits both kinds. A carrier that looks its source up by that user
+/// wants the number the flow presents — an account name is not a number, and one answered `404 No
+/// network found for src number` to it. A carrier that names its endpoint after the account wants the
+/// account — anything else matches no endpoint, so the INVITE is challenged however correct the digest
+/// is. Whichever it carries, the number to show the called party is asserted beside it, so a carrier
+/// reading `P-Asserted-Identity` still presents the right caller ID.
+///
+/// Each mode falls back to the other rather than naming nothing: a trunk authenticating by source
+/// address has no account, and a flow can choose to present no number of ours. With neither, the
+/// branch names no identity at all — naming an empty one would be refused as a malformed URI before
+/// anything rang.
 fn outbound_leg(
     number: &str,
     route: crate::resolve::TrunkRoute,
@@ -973,20 +981,18 @@ fn outbound_leg(
     let hostname = hostname_of(&route.next_hop).to_owned();
     let presented = presented_number(caller_id, caller_number)
         .map(|number| format!("sip:{number}@{}", local_domain.unwrap_or(&hostname)));
+    // The account lives at the carrier, which is where that account is known.
+    let account = route
+        .identity
+        .as_deref()
+        .map(|identity| format!("sip:{identity}@{hostname}"));
+    let from = match route.carrier_identifies_us_by {
+        Identification::PresentedNumber => presented.clone().or(account),
+        Identification::TrunkAccount => account.or_else(|| presented.clone()),
+    };
     OutboundLeg {
         uri: format!("sip:{number}@{host}"),
-        // The number the flow chose to present, because a carrier looks its source up there and an
-        // account name is not a number: one answered `404 No network found for src number` to a
-        // `From` carrying the account. The account is what the *digest* identifies us by, which is a
-        // separate header, so presenting a number here costs nothing — except at a carrier that
-        // identifies an endpoint by the `From` user instead of by address, which then has to identify
-        // us the other way. With no number to present, the account is all there is.
-        from: presented.clone().or_else(|| {
-            route
-                .identity
-                .as_deref()
-                .map(|identity| format!("sip:{identity}@{hostname}"))
-        }),
+        from,
         p_asserted_identity: presented,
         headers: caller_id_headers(caller_id),
         next_hop: route.next_hop,
@@ -1060,11 +1066,21 @@ mod tests {
         );
     }
 
-    /// A trunk reachable at `carrier.test`, authenticating as `account`.
+    /// A trunk reachable at `carrier.test`, authenticating as `account`, whose carrier recognises the
+    /// number it presents (what every trunk did before that was a setting).
     fn carrier_route() -> crate::resolve::TrunkRoute {
         crate::resolve::TrunkRoute {
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
             identity: Some("account".to_owned()),
+            carrier_identifies_us_by: Identification::PresentedNumber,
+        }
+    }
+
+    /// The same trunk, at a carrier that names its endpoint after the account instead.
+    fn carrier_route_keyed_on_the_account() -> crate::resolve::TrunkRoute {
+        crate::resolve::TrunkRoute {
+            carrier_identifies_us_by: Identification::TrunkAccount,
+            ..carrier_route()
         }
     }
 
@@ -1103,6 +1119,66 @@ mod tests {
             Some("office.test"),
         );
         assert_eq!(leg.from.as_deref(), Some("sip:+15550199@office.test"));
+    }
+
+    #[test]
+    fn a_trunk_whose_carrier_is_keyed_on_the_account_presents_the_account_and_asserts_the_number() {
+        // The far end names its endpoint after the account and looks it up by the `From` user: the
+        // number matches no endpoint there, so the INVITE is challenged however correct the digest is.
+        // The number still has to reach the called party, which is what the assertion is for.
+        let leg = outbound_leg(
+            "+15550100",
+            carrier_route_keyed_on_the_account(),
+            &CallerId::Fixed {
+                number: "+15550123".to_owned(),
+            },
+            "203",
+            Some("office.test"),
+        );
+        assert_eq!(leg.from.as_deref(), Some("sip:account@carrier.test"));
+        assert_eq!(
+            leg.p_asserted_identity.as_deref(),
+            Some("sip:+15550123@office.test"),
+            "the asserted number is the same in both modes"
+        );
+        assert_eq!(leg.uri, "sip:+15550100@carrier.test:5060");
+    }
+
+    #[test]
+    fn a_carrier_keyed_on_the_account_with_no_number_to_present_is_unchanged() {
+        // The flow named no number of ours, so both modes present the account: this is the one case
+        // the setting cannot change.
+        for route in [carrier_route(), carrier_route_keyed_on_the_account()] {
+            let leg = outbound_leg(
+                "+15550100",
+                route,
+                &CallerId::Trunk,
+                "203",
+                Some("office.test"),
+            );
+            assert_eq!(leg.from.as_deref(), Some("sip:account@carrier.test"));
+            assert_eq!(leg.p_asserted_identity, None);
+        }
+    }
+
+    #[test]
+    fn a_carrier_keyed_on_an_account_the_trunk_does_not_have_falls_back_to_the_number() {
+        // Authentication by source address: there is no account to name, so the number is better than
+        // nothing. The database refuses this pair, so it only arises on a trunk changed underneath us.
+        let route = crate::resolve::TrunkRoute {
+            identity: None,
+            ..carrier_route_keyed_on_the_account()
+        };
+        let leg = outbound_leg(
+            "+15550100",
+            route,
+            &CallerId::Fixed {
+                number: "+15550123".to_owned(),
+            },
+            "203",
+            Some("office.test"),
+        );
+        assert_eq!(leg.from.as_deref(), Some("sip:+15550123@office.test"));
     }
 
     #[test]
@@ -1175,11 +1251,12 @@ mod tests {
     use std::sync::{Mutex, PoisonError};
 
     use siphon_pbx_core::FlowId;
-    use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId, PromptId};
+    use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId, PromptId, TrunkId};
     use siphon_pbx_flow::model::{
-        Announcement, Block, Edge, Flow, Inbound, IvrMenu, IvrOption, Node, Position,
+        Announcement, Block, DialOut, Edge, Flow, Inbound, IvrMenu, IvrOption, Node, Position,
         RingExtension, port,
     };
+    use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 
     use crate::control::VerbFuture;
     use crate::history::RecordFuture;
@@ -1201,7 +1278,9 @@ mod tests {
         Hangup,
         Reject(u16, &'static str),
         Dial(Vec<String>),
-        DialOut(Vec<String>),
+        /// The branches as the adapter built them, identity fields and all: what the dial verb carries
+        /// is the whole point of a call out.
+        DialOut(Vec<OutboundLeg>),
     }
 
     /// What a scripted ring leads to, delivered as the ring event after a successful dial.
@@ -1313,6 +1392,17 @@ mod tests {
                 .collect()
         }
 
+        /// The branches of each call out, as the dial verb carried them.
+        fn dials_out(&self) -> Vec<Vec<OutboundLeg>> {
+            self.verbs()
+                .into_iter()
+                .filter_map(|verb| match verb {
+                    Verb::DialOut(legs) => Some(legs),
+                    _ => None,
+                })
+                .collect()
+        }
+
         /// Return a verb's result. A verb that finds the call gone means siphon-sip is about to send
         /// the call's end, so deliver it, as the real events would.
         fn settle(&self, result: Result<(), VerbError>) -> VerbFuture<'_> {
@@ -1412,8 +1502,7 @@ mod tests {
         }
 
         fn dial_out(&self, legs: Vec<OutboundLeg>, timeout_ms: u64) -> VerbFuture<'_> {
-            let uris: Vec<String> = legs.iter().map(|leg| leg.uri.clone()).collect();
-            self.record(Verb::DialOut(uris.clone()));
+            self.record(Verb::DialOut(legs));
             // The outcome arrives the same way a ring's does, so the scripted result serves both.
             self.dial(Vec::new(), timeout_ms)
         }
@@ -1510,8 +1599,10 @@ mod tests {
         registered_aor: Option<String>,
         /// `{trunk}` stands for the trunk's own id, so one fixture serves any of them.
         trunk_route: Option<String>,
-        /// The user the trunk authenticates as, which a call out presents as its `From`.
+        /// The user the trunk authenticates as, which a call out may present as its `From`.
         trunk_identity: Option<String>,
+        /// What the trunk's carrier recognises a call out by.
+        carrier_identifies_us_by: Identification,
         /// Whether the call came from one of the organisation's own registered phones.
         from_registered_phone: bool,
     }
@@ -1524,8 +1615,15 @@ mod tests {
                 registered_aor: None,
                 trunk_route: Some("sip:carrier.test:5060;transport=udp".to_owned()),
                 trunk_identity: Some("account".to_owned()),
+                carrier_identifies_us_by: Identification::PresentedNumber,
                 from_registered_phone: false,
             }
+        }
+
+        /// The trunk's carrier recognises a call out by this.
+        fn identifying_us_by(mut self, identification: Identification) -> Self {
+            self.carrier_identifies_us_by = identification;
+            self
         }
 
         /// The call arrived on the connection of one of our own phones, as an internal call does.
@@ -1606,10 +1704,12 @@ mod tests {
         ) -> crate::resolve::TrunkRouteFuture<'a> {
             let known = self.trunk_route.clone();
             let identity = self.trunk_identity.clone();
+            let carrier_identifies_us_by = self.carrier_identifies_us_by;
             Box::pin(async move {
                 Ok(known.map(|route| crate::resolve::TrunkRoute {
                     next_hop: route.replace("{trunk}", trunk),
                     identity,
+                    carrier_identifies_us_by,
                 }))
             })
         }
@@ -1701,6 +1801,15 @@ mod tests {
             .with_extension("201", true)
             .with_prompt("welcome", 3_000)
             .with_prompt("menu", 3_000)
+            // A dial out reads the number against the organisation's plan, so without one no branch is
+            // ever built. Nothing else these tests run touches it.
+            .with_number_plan(NumberPlan {
+                country_code: "99".to_owned(),
+                national_prefix: "0".to_owned(),
+                international_prefix: "00".to_owned(),
+                emergency_numbers: vec!["112".to_owned()],
+                premium_prefixes: Vec::new(),
+            })
     }
 
     fn node(id: &str, block: Block) -> Node {
@@ -1779,6 +1888,34 @@ mod tests {
                 edge("desk", port::UNAVAILABLE, "bye"),
             ],
         )
+    }
+
+    /// A call one of the organisation's own phones places, sent out through one trunk presenting
+    /// `caller_id`.
+    fn dial_out_flow(caller_id: CallerId) -> Flow {
+        Flow {
+            name: "Calls out".to_owned(),
+            nodes: vec![
+                node("out", Block::Outbound),
+                node(
+                    "carrier",
+                    Block::DialOut(DialOut {
+                        trunks: vec![TrunkId::from("carrier")],
+                        number: NumberForm::E164,
+                        caller_id,
+                        ring_secs: 30,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            edges: vec![
+                edge("out", port::NEXT, "carrier"),
+                edge("carrier", port::NO_ANSWER, "bye"),
+                edge("carrier", port::BUSY, "bye"),
+                edge("carrier", port::REJECTED, "bye"),
+                edge("carrier", port::NO_ROUTE, "bye"),
+            ],
+        }
     }
 
     /// Two extensions rung at once, the shape a carrier-delivered call to a team takes.
@@ -2084,6 +2221,7 @@ mod tests {
         verbs: Vec<Verb>,
         rejects: Vec<(u16, &'static str)>,
         dials: Vec<Vec<String>>,
+        dials_out: Vec<Vec<OutboundLeg>>,
         prompts_played: Vec<PromptId>,
         records: Vec<CallRecord>,
         claims: Vec<(TenantId, String, jiff::Timestamp)>,
@@ -2135,9 +2273,54 @@ mod tests {
             verbs: control.verbs(),
             rejects: control.rejects(),
             dials: control.dials(),
+            dials_out: control.dials_out(),
             prompts_played: prompts.requested(),
             records: history.records(),
             claims: history.claims(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_dial_a_call_out_places_carries_the_from_its_trunks_carrier_recognises() {
+        // End to end through the executor and the adapter: the trunk's setting reaches the arguments
+        // the dial verb is given, which is the only thing the carrier ever sees.
+        for (identification, expected_from) in [
+            (Identification::PresentedNumber, "sip:+15550123@office.test"),
+            (Identification::TrunkAccount, "sip:account@carrier.test"),
+        ] {
+            let flow = dial_out_flow(CallerId::Fixed {
+                number: "+15550123".to_owned(),
+            });
+            let finished = run_call_with(
+                FakeResolver::new(Lookup::Live(flow))
+                    .called_by_a_registered_phone()
+                    .identifying_us_by(identification),
+                handover(Some("0015550100")),
+                // The far end rings out, so the flow takes the dial out's no-answer port and the call
+                // ends; what it carried on the way out is what this test is about.
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            let legs = finished
+                .dials_out
+                .first()
+                .unwrap_or_else(|| panic!("{identification:?}: no call out was placed"));
+            assert_eq!(legs.len(), 1, "{identification:?}");
+            assert_eq!(
+                legs[0].from.as_deref(),
+                Some(expected_from),
+                "{identification:?} in the From user"
+            );
+            assert_eq!(
+                legs[0].p_asserted_identity.as_deref(),
+                Some("sip:+15550123@office.test"),
+                "{identification:?}: the number to present is asserted either way"
+            );
+            assert_eq!(legs[0].uri, "sip:+15550100@carrier.test:5060");
         }
     }
 

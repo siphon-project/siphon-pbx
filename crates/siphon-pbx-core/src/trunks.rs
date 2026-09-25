@@ -116,6 +116,30 @@ word_setting!(
     }
 );
 
+word_setting!(
+    /// What the carrier recognises a call this trunk places by, which is what the `From` user part of
+    /// a call out carries.
+    ///
+    /// No carrier needs both, and which one a carrier needs is a property of that carrier: one looks
+    /// its source up by that user and answers "no network found for src number" to an account name,
+    /// another names its endpoint after the account and challenges the INVITE for ever when the user
+    /// is anything else, however correct the digest is. The number to show the called party rides
+    /// `P-Asserted-Identity` either way.
+    Identification, "way a carrier recognises a trunk" {
+        /// The number the flow chose to present.
+        PresentedNumber = "number",
+        /// The account the trunk authenticates as, which only a digest trunk has.
+        TrunkAccount = "account",
+    }
+);
+
+impl Default for Identification {
+    /// The number, which is what every trunk presented before this was a setting.
+    fn default() -> Self {
+        Self::PresentedNumber
+    }
+}
+
 /// A trunk's password as submitted. It is never shown: its `Debug` says nothing of it, and it cannot
 /// be serialized.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -255,6 +279,8 @@ pub struct Trunk {
     pub port: u16,
     pub transport: Transport,
     pub authentication: Authentication,
+    /// What the carrier recognises a call out from this trunk by.
+    pub carrier_identifies_us_by: Identification,
     pub username: Option<String>,
     pub has_password: bool,
     pub realm: Option<String>,
@@ -282,6 +308,10 @@ pub struct TrunkSettings {
     pub port: Option<u16>,
     pub transport: Transport,
     pub authentication: Authentication,
+    /// What the carrier recognises a call out from this trunk by. The presented number, as every
+    /// trunk did before this was a setting, if not given.
+    #[serde(default)]
+    pub carrier_identifies_us_by: Identification,
     #[serde(default)]
     pub username: Option<String>,
     /// Write-only. On an update, none (or an empty one) keeps the stored password; authentication by
@@ -459,6 +489,7 @@ struct Checked<'a> {
     port: i32,
     transport: Transport,
     authentication: Authentication,
+    carrier_identifies_us_by: Identification,
     username: Option<String>,
     password: Option<&'a Password>,
     realm: Option<String>,
@@ -467,9 +498,10 @@ struct Checked<'a> {
     source_networks: Vec<String>,
 }
 
-/// Check every setting on its own, then that they fit together: a trunk by IP has no credentials, a
-/// digest trunk has a username, and only a digest trunk registers. Whether a digest trunk has a
-/// password depends on what is stored, so the caller checks that.
+/// Check every setting on its own, then that they fit together: a trunk by IP has no credentials and
+/// so no account a carrier could recognise it by, a digest trunk has a username, and only a digest
+/// trunk registers. Whether a digest trunk has a password depends on what is stored, so the caller
+/// checks that.
 fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
     let name = clean_name("trunk", &settings.name)?;
     let host = checked_host(&settings.host)?;
@@ -492,6 +524,15 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
                 "a trunk authenticated by IP address has no username, password or realm".to_owned(),
             ));
         }
+        // There is no account to put in the `From` user of a call out, so the setting would be a
+        // promise nothing could keep.
+        Authentication::Ip if settings.carrier_identifies_us_by == Identification::TrunkAccount => {
+            return Err(Error::Invalid(
+                "a trunk authenticated by IP address has no account for the carrier to recognise it by: \
+                 a call out presents the number instead"
+                    .to_owned(),
+            ));
+        }
         Authentication::Digest if username.is_none() => {
             return Err(Error::Invalid(
                 "a trunk with digest authentication needs a username".to_owned(),
@@ -507,6 +548,7 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
         port: i32::from(port),
         transport: settings.transport,
         authentication: settings.authentication,
+        carrier_identifies_us_by: settings.carrier_identifies_us_by,
         username,
         password,
         realm,
@@ -559,7 +601,8 @@ fn check_id(id: &TrunkId) -> Result<()> {
 /// ordered by the stored `cidr`, IPv4 before IPv6: a bare `network` in that ORDER BY would name the
 /// text the subquery selects, and order them as strings.
 const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.host, trunks.port,
-    trunks.transport, trunks.authentication, trunks.username, trunks.password IS NOT NULL,
+    trunks.transport, trunks.authentication, trunks.carrier_identifies_us_by, trunks.username,
+    trunks.password IS NOT NULL,
     trunks.realm, trunks.registers, trunks.registration_interval, trunks.contact_user,
     ARRAY(SELECT network::text FROM trunk_source_networks
           WHERE trunk_source_networks.tenant_id = trunks.tenant_id
@@ -581,20 +624,21 @@ fn from_row(row: &Row) -> Result<Trunk> {
             .map_err(|_| corrupt("the port is out of range".to_owned()))?,
         transport: Transport::from_stored(row.get(5))?,
         authentication: Authentication::from_stored(row.get(6))?,
-        username: row.get(7),
-        has_password: row.get(8),
-        realm: row.get(9),
-        registers: row.get(10),
-        registration_interval_secs: u32::try_from(row.get::<_, i32>(11))
+        carrier_identifies_us_by: Identification::from_stored(row.get(7))?,
+        username: row.get(8),
+        has_password: row.get(9),
+        realm: row.get(10),
+        registers: row.get(11),
+        registration_interval_secs: u32::try_from(row.get::<_, i32>(12))
             .map_err(|_| corrupt("the registration interval is out of range".to_owned()))?,
-        contact_user: row.get(12),
+        contact_user: row.get(13),
         source_networks: row
-            .get::<_, Vec<String>>(13)
+            .get::<_, Vec<String>>(14)
             .iter()
             .map(|text| SourceNetwork::parse(text).map_err(|error| corrupt(error.to_string())))
             .collect::<Result<_>>()?,
-        created_at: time::timestamp(row.get::<_, SystemTime>(14))?,
-        updated_at: time::timestamp(row.get::<_, SystemTime>(15))?,
+        created_at: time::timestamp(row.get::<_, SystemTime>(15))?,
+        updated_at: time::timestamp(row.get::<_, SystemTime>(16))?,
     })
 }
 
@@ -892,9 +936,10 @@ pub async fn create(
     transaction
         .execute(
             "INSERT INTO trunks (id, tenant_id, name, direction, host, port, transport,
-                                 authentication, username, password, realm, registers,
-                                 registration_interval)
-             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                                 authentication, carrier_identifies_us_by, username, password, realm,
+                                 registers, registration_interval)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                     $14)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -904,6 +949,7 @@ pub async fn create(
                 &checked.port,
                 &checked.transport.as_str(),
                 &checked.authentication.as_str(),
+                &checked.carrier_identifies_us_by.as_str(),
                 &checked.username,
                 &sealed,
                 &checked.realm,
@@ -957,9 +1003,9 @@ pub async fn update(
     transaction
         .execute(
             "UPDATE trunks SET name = $3, direction = $4, host = $5, port = $6, transport = $7,
-                 authentication = $8, username = $9,
-                 password = CASE WHEN $10::boolean THEN password ELSE $11::bytea END,
-                 realm = $12, registers = $13, registration_interval = $14, updated_at = now()
+                 authentication = $8, carrier_identifies_us_by = $9, username = $10,
+                 password = CASE WHEN $11::boolean THEN password ELSE $12::bytea END,
+                 realm = $13, registers = $14, registration_interval = $15, updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -970,6 +1016,7 @@ pub async fn update(
                 &checked.port,
                 &checked.transport.as_str(),
                 &checked.authentication.as_str(),
+                &checked.carrier_identifies_us_by.as_str(),
                 &checked.username,
                 &keep,
                 &sealed,
@@ -1037,6 +1084,7 @@ mod tests {
             port: None,
             transport: Transport::Udp,
             authentication,
+            carrier_identifies_us_by: Identification::default(),
             username: None,
             password: None,
             realm: None,
@@ -1366,6 +1414,73 @@ mod tests {
         );
         assert_eq!(checked.port, 5060);
         assert_eq!(checked.registration_interval_secs, 3600);
+    }
+
+    #[test]
+    fn a_carrier_recognises_us_by_the_number_unless_the_trunk_says_its_account() {
+        // Every trunk presented the number before this was a setting, so that is what settings
+        // saying nothing mean.
+        let unsaid: TrunkSettings = serde_json::from_value(serde_json::json!({
+            "name": "Carrier",
+            "direction": "both",
+            "host": "sip.example.com",
+            "transport": "udp",
+            "authentication": "ip"
+        }))
+        .expect("settings");
+        assert_eq!(
+            unsaid.carrier_identifies_us_by,
+            Identification::PresentedNumber
+        );
+        assert_eq!(
+            checked(&unsaid)
+                .expect("a trunk by address")
+                .carrier_identifies_us_by,
+            Identification::PresentedNumber
+        );
+
+        // The words the database and the API both use, and nothing else.
+        assert_eq!(Identification::PresentedNumber.as_str(), "number");
+        assert_eq!(Identification::TrunkAccount.as_str(), "account");
+        assert_eq!(
+            serde_json::to_value(Identification::TrunkAccount).expect("json"),
+            serde_json::json!("account")
+        );
+        assert_eq!(
+            Identification::from_stored("account").expect("stored"),
+            Identification::TrunkAccount
+        );
+        assert!(matches!(
+            Identification::from_stored("the account"),
+            Err(Error::Corrupt { what: "trunk", .. })
+        ));
+
+        // A digest trunk may be recognised either way.
+        let digest = TrunkSettings {
+            username: Some("office-pbx".to_owned()),
+            carrier_identifies_us_by: Identification::TrunkAccount,
+            ..settings(Authentication::Digest)
+        };
+        assert_eq!(
+            checked(&digest)
+                .expect("a digest trunk")
+                .carrier_identifies_us_by,
+            Identification::TrunkAccount
+        );
+
+        // A trunk authenticated by address has no account to be recognised by, so asking for one is
+        // refused rather than quietly presenting nothing.
+        let by_address = TrunkSettings {
+            carrier_identifies_us_by: Identification::TrunkAccount,
+            ..settings(Authentication::Ip)
+        };
+        match checked(&by_address) {
+            Err(Error::Invalid(message)) => {
+                assert!(message.contains("no account"), "{message}");
+            }
+            Err(other) => panic!("expected a refusal saying why, got {other}"),
+            Ok(_) => panic!("a trunk by address has no account to be recognised by"),
+        }
     }
 
     #[test]

@@ -268,6 +268,9 @@ export type TrunkDirection = "inbound" | "outbound" | "both";
 export type TrunkTransport = "udp" | "tcp" | "tls";
 /** By the addresses the trunk sends from, or by a username and password. */
 export type TrunkAuthentication = "ip" | "digest";
+/** What the carrier recognises a call out by, and so what the `From` user part carries: the number the
+ *  flow presents, or the account the trunk authenticates as. */
+export type TrunkCarrierIdentification = "number" | "account";
 
 /** A trunk as created or changed. */
 export interface TrunkSettings {
@@ -279,6 +282,9 @@ export interface TrunkSettings {
   port: number | null;
   transport: TrunkTransport;
   authentication: TrunkAuthentication;
+  /** "number" (today's behaviour) unless the carrier recognises us by the trunk's account instead.
+   *  Only a trunk with digest authentication has an account, so "account" needs one. */
+  carrier_identifies_us_by: TrunkCarrierIdentification;
   username: string | null;
   /** Write-only. On a change, null keeps the stored password; authentication by address clears it. */
   password: string | null;
@@ -299,6 +305,7 @@ export interface Trunk {
   port: number;
   transport: TrunkTransport;
   authentication: TrunkAuthentication;
+  carrier_identifies_us_by: TrunkCarrierIdentification;
   username: string | null;
   has_password: boolean;
   realm: string | null;

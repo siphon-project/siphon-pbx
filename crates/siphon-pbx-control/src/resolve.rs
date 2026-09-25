@@ -78,6 +78,10 @@ pub struct TrunkRoute {
     /// challenged however correct the digest is. The identity the trunk registers with is the one the
     /// carrier knows; the number to show the called party rides `P-Asserted-Identity` beside it.
     pub identity: Option<String>,
+    /// Which of the two the carrier recognises the call by, and so what goes in the `From` user: the
+    /// number the flow presents, or [`Self::identity`]. The trunk's own setting, because it is a
+    /// property of that carrier rather than a default anything could pick.
+    pub carrier_identifies_us_by: trunks::Identification,
 }
 
 /// Finds the flow a dialled number enters, and how to reach an extension.
@@ -241,6 +245,7 @@ impl FlowResolver for DatabaseResolver {
                         trunk.transport.as_str()
                     ),
                     identity: trunk.username,
+                    carrier_identifies_us_by: trunk.carrier_identifies_us_by,
                 })),
                 // A trunk deleted while a flow still names it is a route that no longer exists, not
                 // an error to end the call on: the flow takes its no-route port and says so.

@@ -229,6 +229,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0024_message_waiting.sql"),
     },
+    // Expanding: it only adds a column saying what the `From` user of a call out carries, defaulting to
+    // what every trunk does today, so a release that knows nothing of it keeps presenting the number.
+    Migration {
+        version: 25,
+        name: "carrier identification",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0025_carrier_identification.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -11,6 +11,7 @@ import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { ago, until } from "../format";
 import {
+  CARRIER_IDENTIFICATIONS,
   DIRECTIONS,
   MAX_REGISTRATION_INTERVAL_SECS,
   MIN_REGISTRATION_INTERVAL_SECS,
@@ -224,6 +225,10 @@ function TrunkDetail({
               ) : null}
               <dt>Password</dt>
               <dd>{trunk.has_password ? <span className="pill ok">set</span> : <span className="pill warn">none</span>}</dd>
+              <dt>Recognises us by</dt>
+              <dd>
+                {CARRIER_IDENTIFICATIONS.find((entry) => entry.value === trunk.carrier_identifies_us_by)?.label}
+              </dd>
             </dl>
           ) : (
             <div className="notice">
@@ -480,6 +485,24 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
                   onChange={(event) => update({ realm: event.target.value })}
                   spellCheck={false}
                 />
+              </Field>
+              <Field
+                label="The carrier recognises us by"
+                hint={CARRIER_IDENTIFICATIONS.find((entry) => entry.value === form.carrierIdentifiesUsBy)?.hint}
+              >
+                <select
+                  className="select"
+                  value={form.carrierIdentifiesUsBy}
+                  onChange={(event) =>
+                    update({ carrierIdentifiesUsBy: event.target.value as TrunkForm["carrierIdentifiesUsBy"] })
+                  }
+                >
+                  {CARRIER_IDENTIFICATIONS.map((identification) => (
+                    <option key={identification.value} value={identification.value}>
+                      {identification.label}
+                    </option>
+                  ))}
+                </select>
               </Field>
               <SwitchRow
                 label="Register with the carrier"

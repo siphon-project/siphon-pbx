@@ -64,6 +64,18 @@ All notable changes to siphon-pbx are documented here. The format follows
   is deliberately not part of this: the control plane does not report which rung phone answered, so an
   extension's dialog state cannot be told truthfully, and a guessed lamp is worse than none.
 
+- **Each trunk says what its carrier recognises us by**, and that is what the `From` user part of a
+  call out carries: the number the trunk presents (what every trunk does today, and the default), or
+  the account the trunk authenticates as. Neither suits both kinds of carrier. One looks its account
+  up by that user and refuses an account name there, because an account name is not a number; another
+  names its endpoint after the account and matches nothing else, so it challenges the INVITE for ever
+  however correct the digest is. Which one a carrier needs belongs to that carrier, so it is a setting
+  of the trunk rather than a default anything could pick for everyone. `P-Asserted-Identity` carries
+  the number to present either way, so a carrier reading it still shows the right caller ID when the
+  `From` user has to be the account. Only a trunk with digest authentication has an account, so a trunk
+  known by its addresses cannot be recognised by one and is refused rather than quietly sending
+  nothing.
+
 - **A host-network deployment shape**, `deploy/docker-compose.host.yml` (with
   `deploy/docker-compose.tls-host.yml` for the proxy), where every service binds the
   machine's own namespace instead of publishing ports into it. A published port costs a `docker-proxy`

@@ -3934,6 +3934,10 @@ async fn an_organisation_keeps_its_trunks_and_a_trunks_password_never_comes_back
     assert_eq!(carrier.body["port"], 5060);
     assert_eq!(carrier.body["transport"], "udp");
     assert_eq!(carrier.body["authentication"], "ip");
+    assert_eq!(
+        carrier.body["carrier_identifies_us_by"], "number",
+        "settings that say nothing present the number, as every trunk did before the setting"
+    );
     assert_eq!(carrier.body["username"], Value::Null);
     assert_eq!(carrier.body["has_password"], false);
     assert_eq!(carrier.body["registers"], false);
@@ -3970,10 +3974,14 @@ async fn an_organisation_keeps_its_trunks_and_a_trunks_password_never_comes_back
     // nothing.
     let mut port_in_host = address_trunk("Port in the host", &[]);
     port_in_host["host"] = json!("sip.example.com:5060");
+    // A trunk known by its addresses has no account for a carrier to recognise it by.
+    let mut account_without_one = address_trunk("No account of its own", &[]);
+    account_without_one["carrier_identifies_us_by"] = json!("account");
     for refused in [
         registering_trunk("No password", None),
         address_trunk("Host bits", &["198.51.100.7/24"]),
         port_in_host,
+        account_without_one,
     ] {
         let answer = office.json("POST", "/api/v1/trunks", refused).await;
         assert_eq!(
@@ -4024,6 +4032,19 @@ async fn an_organisation_keeps_its_trunks_and_a_trunks_password_never_comes_back
     assert_eq!(kept.body["has_password"], true);
     answers.push(kept.body);
 
+    // What the carrier recognises the trunk by goes out and comes back, and a read agrees with the
+    // answer to the change.
+    let mut keyed_on_the_account = registering_trunk("Main registrar", None);
+    keyed_on_the_account["carrier_identifies_us_by"] = json!("account");
+    let recognised = office.json("PUT", &path, keyed_on_the_account).await;
+    assert_eq!(recognised.status, StatusCode::OK, "{}", recognised.body);
+    assert_eq!(recognised.body["carrier_identifies_us_by"], "account");
+    assert_eq!(
+        office.get(&path).await.body["carrier_identifies_us_by"],
+        "account"
+    );
+    answers.push(recognised.body);
+
     // Deleted, it is gone; an id that is not one was never there.
     let deleted = office.delete(&path).await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
@@ -4055,7 +4076,7 @@ async fn an_organisation_keeps_its_trunks_and_a_trunks_password_never_comes_back
     }
 
     // Every change is in the audit log under whoever made it, and no entry holds a password.
-    let log = office.get("/api/v1/audit?limit=6").await;
+    let log = office.get("/api/v1/audit?limit=7").await;
     assert_eq!(log.status, StatusCode::OK, "{}", log.body);
     let seen: Vec<(&str, &str, &str)> = log
         .body
@@ -4074,6 +4095,7 @@ async fn an_organisation_keeps_its_trunks_and_a_trunks_password_never_comes_back
         seen,
         vec![
             ("trunk.deleted", "Main registrar", "Alex Morgan"),
+            ("trunk.updated", "Main registrar", "Alex Morgan"),
             ("trunk.updated", "Main registrar", "Alex Morgan"),
             ("trunk.updated", "Main registrar", "Alex Morgan"),
             ("trunk.updated", "Main registrar", "Alex Morgan"),

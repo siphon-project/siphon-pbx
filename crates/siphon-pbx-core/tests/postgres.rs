@@ -40,7 +40,7 @@ use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::toggles::{self, ToggleSettings};
 use siphon_pbx_core::trunks::{
-    self, Authentication, Direction, Password, Transport, Trunk, TrunkSettings,
+    self, Authentication, Direction, Identification, Password, Transport, Trunk, TrunkSettings,
 };
 use siphon_pbx_core::webauthn::Refusal;
 use siphon_pbx_core::{
@@ -1207,8 +1207,9 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
         .expect("a shared mailbox");
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-    // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it.
-    assert_eq!(report.applied, vec![23, 24]);
+    // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
+    // rides along: it says what a trunk's carrier recognises a call out by, which no mailbox reads.
+    assert_eq!(report.applied, vec![23, 24, 25]);
     drop(connection);
 
     let listed = extensions::list(&test.database, &tenant)
@@ -8879,6 +8880,7 @@ fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
         port: None,
         transport: Transport::Udp,
         authentication: Authentication::Ip,
+        carrier_identifies_us_by: Identification::PresentedNumber,
         username: None,
         password: None,
         realm: None,
@@ -8967,6 +8969,11 @@ async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
     assert_eq!(created.port, 5060);
     assert_eq!(created.transport, Transport::Udp);
     assert_eq!(created.authentication, Authentication::Ip);
+    assert_eq!(
+        created.carrier_identifies_us_by,
+        Identification::PresentedNumber,
+        "a trunk says nothing, so its carrier recognises the number it presents"
+    );
     assert_eq!(created.username, None);
     assert!(!created.has_password);
     assert_eq!(created.realm, None);
@@ -9044,6 +9051,10 @@ async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
             username: Some("office-pbx".to_owned()),
             ..ip_trunk("A username by address", &[])
         },
+        TrunkSettings {
+            carrier_identifies_us_by: Identification::TrunkAccount,
+            ..ip_trunk("No account to be recognised by", &[])
+        },
         ip_trunk("Host bits", &["198.51.100.7/24"]),
         ip_trunk("The whole of IPv4", &["0.0.0.0/0"]),
         ip_trunk("Wider than a /16", &["198.50.0.0/15"]),
@@ -9066,6 +9077,139 @@ async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
         trunks::list(database, &tenant).await.expect("list").len(),
         2
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn what_a_carrier_recognises_a_trunk_by_is_stored_changed_and_guarded_by_the_database() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([7; 32]);
+
+    // Created saying nothing: the number, which is what every trunk presented before this setting.
+    let trunk = trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &digest_trunk("Registrar", Some("carrier secret for the office")),
+    )
+    .await
+    .expect("trunk");
+    assert_eq!(
+        trunk.carrier_identifies_us_by,
+        Identification::PresentedNumber
+    );
+
+    // Changed to the account, and back: it survives a read and is not lost by an update that says
+    // nothing else about it.
+    for expected in [
+        Identification::TrunkAccount,
+        Identification::PresentedNumber,
+    ] {
+        let updated = trunks::update(
+            database,
+            by,
+            &tenant,
+            Some(&key),
+            &trunk.id,
+            &TrunkSettings {
+                carrier_identifies_us_by: expected,
+                ..digest_trunk("Registrar", None)
+            },
+        )
+        .await
+        .expect("update");
+        assert_eq!(updated.carrier_identifies_us_by, expected);
+        assert_eq!(
+            trunks::get(database, &tenant, &trunk.id)
+                .await
+                .expect("get")
+                .carrier_identifies_us_by,
+            expected,
+            "read back from storage"
+        );
+    }
+
+    // The database holds the pairing too, so no path around `trunks::checked` can store an account
+    // for a trunk that has none.
+    trunks::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &TrunkSettings {
+            carrier_identifies_us_by: Identification::TrunkAccount,
+            ..digest_trunk("Registrar", None)
+        },
+    )
+    .await
+    .expect("recognised by the account");
+    let refused = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE trunks SET authentication = 'ip', username = NULL, password = NULL
+             WHERE id = $1::text::uuid",
+            &[&trunk.id.as_str()],
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "a trunk recognised by its account cannot become one authenticated by address"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_trunk_stored_before_the_setting_keeps_presenting_the_number() {
+    // The backfill, against the real schema: a trunk written by a release from before the column, and
+    // then migrated, must keep doing exactly what it did.
+    let test = TestDatabase::empty().await.expect("test database");
+    let position = MIGRATIONS
+        .iter()
+        .position(|migration| migration.name == "carrier identification")
+        .expect("the carrier identification migration");
+    let mut connection = test.database.get().await.expect("connection");
+    migrate(&mut connection, &MIGRATIONS[..position])
+        .await
+        .expect("the older release migrates");
+    let tenant = TenantId::new(
+        connection
+            .query_one(
+                "INSERT INTO tenants (name, time_zone) VALUES ('Example Office', 'Europe/Amsterdam')
+                 RETURNING id::text",
+                &[],
+            )
+            .await
+            .expect("organisation")
+            .get::<_, String>(0),
+    );
+    connection
+        .execute(
+            "INSERT INTO trunks (tenant_id, name, direction, host, port, transport, authentication)
+             VALUES ($1::text::uuid, 'Carrier', 'both', 'sip.example.com', 5060, 'udp', 'ip')",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("a trunk from before the column");
+
+    migrate(&mut connection, MIGRATIONS)
+        .await
+        .expect("this release migrates");
+    let listed = trunks::list(&test.database, &tenant).await.expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].carrier_identifies_us_by,
+        Identification::PresentedNumber,
+        "a trunk that existed before the setting keeps presenting the number"
+    );
+    drop(connection);
     test.finish().await.expect("cleanup");
 }
 

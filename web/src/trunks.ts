@@ -2,7 +2,14 @@
 // setting again and has the last word (`trunks::checked`); these checks say what is missing before
 // anything is sent.
 
-import type { Trunk, TrunkAuthentication, TrunkDirection, TrunkSettings, TrunkTransport } from "./api/types";
+import type {
+  Trunk,
+  TrunkAuthentication,
+  TrunkCarrierIdentification,
+  TrunkDirection,
+  TrunkSettings,
+  TrunkTransport,
+} from "./api/types";
 
 /** The port a trunk is reached on unless given one, and over TLS. */
 export const DEFAULT_PORT = 5060;
@@ -25,6 +32,21 @@ export const TRANSPORTS: { value: TrunkTransport; label: string }[] = [
   { value: "tls", label: "TLS" },
 ];
 
+/** What the carrier recognises a call out by. Which one a carrier needs is a property of that carrier:
+ *  one looks its account up by the number, another by the account name, and neither accepts the other. */
+export const CARRIER_IDENTIFICATIONS: { value: TrunkCarrierIdentification; label: string; hint: string }[] = [
+  {
+    value: "number",
+    label: "The number we present",
+    hint: "The carrier looks the call up by the number it is from. Most carriers work this way.",
+  },
+  {
+    value: "account",
+    label: "Our account with the carrier",
+    hint: "For a carrier whose account is named after the username, and which refuses a call from anything else. The number to show the called party is sent beside it.",
+  },
+];
+
 /** A trunk's form as typed. Numbers stay text, so a half-typed port stays on screen as it is. */
 export interface TrunkForm {
   name: string;
@@ -33,6 +55,7 @@ export interface TrunkForm {
   port: string;
   transport: TrunkTransport;
   authentication: TrunkAuthentication;
+  carrierIdentifiesUsBy: TrunkCarrierIdentification;
   username: string;
   password: string;
   realm: string;
@@ -60,6 +83,7 @@ export function blankTrunkForm(): TrunkForm {
     port: "",
     transport: "udp",
     authentication: "ip",
+    carrierIdentifiesUsBy: "number",
     username: "",
     password: "",
     realm: "",
@@ -79,6 +103,7 @@ export function trunkForm(trunk: Trunk): TrunkForm {
     port: trunk.port === defaultPort(trunk.transport) ? "" : String(trunk.port),
     transport: trunk.transport,
     authentication: trunk.authentication,
+    carrierIdentifiesUsBy: trunk.carrier_identifies_us_by,
     username: trunk.username ?? "",
     password: "",
     realm: trunk.realm ?? "",
@@ -136,6 +161,9 @@ export function trunkSettings(form: TrunkForm): TrunkSettings {
     port: wholeNumber(form.port),
     transport: form.transport,
     authentication: form.authentication,
+    // A trunk known by its addresses has no account for a carrier to recognise it by, so it presents
+    // the number whatever was chosen before switching to it. The server refuses the other pairing.
+    carrier_identifies_us_by: digest ? form.carrierIdentifiesUsBy : "number",
     username: digest ? filled(form.username) : null,
     // As typed, spaces and all. Empty is none, which keeps the stored password on a change.
     password: digest && form.password !== "" ? form.password : null,
