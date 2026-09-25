@@ -330,7 +330,7 @@ phone_result="$work/phone.result"
 rm -f "$phone_result"
 python3 "$here/tls_phone.py" --host 127.0.0.1 --port "$sips_port" --sni sip.office.test \
   --user 201 --realm sip.office.test --password "$password_201" --result "$phone_result" \
-  --register-wait 25 --invite-wait 45 >"$work/phone.log" 2>&1 &
+  --register-wait 25 --invite-wait 45 --hangup >"$work/phone.log" 2>&1 &
 phone_pid=$!
 
 # The phone's registration reaches siphon-pbx (so siphon-sip holds the binding and its connection too),
@@ -366,13 +366,33 @@ docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
 wait "$phone_pid" || true
 phone_pid=""
 result="$(cat "$phone_result" 2>/dev/null || true)"
-if [ "$result" != INVITE_RECEIVED ] && [ "$result" != ANSWERED ]; then
+case "$result" in
+  INVITE_RECEIVED | ANSWERED | HUNGUP) ;;
+  *)
+    printf -- '--- phone log ---\n' >&2
+    cat "$work/phone.log" >&2
+    printf -- '--- caller log (tail) ---\n' >&2
+    tail -n 30 "$work/sipp-ring.log" >&2
+    fail "the ring did not reach the proxied phone (the phone reached: ${result:-nothing}); re-encrypting the hop is not enough on its own"
+    ;;
+esac
+printf 'the phone behind the proxy was rung over the re-encrypted hop: %s\n' "$result"
+# The address siphon-sip gave the phone for in-dialog requests, for the record: behind the proxy it
+# names the internal hop's own port, which is not the port the phone dialled.
+grep -E '^(REMOTE_TARGET|ROUTE) ' "$work/phone.log" || true
+
+step "the phone can hang the call up itself, over the connection the ring arrived on"
+# The other half of the re-encrypted hop, and the half a ring does not prove. siphon-sip writes the
+# port it BOUND into the Contact and Record-Route it sends a phone (`advertise` sets the host only,
+# `SendSocket::via_sent_by`), and behind this proxy that is the internal hop's port, not the 5061 the
+# phone dialled -- so a request sent to the address it was handed would arrive nowhere. A BYE gets
+# through only because the phone reuses the connection the INVITE came down. If that ever regresses,
+# a phone can answer a call but never end one, and the leg stays up with nothing driving it.
+if [ "$result" != HUNGUP ]; then
   printf -- '--- phone log ---\n' >&2
   cat "$work/phone.log" >&2
-  printf -- '--- caller log (tail) ---\n' >&2
-  tail -n 30 "$work/sipp-ring.log" >&2
-  fail "the ring did not reach the proxied phone (the phone reached: ${result:-nothing}); re-encrypting the hop is not enough on its own"
+  fail "the proxied phone could not end the call it answered (it reached: ${result:-nothing}); an in-dialog request from a phone is not surviving the re-encrypted hop"
 fi
-printf 'the phone behind the proxy was rung over the re-encrypted hop: %s\n' "$result"
+printf 'the proxied phone ended its own call: siphon-sip answered the BYE it sent up the reused connection\n'
 
 step "passed"

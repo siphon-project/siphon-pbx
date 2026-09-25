@@ -20,12 +20,20 @@ Usage:
   tls_phone.py --host H --port P --sni NAME --user 201 --realm sip.example.test \
                --password SECRET --result FILE [--register-wait 20] [--invite-wait 25]
 
-It prints progress markers (REGISTERED, INVITE_RECEIVED, ANSWERED) and writes the last one reached to
---result, so the caller can assert exactly how far the exchange got. Exit status is 0 once the INVITE
-was received.
+It answers whatever media the offer asks for, SRTP included. A rung leg is anchored at the relay with
+the `phone` media profile, so the offer that reaches a phone is SAVP; answering it with plain RTP and no
+a=crypto makes the relay reject the answer ("SAVP answer: missing a=crypto"), and siphon-sip then
+releases the answered leg and concludes the call 500. That is the relay being right and a phone being
+wrong -- a real Yealink answers SRTP -- so this phone echoes the offered crypto tag and suite with a key
+of its own.
+
+It prints progress markers (REGISTERED, INVITE_RECEIVED, ANSWERED, HUNGUP) and writes the last one
+reached to --result, so the caller can assert exactly how far the exchange got. Exit status is 0 once
+the INVITE was received.
 """
 
 import argparse
+import base64
 import hashlib
 import re
 import secrets
@@ -42,6 +50,46 @@ def md5_hex(value):
 def header(message, name):
     match = re.search(r"^%s\s*:\s*(.*)$" % re.escape(name), message, re.IGNORECASE | re.MULTILINE)
     return match.group(1).strip() if match else None
+
+
+def all_headers(message, name):
+    """Every value of a header that may repeat, in the order it arrived (Record-Route)."""
+    return [
+        match.group(1).strip()
+        for match in re.finditer(
+            r"^%s\s*:\s*(.*)$" % re.escape(name), message, re.IGNORECASE | re.MULTILINE
+        )
+    ]
+
+
+def offered_media(message):
+    """The transport profile and crypto line to answer an offer with.
+
+    Returns `(profile, crypto)`: the offer's own `m=audio` profile, and, when the offer carries SRTP
+    key material, an `a=crypto` answer naming the tag and suite THIS phone accepts (RFC 4568 section
+    5.1.2 -- an answer names the one accepted tag, never a tag of its own invention) with a key of its
+    own. `crypto` is None for a plain-RTP offer.
+    """
+    profile_match = re.search(r"^m=audio\s+\d+\s+(\S+)", message, re.MULTILINE)
+    profile = profile_match.group(1) if profile_match else "RTP/AVP"
+    crypto_match = re.search(r"^a=crypto:(\S+)\s+(\S+)", message, re.MULTILINE)
+    if not crypto_match:
+        return profile, None
+    # 30 bytes: a 16-byte key and a 14-byte salt, the AES_CM_128 inline parameter.
+    key = base64.b64encode(secrets.token_bytes(30)).decode()
+    return profile, "a=crypto:%s %s inline:%s" % (
+        crypto_match.group(1),
+        crypto_match.group(2),
+        key,
+    )
+
+
+def uri_of(header_value):
+    """The bare URI out of a name-addr (`"x" <sip:..>;tag=1`) or addr-spec header value."""
+    if header_value is None:
+        return None
+    match = re.search(r"<([^>]+)>", header_value)
+    return (match.group(1) if match else header_value.split(";")[0]).strip()
 
 
 def parse_challenge(message):
@@ -145,6 +193,8 @@ def main():
     # RFC 5737 documentation address: unreachable on purpose (see the module docstring).
     parser.add_argument("--contact-host", default="198.51.100.99")
     parser.add_argument("--contact-port", type=int, default=5061)
+    # Hang the answered call up from this end, instead of waiting for the caller to.
+    parser.add_argument("--hangup", action="store_true")
     args = parser.parse_args()
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -217,6 +267,8 @@ def main():
             invite_call_id = header(message, "Call-ID")
             invite_cseq = header(message, "CSeq")
             to_tag = secrets.token_hex(6)
+            media_profile, media_crypto = offered_media(message)
+            print("OFFERED %s%s" % (media_profile, " with crypto" if media_crypto else ""), flush=True)
 
             def respond(status_line, with_sdp=False):
                 lines = [
@@ -230,16 +282,19 @@ def main():
                 ]
                 body = ""
                 if with_sdp:
-                    body = "\r\n".join([
+                    sdp = [
                         "v=0",
                         "o=phone 1 1 IN IP4 %s" % args.contact_host,
                         "s=-",
                         "c=IN IP4 %s" % args.contact_host,
                         "t=0 0",
-                        "m=audio 40000 RTP/AVP 0",
+                        "m=audio 40000 %s 0" % media_profile,
                         "a=rtpmap:0 PCMU/8000",
-                        "",
-                    ])
+                    ]
+                    if media_crypto:
+                        sdp.append(media_crypto)
+                    sdp.append("")
+                    body = "\r\n".join(sdp)
                     lines.append("Content-Type: application/sdp")
                 lines.append("Content-Length: %d" % len(body))
                 lines.append("")
@@ -251,13 +306,70 @@ def main():
             respond("SIP/2.0 200 OK", with_sdp=True)
             record(args.result, "ANSWERED")
 
-            # Best effort from here: soak up the ACK, then a BYE if the caller hangs up. Reaching
-            # ANSWERED is already the proof; do not fail the run on the teardown.
+            # The dialog's remote target, reported so a run shows which address siphon-sip told this
+            # phone to send in-dialog requests to. Behind the proxy that is siphon-sip's own internal
+            # hop -- the port it bound, not the port the phone dialled, because a listener's
+            # `advertise` sets the host only -- so nothing the phone sends there would arrive. What
+            # makes a BYE work is connection reuse, which is what --hangup below proves.
+            remote_target = uri_of(header(message, "Contact"))
+            route_set = [uri_of(value) for value in all_headers(message, "Record-Route")]
+            print("REMOTE_TARGET %s" % (remote_target or "none"), flush=True)
+            for route in route_set:
+                print("ROUTE %s" % route, flush=True)
+
+            def hang_up():
+                """A BYE from this phone, up the connection the ring arrived on."""
+                lines = [
+                    "BYE %s SIP/2.0" % (remote_target or ("sip:%s" % args.realm)),
+                    "Via: SIP/2.0/TLS %s:%d;branch=z9hG4bK%s"
+                    % (args.contact_host, args.contact_port, secrets.token_hex(6)),
+                    "Max-Forwards: 70",
+                ]
+                # The route set, reversed, as a caller-side UA sends it (RFC 3261 section 12.2.1.1).
+                for route in reversed(route_set):
+                    lines.append("Route: <%s>" % route)
+                lines += [
+                    # From and To swap: this request goes the other way down the same dialog.
+                    "From: %s;tag=%s" % (invite_to, to_tag),
+                    "To: %s" % invite_from,
+                    "Call-ID: %s" % invite_call_id,
+                    "CSeq: 2 BYE",
+                    "Content-Length: 0",
+                    "",
+                    "",
+                ]
+                connection.send("\r\n".join(lines))
+                # siphon-sip's answer to a request this phone sent up the reused connection.
+                while True:
+                    answer = connection.read_message()
+                    code = status_code(answer)
+                    if code is None:
+                        continue  # a request of its own crossing ours; not the answer to the BYE
+                    if code >= 200:
+                        record(
+                            args.result,
+                            "HUNGUP" if code < 300 else "HANGUP_REFUSED_%d" % code,
+                        )
+                        return
+
+            # Best effort from here: soak up the ACK, then either hang up from this end or answer the
+            # caller's BYE. Reaching ANSWERED is already the ring's proof; do not fail the run on the
+            # teardown -- tls.sh decides what a missing HUNGUP means.
             try:
                 sock.settimeout(5.0)
                 while True:
-                    follow = connection.read_message()
-                    if request_method(follow) == "BYE":
+                    try:
+                        follow = connection.read_message()
+                    except socket.timeout:
+                        # A real phone hangs up whether or not the ACK showed up.
+                        if args.hangup:
+                            hang_up()
+                        break
+                    method = request_method(follow)
+                    if method == "ACK" and args.hangup:
+                        hang_up()
+                        break
+                    if method == "BYE":
                         connection.send("\r\n".join([
                             "SIP/2.0 200 OK",
                             "Via: %s" % header(follow, "Via"),
