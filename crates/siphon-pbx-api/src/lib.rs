@@ -34,6 +34,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::hostnames::PublicAddress;
+use siphon_pbx_core::message_waiting;
 use siphon_pbx_core::prompts::MAX_PROMPT_BYTES;
 use siphon_pbx_core::seal::MasterKey;
 
@@ -126,6 +127,9 @@ pub struct AppState {
     /// The shared token siphon-sip's REGISTER script presents on the internal registration-ingest
     /// routes, when the telephony stack configures one. Without it those routes are not served.
     pub registration_token: Option<Arc<str>>,
+    /// How a mailbox that changed reaches the phones watching it: the route siphon-sip's script serves
+    /// to send a NOTIFY. Configured together with the token above, so without one nothing is pushed.
+    pub sip_notifier: Option<Arc<message_waiting::Notifier>>,
 }
 
 /// The whole application: API, UI and the middleware around them.
@@ -438,6 +442,14 @@ pub fn router(state: AppState) -> Router {
             .route("/internal/registrations", post(internal::extension))
             .route("/internal/trunk-registrations", post(internal::trunk))
             .route("/internal/gateways", get(internal::gateways))
+            // A lookup, but a POST: it carries SIP identities verbatim rather than URL-encoded into a
+            // query string, and its answer is never to be cached anywhere.
+            .route("/internal/message-waiting", post(internal::message_waiting))
+            .route(
+                "/internal/message-waiting/subscribed",
+                post(internal::subscribed),
+            )
+            .route("/internal/message-waiting/ended", post(internal::ended))
             .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
     });
 

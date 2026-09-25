@@ -12,6 +12,9 @@
 # The MCP client the end-to-end check installs from its lockfile; CI only, never committed.
 /deploy/e2e/mcp-client/node_modules
 
+# Byte-code from running the script tests (deploy/e2e/test_*.py) in place.
+__pycache__/
+
 # Local tooling / editor scratch, never committed.
 CLAUDE.md
 AGENTS.md

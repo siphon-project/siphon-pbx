@@ -27,6 +27,7 @@ pub mod invites;
 pub mod linphone;
 pub mod live_calls;
 pub mod mailboxes;
+pub mod message_waiting;
 pub mod migrate;
 pub mod operators;
 pub mod organisation;

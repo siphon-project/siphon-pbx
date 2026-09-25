@@ -82,6 +82,7 @@ pub async fn message_audio(
 ) -> ApiResult<axum::response::Response> {
     let audio = voicemail::audio(
         &state.database,
+        state.sip_notifier.as_deref(),
         &user.tenant_id,
         &MailboxId::from(mailbox),
         &message,
@@ -104,6 +105,7 @@ pub async fn delete_message(
 ) -> ApiResult<StatusCode> {
     voicemail::delete(
         &state.database,
+        state.sip_notifier.as_deref(),
         &user.tenant_id,
         &MailboxId::from(mailbox),
         &message,

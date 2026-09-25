@@ -218,6 +218,17 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0023_extension_mailboxes.sql"),
     },
+    // Expanding: it adds whether a voicemail message has been heard, and the subscriptions watching an
+    // extension's summary. A release that knows neither goes on saving and deleting messages; the new
+    // column defaults to false, so every message it writes reads as unheard, and the phones learn the
+    // count on their next refresh. Which extension's light a mailbox drives is migration 23's ownership
+    // column, not a second one of its own.
+    Migration {
+        version: 24,
+        name: "message waiting",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0024_message_waiting.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -372,6 +372,8 @@ export interface VoicemailMessage {
   caller_name: string | null;
   received_at: string;
   duration_ms: number;
+  /** Played back at least once. An unheard message is what keeps the waiting light on. */
+  heard: boolean;
 }
 
 export interface Mailbox {
@@ -379,7 +381,10 @@ export interface Mailbox {
   name: string;
   greeting: string | null;
   max_message_secs: number | null;
-  /** The extension this mailbox belongs to, or null for one a team shares. */
+  /**
+   * The extension this mailbox belongs to, or null for one a team shares. It is also whose phone shows
+   * its message-waiting light: a phone is told about the mailbox it owns and no other.
+   */
   extension: string | null;
 }
 

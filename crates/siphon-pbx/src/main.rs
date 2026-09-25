@@ -41,7 +41,9 @@ use siphon_pbx_core::db::Database;
 use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
 use siphon_pbx_core::siphon_sip::RegistrantEntry;
-use siphon_pbx_core::{hostnames, instances, operators, password, sip_credentials, trunks};
+use siphon_pbx_core::{
+    hostnames, instances, message_waiting, operators, password, sip_credentials, trunks,
+};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
@@ -321,6 +323,22 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
     if registration_token.is_some() {
         tracing::info!("registration-state ingest is enabled");
     }
+    // How a mailbox that changed reaches the phones watching it: the route siphon-sip's script serves to
+    // send a NOTIFY, presenting the same shared token. Without the token there is no telephony stack and
+    // nothing can have subscribed, so there is nothing to push either. A URL that is not an address and
+    // a port stops the process now rather than at the first message left.
+    let sip_notifier: Option<Arc<message_waiting::Notifier>> = registration_token
+        .as_deref()
+        .map(|token| message_waiting::Notifier::new(&config.sip_notify_url, token))
+        .transpose()
+        .map_err(|error| format!("cannot use {}: {error}", environment::SIP_NOTIFY_URL))?
+        .map(Arc::new);
+    if sip_notifier.is_some() {
+        tracing::info!(
+            url = %config.sip_notify_url,
+            "a mailbox that changes is pushed to siphon-sip, so a phone's message-waiting light follows it"
+        );
+    }
 
     let database = Database::new(&config.database).map_err(|error| error.to_string())?;
     database
@@ -395,6 +413,7 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
                     std::env::var_os("SIPHON_PBX_RECORDINGS_DIR")
                         .map(std::path::PathBuf::from)
                         .unwrap_or_else(|| "/recordings".into()),
+                    sip_notifier.clone(),
                 )),
                 resolver: Arc::new(DatabaseResolver::new(database.clone())),
                 history: Arc::new(DatabaseHistory::new(database.clone())),
@@ -432,6 +451,7 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         )),
         master_key,
         registration_token,
+        sip_notifier,
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),

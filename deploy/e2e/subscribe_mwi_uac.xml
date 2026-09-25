@@ -1,0 +1,290 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A phone watching its own mailbox: the message-waiting indication of RFC 3842, over the message-summary
+  event package of RFC 6665. The whole life of one subscription, against the real stack:
+
+    1. SUBSCRIBE, the 401 challenge, the credentialed SUBSCRIBE;
+    2. the first NOTIFY, carrying the counts the mailbox holds right now;
+    3. a NOTIFY after a message is left in it by a real call;
+    4. a NOTIFY after one of its messages is played back through the API (which is what marks a message
+       heard, and what puts the light out);
+    5. SUBSCRIBE with Expires: 0, and the terminating NOTIFY that ends it.
+
+  Steps 3 and 4 are the point: a count that changes has to reach the phone without it asking. Nothing
+  here polls or retries — each NOTIFY is one the stack sent by itself.
+
+  telephony.sh writes the expected account over MESSAGE_ACCOUNT, and each NOTIFY's expected light and
+  count pair over FIRST_WAITING/FIRST_COUNTS, SECOND_*, THIRD_* — so the light going on and out is part
+  of what is asserted, not only the numbers. A `check_it` regexp that does not match fails the call, so
+  a wrong count is a failed run, not a log line. They are substituted rather than read from the -inf file
+  because SIPp does not expand its keywords inside a `regexp` attribute. An -inf file gives:
+
+    [field0]   the SIP domain (the realm, and the resource's host)
+    [field1]   the extension number (the subscriber and the resource)
+    [field2]   a token unique to this run, in each Via branch — SIPp's own [branch] is not unique
+               across processes, and a repeated branch from one source port is one transaction to the
+               server, which would replay an earlier run's response (register_uac.xml explains it)
+    -au / -ap  the digest username and password
+
+  RFC 6665 section 4.2.1 lets the first NOTIFY arrive before the SUBSCRIBE's 200, and it does here:
+  siphon-sip performs a script's reply once the handler has returned, while the NOTIFY the handler sends
+  leaves inside it. Either order is handled, through the `_unexp.main` handler at the end rather than an
+  optional recv in the flow — a response landing a fraction of a millisecond after the NOTIFY arrives
+  while this scenario is at a send, which is where SIPp aborts a call unless that handler exists.
+
+  Each NOTIFY's own headers are captured rather than read back with [last_*]: a SUBSCRIBE response
+  arriving in between would otherwise become "the last message" and the 200 we send would echo its
+  headers instead of the NOTIFY's.
+-->
+<scenario name="Message-waiting subscription">
+
+  <send retrans="500" start_txn="challenge">
+    <![CDATA[
+
+SUBSCRIBE sip:[field1]@[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field2]-1
+From: <sip:[field1]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>
+Call-ID: [call_id]
+CSeq: 1 SUBSCRIBE
+Contact: <sip:[field1]@[local_ip]:[local_port];transport=[transport]>
+Event: message-summary
+Accept: application/simple-message-summary
+Expires: 300
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="401" response_txn="challenge" auth="true" timeout="5000" />
+
+  <send retrans="500" start_txn="subscribe">
+    <![CDATA[
+
+SUBSCRIBE sip:[field1]@[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field2]-2
+From: <sip:[field1]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>
+Call-ID: [call_id]
+CSeq: 2 SUBSCRIBE
+Contact: <sip:[field1]@[local_ip]:[local_port];transport=[transport]>
+Event: message-summary
+Accept: application/simple-message-summary
+Expires: 300
+[authentication]
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The mailbox as it stands: the account it is for, the counts, and an active subscription. -->
+  <recv request="NOTIFY" timeout="15000">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" check_it="true" assign_to="notify_via" />
+      <ereg regexp=".*" search_in="hdr" header="From:" check_it="true" assign_to="notify_from" />
+      <ereg regexp=".*" search_in="hdr" header="To:" check_it="true" assign_to="notify_to" />
+      <ereg regexp=".*" search_in="hdr" header="Call-ID:" check_it="true" assign_to="notify_call_id" />
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" check_it="true" assign_to="notify_cseq" />
+      <ereg regexp="tag=([^;&gt;[:space:]]+)" search_in="hdr" header="From:" check_it="true" assign_to="tag_header,notifier_tag" />
+      <ereg regexp="application/simple-message-summary" search_in="hdr" header="Content-Type:" check_it="true" assign_to="body_type" />
+      <ereg regexp="active;expires=" search_in="hdr" header="Subscription-State:" check_it="true" assign_to="state_header" />
+      <!-- MESSAGE_ACCOUNT, not [field1]@[field0]: SIPp does not substitute its keywords inside a regexp
+           attribute, so a field there would be matched literally and never hit. -->
+      <ereg regexp="Message-Account: MESSAGE_ACCOUNT" search_in="msg" check_it="true" assign_to="account_line" />
+      <ereg regexp="Messages-Waiting: FIRST_WAITING" search_in="msg" check_it="true" assign_to="waiting_line" />
+      <ereg regexp="Voice-Message: FIRST_COUNTS" search_in="msg" check_it="true" assign_to="counts_line" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+Via: [$notify_via]
+From: [$notify_from]
+To: [$notify_to]
+Call-ID: [$notify_call_id]
+CSeq: [$notify_cseq]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <nop next="subscribed" test="response_seen" />
+  <recv response="200" response_txn="subscribe" timeout="5000">
+    <action>
+      <assign assign_to="response_seen" value="1" />
+    </action>
+  </recv>
+  <label id="subscribed" />
+
+  <!-- A message is left in the mailbox by a call placed while this subscription is up. -->
+  <recv request="NOTIFY" timeout="40000">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" check_it="true" assign_to="notify_via" />
+      <ereg regexp=".*" search_in="hdr" header="From:" check_it="true" assign_to="notify_from" />
+      <ereg regexp=".*" search_in="hdr" header="To:" check_it="true" assign_to="notify_to" />
+      <ereg regexp=".*" search_in="hdr" header="Call-ID:" check_it="true" assign_to="notify_call_id" />
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" check_it="true" assign_to="notify_cseq" />
+      <ereg regexp="Messages-Waiting: SECOND_WAITING" search_in="msg" check_it="true" assign_to="waiting_line" />
+      <ereg regexp="Voice-Message: SECOND_COUNTS" search_in="msg" check_it="true" assign_to="counts_line" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+Via: [$notify_via]
+From: [$notify_from]
+To: [$notify_to]
+Call-ID: [$notify_call_id]
+CSeq: [$notify_cseq]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- One of its messages is played back, so it counts as old from here on. -->
+  <recv request="NOTIFY" timeout="40000">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" check_it="true" assign_to="notify_via" />
+      <ereg regexp=".*" search_in="hdr" header="From:" check_it="true" assign_to="notify_from" />
+      <ereg regexp=".*" search_in="hdr" header="To:" check_it="true" assign_to="notify_to" />
+      <ereg regexp=".*" search_in="hdr" header="Call-ID:" check_it="true" assign_to="notify_call_id" />
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" check_it="true" assign_to="notify_cseq" />
+      <ereg regexp="Messages-Waiting: THIRD_WAITING" search_in="msg" check_it="true" assign_to="waiting_line" />
+      <ereg regexp="Voice-Message: THIRD_COUNTS" search_in="msg" check_it="true" assign_to="counts_line" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+Via: [$notify_via]
+From: [$notify_from]
+To: [$notify_to]
+Call-ID: [$notify_call_id]
+CSeq: [$notify_cseq]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Expires: 0 ends it, in the dialog the notifier's tag identifies. Every SUBSCRIBE is authenticated,
+       an in-dialog one included, and a nonce is not good for a second request — so this is two steps
+       like the first one, sent without credentials to be challenged afresh. -->
+  <send retrans="500" start_txn="unsubscribe_challenge">
+    <![CDATA[
+
+SUBSCRIBE sip:[field1]@[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field2]-3
+From: <sip:[field1]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>;tag=[$notifier_tag]
+Call-ID: [call_id]
+CSeq: 3 SUBSCRIBE
+Contact: <sip:[field1]@[local_ip]:[local_port];transport=[transport]>
+Event: message-summary
+Accept: application/simple-message-summary
+Expires: 0
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="401" response_txn="unsubscribe_challenge" auth="true" timeout="5000" />
+
+  <send retrans="500" start_txn="unsubscribe">
+    <![CDATA[
+
+SUBSCRIBE sip:[field1]@[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field2]-4
+From: <sip:[field1]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>;tag=[$notifier_tag]
+Call-ID: [call_id]
+CSeq: 4 SUBSCRIBE
+Contact: <sip:[field1]@[local_ip]:[local_port];transport=[transport]>
+Event: message-summary
+Accept: application/simple-message-summary
+Expires: 0
+[authentication]
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="NOTIFY" timeout="15000">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" check_it="true" assign_to="notify_via" />
+      <ereg regexp=".*" search_in="hdr" header="From:" check_it="true" assign_to="notify_from" />
+      <ereg regexp=".*" search_in="hdr" header="To:" check_it="true" assign_to="notify_to" />
+      <ereg regexp=".*" search_in="hdr" header="Call-ID:" check_it="true" assign_to="notify_call_id" />
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" check_it="true" assign_to="notify_cseq" />
+      <ereg regexp="terminated;reason=deactivated" search_in="hdr" header="Subscription-State:" check_it="true" assign_to="state_header" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+Via: [$notify_via]
+From: [$notify_from]
+To: [$notify_to]
+Call-ID: [$notify_call_id]
+CSeq: [$notify_cseq]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <nop next="done" test="unsubscribe_seen" />
+  <recv response="200" response_txn="unsubscribe" timeout="5000">
+    <action>
+      <assign assign_to="unsubscribe_seen" value="1" />
+    </action>
+  </recv>
+  <label id="done" />
+  <nop next="end" />
+
+  <!-- Either SUBSCRIBE's own 200 can land while this scenario is at a send or a nop: siphon-sip performs
+       a script's reply after the handler has returned, so the NOTIFY the handler sent overtakes it, and
+       the response then arrives a fraction of a millisecond into the next step. SIPp aborts a call on a
+       message received off a recv step unless the scenario has this handler, which is what it jumps to
+       instead; `_unexp.retaddr` is the step to resume, so the NOTIFY already received is not awaited a
+       second time. Both transactions are handled here, and whichever order a response comes in, the
+       `nop`s above skip the recv that has already been satisfied. -->
+  <label id="_unexp.main" />
+  <recv response="200" response_txn="subscribe" optional="true" next="response_return">
+    <action>
+      <assign assign_to="response_seen" value="1" />
+    </action>
+  </recv>
+  <recv response="200" response_txn="unsubscribe" next="response_return">
+    <action>
+      <assign assign_to="unsubscribe_seen" value="1" />
+    </action>
+  </recv>
+  <label id="response_return" />
+  <nop>
+    <action>
+      <assign assign_to="response_resume" variable="_unexp.retaddr" />
+      <assign assign_to="_unexp.retaddr" value="0" />
+      <jump variable="response_resume" />
+    </action>
+  </nop>
+  <label id="end" />
+
+  <Reference variables="tag_header,state_header,body_type,account_line,waiting_line,counts_line,response_seen,unsubscribe_seen,response_resume" />
+</scenario>

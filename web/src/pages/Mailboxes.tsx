@@ -144,7 +144,8 @@ function Inbox({ mailbox, onClose }: { mailbox: Mailbox; onClose: () => void }) 
         <Empty title="No messages yet"><span>Choose this mailbox in a flow's voicemail block to collect messages.</span></Empty> :
         messages.map((message) => <div className="card panel stack" key={message.id}>
           <div><strong>{message.caller_name || message.caller_number || "Unknown caller"}</strong>
-            {message.caller_name && message.caller_number ? <span className="muted"> · {message.caller_number}</span> : null}</div>
+            {message.caller_name && message.caller_number ? <span className="muted"> · {message.caller_number}</span> : null}
+            {message.heard ? null : <span className="pill ok" style={{ marginLeft: 8 }}>New</span>}</div>
           <div className="muted">{new Date(message.received_at).toLocaleString()} · {duration(message.duration_ms)}</div>
           <audio controls preload="none" src={api.mailboxes.messageAudio(mailbox.id, message.id)} style={{ width: "100%" }} aria-label="Recorded message" />
           <div className="row">

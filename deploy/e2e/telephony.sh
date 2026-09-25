@@ -21,6 +21,14 @@
 #   the call log                     lists every call a flow took, newest first, and not the 404
 #   a provisioning link              returns the digest that stack just authenticated a REGISTER
 #                                    with, once, and is refused a second time
+#   a SUBSCRIBE it may not make      489 for a package that is not served, 406 for a body type that
+#                                      cannot be taken, 403 for another extension's mailbox, 404 for an
+#                                      extension that owns none, and a second 401 for a domain the
+#                                      phone has no credential in
+#   a SUBSCRIBE for its own mailbox  the counts of the mailbox its extension owns, then a fresh NOTIFY
+#                                      when a message is left in it and another when that message is
+#                                      played back, then Expires: 0 and the terminating NOTIFY
+#                                      (RFC 3842 / RFC 6665)
 #
 # The ring case proves the dial verb is wired end to end against the real stack (the extension is not
 # registered, so siphon-sip answers "no contact"). Ringing a phone that actually answers, and the media
@@ -231,6 +239,31 @@ register_phone() {
     -sf /scenarios/register_uac.xml -inf /scenarios/register.csv -au "$extension" -ap "$password" \
     -m 1 -timeout "$timeout" -i 127.0.0.1 -p 5071 127.0.0.1:5060 \
     >"$work/sipp-register-$extension.log" 2>&1
+}
+
+# subscribe_refused <expected status> <name> <sip domain> <resource extension> <digest username or "">
+#   <its password> <scenario> [sed expression...]: a SUBSCRIBE that has to be answered with that status.
+# An empty username sends no credentials, for the refusals that are answered before the digest.
+subscribe_refused() {
+  local status="$1" name="$2" domain="$3" resource="$4" username="$5" password="$6" scenario="$7"
+  shift 7
+  local program=(-e "s/EXPECTED_STATUS/$status/") expression
+  for expression in "$@"; do
+    program+=(-e "$expression")
+  done
+  sed "${program[@]}" "$here/$scenario" >"$work/scenarios/$name.xml"
+  printf 'SEQUENTIAL\n%s;%s;r%s\n' "$domain" "$resource" "$(date +%s%N)" >"$work/scenarios/$name.csv"
+  local arguments=(-sf "/scenarios/$name.xml" -inf "/scenarios/$name.csv" -m 1 -timeout 30s
+    -i 127.0.0.1 -p 5078 127.0.0.1:5060)
+  if [ -n "$username" ]; then
+    arguments+=(-au "$username" -ap "$password")
+  fi
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" "${arguments[@]}" \
+    >"$work/sipp-$name.log" 2>&1; then
+    tail -n 40 "$work/sipp-$name.log" >&2
+    fail "a SUBSCRIBE for $resource@$domain was not answered $status ($name)"
+  fi
 }
 
 # call_record <call id>: prints what siphon-pbx kept of the call.
@@ -614,6 +647,81 @@ done
 api_call GET /extensions/registrations |
   jq -e 'any(.[]; .number == "201" and (.contacts | length) >= 1)' >/dev/null ||
   fail "extension 201's registration reached siphon-pbx with no contact"
+
+step "a SUBSCRIBE is refused properly: an event package that is not served, a body type that cannot be taken, another extension's mailbox, an extension with no mailbox, another organisation's domain"
+# All four before any subscription is accepted, so none of them can pass because something else worked.
+# 489 and 406 are answered before the digest (the phone is told what is wrong, not asked for a password
+# again); 403 is the policy; and a domain this phone has no credential in never authenticates at all.
+subscribe_refused 489 unsupported-package office.test 201 "" "" subscribe_unsupported_uac.xml \
+  's/EVENT_HEADER/dialog/' 's|ACCEPT_HEADER|application/dialog-info+xml|'
+subscribe_refused 406 unacceptable-body office.test 201 "" "" subscribe_unsupported_uac.xml \
+  's/EVENT_HEADER/message-summary/' 's|ACCEPT_HEADER|application/pidf+xml|'
+subscribe_refused 403 another-extension office.test 202 201 "$password_201" subscribe_refused_uac.xml
+subscribe_refused 401 another-domain other.invalid 201 201 "$password_201" subscribe_refused_uac.xml
+# 204 is the extension created with no mailbox of its own, so it has no summary to be told and is not
+# given a subscription that could only ever report nothing.
+password_204="$(api_call POST /extensions/204/credential | jq -r .password)"
+subscribe_refused 404 no-mailbox office.test 204 204 "$password_204" subscribe_refused_uac.xml
+
+step "a phone subscribes to its own mailbox: the counts now, and a fresh NOTIFY whenever they change"
+# 202's own mailbox, the one it was created with: a phone is told about the mailbox its extension owns,
+# so there is nothing to link and nothing to configure. It is empty here (the earlier internal call left
+# a message in it and that message was deleted), so the light starts out. Each later NOTIFY is one
+# siphon-pbx pushed to siphon-sip's own route the moment the mailbox changed: nothing polls, and nothing
+# asks the phone to.
+own_202="$(api_call GET /extensions | jq -r '.[] | select(.number == "202") | .mailbox')"
+[ -n "$own_202" ] && [ "$own_202" != null ] || fail "extension 202 has no mailbox of its own"
+[ "$(api_call GET "/mailboxes/$own_202/messages" | jq length)" = 0 ] ||
+  fail "202's own mailbox is not empty at the start of this step"
+password_202="$(api_call POST /extensions/202/credential | jq -r .password)"
+[ -n "$password_202" ] && [ "$password_202" != null ] || fail "no credential was issued for extension 202"
+
+# The subscriber runs in the background: it holds the subscription open while this script changes what
+# the mailbox holds, which is the only way to prove a change reaches the phone unasked.
+sed -e 's|MESSAGE_ACCOUNT|sip:202@office.test|' \
+  -e 's|FIRST_WAITING|no|' -e 's|FIRST_COUNTS|0/0|' \
+  -e 's|SECOND_WAITING|yes|' -e 's|SECOND_COUNTS|1/0|' \
+  -e 's|THIRD_WAITING|no|' -e 's|THIRD_COUNTS|0/1|' \
+  "$here/subscribe_mwi_uac.xml" >"$work/scenarios/subscribe_mwi_uac.xml"
+printf 'SEQUENTIAL\noffice.test;202;r%s\n' "$(date +%s%N)" >"$work/scenarios/subscribe_mwi.csv"
+# -trace_err, and $work mounted writable for it: a body or a header that does not match is a failed call
+# and nothing more on the screen, so the error file is the only thing that says which assertion it was.
+docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" \
+  "$sipp_image" \
+  -sf /scenarios/subscribe_mwi_uac.xml -inf /scenarios/subscribe_mwi.csv \
+  -au 202 -ap "$password_202" -m 1 -timeout 180s -i 127.0.0.1 -p 5076 \
+  -trace_err -error_file /out/sipp-subscribe-mwi-errors.log 127.0.0.1:5060 \
+  >"$work/sipp-subscribe-mwi.log" 2>&1 &
+subscriber=$!
+wait_for_logged siphon-sip "message-summary subscription 202@office.test" 1
+
+# A message left by a real call, then that message played back: each is one change, and each has to
+# arrive as its own NOTIFY (the scenario fails the call on any other count). 202 is not registered, so
+# the call to it falls through to the mailbox it owns, which answers and records.
+cp "$here/invite_auto_ring_voicemail_uac.xml" "$work/scenarios/invite_auto_ring_voicemail_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_auto_ring_voicemail_uac.xml -i 127.0.0.1 -p 5077 -mi 127.0.0.1 -mp 6077 \
+  -s 202 -cid_str "e2e-voicemail-mwi-$run@example.invalid" -m 1 -timeout 30s \
+  -timeout_error 127.0.0.1:5060 >"$work/sipp-voicemail-mwi.log" 2>&1 ||
+  fail "the call that leaves a message in 202's own mailbox failed"
+for _ in $(seq 30); do
+  [ "$(api_call GET "/mailboxes/$own_202/messages" | jq length)" = 1 ] && break
+  sleep 0.5
+done
+[ "$(api_call GET "/mailboxes/$own_202/messages" | jq length)" = 1 ] ||
+  fail "the message was not saved in 202's own mailbox"
+api_call GET "/mailboxes/$own_202/messages/$(api_call GET "/mailboxes/$own_202/messages" |
+  jq -r '.[0].id')/audio" >/dev/null
+api_call GET "/mailboxes/$own_202/messages" | jq -e '[.[] | select(.heard)] | length == 1' >/dev/null ||
+  fail "playing the message back did not mark it heard"
+wait "$subscriber" || {
+  tail -n 40 "$work/sipp-subscribe-mwi-errors.log" >&2 2>/dev/null || true
+  tail -n 40 "$work/sipp-subscribe-mwi.log" >&2
+  fail "the message-waiting subscription did not get every summary it should"
+}
+# The subscription is gone with it: the script drops what it holds when the phone unsubscribes.
+wait_for_logged siphon-sip "message-summary subscription 202@office.test from" 2
 
 step "a provisioning link hands a phone the very credential this stack just accepted, and only once"
 # The digest in the document has to be the one siphon-sip authenticated the REGISTER above against:

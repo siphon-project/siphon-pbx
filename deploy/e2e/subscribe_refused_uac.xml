@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A credentialed phone subscribing to something it may not watch: the digest dance, then the refusal.
+  telephony.sh writes the resource and EXPECTED_STATUS, and uses it for both halves of the policy:
+
+    another extension of its own organisation   403, on the resource — a phone watches its own mailbox
+                                                and nothing else
+    its own number in another SIP domain        401 again, on the credential — the challenge is for the
+                                                resource's realm, and its digest is only good for its
+                                                own organisation's
+
+  The second case never authenticates, so the second 401 is the assertion: the subscription is refused
+  before any policy is consulted, because the identity was never established in that realm.
+
+    [field0]   the SIP domain of the resource (the realm challenged)
+    [field1]   the resource's extension number
+    [field2]   a token unique to this run, in each Via branch (register_uac.xml explains why)
+    -au / -ap  the digest username and password, which are the subscriber's own
+-->
+<scenario name="SUBSCRIBE refused">
+
+  <send retrans="500" start_txn="challenge">
+    <![CDATA[
+
+SUBSCRIBE sip:[field1]@[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field2]-1
+From: <sip:[field1]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>
+Call-ID: [call_id]
+CSeq: 1 SUBSCRIBE
+Contact: <sip:[field1]@[local_ip]:[local_port];transport=[transport]>
+Event: message-summary
+Accept: application/simple-message-summary
+Expires: 300
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="401" response_txn="challenge" auth="true" timeout="5000" />
+
+  <send retrans="500" start_txn="subscribe">
+    <![CDATA[
+
+SUBSCRIBE sip:[field1]@[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field2]-2
+From: <sip:[field1]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>
+Call-ID: [call_id]
+CSeq: 2 SUBSCRIBE
+Contact: <sip:[field1]@[local_ip]:[local_port];transport=[transport]>
+Event: message-summary
+Accept: application/simple-message-summary
+Expires: 300
+[authentication]
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="EXPECTED_STATUS" response_txn="subscribe" timeout="5000" />
+
+</scenario>

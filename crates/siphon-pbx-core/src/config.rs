@@ -22,6 +22,8 @@ pub const DEFAULT_DATABASE_URL: &str = "postgresql://siphon_pbx@localhost:5432/s
 pub const DEFAULT_POOL_SIZE: usize = 16;
 /// The control-plane application name siphon-sip hands calls to, unless configured otherwise.
 pub const DEFAULT_CONTROL_APP: &str = "pbx";
+/// Where siphon-sip's script serves the message-summary push route in the shipped telephony stack.
+pub const DEFAULT_SIP_NOTIFY_URL: &str = "http://127.0.0.1:8090";
 
 /// A configuration problem, reported before anything starts.
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +93,18 @@ pub struct Config {
     /// routes are served and require it. Only the telephony stack needs it.
     #[serde(default)]
     pub registration_token_file: Option<PathBuf>,
+    /// Where siphon-sip's script serves the route that sends a NOTIFY, as `http://<ip>:<port>`. A
+    /// mailbox whose messages change is pushed there, so a phone's message-waiting light follows the
+    /// mailbox. It shares the registration token, so without one nothing is pushed. Only the telephony
+    /// stack sets it; the default is the loopback address the stack's script listens on.
+    #[serde(default = "default_sip_notify_url")]
+    pub sip_notify_url: String,
+}
+
+/// Where siphon-sip's script listens for a message-summary push in the shipped stack: loopback in the
+/// network namespace it shares with siphon-pbx (`deploy/siphon-sip/http.yaml`).
+fn default_sip_notify_url() -> String {
+    DEFAULT_SIP_NOTIFY_URL.to_owned()
 }
 
 /// How to reach Postgres.
@@ -144,6 +158,7 @@ impl Default for Config {
             master_key_file: None,
             sip_auth_password_file: None,
             registration_token_file: None,
+            sip_notify_url: default_sip_notify_url(),
         }
     }
 }
@@ -181,6 +196,7 @@ pub mod environment {
     pub const MASTER_KEY_FILE: &str = "SIPHON_PBX_MASTER_KEY_FILE";
     pub const SIP_AUTH_PASSWORD_FILE: &str = "SIPHON_PBX_SIP_AUTH_PASSWORD_FILE";
     pub const REGISTRATION_TOKEN_FILE: &str = "SIPHON_PBX_REGISTRATION_TOKEN_FILE";
+    pub const SIP_NOTIFY_URL: &str = "SIPHON_PBX_SIP_NOTIFY_URL";
     pub const CONTROL_URL: &str = "SIPHON_PBX_CONTROL_URL";
     pub const CONTROL_APP: &str = "SIPHON_PBX_CONTROL_APP";
     pub const CONTROL_TOKEN_FILE: &str = "SIPHON_PBX_CONTROL_TOKEN_FILE";
@@ -252,6 +268,9 @@ impl Config {
         }
         if let Some(path) = lookup(environment::REGISTRATION_TOKEN_FILE) {
             config.registration_token_file = Some(PathBuf::from(path));
+        }
+        if let Some(url) = lookup(environment::SIP_NOTIFY_URL) {
+            config.sip_notify_url = url;
         }
         config.control = control_from(
             config.control.take(),

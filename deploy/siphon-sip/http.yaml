@@ -1,10 +1,29 @@
-# The http extension's config. Its only purpose is to exist: siphon-sip injects the scriptable `http`
-# namespace only when `extensions.http` in siphon.yaml resolves to a loadable file, and the REGISTER
-# script (pbx_register.py) uses that namespace to push registration state back to siphon-pbx.
+# The http extension's config. siphon-sip injects the scriptable `http` namespace only when
+# `extensions.http` in siphon.yaml resolves to a loadable file, and the script (pbx_register.py) uses
+# that namespace in both directions:
 #
-# No inbound servers and no named clients: the script builds an outbound client inline
-# (http.Client(base_url=...)), so an empty client set is all that is needed.
+#   out  it pushes registration state and subscription state to siphon-pbx's internal routes, with an
+#        inline client (http.Client(base_url=...)), which needs no entry here;
+#   in   it serves the route siphon-pbx pushes a changed mailbox to, so a phone's message-waiting light
+#        follows the mailbox instead of a poll. That needs the listener below.
 #
-# Mounted read-only into siphon-sip. Do not put secrets here (the registration token is read from the
-# secrets volume, not from this file).
+# Loopback only. siphon-sip, siphon-rtp and siphon-pbx share one network namespace (or the host's), so
+# siphon-pbx reaches this at 127.0.0.1 and nothing outside the machine can. The route also requires the
+# shared registration token besides, because it makes this node send SIP to a phone; the script reads
+# that token from the secrets volume, so it is not in this file.
+#
+# Mounted read-only into siphon-sip. Do not put secrets here.
+#
+# The address is written out rather than taken from the environment: siphon-http reads this file straight
+# into serde_yaml and expands nothing (`siphon-http/src/config.rs`), whatever its own documentation says,
+# and an unexpanded `${...}` fails as "listener failed: invalid socket address syntax" while the process
+# carries on with no listener at all. Filed upstream. Keep it in step with SIPHON_PBX_SIP_NOTIFY_URL in
+# docker-compose.telephony.yml, which is what siphon-pbx pushes to.
+servers:
+  - listen: "127.0.0.1:8090"
+    # A push carries one rendered message-summary body, so a few hundred bytes. Anything larger is not
+    # one, and a request that cannot be answered promptly is not worth holding a driver for.
+    max_body_bytes: 8192
+    request_timeout_ms: 2000
+
 clients: {}

@@ -91,6 +91,7 @@ impl App {
             )),
             master_key,
             registration_token: None,
+            sip_notifier: None,
         };
         Self {
             router: router(state.clone()),
@@ -3335,6 +3336,7 @@ async fn voicemail_audio_and_deletion_require_the_mailbox_owners_session() {
     let tenant = tenant_of(&test, "office.test").await;
     voicemail::save(
         &test.database,
+        None,
         &voicemail::Recording {
             tenant: &tenant,
             mailbox: &MailboxId::from(id),
@@ -6702,6 +6704,311 @@ async fn a_pushed_registration_becomes_visible_to_the_organisation() {
             .is_empty()
     );
 
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_phone_is_told_its_own_mailbox_summary_and_refused_every_other_resource() {
+    use siphon_pbx_core::voicemail;
+    use siphon_pbx_flow::ids::MailboxId;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+            json!({ "sip_domain": "office.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    // The mailbox extension 201 was created with. Its phone is told about that one and no other,
+    // because the summary names its own account.
+    let mailbox_id = office
+        .get("/api/v1/extensions")
+        .await
+        .body
+        .as_array()
+        .expect("extensions")
+        .iter()
+        .find(|extension| extension["number"] == "201")
+        .and_then(|extension| extension["mailbox"].as_str())
+        .expect("extension 201 owns a mailbox")
+        .to_owned();
+    // An extension created without one has nothing to subscribe to at all.
+    let lift = office
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "205", "name": "Goods lift", "voicemail": false }),
+        )
+        .await;
+    assert_eq!(lift.status, StatusCode::CREATED, "{}", lift.body);
+    assert!(lift.body["mailbox"].is_null());
+
+    let mut ingest = office.with_registration_token("t0ken");
+    let ask = |subscriber: &str, target: &str, realm: &str| json!({ "realm": realm, "subscriber": subscriber, "target": target });
+    let path = "/internal/message-waiting";
+
+    // The route is siphon-sip's alone: no token, a wrong one or a browser Origin is refused.
+    for (token, origin) in [(None, false), (Some("nope"), false), (Some("t0ken"), true)] {
+        let refused = ingest
+            .push(path, token, origin, ask("201", "201", "office.test"))
+            .await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    }
+
+    // A realm no organisation has, and a phone asking for another extension or holding an identity
+    // that is not an extension at all.
+    let elsewhere = ingest
+        .push(path, Some("t0ken"), false, ask("201", "201", "nobody.test"))
+        .await;
+    assert_eq!(elsewhere.status, StatusCode::NOT_FOUND);
+    let watching_another = ingest
+        .push(path, Some("t0ken"), false, ask("201", "202", "office.test"))
+        .await;
+    assert_eq!(watching_another.status, StatusCode::FORBIDDEN);
+    let not_an_extension = ingest
+        .push(path, Some("t0ken"), false, ask("777", "777", "office.test"))
+        .await;
+    assert_eq!(not_an_extension.status, StatusCode::FORBIDDEN);
+
+    // An extension of the organisation that owns no mailbox: there is no summary to keep up to date, so
+    // the subscription is refused rather than accepted with a count that never changes.
+    let no_mailbox = ingest
+        .push(path, Some("t0ken"), false, ask("205", "205", "office.test"))
+        .await;
+    assert_eq!(no_mailbox.status, StatusCode::NOT_FOUND);
+
+    // Its own mailbox, empty: the light is out.
+    let summary = |reply: &Reply| reply.body["body"].as_str().expect("a body").to_owned();
+    let empty = ingest
+        .push(path, Some("t0ken"), false, ask("201", "201", "office.test"))
+        .await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(
+        empty.body["content_type"],
+        "application/simple-message-summary"
+    );
+    assert_eq!(
+        summary(&empty),
+        "Messages-Waiting: no\r\nMessage-Account: sip:201@office.test\r\nVoice-Message: 0/0 (0/0)\r\n"
+    );
+
+    // A message left in it puts the light on.
+    let tenant = tenant_of(&test, "office.test").await;
+    voicemail::save(
+        &test.database,
+        None,
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &MailboxId::from(mailbox_id.clone()),
+            key: "message-waiting-recording",
+            sip_call_id: "summary@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(),
+    )
+    .await
+    .expect("a saved message");
+    let left = ingest
+        .push(path, Some("t0ken"), false, ask("201", "201", "office.test"))
+        .await;
+    assert!(
+        summary(&left).starts_with("Messages-Waiting: yes\r\n"),
+        "{}",
+        left.body
+    );
+    assert!(
+        summary(&left).contains("Voice-Message: 1/0 (0/0)\r\n"),
+        "{}",
+        left.body
+    );
+
+    // Playing it back counts as hearing it: the light goes out and the message counts as old.
+    let messages = office
+        .get(&format!("/api/v1/mailboxes/{mailbox_id}/messages"))
+        .await;
+    let message_id = messages.body[0]["id"]
+        .as_str()
+        .expect("a message")
+        .to_owned();
+    assert_eq!(messages.body[0]["heard"], false);
+    let played = office
+        .get(&format!(
+            "/api/v1/mailboxes/{mailbox_id}/messages/{message_id}/audio"
+        ))
+        .await;
+    assert_eq!(played.status, StatusCode::OK);
+    assert_eq!(
+        office
+            .get(&format!("/api/v1/mailboxes/{mailbox_id}/messages"))
+            .await
+            .body[0]["heard"],
+        true
+    );
+    let heard = ingest
+        .push(path, Some("t0ken"), false, ask("201", "201", "office.test"))
+        .await;
+    assert!(
+        summary(&heard).starts_with("Messages-Waiting: no\r\n"),
+        "{}",
+        heard.body
+    );
+    assert!(
+        summary(&heard).contains("Voice-Message: 0/1 (0/0)\r\n"),
+        "{}",
+        heard.body
+    );
+
+    // Deleting it leaves an empty mailbox again.
+    assert_eq!(
+        office
+            .json(
+                "DELETE",
+                &format!("/api/v1/mailboxes/{mailbox_id}/messages/{message_id}"),
+                Value::Null
+            )
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    let emptied = ingest
+        .push(path, Some("t0ken"), false, ask("201", "201", "office.test"))
+        .await;
+    assert!(
+        summary(&emptied).contains("Voice-Message: 0/0 (0/0)\r\n"),
+        "{}",
+        emptied.body
+    );
+
+    // The light follows the mailbox: taken away, the phone has nothing to subscribe to.
+    assert_eq!(
+        office
+            .json(
+                "DELETE",
+                &format!("/api/v1/mailboxes/{mailbox_id}"),
+                Value::Null
+            )
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    let gone = ingest
+        .push(path, Some("t0ken"), false, ask("201", "201", "office.test"))
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_subscription_is_remembered_for_the_phone_and_forgotten_when_it_ends() {
+    use siphon_pbx_core::message_waiting;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+            json!({ "sip_domain": "office.test" }),
+        )
+        .await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let mut ingest = office.with_registration_token("t0ken");
+    let subscribed = "/internal/message-waiting/subscribed";
+    let ended = "/internal/message-waiting/ended";
+    let accepted = json!({
+        "realm": "office.test", "extension": "201", "dialog": "7f3a9c", "expires_secs": 300
+    });
+
+    // The routes are siphon-sip's alone, and a push that is not one is refused rather than stored.
+    for (path, token, origin, body) in [
+        (subscribed, None, false, accepted.clone()),
+        (subscribed, Some("nope"), false, accepted.clone()),
+        (subscribed, Some("t0ken"), true, accepted.clone()),
+        (ended, None, false, accepted.clone()),
+    ] {
+        let refused = ingest.push(path, token, origin, body).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    }
+    for malformed in [
+        json!({ "dialog": "7f3a9c" }),
+        json!({
+            "realm": "not a hostname", "extension": "201", "dialog": "7f3a9c", "expires_secs": 300
+        }),
+    ] {
+        let refused = ingest
+            .push(subscribed, Some("t0ken"), false, malformed)
+            .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    }
+    // A SIP domain no organisation has is accepted and ignored, as a registration push is.
+    let elsewhere = ingest
+        .push(
+            subscribed,
+            Some("t0ken"),
+            false,
+            json!({ "realm": "nobody.test", "extension": "201", "dialog": "x", "expires_secs": 300 }),
+        )
+        .await;
+    assert_eq!(elsewhere.status, StatusCode::NO_CONTENT);
+    assert!(
+        message_waiting::watchers(&test.database, &tenant, "201")
+            .await
+            .expect("watchers")
+            .is_empty()
+    );
+
+    // Accepted: the dialog is remembered for that extension, and a refresh keeps it at one.
+    for _ in 0..2 {
+        let stored = ingest
+            .push(subscribed, Some("t0ken"), false, accepted.clone())
+            .await;
+        assert_eq!(stored.status, StatusCode::NO_CONTENT, "{}", stored.body);
+    }
+    assert_eq!(
+        message_waiting::watchers(&test.database, &tenant, "201")
+            .await
+            .expect("watchers"),
+        vec!["7f3a9c".to_owned()]
+    );
+    // A dialog identifier that could not be part of a URL is refused, not stored.
+    let unusable = ingest
+        .push(
+            subscribed,
+            Some("t0ken"),
+            false,
+            json!({ "realm": "office.test", "extension": "201", "dialog": "../etc", "expires_secs": 300 }),
+        )
+        .await;
+    assert_eq!(unusable.status, StatusCode::BAD_REQUEST);
+
+    // Ended: forgotten, and forgetting it again is not an error.
+    for _ in 0..2 {
+        let forgotten = ingest
+            .push(
+                ended,
+                Some("t0ken"),
+                false,
+                json!({ "realm": "office.test", "extension": "201", "dialog": "7f3a9c" }),
+            )
+            .await;
+        assert_eq!(
+            forgotten.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            forgotten.body
+        );
+    }
+    assert!(
+        message_waiting::watchers(&test.database, &tenant, "201")
+            .await
+            .expect("watchers")
+            .is_empty()
+    );
     test.finish().await.expect("cleanup");
 }
 

@@ -52,6 +52,33 @@ loopback and authenticated with a shared token, because the control plane does n
 registrations to a control app yet. The script is deleted when siphon-sip answers REGISTER from
 configuration and reports registrations over the control plane.
 
+The same script answers SUBSCRIBE, for the same reason and with the same split. A subscription is a SIP
+dialog, which siphon-sip holds (`proxy.subscribe_state`), while who may watch what and what a
+notification says belong to siphon-pbx, where the organisations and the mailboxes are. So the script
+authenticates the subscriber against the resource's own SIP domain, asks siphon-pbx over the http
+extension, and turns the answer into a SIP response and a NOTIFY; nothing in the script knows what an
+event package's body looks like, and it keeps no subscriptions of its own. One package is served:
+`message-summary` (RFC 3842), the message-waiting light on a desk phone, whose body siphon-pbx renders
+from the mailbox that extension owns. Which light a mailbox drives is not stored anywhere: it is the
+extension the mailbox belongs to, because the body names that account and no other mailbox's counts could
+truthfully appear in it — a second column saying which light to drive could only disagree. So a phone may
+watch its own extension and nothing else, a mailbox a team shares lights nothing, and an extension whose
+mailbox was taken away is refused rather than given a subscription whose count would never change.
+
+That hop runs in both directions, over the same http extension and the same shared token. The script
+reports each accepted subscription — the dialog id siphon-sip handed out, and the extension it watches —
+to siphon-pbx, which keeps the index, because `subscribe_state` gives a script no way to ask which
+dialogs it holds and because that index has to survive a restart. When a mailbox's messages change (one
+left, one played back, one deleted), siphon-pbx renders the new summary and pushes it to a route the
+script serves on loopback; the script performs the NOTIFY on that dialog. A push for a dialog siphon-sip
+no longer holds is answered `404` and the index entry is dropped, which is how a siphon-sip restart
+settles by itself: its dialogs went with it, the phones re-subscribe, and every accepted SUBSCRIBE —
+refresh included — carries the current summary.
+
+Every other package, including the `dialog` one a busy-lamp field wants, is answered `489 Bad Event`:
+the control plane does not report which rung phone answered a call, so siphon-pbx cannot say whether an
+extension is busy, and a lamp it guessed at would be worse than none.
+
 ### Configuration and credentials
 
 - siphon-pbx **renders siphon-sip's configuration** from its own database onto a volume the siphon-sip

@@ -1109,6 +1109,7 @@ async fn an_extensions_mailbox_goes_with_it_unless_a_flow_records_into_it() {
         .expect("204's own mailbox");
     voicemail::save(
         database,
+        None,
         &voicemail::Recording {
             tenant: &tenant,
             mailbox: &mailbox,
@@ -1206,7 +1207,8 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
         .expect("a shared mailbox");
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-    assert_eq!(report.applied, vec![23]);
+    // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it.
+    assert_eq!(report.applied, vec![23, 24]);
     drop(connection);
 
     let listed = extensions::list(&test.database, &tenant)
@@ -1383,7 +1385,7 @@ async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages()
         caller_name: Some("Caller"),
     };
     assert!(
-        voicemail::save(&test.database, &recording, b"unfinished")
+        voicemail::save(&test.database, None, &recording, b"unfinished")
             .await
             .is_err()
     );
@@ -1395,12 +1397,12 @@ async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages()
     );
     let audio = wav(1500);
     assert_eq!(
-        voicemail::save(&test.database, &recording, &audio)
+        voicemail::save(&test.database, None, &recording, &audio)
             .await
             .unwrap(),
         1500
     );
-    voicemail::save(&test.database, &recording, &audio)
+    voicemail::save(&test.database, None, &recording, &audio)
         .await
         .unwrap();
     let messages = voicemail::list(&test.database, &tenant, &mailbox.id)
@@ -1411,7 +1413,7 @@ async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages()
     assert_eq!(message.caller_number.as_deref(), Some("+15550142"));
     assert_eq!(message.duration_ms, 1500);
     assert_eq!(
-        voicemail::audio(&test.database, &tenant, &mailbox.id, &message.id)
+        voicemail::audio(&test.database, None, &tenant, &mailbox.id, &message.id)
             .await
             .unwrap(),
         audio
@@ -1422,14 +1424,14 @@ async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages()
         Err(Error::NotFound(_))
     ));
     assert!(matches!(
-        voicemail::audio(&test.database, &other, &mailbox.id, &message.id).await,
+        voicemail::audio(&test.database, None, &other, &mailbox.id, &message.id).await,
         Err(Error::NotFound(_))
     ));
     assert!(matches!(
-        voicemail::delete(&test.database, &other, &mailbox.id, &message.id).await,
+        voicemail::delete(&test.database, None, &other, &mailbox.id, &message.id).await,
         Err(Error::NotFound(_))
     ));
-    voicemail::delete(&test.database, &tenant, &mailbox.id, &message.id)
+    voicemail::delete(&test.database, None, &tenant, &mailbox.id, &message.id)
         .await
         .unwrap();
     assert!(
@@ -1439,10 +1441,403 @@ async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages()
             .is_empty()
     );
     assert!(matches!(
-        voicemail::audio(&test.database, &tenant, &mailbox.id, &message.id).await,
+        voicemail::audio(&test.database, None, &tenant, &mailbox.id, &message.id).await,
         Err(Error::NotFound(_))
     ));
     test.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_phones_summary_is_the_mailbox_its_extension_owns_and_goes_when_that_does() {
+    use siphon_pbx_core::message_waiting;
+    use siphon_pbx_core::voicemail;
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    // The organisation was set up with extensions 201 to 204, each with the mailbox of its own. That
+    // ownership *is* the light: a phone subscribes to its own address-of-record and the summary names
+    // that account, so the mailbox it owns is the only one whose counts can truthfully go in it.
+    let mailbox = mailboxes::list(database, &tenant)
+        .await
+        .expect("mailboxes")
+        .into_iter()
+        .find(|mailbox| {
+            mailbox
+                .extension
+                .as_ref()
+                .is_some_and(|owner| owner.as_str() == "201")
+        })
+        .expect("extension 201 owns a mailbox");
+    assert_eq!(
+        message_waiting::summary(database, &tenant, "201", "office.test")
+            .await
+            .expect("a summary")
+            .map(|summary| summary.body()),
+        Some(
+            "Messages-Waiting: no\r\nMessage-Account: sip:201@office.test\r\nVoice-Message: 0/0 (0/0)\r\n"
+                .to_owned()
+        )
+    );
+
+    // A mailbox a team shares lights nothing, however full it is: no phone can subscribe to a shared
+    // mailbox's account, so there is no subscription its counts could appear on.
+    let shared = mailboxes::create(
+        database,
+        by,
+        &tenant,
+        &MailboxSettings {
+            name: "Sales".to_owned(),
+            greeting: None,
+            max_message_secs: None,
+        },
+    )
+    .await
+    .expect("a shared mailbox");
+    assert_eq!(shared.extension, None);
+    voicemail::save(
+        database,
+        None,
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &shared.id,
+            key: "shared-recording",
+            sip_call_id: "shared@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(1500),
+    )
+    .await
+    .expect("a message in the shared mailbox");
+    assert_eq!(
+        message_waiting::summary(database, &tenant, "201", "office.test")
+            .await
+            .expect("a summary")
+            .expect("201 owns one")
+            .new_messages,
+        0,
+        "a shared mailbox is nobody's light"
+    );
+
+    // A message in its own mailbox puts the light on.
+    voicemail::save(
+        database,
+        None,
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &mailbox.id,
+            key: "owned-recording",
+            sip_call_id: "owned@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(1500),
+    )
+    .await
+    .expect("a message in its own mailbox");
+    let waiting = message_waiting::summary(database, &tenant, "201", "office.test")
+        .await
+        .expect("a summary")
+        .expect("201 owns one");
+    assert_eq!((waiting.new_messages, waiting.old_messages), (1, 0));
+    assert!(waiting.body().starts_with("Messages-Waiting: yes\r\n"));
+
+    // Taking the mailbox away leaves nothing to subscribe to, and giving it back an empty one.
+    mailboxes::delete(database, by, &tenant, &mailbox.id)
+        .await
+        .expect("the mailbox goes");
+    assert_eq!(
+        message_waiting::summary(database, &tenant, "201", "office.test")
+            .await
+            .expect("a summary"),
+        None
+    );
+    mailboxes::create_for_extension(database, by, &tenant, &ExtensionId::from("201"))
+        .await
+        .expect("the mailbox comes back");
+    assert_eq!(
+        message_waiting::summary(database, &tenant, "201", "office.test")
+            .await
+            .expect("a summary")
+            .expect("201 owns one again")
+            .new_messages,
+        0
+    );
+
+    // Deleting the extension takes its mailbox with it, so the light goes with the phone it was on.
+    extensions::delete(database, by, &tenant, &ExtensionId::from("201"))
+        .await
+        .expect("the extension goes");
+    assert_eq!(
+        message_waiting::summary(database, &tenant, "201", "office.test")
+            .await
+            .expect("a summary"),
+        None
+    );
+    assert!(
+        mailboxes::list(database, &tenant)
+            .await
+            .expect("mailboxes")
+            .iter()
+            .all(|listed| listed
+                .extension
+                .as_ref()
+                .is_none_or(|owner| owner.as_str() != "201"))
+    );
+    // None of it touched the shared mailbox.
+    assert_eq!(
+        voicemail::list(database, &tenant, &shared.id)
+            .await
+            .expect("messages")
+            .len(),
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A stand-in for siphon-sip's script: answers every push with `status_line` and reports what it was
+/// sent. `requests` yields one entry per push, head and body together.
+async fn a_script_answering(
+    status_line: &'static str,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a test listener");
+    let address = listener.local_addr().expect("its address");
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 512];
+            while let Ok(count) = stream.read(&mut chunk).await {
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..count]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+            }
+            let answer = format!("{status_line}\r\nContent-Length: 0\r\n\r\n");
+            let _ = stream.write_all(answer.as_bytes()).await;
+            let _ = sender.send(String::from_utf8_lossy(&request).into_owned());
+        }
+    });
+    (address, receiver)
+}
+
+#[tokio::test]
+async fn a_mailbox_that_changes_is_pushed_to_every_phone_watching_its_extension() {
+    use siphon_pbx_core::message_waiting::{self, Notifier};
+    use siphon_pbx_core::voicemail;
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("office.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    // The mailbox extension 201 owns, which is the one its phones are told about.
+    let mailbox = mailboxes::list(database, &tenant)
+        .await
+        .expect("mailboxes")
+        .into_iter()
+        .find(|mailbox| {
+            mailbox
+                .extension
+                .as_ref()
+                .is_some_and(|owner| owner.as_str() == "201")
+        })
+        .expect("extension 201 owns a mailbox");
+
+    // Two phones of the same extension may each hold a subscription; a refresh of one of them extends
+    // that dialog rather than adding a third.
+    for dialog in ["desk-phone", "softphone", "desk-phone"] {
+        assert!(
+            message_waiting::subscribed(database, &tenant, "201", "office.test", dialog, 300)
+                .await
+                .expect("recorded")
+        );
+    }
+    assert_eq!(
+        message_waiting::watchers(database, &tenant, "201")
+            .await
+            .expect("watchers"),
+        vec!["desk-phone".to_owned(), "softphone".to_owned()]
+    );
+    // An identifier that could not be part of a URL, and a subscription with no time left, are refused.
+    for refused in ["../etc/passwd", ""] {
+        assert!(
+            !message_waiting::subscribed(database, &tenant, "201", "office.test", refused, 300)
+                .await
+                .expect("refused")
+        );
+    }
+    assert!(
+        !message_waiting::subscribed(database, &tenant, "201", "office.test", "stale", 0)
+            .await
+            .expect("refused")
+    );
+
+    // A message left in the mailbox reaches both phones, as the body they are to send.
+    let (address, mut pushed) = a_script_answering("HTTP/1.1 204 No Content").await;
+    let notifier = Notifier::new(&format!("http://{address}"), "t0ken").expect("a notifier");
+    voicemail::save(
+        database,
+        Some(&notifier),
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &mailbox.id,
+            key: "pushed-recording",
+            sip_call_id: "pushed@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(1500),
+    )
+    .await
+    .expect("a saved message");
+    let mut dialogs = Vec::new();
+    for _ in 0..2 {
+        let request = pushed.recv().await.expect("a push");
+        let (head, body) = request.split_once("\r\n\r\n").expect("a body");
+        let target = head.lines().next().expect("a request line").to_owned();
+        assert!(head.contains("Authorization: Bearer t0ken"), "{head}");
+        let payload: Value = serde_json::from_str(body).expect("json");
+        assert_eq!(
+            payload["content_type"],
+            "application/simple-message-summary"
+        );
+        assert_eq!(
+            payload["body"],
+            "Messages-Waiting: yes\r\nMessage-Account: sip:201@office.test\r\nVoice-Message: 1/0 (0/0)\r\n"
+        );
+        dialogs.push(target);
+    }
+    dialogs.sort();
+    assert_eq!(
+        dialogs,
+        vec![
+            "POST /message-waiting/desk-phone HTTP/1.1".to_owned(),
+            "POST /message-waiting/softphone HTTP/1.1".to_owned()
+        ]
+    );
+
+    // Playing it back is what marks it heard, so the next push says the light is out.
+    let messages = voicemail::list(database, &tenant, &mailbox.id)
+        .await
+        .expect("messages");
+    voicemail::audio(
+        database,
+        Some(&notifier),
+        &tenant,
+        &mailbox.id,
+        &messages[0].id,
+    )
+    .await
+    .expect("audio");
+    for _ in 0..2 {
+        let request = pushed.recv().await.expect("a push");
+        assert!(request.contains("Voice-Message: 0/1 (0/0)"), "{request}");
+    }
+
+    // A dialog siphon-sip no longer holds is dropped, so nothing is pushed to it again.
+    let (gone_address, mut refused) = a_script_answering("HTTP/1.1 404 Not Found").await;
+    let gone = Notifier::new(&format!("http://{gone_address}"), "t0ken").expect("a notifier");
+    voicemail::delete(database, Some(&gone), &tenant, &mailbox.id, &messages[0].id)
+        .await
+        .expect("deleted");
+    for _ in 0..2 {
+        refused.recv().await.expect("a push");
+    }
+    assert_eq!(
+        message_waiting::watchers(database, &tenant, "201")
+            .await
+            .expect("watchers"),
+        Vec::<String>::new()
+    );
+
+    // A subscription whose time has run out is cleared when the extension's dialogs are next read: it is
+    // one siphon-sip has already ended by itself.
+    message_waiting::subscribed(database, &tenant, "201", "office.test", "lapsed", 300)
+        .await
+        .expect("recorded");
+    database
+        .get()
+        .await
+        .expect("a connection")
+        .execute(
+            "UPDATE message_waiting_subscriptions SET expires_at = now() - interval '1 second'",
+            &[],
+        )
+        .await
+        .expect("lapse it");
+    assert_eq!(
+        message_waiting::watchers(database, &tenant, "201")
+            .await
+            .expect("watchers"),
+        Vec::<String>::new()
+    );
+
+    // A mailbox a team shares belongs to no extension, so a message left in it is nobody's light and
+    // pushes to nobody — even with a phone subscribed and a notifier that works.
+    message_waiting::subscribed(database, &tenant, "201", "office.test", "desk-phone", 300)
+        .await
+        .expect("recorded");
+    let shared = mailboxes::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        &MailboxSettings {
+            name: "Sales".to_owned(),
+            greeting: None,
+            max_message_secs: None,
+        },
+    )
+    .await
+    .expect("a shared mailbox");
+    voicemail::save(
+        database,
+        Some(&notifier),
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &shared.id,
+            key: "shared-recording",
+            sip_call_id: "shared@example.invalid",
+            caller_number: None,
+            caller_name: None,
+        },
+        &wav(1500),
+    )
+    .await
+    .expect("a saved message");
+    assert!(
+        pushed.try_recv().is_err(),
+        "a mailbox nobody owns pushed anyway"
+    );
+    test.finish().await.expect("cleanup");
 }
 
 #[tokio::test]

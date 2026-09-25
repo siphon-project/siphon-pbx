@@ -1,5 +1,6 @@
 //! Import finalised engine WAVs from the private shared recording volume.
 
+use siphon_pbx_core::message_waiting::Notifier;
 use siphon_pbx_core::{Error, TenantId, db::Database, voicemail, wav};
 use siphon_pbx_flow::ids::MailboxId;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
@@ -22,12 +23,16 @@ pub trait Recordings: Send + Sync {
 pub struct DatabaseRecordings {
     database: Database,
     directory: PathBuf,
+    /// How a saved message reaches the phones watching the mailbox, when the telephony stack configures
+    /// one: a message left is exactly when a message-waiting light has to come on.
+    notifier: Option<Arc<Notifier>>,
 }
 impl DatabaseRecordings {
-    pub fn new(database: Database, directory: PathBuf) -> Self {
+    pub fn new(database: Database, directory: PathBuf, notifier: Option<Arc<Notifier>>) -> Self {
         Self {
             database,
             directory,
+            notifier,
         }
     }
 }
@@ -80,6 +85,7 @@ impl Recordings for DatabaseRecordings {
             let bytes = completed_audio(std::path::Path::new(&path)).await?;
             let duration = voicemail::save(
                 &self.database,
+                self.notifier.as_deref(),
                 &voicemail::Recording {
                     tenant: &message.tenant,
                     mailbox: &message.mailbox,

@@ -47,6 +47,23 @@ All notable changes to siphon-pbx are documented here. The format follows
   which in a group rung one at a time is its last member, and a path where nothing rang, a group rung
   all at once, or a queue that rang its agents leaves no single extension to name.
 
+- **A message-waiting light on a desk phone** (RFC 3842, over RFC 6665's `message-summary` package). A
+  phone subscribes to its own address-of-record and is told how many messages the mailbox it owns holds:
+  at once, and again the moment the count changes — a message left, a message deleted, a message listened
+  to. The light follows ownership and nothing else, because the summary a phone is sent names its own
+  account: the mailbox that extension owns is the only one whose counts can go in it truthfully. The
+  change is pushed, not polled: siphon-pbx renders the new summary and hands it to a route siphon-sip's
+  script serves on loopback, which performs the NOTIFY. Playing a message back or downloading it is what
+  marks it heard, so the light goes out when someone actually hears the message rather than when they open
+  the page. SUBSCRIBE used to be answered `405`, which is why no phone had a light. The split is the one
+  the architecture already uses: siphon-sip holds the dialog and the digest, siphon-pbx decides who may
+  watch what, renders the body and keeps the index from an extension to the dialogs watching it, and the
+  script keeps nothing of its own. A phone may watch its own extension and nothing else — another
+  extension's mailbox is `403`, an extension whose mailbox was taken away is `404`, a package that is not
+  served is `489` naming the one that is, and a body type that cannot be taken is `406`. A busy-lamp field
+  is deliberately not part of this: the control plane does not report which rung phone answered, so an
+  extension's dialog state cannot be told truthfully, and a guessed lamp is worse than none.
+
 - **A host-network deployment shape**, `deploy/docker-compose.host.yml` (with
   `deploy/docker-compose.tls-host.yml` for the proxy), where every service binds the
   machine's own namespace instead of publishing ports into it. A published port costs a `docker-proxy`

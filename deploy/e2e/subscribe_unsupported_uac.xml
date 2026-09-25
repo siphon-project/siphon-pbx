@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A SUBSCRIBE refused before it is ever authenticated, because of what it asks for rather than who sends
+  it: an event package that is not served (RFC 6665 section 4.4.1: 489, with Allow-Events naming what
+  is) or an Accept header that cannot take the body (406). telephony.sh writes EVENT_HEADER,
+  ACCEPT_HEADER and EXPECTED_STATUS.
+
+  No credentials are sent: the point is that neither refusal is a digest challenge, so a phone learns
+  what is wrong instead of being asked for a password it already has.
+
+    [field0]   the SIP domain
+    [field1]   the extension number
+    [field2]   a token unique to this run, in the Via branch (register_uac.xml explains why)
+-->
+<scenario name="SUBSCRIBE for something not served">
+
+  <send retrans="500" start_txn="subscribe">
+    <![CDATA[
+
+SUBSCRIBE sip:[field1]@[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field2]-1
+From: <sip:[field1]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>
+Call-ID: [call_id]
+CSeq: 1 SUBSCRIBE
+Contact: <sip:[field1]@[local_ip]:[local_port];transport=[transport]>
+Event: EVENT_HEADER
+Accept: ACCEPT_HEADER
+Expires: 300
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="EXPECTED_STATUS" response_txn="subscribe" timeout="5000" />
+
+</scenario>

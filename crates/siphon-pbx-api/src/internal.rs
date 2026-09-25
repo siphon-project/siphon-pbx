@@ -14,7 +14,10 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
-use siphon_pbx_core::{password, registrations, tenants, trunks};
+use siphon_pbx_core::hostnames::Hostname;
+use siphon_pbx_core::{
+    TenantId, extensions, message_waiting, password, registrations, tenants, trunks,
+};
 
 use crate::AppState;
 
@@ -137,6 +140,222 @@ pub async fn trunk(State(state): State<AppState>, headers: HeaderMap, body: Byte
     }
     tracing::debug!(organisation = %tenant, trunk = %trunk_id, event = %push.event, "trunk registration");
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// What siphon-sip's SUBSCRIBE handler asks about a phone that wants its mailbox's message summary
+/// (RFC 3842). The digest is siphon-sip's to verify and the subscription dialog is siphon-sip's to hold;
+/// who may watch what, and what the answer says, are decided here, where the organisations are.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageWaitingQuery {
+    /// The realm the subscriber's digest was verified against: an organisation's SIP domain.
+    realm: String,
+    /// The verified identity of the subscribing phone — the username its digest was accepted for.
+    subscriber: String,
+    /// The extension whose message summary is being subscribed to.
+    target: String,
+}
+
+/// The body a NOTIFY for that subscription carries.
+#[derive(Debug, Serialize)]
+struct MessageWaitingSummary {
+    content_type: &'static str,
+    body: String,
+}
+
+/// The current message summary for a subscription, and by answering at all, the decision that the
+/// subscription is allowed. The statuses are the contract with the script, which turns each into a SIP
+/// response: `403` a phone watching something that is not its own, `404` no such organisation,
+/// extension or mailbox, `5xx` a summary that could not be read — which leaves a subscription that is
+/// already up alone rather than tearing it down over a database hiccup.
+///
+/// A phone may watch its own extension and nothing else. That is not only a rule about targets: the
+/// digest it was verified with was verified against `realm`'s own credential, so an extension of another
+/// organisation cannot reach this point holding this organisation's identity.
+pub async fn message_waiting(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorised(&state, &headers) {
+        return unauthorized();
+    }
+    let Ok(query) = serde_json::from_slice::<MessageWaitingQuery>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(realm) = Hostname::parse(&query.realm) else {
+        tracing::debug!(realm = %query.realm, "a message-summary subscription named an unusable realm");
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let tenant = match tenants::with_sip_domain(&state.database, &realm).await {
+        Ok(Some(tenant)) => tenant,
+        Ok(None) => {
+            tracing::debug!(realm = %realm.as_str(), "a message-summary subscription named a SIP domain no organisation has");
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(error) => {
+            tracing::warn!(%error, "finding a message-summary subscription's organisation failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    if query.subscriber != query.target {
+        tracing::warn!(
+            organisation = %tenant,
+            subscriber = query.subscriber,
+            target = query.target,
+            "a phone asked for another extension's message summary and was refused"
+        );
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match extensions::exists(&state.database, &tenant, &query.subscriber).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                organisation = %tenant,
+                subscriber = query.subscriber,
+                "a message-summary subscription came from an identity that is not an extension of the organisation"
+            );
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Err(error) => {
+            tracing::warn!(%error, "checking a message-summary subscriber failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    let summary = match message_waiting::summary(
+        &state.database,
+        &tenant,
+        &query.target,
+        realm.as_str(),
+    )
+    .await
+    {
+        Ok(Some(summary)) => summary,
+        Ok(None) => {
+            // The extension owns no mailbox, so there is no summary to keep up to date. Saying so
+            // beats accepting the subscription and notifying a count that would never change.
+            tracing::debug!(
+                organisation = %tenant,
+                extension = query.target,
+                "a message-summary subscription asked for an extension that owns no mailbox"
+            );
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(error) => {
+            tracing::warn!(%error, organisation = %tenant, extension = query.target, "reading a message summary failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    tracing::debug!(
+        organisation = %tenant,
+        extension = query.target,
+        new_messages = summary.new_messages,
+        old_messages = summary.old_messages,
+        "message summary"
+    );
+    axum::Json(MessageWaitingSummary {
+        content_type: message_waiting::CONTENT_TYPE,
+        body: summary.body(),
+    })
+    .into_response()
+}
+
+/// A subscription siphon-sip has accepted, or one it has ended.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscriptionPush {
+    /// The organisation's SIP domain the subscription was accepted in.
+    realm: String,
+    /// The extension being watched.
+    extension: String,
+    /// siphon-sip's own identifier for the dialog, which is what a push back to it names.
+    dialog: String,
+    /// How long siphon-sip granted the subscription for.
+    #[serde(default)]
+    expires_secs: i32,
+}
+
+/// Remember that a phone is watching an extension's message summary, so a mailbox that changes can be
+/// told to it. The dialog's identifier is siphon-sip's: it hands a script no way to ask which dialogs it
+/// holds, so this is the index from an extension to the dialogs watching it.
+pub async fn subscribed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (tenant, push) = match subscription(&state, &headers, &body).await {
+        Ok(pair) => pair,
+        Err(StatusCode::UNAUTHORIZED) => return unauthorized(),
+        Err(status) => return status.into_response(),
+    };
+    match message_waiting::subscribed(
+        &state.database,
+        &tenant,
+        &push.extension,
+        &push.realm,
+        &push.dialog,
+        push.expires_secs,
+    )
+    .await
+    {
+        Ok(true) => {
+            tracing::debug!(organisation = %tenant, extension = push.extension, dialog = push.dialog,
+                expires_secs = push.expires_secs, "a phone is watching a mailbox");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => StatusCode::BAD_REQUEST.into_response(),
+        Err(error) => {
+            tracing::warn!(%error, organisation = %tenant, "storing a message-summary subscription failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Forget a subscription siphon-sip has ended: the phone unsubscribed, or the dialog is gone.
+pub async fn ended(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let (tenant, push) = match subscription(&state, &headers, &body).await {
+        Ok(pair) => pair,
+        Err(StatusCode::UNAUTHORIZED) => return unauthorized(),
+        Err(status) => return status.into_response(),
+    };
+    if let Err(error) = message_waiting::ended(&state.database, &push.dialog).await {
+        tracing::warn!(%error, organisation = %tenant, dialog = push.dialog,
+            "forgetting a message-summary subscription failed");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    tracing::debug!(organisation = %tenant, extension = push.extension, dialog = push.dialog,
+        "a phone stopped watching a mailbox");
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The organisation and the body of a subscription push, or the answer it gets instead: `401` without
+/// the token, `400` for a body that is not one, `204` for a SIP domain no organisation has (accepted and
+/// ignored, as a registration push is), and `500` when the organisation could not be looked up at all.
+async fn subscription(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> std::result::Result<(TenantId, SubscriptionPush), StatusCode> {
+    if !authorised(state, headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Ok(push) = serde_json::from_slice::<SubscriptionPush>(body) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Ok(realm) = Hostname::parse(&push.realm) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    match tenants::with_sip_domain(&state.database, &realm).await {
+        Ok(Some(tenant)) => Ok((tenant, push)),
+        Ok(None) => {
+            tracing::debug!(realm = %realm.as_str(), "a subscription push named a SIP domain no organisation has");
+            Err(StatusCode::NO_CONTENT)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "finding a subscription push's organisation failed");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 /// Whether the request carries the shared token and no `Origin`. The routes are mounted only when a

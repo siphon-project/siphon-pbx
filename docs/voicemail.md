@@ -7,8 +7,26 @@ mailbox's maximum length (180 seconds by default).
 
 Click a mailbox name to see its newest 200 messages, including caller details and duration. Messages
 can be played, downloaded as WAV, and deleted. The inbox refreshes every ten seconds. Deleting an
-unused mailbox also deletes its messages. Email delivery, transcription and message-waiting lamps
-are not implemented yet.
+unused mailbox also deletes its messages. A message counts as new until it is played back or downloaded,
+which is what turns the phone's light out. Email delivery and transcription are not implemented yet.
+
+## The light on the phone
+
+A desk phone that subscribes to its own address-of-record is told how many messages the mailbox it owns
+holds (RFC 3842's `message-summary` package), and is told again the moment that changes: a message left,
+a message played back, a message deleted. Nothing has to be configured — the light belongs to the
+extension that owns the mailbox, so a phone is told about its own mailbox and no other. A mailbox a team
+shares drives no light: a phone can only subscribe to its own account, so a shared mailbox needs an
+extension of its own to light one. An extension whose mailbox was taken away has nothing to subscribe to
+and its SUBSCRIBE is refused, rather than answered with a count that could never change.
+
+A phone shows the light while the mailbox holds a message nobody has listened to. Playing a message back
+or downloading it, from the Voicemail page or through the API, is what marks it heard — so the light
+follows whether the message was actually heard rather than whether the page was opened.
+
+Busy-lamp fields (watching another extension's phone) are a different event package and are not served:
+the call control siphon-pbx drives does not report which of several rung phones answered, so an
+extension's state cannot be told truthfully, and a lamp that guessed would be worse than none.
 
 ## A mailbox of one extension's own
 

@@ -1,5 +1,6 @@
 //! Completed voicemail audio, owned by the mailbox's organisation.
 
+use crate::message_waiting::{self, Notifier};
 use crate::{Error, TenantId, db::Database, error::Result, is_uuid, wav};
 use serde::Serialize;
 use siphon_pbx_flow::ids::MailboxId;
@@ -11,6 +12,9 @@ pub struct Message {
     pub caller_name: Option<String>,
     pub received_at: String,
     pub duration_ms: i64,
+    /// Whether the message has been played back. An unheard message is what keeps the mailbox's
+    /// extension's message-waiting light on (RFC 3842, [`crate::message_waiting`]).
+    pub heard: bool,
 }
 
 pub struct Recording<'a> {
@@ -23,7 +27,16 @@ pub struct Recording<'a> {
 }
 
 /// Only a completed, non-empty WAV becomes a message. Its actual samples determine the duration.
-pub async fn save(database: &Database, recording: &Recording<'_>, bytes: &[u8]) -> Result<u64> {
+///
+/// A saved message changes what the mailbox holds, so every phone watching its extension is told
+/// ([`message_waiting`]). That is the whole point of the light: it comes on when the message lands, not
+/// when someone opens the page.
+pub async fn save(
+    database: &Database,
+    notifier: Option<&Notifier>,
+    recording: &Recording<'_>,
+    bytes: &[u8],
+) -> Result<u64> {
     let (audio, info) = wav::normalise(bytes).map_err(|error| Error::Invalid(error.to_string()))?;
     if info.duration_ms == 0 {
         return Err(Error::Invalid(
@@ -46,6 +59,10 @@ pub async fn save(database: &Database, recording: &Recording<'_>, bytes: &[u8]) 
         &[&recording.tenant.as_str(), &recording.mailbox.as_str(), &recording.key],
     ).await?.is_none() {
         return Err(Error::NotFound("mailbox"));
+    }
+    if inserted > 0 {
+        message_waiting::mailbox_changed(database, notifier, recording.tenant, recording.mailbox)
+            .await;
     }
     Ok(info.duration_ms)
 }
@@ -77,7 +94,7 @@ pub async fn list(
     let rows = connection
         .query(
             "SELECT id::text, caller_number, caller_name,
-         to_char(received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), duration_ms
+         to_char(received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), duration_ms, heard
          FROM voicemail_messages WHERE tenant_id = $1::text::uuid AND mailbox_id = $2::text::uuid
          ORDER BY received_at DESC, id DESC LIMIT 200",
             &[&tenant.as_str(), &mailbox.as_str()],
@@ -91,25 +108,38 @@ pub async fn list(
             caller_name: row.get(2),
             received_at: row.get(3),
             duration_ms: row.get(4),
+            heard: row.get(5),
         })
         .collect())
 }
 
+/// The message's audio, which handing over marks as heard: playing it back or downloading it is what
+/// hearing a message is, and it is what turns the mailbox extension's message-waiting light out
+/// ([`message_waiting`]). One statement, so the mark cannot be lost between reading and setting. The
+/// phones are then told what the mailbox holds, whether or not this message was the last unheard one:
+/// what they are sent is the summary itself, so a second identical one costs a NOTIFY and no more.
 pub async fn audio(
     database: &Database,
+    notifier: Option<&Notifier>,
     tenant: &TenantId,
     mailbox: &MailboxId,
     message: &str,
 ) -> Result<Vec<u8>> {
     check(mailbox, Some(message))?;
     let connection = database.get().await?;
-    connection.query_opt("SELECT audio FROM voicemail_messages WHERE tenant_id = $1::text::uuid AND mailbox_id = $2::text::uuid AND id = $3::text::uuid",
+    let row = connection.query_opt("UPDATE voicemail_messages SET heard = true WHERE tenant_id = $1::text::uuid AND mailbox_id = $2::text::uuid AND id = $3::text::uuid RETURNING audio",
         &[&tenant.as_str(), &mailbox.as_str(), &message]).await?
-        .map(|row| row.get(0)).ok_or(Error::NotFound("voicemail message"))
+        .ok_or(Error::NotFound("voicemail message"))?;
+    drop(connection);
+    message_waiting::mailbox_changed(database, notifier, tenant, mailbox).await;
+    Ok(row.get(0))
 }
 
+/// Delete a message, and tell the phones what the mailbox holds now: deleting the last unheard message
+/// is what puts the light out for someone who cleared their inbox without listening.
 pub async fn delete(
     database: &Database,
+    notifier: Option<&Notifier>,
     tenant: &TenantId,
     mailbox: &MailboxId,
     message: &str,
@@ -120,6 +150,8 @@ pub async fn delete(
         &[&tenant.as_str(), &mailbox.as_str(), &message]).await? == 0 {
         return Err(Error::NotFound("voicemail message"));
     }
+    drop(connection);
+    message_waiting::mailbox_changed(database, notifier, tenant, mailbox).await;
     Ok(())
 }
 

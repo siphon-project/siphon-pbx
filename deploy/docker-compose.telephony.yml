@@ -123,8 +123,9 @@ services:
       # 1.9.0 takes calls with no script (control.inbound). Only REGISTER needs one: this handles it
       # and pushes registration state back to siphon-pbx. See the file.
       - ./siphon-sip/pbx_register.py:/etc/siphon/scripts/pbx_register.py:ro
-      # Minimal http-extension config: its presence makes siphon-sip inject the `http` namespace the
-      # register script pushes through (siphon.yaml points extensions.http here).
+      # The http-extension config: its presence makes siphon-sip inject the `http` namespace the script
+      # pushes registration state through, and it binds the loopback listener siphon-pbx pushes a changed
+      # mailbox to (siphon.yaml points extensions.http here).
       - ./siphon-sip/http.yaml:/etc/siphon/http.yaml:ro
       # The self-signed certificate for the internal TLS hop from the proxy (siphon.yaml points
       # tls.certificate / tls.private_key here). Read-only; init-sip-tls fills the volume.
@@ -200,6 +201,11 @@ services:
       # Serves the internal registration-ingest routes siphon-sip's REGISTER script pushes to, requiring
       # this shared token. Without it those routes are not served.
       SIPHON_PBX_REGISTRATION_TOKEN_FILE: /secrets/registration_token
+      # The other direction of that hop: where siphon-sip's script serves the route a changed mailbox is
+      # pushed to, so a phone's message-waiting light follows it. Same shared token, same namespace. The
+      # port is the one ./siphon-sip/http.yaml binds; that file cannot take it from the environment
+      # (see the comment there), so the two are kept in step by hand.
+      SIPHON_PBX_SIP_NOTIFY_URL: http://127.0.0.1:8090
     depends_on:
       telephony-net:
         condition: service_started

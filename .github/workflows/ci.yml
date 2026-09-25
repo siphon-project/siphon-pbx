@@ -33,6 +33,15 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  # siphon-sip's script, against a stand-in for the siphon module: which SUBSCRIBEs are accepted and
+  # what each refusal is. No pip install and no network — the stand-ins are in the test file.
+  script:
+    name: sip script
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m unittest discover -s deploy/e2e -p 'test_*.py' --verbose
+
   clippy:
     name: clippy (-D warnings)
     runs-on: [self-hosted, linux, x64]
@@ -262,7 +271,21 @@ jobs:
   ci:
     name: CI passed
     if: always()
-    needs: [fmt, clippy, test, docs, deny, web, sbom, telephony, telephony-host, tls, mcp-client]
+    needs:
+      [
+        fmt,
+        script,
+        clippy,
+        test,
+        docs,
+        deny,
+        web,
+        sbom,
+        telephony,
+        telephony-host,
+        tls,
+        mcp-client,
+      ]
     runs-on: [self-hosted, linux, x64]
     steps:
       - name: All jobs succeeded
