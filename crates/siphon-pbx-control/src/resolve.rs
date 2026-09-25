@@ -272,7 +272,6 @@ pub fn auto_ring_flow(number: &str, directory: &dyn Directory) -> Flow {
         port: PortId::from(name),
         to: NodeId::from(to),
     };
-    let unanswered = if mailbox { "voicemail" } else { "done" };
     let mut nodes = vec![
         node(
             "inbound",
@@ -287,16 +286,21 @@ pub fn auto_ring_flow(number: &str, directory: &dyn Directory) -> Flow {
                 timeout_secs: AUTO_RING_SECS,
             }),
         ),
-        node("done", Block::HangUp),
     ];
-    if mailbox {
+    // A mailbox ends the call itself, so the flow has an ending either way and no block a call cannot
+    // reach.
+    let unanswered = if mailbox {
         nodes.push(node(
             "voicemail",
             Block::Voicemail(Voicemail {
                 mailbox: VoicemailTarget::RINGING_EXTENSION,
             }),
         ));
-    }
+        "voicemail"
+    } else {
+        nodes.push(node("done", Block::HangUp));
+        "done"
+    };
     Flow {
         name: format!("Extension {number}"),
         nodes,
@@ -355,7 +359,7 @@ mod tests {
     fn an_internal_call_nobody_answers_reaches_the_extensions_own_mailbox() {
         let flow = auto_ring_flow("202", &directory_with(true));
         let validation = siphon_pbx_flow::validate::validate(&flow, &directory_with(true));
-        assert!(validation.is_publishable(), "{:#?}", validation.issues);
+        assert_eq!(validation.issues, vec![]);
         for port in [port::NO_ANSWER, port::BUSY, port::UNAVAILABLE] {
             assert_eq!(
                 flow.next(&NodeId::from("ring"), &PortId::from(port)),
@@ -378,6 +382,10 @@ mod tests {
     fn an_extension_whose_mailbox_was_taken_away_hangs_up_instead() {
         let flow = auto_ring_flow("202", &directory_with(false));
         assert!(flow.node(&NodeId::from("voicemail")).is_none());
+        assert_eq!(
+            siphon_pbx_flow::validate::validate(&flow, &directory_with(false)).issues,
+            vec![]
+        );
         for port in [port::NO_ANSWER, port::BUSY, port::UNAVAILABLE] {
             assert_eq!(
                 flow.next(&NodeId::from("ring"), &PortId::from(port)),
