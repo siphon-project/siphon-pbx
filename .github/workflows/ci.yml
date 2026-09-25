@@ -212,6 +212,26 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-tls-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
+  # The TLS front in the shape the deployment runs: proxy and stack on the host's own namespace. It
+  # takes the machine's real 80, 443 and 5061, so it runs alone. Worth its own job because the proxy
+  # and siphon-sip's own TLS listener only keep out of each other's way while they are in separate
+  # namespaces — a collision there answers phones with the wrong certificate, and nothing in the
+  # published-port shape can show that.
+  tls-host:
+    name: tls proxy (host namespace)
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 45
+    concurrency: telephony-host-e2e
+    steps:
+      - uses: actions/checkout@v7
+      - run: deploy/e2e/tls.sh
+        env:
+          HOST_NETWORK: 1
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-tls-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: tear the stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-tls-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
   # The MCP endpoint driven by the official MCP client, in each protocol generation the client speaks,
   # against a siphon-pbx built from this commit and a real Postgres. The client is pinned by its
   # lockfile and installed with no install scripts; it runs here only and is never shipped.
@@ -253,7 +273,7 @@ jobs:
   ci:
     name: CI passed
     if: always()
-    needs: [fmt, clippy, test, docs, deny, web, sbom, telephony, telephony-host, tls, mcp-client]
+    needs: [fmt, clippy, test, docs, deny, web, sbom, telephony, telephony-host, tls, tls-host, mcp-client]
     runs-on: [self-hosted, linux, x64]
     steps:
       - name: All jobs succeeded

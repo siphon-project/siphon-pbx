@@ -45,6 +45,10 @@ services:
     network_mode: host
     extra_hosts:
       - "postgres:127.0.0.1"
+    environment:
+      # The proxy is this machine here, so the hop it re-encrypts onto has no business being reachable
+      # from anywhere else — and 5061 is the proxy's, because that is the port a phone opens.
+      SIPHON_PBX_SIP_TLS_LISTEN: 127.0.0.1:5062
 
   # Holds nothing now. See the header.
   telephony-net:

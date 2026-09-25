@@ -25,6 +25,12 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 deploy="$(dirname "$here")"
 project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-tls-e2e}"
+# HOST_NETWORK=1 runs the stack the way the deployment does: every service on the host's own network
+# namespace, nothing published. The proxy then binds 80, 443 and 5061 on the machine itself, which is
+# the shape this test has to cover — the two of them sharing a namespace is exactly where the proxy
+# and siphon-sip's own TLS listener can collide, and a collision there answers phones with the wrong
+# certificate. Only one such run fits on a machine at a time; the CI job that uses it runs alone.
+host_network="${HOST_NETWORK:-0}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
 
 export SIPHON_PBX_SIP_ADDRESS=127.0.0.1
@@ -72,9 +78,12 @@ operator_cookies="$work/operator-cookies"
 office_cookies="$work/office-cookies"
 
 compose() {
-  docker compose --project-name "$project" -f "$deploy/docker-compose.yml" \
-    -f "$deploy/docker-compose.telephony.yml" -f "$deploy/docker-compose.tls.yml" \
-    -f "$work/image.yml" "$@"
+  local layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
+    -f "$deploy/docker-compose.tls.yml")
+  if [ "$host_network" = 1 ]; then
+    layers+=(-f "$deploy/docker-compose.host.yml" -f "$deploy/docker-compose.tls-host.yml")
+  fi
+  docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
 }
 
 step() { printf '== %s\n' "$*"; }
@@ -154,6 +163,17 @@ sip_tls_certificate() {
       -verify_return_error >/dev/null 2>&1
 }
 
+# sip_tls_subject <name>: the subject of whatever answers the SIP-TLS port for that SNI. The proxy must
+# be what answers it: siphon-sip serves the re-encrypted hop on a port of its own, and the two only keep
+# out of each other's way while they are in different network namespaces. Share a namespace and
+# siphon-sip wins the port, answering phones with the internal self-signed certificate — which no phone
+# will accept, so none can register. Asserting "a handshake happened" cannot tell the two apart.
+sip_tls_subject() {
+  echo |
+    openssl s_client -connect "127.0.0.1:$sips_port" -servername "$1" -CAfile "$root" 2>/dev/null |
+    grep -m 1 '^subject=' || true
+}
+
 # sip_tls_register_challenged <sip domain>: send a bare REGISTER over the SIP-TLS front and expect
 # siphon-sip's 401 challenge back through it. Proves the front terminates the phone's TLS, forwards the
 # decrypted SIP to siphon-sip, and returns siphon-sip's response through the tunnel. (Digest verification
@@ -178,12 +198,19 @@ step "starting the telephony stack behind the TLS proxy"
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 compose up --detach --build --quiet-pull
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
+if [ "$host_network" = 1 ]; then
+  # Bound, not published: the proxy owns the machine's own 80, 443 and 5061.
+  https_port=443
+  http_port=80
+  sips_port=5061
+else
 published="$(compose port caddy 443)"
 https_port="${published##*:}"
 published="$(compose port caddy 80)"
 http_port="${published##*:}"
 published="$(compose port caddy 5061)"
 sips_port="${published##*:}"
+fi
 
 step "trusting the certificate authority Caddy issues from"
 for _ in $(seq 60); do
@@ -272,6 +299,18 @@ if sip_tls_certificate other.test; then
 fi
 sip_tls_register_challenged sip.office.test ||
   fail "a REGISTER over TLS was not forwarded to siphon-sip and challenged"
+
+# The check above verifies the presented certificate against Caddy's own root, which siphon-sip's
+# self-signed hop certificate could never pass — so a collision already fails there. This names the
+# failure when it happens, because "no certificate" and "the wrong service answered" read alike.
+subject="$(sip_tls_subject sip.office.test)"
+case "$subject" in
+  *siphon-sip-internal*)
+    fail "the phone's port answered with the internal hop's certificate ($subject): the proxy lost it"
+    ;;
+  # Caddy's internal authority issues SAN-only certificates, so an empty subject is normal here.
+  *) ;;
+esac
 
 step "a phone registered over TLS through the proxy can be rung: the INVITE returns over the re-encrypted hop"
 # The reason the Caddy->siphon-sip hop is re-encrypted rather than plain TCP. A phone behind the proxy

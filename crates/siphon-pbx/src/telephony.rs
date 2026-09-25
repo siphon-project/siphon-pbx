@@ -30,6 +30,13 @@ const ENGINE_ADDRESS: &str = "127.0.0.1:8081";
 const HEP_ENDPOINT: &str = "127.0.0.1:9060";
 /// siphon-sip's Prometheus listener, for the stack's Prometheus (the compose file publishes it nowhere).
 const METRICS_LISTEN: &str = "0.0.0.0:8888";
+/// Where siphon-sip takes the proxy's re-encrypted SIP/TLS when nothing says otherwise: every
+/// interface of the compose network, which is how the proxy reaches it from its own container. A
+/// stack on the host's own namespace sets the variable below to loopback instead, because there the
+/// proxy is the same machine and nothing else has any business reaching this hop.
+const TLS_LISTEN: &str = "0.0.0.0:5062";
+/// What overrides it.
+const TLS_LISTEN_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_LISTEN";
 /// Where the compose file mounts the minimal REGISTER script. Calls need no script (`control.inbound`).
 const SCRIPT_PATH: &str = "/etc/siphon/scripts/pbx_register.py";
 /// The login role siphon-sip's credential backend connects as: a member of `siphon_sip_auth`, which can
@@ -95,6 +102,11 @@ pub fn init(
         engine_secret: secret(secrets, "media_engine_secret")?,
         hep_endpoint: HEP_ENDPOINT.to_owned(),
         metrics_listen: METRICS_LISTEN.to_owned(),
+        tls_listen: std::env::var(TLS_LISTEN_VARIABLE)
+            .ok()
+            .map(|listen| listen.trim().to_owned())
+            .filter(|listen| !listen.is_empty())
+            .unwrap_or_else(|| TLS_LISTEN.to_owned()),
         // siphon-sip reads the carriers from siphon-pbx over loopback, with the same shared token the
         // REGISTER script pushes registration state with. Without the token there is no way to serve
         // them safely, so no gateway block is rendered and no call can be placed out.
@@ -233,6 +245,7 @@ mod tests {
             engine_secret: "a1b2c3d4e5f6".to_owned(),
             hep_endpoint: "127.0.0.1:9060".to_owned(),
             metrics_listen: "0.0.0.0:8888".to_owned(),
+            tls_listen: TLS_LISTEN.to_owned(),
             // This scratch writes no registration token, so no carriers are served and no gateway
             // block is rendered.
             gateway_url: None,

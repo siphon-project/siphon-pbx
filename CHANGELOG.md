@@ -6,6 +6,25 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The media engine moves to siphon-rtp 0.8.1, which fixes the SDES answer naming the first offered
+  crypto tag rather than the accepted one. A phone offering several suites encrypted under a context
+  the relay could not decrypt, so a call out carried the caller's audio no further than the relay:
+  every packet in, none forwarded. Reported as R3.
+
+### Fixed
+
+- The re-encrypted hop from the TLS proxy has its own port, 5062, instead of sharing 5061 with the
+  proxy itself. The two only kept out of each other's way while they sat in different network
+  namespaces: bound to the host's own namespace they are the same port on the same machine, and
+  siphon-sip won it, so a phone opening 5061 was answered with the internal self-signed certificate
+  instead of the organisation's and could not register at all. One port for that hop in either shape
+  beats a number that depends on how the stack happens to be networked. On the host namespace it binds
+  loopback, because there the proxy is the same machine and nothing else has business reaching it. The
+  TLS end-to-end test gains a host-namespace mode and asserts which certificate answers 5061, and a CI
+  job runs it — the published-port shape cannot show this fault, which is how it reached a deployment.
+
 ### Added
 
 - **A host-network deployment shape**, `deploy/docker-compose.host.yml` (with
