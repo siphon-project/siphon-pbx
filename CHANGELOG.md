@@ -43,10 +43,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   stack resolves are mapped to loopback with `extra_hosts` — which keeps siphon-sip's rendered
   configuration, the Caddyfile and the Prometheus scrape config identical in both shapes instead of
   forking each of them. Because it takes the machine's real ports, one stack fits per machine, and the
-  end-to-end test grows a `HOST_NETWORK=1` mode for it. **That shape is not yet proven and should not be
-  deployed:** taking the machine's real ports is exactly what stops it running on a shared machine, where
-  it finds the console's port already held and the controller cannot start, so it has no CI job until
-  every bind derives from a per-run loopback address.
+  end-to-end test grows a `HOST_NETWORK=1` mode plus a CI job that runs alone to prove that shape rather
+  than only the published one. That job covers the telephony suite; **the proxy's path in this shape is
+  not covered yet**, because two host-mode stacks in one job take the same real ports and the second
+  cannot start, so each run needs a loopback address of its own first.
 
 ### Changed
 
