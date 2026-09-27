@@ -37,7 +37,18 @@ All notable changes to siphon-pbx are documented here. The format follows
   nothing re-reads a month of packets — so a peer's trace fills in from its next registration or
   keepalive.
 
-- The media engine moves to siphon-rtp 0.8.1, which fixes the SDES answer naming the first offered
+- The media engine moves to siphon-rtp 0.9.1, for the SRTP work in it. Upstream's fix is for a peer
+  whose `a=crypto` carries a master key identifier, which the parser dropped, so the receiving context
+  authenticated over the wrong bytes and refused every packet from that peer — one direction of a
+  bridged call arriving and none of it being forwarded, on the side whose own key the relay decrypts
+  with. **A one-way call out from a secure phone here does not carry an MKI**, so whether this closes it
+  is a question for the next call rather than a settled one; it is taken for the SRTP changes around it
+  and for two things that make the next failure legible either way. Datagrams the bridge refuses — a
+  failed decrypt, a source the gate will not admit, a rejected latch — are now counted in
+  `packets_dropped` instead of being dropped at `debug`, which is exactly why a leg reporting packets
+  in, none out and none dropped explained nothing. And `call created` now carries `offerer_secure`
+  beside `secure`, which only ever described the far leg and so read `false` for a secure offerer.
+- The media engine previously moved to siphon-rtp 0.8.1, which fixes the SDES answer naming the first offered
   crypto tag rather than the accepted one. A phone offering several suites encrypted under a context
   the relay could not decrypt, so a call out carried the caller's audio no further than the relay:
   every packet in, none forwarded. Reported as R3.
