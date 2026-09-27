@@ -32,6 +32,23 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **The community blocklist can be turned on**, with the key read from `SIPHON_PBX_APIBAN_KEY` in the
+  deployment's environment. Set, siphon-sip polls the feed and refuses the sources on it before their SIP
+  is parsed, which is the one guard that answers a scanner arriving for the first time: a rate limit and an
+  auth-failure ban both have to watch a source misbehave before they score it, and this one already knows.
+  Unset, which is the normal case, nothing is rendered and the guards are exactly what they were —
+  siphon-sip takes no default for the key, so a block written without one is a file it refuses to load, and
+  an unset variable arrives as an empty string, which is treated as no key rather than an empty one.
+
+  It works without `CAP_NET_ADMIN`, which this container does not have: the kernel set is an optimisation
+  and the userspace ACL is what enforces the refusal, so a listed address is still dropped, on accept,
+  rather than not dropped. Not having the capability also costs nothing we want — the kernel drop is
+  port-agnostic, so it would take more than SIP from an address wrongly listed. A configured carrier can
+  never be caught by the feed at all: every trunk network is already in `security.trusted_cidrs`, and that
+  list is applied inside the poller as the feed is ingested, so a trusted address enters neither set. It is
+  one key for the whole machine, which is why it is an environment variable and not a setting in the UI:
+  siphon-sip has a single `security:` block, and no one organisation may aim a box-wide blocklist.
+
 - **Every extension has a mailbox of its own**, and a flow can send a caller to "the mailbox of the
   extension this call was ringing" instead of one mailbox chosen when the flow was drawn. A ring group
   of four people could only fall back to one shared box before, which is not what a mailbox is for. The

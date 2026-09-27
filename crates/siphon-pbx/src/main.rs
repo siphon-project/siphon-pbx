@@ -219,6 +219,7 @@ fn main() -> ExitCode {
                 trunks.registrants,
                 proxy_cidrs,
                 trunks.networks,
+                telephony::apiban_api_key(),
             ) {
                 Ok(written) => {
                     let path = config.join(telephony::CONFIG_FILE);

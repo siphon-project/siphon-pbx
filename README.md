@@ -146,6 +146,14 @@ them, so open the same window in the host firewall. Each published port costs a 
 process of its own unless the daemon runs with `"userland-proxy": false`, which is what a window
 wider than a few dozen ports wants.
 
+`SIPHON_PBX_APIBAN_KEY` is optional and normally unset. Set it and siphon-sip polls the APIBAN community
+blocklist, refusing the sources on it before their SIP is parsed, which is the one abuse control that does
+not have to watch a source misbehave first. Unset, no such block is written and the other controls are
+unchanged. It needs no kernel capability, because the refusal is enforced in userspace, and it can never
+catch a configured carrier: every trunk's network is exempt from the feed as well as from the guards. It is
+one key for the machine rather than a per-organisation setting, and changing it rewrites siphon-sip's
+configuration, so siphon-sip restarts to read it.
+
 `deploy/docker-compose.host.yml` is the other shape, and the one to deploy: every service binds the
 machine's own network namespace instead of publishing into it. There is no `docker-proxy` and no
 address translation in front of the media, so the window costs nothing and defaults to 1000 ports —

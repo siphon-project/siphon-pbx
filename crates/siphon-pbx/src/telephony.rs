@@ -20,6 +20,10 @@
 //! `SIPHON_PBX_SIP_TLS_PROXY_CIDR` overrides it where the shape is known instead — on the host network
 //! namespace the proxy reaches siphon-sip over loopback, and an operator who has pinned the proxy's
 //! address can name that one host.
+//!
+//! One more is an operator's alone: the APIBAN key, read from `SIPHON_PBX_APIBAN_KEY`. It is optional and
+//! most deployments have none, so unset renders no `security.apiban` block and leaves the abuse controls
+//! as they are. See [`apiban_api_key`].
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
@@ -71,6 +75,8 @@ const GATEWAY_PATH: &str = "/internal/gateways";
 const PROXY_CIDR_VARIABLE: &str = "SIPHON_PBX_SIP_TLS_PROXY_CIDR";
 /// The routing table this reads the container's own networks from. Linux only, which the container is.
 const ROUTE_TABLE: &str = "/proc/net/route";
+/// Where an operator puts the APIBAN key, when the deployment has one. See [`apiban_api_key`].
+const APIBAN_KEY_VARIABLE: &str = "SIPHON_PBX_APIBAN_KEY";
 
 /// The file siphon-sip is started with, inside the configuration directory.
 pub const CONFIG_FILE: &str = "siphon.yaml";
@@ -89,6 +95,8 @@ pub enum Written {
 /// `sip_tls_proxy_cidrs` the networks the TLS proxy opens the re-encrypted SIP hop from (see
 /// [`sip_tls_proxy_cidrs`]). `trunk_networks` are the networks the configured trunks are reached at or
 /// send from, which the abuse controls exempt because a carrier cannot clear its own ban score.
+/// `apiban_api_key` is the community blocklist's key if the deployment has one (see
+/// [`apiban_api_key`]); `None` renders no such block.
 pub fn init(
     secrets: &Path,
     config_directory: &Path,
@@ -96,6 +104,7 @@ pub fn init(
     registrants: Vec<RegistrantEntry>,
     sip_tls_proxy_cidrs: Vec<String>,
     trunk_networks: Vec<String>,
+    apiban_api_key: Option<String>,
 ) -> Result<Written, String> {
     // Best effort: an installation without the token simply serves no carriers.
     let gateway_token = secret(secrets, "registration_token").ok();
@@ -147,6 +156,8 @@ pub fn init(
         registrants,
         sip_tls_proxy_cidrs,
         trunk_networks,
+        // Blank is dropped by the renderer, so an unset variable and no variable are one thing.
+        apiban_api_key,
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
 
@@ -220,6 +231,23 @@ pub fn sip_tls_proxy_cidrs() -> Result<Vec<String>, String> {
         ));
     }
     Ok(networks)
+}
+
+/// The APIBAN key this deployment runs the community blocklist with, or `None` to run without it.
+///
+/// **Optional, and unset is the normal case.** siphon-sip's `api_key` has no default, so a
+/// `security.apiban` block written without one is a file it refuses to load: no key has to mean no block,
+/// not an empty field. A blank value is dropped by the renderer, which is what makes an unset compose
+/// variable — passed through as an empty string — the same thing as no variable at all.
+///
+/// **An environment variable rather than a setting or a secret file.** It is one key for the whole
+/// machine, an operator gets it from APIBAN themselves, and it must not be an organisation's to set:
+/// siphon-sip has a single `security:` block, so a per-organisation control over it would let one tenant
+/// aim a box-wide blocklist. It is placed by hand into the deployment's environment, so it is in no file
+/// this repository holds — and, like the control token beside it, it does reach the rendered
+/// configuration in the clear, which is why that file is written to its owner alone.
+pub fn apiban_api_key() -> Option<String> {
+    std::env::var(APIBAN_KEY_VARIABLE).ok()
 }
 
 /// The IPv4 networks a `/proc/net/route` table says its host is directly attached to, as CIDRs.
@@ -346,7 +374,8 @@ mod tests {
                 " 192.0.2.10 ",
                 Vec::new(),
                 proxy_cidrs(),
-                Vec::new()
+                Vec::new(),
+                None,
             ),
             Ok(Written::Created)
         );
@@ -379,6 +408,7 @@ mod tests {
             registrants: Vec::new(),
             sip_tls_proxy_cidrs: proxy_cidrs(),
             trunk_networks: Vec::new(),
+            apiban_api_key: None,
         }
     }
 
@@ -394,6 +424,7 @@ mod tests {
             Vec::new(),
             proxy_cidrs(),
             Vec::new(),
+            None,
         )
         .expect("init");
         let mode = std::fs::metadata(scratch.config().join(CONFIG_FILE))
@@ -418,6 +449,7 @@ mod tests {
             Vec::new(),
             proxy_cidrs(),
             carriers.clone(),
+            None,
         )
         .expect("init");
         assert!(
@@ -433,6 +465,81 @@ mod tests {
         assert_eq!(scratch.written(), expected);
     }
 
+    /// An obvious fake. The real key is placed by hand into the deployment's environment and is in no
+    /// file this repository holds.
+    const FAKE_APIBAN_KEY: &str = "not-a-real-apiban-key";
+
+    #[test]
+    fn the_apiban_key_this_deployment_was_given_reaches_the_rendered_file() {
+        // The block cannot appear unless the key travelled the whole way — the deployment's environment,
+        // this function, the renderer, the file siphon-sip reads — so this is what says the variable is
+        // wired rather than merely accepted.
+        let scratch = Scratch::new("apiban").with_secrets();
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            "192.0.2.10",
+            Vec::new(),
+            proxy_cidrs(),
+            Vec::new(),
+            Some(FAKE_APIBAN_KEY.to_owned()),
+        )
+        .expect("init");
+        let written = scratch.written();
+        assert!(written.contains("apiban:"), "no apiban block:\n{written}");
+        assert!(
+            written.contains(FAKE_APIBAN_KEY),
+            "the key never reached the file"
+        );
+        // And it got there as the renderer would write it, rather than by some path of its own.
+        let expected = render(&Telephony {
+            apiban_api_key: Some(FAKE_APIBAN_KEY.to_owned()),
+            ..rendered_telephony()
+        })
+        .expect("render");
+        assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_deployment_without_an_apiban_key_renders_no_such_block() {
+        // Unset is the normal case, and an unset compose variable arrives here as an empty string. Either
+        // way the file must be the one this stack has always written: siphon-sip's `api_key` has no
+        // default, so an empty one is a file it refuses to load rather than a poller that is off.
+        for key in [None, Some(String::new()), Some("   ".to_owned())] {
+            let scratch = Scratch::new("apiban-none").with_secrets();
+            init(
+                &scratch.secrets(),
+                &scratch.config(),
+                "192.0.2.10",
+                Vec::new(),
+                proxy_cidrs(),
+                Vec::new(),
+                key.clone(),
+            )
+            .expect("init");
+            let written = scratch.written();
+            assert!(!written.contains("apiban"), "{key:?} rendered:\n{written}");
+            assert_eq!(written, render(&rendered_telephony()).expect("render"));
+        }
+    }
+
+    #[test]
+    fn the_compose_stack_passes_the_variable_the_key_is_read_from() {
+        // The one wiring mistake a unit test can catch and a live stack would hide: a variable spelled
+        // one way here and another in the compose file is a key an operator sets and nothing ever reads.
+        let compose = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../deploy/docker-compose.telephony.yml"),
+        )
+        .expect("the telephony compose file");
+        assert!(
+            compose.contains(&format!(
+                "{APIBAN_KEY_VARIABLE}: ${{{APIBAN_KEY_VARIABLE}:-}}"
+            )),
+            "{APIBAN_KEY_VARIABLE} is not passed into init-telephony"
+        );
+    }
+
     #[test]
     fn the_file_is_left_alone_until_what_it_says_changes() {
         let scratch = Scratch::new("unchanged").with_secrets();
@@ -443,7 +550,8 @@ mod tests {
                 "192.0.2.10",
                 Vec::new(),
                 proxy_cidrs(),
-                Vec::new()
+                Vec::new(),
+                None,
             ),
             Ok(Written::Created)
         );
@@ -454,7 +562,8 @@ mod tests {
                 "192.0.2.10",
                 Vec::new(),
                 proxy_cidrs(),
-                Vec::new()
+                Vec::new(),
+                None,
             ),
             Ok(Written::Unchanged)
         );
@@ -467,7 +576,8 @@ mod tests {
                 "192.0.2.10",
                 Vec::new(),
                 vec!["198.51.100.0/24".to_owned()],
-                Vec::new()
+                Vec::new(),
+                None,
             ),
             Ok(Written::Replaced)
         );
@@ -479,7 +589,8 @@ mod tests {
                 "198.51.100.7",
                 Vec::new(),
                 proxy_cidrs(),
-                Vec::new()
+                Vec::new(),
+                None,
             ),
             Ok(Written::Replaced)
         );
@@ -503,6 +614,7 @@ mod tests {
             Vec::new(),
             proxy_cidrs(),
             Vec::new(),
+            None,
         )
         .expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
@@ -520,7 +632,8 @@ mod tests {
                     address,
                     Vec::new(),
                     proxy_cidrs(),
-                    Vec::new()
+                    Vec::new(),
+                    None,
                 )
                 .is_err(),
                 "{address:?}"
@@ -539,6 +652,7 @@ mod tests {
             Vec::new(),
             vec!["192.0.2.7".to_owned()],
             Vec::new(),
+            None,
         )
         .expect_err("a bare address is not a CIDR");
         assert!(error.contains("192.0.2.7"), "{error}");

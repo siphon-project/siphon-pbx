@@ -117,6 +117,21 @@ pub struct Telephony {
     /// one malformed row must not stop siphon-sip from starting; the producer validates, so a dropped
     /// entry is a bug here and not an operator's typo.
     pub trunk_networks: Vec<String>,
+    /// The APIBAN key, when the deployment has one. `None`, or blank, renders no `security.apiban` block
+    /// and leaves the abuse controls exactly as they are without it.
+    ///
+    /// It is optional because it has to be: siphon-sip's `api_key` has no default, so a block written
+    /// without a key is a file siphon-sip refuses to load, and most deployments have no key. An unset
+    /// compose variable arrives here as an empty string, which is why blank means absent rather than
+    /// rendering an empty key.
+    ///
+    /// **Read from the environment, not stored.** It is one key for the whole machine, an operator gets
+    /// it from APIBAN themselves, and it is emphatically not an organisation's to set — a
+    /// per-organisation setting reaching this single `security:` block is the hazard
+    /// [`Telephony::trunk_networks`] already pays for once, and this one would let a tenant aim a
+    /// box-wide blocklist. It lands in the rendered file in the clear, which is why that file is written
+    /// to its owner alone on a volume only siphon-sip mounts, like the control token beside it.
+    pub apiban_api_key: Option<String>,
 }
 
 /// A trunk siphon-sip registers to, for `registrant.entries`. The URIs are already formed; the contact
@@ -477,18 +492,23 @@ struct RegistrantYaml<'a> {
 /// thing — the connection and handshake slots the proxy holds in the accept loop, where the address is
 /// still its own — which is the whole reason it survives. It shields the front, never a phone behind it.
 ///
-/// Two of siphon-sip's remaining guards stay unset, for reasons that are not about addressing. `apiban`
-/// takes an `api_key` that has no default, so the block cannot be rendered without a per-deployment key
-/// and there is nowhere to carry one — no setting, no secret, nothing in [`Telephony`]; it is a feature,
-/// not a line here. `firewall`, the nf_tables path, needs `CAP_NET_ADMIN`, which the siphon-sip container
-/// does not have, and siphon-sip falls back to the userspace ACL when it cannot get it — which is the
-/// path the settings above already use.
+/// [`ApiBan`] is rendered when, and only when, the deployment carries a key, and its own documentation is
+/// where the ordering between it and this list matters: `trusted_cidrs` is applied *inside* the poller, at
+/// insert, so every address above is unbannable by the feed as well as unscored by the guards below.
+///
+/// One guard stays unset, for a reason that is not about addressing. `firewall`, the nf_tables path, needs
+/// `CAP_NET_ADMIN`, which the siphon-sip container does not have, and siphon-sip falls back to the
+/// userspace ACL when it cannot get it — which is the path the settings above already use, [`ApiBan`]
+/// included.
 #[derive(Serialize)]
 struct Security<'a> {
     trusted_cidrs: Vec<&'a str>,
     rate_limit: RateLimit,
     scanner_block: ScannerBlock,
     failed_auth_ban: FailedAuthBan,
+    /// Absent without a key, which is the whole of the difference: see [`Telephony::apiban_api_key`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apiban: Option<ApiBan<'a>>,
 }
 
 /// Per-source request ceiling. See [`RATE_LIMIT_WINDOW_SECS`].
@@ -537,6 +557,35 @@ struct FailedAuthBan {
     window_secs: u32,
     ban_duration_secs: u32,
     max_ban_duration_secs: u32,
+}
+
+/// `security.apiban` — the community blocklist poller, which answers the sources the guards above only
+/// meet once. [`RateLimit`] and [`FailedAuthBan`] score a source on what it does here; this one refuses
+/// addresses already known for doing it elsewhere, before the first request is parsed.
+///
+/// **Only the key is rendered.** `interval_secs` (300) and `ban_ttl_secs` (604800 — the interval after
+/// which the feed itself releases an address) both carry a `serde` default upstream and are left at it,
+/// because restating a default pins this file to today's number and buys nothing; `api_key` is the one
+/// field with none, and so the one thing that has to come from the deployment.
+///
+/// **It works without `CAP_NET_ADMIN`, which the siphon-sip container does not have, and that is why this
+/// is worth rendering at all.** The kernel set is an optimisation: siphon-sip's `build_transport_acl`
+/// hands the poller an `Option` firewall handle and takes its `banned()` store into
+/// `TransportAcl::with_apiban`, and the ACL's `is_allowed` consults that store for every source. Without
+/// the capability a listed address is still refused — in userspace, on accept — rather than not refused.
+/// The capability only moves the drop into the kernel so the packets stop arriving, and it is not free:
+/// the kernel drop is port-agnostic, so a listed address that also runs something we need would lose that
+/// too, while the userspace refusal costs it only its SIP.
+///
+/// **A configured carrier can never be blocked by it.** `security.trusted_cidrs` is applied inside the
+/// poller at insert, so a trusted address enters neither the userspace store nor the kernel set, and
+/// every network a trunk is configured at is already in that list ([`Telephony::trunk_networks`]). That
+/// ordering is what makes a third party's list safe to act on: the feed names scanners, not addresses
+/// nobody legitimate could ever sit behind, and a carrier wrongly on it would otherwise take every
+/// inbound call with it.
+#[derive(Serialize)]
+struct ApiBan<'a> {
+    api_key: &'a str,
 }
 
 /// B2BUA-wide settings. See [`HEADER_POLICY`] and [`MAX_CALL_DURATION_SECS`].
@@ -914,6 +963,17 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     for cidr in &telephony.trunk_networks {
         fields.push(("trunk network", cidr));
     }
+    // Trimmed, and blank is no key at all: the compose variable is passed through unset, which arrives
+    // as an empty string, and an empty `api_key` would render a block siphon-sip loads and the poller
+    // then fails every fetch with.
+    let apiban_api_key = telephony
+        .apiban_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty());
+    if let Some(key) = apiban_api_key {
+        fields.push(("APIBAN key", key));
+    }
     for entry in &telephony.registrants {
         fields.push(("trunk address of record", &entry.aor));
         fields.push(("trunk registrar", &entry.registrar));
@@ -1104,6 +1164,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 ban_duration_secs: FAILED_AUTH_BAN_DURATION_SECS,
                 max_ban_duration_secs: FAILED_AUTH_BAN_MAX_DURATION_SECS,
             },
+            apiban: apiban_api_key.map(|api_key| ApiBan { api_key }),
         },
         extensions: Extensions {
             http: HTTP_EXTENSION_CONFIG,
@@ -1141,6 +1202,7 @@ mod tests {
             registrants: Vec::new(),
             sip_tls_proxy_cidrs: vec!["192.0.2.7/32".to_owned()],
             trunk_networks: Vec::new(),
+            apiban_api_key: None,
         }
     }
 
@@ -1660,6 +1722,153 @@ mod tests {
         // deployment would silence the 603 without performing the transfer (siphon-sip P19).
         let config = rendered();
         assert!(config["b2bua"].get("accept_replaces").is_none());
+    }
+
+    /// The rendered document for `telephony`, parsed.
+    fn parse(telephony: &Telephony) -> Value {
+        let yaml = render(telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}\n{yaml}"))
+    }
+
+    /// An obvious fake. The real key is placed by hand into the deployment's environment and is in no
+    /// file this repository holds.
+    const FAKE_APIBAN_KEY: &str = "not-a-real-apiban-key";
+
+    /// What the other abuse controls say, so a test about one of them can assert the rest did not move.
+    fn abuse_controls(config: &Value) -> (Vec<&str>, &Value, &Value, &Value) {
+        (
+            trusted_cidrs(config),
+            &config["security"]["rate_limit"],
+            &config["security"]["scanner_block"],
+            &config["security"]["failed_auth_ban"],
+        )
+    }
+
+    #[test]
+    fn without_a_key_no_apiban_block_is_rendered_and_nothing_else_changes() {
+        // The key is optional because siphon-sip's `api_key` has no default: a block without one is a
+        // file it refuses to load, so no key must mean no block rather than an empty field.
+        let config = rendered();
+        assert!(
+            config["security"].get("apiban").is_none(),
+            "a deployment with no key must render no apiban block"
+        );
+        let (exempt, limit, scanner, ban) = abuse_controls(&config);
+        assert_eq!(exempt, vec!["192.0.2.7/32"]);
+        assert_eq!(limit["max_requests"].as_u64(), Some(100));
+        assert!(scanner["user_agents"].as_sequence().is_some());
+        assert_eq!(ban["threshold"].as_u64(), Some(10));
+    }
+
+    #[test]
+    fn a_blank_key_is_no_key_at_all() {
+        // The compose variable is passed through unset, which reaches this as an empty string. Rendering
+        // that as a key would give siphon-sip a poller that fails every fetch instead of one that is off.
+        for blank in ["", "   ", "\n", "\t "] {
+            let telephony = Telephony {
+                apiban_api_key: Some(blank.to_owned()),
+                ..telephony()
+            };
+            let config = parse(&telephony);
+            assert!(
+                config["security"].get("apiban").is_none(),
+                "{blank:?} rendered an apiban block"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_renders_the_block_and_comes_back_off_the_file_unchanged() {
+        // Surrounding whitespace is a pasted value, not part of the key.
+        let telephony = Telephony {
+            apiban_api_key: Some(format!("  {FAKE_APIBAN_KEY}\n")),
+            ..telephony()
+        };
+        let config = parse(&telephony);
+        let apiban = &config["security"]["apiban"];
+        assert_eq!(text(&apiban["api_key"]), FAKE_APIBAN_KEY);
+        // The two tunables are siphon-sip's defaults (300 s between polls, and the 604800 s after which
+        // the feed releases an address itself), so naming them here would pin this file to today's
+        // numbers and change nothing.
+        for defaulted in ["interval_secs", "ban_ttl_secs"] {
+            assert!(
+                apiban.get(defaulted).is_none(),
+                "{defaulted} is siphon-sip's default, not ours to pin"
+            );
+        }
+        // Nothing else appears in the block: the key is all siphon-sip needs and all we know.
+        let keys: Vec<&str> = apiban
+            .as_mapping()
+            .unwrap_or_else(|| panic!("apiban is not a mapping"))
+            .keys()
+            .map(text)
+            .collect();
+        assert_eq!(keys, vec!["api_key"]);
+    }
+
+    #[test]
+    fn the_blocklist_never_reaches_an_address_the_other_guards_exempt() {
+        // The ordering this rests on is siphon-sip's: `security.trusted_cidrs` is applied *inside* the
+        // poller, at insert, so a trusted address enters neither the userspace store nor the kernel set.
+        // What has to hold here is that turning the feed on does not narrow that list — every network a
+        // carrier is configured at stays in it, and a carrier wrongly on a third party's list would
+        // otherwise take every inbound call with it.
+        let telephony = Telephony {
+            apiban_api_key: Some(FAKE_APIBAN_KEY.to_owned()),
+            ..telephony_with_trunk_networks()
+        };
+        let config = parse(&telephony);
+        assert_eq!(
+            text(&config["security"]["apiban"]["api_key"]),
+            FAKE_APIBAN_KEY
+        );
+        let (exempt, limit, scanner, ban) = abuse_controls(&config);
+        // The front and then the carriers, in that one order, exactly as they render without a key.
+        assert_eq!(
+            exempt,
+            trusted_cidrs(&parse(&telephony_with_trunk_networks()))
+        );
+        assert!(exempt.contains(&"198.51.100.0/24"), "{exempt:?}");
+        assert!(exempt.contains(&"203.0.113.9/32"), "{exempt:?}");
+        assert!(exempt.contains(&"192.0.2.7/32"), "{exempt:?}");
+        // A feed with nothing exempt from it could ban the front and take every phone off the air, so
+        // the block is only ever written beside a populated list. The proxy networks are required, which
+        // is what makes that true rather than hoped for.
+        assert!(
+            !exempt.is_empty(),
+            "the feed must never run with nothing exempt from it"
+        );
+        // And the guards it sits beside are untouched.
+        assert_eq!(limit["window_secs"].as_u64(), Some(10));
+        assert_eq!(limit["max_requests"].as_u64(), Some(100));
+        assert_eq!(limit["ban_duration_secs"].as_u64(), Some(600));
+        let agents: Vec<&str> = scanner["user_agents"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("scanner_block names no user agents"))
+            .iter()
+            .map(text)
+            .collect();
+        assert!(agents.contains(&"friendly-scanner"), "{agents:?}");
+        assert_eq!(ban["threshold"].as_u64(), Some(10));
+        assert_eq!(ban["window_secs"].as_u64(), Some(600));
+        assert_eq!(ban["ban_duration_secs"].as_u64(), Some(1_800));
+        assert_eq!(ban["max_ban_duration_secs"].as_u64(), Some(21_600));
+    }
+
+    #[test]
+    fn an_apiban_key_siphon_sip_would_expand_is_refused() {
+        // siphon-sip replaces `${...}` from its own environment, so a key holding one would be sent to
+        // the feed as something else entirely — or as nothing.
+        let telephony = Telephony {
+            apiban_api_key: Some("key-${SECRET}".to_owned()),
+            ..telephony()
+        };
+        assert!(matches!(
+            render(&telephony),
+            Err(RenderError::Expansion {
+                field: "APIBAN key"
+            })
+        ));
     }
 
     #[test]

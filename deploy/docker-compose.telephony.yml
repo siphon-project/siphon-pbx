@@ -61,6 +61,14 @@ services:
       # bridge — the proxy's network. Docker picks that subnet, so it is read rather than guessed. Set
       # it to narrow further, one /32 per proxy, where the proxy's address is pinned.
       SIPHON_PBX_SIP_TLS_PROXY_CIDR: ${SIPHON_PBX_SIP_TLS_PROXY_CIDR:-}
+      # The community blocklist's key, if this deployment has one. Optional and normally unset: siphon-sip
+      # takes no default for it, so unset renders no security.apiban block at all and the abuse controls
+      # are exactly what they are without it. Set, siphon-sip polls the feed and refuses the addresses on
+      # it before their SIP is parsed - in userspace, since this container has no CAP_NET_ADMIN, which is
+      # enough. A configured carrier can never be caught by it: the trunk networks are already in
+      # security.trusted_cidrs, and that list is applied inside the poller at insert. It is one key for
+      # the whole machine, so it belongs in this file's .env and not in any per-organisation setting.
+      SIPHON_PBX_APIBAN_KEY: ${SIPHON_PBX_APIBAN_KEY:-}
     volumes:
       - secrets:/secrets:ro
       - siphon-sip-config:/siphon-sip
