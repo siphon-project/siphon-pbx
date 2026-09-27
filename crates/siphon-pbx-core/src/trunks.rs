@@ -171,7 +171,7 @@ impl SourceNetwork {
     /// the network of that address alone. A network with bits set after its prefix is refused rather
     /// than rounded down, since rounding would trust addresses nobody typed; the refusal names the
     /// network that was probably meant.
-    fn parse(text: &str) -> Result<Self> {
+    pub fn parse(text: &str) -> Result<Self> {
         let trimmed = text.trim();
         let refused = || {
             Error::Invalid(format!(
@@ -222,6 +222,17 @@ impl SourceNetwork {
             )));
         }
         Ok(network)
+    }
+
+    /// Whether an address is in this network. Comparing across families is always false: an IPv4
+    /// address written as IPv6 cannot occur here, because such a network is refused when it is stored.
+    pub fn contains(&self, address: IpAddr) -> bool {
+        match (self.address, address) {
+            (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_)) => {
+                masked(address, self.prefix) == self.address
+            }
+            _ => false,
+        }
     }
 
     /// Whether some address is in both networks.
@@ -872,18 +883,22 @@ pub async fn peer_networks(database: &Database) -> Result<Vec<String>> {
     Ok(networks)
 }
 
-/// A host as the network holding that one address, or `None` when it is a DNS name and so names no
-/// address here. IPv6 is stored in brackets ([`checked_host`]), which a parser does not take.
-fn host_network(host: &str) -> Option<String> {
+/// A trunk's host as an address, or `None` when it is a DNS name and so names no address here. IPv6 is
+/// stored in brackets, which a parser does not take.
+pub fn host_address(host: &str) -> Option<IpAddr> {
     let trimmed = host.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(trimmed);
-    match unbracketed.parse::<IpAddr>() {
-        Ok(IpAddr::V4(address)) => Some(format!("{address}/32")),
-        Ok(IpAddr::V6(address)) => Some(format!("{address}/128")),
-        Err(_) => None,
+    unbracketed.parse().ok()
+}
+
+/// A host as the network holding that one address, or `None` when it names no address.
+fn host_network(host: &str) -> Option<String> {
+    match host_address(host)? {
+        IpAddr::V4(address) => Some(format!("{address}/32")),
+        IpAddr::V6(address) => Some(format!("{address}/128")),
     }
 }
 

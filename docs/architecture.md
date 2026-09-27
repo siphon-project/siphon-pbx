@@ -170,6 +170,24 @@ continuously, filed under its call. Nothing has to be turned on before a call go
   enters the flow, and the first claim wins. An organisation reads only its own calls, from a minute
   before each claim (the INVITE is captured before the call reaches its flow); the operator reads
   everything, traffic no flow took included.
+- **Everything that is not a call is attributed from the message itself,** because nothing else reaches
+  a flow: a phone's REGISTER, an OPTIONS keepalive and a message-summary SUBSCRIBE are answered by
+  siphon-sip's registrar and script. An organisation is named by where a message was sent — the request
+  URI and `To`, which are what the PBX routes on — and a trunk by an address its SIP already goes to, a
+  declared source network, or its configured host. `From` can name a trunk, since a response names the
+  carrier nowhere else, but never an extension: a message merely claiming to be a phone is not that
+  phone's. **A message that names two organisations is attributed to neither**, and one that names none
+  stays with the operator, which is what the scanners a public SIP port collects do.
+  - Attribution is written **per packet, not per Call-ID**: a Call-ID is whatever the sender wrote, so a
+    grant keyed by one could be claimed for another organisation and would hand over every packet that
+    shares it. Deciding each packet on its own content cannot do that.
+  - **What an exchange is, is derived when it is read**, from the first request method captured in it:
+    call, registration, keepalive, subscription, other, or media alone. Nothing about the kind is
+    stored, so traffic captured before any of this reads correctly too. A list of calls asks for calls,
+    which is what keeps tens of thousands of keepalives a day off it.
+  - **An extension and a trunk each trace their own recent SIP**, on their page, out of the same
+    attribution. Which registration was turned down, whether the carrier's keepalives are arriving, and
+    the pcap of either, without going through a list of everything.
 - A call's page shows its ladder, what the far end heard from its RTCP (loss, jitter, round trip, a
   score from the G.107 impairment factors) and a pcap of the whole call, with the frames rebuilt
   around each payload. siphon-rtp scores the leg it carries itself; the reports are the other end's

@@ -3,7 +3,7 @@
 
 import { useEffect, useState } from "react";
 import { ApiError, api } from "../api/client";
-import type { CallRecord, CallView } from "../api/types";
+import type { CallRecord, ExchangeView } from "../api/types";
 import { type Leg, callLegs, callLength, callPath, outcomeSentence, outcomeView, stepLabel } from "../callLog";
 import { CallQuality, Ladder, PcapLink } from "../components/Capture";
 import { Icon } from "../components/Icon";
@@ -243,14 +243,14 @@ function Path({ call, directory }: { call: CallRecord; directory: Directory }) {
   );
 }
 
-type LegCapture = { state: "loading" } | { state: "captured"; view: CallView } | { state: "gone" } | { state: "failed" };
+type LegCapture = { state: "loading" } | { state: "captured"; view: ExchangeView } | { state: "gone" } | { state: "failed" };
 
 /** One leg, with what the capture kept of it for as long as it is kept. */
 function LegDetail({ leg }: { leg: Leg }) {
   const [capture, setCapture] = useState<LegCapture>({ state: "loading" });
 
   useEffect(() => {
-    api.captures.call(leg.sip_call_id).then(
+    api.captures.exchange(leg.sip_call_id).then(
       (view) => setCapture({ state: "captured", view }),
       (error: unknown) => {
         if (error instanceof ApiError && error.status === 404) {

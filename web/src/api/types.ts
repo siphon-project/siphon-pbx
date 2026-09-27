@@ -663,16 +663,34 @@ export interface Quality {
   mos: number;
 }
 
-/** The organisation whose flow took a call, and so claimed its captured traffic. */
-export interface ClaimedBy {
-  organisation_id: string;
-  organisation: string;
+/** What a captured exchange is, from the first request captured in it. */
+export type ExchangeKind = "call" | "registration" | "keepalive" | "subscription" | "other" | "media";
+
+/** An extension or a trunk a captured exchange named. */
+export interface NamedPeer {
+  /** An extension's number, or a trunk's identifier. */
+  id: string;
+  /** Null when the peer has since been taken away; the capture keeps no reference to it. */
+  name: string | null;
 }
 
-export interface CallSummary {
-  /** Null for traffic no organisation's flow took. */
-  claimed_by: ClaimedBy | null;
+/** Who a captured exchange concerns. */
+export interface Attributed {
+  organisation_id: string;
+  organisation: string;
+  extension: NamedPeer | null;
+  trunk: NamedPeer | null;
+  /** Whether a flow of the organisation took the call. Always false for what is not a call. */
+  by_flow: boolean;
+}
+
+export interface ExchangeSummary {
+  /** Null for traffic that names no organisation of this system. */
+  attributed: Attributed | null;
   call_id: string;
+  kind: ExchangeKind;
+  /** The first request's method, uppercase; null when only responses or media were captured. */
+  method: string | null;
   started_at: string;
   ended_at: string;
   packets: number;
@@ -699,8 +717,8 @@ export interface PacketView {
   bytes: number;
 }
 
-export interface CallView {
-  claimed_by: ClaimedBy | null;
+export interface ExchangeView {
+  attributed: Attributed | null;
   call_id: string;
   started_at: string;
   packets: PacketView[];

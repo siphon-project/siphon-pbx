@@ -297,11 +297,11 @@ wait_for_logged() {
 }
 
 # captured <api_call or operator_call> <captures path> <call id> <jq condition over the SIP texts
-# captured for the call>: waits until what that caller reads of the call satisfies the condition.
+# captured for the call>: waits until what that caller reads of the exchange satisfies the condition.
 captured() {
   local caller="$1" path="$2" call_id="$3" condition="$4"
   for _ in $(seq 30); do
-    if "$caller" GET "$path/call?id=$(uri_encoded "$call_id")" |
+    if "$caller" GET "$path/exchange?id=$(uri_encoded "$call_id")" |
       jq -e "[.packets[].text // empty] | $condition" >/dev/null; then
       return 0
     fi
@@ -415,7 +415,7 @@ step "a number no flow owns: 404, its SIP captured for the operator and for no o
 call_id="e2e-404-$run@example.invalid"
 place_call +15550199 404 "$call_id"
 captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 404"))'
-[ "$(office_status "/captures/call?id=$(uri_encoded "$call_id")")" = 404 ] ||
+[ "$(office_status "/captures/exchange?id=$(uri_encoded "$call_id")")" = 404 ] ||
   fail "the organisation reads the capture of a call none of its flows took"
 
 step "a flow that hangs up: 480, kept with its path, its SIP captured"
@@ -647,6 +647,29 @@ done
 api_call GET /extensions/registrations |
   jq -e 'any(.[]; .number == "201" and (.contacts | length) >= 1)' >/dev/null ||
   fail "extension 201's registration reached siphon-pbx with no contact"
+
+step "the extension's own SIP trace holds its REGISTER, called a registration and not a call"
+# The capture is attributed from the message itself: the REGISTER names the organisation's SIP domain
+# and, in its To, extension 201. Nothing claimed it — a REGISTER reaches no flow — so this is the whole
+# path, from HEP through the attribution to the extension's page. The refused REGISTER above named 201
+# too, so a registration this PBX turned down is here as well.
+trace=""
+for _ in $(seq 40); do
+  trace="$(api_call GET '/captures/extension?number=201&kind=registration')"
+  if jq -e 'any(.[]; .kind == "registration" and .attributed.extension.id == "201"
+    and .attributed.by_flow == false and (.method == "REGISTER"))' >/dev/null <<<"$trace"; then
+    break
+  fi
+  trace=""
+  sleep 0.5
+done
+[ -n "$trace" ] || fail "extension 201's SIP trace does not hold its REGISTER"
+# An extension of this organisation that nothing registered has an empty trace rather than someone
+# else's, and a number it does not have is not found at all.
+api_call GET '/captures/extension?number=203&kind=registration' | jq -e 'length == 0' >/dev/null ||
+  fail "extension 203 never registered, so its trace should be empty"
+[ "$(office_status '/captures/extension?number=987')" = 404 ] ||
+  fail "a number the organisation does not have should not be traceable"
 
 step "a SUBSCRIBE is refused properly: an event package that is not served, a body type that cannot be taken, another extension's mailbox, an extension with no mailbox, another organisation's domain"
 # All four before any subscription is accepted, so none of them can pass because something else worked.

@@ -1,33 +1,37 @@
-// Every call the capture saw, traffic no organisation's flow took included: the SIP ladder, what the
-// RTCP said about how it sounded, the whole thing as a pcap, and the organisation that took it.
-
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { CallSummary, CallView } from "../api/types";
-import { CallQuality, Ladder, PcapLink } from "../components/Capture";
+import type { ExchangeKind, ExchangeSummary, ExchangeView } from "../api/types";
+import { exchangeLength, kindLabel, whose, whoseSentence } from "../capture";
+import { CallQuality, KindPicker, KindTile, Ladder, PcapLink } from "../components/Capture";
 import { Empty, Topbar, WindowPicker } from "../components/Page";
 import { toastError } from "../components/Toasts";
-import { ago, duration } from "../format";
+import { ago } from "../format";
 
 export function Captures() {
   const [hours, setHours] = useState(24);
-  const [calls, setCalls] = useState<CallSummary[] | null>(null);
+  const [kind, setKind] = useState<ExchangeKind | null>("call");
+  const [exchanges, setExchanges] = useState<ExchangeSummary[] | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
 
   useEffect(() => {
-    setCalls(null);
-    api.operator.captures.list(hours, 200).then(setCalls, toastError);
-  }, [hours]);
+    setExchanges(null);
+    api.operator.captures.list(hours, 200, kind).then(setExchanges, toastError);
+  }, [hours, kind]);
 
   return (
     <>
-      <Topbar title="Calls" note={calls ? `${calls.length} captured` : undefined} actions={<WindowPicker hours={hours} onChange={setHours} />} />
-      <div className="page">
-        {calls === null ? (
+      <Topbar
+        title="Captured SIP"
+        note={exchanges ? `${exchanges.length} ${kind ? `${kindLabel(kind)}s` : "exchanges"} captured` : undefined}
+        actions={<WindowPicker hours={hours} onChange={setHours} />}
+      />
+      <div className="page stack">
+        <KindPicker kind={kind} onChange={setKind} />
+        {exchanges === null ? (
           <div className="loading">Loading…</div>
-        ) : calls.length === 0 ? (
+        ) : exchanges.length === 0 ? (
           <div className="card">
-            <Empty title="Nothing captured yet">
+            <Empty title={kind ? `Nothing captured that is a ${kindLabel(kind)}` : "Nothing captured yet"}>
               <span>
                 siphon-pbx keeps every SIP message and RTCP report that siphon-sip and siphon-rtp send it over HEP, so any
                 call can be read back afterwards. The telephony compose stack sends them already; anywhere else, point
@@ -47,36 +51,56 @@ export function Captures() {
                 <thead>
                   <tr>
                     <th style={{ width: 120 }}>Started</th>
-                    <th>Call</th>
-                    <th style={{ width: 170 }}>Organisation</th>
+                    <th>Message</th>
+                    <th style={{ width: 200 }}>Organisation</th>
                     <th style={{ width: 110 }}>Packets</th>
                     <th style={{ width: 90 }}>Length</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {calls.map((call) => (
-                    <tr
-                      key={call.call_id}
-                      className={call.call_id === selected ? "clickable selected" : "clickable"}
-                      onClick={() => setSelected(call.call_id)}
-                    >
-                      <td className="faint">{ago(call.started_at)}</td>
-                      <td>
-                        <span className="stack-tight" style={{ gap: 2 }}>
-                          <span style={{ fontWeight: 500 }}>{call.first_line ?? "media only"}</span>
-                          <span className="mono faint call-id">{call.call_id}</span>
-                        </span>
-                      </td>
-                      <td>{call.claimed_by ? call.claimed_by.organisation : <span className="faint">no flow took it</span>}</td>
-                      <td className="mono muted">
-                        {call.sip_packets} SIP
-                        {call.rtcp_packets ? ` · ${call.rtcp_packets} RTCP` : ""}
-                      </td>
-                      <td className="mono faint">
-                        {duration(Math.max(0, Date.parse(call.ended_at) - Date.parse(call.started_at)))}
-                      </td>
-                    </tr>
-                  ))}
+                  {exchanges.map((exchange) => {
+                    const length = exchangeLength(exchange);
+                    const attributed = whose(exchange.attributed);
+                    return (
+                      <tr
+                        key={exchange.call_id}
+                        className={exchange.call_id === selected ? "clickable selected" : "clickable"}
+                        onClick={() => setSelected(exchange.call_id)}
+                      >
+                        <td className="faint">{ago(exchange.started_at)}</td>
+                        <td>
+                          <span className="row" style={{ gap: 8, alignItems: "center" }}>
+                            <KindTile kind={exchange.kind} />
+                            <span className="stack-tight" style={{ gap: 2, minWidth: 0 }}>
+                              <span style={{ fontWeight: 500 }}>{exchange.first_line ?? kindLabel(exchange.kind)}</span>
+                              <span className="mono faint call-id">{exchange.call_id}</span>
+                            </span>
+                          </span>
+                        </td>
+                        <td>
+                          {attributed.organisation ? (
+                            <span className="stack-tight" style={{ gap: 2 }}>
+                              <span>{attributed.organisation}</span>
+                              {attributed.peer ? (
+                                <span className="faint" style={{ fontSize: 12 }}>
+                                  {attributed.peer}
+                                </span>
+                              ) : null}
+                            </span>
+                          ) : (
+                            <span className="faint" title="It names no organisation's SIP domain and no trunk of one.">
+                              no organisation
+                            </span>
+                          )}
+                        </td>
+                        <td className="mono muted">
+                          {exchange.sip_packets} SIP
+                          {exchange.rtcp_packets ? ` · ${exchange.rtcp_packets} RTCP` : ""}
+                        </td>
+                        <td className="mono faint">{length ?? "—"}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -89,29 +113,27 @@ export function Captures() {
 }
 
 function CaptureDetail({ callId }: { callId: string }) {
-  const [call, setCall] = useState<CallView | null>(null);
+  const [exchange, setExchange] = useState<ExchangeView | null>(null);
 
   useEffect(() => {
-    setCall(null);
-    api.operator.captures.call(callId).then(setCall, toastError);
+    setExchange(null);
+    api.operator.captures.exchange(callId).then(setExchange, toastError);
   }, [callId]);
 
-  if (!call) return <div className="card panel loading">Loading…</div>;
+  if (!exchange) return <div className="card panel loading">Loading…</div>;
 
   return (
     <div className="card panel stack">
       <div className="panel-head" style={{ marginBottom: 0 }}>
-        <h2 style={{ fontSize: 15 }}>This call</h2>
+        <h2 style={{ fontSize: 15 }}>This exchange</h2>
         <PcapLink href={api.operator.captures.pcapUrl(callId)} />
       </div>
       <span className="mono faint" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
-        {call.call_id}
+        {exchange.call_id}
       </span>
-      <span className="muted">
-        {call.claimed_by ? `Taken by a flow of ${call.claimed_by.organisation}.` : "No organisation's flow took this call."}
-      </span>
-      <CallQuality quality={call.quality} />
-      <Ladder packets={call.packets} truncated={call.truncated} />
+      <span className="muted">{whoseSentence(exchange.attributed)}</span>
+      <CallQuality quality={exchange.quality} />
+      <Ladder packets={exchange.packets} truncated={exchange.truncated} />
     </div>
   );
 }

@@ -14,7 +14,7 @@ import { SystemPage } from "./System";
 
 const SECTIONS: { to: string; label: string; icon: IconName }[] = [
   { to: "/organisations", label: "Organisations", icon: "people" },
-  { to: "/calls", label: "Calls", icon: "pulse" },
+  { to: "/sip", label: "SIP", icon: "pulse" },
   { to: "/system", label: "System", icon: "server" },
 ];
 
@@ -28,7 +28,7 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
   const opened = match("/organisations/:id", path);
   let page: ReactNode;
   if (opened?.id) page = <OrganisationPage id={opened.id} key={opened.id} />;
-  else if (path.startsWith("/calls")) page = <Captures />;
+  else if (path.startsWith("/sip")) page = <Captures />;
   else if (path.startsWith("/system")) page = <SystemPage />;
   else page = <Organisations />;
 

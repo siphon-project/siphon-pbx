@@ -1,30 +1,30 @@
-//! `/captures`: the calls the collector has seen, what was said on the wire, and a pcap of it. An
-//! organisation reads the calls its own flows took, on its hostname; the operator reads every call
-//! at `/operator/captures`, traffic no flow took included, with the organisation that claimed each.
-//!
-//! A call is named by its Call-ID, which can hold characters a path segment cannot, so it is a query
-//! parameter rather than part of the path.
-
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use siphon_pbx_core::capture::attribution::ExchangeKind;
 use siphon_pbx_core::capture::rtcp::Quality;
 use siphon_pbx_core::capture::{
-    self, CallSummary, CaptureScope, ClaimedBy, MAX_CALL_PACKETS, StoredPacket,
+    self, Attributed, CaptureScope, ExchangeSummary, MAX_EXCHANGE_PACKETS, Peer, StoredPacket,
 };
+use siphon_pbx_core::{Error, TrunkId, extensions, is_uuid, trunks};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::session::{CurrentOperator, CurrentUser};
 
-/// How far back the list looks when nothing says otherwise.
+/// How far back a list looks when nothing says otherwise.
 const DEFAULT_HOURS: i64 = 24;
 const MAX_HOURS: i64 = 24 * 90;
 const DEFAULT_LIMIT: i64 = 200;
 const MAX_LIMIT: i64 = 1000;
 
+/// The window a list covers, and which kind of exchange it keeps.
+///
+/// `kind` left out keeps every kind, which is what a trace of one peer wants. The lists that are about
+/// calls ask for `call`: a public SIP port collects tens of thousands of keepalives and registrations a
+/// day, so an unfiltered page of the newest two hundred exchanges would be nothing else.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Window {
@@ -32,53 +32,150 @@ pub struct Window {
     hours: Option<i64>,
     #[serde(default)]
     limit: Option<i64>,
+    #[serde(default)]
+    kind: Option<ExchangeKind>,
 }
 
-/// The organisation's calls captured recently, newest first.
+/// The organisation's recently captured SIP, newest first.
 pub async fn list(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
-    Query(window): Query<Window>,
-) -> ApiResult<Json<Vec<CallSummary>>> {
-    recent(&state, CaptureScope::Tenant(&user.tenant_id), window).await
+    Query(asked): Query<Window>,
+) -> ApiResult<Json<Vec<ExchangeSummary>>> {
+    let (since, limit) = window(asked.hours, asked.limit);
+    Ok(Json(
+        capture::recent_exchanges(
+            &state.database,
+            CaptureScope::Tenant(&user.tenant_id),
+            asked.kind,
+            since,
+            limit,
+        )
+        .await?,
+    ))
 }
 
-/// Every call captured recently, newest first, traffic no organisation's flow took included.
+/// Every exchange captured recently, newest first, traffic attributed to no organisation included.
 pub async fn operator_list(
     State(state): State<AppState>,
     CurrentOperator(_): CurrentOperator,
-    Query(window): Query<Window>,
-) -> ApiResult<Json<Vec<CallSummary>>> {
-    recent(&state, CaptureScope::Everything, window).await
+    Query(asked): Query<Window>,
+) -> ApiResult<Json<Vec<ExchangeSummary>>> {
+    let (since, limit) = window(asked.hours, asked.limit);
+    Ok(Json(
+        capture::recent_exchanges(
+            &state.database,
+            CaptureScope::Everything,
+            asked.kind,
+            since,
+            limit,
+        )
+        .await?,
+    ))
 }
 
-async fn recent(
-    state: &AppState,
-    scope: CaptureScope<'_>,
-    window: Window,
-) -> ApiResult<Json<Vec<CallSummary>>> {
-    let hours = window.hours.unwrap_or(DEFAULT_HOURS).clamp(1, MAX_HOURS);
-    let limit = window.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let since = jiff::Timestamp::now()
-        .checked_sub(jiff::SignedDuration::from_hours(hours))
-        .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+/// `deny_unknown_fields` and `flatten` cannot be combined, so each peer query repeats the window.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionQuery {
+    number: String,
+    #[serde(default)]
+    hours: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    kind: Option<ExchangeKind>,
+}
+
+/// One extension's recent SIP: its registrations, the subscriptions its phone holds and the calls
+/// addressed to it, whether or not a flow took them.
+pub async fn extension(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Query(query): Query<ExtensionQuery>,
+) -> ApiResult<Json<Vec<ExchangeSummary>>> {
+    if !extensions::exists(&state.database, &user.tenant_id, &query.number).await? {
+        return Err(Error::NotFound("extension").into());
+    }
+    let (since, limit) = window(query.hours, query.limit);
+    let kind = query.kind;
     Ok(Json(
-        capture::recent_calls(&state.database, scope, since, limit).await?,
+        capture::peer_exchanges(
+            &state.database,
+            &user.tenant_id,
+            Peer::Extension {
+                number: &query.number,
+            },
+            kind,
+            since,
+            limit,
+        )
+        .await?,
     ))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CallQuery {
+pub struct TrunkQuery {
+    id: String,
+    #[serde(default)]
+    hours: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    kind: Option<ExchangeKind>,
+}
+
+/// One trunk's recent SIP: its own registration, the keepalives either end sends and the calls that
+/// crossed it.
+pub async fn trunk(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Query(query): Query<TrunkQuery>,
+) -> ApiResult<Json<Vec<ExchangeSummary>>> {
+    if !is_uuid(&query.id) {
+        return Err(Error::NotFound("trunk").into());
+    }
+    let id = TrunkId::new(query.id.clone());
+    // Reads the trunk first, so a trunk of another organisation is "not found" rather than empty.
+    trunks::get(&state.database, &user.tenant_id, &id).await?;
+    let (since, limit) = window(query.hours, query.limit);
+    let kind = query.kind;
+    Ok(Json(
+        capture::peer_exchanges(
+            &state.database,
+            &user.tenant_id,
+            Peer::Trunk { id: &id },
+            kind,
+            since,
+            limit,
+        )
+        .await?,
+    ))
+}
+
+/// How far back a list reaches and how much of it is answered, both clamped.
+fn window(hours: Option<i64>, limit: Option<i64>) -> (jiff::Timestamp, i64) {
+    let hours = hours.unwrap_or(DEFAULT_HOURS).clamp(1, MAX_HOURS);
+    let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let since = jiff::Timestamp::now()
+        .checked_sub(jiff::SignedDuration::from_hours(hours))
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    (since, limit)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExchangeQuery {
     id: String,
 }
 
-/// One packet as the call page shows it: SIP as text, anything else by its shape alone.
+/// One packet as the exchange's page shows it: SIP as text, anything else by its shape alone.
 #[derive(Serialize)]
 pub struct PacketView {
     #[serde(flatten)]
     packet: StoredPacket,
-    /// Milliseconds after the first packet of the call.
+    /// Milliseconds after the first packet of the exchange.
     offset_ms: i64,
     /// The SIP message itself, when the packet is one.
     text: Option<String>,
@@ -86,16 +183,16 @@ pub struct PacketView {
 }
 
 #[derive(Serialize)]
-pub struct CallView {
+pub struct ExchangeView {
     call_id: String,
     started_at: jiff::Timestamp,
     packets: Vec<PacketView>,
     /// What the RTCP says about how the call sounded, when there was any.
     quality: Option<Quality>,
-    /// Whether the call had more packets than one page shows.
+    /// Whether the exchange had more packets than one page shows.
     truncated: bool,
-    /// The organisation whose flow took the call; `None` for traffic no flow took.
-    claimed_by: Option<ClaimedBy>,
+    /// Who it concerns; `None` for traffic that names no organisation.
+    attributed: Option<Attributed>,
 }
 
 async fn packets(
@@ -104,37 +201,40 @@ async fn packets(
     call_id: &str,
 ) -> ApiResult<Vec<StoredPacket>> {
     if call_id.trim().is_empty() {
-        return Err(ApiError::invalid("name the call to look at"));
+        return Err(ApiError::invalid("name the exchange to look at"));
     }
-    Ok(capture::call_packets(&state.database, scope, call_id, MAX_CALL_PACKETS + 1).await?)
+    Ok(
+        capture::exchange_packets(&state.database, scope, call_id, MAX_EXCHANGE_PACKETS + 1)
+            .await?,
+    )
 }
 
-/// Everything captured for one of the organisation's calls.
-pub async fn call(
+/// Everything captured under one Call-ID of the organisation's.
+pub async fn exchange(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
-    Query(query): Query<CallQuery>,
-) -> ApiResult<Json<CallView>> {
+    Query(query): Query<ExchangeQuery>,
+) -> ApiResult<Json<ExchangeView>> {
     view(&state, CaptureScope::Tenant(&user.tenant_id), query).await
 }
 
-/// Everything captured for any call.
-pub async fn operator_call(
+/// Everything captured under any Call-ID.
+pub async fn operator_exchange(
     State(state): State<AppState>,
     CurrentOperator(_): CurrentOperator,
-    Query(query): Query<CallQuery>,
-) -> ApiResult<Json<CallView>> {
+    Query(query): Query<ExchangeQuery>,
+) -> ApiResult<Json<ExchangeView>> {
     view(&state, CaptureScope::Everything, query).await
 }
 
 async fn view(
     state: &AppState,
     scope: CaptureScope<'_>,
-    query: CallQuery,
-) -> ApiResult<Json<CallView>> {
+    query: ExchangeQuery,
+) -> ApiResult<Json<ExchangeView>> {
     let mut stored = packets(state, scope, &query.id).await?;
-    let truncated = stored.len() as i64 > MAX_CALL_PACKETS;
-    stored.truncate(usize::try_from(MAX_CALL_PACKETS).unwrap_or(usize::MAX));
+    let truncated = stored.len() as i64 > MAX_EXCHANGE_PACKETS;
+    stored.truncate(usize::try_from(MAX_EXCHANGE_PACKETS).unwrap_or(usize::MAX));
     let quality = capture::quality(&stored);
     let started_at = stored
         .first()
@@ -154,31 +254,31 @@ async fn view(
             packet,
         })
         .collect();
-    let claimed_by = capture::claim_of(&state.database, &query.id).await?;
-    Ok(Json(CallView {
+    let attributed = capture::attribution_of(&state.database, scope, &query.id).await?;
+    Ok(Json(ExchangeView {
         call_id: query.id,
         started_at,
         packets,
         quality,
         truncated,
-        claimed_by,
+        attributed,
     }))
 }
 
-/// One of the organisation's calls as a pcap file, frames rebuilt around each captured payload.
+/// One of the organisation's exchanges as a pcap file, frames rebuilt around each captured payload.
 pub async fn pcap(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
-    Query(query): Query<CallQuery>,
+    Query(query): Query<ExchangeQuery>,
 ) -> ApiResult<Response> {
     pcap_file(&state, CaptureScope::Tenant(&user.tenant_id), query).await
 }
 
-/// Any call as a pcap file.
+/// Any exchange as a pcap file.
 pub async fn operator_pcap(
     State(state): State<AppState>,
     CurrentOperator(_): CurrentOperator,
-    Query(query): Query<CallQuery>,
+    Query(query): Query<ExchangeQuery>,
 ) -> ApiResult<Response> {
     pcap_file(&state, CaptureScope::Everything, query).await
 }
@@ -186,10 +286,10 @@ pub async fn operator_pcap(
 async fn pcap_file(
     state: &AppState,
     scope: CaptureScope<'_>,
-    query: CallQuery,
+    query: ExchangeQuery,
 ) -> ApiResult<Response> {
     let mut stored = packets(state, scope, &query.id).await?;
-    stored.truncate(usize::try_from(MAX_CALL_PACKETS).unwrap_or(usize::MAX));
+    stored.truncate(usize::try_from(MAX_EXCHANGE_PACKETS).unwrap_or(usize::MAX));
     let file = capture::as_pcap(&stored);
     let name: String = query
         .id
@@ -205,7 +305,7 @@ async fn pcap_file(
         .collect();
     let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}.pcap\""))
         .unwrap_or(HeaderValue::from_static(
-            "attachment; filename=\"call.pcap\"",
+            "attachment; filename=\"exchange.pcap\"",
         ));
     Ok((
         [

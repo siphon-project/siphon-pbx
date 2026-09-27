@@ -12,7 +12,8 @@ use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged, ResetFor}
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
 use siphon_pbx_core::audit::{self, Actor, AuditScope};
 use siphon_pbx_core::calls::{self, CallRecord};
-use siphon_pbx_core::capture::{self, CaptureScope, Packet};
+use siphon_pbx_core::capture::attribution::{self, Attribution, ExchangeKind};
+use siphon_pbx_core::capture::{self, CaptureScope, Packet, Peer};
 use siphon_pbx_core::cose::Algorithm;
 use siphon_pbx_core::error::Error;
 use siphon_pbx_core::extensions::{self, ExtensionUpdate, NewExtension};
@@ -1208,8 +1209,9 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // rides along: it says what a trunk's carrier recognises a call out by, which no mailbox reads.
-    assert_eq!(report.applied, vec![23, 24, 25]);
+    // and 26 ride along: what a trunk's carrier recognises a call out by, and who captured traffic
+    // concerns. No mailbox reads either.
+    assert_eq!(report.applied, vec![23, 24, 25, 26]);
     drop(connection);
 
     let listed = extensions::list(&test.database, &tenant)
@@ -2874,6 +2876,7 @@ fn sip_packet(call_id: &str, at: jiff::Timestamp, first_line: &str) -> Packet {
         node: Some("siphon-sip".to_owned()),
         summary: Some(first_line.to_owned()),
         payload: format!("{first_line}\r\nCall-ID: {call_id}\r\n\r\n").into_bytes(),
+        attribution: None,
     }
 }
 
@@ -2901,6 +2904,7 @@ fn rtcp_packet(call_id: &str, at: jiff::Timestamp, fraction_lost: u8, jitter: u3
         node: Some("siphon-rtp".to_owned()),
         summary: None,
         payload,
+        attribution: None,
     }
 }
 
@@ -2928,17 +2932,14 @@ async fn captured_traffic_is_kept_per_call_and_read_back_as_quality_and_a_pcap()
     assert_eq!(capture::store(database, &packets).await.expect("store"), 5);
     assert_eq!(capture::store(database, &[]).await.expect("nothing"), 0);
 
-    let calls = capture::recent_calls(
-        database,
-        CaptureScope::Everything,
-        now.checked_sub(jiff::SignedDuration::from_hours(1))
-            .expect("in range"),
-        10,
-    )
-    .await
-    .expect("calls");
-    assert_eq!(calls.len(), 2);
-    let summary = calls
+    let since = now
+        .checked_sub(jiff::SignedDuration::from_hours(1))
+        .expect("in range");
+    let listed =
+        |kind| capture::recent_exchanges(database, CaptureScope::Everything, kind, since, 10);
+    let exchanges = listed(None).await.expect("exchanges");
+    assert_eq!(exchanges.len(), 2);
+    let summary = exchanges
         .iter()
         .find(|entry| entry.call_id == call)
         .expect("the call");
@@ -2949,11 +2950,51 @@ async fn captured_traffic_is_kept_per_call_and_read_back_as_quality_and_a_pcap()
         summary.first_line.as_deref(),
         Some("INVITE sip:201@pbx.example")
     );
+    assert_eq!(summary.method.as_deref(), Some("INVITE"));
+    assert_eq!(summary.kind, ExchangeKind::Call);
     assert_eq!(summary.source_address, "192.0.2.10");
     assert!(summary.nodes.contains(&"siphon-sip".to_owned()));
     assert!(summary.nodes.contains(&"siphon-rtp".to_owned()));
 
-    let stored = capture::call_packets(database, CaptureScope::Everything, call, 100)
+    // The keepalive is listed as what it is, not as a call, and each kind can be asked for alone. The
+    // response captured for the call names no method, so it does not decide the call's kind either.
+    let keepalive = exchanges
+        .iter()
+        .find(|entry| entry.call_id == "another@192.0.2.11")
+        .expect("the keepalive");
+    assert_eq!(keepalive.kind, ExchangeKind::Keepalive);
+    assert_eq!(keepalive.method.as_deref(), Some("OPTIONS"));
+    let only_calls = listed(Some(ExchangeKind::Call)).await.expect("calls");
+    assert_eq!(
+        only_calls
+            .iter()
+            .map(|entry| &entry.call_id)
+            .collect::<Vec<_>>(),
+        vec![call]
+    );
+    let only_keepalives = listed(Some(ExchangeKind::Keepalive))
+        .await
+        .expect("keepalives");
+    assert_eq!(
+        only_keepalives
+            .iter()
+            .map(|entry| &entry.call_id)
+            .collect::<Vec<_>>(),
+        vec!["another@192.0.2.11"]
+    );
+    for empty in [
+        ExchangeKind::Registration,
+        ExchangeKind::Subscription,
+        ExchangeKind::Other,
+        ExchangeKind::Media,
+    ] {
+        assert!(
+            listed(Some(empty)).await.expect("a kind").is_empty(),
+            "nothing captured here is {empty:?}"
+        );
+    }
+
+    let stored = capture::exchange_packets(database, CaptureScope::Everything, call, 100)
         .await
         .expect("packets");
     assert_eq!(stored.len(), 4);
@@ -2979,8 +3020,8 @@ async fn captured_traffic_is_kept_per_call_and_read_back_as_quality_and_a_pcap()
     );
 
     assert!(matches!(
-        capture::call_packets(database, CaptureScope::Everything, "never-happened", 10).await,
-        Err(Error::NotFound("call"))
+        capture::exchange_packets(database, CaptureScope::Everything, "never-happened", 10).await,
+        Err(Error::NotFound("exchange"))
     ));
     test.finish().await.expect("cleanup");
 }
@@ -4170,55 +4211,60 @@ async fn an_organisation_reads_only_the_captured_calls_it_claimed() {
     );
 
     let since = at(-3600);
-    let mine = capture::recent_calls(database, CaptureScope::Tenant(&tenant), since, 10)
+    let mine = capture::recent_exchanges(database, CaptureScope::Tenant(&tenant), None, since, 10)
         .await
-        .expect("calls");
+        .expect("exchanges");
     assert_eq!(
         mine.iter()
-            .map(|call| call.call_id.as_str())
+            .map(|exchange| exchange.call_id.as_str())
             .collect::<Vec<_>>(),
         vec![ours]
     );
     assert_eq!(mine[0].packets, 2, "the earlier REGISTER is not the call's");
-    let everything = capture::recent_calls(database, CaptureScope::Everything, since, 10)
+    let everything = capture::recent_exchanges(database, CaptureScope::Everything, None, since, 10)
         .await
-        .expect("calls");
+        .expect("exchanges");
     assert_eq!(everything.len(), 3);
     // The operator sees which organisation took each call, and traffic nobody's flow took.
-    let claimed_by = |call_id: &str| {
+    let attributed = |call_id: &str| {
         everything
             .iter()
-            .find(|call| call.call_id == call_id)
+            .find(|exchange| exchange.call_id == call_id)
             .expect("listed")
-            .claimed_by
+            .attributed
             .clone()
     };
     assert_eq!(
-        claimed_by(ours),
-        Some(capture::ClaimedBy {
+        attributed(ours),
+        Some(capture::Attributed {
             organisation_id: tenant.clone(),
             organisation: "Example Office".to_owned(),
+            extension: None,
+            trunk: None,
+            by_flow: true,
         })
     );
     assert_eq!(
-        claimed_by(theirs).map(|claim| claim.organisation),
+        attributed(theirs).map(|whose| whose.organisation),
         Some("Other Office".to_owned())
     );
-    assert_eq!(claimed_by(unclaimed), None);
+    assert_eq!(attributed(unclaimed), None);
     assert_eq!(
-        capture::claim_of(database, ours)
+        capture::attribution_of(database, CaptureScope::Everything, ours)
             .await
-            .expect("claim")
-            .map(|claim| claim.organisation_id),
+            .expect("attribution")
+            .map(|whose| whose.organisation_id),
         Some(tenant.clone())
     );
     assert_eq!(
-        capture::claim_of(database, unclaimed).await.expect("claim"),
+        capture::attribution_of(database, CaptureScope::Everything, unclaimed)
+            .await
+            .expect("attribution"),
         None
     );
 
     assert_eq!(
-        capture::call_packets(database, CaptureScope::Tenant(&tenant), ours, 100)
+        capture::exchange_packets(database, CaptureScope::Tenant(&tenant), ours, 100)
             .await
             .expect("packets")
             .len(),
@@ -4227,21 +4273,22 @@ async fn an_organisation_reads_only_the_captured_calls_it_claimed() {
     for foreign in [theirs, unclaimed] {
         assert!(
             matches!(
-                capture::call_packets(database, CaptureScope::Tenant(&tenant), foreign, 100).await,
-                Err(Error::NotFound("call"))
+                capture::exchange_packets(database, CaptureScope::Tenant(&tenant), foreign, 100)
+                    .await,
+                Err(Error::NotFound("exchange"))
             ),
             "{foreign}"
         );
     }
     assert_eq!(
-        capture::call_packets(database, CaptureScope::Everything, ours, 100)
+        capture::exchange_packets(database, CaptureScope::Everything, ours, 100)
             .await
             .expect("packets")
             .len(),
         3
     );
     assert_eq!(
-        capture::call_packets(database, CaptureScope::Everything, unclaimed, 100)
+        capture::exchange_packets(database, CaptureScope::Everything, unclaimed, 100)
             .await
             .expect("packets")
             .len(),
@@ -4261,6 +4308,475 @@ async fn an_organisation_reads_only_the_captured_calls_it_claimed() {
             .expect("claim again"),
         "the old claim went with its month"
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// A captured SIP message built the way the collector files one, attributed against `peers`.
+fn attributed(
+    peers: &attribution::Directory,
+    call_id: &str,
+    at: jiff::Timestamp,
+    from: &str,
+    to: &str,
+    message: &str,
+) -> Packet {
+    let first_line = message
+        .lines()
+        .next()
+        .expect("a first line")
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut packet = Packet {
+        captured_at: at,
+        call_id: call_id.to_owned(),
+        protocol: 1,
+        transport: 17,
+        source_address: from.to_owned(),
+        source_port: 5060,
+        destination_address: to.to_owned(),
+        destination_port: 5060,
+        capture_id: 2001,
+        node: Some("siphon-sip".to_owned()),
+        summary: Some(
+            first_line
+                .strip_prefix("SIP/2.0 ")
+                .unwrap_or(&first_line)
+                .to_owned(),
+        ),
+        payload: message.replace('\n', "\r\n").into_bytes(),
+        attribution: None,
+    };
+    packet.attribute(peers);
+    packet
+}
+
+#[tokio::test]
+async fn captured_sip_is_attributed_to_the_peer_it_names_and_read_back_per_peer() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("pbx.office.test").unwrap()),
+    )
+    .await
+    .expect("our SIP domain");
+    // A carrier at a literal address, which is the address siphon-pbx already sends its SIP to.
+    let ours_carrier = trunks::create(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(&MasterKey::new([7; 32])),
+        &TrunkSettings {
+            host: "198.51.100.9".to_owned(),
+            realm: Some("198.51.100.9".to_owned()),
+            ..digest_trunk("Carrier", Some("carrier secret"))
+        },
+    )
+    .await
+    .expect("our trunk")
+    .id;
+
+    // A second organisation, with a SIP domain of its own, an extension of its own and a carrier known
+    // only by the network its calls come from.
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &other,
+        Some(&Hostname::parse("pbx.other.test").unwrap()),
+    )
+    .await
+    .expect("their SIP domain");
+    extensions::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &NewExtension {
+            number: ExtensionId::from("301"),
+            name: "Their Reception".to_owned(),
+            voicemail: false,
+        },
+    )
+    .await
+    .expect("their extension");
+    let theirs_carrier = trunks::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        None,
+        &TrunkSettings {
+            host: "sip.their-carrier.test".to_owned(),
+            ..ip_trunk("Their carrier", &["203.0.113.0/24"])
+        },
+    )
+    .await
+    .expect("their trunk")
+    .id;
+
+    let peers = attribution::directory(database)
+        .await
+        .expect("the peers traffic is attributed against");
+    let now = jiff::Timestamp::now();
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("partitions");
+    let at = |seconds: i64| {
+        now.checked_add(jiff::SignedDuration::from_secs(seconds))
+            .expect("in range")
+    };
+    let register = |domain: &str, extension: &str| {
+        format!(
+            "REGISTER sip:{domain}:5061 SIP/2.0\n\
+             From: \"{extension}\" <sip:{extension}@{domain}:5061>;tag=1\n\
+             To: \"{extension}\" <sip:{extension}@{domain}:5061>\n\
+             CSeq: 52 REGISTER\n\
+             Contact: <sip:{extension}@192.0.2.50:12335;transport=TLS>\n\n"
+        )
+    };
+
+    capture::store(
+        database,
+        &[
+            // Our phone binding its address-of-record, and the challenge it is answered with, which
+            // names the extension only in `To`.
+            attributed(
+                &peers,
+                "ours-register",
+                at(0),
+                "192.0.2.50",
+                "192.0.2.1",
+                &register("pbx.office.test", "202"),
+            ),
+            attributed(
+                &peers,
+                "ours-register",
+                at(1),
+                "192.0.2.1",
+                "192.0.2.50",
+                "SIP/2.0 401 Unauthorized\n\
+                 From: \"202\" <sip:202@pbx.office.test:5061>;tag=1\n\
+                 To: \"202\" <sip:202@pbx.office.test:5061>\n\n",
+            ),
+            // Our keepalive out to the carrier, at its own address.
+            attributed(
+                &peers,
+                "ours-keepalive",
+                at(2),
+                "192.0.2.1",
+                "198.51.100.9",
+                "OPTIONS sip:198.51.100.9:5060 SIP/2.0\n\
+                 From: <sip:office@pbx.example.com@198.51.100.9>;tag=1\n\
+                 To: <sip:198.51.100.9>\n\n",
+            ),
+            // Their phone, under their domain: the same shape, a different organisation.
+            attributed(
+                &peers,
+                "theirs-register",
+                at(3),
+                "192.0.2.60",
+                "192.0.2.1",
+                &register("pbx.other.test", "301"),
+            ),
+            // Their carrier, inside the network they declared for it.
+            attributed(
+                &peers,
+                "theirs-keepalive",
+                at(4),
+                "203.0.113.7",
+                "192.0.2.1",
+                "OPTIONS sip:pbx@192.0.2.1:5060 SIP/2.0\n\
+                 From: <sip:carrier@203.0.113.7>;tag=1\n\
+                 To: <sip:pbx@192.0.2.1>\n\n",
+            ),
+            // A scan on the public port, addressed to nothing this system serves.
+            attributed(
+                &peers,
+                "scan",
+                at(5),
+                "192.0.2.200",
+                "192.0.2.1",
+                "OPTIONS sip:100@192.0.2.1 SIP/2.0\n\
+                 From: <sip:100@192.0.2.1>;tag=1\n\
+                 To: <sip:100@192.0.2.1>\n\n",
+            ),
+            // Our domain and our extension, sent from the other organisation's carrier network. Two
+            // organisations are named, so it is attributed to neither rather than to either.
+            attributed(
+                &peers,
+                "crafted",
+                at(6),
+                "203.0.113.7",
+                "192.0.2.1",
+                &register("pbx.office.test", "202"),
+            ),
+        ],
+    )
+    .await
+    .expect("store");
+
+    let since = at(-60);
+    let listed = |scope, kind| async move {
+        capture::recent_exchanges(database, scope, kind, since, 50)
+            .await
+            .expect("exchanges")
+    };
+    let ids = |exchanges: &[capture::ExchangeSummary]| {
+        let mut ids: Vec<String> = exchanges
+            .iter()
+            .map(|exchange| exchange.call_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    // Each organisation reads its own registration and its own carrier's keepalive, and nothing else:
+    // not the other organisation's, not the scan, and not the message that named both.
+    let mine = listed(CaptureScope::Tenant(&tenant), None).await;
+    assert_eq!(ids(&mine), vec!["ours-keepalive", "ours-register"]);
+    let theirs = listed(CaptureScope::Tenant(&other), None).await;
+    assert_eq!(ids(&theirs), vec!["theirs-keepalive", "theirs-register"]);
+
+    let registration = mine
+        .iter()
+        .find(|exchange| exchange.call_id == "ours-register")
+        .expect("our registration");
+    assert_eq!(registration.kind, ExchangeKind::Registration);
+    assert_eq!(registration.packets, 2, "the challenge is part of it");
+    let whose = registration.attributed.as_ref().expect("attributed");
+    assert_eq!(whose.organisation_id, tenant);
+    assert_eq!(whose.organisation, "Example Office");
+    assert_eq!(
+        whose.extension.as_ref().map(|peer| (&peer.id, &peer.name)),
+        Some((&"202".to_owned(), &Some("Sam Carter".to_owned())))
+    );
+    assert_eq!(whose.trunk, None);
+    assert!(
+        !whose.by_flow,
+        "a registration has no flow to be taken by and is not missing one"
+    );
+
+    let keepalive = mine
+        .iter()
+        .find(|exchange| exchange.call_id == "ours-keepalive")
+        .expect("our keepalive");
+    assert_eq!(keepalive.kind, ExchangeKind::Keepalive);
+    let whose = keepalive.attributed.as_ref().expect("attributed");
+    assert_eq!(
+        whose.trunk.as_ref().map(|peer| (&peer.id, &peer.name)),
+        Some((
+            &ours_carrier.as_str().to_owned(),
+            &Some("Carrier".to_owned())
+        ))
+    );
+    assert_eq!(whose.extension, None);
+
+    // The operator sees everything, and what names no organisation says so rather than guessing.
+    let everything = listed(CaptureScope::Everything, None).await;
+    assert_eq!(
+        ids(&everything),
+        vec![
+            "crafted",
+            "ours-keepalive",
+            "ours-register",
+            "scan",
+            "theirs-keepalive",
+            "theirs-register",
+        ]
+    );
+    for nobodys in ["scan", "crafted"] {
+        assert_eq!(
+            everything
+                .iter()
+                .find(|exchange| exchange.call_id == nobodys)
+                .expect("listed")
+                .attributed,
+            None,
+            "{nobodys}"
+        );
+        assert_eq!(
+            capture::attribution_of(database, CaptureScope::Everything, nobodys)
+                .await
+                .expect("attribution"),
+            None,
+            "{nobodys}"
+        );
+    }
+
+    // A kind can be asked for, which is how a page of calls stays a page of calls.
+    assert!(
+        listed(CaptureScope::Tenant(&tenant), Some(ExchangeKind::Call))
+            .await
+            .is_empty(),
+        "none of this is a call"
+    );
+    assert_eq!(
+        ids(&listed(
+            CaptureScope::Tenant(&tenant),
+            Some(ExchangeKind::Registration)
+        )
+        .await),
+        vec!["ours-register"]
+    );
+
+    // One peer's trace: only what was attributed to that peer, of that organisation.
+    let peer_trace = |organisation: &TenantId, peer, kind| {
+        let organisation = organisation.clone();
+        async move {
+            capture::peer_exchanges(database, &organisation, peer, kind, since, 50)
+                .await
+                .expect("a peer's exchanges")
+        }
+    };
+    assert_eq!(
+        ids(&peer_trace(&tenant, Peer::Extension { number: "202" }, None).await),
+        vec!["ours-register"]
+    );
+    assert_eq!(
+        ids(&peer_trace(&tenant, Peer::Trunk { id: &ours_carrier }, None).await),
+        vec!["ours-keepalive"]
+    );
+    assert_eq!(
+        ids(&peer_trace(
+            &other,
+            Peer::Trunk {
+                id: &theirs_carrier
+            },
+            None
+        )
+        .await),
+        vec!["theirs-keepalive"]
+    );
+    assert!(
+        peer_trace(&tenant, Peer::Extension { number: "201" }, None)
+            .await
+            .is_empty(),
+        "an extension nothing named has nothing to show"
+    );
+    assert!(
+        peer_trace(
+            &other,
+            Peer::Extension { number: "301" },
+            Some(ExchangeKind::Keepalive)
+        )
+        .await
+        .is_empty(),
+        "their registration is not a keepalive"
+    );
+
+    // Multi-tenant isolation on the peer trace too: naming another organisation's extension number or
+    // its trunk reads nothing, whether or not that peer exists there.
+    for foreign in [
+        Peer::Extension { number: "301" },
+        Peer::Trunk {
+            id: &theirs_carrier,
+        },
+    ] {
+        assert!(
+            peer_trace(&tenant, foreign, None).await.is_empty(),
+            "{foreign:?} is not ours"
+        );
+    }
+    assert!(
+        peer_trace(&other, Peer::Extension { number: "202" }, None)
+            .await
+            .is_empty()
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_peers_traffic_is_attributed_against_are_read_from_what_is_configured() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+
+    // An organisation with no SIP domain can be addressed by nothing, so it names nothing either.
+    let empty = attribution::directory(database)
+        .await
+        .expect("the directory");
+    assert!(
+        empty.is_empty(),
+        "nothing is configured to attribute traffic to yet"
+    );
+
+    tenants::set_sip_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("pbx.office.test").unwrap()),
+    )
+    .await
+    .expect("SIP domain");
+    trunks::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        None,
+        &TrunkSettings {
+            host: "sip.carrier.test".to_owned(),
+            ..ip_trunk("Carrier", &["203.0.113.0/24"])
+        },
+    )
+    .await
+    .expect("trunk");
+
+    let peers = attribution::directory(database)
+        .await
+        .expect("the directory");
+    assert!(!peers.is_empty());
+    // The extensions the organisation has, read with it: a registration for one of them resolves, and
+    // one for a number it does not have resolves to the organisation alone.
+    let register = |extension: &str| {
+        format!(
+            "REGISTER sip:pbx.office.test SIP/2.0\r\n\
+             From: <sip:{extension}@pbx.office.test>;tag=1\r\n\
+             To: <sip:{extension}@pbx.office.test>\r\n\r\n"
+        )
+    };
+    let attribute = |message: String, from: &str| {
+        attribution::Observed::read(
+            message.as_bytes(),
+            from.parse().expect("address"),
+            "192.0.2.1".parse().expect("address"),
+        )
+        .and_then(|observed| peers.attribute(&observed))
+    };
+    assert_eq!(
+        attribute(register("203"), "192.0.2.50"),
+        Some(Attribution {
+            organisation: tenant.clone(),
+            extension: Some("203".to_owned()),
+            trunk: None,
+        }),
+        "203 is one of the four extensions the organisation was set up with"
+    );
+    assert_eq!(
+        attribute(register("999"), "192.0.2.50"),
+        Some(Attribution {
+            organisation: tenant.clone(),
+            extension: None,
+            trunk: None,
+        })
+    );
+    // The declared source network is read too, so the carrier is recognised by where it calls from even
+    // though its host is a name nothing here resolves.
+    let from_the_carrier = attribute(
+        "OPTIONS sip:pbx@192.0.2.1 SIP/2.0\r\nFrom: <sip:c@203.0.113.7>;tag=1\r\n\r\n".to_owned(),
+        "203.0.113.7",
+    )
+    .expect("attributed");
+    assert_eq!(from_the_carrier.organisation, tenant);
+    assert!(from_the_carrier.trunk.is_some());
+
     test.finish().await.expect("cleanup");
 }
 

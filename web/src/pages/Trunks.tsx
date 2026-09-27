@@ -3,7 +3,8 @@
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Trunk, TrunkRegistration } from "../api/types";
+import type { ExchangeSummary, Trunk, TrunkRegistration } from "../api/types";
+import { SipTrace } from "../components/Capture";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
@@ -295,6 +296,16 @@ function TrunkDetail({
           )}
         </div>
 
+        <div className="stack-tight">
+          <span className="section-title">Recent SIP</span>
+          <span className="hint">
+            What named this carrier: its own registration, the keepalives either end sends and the calls that
+            crossed it. A carrier known only by a DNS name is recognised here by the networks declared above, so
+            declaring them is what fills this in for an inbound call.
+          </span>
+          <TrunkTrace id={trunk.id} />
+        </div>
+
         <div className="row" style={{ gap: 8, alignItems: "baseline" }}>
           <span className="faint" style={{ fontSize: 12.5 }}>
             Contact user
@@ -305,6 +316,20 @@ function TrunkDetail({
         </div>
       </div>
     </Modal>
+  );
+}
+
+/** One trunk's recent SIP, read from the capture. */
+function TrunkTrace({ id }: { id: string }) {
+  const [exchanges, setExchanges] = useState<ExchangeSummary[] | null>(null);
+
+  useEffect(() => {
+    setExchanges(null);
+    api.captures.trunk(id, 24 * 7, 20).then(setExchanges, toastError);
+  }, [id]);
+
+  return (
+    <SipTrace exchanges={exchanges} pcapUrl={api.captures.pcapUrl} empty="Nothing in the last week named this trunk." />
   );
 }
 

@@ -2,11 +2,13 @@ import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react
 import { api } from "../api/client";
 import type {
   CredentialState,
+  ExchangeSummary,
   Extension,
   ExtensionRegistration,
   IssuedCredential,
   IssuedProvisioningLink,
 } from "../api/types";
+import { SipTrace } from "../components/Capture";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { QrCodeImage } from "../components/QrCode";
@@ -428,8 +430,36 @@ function ExtensionDetail({
             </div>
           )}
         </div>
+
+        <div className="stack-tight">
+          <span className="section-title">Recent SIP</span>
+          <span className="hint">
+            What this extension's address-of-record was named in: its registrations, the subscriptions its phone
+            holds and the calls addressed to it. Every message is kept, so a registration this PBX turned down is
+            here too.
+          </span>
+          <ExtensionTrace number={extension.number} />
+        </div>
       </div>
     </Modal>
+  );
+}
+
+/** One extension's recent SIP, read from the capture. */
+function ExtensionTrace({ number }: { number: string }) {
+  const [exchanges, setExchanges] = useState<ExchangeSummary[] | null>(null);
+
+  useEffect(() => {
+    setExchanges(null);
+    api.captures.extension(number, 24 * 7, 20).then(setExchanges, toastError);
+  }, [number]);
+
+  return (
+    <SipTrace
+      exchanges={exchanges}
+      pcapUrl={api.captures.pcapUrl}
+      empty="Nothing in the last week named this extension."
+    />
   );
 }
 

@@ -2941,6 +2941,7 @@ async fn an_organisation_lists_and_reads_only_the_captured_calls_it_claimed() {
             node: Some("siphon-sip".to_owned()),
             summary: Some("INVITE sip:+15550100@pbx.example".to_owned()),
             payload: b"INVITE sip:+15550100@pbx.example SIP/2.0\r\n\r\n".to_vec(),
+            attribution: None,
         }],
     )
     .await
@@ -2970,17 +2971,255 @@ async fn an_organisation_lists_and_reads_only_the_captured_calls_it_claimed() {
     assert!(listed(&other_office.get("/api/v1/captures").await.body).is_empty());
     assert_eq!(
         office
-            .get("/api/v1/captures/call?id=office-call%40192.0.2.10")
+            .get("/api/v1/captures/exchange?id=office-call%40192.0.2.10")
             .await
             .status,
         StatusCode::OK
     );
     for path in [
-        "/api/v1/captures/call?id=office-call%40192.0.2.10",
-        "/api/v1/captures/call.pcap?id=office-call%40192.0.2.10",
+        "/api/v1/captures/exchange?id=office-call%40192.0.2.10",
+        "/api/v1/captures/exchange.pcap?id=office-call%40192.0.2.10",
     ] {
         assert_eq!(
             other_office.get(path).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_extension_and_a_trunk_each_trace_the_sip_that_named_them_and_nobody_elses() {
+    use siphon_pbx_core::capture::{self, attribution};
+
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    assert_eq!(
+        operator
+            .json(
+                "PUT",
+                &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+                json!({ "sip_domain": "phones.office.test" }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            address_trunk("Carrier", &["203.0.113.0/24"]),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let trunk_id = created.body["id"].as_str().expect("an id").to_owned();
+
+    // A second organisation with an extension of the same number, so the peer traces can be shown to
+    // keep to their own even where the number is not what tells them apart.
+    let (mut other, _other_id) =
+        onboard_other(&mut operator, "other.test", "them@example.com").await;
+    assert_eq!(
+        other
+            .json(
+                "POST",
+                "/api/v1/extensions",
+                json!({ "number": "202", "name": "Their Reception", "voicemail": false }),
+            )
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+
+    let database = &test.database;
+    let now = jiff::Timestamp::now();
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("partitions");
+    let peers = attribution::directory(database).await.expect("the peers");
+    let packet = |call_id: &str, from: &str, to: &str, message: String| {
+        let first_line = message
+            .lines()
+            .next()
+            .expect("a first line")
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut packet = capture::Packet {
+            captured_at: now,
+            call_id: call_id.to_owned(),
+            protocol: 1,
+            transport: 17,
+            source_address: from.to_owned(),
+            source_port: 5060,
+            destination_address: to.to_owned(),
+            destination_port: 5060,
+            capture_id: 2001,
+            node: Some("siphon-sip".to_owned()),
+            summary: Some(first_line),
+            payload: message.into_bytes(),
+            attribution: None,
+        };
+        packet.attribute(&peers);
+        packet
+    };
+    capture::store(
+        database,
+        &[
+            packet(
+                "phone-register",
+                "192.0.2.50",
+                "192.0.2.1",
+                "REGISTER sip:phones.office.test:5061 SIP/2.0\r\n\
+                 From: \"202\" <sip:202@phones.office.test:5061>;tag=1\r\n\
+                 To: \"202\" <sip:202@phones.office.test:5061>\r\n\r\n"
+                    .to_owned(),
+            ),
+            packet(
+                "carrier-keepalive",
+                "203.0.113.7",
+                "192.0.2.1",
+                "OPTIONS sip:pbx@192.0.2.1:5060 SIP/2.0\r\n\
+                 From: <sip:carrier@203.0.113.7>;tag=1\r\n\
+                 To: <sip:pbx@192.0.2.1>\r\n\r\n"
+                    .to_owned(),
+            ),
+            packet(
+                "scan",
+                "192.0.2.200",
+                "192.0.2.1",
+                "OPTIONS sip:100@192.0.2.1 SIP/2.0\r\n\
+                 From: <sip:100@192.0.2.1>;tag=1\r\n\
+                 To: <sip:100@192.0.2.1>\r\n\r\n"
+                    .to_owned(),
+            ),
+        ],
+    )
+    .await
+    .expect("store");
+
+    let ids = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .expect("a list")
+            .iter()
+            .map(|exchange| exchange["call_id"].as_str().expect("an id").to_owned())
+            .collect()
+    };
+
+    // The extension's own trace: its registration, named as a registration and not as a call.
+    let registrations = office.get("/api/v1/captures/extension?number=202").await;
+    assert_eq!(
+        registrations.status,
+        StatusCode::OK,
+        "{}",
+        registrations.body
+    );
+    assert_eq!(ids(&registrations.body), vec!["phone-register".to_owned()]);
+    let listed = &registrations.body[0];
+    assert_eq!(listed["kind"], "registration");
+    assert_eq!(listed["method"], "REGISTER");
+    assert_eq!(listed["attributed"]["extension"]["id"], "202");
+    assert_eq!(listed["attributed"]["extension"]["name"], "Sam Carter");
+    assert_eq!(listed["attributed"]["by_flow"], false);
+
+    // The trunk's own trace: the carrier's keepalive, by the network the trunk declared.
+    let keepalives = office
+        .get(&format!("/api/v1/captures/trunk?id={trunk_id}"))
+        .await;
+    assert_eq!(keepalives.status, StatusCode::OK, "{}", keepalives.body);
+    assert_eq!(ids(&keepalives.body), vec!["carrier-keepalive".to_owned()]);
+    assert_eq!(keepalives.body[0]["kind"], "keepalive");
+    assert_eq!(keepalives.body[0]["attributed"]["trunk"]["name"], "Carrier");
+
+    // A kind can be asked for on a peer's trace too.
+    assert!(
+        office
+            .get("/api/v1/captures/extension?number=202&kind=call")
+            .await
+            .body
+            .as_array()
+            .expect("a list")
+            .is_empty()
+    );
+
+    // The organisation's own list holds both and not the scan, and the scan is not readable by it.
+    assert_eq!(
+        {
+            let mut listed = ids(&office.get("/api/v1/captures").await.body);
+            listed.sort();
+            listed
+        },
+        vec!["carrier-keepalive".to_owned(), "phone-register".to_owned()],
+        "the list keeps every kind until one is asked for, and the scan is nobody's"
+    );
+    assert_eq!(
+        office.get("/api/v1/captures/exchange?id=scan").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // A peer the organisation does not have is not found, so nothing says whether another organisation
+    // has it. The second organisation reads nothing of the first's, by extension number or by trunk.
+    for path in [
+        "/api/v1/captures/extension?number=999",
+        "/api/v1/captures/trunk?id=not-a-uuid",
+        "/api/v1/captures/trunk?id=8f14e45f-ceea-467a-9d2a-1b2c3d4e5f60",
+    ] {
+        assert_eq!(
+            office.get(path).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        other
+            .get(&format!("/api/v1/captures/trunk?id={trunk_id}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "another organisation's trunk is not theirs to trace"
+    );
+    // 202 exists in both organisations, so this one answers — with nothing, since none of the captured
+    // traffic named theirs.
+    let theirs = other.get("/api/v1/captures/extension?number=202").await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+    assert!(
+        theirs.body.as_array().expect("a list").is_empty(),
+        "the same extension number under another SIP domain is a different extension"
+    );
+    assert!(
+        other
+            .get("/api/v1/captures")
+            .await
+            .body
+            .as_array()
+            .expect("a list")
+            .is_empty()
+    );
+
+    // The operator sees all three, and says outright that the scan is nobody's.
+    let everything = operator.get("/api/v1/operator/captures").await;
+    assert_eq!(everything.status, StatusCode::OK, "{}", everything.body);
+    assert_eq!(everything.body.as_array().expect("a list").len(), 3);
+    let scan = everything
+        .body
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|exchange| exchange["call_id"] == "scan")
+        .expect("the scan");
+    assert_eq!(scan["attributed"], Value::Null);
+    assert_eq!(scan["kind"], "keepalive");
+
+    // The peer traces are the organisation's own endpoints, not the operator's.
+    for path in [
+        "/api/v1/captures/extension?number=202",
+        &format!("/api/v1/captures/trunk?id={trunk_id}"),
+    ] {
+        assert_eq!(
+            operator.get(path).await.status,
             StatusCode::NOT_FOUND,
             "{path}"
         );
@@ -3624,6 +3863,7 @@ async fn the_operator_reads_every_calls_capture_and_the_running_instances() {
         node: Some("siphon-sip".to_owned()),
         summary: Some(line.to_owned()),
         payload: format!("{line} SIP/2.0\r\n\r\n").into_bytes(),
+        attribution: None,
     };
     // One call the office's flow took, and one nobody's flow took.
     capture::store(
@@ -3650,36 +3890,64 @@ async fn the_operator_reads_every_calls_capture_and_the_running_instances() {
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
     let calls = listed.body.as_array().expect("a list");
     assert_eq!(calls.len(), 2);
-    let claimed_by = |call_id: &str| {
+    let attributed = |call_id: &str| {
         calls
             .iter()
             .find(|call| call["call_id"] == call_id)
-            .expect("listed")["claimed_by"]
+            .expect("listed")["attributed"]
             .clone()
     };
     assert_eq!(
-        claimed_by("office-call@192.0.2.10")["organisation"],
+        attributed("office-call@192.0.2.10")["organisation"],
         "Example Office"
     );
-    assert_eq!(claimed_by("scan@198.51.100.7"), Value::Null);
+    assert_eq!(attributed("office-call@192.0.2.10")["by_flow"], true);
+    assert_eq!(attributed("scan@198.51.100.7"), Value::Null);
+    // Both are calls, so asking for calls alone keeps both and asking for a registration keeps neither.
+    assert_eq!(
+        operator
+            .get("/api/v1/operator/captures?kind=call")
+            .await
+            .body
+            .as_array()
+            .expect("a list")
+            .len(),
+        2
+    );
+    assert!(
+        operator
+            .get("/api/v1/operator/captures?kind=registration")
+            .await
+            .body
+            .as_array()
+            .expect("a list")
+            .is_empty()
+    );
+    assert_eq!(
+        operator
+            .get("/api/v1/operator/captures?kind=nonsense")
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
 
     let scan = operator
-        .get("/api/v1/operator/captures/call?id=scan%40198.51.100.7")
+        .get("/api/v1/operator/captures/exchange?id=scan%40198.51.100.7")
         .await;
     assert_eq!(scan.status, StatusCode::OK, "{}", scan.body);
     assert_eq!(scan.body["packets"].as_array().expect("packets").len(), 1);
-    assert_eq!(scan.body["claimed_by"], Value::Null);
+    assert_eq!(scan.body["attributed"], Value::Null);
     assert_eq!(
         operator
-            .get("/api/v1/operator/captures/call?id=office-call%40192.0.2.10")
+            .get("/api/v1/operator/captures/exchange?id=office-call%40192.0.2.10")
             .await
-            .body["claimed_by"]["organisation"],
+            .body["attributed"]["organisation"],
         "Example Office"
     );
     let pcap = operator
         .builder(
             "GET",
-            "/api/v1/operator/captures/call.pcap?id=scan%40198.51.100.7",
+            "/api/v1/operator/captures/exchange.pcap?id=scan%40198.51.100.7",
         )
         .body(Body::empty())
         .unwrap();
@@ -3698,7 +3966,7 @@ async fn the_operator_reads_every_calls_capture_and_the_running_instances() {
     // An organisation sees neither the traffic nobody's flow took nor the operator's endpoints.
     assert_eq!(
         office
-            .get("/api/v1/captures/call?id=scan%40198.51.100.7")
+            .get("/api/v1/captures/exchange?id=scan%40198.51.100.7")
             .await
             .status,
         StatusCode::NOT_FOUND

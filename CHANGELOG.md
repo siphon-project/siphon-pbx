@@ -8,6 +8,35 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **Captured SIP that is not a call is no longer presented as one, and is attributed to the organisation
+  it concerns.** A REGISTER and an OPTIONS keepalive were listed as calls with a length of `0.0 s` and an
+  organisation column reading "no flow took it" — a call's answer to a question that is not about a call.
+  Nothing else reaches a flow to be claimed by one, so they read as belonging to nobody, which they are
+  not: a message addressed to an organisation's SIP domain names that organisation, and one to or from a
+  trunk's address names that trunk. No `calls` row was ever written for either; the list is the captured
+  packets grouped by Call-ID, and it is the presentation that was wrong.
+
+  Every exchange now says what it is — call, registration, keepalive, subscription, other, or media alone
+  — derived from the first request method when the list is read, so traffic captured before this reads
+  correctly too, and a length is shown only where one means something. The list can be narrowed to one
+  kind (`GET /captures?kind=registration`) and the operator's page opens on calls, because a public SIP
+  port collects tens of thousands of keepalives a day and an unfiltered page of the newest two hundred
+  exchanges was nothing else.
+
+  **Three rules keep the attribution honest, since everything a message says is written by whoever sent
+  it.** An organisation is named by where a message was sent (the request URI and `To`, which are what
+  the PBX routes on) and never by `From`, so a stranger claiming to be an extension is not that
+  extension's traffic; a peer must be one the organisation configured, so the scanners that reach a
+  public port name nothing and stay with the operator; and **a message naming two organisations is
+  attributed to neither** rather than picked between. Attribution is written per packet rather than per
+  Call-ID, because a Call-ID is attacker-chosen: a grant keyed by one could be claimed in a message of
+  the stranger's own and would then hand over every packet sharing it, an organisation's real call
+  included.
+
+  Traffic already captured keeps no attribution — the message it would be read from is stored, but
+  nothing re-reads a month of packets — so a peer's trace fills in from its next registration or
+  keepalive.
+
 - The media engine moves to siphon-rtp 0.8.1, which fixes the SDES answer naming the first offered
   crypto tag rather than the accepted one. A phone offering several suites encrypted under a context
   the relay could not decrypt, so a call out carried the caller's audio no further than the relay:
@@ -42,6 +71,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   conclude 500, which is the relay being right and the test phone being wrong.
 
 ### Added
+
+- **An extension and a trunk each trace their own recent SIP**, on the page they already have.
+  `GET /captures/extension?number=202` and `GET /captures/trunk?id=…` answer the registrations an
+  extension's address-of-record was named in, the subscriptions its phone holds and the calls addressed
+  to it; for a trunk, its own registration, the keepalives either end sends and the calls that crossed
+  it — each with the pcap of that exchange. Which registration this PBX turned down, and whether the
+  carrier's keepalives are still arriving, without reading a list of everything and without asking the
+  operator. A carrier known only by a DNS name is recognised by the source networks declared for it, so
+  declaring them is what fills its trace in for traffic coming the other way.
 
 - **The community blocklist can be turned on**, with the key read from `SIPHON_PBX_APIBAN_KEY` in the
   deployment's environment. Set, siphon-sip polls the feed and refuses the sources on it before their SIP

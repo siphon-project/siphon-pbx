@@ -237,6 +237,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0025_carrier_identification.sql"),
     },
+    // Expanding: it only adds three nullable columns to the captured packets and their indexes, saying
+    // which organisation and which of its peers a packet concerns. A release that knows nothing of them
+    // writes NULL, which reads as traffic nobody has been attributed, the same as every row before it.
+    Migration {
+        version: 26,
+        name: "capture attribution",
+        compatible_from: 13,
+        sql: include_str!("../migrations/0026_capture_attribution.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

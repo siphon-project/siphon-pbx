@@ -10,9 +10,10 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use siphon_pbx_api::Metrics;
+use siphon_pbx_core::capture::attribution::{self, Directory};
 use siphon_pbx_core::capture::{self, Packet, hep};
 use siphon_pbx_core::db::Database;
 use tokio::net::UdpSocket;
@@ -28,6 +29,11 @@ const BATCH: usize = 256;
 const FLUSH_AFTER: Duration = Duration::from_millis(250);
 /// How often partitions are created and old ones dropped.
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long the peers packets are attributed against are reused before they are read again. Every batch
+/// would read them several times a second for an answer that changes when an extension or a trunk is
+/// added; a capture is a trace and not billing, so a peer created a moment ago going unattributed for
+/// this long costs the first line of its own trace and nothing else.
+const PEERS_FOR: Duration = Duration::from_secs(30);
 
 /// Start collecting. Returns the tasks so a shutdown can stop them.
 pub async fn collect(
@@ -97,8 +103,15 @@ async fn receive(
     }
 }
 
+/// The peers a batch is attributed against, and when they were read.
+struct Peers {
+    directory: Directory,
+    read_at: Instant,
+}
+
 async fn write(database: Database, mut receiver: mpsc::Receiver<Packet>, metrics: Arc<Metrics>) {
     let mut batch: Vec<Packet> = Vec::with_capacity(BATCH);
+    let mut peers: Option<Peers> = None;
     loop {
         let deadline = tokio::time::sleep(FLUSH_AFTER);
         tokio::pin!(deadline);
@@ -107,23 +120,29 @@ async fn write(database: Database, mut receiver: mpsc::Receiver<Packet>, metrics
                 Some(packet) => {
                     batch.push(packet);
                     if batch.len() >= BATCH {
-                        flush(&database, &mut batch, &metrics).await;
+                        flush(&database, &mut batch, &mut peers, &metrics).await;
                     }
                 }
                 None => {
-                    flush(&database, &mut batch, &metrics).await;
+                    flush(&database, &mut batch, &mut peers, &metrics).await;
                     return;
                 }
             },
-            () = &mut deadline => flush(&database, &mut batch, &metrics).await,
+            () = &mut deadline => flush(&database, &mut batch, &mut peers, &metrics).await,
         }
     }
 }
 
-async fn flush(database: &Database, batch: &mut Vec<Packet>, metrics: &Metrics) {
+async fn flush(
+    database: &Database,
+    batch: &mut Vec<Packet>,
+    peers: &mut Option<Peers>,
+    metrics: &Metrics,
+) {
     if batch.is_empty() {
         return;
     }
+    attribute(database, batch, peers).await;
     match capture::store(database, batch).await {
         Ok(written) => metrics.capture_stored(written),
         Err(error) => {
@@ -132,6 +151,40 @@ async fn flush(database: &Database, batch: &mut Vec<Packet>, metrics: &Metrics) 
         }
     }
     batch.clear();
+}
+
+/// Work out who each packet of the batch concerns, refreshing the peers first when they are stale.
+///
+/// A directory that cannot be read leaves the batch unattributed rather than unstored: the packets are
+/// still the operator's to read, and the peers whose traffic this was will be attributed again from the
+/// next batch. The last directory read is kept meanwhile, since a database that is briefly away has not
+/// changed anyone's extensions.
+async fn attribute(database: &Database, batch: &mut [Packet], peers: &mut Option<Peers>) {
+    let stale = peers
+        .as_ref()
+        .is_none_or(|peers| peers.read_at.elapsed() >= PEERS_FOR);
+    if stale {
+        match attribution::directory(database).await {
+            Ok(directory) => {
+                *peers = Some(Peers {
+                    directory,
+                    read_at: Instant::now(),
+                });
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "the peers captured traffic is attributed to could not be read; this batch stays with the operator"
+                );
+            }
+        }
+    }
+    let Some(peers) = peers.as_ref() else {
+        return;
+    };
+    for packet in batch {
+        packet.attribute(&peers.directory);
+    }
 }
 
 async fn housekeeping(database: Database, retention_days: u16) {

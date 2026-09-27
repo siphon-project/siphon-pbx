@@ -9,6 +9,7 @@
 //! is comfortable in Postgres; a carrier-scale deployment would put the same rows in a column store,
 //! which is a change to this module alone.
 
+pub mod attribution;
 pub mod hep;
 pub mod pcap;
 pub mod rtcp;
@@ -19,18 +20,21 @@ use std::time::SystemTime;
 use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp, ToSpan};
 use serde::Serialize;
+use tokio_postgres::types::ToSql;
 
-use crate::TenantId;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::time;
+use crate::{TenantId, TrunkId};
+
+use attribution::{Attribution, Directory, ExchangeKind};
 
 /// How long captured packets are kept unless configured otherwise.
 pub const DEFAULT_RETENTION_DAYS: u16 = 30;
 /// The media clock captured RTCP is read against. Narrowband telephony, which is what a PBX carries.
 const CLOCK_RATE: u32 = 8000;
-/// The most packets one call's page or pcap reads.
-pub const MAX_CALL_PACKETS: i64 = 5000;
+/// The most packets one exchange's page or pcap reads.
+pub const MAX_EXCHANGE_PACKETS: i64 = 5000;
 /// How long before its claim a claimed call's packets still count as the call's: the INVITE is
 /// captured before the call reaches its flow, and the senders' clocks are not exactly siphon-pbx's.
 pub const CLAIM_LEAD: SignedDuration = SignedDuration::from_secs(60);
@@ -38,9 +42,10 @@ pub const CLAIM_LEAD: SignedDuration = SignedDuration::from_secs(60);
 /// Whose captured traffic a read sees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureScope<'a> {
-    /// One organisation: only the calls it claimed, from shortly before each claim.
+    /// One organisation: the traffic attributed to it by what the messages themselves name, and the
+    /// calls its flows claimed, from shortly before each claim.
     Tenant(&'a TenantId),
-    /// Everything, including traffic no organisation claimed: the operator's view.
+    /// Everything, traffic attributed to no organisation included: the operator's view.
     Everything,
 }
 
@@ -54,13 +59,22 @@ impl CaptureScope<'_> {
     }
 }
 
-/// Keeps a packet only when the scope may see it. `$3` is the organisation (NULL for everything) and
-/// `$4` the seconds before a claim that still count as the call's.
-const SCOPE_CONDITION: &str = "($3::text IS NULL OR EXISTS (
-        SELECT 1 FROM capture_claims
-        WHERE capture_claims.call_id = capture_packets.call_id
-          AND capture_claims.tenant_id = $3::text::uuid
-          AND capture_packets.captured_at >= capture_claims.claimed_at - make_interval(secs => $4)))";
+/// Keeps a packet only when the scope may see it: the packet is attributed to the organisation by what
+/// it says itself, or it belongs to a call the organisation's flow claimed. `tenant` and `lead` name the
+/// placeholders carrying the organisation (NULL for everything) and the seconds before a claim that
+/// still count as the call's.
+fn scope_condition(tenant: u8, lead: u8) -> String {
+    format!(
+        "(${tenant}::text IS NULL
+          OR capture_packets.tenant_id = ${tenant}::text::uuid
+          OR EXISTS (
+              SELECT 1 FROM capture_claims
+              WHERE capture_claims.call_id = capture_packets.call_id
+                AND capture_claims.tenant_id = ${tenant}::text::uuid
+                AND capture_packets.captured_at
+                    >= capture_claims.claimed_at - make_interval(secs => ${lead})))"
+    )
+}
 
 /// Claim a call's captured traffic for the organisation whose flow took it. The first claim for a
 /// Call-ID wins, so a later call reusing it (by chance or on purpose) cannot expose the first call's
@@ -98,6 +112,9 @@ pub struct Packet {
     pub node: Option<String>,
     pub summary: Option<String>,
     pub payload: Vec<u8>,
+    /// Who this packet concerns, from what it says itself. Set by [`Packet::attribute`] before it is
+    /// stored; `None` for a packet that names no organisation of this system, or two.
+    pub attribution: Option<Attribution>,
 }
 
 impl Packet {
@@ -124,7 +141,25 @@ impl Packet {
             node: captured.node,
             summary,
             payload: captured.payload,
+            attribution: None,
         })
+    }
+
+    /// Work out who this packet concerns, from the message itself. Media carries no SIP, so it is left
+    /// unattributed and is read through its call's claim, which is the only thing that can know whose a
+    /// stream of RTCP is.
+    pub fn attribute(&mut self, directory: &Directory) {
+        if self.protocol != i16::from(hep::PROTOCOL_SIP) || directory.is_empty() {
+            return;
+        }
+        let (Ok(source), Ok(destination)) = (
+            self.source_address.parse::<IpAddr>(),
+            self.destination_address.parse::<IpAddr>(),
+        ) else {
+            return;
+        };
+        self.attribution = attribution::Observed::read(&self.payload, source, destination)
+            .and_then(|observed| directory.attribute(&observed));
     }
 }
 
@@ -176,16 +211,51 @@ pub async fn store(database: &Database, packets: &[Packet]) -> Result<u64> {
         .iter()
         .map(|packet| packet.payload.as_slice())
         .collect();
+    let organisation: Vec<Option<&str>> = packets
+        .iter()
+        .map(|packet| {
+            packet
+                .attribution
+                .as_ref()
+                .map(|whose| whose.organisation.as_str())
+        })
+        .collect();
+    let extension: Vec<Option<&str>> = packets
+        .iter()
+        .map(|packet| {
+            packet
+                .attribution
+                .as_ref()
+                .and_then(|whose| whose.extension.as_deref())
+        })
+        .collect();
+    let trunk: Vec<Option<&str>> = packets
+        .iter()
+        .map(|packet| {
+            packet
+                .attribution
+                .as_ref()
+                .and_then(|whose| whose.trunk.as_ref())
+                .map(TrunkId::as_str)
+        })
+        .collect();
 
     let connection = database.get().await?;
     let written = connection
         .execute(
             "INSERT INTO capture_packets (
                  captured_at, call_id, protocol, transport, source_address, source_port,
-                 destination_address, destination_port, capture_id, node, summary, payload)
-             SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::smallint[], $4::smallint[],
+                 destination_address, destination_port, capture_id, node, summary, payload,
+                 tenant_id, extension_number, trunk_id)
+             SELECT captured_at, call_id, protocol, transport, source_address, source_port,
+                 destination_address, destination_port, capture_id, node, summary, payload,
+                 tenant_id::uuid, extension_number, trunk_id::uuid
+             FROM unnest($1::timestamptz[], $2::text[], $3::smallint[], $4::smallint[],
                  $5::text[], $6::integer[], $7::text[], $8::integer[], $9::integer[], $10::text[],
-                 $11::text[], $12::bytea[])",
+                 $11::text[], $12::bytea[], $13::text[], $14::text[], $15::text[])
+             AS batch (captured_at, call_id, protocol, transport, source_address, source_port,
+                 destination_address, destination_port, capture_id, node, summary, payload,
+                 tenant_id, extension_number, trunk_id)",
             &[
                 &captured_at,
                 &call_id,
@@ -199,6 +269,9 @@ pub async fn store(database: &Database, packets: &[Packet]) -> Result<u64> {
                 &node,
                 &summary,
                 &payload,
+                &organisation,
+                &extension,
+                &trunk,
             ],
         )
         .await?;
@@ -302,34 +375,38 @@ fn partition_month(name: &str) -> Option<Date> {
     Date::new(year.parse().ok()?, month.parse().ok()?, 1).ok()
 }
 
-/// The organisation whose flow took a call, and so claimed the call's captured traffic.
+/// A peer of an organisation that a captured exchange named.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ClaimedBy {
+pub struct NamedPeer {
+    /// An extension's number, or a trunk's identifier.
+    pub id: String,
+    /// Its name as it stands now, or `None` when it has since been taken away. The capture keeps no
+    /// reference to either, so what it recorded outlives them.
+    pub name: Option<String>,
+}
+
+/// Who a captured exchange concerns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Attributed {
     pub organisation_id: TenantId,
     pub organisation: String,
+    /// The extension the messages were addressed to, when they name one of the organisation's.
+    pub extension: Option<NamedPeer>,
+    /// The trunk the messages crossed, when an address or a host names one.
+    pub trunk: Option<NamedPeer>,
+    /// Whether a flow of this organisation took the call. Always false for what is not a call, which is
+    /// the point: a registration has no flow to be taken by and is not missing one.
+    pub by_flow: bool,
 }
 
-/// The organisation that claimed a call's captured traffic, if one did.
-pub async fn claim_of(database: &Database, call_id: &str) -> Result<Option<ClaimedBy>> {
-    let connection = database.get().await?;
-    let row = connection
-        .query_opt(
-            "SELECT capture_claims.tenant_id::text, tenants.name
-             FROM capture_claims JOIN tenants ON tenants.id = capture_claims.tenant_id
-             WHERE capture_claims.call_id = $1",
-            &[&call_id],
-        )
-        .await?;
-    Ok(row.map(|row| ClaimedBy {
-        organisation_id: TenantId::new(row.get::<_, String>(0)),
-        organisation: row.get(1),
-    }))
-}
-
-/// A call as the capture saw it.
+/// A captured exchange: every packet of one Call-ID, and what they say together.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct CallSummary {
+pub struct ExchangeSummary {
     pub call_id: String,
+    /// What this exchange is, from the first request captured in it.
+    pub kind: ExchangeKind,
+    /// That first request's method, uppercase; `None` when only responses or media were captured.
+    pub method: Option<String>,
     pub started_at: Timestamp,
     pub ended_at: Timestamp,
     pub packets: i64,
@@ -340,75 +417,275 @@ pub struct CallSummary {
     pub source_address: String,
     pub destination_address: String,
     pub nodes: Vec<String>,
-    /// The organisation whose flow took the call; `None` for traffic no flow took.
-    pub claimed_by: Option<ClaimedBy>,
+    /// Who it concerns; `None` for traffic that names no organisation of this system.
+    pub attributed: Option<Attributed>,
 }
 
-/// Calls the scope may see, captured since `since`, most recent first.
-pub async fn recent_calls(
-    database: &Database,
-    scope: CaptureScope<'_>,
-    since: Timestamp,
-    limit: i64,
-) -> Result<Vec<CallSummary>> {
-    let sql = format!(
-        "SELECT calls.*, capture_claims.tenant_id::text, tenants.name
+/// Which peer's traffic a read is narrowed to, beyond its organisation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peer<'a> {
+    Extension { number: &'a str },
+    Trunk { id: &'a TrunkId },
+}
+
+/// Only what the scope's own organisation was attributed, so a packet of another organisation that
+/// happened to share a Call-ID with a claimed call can contribute nothing about whose the exchange is —
+/// not its organisation's name, not an extension number, not a trunk. `tenant` names the placeholder
+/// carrying the organisation, NULL for everything.
+fn own(tenant: u8) -> String {
+    format!("(${tenant}::text IS NULL OR tenant_id = ${tenant}::text::uuid)")
+}
+
+/// Keeps an exchange of the asked-for kind. `$5` is the methods, NULL for every kind; `$6` keeps
+/// everything but them instead; `$7` keeps an exchange that names no method at all.
+const KIND_CONDITION: &str = "($5::text[] IS NULL
+      OR ($7::bool AND method IS NULL)
+      OR (method IS NOT NULL
+          AND CASE WHEN $6::bool THEN NOT (method = ANY($5)) ELSE method = ANY($5) END))";
+
+/// One captured exchange per Call-ID, out of the packets `filter` keeps. `$3` is the scope's
+/// organisation, NULL for everything.
+fn grouped(filter: &str) -> String {
+    let own = own(3);
+    format!(
+        "SELECT call_id,
+                min(captured_at) AS started_at,
+                max(captured_at) AS ended_at,
+                count(*) AS packets,
+                count(*) FILTER (WHERE protocol = 1) AS sip_packets,
+                count(*) FILTER (WHERE protocol = 5) AS rtcp_packets,
+                (array_remove(array_agg(summary ORDER BY captured_at), NULL))[1] AS first_line,
+                (array_remove(array_agg(
+                    CASE WHEN summary ~ '^[A-Z]+( |$)' THEN split_part(summary, ' ', 1) END
+                    ORDER BY captured_at), NULL))[1] AS method,
+                (array_agg(source_address ORDER BY captured_at))[1] AS source_address,
+                (array_agg(destination_address ORDER BY captured_at))[1] AS destination_address,
+                array_remove(array_agg(DISTINCT node), NULL) AS nodes,
+                CASE WHEN count(DISTINCT CASE WHEN {own} THEN tenant_id END) = 1
+                     THEN min(CASE WHEN {own} THEN tenant_id::text END) END AS organisation,
+                CASE WHEN count(DISTINCT CASE WHEN {own} THEN extension_number END) = 1
+                     THEN min(CASE WHEN {own} THEN extension_number END) END AS extension,
+                CASE WHEN count(DISTINCT CASE WHEN {own} THEN trunk_id END) = 1
+                     THEN min(CASE WHEN {own} THEN trunk_id::text END) END AS trunk
+         FROM capture_packets
+         WHERE {filter}
+         GROUP BY call_id"
+    )
+}
+
+/// Exchanges, newest first, with the names of whoever they were attributed to. The claim is joined
+/// within the scope as well, so an organisation reads its own name and nobody else's.
+fn exchanges_query(filter: &str) -> String {
+    let grouped = grouped(filter);
+    format!(
+        "SELECT exchanges.call_id, exchanges.started_at, exchanges.ended_at, exchanges.packets,
+                exchanges.sip_packets, exchanges.rtcp_packets, exchanges.first_line,
+                exchanges.method, exchanges.source_address, exchanges.destination_address,
+                exchanges.nodes,
+                coalesce(exchanges.organisation, capture_claims.tenant_id::text) AS organisation,
+                tenants.name AS organisation_name,
+                exchanges.extension, extensions.name AS extension_name,
+                exchanges.trunk, trunks.name AS trunk_name,
+                capture_claims.call_id IS NOT NULL AS by_flow
          FROM (
-             SELECT call_id,
-                    min(captured_at) AS started_at,
-                    max(captured_at) AS ended_at,
-                    count(*) AS packets,
-                    count(*) FILTER (WHERE protocol = 1) AS sip_packets,
-                    count(*) FILTER (WHERE protocol = 5) AS rtcp_packets,
-                    (array_remove(array_agg(summary ORDER BY captured_at), NULL))[1] AS first_line,
-                    (array_agg(source_address ORDER BY captured_at))[1] AS source_address,
-                    (array_agg(destination_address ORDER BY captured_at))[1] AS destination_address,
-                    array_remove(array_agg(DISTINCT node), NULL) AS nodes
-             FROM capture_packets
-             WHERE captured_at >= $1 AND {SCOPE_CONDITION}
-             GROUP BY call_id
+             SELECT * FROM ({grouped}) AS grouped
+             WHERE {KIND_CONDITION}
              ORDER BY started_at DESC
              LIMIT $2
-         ) AS calls
-         LEFT JOIN capture_claims ON capture_claims.call_id = calls.call_id
-         LEFT JOIN tenants ON tenants.id = capture_claims.tenant_id
-         ORDER BY calls.started_at DESC"
-    );
+         ) AS exchanges
+         LEFT JOIN capture_claims
+             ON capture_claims.call_id = exchanges.call_id
+            AND ($3::text IS NULL OR capture_claims.tenant_id = $3::text::uuid)
+         LEFT JOIN tenants
+             ON tenants.id
+                = coalesce(exchanges.organisation, capture_claims.tenant_id::text)::uuid
+         LEFT JOIN extensions
+             ON extensions.tenant_id = exchanges.organisation::uuid
+            AND extensions.number = exchanges.extension
+         LEFT JOIN trunks
+             ON trunks.id = exchanges.trunk::uuid
+            AND trunks.tenant_id = exchanges.organisation::uuid
+         ORDER BY exchanges.started_at DESC"
+    )
+}
+
+/// What a row of [`exchanges_query`] says.
+fn exchange(row: &tokio_postgres::Row) -> Result<ExchangeSummary> {
+    let method: Option<String> = row.get(7);
+    let peer = |id: Option<String>, name: Option<String>| id.map(|id| NamedPeer { id, name });
+    let attributed = match (row.get::<_, Option<String>>(11), row.get(12)) {
+        (Some(organisation_id), Some(organisation)) => Some(Attributed {
+            organisation_id: TenantId::new(organisation_id),
+            organisation,
+            extension: peer(row.get(13), row.get(14)),
+            trunk: peer(row.get(15), row.get(16)),
+            by_flow: row.get(17),
+        }),
+        _ => None,
+    };
+    Ok(ExchangeSummary {
+        call_id: row.get(0),
+        kind: ExchangeKind::of_method(method.as_deref()),
+        started_at: time::timestamp(row.get::<_, SystemTime>(1))?,
+        ended_at: time::timestamp(row.get::<_, SystemTime>(2))?,
+        packets: row.get(3),
+        sip_packets: row.get(4),
+        rtcp_packets: row.get(5),
+        first_line: row.get(6),
+        method,
+        source_address: row.get(8),
+        destination_address: row.get(9),
+        nodes: row.get(10),
+        attributed,
+    })
+}
+
+/// Exchanges the scope may see, captured since `since`, most recent first. `kind` keeps only one kind of
+/// exchange; `None` keeps every kind.
+pub async fn recent_exchanges(
+    database: &Database,
+    scope: CaptureScope<'_>,
+    kind: Option<ExchangeKind>,
+    since: Timestamp,
+    limit: i64,
+) -> Result<Vec<ExchangeSummary>> {
+    read_exchanges(database, scope, None, kind, since, limit).await
+}
+
+/// One extension's or one trunk's recent SIP, newest first. Only what the organisation's own packets
+/// were attributed to that peer: a claim on a call cannot name a peer, so it cannot widen this.
+pub async fn peer_exchanges(
+    database: &Database,
+    organisation: &TenantId,
+    peer: Peer<'_>,
+    kind: Option<ExchangeKind>,
+    since: Timestamp,
+    limit: i64,
+) -> Result<Vec<ExchangeSummary>> {
+    read_exchanges(
+        database,
+        CaptureScope::Tenant(organisation),
+        Some(peer),
+        kind,
+        since,
+        limit,
+    )
+    .await
+}
+
+async fn read_exchanges(
+    database: &Database,
+    scope: CaptureScope<'_>,
+    peer: Option<Peer<'_>>,
+    kind: Option<ExchangeKind>,
+    since: Timestamp,
+    limit: i64,
+) -> Result<Vec<ExchangeSummary>> {
+    let scope_condition = scope_condition(3, 4);
+    let narrowed = match peer {
+        None => format!("captured_at >= $1 AND {scope_condition}"),
+        Some(Peer::Extension { .. }) => format!(
+            "captured_at >= $1 AND {scope_condition}
+             AND capture_packets.tenant_id = $3::text::uuid
+             AND capture_packets.extension_number = $8"
+        ),
+        Some(Peer::Trunk { .. }) => format!(
+            "captured_at >= $1 AND {scope_condition}
+             AND capture_packets.tenant_id = $3::text::uuid
+             AND capture_packets.trunk_id = $8::text::uuid"
+        ),
+    };
+    let wanted = kind.map(ExchangeKind::wanted);
+    let methods: Option<Vec<&str>> = wanted.map(|wanted| wanted.methods.to_vec());
+    let excluded = wanted.is_some_and(|wanted| wanted.excluded);
+    let without_method = wanted.is_some_and(|wanted| wanted.without_method);
+    let since = time::system_time(since);
+    let tenant = scope.tenant();
+    let lead = CLAIM_LEAD.as_secs_f64();
+    let mut parameters: Vec<&(dyn ToSql + Sync)> = vec![
+        &since,
+        &limit,
+        &tenant,
+        &lead,
+        &methods,
+        &excluded,
+        &without_method,
+    ];
+    let named = match peer {
+        Some(Peer::Extension { number }) => Some(number.to_owned()),
+        Some(Peer::Trunk { id }) => Some(id.as_str().to_owned()),
+        None => None,
+    };
+    if let Some(named) = &named {
+        parameters.push(named);
+    }
     let connection = database.get().await?;
     let rows = connection
-        .query(
+        .query(exchanges_query(&narrowed).as_str(), &parameters)
+        .await?;
+    rows.iter().map(exchange).collect()
+}
+
+/// Who one exchange concerns, for its own page.
+///
+/// Scoped like every other read, although the packets are read under a scope first: this answer carries
+/// an organisation's name and a peer of it, and a packet of another organisation that happened to share
+/// this Call-ID must not be what names them.
+pub async fn attribution_of(
+    database: &Database,
+    scope: CaptureScope<'_>,
+    call_id: &str,
+) -> Result<Option<Attributed>> {
+    let own = own(2);
+    let scope_condition = scope_condition(2, 3);
+    let sql = format!(
+        "SELECT coalesce(exchange.organisation, capture_claims.tenant_id::text),
+                tenants.name,
+                exchange.extension, extensions.name,
+                exchange.trunk, trunks.name,
+                capture_claims.call_id IS NOT NULL
+         FROM (
+             SELECT CASE WHEN count(DISTINCT CASE WHEN {own} THEN tenant_id END) = 1
+                         THEN min(CASE WHEN {own} THEN tenant_id::text END) END AS organisation,
+                    CASE WHEN count(DISTINCT CASE WHEN {own} THEN extension_number END) = 1
+                         THEN min(CASE WHEN {own} THEN extension_number END) END AS extension,
+                    CASE WHEN count(DISTINCT CASE WHEN {own} THEN trunk_id END) = 1
+                         THEN min(CASE WHEN {own} THEN trunk_id::text END) END AS trunk
+             FROM capture_packets
+             WHERE call_id = $1 AND {scope_condition}
+         ) AS exchange
+         LEFT JOIN capture_claims
+             ON capture_claims.call_id = $1
+            AND ($2::text IS NULL OR capture_claims.tenant_id = $2::text::uuid)
+         LEFT JOIN tenants
+             ON tenants.id = coalesce(exchange.organisation, capture_claims.tenant_id::text)::uuid
+         LEFT JOIN extensions
+             ON extensions.tenant_id = exchange.organisation::uuid
+            AND extensions.number = exchange.extension
+         LEFT JOIN trunks
+             ON trunks.id = exchange.trunk::uuid
+            AND trunks.tenant_id = exchange.organisation::uuid"
+    );
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
             sql.as_str(),
-            &[
-                &time::system_time(since),
-                &limit,
-                &scope.tenant(),
-                &CLAIM_LEAD.as_secs_f64(),
-            ],
+            &[&call_id, &scope.tenant(), &CLAIM_LEAD.as_secs_f64()],
         )
         .await?;
-    rows.iter()
-        .map(|row| {
-            Ok(CallSummary {
-                call_id: row.get(0),
-                started_at: time::timestamp(row.get::<_, SystemTime>(1))?,
-                ended_at: time::timestamp(row.get::<_, SystemTime>(2))?,
-                packets: row.get(3),
-                sip_packets: row.get(4),
-                rtcp_packets: row.get(5),
-                first_line: row.get(6),
-                source_address: row.get(7),
-                destination_address: row.get(8),
-                nodes: row.get(9),
-                claimed_by: match (row.get::<_, Option<String>>(10), row.get(11)) {
-                    (Some(organisation_id), Some(organisation)) => Some(ClaimedBy {
-                        organisation_id: TenantId::new(organisation_id),
-                        organisation,
-                    }),
-                    _ => None,
-                },
-            })
-        })
-        .collect()
+    let peer = |id: Option<String>, name: Option<String>| id.map(|id| NamedPeer { id, name });
+    Ok(
+        row.and_then(|row| match (row.get::<_, Option<String>>(0), row.get(1)) {
+            (Some(organisation_id), Some(organisation)) => Some(Attributed {
+                organisation_id: TenantId::new(organisation_id),
+                organisation,
+                extension: peer(row.get(2), row.get(3)),
+                trunk: peer(row.get(4), row.get(5)),
+                by_flow: row.get(6),
+            }),
+            _ => None,
+        }),
+    )
 }
 
 /// One captured packet, read back.
@@ -436,20 +713,21 @@ impl StoredPacket {
     }
 }
 
-/// Every packet of a call the scope may see, in the order they were captured. The same `NotFound`
-/// for a call that is not there and for one the scope may not see, so the answer tells nothing about
-/// another organisation's calls.
-pub async fn call_packets(
+/// Every packet of an exchange the scope may see, in the order they were captured. The same `NotFound`
+/// for an exchange that is not there and for one the scope may not see, so the answer tells nothing
+/// about another organisation's traffic.
+pub async fn exchange_packets(
     database: &Database,
     scope: CaptureScope<'_>,
     call_id: &str,
     limit: i64,
 ) -> Result<Vec<StoredPacket>> {
+    let scope_condition = scope_condition(3, 4);
     let sql = format!(
         "SELECT captured_at, protocol, transport, source_address, source_port,
                 destination_address, destination_port, node, summary, payload
          FROM capture_packets
-         WHERE call_id = $1 AND {SCOPE_CONDITION}
+         WHERE call_id = $1 AND {scope_condition}
          ORDER BY captured_at, id
          LIMIT $2"
     );
@@ -461,7 +739,7 @@ pub async fn call_packets(
         )
         .await?;
     if rows.is_empty() {
-        return Err(Error::NotFound("call"));
+        return Err(Error::NotFound("exchange"));
     }
     rows.iter()
         .map(|row| {

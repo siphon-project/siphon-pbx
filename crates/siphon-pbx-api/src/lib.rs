@@ -258,11 +258,11 @@ pub fn router(state: AppState) -> Router {
         .route("/operator/audit", get(routes::audit::operator_list))
         .route("/operator/captures", get(routes::captures::operator_list))
         .route(
-            "/operator/captures/call",
-            get(routes::captures::operator_call),
+            "/operator/captures/exchange",
+            get(routes::captures::operator_exchange),
         )
         .route(
-            "/operator/captures/call.pcap",
+            "/operator/captures/exchange.pcap",
             get(routes::captures::operator_pcap),
         )
         .route(
@@ -408,8 +408,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/calls", get(routes::calls::list))
         .route("/captures", get(routes::captures::list))
-        .route("/captures/call", get(routes::captures::call))
-        .route("/captures/call.pcap", get(routes::captures::pcap))
+        .route("/captures/exchange", get(routes::captures::exchange))
+        .route("/captures/exchange.pcap", get(routes::captures::pcap))
+        .route("/captures/extension", get(routes::captures::extension))
+        .route("/captures/trunk", get(routes::captures::trunk))
         .route("/validate", post(routes::flows::validate))
         .route("/simulate", post(simulation::simulate))
         .fallback(api_not_found)

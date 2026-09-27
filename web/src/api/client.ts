@@ -5,12 +5,13 @@ import type {
   ApiToken,
   AssertionCredentialJSON,
   CallRecord,
-  CallSummary,
-  CallView,
   CreationOptionsJSON,
   CredentialState,
   DiallingPlanState,
   Enrolment,
+  ExchangeKind,
+  ExchangeSummary,
+  ExchangeView,
   Extension,
   ExtensionRegistration,
   FlowDirection,
@@ -228,11 +229,12 @@ export const api = {
   /** The operator address only. */
   operator: {
     system: () => get<SystemInfo>("/operator/system"),
-    /** Every call, traffic no organisation's flow took included; the same shape as `captures`. */
+    /** Every captured exchange, traffic no organisation was attributed included; `captures`' shape. */
     captures: {
-      list: (hours: number, limit: number) => get<CallSummary[]>(`/operator/captures?hours=${hours}&limit=${limit}`),
-      call: (id: string) => get<CallView>(`/operator/captures/call?id=${segment(id)}`),
-      pcapUrl: (id: string) => `/api/v1/operator/captures/call.pcap?id=${segment(id)}`,
+      list: (hours: number, limit: number, kind: ExchangeKind | null) =>
+        get<ExchangeSummary[]>(`/operator/captures?hours=${hours}&limit=${limit}${kind ? `&kind=${kind}` : ""}`),
+      exchange: (id: string) => get<ExchangeView>(`/operator/captures/exchange?id=${segment(id)}`),
+      pcapUrl: (id: string) => `/api/v1/operator/captures/exchange.pcap?id=${segment(id)}`,
     },
     setup: (code: string, operator: { name: string; email: string; password: string }) =>
       post<OperatorMe>("/operator/setup", { code, operator }),
@@ -373,10 +375,17 @@ export const api = {
   },
 
   captures: {
-    list: (hours: number, limit: number) => get<CallSummary[]>(`/captures?hours=${hours}&limit=${limit}`),
-    call: (id: string) => get<CallView>(`/captures/call?id=${segment(id)}`),
+    list: (hours: number, limit: number, kind: ExchangeKind | null) =>
+      get<ExchangeSummary[]>(`/captures?hours=${hours}&limit=${limit}${kind ? `&kind=${kind}` : ""}`),
+    exchange: (id: string) => get<ExchangeView>(`/captures/exchange?id=${segment(id)}`),
+    /** One extension's recent SIP: its registrations, its subscriptions and the calls addressed to it. */
+    extension: (number: string, hours: number, limit: number) =>
+      get<ExchangeSummary[]>(`/captures/extension?number=${segment(number)}&hours=${hours}&limit=${limit}`),
+    /** One trunk's recent SIP: its registration, the keepalives either end sends and its calls. */
+    trunk: (id: string, hours: number, limit: number) =>
+      get<ExchangeSummary[]>(`/captures/trunk?id=${segment(id)}&hours=${hours}&limit=${limit}`),
     /** The browser downloads this one itself, so it is a URL rather than a call. */
-    pcapUrl: (id: string) => `/api/v1/captures/call.pcap?id=${segment(id)}`,
+    pcapUrl: (id: string) => `/api/v1/captures/exchange.pcap?id=${segment(id)}`,
   },
 
   validate: (flow: Flow) => post<Validation>("/validate", { flow }),
