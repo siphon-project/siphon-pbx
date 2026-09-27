@@ -1,7 +1,5 @@
 //! The one place that talks to the control-plane client: a handed-over call's verbs and events.
 
-use std::sync::Arc;
-
 use siphon_control_client::proto::sip::SipEvent;
 use siphon_control_client::{Call, ControlError, ControlErrorCode, PlayOptions, PlaySource};
 use siphon_pbx_core::siphon_sip::ANCHOR_PROFILE;
@@ -68,10 +66,10 @@ impl CallControl for LiveCall {
         })
     }
 
-    fn play(&self, audio: Arc<[u8]>) -> VerbFuture<'_> {
+    fn play(&self, path: String) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                .play(PlaySource::Blob(audio.to_vec()), PlayOptions::default())
+                .play(PlaySource::File(path), PlayOptions::default())
                 .await
                 .map_err(verb_error)
         })

@@ -130,7 +130,7 @@ pub async fn audio(
     // the tag of the audio before it.
     let stored = prompts::audio(&state.database, &user.tenant_id, &id).await?;
     Ok((
-        caching(&stored.entity_tag)?,
+        caching(&stored.entity_tag())?,
         [(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"))],
         stored.wav,
     )

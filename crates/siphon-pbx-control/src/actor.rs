@@ -14,6 +14,7 @@ use siphon_pbx_core::calls::CallRecord;
 use siphon_pbx_core::trunks::Identification;
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::executor::{CallExecutor, CallInfo, Command, Event, Outcome, TimerId};
+use siphon_pbx_flow::ids::{ExtensionId, TrunkId};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -437,10 +438,28 @@ impl Calling<'_> {
         tenant: &TenantId,
     ) -> Step {
         match translate(command) {
-            Action::Beep => match self.control.play(recordings::beep()).await {
-                Ok(()) => Step::Next,
-                Err(error) => self.verb_failed(command, error, executor, services, directory),
-            },
+            Action::Beep => {
+                let path = match services.prompts.beep().await {
+                    Ok(path) => path,
+                    Err(error) => {
+                        tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            %error,
+                            "cannot put the beep where the media engine reads it; the flow cannot continue"
+                        );
+                        return self.fail(
+                            &format!("the beep could not be loaded to play: {error}"),
+                            executor,
+                            services,
+                            directory,
+                        );
+                    }
+                };
+                match self.control.play(path).await {
+                    Ok(()) => Step::Next,
+                    Err(error) => self.verb_failed(command, error, executor, services, directory),
+                }
+            }
             Action::Record { mailbox, max_secs } => {
                 let key = match siphon_pbx_core::password::random_hex(16) {
                     Ok(key) => key,
@@ -509,24 +528,24 @@ impl Calling<'_> {
                 Err(error) => self.verb_failed(command, error, executor, services, directory),
             },
             Action::Play { prompt } => {
-                let audio = match services.prompts.audio(tenant, &prompt).await {
-                    Ok(audio) => audio,
+                let path = match services.prompts.file(tenant, &prompt).await {
+                    Ok(path) => path,
                     Err(error) => {
                         tracing::error!(
                             sip_call_id = self.sip_call_id,
                             %prompt,
                             %error,
-                            "cannot load the prompt to play; the flow cannot continue"
+                            "cannot put the prompt where the media engine reads it; the flow cannot continue"
                         );
                         return self.fail(
-                            "the prompt to play could not be loaded",
+                            &format!("prompt {prompt} could not be loaded to play: {error}"),
                             executor,
                             services,
                             directory,
                         );
                     }
                 };
-                match self.control.play(audio).await {
+                match self.control.play(path).await {
                     Ok(()) => Step::Next,
                     Err(error) => self.verb_failed(command, error, executor, services, directory),
                 }
@@ -755,13 +774,23 @@ impl Calling<'_> {
                 Step::Stop
             }
             error => {
+                let verb = command_name(command);
                 tracing::error!(
                     sip_call_id = self.sip_call_id,
-                    command = command_name(command),
+                    command = verb,
+                    arguments = command_arguments(command),
                     %error,
                     "a control verb failed; the flow cannot continue"
                 );
-                self.fail("a control verb failed", executor, services, directory)
+                // The verb and what the control plane said about it, not just "something failed": this
+                // reason is the flow error's message, so it is what the call's path trace and its row
+                // in the call log carry. An operator reading either of those has no container log.
+                self.fail(
+                    &format!("the {verb} verb failed: {error}"),
+                    executor,
+                    services,
+                    directory,
+                )
             }
         }
     }
@@ -1042,6 +1071,53 @@ fn command_name(command: &Command) -> &'static str {
     }
 }
 
+/// What a command was asked to do, for the log line when it fails.
+///
+/// A verb name alone does not say which of several plays, rings or dials failed, and finding that out
+/// meant reading the flow. None of these values is a secret: a prompt id, an extension number, a
+/// mailbox, a dialled number and a timeout are all already in the call's trace.
+fn command_arguments(command: &Command) -> String {
+    match command {
+        Command::Play { prompt } => format!("prompt={prompt}"),
+        Command::PlayTone { tone } => format!("tone={tone:?}"),
+        Command::Ring {
+            targets,
+            timeout_ms,
+        } => format!(
+            "extensions=[{}] timeout_ms={timeout_ms}",
+            targets
+                .iter()
+                .map(ExtensionId::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Command::DialOut {
+            trunks,
+            number,
+            timeout_ms,
+            ..
+        } => format!(
+            "number={number} trunks=[{}] timeout_ms={timeout_ms}",
+            trunks
+                .iter()
+                .map(TrunkId::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Command::Record { mailbox, max_secs } => format!("mailbox={mailbox} max_secs={max_secs}"),
+        Command::JoinQueue { queue } => format!("queue={queue}"),
+        Command::Hangup { cause } => format!("cause={cause:?}"),
+        Command::StartTimer { timer, after_ms } => format!("timer={timer:?} after_ms={after_ms}"),
+        Command::CancelTimer { timer } => format!("timer={timer:?}"),
+        // Nothing to say: these carry no arguments at all.
+        Command::Answer
+        | Command::StopPlayback
+        | Command::CancelRing
+        | Command::StopRecording
+        | Command::LeaveQueue => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,7 +1350,9 @@ mod tests {
         Record,
         StopRecording,
         Answer,
-        Play,
+        /// The path the engine was told to open. Carried because playing a prompt by path rather than
+        /// carrying its bytes is the whole of how a prompt reaches the engine.
+        Play(String),
         Stop,
         Hangup,
         Reject(u16, &'static str),
@@ -1460,8 +1538,8 @@ mod tests {
             self.settle(self.answer.clone())
         }
 
-        fn play(&self, _audio: Arc<[u8]>) -> VerbFuture<'_> {
-            self.record(Verb::Play);
+        fn play(&self, path: String) -> VerbFuture<'_> {
+            self.record(Verb::Play(path));
             let result = self.play.clone();
             // A play that succeeds is followed by whatever the media backend delivers: a finish, and
             // any keypress the caller makes; a play that finds the call gone by its end.
@@ -1572,17 +1650,32 @@ mod tests {
     }
 
     impl PromptSource for FakePrompts {
-        fn audio<'a>(
+        fn file<'a>(
             &'a self,
             _tenant: &'a TenantId,
             prompt: &'a PromptId,
-        ) -> crate::prompts::AudioFuture<'a> {
+        ) -> crate::prompts::PromptFileFuture<'a> {
             self.requested
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(prompt.clone());
-            Box::pin(async { Ok(Arc::from(&b"RIFF....WAVEfake"[..])) })
+            let path = prompt_file(prompt.as_str());
+            Box::pin(async move { Ok(path) })
         }
+
+        fn beep(&self) -> crate::prompts::PromptFileFuture<'_> {
+            Box::pin(async { Ok(prompt_file("beep")) })
+        }
+    }
+
+    /// Where [`FakePrompts`] says a prompt was put, so a test names the file the engine is given.
+    fn prompt_file(name: &str) -> String {
+        format!("/prompts/{name}.wav")
+    }
+
+    /// The verb a prompt of this name produces.
+    fn played(name: &str) -> Verb {
+        Verb::Play(prompt_file(name))
     }
 
     enum Lookup {
@@ -1947,7 +2040,7 @@ mod tests {
         let finished = call(Lookup::Live(flow), handover(Some(NUMBER))).await;
         assert_eq!(
             finished.verbs,
-            vec![Verb::Answer, Verb::Play, Verb::Record, Verb::Hangup]
+            vec![Verb::Answer, played("beep"), Verb::Record, Verb::Hangup]
         );
         assert_eq!(
             finished.summary.ending,
@@ -2402,7 +2495,10 @@ mod tests {
     async fn an_announcement_answers_plays_the_prompt_then_hangs_up() {
         let finished = call(Lookup::Live(announcement_flow()), handover(Some(NUMBER))).await;
         // Answered, its one prompt played, then hung up: a BYE, not a reject.
-        assert_eq!(finished.verbs, vec![Verb::Answer, Verb::Play, Verb::Hangup]);
+        assert_eq!(
+            finished.verbs,
+            vec![Verb::Answer, played("welcome"), Verb::Hangup]
+        );
         assert_eq!(finished.prompts_played, vec![PromptId::from("welcome")]);
         assert!(finished.rejects.is_empty());
         assert!(finished.summary.unsupported.is_empty());
@@ -2440,7 +2536,7 @@ mod tests {
         .await;
         assert_eq!(finished.prompts_played, vec![PromptId::from("menu")]);
         assert_eq!(finished.verbs.first(), Some(&Verb::Answer));
-        assert!(finished.verbs.contains(&Verb::Play));
+        assert!(finished.verbs.contains(&played("menu")));
         // Routing to a hang-up on the answered call ends it with a BYE.
         assert!(
             finished.verbs.contains(&Verb::Hangup),
@@ -2486,14 +2582,53 @@ mod tests {
             panic!("expected one record, got {:?}", finished.records);
         };
         assert_eq!(record.final_code, Some(500));
-        assert!(
-            matches!(
-                &record.outcome,
-                Outcome::FlowError { node: Some(node), .. } if *node == NodeId::from("welcome")
-            ),
-            "{:?}",
-            record.outcome
-        );
+        // The recorded message names the verb and what the control plane said: this is the whole of
+        // what an operator reading the call log or the path trace is given, so "a control verb failed"
+        // would leave them with nothing to act on.
+        let Outcome::FlowError {
+            node: Some(node),
+            message,
+        } = &record.outcome
+        else {
+            panic!("expected a flow error, got {:?}", record.outcome);
+        };
+        assert_eq!(*node, NodeId::from("welcome"));
+        assert!(message.contains("answer"), "{message}");
+        assert!(message.contains("no media backend"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_the_engine_refuses_names_the_verb_and_the_refusal_in_the_menus_flow_error() {
+        // The live failure this reproduces: an ivr_menu answered, then the play verb was refused, and
+        // the only thing recorded was "a control verb failed" at the menu.
+        let plan = Plan {
+            play: Some(VerbError::Refused {
+                code: "Unavailable".to_owned(),
+                message: "RTPEngine protocol error: frame encode failed".to_owned(),
+            }),
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::Live(menu_flow()),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::FlowError));
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        let Outcome::FlowError {
+            node: Some(node),
+            message,
+        } = &record.outcome
+        else {
+            panic!("expected a flow error, got {:?}", record.outcome);
+        };
+        assert_eq!(*node, NodeId::from("menu"));
+        assert!(message.contains("play"), "{message}");
+        assert!(message.contains("frame encode failed"), "{message}");
     }
 
     #[tokio::test]
@@ -2510,7 +2645,7 @@ mod tests {
             FakeHistory::default(),
         )
         .await;
-        assert_eq!(finished.verbs, vec![Verb::Answer, Verb::Play]);
+        assert_eq!(finished.verbs, vec![Verb::Answer, played("welcome")]);
         assert!(finished.rejects.is_empty());
         assert_eq!(
             finished.summary.ending,

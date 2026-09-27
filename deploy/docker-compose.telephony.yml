@@ -37,6 +37,25 @@ services:
     volumes:
       - recordings:/recordings
     restart: "no"
+  # One-shot, the same for the prompt volume, which goes the other way: siphon-pbx writes a prompt's
+  # WAV there and the engine opens it to play it. Both run as 10001, so 0700 is enough for both.
+  #
+  # A prompt goes over a filesystem rather than over the control connection because the control
+  # connection cannot carry one: siphon-sip re-encodes an inline blob for the engine as a JSON array of
+  # decimal numbers against a 1 MiB frame ceiling, so a prompt over roughly 318 KB of WAV (under four
+  # seconds at 44.1 kHz) is refused and the call ends as a flow error. Filed upstream as siphon-rtp R4.
+  # Both containers mount it at the same path on purpose: siphon-pbx writes the path into the play verb.
+  init-prompts:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["chown 10001:10001 /prompts && chmod 0700 /prompts"]
+    volumes:
+      - prompts:/prompts
+    restart: "no"
   # One-shot: writes siphon-sip's siphon.yaml onto a volume only siphon-sip mounts, readable by root
   # alone, because it carries the control token and the engine secret (siphon-sip reads secrets only
   # literally or from its environment). Running it again rewrites the file only when
@@ -189,6 +208,8 @@ services:
     volumes:
       - secrets:/secrets:ro
       - recordings:/recordings
+      # Read-only: the engine plays prompts from here, siphon-pbx is the only writer.
+      - prompts:/prompts:ro
     ulimits:
       nofile:
         soft: 65536
@@ -198,11 +219,14 @@ services:
         condition: service_started
       init-recordings:
         condition: service_completed_successfully
+      init-prompts:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   siphon-pbx:
     volumes:
       - recordings:/recordings
+      - prompts:/prompts
     network_mode: "service:telephony-net"
     # Published by telephony-net instead; a service in another's network namespace cannot publish.
     ports: !reset []
@@ -229,6 +253,8 @@ services:
       telephony-net:
         condition: service_started
       init-recordings:
+        condition: service_completed_successfully
+      init-prompts:
         condition: service_completed_successfully
 
   # One-shot: exits once siphon-sip, siphon-rtp and siphon-pbx all answer on their metrics listeners.
@@ -261,6 +287,9 @@ services:
 
 volumes:
   recordings:
+  # Prompt audio, written by siphon-pbx and read by the engine, each file named by the SHA-256 of the
+  # audio in it. A cache of the database: safe to lose, refilled on demand, swept at start.
+  prompts:
   siphon-sip-config:
   # The self-signed certificate for the internal Caddy->siphon-sip TLS hop, filled by init-sip-tls.
   sip-tls:

@@ -15,6 +15,29 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A prompt of any real length plays.** Prompts reached the media engine inline, carried per call over
+  the control connection, and a prompt over roughly 318 KB of WAV could never be played: siphon-sip
+  re-encodes an inline blob for the engine as a JSON array of decimal numbers — about 3.3 characters per
+  byte — against a hard 1 MiB frame ceiling, so the verb was refused and the call ended as a flow error.
+  318 KB is under four seconds at 44.1 kHz, the rate a prompt recorded on a desktop comes out at, and the
+  ceiling moves with the byte values, so the same prompt re-recorded can cross it. Live, an IVR menu
+  failed every call while an announcement on the same flow worked, and the whole difference between them
+  was 36 KB of audio.
+
+  A prompt is now written once onto a volume the engine reads, named by the SHA-256 of its audio, and
+  played by path. There is no ceiling on that, the engine's own prompt cache can keep it decoded, and a
+  second play of a prompt already there reads one small row and no audio at all. What the store must hold
+  is a question with one answer at any moment, so it is swept once before the controller takes calls:
+  audio no prompt hashes to any more goes, which is what replacing or deleting a prompt leaves behind.
+  Replaced audio gets a new file rather than overwriting one a call may be playing. The encoding defect
+  is filed upstream as siphon-rtp R4 — no controller without a shared filesystem can work around it.
+- **A failed control verb says which verb and what the control plane said about it.** The reason recorded
+  against the call was "a control verb failed", with the verb name and the error left in the container
+  log — so the call log and the path trace, which is what an operator actually reads, carried nothing to
+  act on. The flow error now names the verb and quotes the refusal, and the log line beside it adds the
+  verb's arguments (the prompt, the extensions, the number, the timeout). siphon-sip logging nothing at
+  all for a verb it refuses, and answering `Unavailable` with a message about JSON frame lengths, is
+  filed upstream as siphon-sip P26.
 - **Deleting a match case and putting another in its place no longer sends those calls somewhere
   nobody wired them.** Removing a case took away its output port but left the cable plugged into it in
   the document, and the case added next was numbered from how many cases were left, so it came up under

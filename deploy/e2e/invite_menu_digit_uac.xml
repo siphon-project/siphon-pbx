@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A caller who reaches an IVR menu and presses 1: INVITE, an optional 100/180, 200, ACK, then PCMU
+  with an RFC 4733 keypress in it, and finally the BYE the flow sends once the branch that keypress
+  chose has run out. Anything but a 200 followed by a BYE fails the call.
+
+    -s <number>    the dialled number, the Request-URI's user part
+    -cid_str <id>  the Call-ID, so the test can look the call up afterwards (SIPp's own [call_id]).
+
+  menu_digit_one.pcap is one second of non-silent PCMU, then digit 1 as six telephone-event packets
+  (marker on the first, durations 160/320/480/640, the last three with the end bit), then half a
+  second more audio. The events share the audio's sequence-number space, as a real endpoint's do.
+
+  The offer carries payload type 101 because that is how the keypress travels: without
+  telephone-event negotiated there is no out-of-band DTMF for the engine to report, and the menu
+  would sit through its attempts and take its no-input port instead. Which is a branch of its own,
+  and why this scenario asserts the menu's chosen branch rather than merely that the call ended.
+
+  The 200 OK to the BYE reflects the BYE's own headers ([last_*:]): the BYE is a fresh request from
+  the callee, so its Via/From/To/Call-ID/CSeq are echoed back.
+-->
+<scenario name="INVITE into an IVR menu, a keypress, then a BYE from the callee">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+
+  <recv response="200" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Long enough for the answer to have anchored the leg and the menu prompt to be playing, so the
+       keypress lands while the menu is waiting for one rather than before it exists. -->
+  <pause milliseconds="1000" />
+  <nop><action><exec play_pcap_audio="/scenarios/menu_digit_one.pcap" /></action></nop>
+
+  <recv request="BYE" timeout="20000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

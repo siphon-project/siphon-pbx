@@ -188,6 +188,18 @@ any case. Every media intent (play a prompt, collect digits, record, bridge, str
 is a control-plane verb to siphon-sip, which drives the engine. Gaps in what the engine can do are
 fixed in siphon-rtp, not worked around here.
 
+**Prompt audio travels over a filesystem, not the control connection.** The `play` verb names a path,
+and siphon-pbx writes each prompt once onto a private volume the engine also mounts, under the SHA-256
+of its audio. The control plane's other source for a prompt is an inline blob, and a blob cannot carry
+one: it reaches the engine as a JSON array of decimal numbers against a 1 MiB frame ceiling, so a prompt
+over roughly 318 KB of WAV — under four seconds at 44.1 kHz — is refused and the call ends as a flow
+error. Playing by path has no ceiling and lets the engine's own prompt cache keep the audio decoded; a
+prompt already on the volume costs one small row and no audio. Naming files by content means replacing a
+prompt's audio writes a new file rather than mutating one a call is playing, and nothing has to
+invalidate anything; what that leaves behind is audio no prompt hashes to any more, which the controller
+sweeps once before it takes calls. Outside compose, mount the same directory at the same path in both
+and set `SIPHON_PBX_PROMPTS_DIR` (default `/prompts`): writable by siphon-pbx, readable by the engine.
+
 ## Call flows
 
 A call flow is a graph: nodes are blocks, each block has typed output ports, and an edge connects a

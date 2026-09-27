@@ -172,16 +172,26 @@ pub async fn create(
     Ok(prompt)
 }
 
-/// A prompt's WAV file with the entity tag it is served under.
+/// A prompt's WAV file with the digest of exactly those bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptAudio {
-    pub entity_tag: String,
+    /// The SHA-256 of `wav`, in lowercase hex. It names both the HTTP entity tag the audio is served
+    /// under and the file the media engine plays it from, which is why it is the digest rather than
+    /// the quoted tag: a file name has no quotes in it.
+    pub digest: String,
     /// In 16-bit PCM.
     pub wav: Vec<u8>,
 }
 
-/// A prompt's WAV file, read in one statement with the hash stored beside it, so the tag describes the
-/// audio returned with it even when the audio is being replaced.
+impl PromptAudio {
+    /// A strong HTTP entity tag for these bytes: the digest, quoted (RFC 9110 §8.8.3).
+    pub fn entity_tag(&self) -> String {
+        quoted(&self.digest)
+    }
+}
+
+/// A prompt's WAV file, read in one statement with the hash stored beside it, so the digest describes
+/// the audio returned with it even when the audio is being replaced.
 pub async fn audio(database: &Database, tenant: &TenantId, id: &PromptId) -> Result<PromptAudio> {
     check_id(id)?;
     let connection = database.get().await?;
@@ -194,17 +204,17 @@ pub async fn audio(database: &Database, tenant: &TenantId, id: &PromptId) -> Res
         .await?
         .ok_or(Error::NotFound("prompt"))?;
     Ok(PromptAudio {
-        entity_tag: entity_tag(row.get(0)),
+        digest: password::to_hex(row.get(0)),
         wav: row.get(1),
     })
 }
 
-/// The entity tag of a prompt's audio, from the hash stored with it, without reading the audio.
-pub async fn audio_entity_tag(
-    database: &Database,
-    tenant: &TenantId,
-    id: &PromptId,
-) -> Result<String> {
+/// The digest of a prompt's audio, from the hash stored with it, without reading the audio.
+///
+/// One small row rather than up to [`MAX_PROMPT_BYTES`], which is what makes playing a prompt the
+/// engine already holds cost nothing: the digest names the file, and the audio is read only when that
+/// file has to be written.
+pub async fn digest(database: &Database, tenant: &TenantId, id: &PromptId) -> Result<String> {
     check_id(id)?;
     let connection = database.get().await?;
     let row = connection
@@ -214,14 +224,35 @@ pub async fn audio_entity_tag(
         )
         .await?
         .ok_or(Error::NotFound("prompt"))?;
-    Ok(entity_tag(row.get(0)))
+    Ok(password::to_hex(row.get(0)))
 }
 
-/// A strong entity tag for a prompt's audio, as HTTP writes one: the SHA-256 of the WAV file in hex,
-/// quoted. Postgres keeps the hash with the audio (migration 16), so it changes exactly when the audio
-/// does.
-fn entity_tag(sha256: &[u8]) -> String {
-    format!("\"{}\"", password::to_hex(sha256))
+/// The entity tag of a prompt's audio, without reading the audio.
+pub async fn audio_entity_tag(
+    database: &Database,
+    tenant: &TenantId,
+    id: &PromptId,
+) -> Result<String> {
+    Ok(quoted(&digest(database, tenant, id).await?))
+}
+
+/// Every prompt's audio digest, across every organisation: which files a store of prompt audio keyed
+/// by digest should still be holding, and so which of its files nothing refers to any more.
+pub async fn digests(database: &Database) -> Result<Vec<String>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query("SELECT DISTINCT audio_sha256 FROM prompts", &[])
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| password::to_hex(row.get(0)))
+        .collect())
+}
+
+/// A digest as a strong HTTP entity tag: quoted. Postgres keeps the hash with the audio (migration
+/// 16), so it changes exactly when the audio does.
+fn quoted(digest: &str) -> String {
+    format!("\"{digest}\"")
 }
 
 /// Rename a prompt.
@@ -342,15 +373,31 @@ pub async fn delete(
 mod tests {
     use super::*;
 
+    // FIPS 180-2, appendix B.1: the SHA-256 of "abc".
+    const SHA_256_OF_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
     #[test]
     fn the_entity_tag_is_the_stored_sha_256_in_lowercase_hex_quoted() {
-        // FIPS 180-2, appendix B.1: the SHA-256 of "abc".
-        let digest =
-            password::from_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-                .expect("hex");
+        let digest = password::from_hex(SHA_256_OF_ABC).expect("hex");
         assert_eq!(
-            entity_tag(&digest),
-            "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\""
+            quoted(&password::to_hex(&digest)),
+            format!("\"{SHA_256_OF_ABC}\"")
         );
+    }
+
+    #[test]
+    fn an_audio_digest_names_a_file_and_quotes_into_its_entity_tag() {
+        let audio = PromptAudio {
+            digest: SHA_256_OF_ABC.to_owned(),
+            wav: b"abc".to_vec(),
+        };
+        // The file name has to be usable as one: no quotes, no path separators, nothing to escape.
+        assert!(
+            audio
+                .digest
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        );
+        assert_eq!(audio.entity_tag(), format!("\"{SHA_256_OF_ABC}\""));
     }
 }

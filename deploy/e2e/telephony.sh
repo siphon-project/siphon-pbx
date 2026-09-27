@@ -16,6 +16,9 @@
 #     no flow owns                     organisation, placed to its SIP domain, is rung as an internal
 #                                       call through a synthesised flow; recorded with no flow
 #   a flow that plays a prompt       200, answered with anchored media, the prompt played, then hung up
+#   an IVR menu and a keypress       200: a prompt too large to carry inline plays from the shared
+#                                      volume, the caller's RFC 4733 "1" reaches the flow, and the call
+#                                      leaves the menu through that option's port to the branch behind it
 #   siphon-pbx restarted             it reconnects, and calls reach the flows again
 #   siphon-sip restarted on its own  it reaches siphon-rtp again, siphon-pbx reconnects, calls get through
 #   the call log                     lists every call a flow took, newest first, and not the 404
@@ -184,6 +187,37 @@ upload_prompt() {
     --resolve "office.test:$port:127.0.0.1" --header "x-requested-with: siphon-pbx" \
     --header "content-type: audio/wav" --data-binary "@$2" \
     "http://office.test:$port/api/v1/prompts?name=$(uri_encoded "$1")" | jq -r .id
+}
+
+# le16 / le32 <number>: the number as little-endian bytes, for a RIFF header.
+le16() { printf "$(printf '\\x%02x\\x%02x' $(($1 & 255)) $((($1 >> 8) & 255)))"; }
+le32() {
+  printf "$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' \
+    $(($1 & 255)) $((($1 >> 8) & 255)) $((($1 >> 16) & 255)) $((($1 >> 24) & 255)))"
+}
+
+# wav_file <path> <milliseconds> <sample rate> <channels>: a WAV of 16-bit PCM silence, built from the
+# RIFF layout. Written here rather than committed so a prompt of any size costs the repository nothing:
+# what a test needs from a prompt is its length in bytes, which the rate and channel count decide.
+wav_file() {
+  local path="$1" milliseconds="$2" rate="$3" channels="$4"
+  local align=$((channels * 2))
+  local data=$((milliseconds * rate / 1000 * align))
+  {
+    printf 'RIFF'
+    le32 $((36 + data))
+    printf 'WAVEfmt '
+    le32 16
+    le16 1
+    le16 "$channels"
+    le32 "$rate"
+    le32 $((rate * align))
+    le16 "$align"
+    le16 16
+    printf 'data'
+    le32 "$data"
+  } >"$path"
+  head -c "$data" /dev/zero >>"$path"
 }
 
 wait_until_connected() {
@@ -387,6 +421,33 @@ announcement_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
     {from: "greeting", port: "next", to: "bye"}
   ]
 }')")"
+# A menu whose prompt is deliberately too large to travel inline: three seconds at 48 kHz stereo is
+# 576 KB, where the control plane's blob source tops out at roughly 318 KB of WAV (it reaches the engine
+# as a JSON array of decimal numbers against a 1 MiB frame ceiling — siphon-rtp R4). The shape matters
+# more than the size: a studio-rate prompt of a few seconds is what an administrator uploads, and one of
+# those ended a live IVR menu as a flow error. Playing it from the shared volume has no such ceiling.
+#
+# The branches are two hang-ups rather than one, so the keypress is what the assertion reads: only the
+# key 1 reaches "chose-one", and running out of attempts reaches "nobody-chose".
+wav_file "$work/menu.wav" 3000 48000 2
+menu_prompt_id="$(upload_prompt "Menu" "$work/menu.wav")"
+[ -n "$menu_prompt_id" ] && [ "$menu_prompt_id" != null ] || fail "the menu prompt was not created"
+menu_flow="$(publish_flow "$(jq -cn --arg prompt "$menu_prompt_id" '{
+  name: "Menu line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550104"]}},
+    {id: "menu", position: {x: 200, y: 0}, block: {type: "ivr_menu", prompt: $prompt, attempts: 2,
+      response_timeout_ms: 4000, digit_timeout_ms: 2000, options: [{port: "1", digits: "1"}]}},
+    {id: "chose-one", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "nobody-chose", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "menu"},
+    {from: "menu", port: "1", to: "chose-one"},
+    {from: "menu", port: "no_input", to: "nobody-chose"},
+    {from: "menu", port: "invalid", to: "nobody-chose"}
+  ]
+}')")"
 hang_up_flow="$(publish_flow '{
   "name": "Closed line",
   "nodes": [
@@ -496,6 +557,29 @@ jq -e --arg flow "$announcement_flow" '.final_code == 200 and .flow_id == $flow
   and (.trace | map(.node) | any(. == "greeting"))' \
   <<<"$record" >/dev/null || fail "the answered call was kept as $record"
 
+step "an IVR menu: the caller presses 1 and the call takes that option's branch"
+call_id="e2e-menu-$run@example.invalid"
+cp "$here/invite_menu_digit_uac.xml" "$work/scenarios/invite_menu_digit_uac.xml"
+cp "$here/menu_digit_one.pcap" "$work/scenarios/menu_digit_one.pcap"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf "/scenarios/invite_menu_digit_uac.xml" -i 127.0.0.1 -p 5079 -mi 127.0.0.1 -mp 6079 \
+  -s +15550104 -cid_str "$call_id" \
+  -m 1 -timeout 40s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "the IVR menu call did not complete"
+fi
+record="$(call_record "$call_id")"
+# The branch is the assertion. The menu was left through the port the pressed key names, on to the
+# hang-up only that port reaches: so the engine reported the RFC 4733 keypress, siphon-sip carried it to
+# the control plane, and the flow routed on it. Running out of attempts would have reached
+# "nobody-chose" instead, and a prompt the control plane could not carry would have ended the call as a
+# flow error (500) at the menu — which is exactly what a prompt this size used to do.
+jq -e --arg flow "$menu_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "chose-one"
+  and (.trace | any(.node == "menu" and .step == "left" and .port == "1"))' \
+  <<<"$record" >/dev/null || fail "the IVR menu call was kept as $record"
+
 step "the engine allocates media inside the window the stack publishes"
 # A relayed call is passive: it forwards what it receives and never transmits first, the way a played
 # prompt does, so nothing opens a return mapping on its behalf. Its RTP arrives only if the port the
@@ -597,6 +681,7 @@ expected="$(jq -cn --arg run "$run" '[
   ["e2e-voicemail-hangup-\($run)@example.invalid", "Voicemail line"],
   ["e2e-voicemail-hash-\($run)@example.invalid", "Voicemail line"],
   ["e2e-voicemail-limit-\($run)@example.invalid", "Voicemail line"],
+  ["e2e-menu-\($run)@example.invalid", "Menu line"],
   ["e2e-200-\($run)@example.invalid", "Welcome line"],
   ["e2e-ext-no-mailbox-\($run)@example.invalid", null],
   ["e2e-ext-\($run)@example.invalid", null],

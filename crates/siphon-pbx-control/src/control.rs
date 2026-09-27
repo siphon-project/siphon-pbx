@@ -6,7 +6,6 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 
 /// Why a verb did not happen.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -34,9 +33,13 @@ pub trait CallControl: Send + Sync + 'static {
     /// Answer the caller with its media anchored at the engine, so prompts play to it and its
     /// keypresses are heard. The first thing a flow that plays or collects does.
     fn answer_anchored(&self) -> VerbFuture<'_>;
-    /// Play a prompt (a WAV the engine transcodes to the caller's codec) to the answered caller.
+    /// Play a prompt to the answered caller: `path` is a WAV on the volume the media engine reads,
+    /// which it opens itself and transcodes to the caller's codec.
     /// [`crate::actor::CallInput::PlaybackFinished`] follows when it ends unless it is stopped.
-    fn play(&self, audio: Arc<[u8]>) -> VerbFuture<'_>;
+    ///
+    /// By path rather than inline, because an inline blob cannot carry a prompt of any real length —
+    /// see [`crate::prompts`] for the ceiling and why it is there.
+    fn play(&self, path: String) -> VerbFuture<'_>;
     /// Stop whatever is playing on the answered caller's leg.
     fn stop(&self) -> VerbFuture<'_>;
     /// Hang up the answered call (a BYE).

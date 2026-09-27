@@ -9992,10 +9992,9 @@ async fn a_prompt_keeps_the_sha_256_of_its_audio_through_upload_and_replace() {
     let served = prompts::audio(database, &tenant, &prompt.id)
         .await
         .expect("audio");
-    assert_eq!(
-        (served.entity_tag.as_str(), served.wav),
-        (tag.as_str(), audio)
-    );
+    // The digest names the file the media engine plays the prompt from; quoted it is the entity tag.
+    assert_eq!(served.digest, WAV_2500_SHA256);
+    assert_eq!((served.entity_tag(), served.wav), (tag.clone(), audio));
 
     let replacement = pcm_wav(1200, 16_000, 2);
     prompts::replace_audio(database, by, &tenant, &prompt.id, &replacement)

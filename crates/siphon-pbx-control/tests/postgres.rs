@@ -8,6 +8,7 @@
 // Test helpers unwrap: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use siphon_pbx_control::prompts::{DatabasePrompts, PromptSource};
 use siphon_pbx_control::resolve::{DatabaseResolver, FlowResolver, Resolution};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::directory;
@@ -16,6 +17,7 @@ use siphon_pbx_core::flows::PublishOutcome;
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
+use siphon_pbx_core::prompts;
 use siphon_pbx_core::registrations::{self, Binding};
 use siphon_pbx_core::seal::MasterKey;
 use siphon_pbx_core::testing::TestDatabase;
@@ -366,6 +368,199 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
             "sip:registrar.example.com:5060;transport=udp"
         );
     }
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A WAV file of `milliseconds` of 16-bit PCM silence at 8 kHz mono, built from the RIFF layout, with
+/// `mark` in its first sample so two prompts of the same length hash differently.
+fn wav(milliseconds: u32, mark: i16) -> Vec<u8> {
+    let data_len = milliseconds * 8000 / 1000 * 2;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((36 + data_len).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16u32.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(8000u32.to_le_bytes());
+    bytes.extend(16000u32.to_le_bytes());
+    bytes.extend(2u16.to_le_bytes());
+    bytes.extend(16u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(data_len.to_le_bytes());
+    bytes.extend(mark.to_le_bytes());
+    bytes.extend(std::iter::repeat_n(0, data_len as usize - 2));
+    bytes
+}
+
+/// A directory of its own for one test, removed with everything in it afterwards.
+struct PromptDirectory(std::path::PathBuf);
+
+impl PromptDirectory {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "siphon-pbx-prompt-store-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create the prompt directory");
+        Self(path)
+    }
+
+    /// What is in it, sorted, so an assertion reads as the whole contents rather than as a search.
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.0)
+            .expect("list the prompt directory")
+            .map(|entry| {
+                entry
+                    .expect("directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn path_of(&self, name: &str) -> String {
+        self.0.join(name).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for PromptDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A prompt of any size reaches the engine as a file on the shared volume, named by the digest of its
+/// audio, written once and afterwards only named.
+///
+/// The size is the point. This audio is larger than an inline blob can carry: siphon-sip re-encodes a
+/// blob for the engine's control connection as a JSON array of decimal numbers against a 1 MiB frame
+/// ceiling, which puts the largest prompt that fits at roughly 318 KB of WAV (siphon-rtp R4). That is
+/// exactly the prompt that ended a live IVR menu as a flow error, and here it is an ordinary prompt.
+#[tokio::test]
+async fn a_prompt_too_large_to_carry_inline_is_written_once_and_played_by_path() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let directory = PromptDirectory::new("large");
+    // 30 seconds of 8 kHz mono: 480 KB of audio, half again over the inline ceiling.
+    let audio = wav(30_000, 1);
+    assert!(audio.len() > 400 * 1024, "{} bytes", audio.len());
+    let prompt = prompts::create(
+        database,
+        Actor::Operator(&user),
+        &tenant,
+        "Long greeting",
+        &audio,
+    )
+    .await
+    .expect("create the prompt");
+    let digest = prompts::digest(database, &tenant, &prompt.id)
+        .await
+        .expect("the prompt's digest");
+
+    let store = DatabasePrompts::new(database.clone(), directory.0.clone());
+    let path = store
+        .file(&tenant, &prompt.id)
+        .await
+        .expect("put the prompt where the engine reads it");
+    assert_eq!(path, directory.path_of(&format!("{digest}.wav")));
+    assert_eq!(directory.files(), vec![format!("{digest}.wav")]);
+    // What is on the volume is the stored audio, so the engine plays what was uploaded.
+    let stored = prompts::audio(database, &tenant, &prompt.id)
+        .await
+        .expect("the stored audio");
+    assert_eq!(
+        std::fs::read(&path).expect("read the written prompt"),
+        stored.wav
+    );
+
+    // Asked again it is the same path and the same file, untouched: that is what makes a second play
+    // one small row and no audio at all.
+    let before = std::fs::metadata(&path).expect("metadata").modified().ok();
+    assert_eq!(
+        store
+            .file(&tenant, &prompt.id)
+            .await
+            .expect("ask for it again"),
+        path
+    );
+    assert_eq!(
+        std::fs::metadata(&path).expect("metadata").modified().ok(),
+        before
+    );
+
+    // The beep a mailbox plays goes through the same verb, so it is in the store too, under a name no
+    // digest can take.
+    assert_eq!(
+        store.beep().await.expect("the beep"),
+        directory.path_of("beep.wav")
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// Replacing a prompt's audio writes the new audio beside the old rather than over it, so a call
+/// playing the old file is unharmed; the sweep is what takes the superseded file away.
+#[tokio::test]
+async fn replaced_audio_gets_its_own_file_and_the_sweep_removes_what_nothing_refers_to() {
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let directory = PromptDirectory::new("sweep");
+    let prompt = prompts::create(
+        database,
+        Actor::Operator(&user),
+        &tenant,
+        "Greeting",
+        &wav(500, 1),
+    )
+    .await
+    .expect("create the prompt");
+    let store = DatabasePrompts::new(database.clone(), directory.0.clone());
+    let first = store.file(&tenant, &prompt.id).await.expect("first play");
+    store.beep().await.expect("the beep");
+    assert_eq!(directory.files().len(), 2, "{:?}", directory.files());
+
+    prompts::replace_audio(
+        database,
+        Actor::Operator(&user),
+        &tenant,
+        &prompt.id,
+        &wav(500, 2),
+    )
+    .await
+    .expect("replace the audio");
+    let replaced = store.file(&tenant, &prompt.id).await.expect("second play");
+    assert_ne!(replaced, first);
+    // Three files: the superseded audio, the new audio and the beep. The old file is still there, so a
+    // call that is playing it keeps playing it.
+    assert_eq!(directory.files().len(), 3, "{:?}", directory.files());
+
+    let current = prompts::digest(database, &tenant, &prompt.id)
+        .await
+        .expect("the new digest");
+    assert_eq!(replaced, directory.path_of(&format!("{current}.wav")));
+
+    let removed = siphon_pbx_control::prompts::sweep(database, &directory.0)
+        .await
+        .expect("sweep");
+    assert_eq!(removed, 1);
+    let mut expected = vec![format!("{current}.wav"), "beep.wav".to_owned()];
+    expected.sort();
+    assert_eq!(directory.files(), expected);
+
+    // With the prompt deleted, so is its audio; the beep, which no prompt owns, stays.
+    prompts::delete(database, Actor::Operator(&user), &tenant, &prompt.id)
+        .await
+        .expect("delete the prompt");
+    let removed = siphon_pbx_control::prompts::sweep(database, &directory.0)
+        .await
+        .expect("sweep again");
+    assert_eq!(removed, 1);
+    assert_eq!(directory.files(), vec!["beep.wav".to_owned()]);
 
     test.finish().await.expect("cleanup");
 }

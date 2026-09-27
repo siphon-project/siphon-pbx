@@ -425,6 +425,26 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
     let supervising = match control {
         Some(settings) => {
             tracing::info!(url = %settings.url, app = %settings.app, "taking calls from siphon-sip's control plane");
+            // The prompt store is a cache of the database on the volume the media engine reads, so what
+            // belongs in it is settled here, once, before any call can play anything.
+            let prompt_directory = std::env::var_os("SIPHON_PBX_PROMPTS_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| "/prompts".into());
+            match siphon_pbx_control::prompts::sweep(&database, &prompt_directory).await {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(
+                    removed,
+                    directory = %prompt_directory.display(),
+                    "removed prompt audio no prompt refers to any more"
+                ),
+                // Not fatal: a store that cannot be swept still plays, and every prompt is written on
+                // demand. Loud, because it means the volume is not what the deployment thinks it is.
+                Err(error) => tracing::error!(
+                    %error,
+                    directory = %prompt_directory.display(),
+                    "the prompt store could not be swept"
+                ),
+            }
             let services = Services {
                 recordings: Arc::new(siphon_pbx_control::recordings::DatabaseRecordings::new(
                     database.clone(),
@@ -435,7 +455,7 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
                 )),
                 resolver: Arc::new(DatabaseResolver::new(database.clone())),
                 history: Arc::new(DatabaseHistory::new(database.clone())),
-                prompts: Arc::new(DatabasePrompts::new(database.clone())),
+                prompts: Arc::new(DatabasePrompts::new(database.clone(), prompt_directory)),
                 clock: Arc::new(SystemClock),
             };
             Some(tokio::spawn(supervisor::supervise(
