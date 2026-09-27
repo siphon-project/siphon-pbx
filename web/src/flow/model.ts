@@ -217,6 +217,39 @@ export function portId(name: string): string {
     .replace(/^_+|_+$/g, "");
 }
 
+/**
+ * A port id for a case or an option being added: `case_1`, `case_2`, ..., skipping every port the
+ * block already has, the fallback ports included.
+ *
+ * Numbering from how many there are would hand a new case the name of one that is still there:
+ * remove the first of two cases and add another, and both are `case_2`. Two outputs of one name is
+ * a block whose second case can never be wired anywhere of its own, and whose calls leave by the
+ * first case's cable.
+ */
+export function freePortId(block: Block, base: string): string {
+  const taken = new Set(ports(block));
+  for (let index = 1; ; index += 1) {
+    const candidate = `${base}_${index}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
+/** The keys a menu offers, in the order a new option is given the first one that is free. */
+const MENU_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "*", "#"];
+
+/**
+ * The keys for an option being added: the first single key no option of the menu answers to already,
+ * and that none of them begins with either, since a caller pressing it could be starting a longer
+ * sequence. Counting the options would repeat a key for the same reason it would repeat a port.
+ *
+ * With every key taken there is none left to offer, so the option comes up with no keys for someone
+ * to fill in, and the validator says so until they do.
+ */
+export function freeDigits(options: readonly IvrOption[]): string {
+  const taken = options.map((option) => option.digits).filter((digits) => digits !== "");
+  return MENU_KEYS.find((key) => !taken.some((digits) => digits.startsWith(key))) ?? "";
+}
+
 /** An id for a new node of `type`, unused in `flow`: `menu`, `menu-2`, ... */
 export function newNodeId(flow: Flow, type: BlockType): string {
   const base = type.replaceAll("_", "-");

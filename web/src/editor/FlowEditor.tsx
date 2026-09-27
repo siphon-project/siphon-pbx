@@ -43,7 +43,7 @@ import { createAutosave, leave, warnWhileUnsaved } from "./autosave";
 import { BlockForm } from "./BlockForm";
 import { BlockList, BlockPicker } from "./BlockList";
 import { BlockNode, type BlockNodeData } from "./BlockNode";
-import { type CableEnd, looseCable, placeBlock, wire } from "./cables";
+import { type CableEnd, looseCable, placeBlock, replaceBlock, wire } from "./cables";
 import { canvasNodes, INPUT_JACK_TOP, rememberSizes, type Size } from "./canvas";
 import { pickResource } from "./drawer";
 import { tidy } from "./layout";
@@ -596,7 +596,8 @@ function Editor({ id, account }: { id: string; account: Account }) {
                 onChange={(updated) => {
                   // The inspector can change a block after an await (making a new override for it).
                   const current = drawn.current ?? flow;
-                  change({ ...current, nodes: current.nodes.map((node) => (node.id === updated.id ? updated : node)) });
+                  // Through replaceBlock, so a port the block no longer has takes its cable with it.
+                  change(replaceBlock(current, updated));
                 }}
                 onPick={(field, resource) => {
                   // What the drawer made arrives after an await, by when the block may have been moved or deleted.

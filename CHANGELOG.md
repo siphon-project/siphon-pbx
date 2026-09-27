@@ -15,6 +15,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **Deleting a match case and putting another in its place no longer sends those calls somewhere
+  nobody wired them.** Removing a case took away its output port but left the cable plugged into it in
+  the document, and the case added next was numbered from how many cases were left, so it came up under
+  the name the removed one had and adopted its cable. The new case, with an empty value and no cable
+  anyone had drawn, routed its calls to whatever the deleted case used to lead to, and the validator had
+  nothing to complain about because the port and the cable agreed. A menu's options had the same defect,
+  one port per option; a ring group did not, because its ports do not come from its member list. Every
+  change to a block now goes through one place that unplugs the cables of the ports the block no longer
+  has, at the moment those ports go, so nothing can be inherited later. An output renamed in place keeps
+  its cable instead of losing it, and a new case or option takes the first port name (and the first menu
+  key) the block has free rather than counting the ones it already has.
 - The port the TLS proxy re-encrypts onto is configurable, and a stack on the host's own network
   namespace moves it, because there the proxy holds the port a phone dials and siphon-sip would win it
   — answering phones with the internal self-signed certificate instead of the organisation's, so none

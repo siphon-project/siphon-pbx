@@ -13,6 +13,8 @@ import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
 import type { Block, CallerId, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, RejectCause } from "../flow/model";
 import {
   CALLER_ID_LABELS,
+  freeDigits,
+  freePortId,
   isOwnMailbox,
   MAILBOX_OWNER_LABELS,
   NUMBER_FORM_LABELS,
@@ -404,7 +406,7 @@ function Settings({
               onClick={() =>
                 onChange({
                   ...block,
-                  cases: [...block.cases, { port: `case_${block.cases.length + 1}`, matcher: { kind: "equals", value: "" } }],
+                  cases: [...block.cases, { port: freePortId(block, "case"), matcher: { kind: "equals", value: "" } }],
                 })
               }
             >
@@ -531,10 +533,7 @@ function Settings({
               onClick={() =>
                 onChange({
                   ...block,
-                  options: [
-                    ...block.options,
-                    { digits: String(block.options.length + 1), port: `option_${block.options.length + 1}` },
-                  ],
+                  options: [...block.options, { digits: freeDigits(block.options), port: freePortId(block, "option") }],
                 })
               }
             >

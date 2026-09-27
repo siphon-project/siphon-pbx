@@ -3,6 +3,7 @@
 // in the block it was opened from.
 
 import type { Block, Flow } from "../flow/model";
+import { replaceBlock } from "./cables";
 
 /** A block field that names a schedule, a queue or a prompt, which the drawer can make one for. */
 export type ResourceField = "schedule" | "queue" | "prompt" | "invalid_prompt";
@@ -54,5 +55,7 @@ export function pickResource(flow: Flow, nodeId: string, field: ResourceField, i
   const node = flow.nodes.find((candidate) => candidate.id === nodeId);
   const block = node ? withResource(node.block, field, id) : null;
   if (!node || !block || block === node.block) return flow;
-  return { ...flow, nodes: flow.nodes.map((candidate) => (candidate === node ? { ...node, block } : candidate)) };
+  // Through replaceBlock, as every block change goes, so no call site has to be read to know that a
+  // cable never outlives the port it was plugged into. None of these fields names a port today.
+  return replaceBlock(flow, { ...node, block });
 }

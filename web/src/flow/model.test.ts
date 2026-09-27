@@ -4,6 +4,8 @@ import {
   type Block,
   type Flow,
   type FlowNode,
+  freeDigits,
+  freePortId,
   isOwnMailbox,
   newNodeId,
   portId,
@@ -51,6 +53,47 @@ describe("names", () => {
   it("turn typed names into port ids", () => {
     expect(portId("  Sales team! ")).toBe("sales_team");
     expect(portId("Key 1")).toBe("key_1");
+  });
+
+  const matchOn = (casePorts: string[]): Block => ({
+    type: "match_variable",
+    name: "caller.number",
+    cases: casePorts.map((port) => ({ port, matcher: { kind: "equals", value: "+15550100" } })),
+  });
+
+  const menuOf = (keys: string[]): Block => ({
+    type: "ivr_menu",
+    prompt: "menu",
+    attempts: 3,
+    response_timeout_ms: 5000,
+    digit_timeout_ms: 3000,
+    invalid_prompt: null,
+    options: keys.map((digits, index) => ({ port: `option_${index + 1}`, digits })),
+  });
+
+  it("give a new case or option a port no other output of the block goes by", () => {
+    expect(freePortId(matchOn([]), "case")).toBe("case_1");
+    expect(freePortId(matchOn(["case_1", "case_2"]), "case")).toBe("case_3");
+    // Counting the cases would say case_2 here, which the case that is left already goes by.
+    expect(freePortId(matchOn(["case_2"]), "case")).toBe("case_1");
+    expect(freePortId(matchOn(["case_1", "case_3"]), "case")).toBe("case_2");
+    expect(freePortId(menuOf(["1", "2"]), "option")).toBe("option_3");
+  });
+
+  it("give a new option the first key the menu has free", () => {
+    const options = (keys: string[]) => {
+      const menu = menuOf(keys);
+      return menu.type === "ivr_menu" ? menu.options : [];
+    };
+    expect(freeDigits(options([]))).toBe("1");
+    expect(freeDigits(options(["1", "2"]))).toBe("3");
+    // Counting the options would repeat the 2 the remaining option already answers to.
+    expect(freeDigits(options(["2"]))).toBe("1");
+    // 1 would be ambiguous with 12, which the validator refuses, so it is skipped too.
+    expect(freeDigits(options(["12"]))).toBe("2");
+    expect(freeDigits(options(["1", "2", "3", "4", "5", "6", "7", "8", "9"]))).toBe("0");
+    expect(freeDigits(options(["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "*"]))).toBe("#");
+    expect(freeDigits(options(["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "*", "#"]))).toBe("");
   });
 
   it("give new nodes readable ids that are not taken", () => {

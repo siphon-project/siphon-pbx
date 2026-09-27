@@ -1,8 +1,9 @@
 // Changes to the flow document that plug a cable in: a cable let go of on a block's input jack, and
-// one let go of over empty canvas, which brings the block picked for it.
+// one let go of over empty canvas, which brings the block picked for it. Also the other side of it:
+// unplugging the cables of the ports a block loses when its settings change.
 
 import type { HandleType } from "@xyflow/react";
-import { type Block, type Flow, newNodeId, type Position, ports } from "../flow/model";
+import { type Block, type Flow, type FlowNode, newNodeId, type Position, ports } from "../flow/model";
 
 /** The output port a cable leaves from. */
 export interface CableEnd {
@@ -25,6 +26,65 @@ export function wire(flow: Flow, from: CableEnd, to: string): Flow {
   if (!source || !ports(source.block).includes(from.port)) return flow;
   const others = flow.edges.filter((edge) => !(edge.from === from.node && edge.port === from.port));
   return { ...flow, edges: [...others, { from: from.node, port: from.port, to }] };
+}
+
+/**
+ * The flow with `node`'s block as the inspector has just left it, its cables kept in step with its
+ * ports.
+ *
+ * Some blocks get their outputs from their own settings: one port per match case, one per menu
+ * option, a queue's breakout port only while it has a breakout key. When one of those goes, so does
+ * its port, and the cable that was plugged into it is unplugged here, at that moment. Left behind,
+ * it would plug itself into whatever later case or option is given the same port name and send
+ * those calls to the block the removed one led to, with nobody having wired anything: a call routed
+ * somewhere it was never sent, and no error to say so.
+ *
+ * An output renamed in place keeps its cable. It is the same output under another name, and the
+ * block lists its outputs in the order it draws them, so a port in the same place is that one.
+ */
+export function replaceBlock(flow: Flow, node: FlowNode): Flow {
+  const previous = flow.nodes.find((candidate) => candidate.id === node.id);
+  if (!previous) return flow;
+  const renamed = renamedPorts(previous.block, node.block);
+  const outputs = new Set(ports(node.block));
+  const wired = new Set<string>();
+  let moved = false;
+  const edges = flow.edges.flatMap((edge) => {
+    if (edge.from !== node.id) return [edge];
+    const port = renamed.get(edge.port) ?? edge.port;
+    // A port carries one cable, so a rename onto a port that has one leaves that port's own cable.
+    if (!outputs.has(port) || wired.has(port)) {
+      moved = true;
+      return [];
+    }
+    wired.add(port);
+    if (port === edge.port) return [edge];
+    moved = true;
+    return [{ ...edge, port }];
+  });
+  return {
+    ...flow,
+    nodes: flow.nodes.map((candidate) => (candidate.id === node.id ? node : candidate)),
+    // The cables as they were when none of them moved, so a change that cannot touch them says so.
+    edges: moved ? edges : flow.edges,
+  };
+}
+
+/**
+ * What each port the block had is called now, for the ones that were renamed. Adding or removing a
+ * case or an option changes how many outputs there are, and then no port is a rename: the ones that
+ * are gone are gone, and their cables with them.
+ */
+function renamedPorts(before: Block, after: Block): Map<string, string> {
+  const renamed = new Map<string, string>();
+  const was = ports(before);
+  const now = ports(after);
+  if (before.type !== after.type || was.length !== now.length) return renamed;
+  was.forEach((port, index) => {
+    const name = now[index];
+    if (name !== undefined && name !== port) renamed.set(port, name);
+  });
+  return renamed;
 }
 
 /** The flow with `block` added at `position` under an id no block has, and `from` plugged into it if given. */
