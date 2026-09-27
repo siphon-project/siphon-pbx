@@ -10,7 +10,9 @@
 
 use siphon_pbx_control::resolve::{DatabaseResolver, FlowResolver, Resolution};
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::directory;
 use siphon_pbx_core::extensions::{self, NewExtension};
+use siphon_pbx_core::flows::PublishOutcome;
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
 use siphon_pbx_core::organisation::{self, Organisation};
@@ -29,6 +31,29 @@ const PASSWORD: &str = "correct horse battery staple";
 
 fn now() -> jiff::Timestamp {
     "2026-09-17T09:00:00Z".parse().expect("timestamp")
+}
+
+/// Panics unless `resolution` is the synthesised flow that rings `number` for `tenant`.
+fn rings_the_extension(resolution: &Resolution, tenant: &TenantId, number: &str) {
+    let Resolution::Live {
+        tenant: resolved,
+        flow_id,
+        version,
+        flow,
+        ..
+    } = resolution
+    else {
+        panic!("expected the internal ring, got {resolution:?}");
+    };
+    assert_eq!(resolved, tenant);
+    assert_eq!(*flow_id, None, "an internal call needs no stored flow");
+    assert_eq!(*version, 0);
+    assert_eq!(flow.name, format!("Extension {number}"));
+    let rings = flow.nodes.iter().find_map(|node| match &node.block {
+        Block::RingExtension(ring) => Some(ring),
+        _ => None,
+    });
+    assert_eq!(rings.expect("a ring block").extension.as_str(), number);
 }
 
 /// An organisation with a SIP domain and one extension, and the operator who set it up.
@@ -192,25 +217,12 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
         .resolve("202", Some("198.51.100.7"), Some(source), now())
         .await
         .expect("resolve");
-    let Resolution::Live {
-        tenant: resolved,
-        flow_id,
-        flow,
-        from_registered_phone,
-        ..
-    } = resolution
-    else {
-        panic!("expected the internal ring, got {resolution:?}");
-    };
-    assert_eq!(resolved, tenant);
-    assert_eq!(flow_id, None, "an internal call needs no stored flow");
-    assert_eq!(flow.name, "Extension 202");
-    // The caller was matched to its registration, which is what keeps the two phones' media off the
-    // relay: it refuses to sit between two SDES-SRTP parties.
-    assert!(from_registered_phone);
+    // The caller was matched to its own registration, which is the only reason a Request-URI host
+    // naming no organisation still found one.
+    rings_the_extension(&resolution, &tenant, "202");
 
-    // The same extension reached from a connection nobody registered — a trunk delivering a call to
-    // the organisation's own SIP domain — is not one of our phones, so its ring is anchored.
+    // The same extension reached from a connection nobody registered — a trunk delivering a call to the
+    // organisation's own SIP domain — rings it too, found by the domain rather than by the caller.
     let resolution = resolver
         .resolve(
             "202",
@@ -220,16 +232,7 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
         )
         .await
         .expect("resolve");
-    assert!(
-        matches!(
-            &resolution,
-            Resolution::Live {
-                from_registered_phone: false,
-                ..
-            }
-        ),
-        "an unregistered source is not one of our phones: {resolution:?}"
-    );
+    rings_the_extension(&resolution, &tenant, "202");
 
     // And it must not become a call out through a trunk, whatever the organisation's outbound flow
     // says: an internal number is internal, and sending it to a carrier would be billed.
@@ -242,6 +245,23 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     )
     .await
     .expect("flow");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    let published = flows::publish(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &outbound.summary.id,
+        outbound.summary.revision,
+        &seen,
+    )
+    .await
+    .expect("publish");
+    assert!(
+        matches!(published, PublishOutcome::Published { .. }),
+        "the outbound starter must be publishable for the gate below to mean anything: {published:?}"
+    );
     organisation::set_outbound_flow(
         database,
         Actor::Operator(&operator),
@@ -254,9 +274,33 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
         .resolve("202", Some("198.51.100.7"), Some(source), now())
         .await
         .expect("resolve");
+    rings_the_extension(&resolution, &tenant, "202");
+
+    // And the gate on the one branch that spends money. A number nothing here answers on is a call going
+    // out, and it is placed only for a caller tied to a live registration: a source nobody registered
+    // reaches nothing, whatever it wrote in its From or its Request-URI. The organisation's outbound flow
+    // is live now, so this is a refusal rather than an unreachable flow — which the registered phone
+    // below proves by reaching it.
+    for stranger in [None, Some("sip:203.0.113.9:5060;transport=udp")] {
+        let resolution = resolver
+            .resolve("0015550100", Some("office.test"), stranger, now())
+            .await
+            .expect("resolve");
+        assert!(
+            matches!(resolution, Resolution::Unknown),
+            "{stranger:?} was allowed to place a call out: {resolution:?}"
+        );
+    }
+    let resolution = resolver
+        .resolve("0015550100", Some("office.test"), Some(source), now())
+        .await
+        .expect("resolve");
     assert!(
-        matches!(&resolution, Resolution::Live { flow_id: None, .. }),
-        "an extension is rung, never dialled out: {resolution:?}"
+        matches!(
+            &resolution,
+            Resolution::Live { flow_id: Some(id), .. } if id == &outbound.summary.id
+        ),
+        "the registered phone did not reach the outbound flow: {resolution:?}"
     );
 
     test.finish().await.expect("cleanup");

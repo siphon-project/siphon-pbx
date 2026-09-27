@@ -178,6 +178,8 @@ pub async fn run(
             started_at,
         ) => resolution,
     };
+    // Every field named, no `..`: what a resolution carries is what the call is set up from, so a field
+    // added there has to be answered here rather than quietly dropped. One was, and nothing read it.
     let (tenant, flow_id, version, flow, directory) = match resolution {
         Ok(Resolution::Live {
             tenant,
@@ -185,7 +187,6 @@ pub async fn run(
             version,
             flow,
             directory,
-            ..
         }) => (tenant, flow_id, version, flow, directory),
         Ok(Resolution::Unknown) => {
             tracing::warn!(sip_call_id, %number, "no published flow claims the dialled number; rejecting the call 404");
@@ -1603,8 +1604,6 @@ mod tests {
         trunk_identity: Option<String>,
         /// What the trunk's carrier recognises a call out by.
         carrier_identifies_us_by: Identification,
-        /// Whether the call came from one of the organisation's own registered phones.
-        from_registered_phone: bool,
     }
 
     impl FakeResolver {
@@ -1616,19 +1615,12 @@ mod tests {
                 trunk_route: Some("sip:carrier.test:5060;transport=udp".to_owned()),
                 trunk_identity: Some("account".to_owned()),
                 carrier_identifies_us_by: Identification::PresentedNumber,
-                from_registered_phone: false,
             }
         }
 
         /// The trunk's carrier recognises a call out by this.
         fn identifying_us_by(mut self, identification: Identification) -> Self {
             self.carrier_identifies_us_by = identification;
-            self
-        }
-
-        /// The call arrived on the connection of one of our own phones, as an internal call does.
-        fn called_by_a_registered_phone(mut self) -> Self {
-            self.from_registered_phone = true;
             self
         }
 
@@ -1661,7 +1653,6 @@ mod tests {
                         version: 3,
                         flow: Arc::new(flow.clone()),
                         directory: Arc::new(directory()),
-                        from_registered_phone: self.from_registered_phone,
                     }),
                     // A synthesised internal-ring flow: no stored flow, so no id and version 0.
                     Lookup::Synthesised(flow) => Ok(Resolution::Live {
@@ -1670,7 +1661,6 @@ mod tests {
                         version: 0,
                         flow: Arc::new(flow.clone()),
                         directory: Arc::new(directory()),
-                        from_registered_phone: self.from_registered_phone,
                     }),
                     Lookup::Unknown => Ok(Resolution::Unknown),
                     Lookup::Fails => Err(siphon_pbx_core::Error::Invalid(format!(
@@ -2292,9 +2282,7 @@ mod tests {
                 number: "+15550123".to_owned(),
             });
             let finished = run_call_with(
-                FakeResolver::new(Lookup::Live(flow))
-                    .called_by_a_registered_phone()
-                    .identifying_us_by(identification),
+                FakeResolver::new(Lookup::Live(flow)).identifying_us_by(identification),
                 handover(Some("0015550100")),
                 // The far end rings out, so the flow takes the dial out's no-answer port and the call
                 // ends; what it carried on the way out is what this test is about.
@@ -2585,8 +2573,7 @@ mod tests {
             FakeResolver::new(Lookup::Synthesised(crate::resolve::auto_ring_flow(
                 "202",
                 &directory(),
-            )))
-            .called_by_a_registered_phone(),
+            ))),
             handover(Some("202")),
             plan,
             FakeHistory::default(),
