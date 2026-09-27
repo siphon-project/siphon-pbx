@@ -70,9 +70,10 @@ Content-Length: 0
 ]]>
   </send>
 
-  <!-- Long enough for the answer to have anchored the leg and the menu prompt to be playing, so the
-       keypress lands while the menu is waiting for one rather than before it exists. -->
-  <pause milliseconds="1000" />
+  <!-- Long enough for the answer to have anchored the leg, the settling pause before the first audio
+       to have run out and the menu prompt to be playing, so the keypress lands while the menu is
+       waiting for one rather than before it exists. -->
+  <pause milliseconds="2500" />
   <nop><action><exec play_pcap_audio="/scenarios/menu_digit_one.pcap" /></action></nop>
 
   <recv request="BYE" timeout="20000" />

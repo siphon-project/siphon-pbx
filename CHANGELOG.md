@@ -46,6 +46,31 @@ All notable changes to siphon-pbx are documented here. The format follows
   transcripts and summaries.
 ### Fixed
 
+- **A caller hears the start of what is played to them, and a mailbox beep no longer treads on the
+  greeting.** Audio sent the instant a call is answered goes into a media path that is not carrying
+  anything yet: the far end has not started sending, the jitter buffer is empty, and on a leg behind NAT
+  the relay has nowhere to send until the peer's own packets arrive and it latches onto where they came
+  from. What the caller loses is the front of it, so the first word of a greeting goes missing, and a
+  beep, being shorter than the window, can be lost whole. A caller who never hears the beep says
+  nothing, which is the empty recording this has already produced for other reasons.
+
+  Two pauses, both on the flow executor's injected clock rather than a sleep in the live adapter, so the
+  simulator and a real call take the same path and the same tests cover both. **A second and a half
+  after answering, before the first audio the caller hears**, for an announcement, an IVR menu prompt
+  and a mailbox greeting alike, because the cause is identical in all three and a clipped menu is as bad
+  as a clipped mailbox. It is owed once per call: a later prompt, an invalid-key retry or a second
+  block's audio plays down a path that is already carrying sound, and waiting again there would be dead
+  air for nothing. **Two seconds between a mailbox greeting ending and the beep**, which is a different
+  problem and so a separate number: the beep is the cue to start speaking, and it only reads as a cue
+  when it arrives apart from the sentence that announced it, instead of on its tail where it is either
+  missed or talked over.
+
+  Neither pause takes anything off the caller. Recording starts when the beep has finished playing and
+  never before it, so the beep is not the first sound in the message, and the mailbox's length limit
+  runs from there rather than from when the call entered the block. A key pressed during the settling
+  pause is held and acted on the moment the prompt begins, so dialling straight through a menu you
+  already know still works.
+
 - **A caller who leaves no message is no longer a flow error, and a recording that lost one now says
   so.** A voicemail recording can come back with nothing in it, and the two reasons for that could not
   be told apart: both ended the call as `the voicemail message could not be saved`, left the engine's

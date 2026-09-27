@@ -47,6 +47,59 @@ pub const MAX_INSTANT_STEPS: u32 = 256;
 /// for 10.9 s — and messages that did record on the same deployment ran 4.3 s to 7.1 s.
 const EMPTY_RECORDING_GRACE_MS: u64 = 3_000;
 
+/// How long a call waits after being answered before the caller hears the first audio.
+///
+/// A leg that has just been answered is not carrying audio yet. The far end has to start sending,
+/// this side's jitter buffer has to fill, and on a leg behind NAT the relay has nowhere to send until
+/// the peer's own packets arrive and it latches onto where they came from — which costs a further
+/// round trip after the answer. Audio played into that window is not heard, and what the caller loses
+/// is the *front* of it: the first word of a greeting, or the whole of a beep, which is short enough
+/// to fall inside the window entirely and leave a caller waiting for a cue that already happened.
+///
+/// A second and a half. Under a second leaves nothing for the round trip a relayed leg needs on top
+/// of the answer; over two and a caller who has just been picked up starts to wonder whether the call
+/// dropped, and may say "hello?" over the greeting. A constant rather than a setting: the number
+/// follows from how long a media path takes to come up, which is not something an administrator of
+/// one organisation knows better than this file does, and a knob here would only ever be turned by
+/// someone debugging the media path itself.
+pub const MEDIA_SETTLE_MS: u64 = 1_500;
+
+/// How long a mailbox waits between its greeting finishing and the beep.
+///
+/// The beep is the caller's cue to start speaking, and it only reads as a cue if it arrives as a
+/// separate thing from the greeting. A beep on the tail of "leave a message after the tone" is either
+/// missed altogether or lands while the caller is still listening to the end of the sentence, so they
+/// talk over it and the opening of their message is lost. There is a mechanical side as well: the
+/// greeting's last syllable is still in the caller's jitter buffer for a couple of hundred
+/// milliseconds after the engine has finished sending it, so a beep sent the instant playback
+/// finishes overlaps audio the caller has not heard yet.
+///
+/// Two seconds, deliberately longer than [`MEDIA_SETTLE_MS`] and deliberately a separate number.
+/// That one waits for a media path to come up; this one is the pause a person leaves before the tone.
+/// They are different measurements that happen to be close in length, and the moment either needs
+/// tuning they move apart, so they are never the same constant.
+///
+/// It takes nothing off the caller: the mailbox's length limit and the message's recorded duration
+/// both start when recording starts, which is after the beep has finished playing.
+pub const VOICEMAIL_BEEP_GAP_MS: u64 = 2_000;
+
+// The two pauses are separate numbers answering separate problems, and the beep's is the longer of
+// them. Checked at compile time so nobody can quietly tune one past the other, or collapse them into
+// a single value, without reading why they are two.
+const _: () = {
+    if VOICEMAIL_BEEP_GAP_MS <= MEDIA_SETTLE_MS {
+        panic!("the gap before a mailbox beep has to be longer than the settling pause");
+    }
+};
+
+/// How many keys pressed during the settling pause are kept for the audio that follows.
+///
+/// A caller who knows a menu dials straight through it, and a pause added for everyone else must not
+/// swallow what they pressed. Four is more than the longest option any menu here offers; a phone that
+/// sends more than that into a second and a half of silence is not a caller making a choice, so the
+/// rest are dropped rather than replayed into a menu one at a time.
+const MAX_EARLY_KEYS: usize = 4;
+
 /// Who is calling, and what they dialled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CallInfo {
@@ -261,6 +314,8 @@ pub enum Step {
 
 #[derive(Debug)]
 enum Phase {
+    /// Answered, holding the first audio back while the media path comes up. See [`MEDIA_SETTLE_MS`].
+    Settling(SettlingState),
     Announcement {
         node: NodeId,
     },
@@ -277,6 +332,21 @@ enum Phase {
     },
     Voicemail(VoicemailState),
     Finished,
+}
+
+/// The settling pause, and what it is holding back.
+#[derive(Debug)]
+struct SettlingState {
+    /// The block the held audio belongs to, so a call that ends in the pause says where on the canvas
+    /// it was.
+    node: NodeId,
+    timer: TimerId,
+    /// The audio to send once the pause is over: a [`Command::Play`] or a [`Command::PlayTone`].
+    audio: Command,
+    /// Keys the caller pressed before the audio started, replayed into `next` once it has.
+    early_keys: Vec<char>,
+    /// The phase the held audio belongs to, entered when the pause ends.
+    next: Box<Phase>,
 }
 
 #[derive(Debug)]
@@ -316,8 +386,14 @@ struct VoicemailState {
 #[derive(Debug)]
 enum VoicemailStage {
     Greeting,
+    /// The greeting has finished and the beep is waiting out [`VOICEMAIL_BEEP_GAP_MS`].
+    BeepPending {
+        timer: TimerId,
+    },
     Beep,
-    Recording { started: Timestamp },
+    Recording {
+        started: Timestamp,
+    },
 }
 
 /// One call's progress through a flow.
@@ -330,6 +406,10 @@ pub struct CallExecutor {
     /// and the validator read one definition of it.
     ringing: Option<ExtensionId>,
     answered: bool,
+    /// Whether the settling pause before the caller's first audio has been spent. It is owed once per
+    /// call: by the time a second prompt plays, the media path has already carried one and there is
+    /// nothing left to wait for. See [`MEDIA_SETTLE_MS`].
+    media_settled: bool,
     phase: Phase,
     next_timer: u64,
     instant_steps: u32,
@@ -362,6 +442,7 @@ impl CallExecutor {
             variables,
             ringing: None,
             answered: false,
+            media_settled: false,
             phase: Phase::Finished,
             next_timer: 0,
             instant_steps: 0,
@@ -389,13 +470,27 @@ impl CallExecutor {
         directory: &dyn Directory,
     ) -> Vec<Command> {
         let mut commands = Vec::new();
+        self.dispatch(now, event, directory, &mut commands);
+        commands
+    }
+
+    /// One event, appending its commands to `out`. Separate from [`Self::handle`] so the executor can
+    /// feed itself an event it held back, which the settling pause does with the keys a caller pressed
+    /// before the audio started.
+    fn dispatch(
+        &mut self,
+        now: Timestamp,
+        event: Event,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
         if matches!(self.phase, Phase::Finished) {
-            return commands;
+            return;
         }
         self.instant_steps = 0;
         match event {
-            Event::CallerHungUp => self.caller_hung_up(now, &mut commands),
-            Event::CommandFailed { reason } => self.command_failed(reason, now, &mut commands),
+            Event::CallerHungUp => self.caller_hung_up(now, out),
+            Event::CommandFailed { reason } => self.command_failed(reason, now, out),
             Event::CalleeHungUp => {
                 if matches!(self.phase, Phase::Connected) {
                     self.close(now);
@@ -404,29 +499,29 @@ impl CallExecutor {
             event => {
                 let phase = std::mem::replace(&mut self.phase, Phase::Finished);
                 match phase {
+                    Phase::Settling(state) => {
+                        self.settling_event(state, event, now, directory, out);
+                    }
                     Phase::Announcement { node } => {
-                        self.announcement_event(node, event, now, directory, &mut commands);
+                        self.announcement_event(node, event, now, directory, out);
                     }
-                    Phase::Menu(state) => {
-                        self.menu_event(state, event, now, directory, &mut commands)
-                    }
+                    Phase::Menu(state) => self.menu_event(state, event, now, directory, out),
                     Phase::Ringing(state) => {
-                        self.ring_event(state, event, now, directory, &mut commands);
+                        self.ring_event(state, event, now, directory, out);
                     }
                     Phase::Voicemail(state) => {
-                        self.voicemail_event(state, event, now, directory, &mut commands)
+                        self.voicemail_event(state, event, now, directory, out)
                     }
                     Phase::Queued { node, breakout } => {
-                        self.queue_event(node, breakout, event, now, directory, &mut commands);
+                        self.queue_event(node, breakout, event, now, directory, out);
                     }
                     Phase::DiallingOut { node, number } => {
-                        self.dial_out_event(node, number, event, now, directory, &mut commands);
+                        self.dial_out_event(node, number, event, now, directory, out);
                     }
                     other => self.phase = other,
                 }
             }
         }
-        commands
     }
 
     /// The call's path so far.
@@ -611,26 +706,36 @@ impl CallExecutor {
                 }
                 Block::Announcement(block) => {
                     self.ensure_answered(out);
-                    out.push(Command::Play {
-                        prompt: block.prompt.clone(),
-                    });
-                    self.phase = Phase::Announcement {
-                        node: node.id.clone(),
-                    };
+                    self.settle_then(
+                        &node.id,
+                        Command::Play {
+                            prompt: block.prompt.clone(),
+                        },
+                        Phase::Announcement {
+                            node: node.id.clone(),
+                        },
+                        now,
+                        out,
+                    );
                     return;
                 }
                 Block::IvrMenu(menu) => {
                     self.ensure_answered(out);
-                    out.push(Command::Play {
-                        prompt: menu.prompt.clone(),
-                    });
-                    self.phase = Phase::Menu(MenuState {
-                        node: node.id.clone(),
-                        attempt: 1,
-                        collected: String::new(),
-                        stage: MenuStage::Prompt,
-                        timer: None,
-                    });
+                    self.settle_then(
+                        &node.id,
+                        Command::Play {
+                            prompt: menu.prompt.clone(),
+                        },
+                        Phase::Menu(MenuState {
+                            node: node.id.clone(),
+                            attempt: 1,
+                            collected: String::new(),
+                            stage: MenuStage::Prompt,
+                            timer: None,
+                        }),
+                        now,
+                        out,
+                    );
                     return;
                 }
                 Block::RingExtension(block) => {
@@ -751,21 +856,26 @@ impl CallExecutor {
                         }
                     };
                     self.ensure_answered(out);
-                    let stage = match directory.mailbox_greeting(&mailbox) {
+                    // A mailbox with no greeting goes straight to the beep, and the settling pause
+                    // already stands in front of it: there is no greeting tail for it to tread on, so
+                    // it does not also wait out the gap the greeting earns.
+                    let (audio, stage) = match directory.mailbox_greeting(&mailbox) {
                         Some(greeting) => {
-                            out.push(Command::Play { prompt: greeting });
-                            VoicemailStage::Greeting
+                            (Command::Play { prompt: greeting }, VoicemailStage::Greeting)
                         }
-                        None => {
-                            out.push(Command::PlayTone { tone: Tone::Beep });
-                            VoicemailStage::Beep
-                        }
+                        None => (Command::PlayTone { tone: Tone::Beep }, VoicemailStage::Beep),
                     };
-                    self.phase = Phase::Voicemail(VoicemailState {
-                        node: node.id.clone(),
-                        mailbox,
-                        stage,
-                    });
+                    self.settle_then(
+                        &node.id,
+                        audio,
+                        Phase::Voicemail(VoicemailState {
+                            node: node.id.clone(),
+                            mailbox,
+                            stage,
+                        }),
+                        now,
+                        out,
+                    );
                     return;
                 }
                 Block::Reject(block) => {
@@ -846,6 +956,81 @@ impl CallExecutor {
     ) {
         if let Some(next) = self.follow(node, port, reason, now, out) {
             self.run_from(next, now, directory, out);
+        }
+    }
+
+    // ── the settling pause before the first audio ────────────────────────────────────────────────
+
+    /// Send the caller's first audio after a settling pause, or straight away once that pause has been
+    /// spent. `next` is the phase the audio belongs to, and is entered either way.
+    ///
+    /// The pause is owed once per call, and only for audio that follows an answer: a later prompt, an
+    /// invalid-key retry or a second block's greeting all play down a path that has already carried
+    /// audio, and paying again there would be dead air for nothing.
+    fn settle_then(
+        &mut self,
+        node: &NodeId,
+        audio: Command,
+        next: Phase,
+        now: Timestamp,
+        out: &mut Vec<Command>,
+    ) {
+        if self.media_settled {
+            out.push(audio);
+            self.phase = next;
+            return;
+        }
+        self.media_settled = true;
+        let timer = self.start_timer(MEDIA_SETTLE_MS, out);
+        // On the canvas and in the call log this is why the call sat still for a moment before it said
+        // anything. Without the line, a path trace with a gap in it reads as a stall.
+        self.record(
+            now,
+            Some(node),
+            Step::Note {
+                text: format!(
+                    "waiting {MEDIA_SETTLE_MS} ms for the media path to come up before the first audio"
+                ),
+            },
+        );
+        self.phase = Phase::Settling(SettlingState {
+            node: node.clone(),
+            timer,
+            audio,
+            early_keys: Vec::new(),
+            next: Box::new(next),
+        });
+    }
+
+    fn settling_event(
+        &mut self,
+        mut state: SettlingState,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::TimerFired { timer } if timer == state.timer => {
+                out.push(state.audio);
+                self.phase = *state.next;
+                // A key pressed into the pause counts for what it would have counted a moment later,
+                // so the caller who dials straight through a menu they know still gets their choice
+                // instead of losing it to a delay this PBX added for everybody else.
+                for key in state.early_keys {
+                    if self.is_finished() {
+                        break;
+                    }
+                    self.dispatch(now, Event::Digit { key }, directory, out);
+                }
+            }
+            Event::Digit { key } => {
+                if state.early_keys.len() < MAX_EARLY_KEYS {
+                    state.early_keys.push(key);
+                }
+                self.phase = Phase::Settling(state);
+            }
+            _ => self.phase = Phase::Settling(state),
         }
     }
 
@@ -1289,11 +1474,26 @@ impl CallExecutor {
         let greeting = matches!(state.stage, VoicemailStage::Greeting);
         let beep = matches!(state.stage, VoicemailStage::Beep);
         let recording = matches!(state.stage, VoicemailStage::Recording { .. });
+        let beep_pending = match &state.stage {
+            VoicemailStage::BeepPending { timer } => Some(*timer),
+            VoicemailStage::Greeting | VoicemailStage::Beep | VoicemailStage::Recording { .. } => {
+                None
+            }
+        };
         match event {
+            // The greeting has stopped playing, and the beep waits out a gap rather than landing on
+            // its tail. See VOICEMAIL_BEEP_GAP_MS for why the cue needs the room.
             Event::PlaybackFinished if greeting => {
+                let timer = self.start_timer(VOICEMAIL_BEEP_GAP_MS, out);
+                state.stage = VoicemailStage::BeepPending { timer };
+            }
+            Event::TimerFired { timer } if beep_pending == Some(timer) => {
                 out.push(Command::PlayTone { tone: Tone::Beep });
                 state.stage = VoicemailStage::Beep;
             }
+            // Recording starts when the beep has finished playing, never before it: started any
+            // earlier and the beep itself is the first thing in the caller's message. This is also
+            // where the mailbox's length limit begins, so neither pause takes time off the message.
             Event::PlaybackFinished if beep => {
                 out.push(Command::Record {
                     mailbox: state.mailbox.clone(),
@@ -1378,6 +1578,9 @@ impl CallExecutor {
 
     fn caller_hung_up(&mut self, now: Timestamp, out: &mut Vec<Command>) {
         let phase = std::mem::replace(&mut self.phase, Phase::Finished);
+        if let Some(timer) = Self::pending_timer(&phase) {
+            out.push(Command::CancelTimer { timer });
+        }
         let outcome = match phase {
             Phase::Connected => {
                 self.close(now);
@@ -1405,17 +1608,13 @@ impl CallExecutor {
                     duration_ms,
                 }
             }
-            Phase::Voicemail(VoicemailState { node, .. })
+            Phase::Settling(SettlingState { node, .. })
+            | Phase::Voicemail(VoicemailState { node, .. })
             | Phase::Announcement { node }
             | Phase::DiallingOut { node, .. } => Outcome::CallerHungUp { node: Some(node) },
-            Phase::Menu(state) => {
-                if let Some(timer) = state.timer {
-                    out.push(Command::CancelTimer { timer });
-                }
-                Outcome::CallerHungUp {
-                    node: Some(state.node),
-                }
-            }
+            Phase::Menu(state) => Outcome::CallerHungUp {
+                node: Some(state.node),
+            },
             Phase::Ringing(state) => {
                 out.push(Command::CancelRing);
                 Outcome::CallerHungUp {
@@ -1437,6 +1636,9 @@ impl CallExecutor {
     fn command_failed(&mut self, reason: String, now: Timestamp, out: &mut Vec<Command>) {
         let message = format!("this step could not be carried out: {reason}");
         let phase = std::mem::replace(&mut self.phase, Phase::Finished);
+        if let Some(timer) = Self::pending_timer(&phase) {
+            out.push(Command::CancelTimer { timer });
+        }
         let node = match phase {
             Phase::Connected => {
                 self.record(now, None, Step::Note { text: message });
@@ -1446,15 +1648,11 @@ impl CallExecutor {
                 self.close(now);
                 return;
             }
-            Phase::Announcement { node }
+            Phase::Settling(SettlingState { node, .. })
+            | Phase::Announcement { node }
             | Phase::Voicemail(VoicemailState { node, .. })
             | Phase::DiallingOut { node, .. } => node,
-            Phase::Menu(state) => {
-                if let Some(timer) = state.timer {
-                    out.push(Command::CancelTimer { timer });
-                }
-                state.node
-            }
+            Phase::Menu(state) => state.node,
             Phase::Ringing(state) => {
                 out.push(Command::CancelRing);
                 state.node
@@ -1516,6 +1714,26 @@ impl CallExecutor {
         if !self.answered {
             out.push(Command::Answer);
             self.answered = true;
+        }
+    }
+
+    /// The timer a waiting block has running, which an ending has to call off. One definition, so a
+    /// new kind of wait cannot end a call leaving its timer armed.
+    fn pending_timer(phase: &Phase) -> Option<TimerId> {
+        match phase {
+            Phase::Settling(state) => Some(state.timer),
+            Phase::Menu(state) => state.timer,
+            Phase::Voicemail(VoicemailState {
+                stage: VoicemailStage::BeepPending { timer },
+                ..
+            }) => Some(*timer),
+            Phase::Announcement { .. }
+            | Phase::Ringing(_)
+            | Phase::Queued { .. }
+            | Phase::Connected
+            | Phase::DiallingOut { .. }
+            | Phase::Voicemail(_)
+            | Phase::Finished => None,
         }
     }
 

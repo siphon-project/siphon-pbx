@@ -15,7 +15,8 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
-    CallExecutor, CallInfo, Command, Event, HangupCause, Outcome, Step,
+    CallExecutor, CallInfo, Command, Event, HangupCause, MEDIA_SETTLE_MS, Outcome, Step, TimerId,
+    VOICEMAIL_BEEP_GAP_MS,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
@@ -44,6 +45,11 @@ const MENU_MS: u64 = 6_400;
 const CLOSED_MS: u64 = 3_000;
 const INVALID_MS: u64 = 1_500;
 const GREETING_MS: u64 = 4_000;
+
+/// When a mailbox with a greeting starts recording, counted from the moment the block is entered: the
+/// settling pause before the first audio, the greeting, the gap the beep waits out, and the beep.
+const GREETED_MAILBOX_RECORDS_AT_MS: u64 =
+    MEDIA_SETTLE_MS + GREETING_MS + VOICEMAIL_BEEP_GAP_MS + BEEP_MS;
 
 /// Wednesday 16 Sep 2026, 17:28 in Amsterdam: inside office hours.
 const WEDNESDAY_1728: &str = "2026-09-16T15:28:00Z";
@@ -732,18 +738,74 @@ fn announcement_answers_plays_and_continues_after_the_prompt() {
     let scenario = scenario(WEDNESDAY_1805);
     let simulation = run(flow, &scenario);
     assert_eq!(ended_at_node(&simulation), "end:closed:next");
-    assert_eq!(elapsed_ms(&simulation, &scenario), i128::from(CLOSED_MS));
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS + CLOSED_MS),
+        "the settling pause stands between the answer and the prompt"
+    );
     let commands: Vec<&Command> = simulation
         .commands
         .iter()
         .map(|timed| &timed.command)
         .collect();
     assert_eq!(commands[0], &Command::Answer);
+    assert!(
+        matches!(commands[1], Command::StartTimer { after_ms, .. } if *after_ms == MEDIA_SETTLE_MS),
+        "{commands:?}"
+    );
     assert_eq!(
-        commands[1],
+        commands[2],
         &Command::Play {
             prompt: PromptId::from("closed")
         }
+    );
+    assert_eq!(
+        simulation.commands[2]
+            .at
+            .duration_since(scenario.start)
+            .as_millis(),
+        i128::from(MEDIA_SETTLE_MS),
+        "nothing is played into the moment after the answer"
+    );
+}
+
+#[test]
+fn a_second_prompt_in_the_same_call_does_not_wait_out_the_settling_pause_again() {
+    // Two announcements back to back: the media path is already carrying audio by the second, so the
+    // pause is owed once and the second prompt follows the first with nothing in between.
+    let flow = Build::new()
+        .node("first", announcement_block("closed"))
+        .node("second", announcement_block("invalid"))
+        .wire("in", port::NEXT, "first")
+        .wire("first", port::NEXT, "second")
+        .finish();
+    let scenario = scenario(WEDNESDAY_1805);
+    let simulation = run(flow, &scenario);
+    let settling = simulation
+        .commands
+        .iter()
+        .filter(|timed| {
+            matches!(timed.command, Command::StartTimer { after_ms, .. } if after_ms == MEDIA_SETTLE_MS)
+        })
+        .count();
+    assert_eq!(settling, 1, "{:#?}", simulation.commands);
+    let plays: Vec<i128> = simulation
+        .commands
+        .iter()
+        .filter(|timed| matches!(timed.command, Command::Play { .. }))
+        .map(|timed| timed.at.duration_since(scenario.start).as_millis())
+        .collect();
+    assert_eq!(
+        plays,
+        vec![
+            i128::from(MEDIA_SETTLE_MS),
+            i128::from(MEDIA_SETTLE_MS + CLOSED_MS)
+        ],
+        "the second prompt starts the instant the first ends"
+    );
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS + CLOSED_MS + INVALID_MS)
     );
 }
 
@@ -790,6 +852,20 @@ fn a_key_during_the_prompt_stops_it_and_counts() {
 }
 
 #[test]
+fn a_key_pressed_during_the_settling_pause_is_not_lost() {
+    // Before the prompt has begun there is nothing to barge in on, but a caller who knows the menu
+    // should not have their choice eaten by a pause this PBX added for the benefit of the audio.
+    let scenario = with_keys(scenario(WEDNESDAY_1728), &[(500, '1')]);
+    let simulation = run(menu_flow(3, false), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:menu:sales");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS),
+        "the key is acted on as soon as the pause is over"
+    );
+}
+
+#[test]
 fn a_two_key_option_waits_for_its_second_key() {
     let scenario = with_keys(scenario(WEDNESDAY_1728), &[(7_000, '3'), (8_000, '1')]);
     let simulation = run(menu_flow(3, false), &scenario);
@@ -803,8 +879,8 @@ fn menu_repeats_then_takes_no_input() {
     assert_eq!(ended_at_node(&simulation), "end:menu:no_input");
     assert_eq!(
         elapsed_ms(&simulation, &scenario),
-        2 * i128::from(MENU_MS + 5_000),
-        "two full prompts, each followed by the response timeout"
+        i128::from(MEDIA_SETTLE_MS) + 2 * i128::from(MENU_MS + 5_000),
+        "the settling pause once, then two full prompts each followed by the response timeout"
     );
     let plays = simulation
         .commands
@@ -1118,7 +1194,7 @@ fn voicemail_flow(mailbox: &str) -> Arc<Flow> {
 
 #[test]
 fn voicemail_plays_the_greeting_and_beep_then_records_until_hash() {
-    let press_hash_at = GREETING_MS + BEEP_MS + 12_000;
+    let press_hash_at = GREETED_MAILBOX_RECORDS_AT_MS + 12_000;
     let scenario = with_keys(scenario(WEDNESDAY_1805), &[(press_hash_at, '#')]);
     let simulation = run(voicemail_flow("general"), &scenario);
     assert_eq!(
@@ -1133,10 +1209,57 @@ fn voicemail_plays_the_greeting_and_beep_then_records_until_hash() {
         .iter()
         .map(|timed| &timed.command)
         .collect();
+    // The order is the whole of it: answer, settle, greeting, the gap, the beep, and only then the
+    // recording. A recording opened before the beep finishes has the beep as its first sound.
     assert!(matches!(commands[0], Command::Answer));
-    assert!(matches!(commands[1], Command::Play { .. }));
-    assert!(matches!(commands[2], Command::PlayTone { .. }));
-    assert!(matches!(commands[3], Command::Record { max_secs: 120, .. }));
+    assert!(
+        matches!(commands[1], Command::StartTimer { after_ms, .. } if *after_ms == MEDIA_SETTLE_MS),
+        "{commands:?}"
+    );
+    assert!(matches!(commands[2], Command::Play { .. }));
+    assert!(
+        matches!(commands[3], Command::StartTimer { after_ms, .. } if *after_ms == VOICEMAIL_BEEP_GAP_MS),
+        "{commands:?}"
+    );
+    assert!(matches!(commands[4], Command::PlayTone { .. }));
+    assert!(matches!(commands[5], Command::Record { max_secs: 120, .. }));
+    let at = |index: usize| {
+        simulation.commands[index]
+            .at
+            .duration_since(scenario.start)
+            .as_millis()
+    };
+    assert_eq!(
+        at(2),
+        i128::from(MEDIA_SETTLE_MS),
+        "greeting after the pause"
+    );
+    assert_eq!(
+        at(4) - at(3),
+        i128::from(VOICEMAIL_BEEP_GAP_MS),
+        "the beep waits out its own, longer gap"
+    );
+    assert_eq!(
+        at(5) - at(4),
+        i128::from(BEEP_MS),
+        "the recording starts when the beep has finished playing, not before"
+    );
+}
+
+#[test]
+fn a_mailbox_greeting_is_followed_by_a_longer_gap_than_the_settling_pause() {
+    // Two waits, in this order, each its own length. That the beep's is the longer of the two is
+    // checked where the constants are declared, at compile time.
+    let simulation = run(voicemail_flow("general"), &scenario(WEDNESDAY_1805));
+    let waits: Vec<u64> = simulation
+        .commands
+        .iter()
+        .filter_map(|timed| match timed.command {
+            Command::StartTimer { after_ms, .. } => Some(after_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(waits, vec![MEDIA_SETTLE_MS, VOICEMAIL_BEEP_GAP_MS]);
 }
 
 #[test]
@@ -1154,7 +1277,7 @@ fn voicemail_stops_at_the_mailboxes_limit() {
 #[test]
 fn a_caller_hanging_up_mid_message_still_leaves_it() {
     let mut scenario = scenario(WEDNESDAY_1805);
-    scenario.caller_hangs_up_at_ms = Some(GREETING_MS + BEEP_MS + 8_000);
+    scenario.caller_hangs_up_at_ms = Some(GREETED_MAILBOX_RECORDS_AT_MS + 8_000);
     let simulation = run(voicemail_flow("general"), &scenario);
     assert_eq!(
         simulation.outcome,
@@ -1170,7 +1293,7 @@ fn a_caller_who_hangs_up_on_the_beep_leaves_no_message_and_that_is_not_an_error(
     let mut scenario = scenario(WEDNESDAY_1805);
     scenario.caller_leaves_no_message = true;
     // A second past the beep: a caller who heard it and changed their mind.
-    scenario.caller_hangs_up_at_ms = Some(GREETING_MS + BEEP_MS + 1_000);
+    scenario.caller_hangs_up_at_ms = Some(GREETED_MAILBOX_RECORDS_AT_MS + 1_000);
     let simulation = run(voicemail_flow("general"), &scenario);
     assert_eq!(
         simulation.outcome,
@@ -1208,7 +1331,7 @@ fn three_seconds_is_the_line_between_no_message_and_a_recording_that_lost_one() 
     for (open_ms, expect_error) in [(2_999_u64, false), (3_000, true)] {
         let mut scenario = scenario(WEDNESDAY_1805);
         scenario.caller_leaves_no_message = true;
-        scenario.caller_hangs_up_at_ms = Some(GREETING_MS + BEEP_MS + open_ms);
+        scenario.caller_hangs_up_at_ms = Some(GREETED_MAILBOX_RECORDS_AT_MS + open_ms);
         let simulation = run(voicemail_flow("general"), &scenario);
         assert_eq!(
             matches!(simulation.outcome, Outcome::FlowError { .. }),
@@ -1221,11 +1344,31 @@ fn three_seconds_is_the_line_between_no_message_and_a_recording_that_lost_one() 
 
 #[test]
 fn a_mailbox_without_a_greeting_goes_straight_to_the_beep() {
-    let simulation = run(voicemail_flow("bare"), &scenario(WEDNESDAY_1805));
+    // The settling pause still stands in front of the beep, which is short enough to be lost whole in
+    // a media path that is not up yet. The greeting's gap has nothing to protect here, so it is not
+    // paid on top: the two pauses back to back would be silence long enough to read as a dead call.
+    let scenario = scenario(WEDNESDAY_1805);
+    let simulation = run(voicemail_flow("bare"), &scenario);
+    let waits: Vec<u64> = simulation
+        .commands
+        .iter()
+        .filter_map(|timed| match timed.command {
+            Command::StartTimer { after_ms, .. } => Some(after_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(waits, vec![MEDIA_SETTLE_MS], "{:#?}", simulation.commands);
     assert!(matches!(
-        simulation.commands[1].command,
+        simulation.commands[2].command,
         Command::PlayTone { .. }
     ));
+    assert_eq!(
+        simulation.commands[2]
+            .at
+            .duration_since(scenario.start)
+            .as_millis(),
+        i128::from(MEDIA_SETTLE_MS)
+    );
 }
 
 // ── voicemail: the ringing extension's own mailbox ───────────────────────────────────────────────────
@@ -1410,7 +1553,9 @@ fn a_prompt_between_the_ring_and_the_mailbox_does_not_lose_whose_mailbox_it_is()
 
 #[test]
 fn a_caller_pressing_hash_ends_a_message_left_in_an_extensions_own_mailbox() {
-    let press_hash_at = BEEP_MS + 9_000;
+    // vm-204 has no greeting, so the settling pause and the beep are all that stand in front of the
+    // recording.
+    let press_hash_at = MEDIA_SETTLE_MS + BEEP_MS + 9_000;
     let scenario = with_keys(scenario(WEDNESDAY_1805), &[(press_hash_at, '#')]);
     let simulation = run(ring_then_own_mailbox_flow(ring_block("204", 20)), &scenario);
     assert_eq!(
@@ -2124,6 +2269,20 @@ fn announcement_block(prompt: &str) -> Block {
     })
 }
 
+/// The settling pause's timer, from the commands a call starts with.
+fn settling_timer(started: &[Command]) -> TimerId {
+    match started {
+        [.., Command::StartTimer { timer, after_ms }] if *after_ms == MEDIA_SETTLE_MS => *timer,
+        other => panic!("expected the settling pause to have been started, got {other:?}"),
+    }
+}
+
+/// Drive a call past the settling pause; the commands returned are its first audio.
+fn past_settling(executor: &mut CallExecutor, started: &[Command]) -> Vec<Command> {
+    let timer = settling_timer(started);
+    feed(executor, Event::TimerFired { timer })
+}
+
 fn failed_at(executor: &CallExecutor, id: &str) -> bool {
     matches!(
         executor.outcome(),
@@ -2137,24 +2296,79 @@ fn failed_at(executor: &CallExecutor, id: &str) -> bool {
 fn a_failed_answer_before_an_announcement_ends_as_a_flow_error_at_that_block() {
     let (mut executor, commands) =
         start_call(single_block_flow("welcome", announcement_block("closed")));
+    // The answer fails while the settling pause is still running, so the pause is called off with it:
+    // a timer left armed on a finished call is what leaves a caller waiting for nothing.
+    let timer = settling_timer(&commands);
+    let commands = fail_command(&mut executor);
+    assert_eq!(
+        commands,
+        vec![
+            Command::CancelTimer { timer },
+            Command::Hangup {
+                cause: HangupCause::FlowError
+            }
+        ]
+    );
+    assert!(executor.is_finished());
+    assert!(failed_at(&executor, "welcome"), "{:?}", executor.outcome());
+}
+
+#[test]
+fn an_announcement_plays_its_prompt_when_the_settling_pause_ends() {
+    let (mut executor, commands) =
+        start_call(single_block_flow("welcome", announcement_block("closed")));
+    let timer = settling_timer(&commands);
     assert_eq!(
         commands,
         vec![
             Command::Answer,
-            Command::Play {
-                prompt: PromptId::from("closed")
+            Command::StartTimer {
+                timer,
+                after_ms: MEDIA_SETTLE_MS
             }
-        ]
+        ],
+        "nothing is played until the pause is over"
     );
-    let commands = fail_command(&mut executor);
     assert_eq!(
-        commands,
-        vec![Command::Hangup {
-            cause: HangupCause::FlowError
+        feed(&mut executor, Event::TimerFired { timer }),
+        vec![Command::Play {
+            prompt: PromptId::from("closed")
         }]
     );
-    assert!(executor.is_finished());
-    assert!(failed_at(&executor, "welcome"), "{:?}", executor.outcome());
+}
+
+#[test]
+fn the_caller_hanging_up_inside_the_settling_pause_calls_it_off() {
+    let (mut executor, commands) =
+        start_call(single_block_flow("welcome", announcement_block("closed")));
+    let timer = settling_timer(&commands);
+    assert_eq!(
+        feed(&mut executor, Event::CallerHungUp),
+        vec![Command::CancelTimer { timer }]
+    );
+    assert_eq!(
+        executor.outcome(),
+        Some(&Outcome::CallerHungUp {
+            node: Some(NodeId::from("welcome"))
+        }),
+        "the call ended at the block whose audio was being waited for"
+    );
+}
+
+#[test]
+fn a_caller_hanging_up_in_the_gap_before_the_beep_calls_that_timer_off_too() {
+    let (mut executor, commands) = start_call(single_block_flow("vm", voicemail_block("general")));
+    let settle = settling_timer(&commands);
+    feed(&mut executor, Event::TimerFired { timer: settle });
+    let commands = feed(&mut executor, Event::PlaybackFinished);
+    let gap = match commands.as_slice() {
+        [Command::StartTimer { timer, after_ms }] if *after_ms == VOICEMAIL_BEEP_GAP_MS => *timer,
+        other => panic!("expected the gap before the beep, got {other:?}"),
+    };
+    assert_eq!(
+        feed(&mut executor, Event::CallerHungUp),
+        vec![Command::CancelTimer { timer: gap }]
+    );
 }
 
 #[test]
@@ -2179,10 +2393,11 @@ fn a_failed_ring_cancels_the_ring_then_hangs_up() {
 
 #[test]
 fn a_failed_command_in_a_waiting_menu_cancels_the_menu_timer() {
-    let (mut executor, _) = start_call(single_block_flow(
+    let (mut executor, started) = start_call(single_block_flow(
         "menu",
         menu_block(&[("sales", "1")], 3, false),
     ));
+    past_settling(&mut executor, &started);
     let commands = feed(&mut executor, Event::PlaybackFinished);
     let timer = match commands.as_slice() {
         [Command::StartTimer { timer, .. }] => *timer,
@@ -2234,8 +2449,13 @@ fn a_failed_command_while_queued_leaves_the_queue() {
 
 #[test]
 fn a_failed_command_during_a_voicemail_recording_is_a_flow_error_not_a_message() {
-    let (mut executor, _) = start_call(single_block_flow("vm", voicemail_block("general")));
-    feed(&mut executor, Event::PlaybackFinished);
+    let (mut executor, started) = start_call(single_block_flow("vm", voicemail_block("general")));
+    past_settling(&mut executor, &started);
+    let gap = match feed(&mut executor, Event::PlaybackFinished).as_slice() {
+        [Command::StartTimer { timer, .. }] => *timer,
+        other => panic!("expected the gap before the beep, got {other:?}"),
+    };
+    feed(&mut executor, Event::TimerFired { timer: gap });
     let commands = feed(&mut executor, Event::PlaybackFinished);
     assert!(
         matches!(commands.as_slice(), [Command::Record { .. }]),

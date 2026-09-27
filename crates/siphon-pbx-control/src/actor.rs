@@ -2123,7 +2123,7 @@ mod tests {
         )
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn voicemail_answers_beeps_records_saves_and_hangs_up() {
         let flow = flow(
             vec![node(
@@ -2154,7 +2154,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_ring_nobody_answers_records_into_the_ringing_extensions_own_mailbox() {
         // What the block names is resolved while the call runs, against the same directory the
         // simulator uses: the flow never mentions 201's mailbox, and the message still lands in it.
@@ -2267,7 +2267,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn voicemail_is_saved_on_hash_or_caller_hangup_but_never_on_failed_storage() {
         for (inputs, save_fails, expected) in [
             (
@@ -2348,7 +2348,7 @@ mod tests {
     /// The ordinary half of the distinction: the caller hung up on the greeting, the engine's file
     /// holds nothing, and that is a completed call with no message — not a flow error, and not a
     /// message of zero length either, which would light a message-waiting lamp for silence.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_caller_who_leaves_nothing_completes_the_call_without_an_error() {
         let finished = run_call(
             Lookup::Live(voicemail_flow()),
@@ -2380,7 +2380,7 @@ mod tests {
     /// to hold a message and the engine wrote no audio into it. The caller believes they left a
     /// message and it is gone, so this stays an error — and it says what the symptom was rather than
     /// blaming the store.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_empty_recording_that_had_time_to_hold_a_message_stays_a_flow_error() {
         let finished = run_call(
             Lookup::Live(voicemail_flow()),
@@ -2413,7 +2413,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_caller_leaving_before_record_start_is_not_reported_as_a_saved_message() {
         let flow = flow(
             vec![node(
@@ -2675,7 +2675,7 @@ mod tests {
         assert_eq!(visited(record), vec!["inbound", "bye"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_announcement_answers_plays_the_prompt_then_hangs_up() {
         let finished = call(Lookup::Live(announcement_flow()), handover(Some(NUMBER))).await;
         // Answered, its one prompt played, then hung up: a BYE, not a reject.
@@ -2701,7 +2701,7 @@ mod tests {
         assert_eq!(visited(record), vec!["inbound", "welcome", "bye"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_menu_answers_plays_its_prompt_and_routes_on_a_keypress() {
         // After the menu prompt finishes, the caller presses 1.
         let plan = Plan {
@@ -2781,7 +2781,7 @@ mod tests {
         assert!(message.contains("no media backend"), "{message}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_prompt_the_engine_refuses_names_the_verb_and_the_refusal_in_the_menus_flow_error() {
         // The live failure this reproduces: an ivr_menu answered, then the play verb was refused, and
         // the only thing recorded was "a control verb failed" at the menu.
@@ -2815,7 +2815,7 @@ mod tests {
         assert!(message.contains("frame encode failed"), "{message}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_caller_who_hangs_up_during_a_prompt_is_recorded_as_having_hung_up() {
         // Answered, then the play finds the call gone; siphon-sip's end for it follows.
         let plan = Plan {

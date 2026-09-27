@@ -2287,7 +2287,9 @@ async fn a_flow_is_built_published_and_simulated_over_the_api() {
     assert_eq!(simulated.body["outcome"]["by"], "203");
     assert_eq!(simulated.body["dialled_number"], "+15550100");
     assert_eq!(simulated.body["start"], "2026-09-16T08:00:00Z");
-    assert_eq!(simulated.body["duration_ms"], 4800);
+    // 1500 ms of settling pause before the menu prompt, the key pressed at 800 ms held until it
+    // starts, then reception's 4 s to pick up.
+    assert_eq!(simulated.body["duration_ms"], 5500);
 
     // Sunday: outside hours, straight to the hang-up.
     let sunday = app

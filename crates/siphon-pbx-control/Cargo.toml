@@ -24,3 +24,9 @@ thiserror.workspace = true
 # io-util is for the tests' stub speech endpoint on loopback, so nothing here reaches a real provider.
 tokio = { workspace = true, features = ["fs", "io-util"] }
 tracing.workspace = true
+
+[dev-dependencies]
+# test-util lets a test run the adapter's own timers on a paused clock, so a flow's settling pauses
+# pass in no time and without depending on the wall clock. Dev-only: the resolver keeps the feature
+# out of a normal build, and it pulls in no further crate.
+tokio = { workspace = true, features = ["test-util"] }

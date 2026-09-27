@@ -5,6 +5,13 @@ the extension the call was ringing. An optional prompt plays before the beep; wi
 caller hears only the beep. The message finishes when the caller presses `#`, hangs up, or reaches the
 mailbox's maximum length (180 seconds by default).
 
+Two short pauses sit in that sequence on purpose. A second and a half after the call is answered,
+before anything is played, gives the media path time to come up so the first word is not clipped and
+the beep is not lost whole. Two seconds between the prompt ending and the beep keeps the beep readable
+as a cue rather than as the tail of the sentence that announced it. Neither costs the caller any of
+their message: recording starts when the beep has finished playing, and the mailbox's maximum length is
+counted from there.
+
 Click a mailbox name to see its newest 200 messages, including caller details and duration. Messages
 can be played, downloaded as WAV, and deleted. The inbox refreshes every ten seconds. Deleting an
 unused mailbox also deletes its messages. A message counts as new until it is played back or downloaded,

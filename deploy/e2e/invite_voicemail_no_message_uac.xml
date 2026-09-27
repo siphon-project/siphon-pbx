@@ -51,9 +51,10 @@ Content-Length: 0
 ]]>
   </send>
 
-  <!-- Long enough that the beep has finished and the recording is certainly open, short enough that it
-       is well inside the window in which an empty recording is a caller and not a fault. -->
-  <pause milliseconds="1200" />
+  <!-- Long enough that the settling pause after the answer and the beep after it have both finished
+       and the recording is certainly open, short enough that it is well inside the window in which an
+       empty recording is a caller and not a fault. -->
+  <pause milliseconds="2500" />
 
   <send retrans="500"><![CDATA[
 BYE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
