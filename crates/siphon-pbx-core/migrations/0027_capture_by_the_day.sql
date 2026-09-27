@@ -29,8 +29,12 @@ DECLARE
     legacy text[];
     partition_name text;
     day date;
-    keep_from timestamptz := date_trunc('day', now()) - interval '7 days';
-    keep_to timestamptz := date_trunc('day', now()) + interval '3 days';
+    -- Both ends are UTC midnights, because the day a partition is named for and the day the retention
+    -- cuts at are worked out in UTC; a bare date_trunc would follow the session's time zone instead.
+    keep_from timestamptz :=
+        (date_trunc('day', now() AT TIME ZONE 'UTC') - interval '7 days') AT TIME ZONE 'UTC';
+    keep_to timestamptz :=
+        (date_trunc('day', now() AT TIME ZONE 'UTC') + interval '3 days') AT TIME ZONE 'UTC';
 BEGIN
     SELECT coalesce(array_agg(child.relname::text), '{}')
       INTO legacy
@@ -45,12 +49,16 @@ BEGIN
 
     -- The days of the window, plus the days ahead the collector needs so a sender whose clock runs
     -- fast has somewhere to write before housekeeping next runs.
-    day := keep_from::date;
-    WHILE day < keep_to::date LOOP
+    -- The bounds say the offset for the same reason: a bare date would mean midnight wherever the
+    -- session is set, and a partition the collector then makes from a UTC day would overlap it.
+    day := (keep_from AT TIME ZONE 'UTC')::date;
+    WHILE day < (keep_to AT TIME ZONE 'UTC')::date LOOP
         EXECUTE format(
             'CREATE TABLE IF NOT EXISTS capture_packets_%s PARTITION OF capture_packets
              FOR VALUES FROM (%L) TO (%L)',
-            to_char(day, 'YYYY_MM_DD'), day, day + 1);
+            to_char(day, 'YYYY_MM_DD'),
+            to_char(day, 'YYYY-MM-DD') || ' 00:00:00+00',
+            to_char(day + 1, 'YYYY-MM-DD') || ' 00:00:00+00');
         day := day + 1;
     END LOOP;
 

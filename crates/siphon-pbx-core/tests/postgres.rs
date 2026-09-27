@@ -3163,7 +3163,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 .batch_execute(&format!(
                     "CREATE TABLE IF NOT EXISTS capture_packets_{}_{:02}
                          PARTITION OF capture_packets
-                         FOR VALUES FROM ('{month}') TO ('{next}')",
+                         FOR VALUES FROM ('{month} 00:00:00+00') TO ('{next} 00:00:00+00')",
                     month.year(),
                     month.month()
                 ))
@@ -3271,7 +3271,7 @@ async fn capture_retention_drops_the_days_past_the_window_and_keeps_the_boundary
             .batch_execute(&format!(
                 "CREATE TABLE IF NOT EXISTS capture_packets_{}_{:02}_{:02}
                      PARTITION OF capture_packets
-                     FOR VALUES FROM ('{start}') TO ('{}')",
+                     FOR VALUES FROM ('{start} 00:00:00+00') TO ('{} 00:00:00+00')",
                 start.year(),
                 start.month(),
                 start.day(),
@@ -3295,10 +3295,73 @@ async fn capture_retention_drops_the_days_past_the_window_and_keeps_the_boundary
         connection
             .batch_execute(
                 "CREATE TABLE capture_packets_2026_06 PARTITION OF capture_packets
-                 FOR VALUES FROM ('2026-06-01') TO ('2026-07-01')",
+                 FOR VALUES FROM ('2026-06-01 00:00:00+00') TO ('2026-07-01 00:00:00+00')",
             )
             .await
             .expect("a month from before the grain changed");
+    }
+
+    // A day begins at UTC midnight, not at midnight wherever the session is set: the very first instant
+    // of the 20th lands in the 20th's own partition, whatever the connection's time zone.
+    // A day begins at UTC midnight, said outright in every bound, not left to whatever time zone the
+    // session happens to be set to. Proven from a session well away from UTC: a partition made there
+    // the way the collector makes them lines up with the ones already here, while the same bound
+    // written as a bare date runs into the day beside it and is refused. That is what would be lost if
+    // the offset were dropped: partitions made under two different sessions either collide, as here, or
+    // leave a gap between them that a packet has nowhere to go in.
+    {
+        let connection = database.get().await.expect("connection");
+        connection
+            // Ahead of UTC, so a bare date means an instant inside the previous day rather than one
+            // after it: the collision is the half of the hazard a create can report.
+            .batch_execute("SET TIME ZONE 'Asia/Tokyo'")
+            .await
+            .expect("a session away from UTC");
+        let bare = connection
+            .batch_execute(
+                "CREATE TABLE capture_packets_2026_09_30 PARTITION OF capture_packets
+                 FOR VALUES FROM ('2026-09-30') TO ('2026-10-01')",
+            )
+            .await;
+        assert!(
+            bare.is_err(),
+            "a bare date means midnight in the session's zone, which runs into the day beside it"
+        );
+        connection
+            .batch_execute(
+                "CREATE TABLE capture_packets_2026_09_30 PARTITION OF capture_packets
+                 FOR VALUES FROM ('2026-09-30 00:00:00+00') TO ('2026-10-01 00:00:00+00')",
+            )
+            .await
+            .expect("the offset said outright lines the day up");
+        connection
+            .execute(
+                "INSERT INTO capture_packets (captured_at, call_id, protocol, transport,
+                     source_address, source_port, destination_address, destination_port, payload)
+                 VALUES ('2026-09-30T00:00:00Z', 'at-midnight@192.0.2.10', 1, 17,
+                     '192.0.2.10', 5060, '192.0.2.20', 5060, ''::bytea)",
+                &[],
+            )
+            .await
+            .expect("the first instant of the 30th");
+        let holds: String = connection
+            .query_one(
+                "SELECT tableoid::regclass::text FROM capture_packets
+                 WHERE call_id = 'at-midnight@192.0.2.10'",
+                &[],
+            )
+            .await
+            .expect("the packet")
+            .get(0);
+        assert_eq!(
+            holds, "capture_packets_2026_09_30",
+            "UTC midnight is the first instant of that UTC day, whatever the session is set to"
+        );
+        // The connection goes back to the pool, so it must not take that time zone with it.
+        connection
+            .batch_execute("RESET TIME ZONE")
+            .await
+            .expect("reset");
     }
 
     // Seven days back from the 27th cuts at the 20th. The 20th's own partition runs to the 21st, so it
@@ -3325,6 +3388,7 @@ async fn capture_retention_drops_the_days_past_the_window_and_keeps_the_boundary
     assert_eq!(
         left,
         vec![
+            "at-midnight@192.0.2.10".to_owned(),
             "on-2026-09-21@192.0.2.10".to_owned(),
             "on-2026-09-20@192.0.2.10".to_owned()
         ],

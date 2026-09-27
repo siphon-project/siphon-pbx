@@ -378,13 +378,22 @@ pub async fn ensure_partitions(database: &Database, now: Timestamp) -> Result<Ve
         connection
             .batch_execute(&format!(
                 "CREATE TABLE IF NOT EXISTS {name} PARTITION OF capture_packets
-                 FOR VALUES FROM ('{start}') TO ('{end}')"
+                 FOR VALUES FROM ('{start}{DAY_BEGINS}') TO ('{end}{DAY_BEGINS}')"
             ))
             .await?;
         created.push(name);
     }
     Ok(created)
 }
+
+/// What a day begins at, spelled out in every partition bound this makes.
+///
+/// `captured_at` is a `timestamptz`, so a bare date in a bound would mean midnight in whatever time
+/// zone the session happens to be set to, while the day a partition is named for, and the day the
+/// retention cuts at, are both worked out in UTC. Saying the offset keeps the two from drifting apart
+/// by the session's offset, and keeps two partitions made under different session settings from
+/// overlapping, which is a create that fails and a day of traffic with nowhere to go.
+const DAY_BEGINS: &str = " 00:00:00+00";
 
 /// This module's own number in the sweep's advisory-lock key, unrelated to the migration lock's.
 pub const SWEEP_LOCK: i64 = 0x5349_5048_434f_5054;
