@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use siphon_pbx_api::Metrics;
 use siphon_pbx_core::capture::attribution::{self, Directory};
-use siphon_pbx_core::capture::{self, Packet, hep};
+use siphon_pbx_core::capture::{self, NotFiled, Packet, hep};
 use siphon_pbx_core::db::Database;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -92,13 +92,17 @@ async fn receive(
             }
         };
         match packet {
-            Some(packet) => {
+            Ok(packet) => {
                 metrics.captured(true);
                 if sender.try_send(packet).is_err() {
                     metrics.capture_dropped();
                 }
             }
-            None => metrics.captured(false),
+            // A keepalive is understood and deliberately not stored, so it never reaches the queue
+            // either; counting it apart from a packet that could not be filed is what makes the
+            // saving visible.
+            Err(NotFiled::Keepalive) => metrics.capture_filtered(),
+            Err(NotFiled::NoCall) => metrics.captured(false),
         }
     }
 }

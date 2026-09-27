@@ -65,7 +65,9 @@ services:
       SIPHON_PBX_METRICS_LISTEN: 0.0.0.0:9109
       # Continuous capture: siphon-sip and siphon-rtp send every SIP message and RTCP report here.
       SIPHON_PBX_HEP_LISTEN: 0.0.0.0:9060
-      SIPHON_PBX_CAPTURE_RETENTION_DAYS: ${SIPHON_PBX_CAPTURE_RETENTION_DAYS:-30}
+      # How long captured traffic is kept, in days (366 at most). A day of traffic is one partition and
+      # a partition past the window is dropped whole, so the window is rounded up to whole days.
+      SIPHON_PBX_CAPTURE_RETENTION_DAYS: ${SIPHON_PBX_CAPTURE_RETENTION_DAYS:-7}
       # The address people open in a browser. Set it to the machine's address or its name; an
       # https:// address also marks the session cookie secure.
       SIPHON_PBX_PUBLIC_URL: ${SIPHON_PBX_PUBLIC_URL:-http://localhost:8080}

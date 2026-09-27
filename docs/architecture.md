@@ -163,16 +163,33 @@ database until the old one has finished the calls it holds.
 siphon-sip and siphon-rtp export HEP, so siphon-pbx collects it: every SIP message and RTCP report,
 continuously, filed under its call. Nothing has to be turned on before a call goes wrong.
 
-- Packets live in a table partitioned by month, so retention costs a dropped partition rather than a
+- Packets live in a table partitioned **by day**, so retention costs a dropped partition rather than a
   delete of millions of rows. Office volume fits Postgres comfortably; a carrier-scale deployment
   would put the same rows in a column store, which is a change to one module.
+  - **A day is the grain the setting needs.** `SIPHON_PBX_CAPTURE_RETENTION_DAYS` (7 by default) is
+    counted in days, and a partition goes only once every hour it covers is past the window, so the
+    window is rounded up, never down: seven days keeps seven to eight. A month per partition could not
+    serve it at all — the month holding today is droppable only when the whole month is a week past,
+    which kept up to five weeks for a setting that said one. Deleting the rows instead was the
+    alternative and was rejected: it leaves a live partition full of dead tuples for autovacuum, where
+    dropping a table leaves no bloat.
+  - The sweep runs with the partition creation, at start and every six hours, under an advisory lock
+    keyed to the database, so sweeps cannot queue up behind each other and two instances starting
+    together cannot drop the same partition twice.
+- **OPTIONS keepalives are never stored**, dropped at ingest before they reach the queue or the table,
+  requests and responses alike — a response says which transaction it belongs to only in `CSeq`, and
+  half the traffic was `200 OK` and `401 Unauthorized` answers. A keepalive that succeeded says a peer
+  answered, which is liveness rather than a packet worth keeping, and liveness is already reported by
+  the registration state each trunk pushes. There is no carve-out for a failed one: a `401` challenge
+  to a keepalive is routine, so keeping the failures would be a second firehose. REGISTER is untouched,
+  since a registration that will not complete is diagnosed from it.
 - A call's traffic belongs to the organisation whose flow took it: the call claims its Call-ID as it
   enters the flow, and the first claim wins. An organisation reads only its own calls, from a minute
   before each claim (the INVITE is captured before the call reaches its flow); the operator reads
   everything, traffic no flow took included.
 - **Everything that is not a call is attributed from the message itself,** because nothing else reaches
-  a flow: a phone's REGISTER, an OPTIONS keepalive and a message-summary SUBSCRIBE are answered by
-  siphon-sip's registrar and script. An organisation is named by where a message was sent — the request
+  a flow: a phone's REGISTER and a message-summary SUBSCRIBE are answered by siphon-sip's registrar and
+  script. An organisation is named by where a message was sent — the request
   URI and `To`, which are what the PBX routes on — and a trunk by an address its SIP already goes to, a
   declared source network, or its configured host. `From` can name a trunk, since a response names the
   carrier nowhere else, but never an extension: a message merely claiming to be a phone is not that
@@ -184,10 +201,11 @@ continuously, filed under its call. Nothing has to be turned on before a call go
   - **What an exchange is, is derived when it is read**, from the first request method captured in it:
     call, registration, keepalive, subscription, other, or media alone. Nothing about the kind is
     stored, so traffic captured before any of this reads correctly too. A list of calls asks for calls,
-    which is what keeps tens of thousands of keepalives a day off it.
+    which is what keeps tens of thousands of registrations and subscriptions a day off it. `keepalive`
+    still reads back what was captured before keepalives stopped being stored, and nothing after.
   - **An extension and a trunk each trace their own recent SIP**, on their page, out of the same
-    attribution. Which registration was turned down, whether the carrier's keepalives are arriving, and
-    the pcap of either, without going through a list of everything.
+    attribution. Which registration was turned down, what the carrier answered a call with, and the
+    pcap of either, without going through a list of everything.
 - A call's page shows its ladder, what the far end heard from its RTCP (loss, jitter, round trip, a
   score from the G.107 impairment factors) and a pcap of the whole call, with the frames rebuilt
   around each payload. siphon-rtp scores the leg it carries itself; the reports are the other end's

@@ -180,8 +180,10 @@ organisation's Calls page shows the calls its own flows took; the operator's sho
 no flow took included, with the organisation that took each. Both show a call's SIP ladder, what the
 RTCP says about how it sounded (loss, jitter, round trip and an E-model score), and offer the whole
 call as a pcap. Packets are kept for
-`SIPHON_PBX_CAPTURE_RETENTION_DAYS` days (30 by default) in a table partitioned by month, so
-retention costs a `DROP TABLE` rather than a delete.
+`SIPHON_PBX_CAPTURE_RETENTION_DAYS` days (7 by default, 366 at most) in a table partitioned by day, so
+retention costs a `DROP TABLE` rather than a delete. OPTIONS keepalives are not stored at all: a trunk
+or phone pinging the other end says only that it answered, which the trunk's registration state on the
+Trunks page already reports, and on a small deployment it was 38% of every SIP packet stored.
 
 The telephony stack points siphon-sip and siphon-rtp at it already. Anywhere else, both take the
 collector as an IP address and a port, not a name:

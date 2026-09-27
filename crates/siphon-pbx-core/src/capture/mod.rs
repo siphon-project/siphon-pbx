@@ -4,10 +4,15 @@
 //! belongs to. Nothing has to be switched on per call: a call that went wrong an hour ago can be
 //! read back, and exported as a pcap, because it was already captured.
 //!
-//! Storage is one partitioned table, a month per partition, so retention is a `DROP TABLE` rather
-//! than a delete of millions of rows. At the volume an office makes (tens of kilobytes a call) that
-//! is comfortable in Postgres; a carrier-scale deployment would put the same rows in a column store,
-//! which is a change to this module alone.
+//! Storage is one partitioned table, **a day per partition**, so retention is a `DROP TABLE` rather
+//! than a delete of millions of rows. A day is the grain a retention counted in days needs: a month
+//! per partition cannot serve a window of a week, because the month holding today cannot be dropped
+//! until the whole month is past the window, which keeps up to five weeks of traffic for a setting
+//! that says one. At the volume an office makes (tens of kilobytes a call) that is comfortable in
+//! Postgres; a carrier-scale deployment would put the same rows in a column store, which is a change
+//! to this module alone.
+//!
+//! Keepalives are not stored at all: see [`Packet::from_hep`].
 
 pub mod attribution;
 pub mod hep;
@@ -30,7 +35,12 @@ use crate::{TenantId, TrunkId};
 use attribution::{Attribution, Directory, ExchangeKind};
 
 /// How long captured packets are kept unless configured otherwise.
-pub const DEFAULT_RETENTION_DAYS: u16 = 30;
+pub const DEFAULT_RETENTION_DAYS: u16 = 7;
+/// The longest retention this may be configured for. A partition a day, so a year is 366 tables and
+/// every read plans over all of them; past that the rows belong somewhere other than Postgres.
+pub const MAX_RETENTION_DAYS: u16 = 366;
+/// The method whose traffic is never stored: see [`Packet::from_hep`].
+const KEEPALIVE_METHOD: &str = "OPTIONS";
 /// The media clock captured RTCP is read against. Narrowband telephony, which is what a PBX carries.
 const CLOCK_RATE: u32 = 8000;
 /// The most packets one exchange's page or pcap reads.
@@ -117,18 +127,63 @@ pub struct Packet {
     pub attribution: Option<Attribution>,
 }
 
+/// Why a captured packet was not filed. Both reasons are ordinary traffic rather than a fault, so a
+/// collector counts them and reads on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFiled {
+    /// It names no call, so nothing could ever be asked about it.
+    NoCall,
+    /// It is part of an OPTIONS transaction: see [`Packet::from_hep`].
+    Keepalive,
+}
+
 impl Packet {
-    /// File a captured packet under its call. `None` when it names no call: a packet nothing can be
-    /// asked about later is not worth keeping.
-    pub fn from_hep(captured: hep::Captured) -> Option<Self> {
+    /// File a captured packet under its call, or say why it was not kept.
+    ///
+    /// Two kinds are dropped here, at ingest, so neither reaches the queue or the table.
+    ///
+    /// **A packet that names no call** ([`NotFiled::NoCall`]) can never be read back, because every read
+    /// is by Call-ID.
+    ///
+    /// **An OPTIONS transaction** ([`NotFiled::Keepalive`]) is a trunk or a phone asking whether the
+    /// other end is alive, twice every refresh interval, for as long as the deployment runs. A
+    /// successful one records that a peer answered, which is a liveness fact and not a packet worth
+    /// keeping: liveness is already reported by the registration state each trunk pushes, which is what
+    /// the Trunks page shows, and by the registrant's own logging. Measured on a two-trunk, two-phone
+    /// deployment, OPTIONS transactions were **38%** of every SIP packet stored.
+    ///
+    /// **Both directions of the transaction go, requests and responses alike**, which is what
+    /// [`hep::sip_transaction_method`] is for: half of that 38% was `200 OK` and `401 Unauthorized`
+    /// answers, which name no method on their first line.
+    ///
+    /// **There is no exception for a failed one.** It was considered: a peer refusing a keepalive is the
+    /// one thing a keepalive can say that nothing else reports. It was rejected on the numbers. On the
+    /// same deployment 17,295 of the OPTIONS responses captured in eleven days were `401` — a peer
+    /// challenging a keepalive, and an unauthenticated probe from the internet being challenged, are
+    /// both routine — so "keep the failures" is a second firehose, not a narrow carve-out. A response
+    /// kept without its request would also read as [`ExchangeKind::Media`] in the list, since an
+    /// exchange's kind comes from the first *request* captured in it. An **unanswered** OPTIONS is not
+    /// covered either, and deliberately: nothing here sees transactions, only packets, so noticing that
+    /// a request went unanswered would mean keeping per-transaction state for the one method whose
+    /// traffic is not wanted.
+    ///
+    /// REGISTER is untouched. It is how a registration that will not complete is diagnosed, and it is
+    /// attributed to the extension or the trunk that sent it, which is what makes a per-peer trace worth
+    /// reading.
+    pub fn from_hep(captured: hep::Captured) -> std::result::Result<Self, NotFiled> {
+        let sip = captured.protocol == hep::PROTOCOL_SIP;
+        if sip
+            && hep::sip_transaction_method(&captured.payload).as_deref() == Some(KEEPALIVE_METHOD)
+        {
+            return Err(NotFiled::Keepalive);
+        }
         let call_id = captured
             .correlation_id
             .clone()
-            .or_else(|| hep::sip_call_id(&captured.payload))?;
-        let summary = (captured.protocol == hep::PROTOCOL_SIP)
-            .then(|| hep::sip_summary(&captured.payload))
-            .flatten();
-        Some(Self {
+            .or_else(|| hep::sip_call_id(&captured.payload))
+            .ok_or(NotFiled::NoCall)?;
+        let summary = sip.then(|| hep::sip_summary(&captured.payload)).flatten();
+        Ok(Self {
             captured_at: instant(captured.seconds, captured.microseconds),
             call_id,
             protocol: i16::from(captured.protocol),
@@ -278,35 +333,47 @@ pub async fn store(database: &Database, packets: &[Packet]) -> Result<u64> {
     Ok(written)
 }
 
-fn month_start(date: Date) -> Result<Date> {
-    Date::new(date.year(), date.month(), 1).map_err(|error| Error::Corrupt {
-        what: "capture partition date",
-        reason: error.to_string(),
-    })
+/// The day a retention window cuts at: anything captured before it is past the window. A whole day,
+/// because partitions are whole days, so a packet is never dropped before its window is out.
+fn cutoff_day(retention_days: u16, now: Timestamp) -> Date {
+    now.checked_sub(SignedDuration::from_hours(i64::from(retention_days) * 24))
+        .unwrap_or(now)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date()
 }
 
-fn partition_name(start: Date) -> String {
-    format!("capture_packets_{:04}_{:02}", start.year(), start.month())
+fn partition_name(day: Date) -> String {
+    format!(
+        "capture_packets_{:04}_{:02}_{:02}",
+        day.year(),
+        day.month(),
+        day.day()
+    )
 }
 
-/// Make sure this month and next month have a partition. Cheap enough to run at start and daily.
+/// How many days either side of today [`ensure_partitions`] covers. A day ahead of the one after next
+/// so a packet whose sender's clock runs fast still has somewhere to go, and yesterday so one whose
+/// clock runs slow does too; the senders share this host's clock in the shipped stack, so the window is
+/// about clock skew rather than about time zones.
+const PARTITION_DAYS_BEHIND: i32 = 1;
+const PARTITION_DAYS_AHEAD: i32 = 2;
+
+/// Make sure the days around today have a partition. Cheap enough to run at start and every few hours.
 pub async fn ensure_partitions(database: &Database, now: Timestamp) -> Result<Vec<String>> {
     let connection = database.get().await?;
-    let this_month = month_start(now.to_zoned(jiff::tz::TimeZone::UTC).date())?;
+    let today = now.to_zoned(jiff::tz::TimeZone::UTC).date();
+    let day_of = |offset: i32| {
+        today
+            .checked_add(offset.days())
+            .map_err(|error| Error::Corrupt {
+                what: "capture partition date",
+                reason: error.to_string(),
+            })
+    };
     let mut created = Vec::new();
-    for offset in 0..2 {
-        let start = this_month
-            .checked_add(offset.month())
-            .map_err(|error| Error::Corrupt {
-                what: "capture partition date",
-                reason: error.to_string(),
-            })?;
-        let end = start
-            .checked_add(1.month())
-            .map_err(|error| Error::Corrupt {
-                what: "capture partition date",
-                reason: error.to_string(),
-            })?;
+    for offset in -PARTITION_DAYS_BEHIND..=PARTITION_DAYS_AHEAD {
+        let start = day_of(offset)?;
+        let end = day_of(offset + 1)?;
         let name = partition_name(start);
         connection
             .batch_execute(&format!(
@@ -319,18 +386,57 @@ pub async fn ensure_partitions(database: &Database, now: Timestamp) -> Result<Ve
     Ok(created)
 }
 
-/// Drop partitions whose months ended before the retention window. Returns what it dropped.
+/// This module's own number in the sweep's advisory-lock key, unrelated to the migration lock's.
+pub const SWEEP_LOCK: i64 = 0x5349_5048_434f_5054;
+
+/// The key the sweep's advisory lock is held under, as SQL, with `$1` carrying [`SWEEP_LOCK`].
+///
+/// The database's identity is mixed in so the lock is this deployment's own: a cluster may hold more
+/// than one, and one deployment's sweep has nothing to do with another's.
+pub const SWEEP_LOCK_KEY: &str =
+    "$1 # (SELECT oid::bigint FROM pg_database WHERE datname = current_database())";
+
+/// Drop the partitions whose days ended before the retention window, and the claims that pointed into
+/// them. Returns what it dropped, empty when another instance was already sweeping.
+///
+/// A partition is dropped only once **every** hour it covers is out of the window, so the window is
+/// rounded up to whole days rather than cutting a day in half: a 7-day retention keeps 7 to 8 days.
+///
+/// One sweep at a time across the whole deployment: it takes an advisory lock and returns rather than
+/// waiting when another instance holds it, so sweeps cannot queue up behind each other.
 pub async fn prune(
     database: &Database,
     retention_days: u16,
     now: Timestamp,
 ) -> Result<Vec<String>> {
-    let cutoff = now
-        .checked_sub(SignedDuration::from_hours(i64::from(retention_days) * 24))
-        .unwrap_or(now)
-        .to_zoned(jiff::tz::TimeZone::UTC)
-        .date();
+    let cutoff = cutoff_day(retention_days, now);
     let connection = database.get().await?;
+    let taken: bool = connection
+        .query_one(
+            &format!("SELECT pg_try_advisory_lock({SWEEP_LOCK_KEY})"),
+            &[&SWEEP_LOCK],
+        )
+        .await?
+        .get(0);
+    if !taken {
+        return Ok(Vec::new());
+    }
+    let swept = sweep(&connection, cutoff).await;
+    // Released whether or not the sweep worked: a lock left held would stop every later sweep, and the
+    // connection goes back to the pool rather than being closed.
+    if let Err(error) = connection
+        .execute(
+            &format!("SELECT pg_advisory_unlock({SWEEP_LOCK_KEY})"),
+            &[&SWEEP_LOCK],
+        )
+        .await
+    {
+        tracing::warn!(%error, "the capture sweep's lock could not be released");
+    }
+    swept
+}
+
+async fn sweep(connection: &tokio_postgres::Client, cutoff: Date) -> Result<Vec<String>> {
     let rows = connection
         .query(
             "SELECT child.relname::text
@@ -344,10 +450,7 @@ pub async fn prune(
     let mut dropped = Vec::new();
     for row in &rows {
         let name: String = row.get(0);
-        let Some(start) = partition_month(&name) else {
-            continue;
-        };
-        let Ok(end) = start.checked_add(1.month()) else {
+        let Some((_, end)) = partition_range(&name) else {
             continue;
         };
         if end <= cutoff {
@@ -357,22 +460,45 @@ pub async fn prune(
             dropped.push(name);
         }
     }
-    // Claims go with the months they point into, a day later, so a call that crossed midnight at the
-    // month's turn keeps its claim while its later packets are still there.
+    // Claims go a day behind the packets they point into, so a call that crossed midnight keeps its
+    // claim while its later packets are still there.
+    let claims_before = cutoff
+        .checked_sub(1.day())
+        .map_err(|error| Error::Corrupt {
+            what: "capture claim cutoff",
+            reason: error.to_string(),
+        })?;
     connection
         .execute(
-            "DELETE FROM capture_claims WHERE claimed_at < $1::text::date - interval '1 day'",
-            &[&month_start(cutoff)?.to_string()],
+            "DELETE FROM capture_claims WHERE claimed_at < $1::text::date",
+            &[&claims_before.to_string()],
         )
         .await?;
     Ok(dropped)
 }
 
-/// The month a partition covers, from the name this module gave it.
-fn partition_month(name: &str) -> Option<Date> {
+/// The half-open range of days a partition covers, from the name this module gave it.
+///
+/// Both shapes are read: `capture_packets_2026_09_27` is the day this module makes now, and
+/// `capture_packets_2026_09` is a whole month, as partitions were made before the grain became a day.
+/// A month left behind by an older release is dropped by the same rule, once the whole month is out of
+/// the window.
+fn partition_range(name: &str) -> Option<(Date, Date)> {
     let rest = name.strip_prefix("capture_packets_")?;
-    let (year, month) = rest.split_once('_')?;
-    Date::new(year.parse().ok()?, month.parse().ok()?, 1).ok()
+    let mut parts = rest.split('_');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts.next()?.parse().ok()?;
+    let (start, end) = match parts.next() {
+        Some(day) => {
+            let start = Date::new(year, month, day.parse().ok()?).ok()?;
+            (start, start.checked_add(1.day()).ok()?)
+        }
+        None => {
+            let start = Date::new(year, month, 1).ok()?;
+            (start, start.checked_add(1.month()).ok()?)
+        }
+    };
+    parts.next().is_none().then_some((start, end))
 }
 
 /// A peer of an organisation that a captured exchange named.
@@ -825,7 +951,8 @@ mod tests {
 
     #[test]
     fn a_sip_packet_is_filed_under_its_call_id_with_its_first_line() {
-        let invite = b"INVITE sip:201@pbx.example SIP/2.0\r\nCall-ID: abc@192.0.2.10\r\n\r\n";
+        let invite =
+            b"INVITE sip:201@pbx.example SIP/2.0\r\nCall-ID: abc@192.0.2.10\r\nCSeq: 1 INVITE\r\n\r\n";
         let packet = Packet::from_hep(captured(hep::PROTOCOL_SIP, invite, None)).expect("stored");
         assert_eq!(packet.call_id, "abc@192.0.2.10");
         assert_eq!(
@@ -853,23 +980,126 @@ mod tests {
 
     #[test]
     fn a_packet_that_names_no_call_is_not_kept() {
-        assert!(
+        assert_eq!(
             Packet::from_hep(captured(
                 hep::PROTOCOL_SIP,
-                b"OPTIONS sip:pbx SIP/2.0\r\n\r\n",
+                b"MESSAGE sip:201@pbx.example SIP/2.0\r\n\r\n",
                 None
-            ))
-            .is_none()
+            )),
+            Err(NotFiled::NoCall)
         );
-        assert!(Packet::from_hep(captured(hep::PROTOCOL_RTCP, &[0x81, 0xc9], None)).is_none());
+        assert_eq!(
+            Packet::from_hep(captured(hep::PROTOCOL_RTCP, &[0x81, 0xc9], None)),
+            Err(NotFiled::NoCall)
+        );
     }
 
     #[test]
-    fn partitions_are_named_by_their_month_and_read_back() {
-        let september = Date::new(2026, 9, 1).expect("date");
-        assert_eq!(partition_name(september), "capture_packets_2026_09");
-        assert_eq!(partition_month("capture_packets_2026_09"), Some(september));
-        assert_eq!(partition_month("capture_packets"), None);
-        assert_eq!(partition_month("something_else"), None);
+    fn a_keepalive_is_not_captured_in_either_direction_and_neither_is_its_answer() {
+        // A carrier's ping in, ours out, and both answers: the two that carry a status line name no
+        // method of their own, so only the `CSeq` tells what transaction they belong to.
+        for keepalive in [
+            &b"OPTIONS sip:pbx.example SIP/2.0\r\nCall-ID: ping@192.0.2.10\r\nCSeq: 1 OPTIONS\r\n\r\n"
+                [..],
+            &b"OPTIONS sip:carrier.example SIP/2.0\r\nCall-ID: ours@192.0.2.20\r\nCSeq: 7 OPTIONS\r\n\r\n"[..],
+            &b"SIP/2.0 200 OK\r\nCall-ID: ping@192.0.2.10\r\nCSeq: 1 OPTIONS\r\n\r\n"[..],
+            // A challenge to a keepalive is routine, not a fault, so it goes with the rest.
+            &b"SIP/2.0 401 Unauthorized\r\nCall-ID: ours@192.0.2.20\r\nCSeq: 7 OPTIONS\r\n\r\n"[..],
+            // The compact header forms, and a lowercase CSeq.
+            &b"SIP/2.0 200 OK\r\ni: ping@192.0.2.10\r\ncseq: 1 options\r\n\r\n"[..],
+        ] {
+            assert_eq!(
+                Packet::from_hep(captured(hep::PROTOCOL_SIP, keepalive, None)),
+                Err(NotFiled::Keepalive),
+                "{}",
+                String::from_utf8_lossy(keepalive)
+            );
+        }
+        // A keepalive whose correlation chunk names a call is still a keepalive: the filter reads the
+        // message, so it cannot be got round by filing the packet under something.
+        assert_eq!(
+            Packet::from_hep(captured(
+                hep::PROTOCOL_SIP,
+                b"OPTIONS sip:pbx.example SIP/2.0\r\nCSeq: 1 OPTIONS\r\n\r\n",
+                Some("named@192.0.2.10")
+            )),
+            Err(NotFiled::Keepalive)
+        );
+    }
+
+    #[test]
+    fn a_registration_is_still_captured_request_and_answer_alike() {
+        // What the keepalive filter must not catch: REGISTER is how a registration that will not
+        // complete is diagnosed, and its 401 is half of that story.
+        let register =
+            b"REGISTER sip:pbx.example SIP/2.0\r\nCall-ID: reg@192.0.2.10\r\nCSeq: 1 REGISTER\r\n\r\n";
+        let stored = Packet::from_hep(captured(hep::PROTOCOL_SIP, register, None)).expect("stored");
+        assert_eq!(stored.call_id, "reg@192.0.2.10");
+        assert_eq!(stored.summary.as_deref(), Some("REGISTER sip:pbx.example"));
+        let challenge =
+            b"SIP/2.0 401 Unauthorized\r\nCall-ID: reg@192.0.2.10\r\nCSeq: 1 REGISTER\r\n\r\n";
+        let stored =
+            Packet::from_hep(captured(hep::PROTOCOL_SIP, challenge, None)).expect("stored");
+        assert_eq!(stored.summary.as_deref(), Some("401 Unauthorized"));
+        // And a call, whose ACK shares the word with nothing: the filter is on the method alone.
+        let invite = b"INVITE sip:201@pbx.example SIP/2.0\r\nCall-ID: c@192.0.2.10\r\nCSeq: 1 INVITE\r\n\r\n";
+        assert!(Packet::from_hep(captured(hep::PROTOCOL_SIP, invite, None)).is_ok());
+        // RTCP carries no SIP at all, so the filter never looks at it.
+        let report = [0x81, 0xc9, 0x00, 0x07];
+        assert!(
+            Packet::from_hep(captured(hep::PROTOCOL_RTCP, &report, Some("c@192.0.2.10"))).is_ok()
+        );
+    }
+
+    #[test]
+    fn partitions_are_named_by_their_day_and_read_back() {
+        let day = Date::new(2026, 9, 27).expect("date");
+        assert_eq!(partition_name(day), "capture_packets_2026_09_27");
+        assert_eq!(
+            partition_range("capture_packets_2026_09_27"),
+            Some((day, Date::new(2026, 9, 28).expect("date")))
+        );
+        // The last day of a month runs into the next one.
+        assert_eq!(
+            partition_range("capture_packets_2026_09_30"),
+            Some((
+                Date::new(2026, 9, 30).expect("date"),
+                Date::new(2026, 10, 1).expect("date")
+            ))
+        );
+        // A month left behind by a release that partitioned by the month is still read, so the sweep
+        // can drop it.
+        assert_eq!(
+            partition_range("capture_packets_2026_09"),
+            Some((
+                Date::new(2026, 9, 1).expect("date"),
+                Date::new(2026, 10, 1).expect("date")
+            ))
+        );
+        for not_a_partition in [
+            "capture_packets",
+            "something_else",
+            "capture_packets_2026",
+            "capture_packets_2026_09_27_extra",
+            "capture_packets_2026_13_01",
+            "capture_packets_2026_02_30",
+        ] {
+            assert_eq!(partition_range(not_a_partition), None, "{not_a_partition}");
+        }
+    }
+
+    #[test]
+    fn the_window_is_rounded_up_to_whole_days_so_nothing_goes_early() {
+        let now: Timestamp = "2026-09-27T15:28:00Z".parse().expect("timestamp");
+        // Seven days back from the 27th is the 20th, and the 20th's own partition ends on the 21st,
+        // which is not before the cutoff: it stays. The 19th's ends on the 20th, so it goes.
+        assert_eq!(cutoff_day(7, now), Date::new(2026, 9, 20).expect("date"));
+        let ends = |day| {
+            partition_range(&partition_name(Date::new(2026, 9, day).expect("date")))
+                .expect("a day")
+                .1
+        };
+        assert!(ends(19) <= cutoff_day(7, now), "the day before the window");
+        assert!(ends(20) > cutoff_day(7, now), "the first day in the window");
     }
 }

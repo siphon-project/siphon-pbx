@@ -261,6 +261,40 @@ pub fn sip_call_id(payload: &[u8]) -> Option<String> {
     None
 }
 
+/// The method of the transaction a SIP message belongs to, uppercase.
+///
+/// A request says it on its first line. A response does not: its status line names neither a method nor
+/// a URI, and the only place it says which request it answers is `CSeq`. So a filter reading request
+/// lines alone would drop a request and keep every answer to it, which is how a keepalive that is not
+/// stored still fills a table with `200 OK`.
+///
+/// `CSeq` has no compact form (RFC 3261 section 20), so the full name is the only one to look for.
+/// `None` when the payload is not SIP text, or a response carries no readable `CSeq`.
+pub fn sip_transaction_method(payload: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let mut lines = text.lines();
+    let first = lines.next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    if !first.starts_with("SIP/2.0 ") {
+        return Some(first.split_whitespace().next()?.to_ascii_uppercase());
+    }
+    for line in lines {
+        if line.is_empty() {
+            break; // the blank line before the body
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue; // a malformed header line is not the end of the headers
+        };
+        if name.trim().eq_ignore_ascii_case("cseq") {
+            // `CSeq: 102 OPTIONS`: the sequence number, then the method.
+            return value.split_whitespace().nth(1).map(str::to_ascii_uppercase);
+        }
+    }
+    None
+}
+
 /// The first line of a SIP message, for the capture list: `INVITE sip:...` or `200 OK`.
 pub fn sip_summary(payload: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(payload).ok()?;
@@ -422,6 +456,55 @@ mod tests {
         // A body that happens to contain a Call-ID line does not count: headers end at the blank line.
         let with_body = b"SIP/2.0 200 OK\r\nCSeq: 1 INVITE\r\n\r\nCall-ID: not-a-header\r\n";
         assert_eq!(sip_call_id(with_body), None);
+    }
+
+    #[test]
+    fn the_transaction_method_is_the_request_line_or_what_cseq_names() {
+        let options = b"OPTIONS sip:pbx.example SIP/2.0\r\nCSeq: 1 OPTIONS\r\n\r\n";
+        assert_eq!(
+            sip_transaction_method(options).as_deref(),
+            Some("OPTIONS"),
+            "a request says it on its first line"
+        );
+        // A response says it nowhere but CSeq, whatever its status.
+        for response in [
+            &b"SIP/2.0 200 OK\r\nCall-ID: a@192.0.2.10\r\nCSeq: 1 OPTIONS\r\n\r\n"[..],
+            &b"SIP/2.0 401 Unauthorized\r\nCSeq: 17 OPTIONS\r\n\r\n"[..],
+            // The header name is case-insensitive and may be padded; the method may be lowercase.
+            &b"SIP/2.0 200 OK\r\n cseq : 1 options\r\n\r\n"[..],
+            // A malformed line before it is not the end of the headers.
+            &b"SIP/2.0 200 OK\r\nnonsense\r\nCSeq: 1 OPTIONS\r\n\r\n"[..],
+        ] {
+            assert_eq!(
+                sip_transaction_method(response).as_deref(),
+                Some("OPTIONS"),
+                "{}",
+                String::from_utf8_lossy(response)
+            );
+        }
+        assert_eq!(
+            sip_transaction_method(
+                b"SIP/2.0 180 Ringing\r\nCall-ID: c@192.0.2.10\r\nCSeq: 2 INVITE\r\n\r\n"
+            )
+            .as_deref(),
+            Some("INVITE")
+        );
+        // A body that happens to hold a CSeq line does not count: headers end at the blank line.
+        assert_eq!(
+            sip_transaction_method(b"SIP/2.0 200 OK\r\n\r\nCSeq: 1 OPTIONS\r\n"),
+            None
+        );
+        // Nothing readable: a response with no CSeq, an empty first line, and bytes that are not text.
+        assert_eq!(
+            sip_transaction_method(b"SIP/2.0 200 OK\r\nCall-ID: a@192.0.2.10\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            sip_transaction_method(b"SIP/2.0 200 OK\r\nCSeq: 1\r\n\r\n"),
+            None
+        );
+        assert_eq!(sip_transaction_method(b"\r\nOPTIONS\r\n"), None);
+        assert_eq!(sip_transaction_method(&[0x81, 0xc9, 0xff, 0xfe]), None);
     }
 
     #[test]

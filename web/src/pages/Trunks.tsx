@@ -299,9 +299,10 @@ function TrunkDetail({
         <div className="stack-tight">
           <span className="section-title">Recent SIP</span>
           <span className="hint">
-            What named this carrier: its own registration, the keepalives either end sends and the calls that
-            crossed it. A carrier known only by a DNS name is recognised here by the networks declared above, so
-            declaring them is what fills this in for an inbound call.
+            What named this carrier: its own registration and the calls that crossed it. Keepalives are not kept
+            — a ping that was answered says only that the carrier is up, which the status above reports. A
+            carrier known only by a DNS name is recognised here by the networks declared above, so declaring
+            them is what fills this in for an inbound call.
           </span>
           <TrunkTrace id={trunk.id} />
         </div>

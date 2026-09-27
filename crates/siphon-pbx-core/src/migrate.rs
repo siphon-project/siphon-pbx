@@ -246,6 +246,17 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 13,
         sql: include_str!("../migrations/0026_capture_attribution.sql"),
     },
+    // Contracting: captured traffic is partitioned by the day instead of by the month, and a release
+    // that knows only months cannot create the partition tomorrow's traffic needs — its monthly range
+    // overlaps the days there now, so the create fails and the traffic is lost when the day turns. Left
+    // alone against this schema it would also never prune again, since it reads a month out of a
+    // partition's name. So every running instance must be at schema 27 or newer first.
+    Migration {
+        version: 27,
+        name: "capture by the day",
+        compatible_from: 27,
+        sql: include_str!("../migrations/0027_capture_by_the_day.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -1209,9 +1209,9 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // and 26 ride along: what a trunk's carrier recognises a call out by, and who captured traffic
-    // concerns. No mailbox reads either.
-    assert_eq!(report.applied, vec![23, 24, 25, 26]);
+    // to 27 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // and the day a captured packet is partitioned into. No mailbox reads any of them.
+    assert_eq!(report.applied, vec![23, 24, 25, 26, 27]);
     drop(connection);
 
     let listed = extensions::list(&test.database, &tenant)
@@ -3026,28 +3026,346 @@ async fn captured_traffic_is_kept_per_call_and_read_back_as_quality_and_a_pcap()
     test.finish().await.expect("cleanup");
 }
 
+/// A HEP packet as a sender put it on the wire, for the tests that go through the ingest filter.
+fn hep_captured(payload: &[u8], at: jiff::Timestamp) -> capture::hep::Captured {
+    capture::hep::Captured {
+        source: "192.0.2.10".parse().expect("address"),
+        source_port: 5060,
+        destination: "192.0.2.20".parse().expect("address"),
+        destination_port: 5060,
+        seconds: u32::try_from(at.as_second()).expect("after the epoch"),
+        microseconds: 0,
+        protocol: capture::hep::PROTOCOL_SIP,
+        transport: capture::hep::TRANSPORT_UDP,
+        capture_id: 2001,
+        correlation_id: None,
+        node: Some("siphon-sip".to_owned()),
+        payload: payload.to_vec(),
+    }
+}
+
 #[tokio::test]
-async fn capture_retention_drops_a_months_partition_whole() {
+async fn a_keepalive_never_reaches_storage_and_a_registration_does() {
     let test = TestDatabase::migrated().await.expect("test database");
     let database = &test.database;
-    let now: jiff::Timestamp = "2026-09-16T15:28:00Z".parse().expect("timestamp");
+    let now: jiff::Timestamp = jiff::Timestamp::now();
     capture::ensure_partitions(database, now)
         .await
         .expect("partitions");
+
+    // A trunk's keepalive and its answer, a phone's keepalive and its challenge: the whole transaction,
+    // in both directions, the way it arrives every refresh interval.
+    let keepalives: &[&[u8]] = &[
+        b"OPTIONS sip:pbx.example SIP/2.0\r\nCall-ID: ping-in@192.0.2.10\r\nCSeq: 1 OPTIONS\r\n\r\n",
+        b"SIP/2.0 200 OK\r\nCall-ID: ping-in@192.0.2.10\r\nCSeq: 1 OPTIONS\r\n\r\n",
+        b"OPTIONS sip:carrier.example SIP/2.0\r\nCall-ID: ping-out@192.0.2.20\r\nCSeq: 7 OPTIONS\r\n\r\n",
+        b"SIP/2.0 401 Unauthorized\r\nCall-ID: ping-out@192.0.2.20\r\nCSeq: 7 OPTIONS\r\n\r\n",
+    ];
+    // A registration and its challenge, and a call: what the filter must leave alone.
+    let kept: &[&[u8]] = &[
+        b"REGISTER sip:pbx.example SIP/2.0\r\nCall-ID: reg@192.0.2.10\r\nCSeq: 1 REGISTER\r\n\r\n",
+        b"SIP/2.0 401 Unauthorized\r\nCall-ID: reg@192.0.2.10\r\nCSeq: 1 REGISTER\r\n\r\n",
+        b"INVITE sip:201@pbx.example SIP/2.0\r\nCall-ID: call@192.0.2.10\r\nCSeq: 1 INVITE\r\n\r\n",
+    ];
+    let mut packets = Vec::new();
+    for payload in keepalives.iter().chain(kept) {
+        if let Ok(packet) = Packet::from_hep(hep_captured(payload, now)) {
+            packets.push(packet);
+        }
+    }
+    assert_eq!(
+        packets.len(),
+        kept.len(),
+        "only the registration and the call survive the ingest filter"
+    );
+    assert_eq!(
+        capture::store(database, &packets).await.expect("store"),
+        kept.len() as u64
+    );
+
+    let since = now
+        .checked_sub(jiff::SignedDuration::from_hours(1))
+        .expect("in range");
+    let listed =
+        |kind| capture::recent_exchanges(database, CaptureScope::Everything, kind, since, 50);
+    let mut call_ids: Vec<String> = listed(None)
+        .await
+        .expect("exchanges")
+        .into_iter()
+        .map(|exchange| exchange.call_id)
+        .collect();
+    call_ids.sort();
+    assert_eq!(
+        call_ids,
+        vec!["call@192.0.2.10".to_owned(), "reg@192.0.2.10".to_owned()],
+        "neither keepalive exchange was stored"
+    );
+    assert!(
+        listed(Some(ExchangeKind::Keepalive))
+            .await
+            .expect("keepalives")
+            .is_empty(),
+        "there is no keepalive to read back"
+    );
+    let registration = listed(Some(ExchangeKind::Registration))
+        .await
+        .expect("registrations");
+    assert_eq!(registration.len(), 1, "the REGISTER is still captured");
+    assert_eq!(registration[0].call_id, "reg@192.0.2.10");
+    assert_eq!(
+        registration[0].sip_packets, 2,
+        "its challenge is captured with it"
+    );
+    // And the payloads are really there to read, not merely counted.
+    let stored =
+        capture::exchange_packets(database, CaptureScope::Everything, "reg@192.0.2.10", 10)
+            .await
+            .expect("packets");
+    assert!(
+        stored[0]
+            .text()
+            .expect("SIP is text")
+            .starts_with("REGISTER")
+    );
+    assert!(matches!(
+        capture::exchange_packets(database, CaptureScope::Everything, "ping-in@192.0.2.10", 10)
+            .await,
+        Err(Error::NotFound("exchange"))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_months_an_older_release_captured_into_become_days_without_their_keepalives() {
+    // Schema 26 is the last whose release partitioned captured traffic by the month.
+    let test = TestDatabase::migrated_to(26).await.expect("test database");
+    let database = &test.database;
+    let now = jiff::Timestamp::now();
+    let today = now.to_zoned(jiff::tz::TimeZone::UTC).date();
+    let days_ago = |days: i64| {
+        now.checked_sub(jiff::SignedDuration::from_hours(days * 24))
+            .expect("in range")
+    };
+
+    // The month partitions that release made, covering everything the rows below fall in.
+    {
+        let connection = database.get().await.expect("connection");
+        let two_back = today
+            .checked_sub(jiff::ToSpan::months(2))
+            .expect("two months back");
+        let mut month =
+            jiff::civil::Date::new(two_back.year(), two_back.month(), 1).expect("the first");
+        for _ in 0..4 {
+            let next = month
+                .checked_add(jiff::ToSpan::month(1))
+                .expect("the next month");
+            connection
+                .batch_execute(&format!(
+                    "CREATE TABLE IF NOT EXISTS capture_packets_{}_{:02}
+                         PARTITION OF capture_packets
+                         FOR VALUES FROM ('{month}') TO ('{next}')",
+                    month.year(),
+                    month.month()
+                ))
+                .await
+                .expect("a month of its own");
+            month = next;
+        }
+    }
+
+    // A call inside the window, a call well outside it, and a keepalive transaction inside it: the
+    // request and the 200 OK that names OPTIONS only in its CSeq.
+    let keepalive = |first_line: &str, call_id: &str| Packet {
+        payload: format!("{first_line}\r\nCall-ID: {call_id}\r\nCSeq: 4 OPTIONS\r\n\r\n")
+            .into_bytes(),
+        ..sip_packet(call_id, days_ago(2), first_line)
+    };
+    capture::store(
+        database,
+        &[
+            sip_packet(
+                "inside@192.0.2.10",
+                days_ago(2),
+                "INVITE sip:201@pbx.example",
+            ),
+            sip_packet(
+                "outside@192.0.2.10",
+                days_ago(40),
+                "INVITE sip:202@pbx.example",
+            ),
+            keepalive("OPTIONS sip:pbx.example", "ping@192.0.2.10"),
+            keepalive("200 OK", "ping@192.0.2.10"),
+        ],
+    )
+    .await
+    .expect("store, as that release did");
+
+    {
+        let mut connection = database.get().await.expect("connection");
+        let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+        assert_eq!(report.applied, vec![27]);
+    }
+
+    // Every partition is a day now, and no month is left for the sweep to wait a month on.
+    let names: Vec<String> = {
+        let connection = database.get().await.expect("connection");
+        connection
+            .query(
+                "SELECT child.relname::text
+                 FROM pg_inherits
+                 JOIN pg_class parent ON parent.oid = pg_inherits.inhparent
+                 JOIN pg_class child ON child.oid = pg_inherits.inhrelid
+                 WHERE parent.relname = 'capture_packets'
+                 ORDER BY 1",
+                &[],
+            )
+            .await
+            .expect("partitions")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    };
+    assert!(!names.is_empty(), "the days of the window were created");
+    for name in &names {
+        assert_eq!(
+            name.split('_').count(),
+            5,
+            "{name} is not a day (capture_packets_YYYY_MM_DD)"
+        );
+    }
+
+    // The call inside the window came with it; the one outside did not, and neither did the keepalive.
+    let since = days_ago(60);
+    let call_ids: Vec<String> =
+        capture::recent_exchanges(database, CaptureScope::Everything, None, since, 50)
+            .await
+            .expect("exchanges")
+            .into_iter()
+            .map(|exchange| exchange.call_id)
+            .collect();
+    assert_eq!(
+        call_ids,
+        vec!["inside@192.0.2.10".to_owned()],
+        "the window is carried over, the keepalive is left behind with what is past the window"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn capture_retention_drops_the_days_past_the_window_and_keeps_the_boundary() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let now: jiff::Timestamp = "2026-09-27T15:28:00Z".parse().expect("timestamp");
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("partitions");
+
+    // A packet on each of the days around the seven-day boundary, plus one in a month partitioned the
+    // way a release before the grain changed would have.
+    let day =
+        |date: &str| -> jiff::Timestamp { format!("{date}T12:00:00Z").parse().expect("timestamp") };
+    for date in ["2026-09-18", "2026-09-19", "2026-09-20", "2026-09-21"] {
+        let start = day(date).to_zoned(jiff::tz::TimeZone::UTC).date();
+        let connection = database.get().await.expect("connection");
+        connection
+            .batch_execute(&format!(
+                "CREATE TABLE IF NOT EXISTS capture_packets_{}_{:02}_{:02}
+                     PARTITION OF capture_packets
+                     FOR VALUES FROM ('{start}') TO ('{}')",
+                start.year(),
+                start.month(),
+                start.day(),
+                start.tomorrow().expect("the next day")
+            ))
+            .await
+            .expect("a day of its own");
+        capture::store(
+            database,
+            &[sip_packet(
+                &format!("on-{date}@192.0.2.10"),
+                day(date),
+                "INVITE sip:201@pbx.example",
+            )],
+        )
+        .await
+        .expect("store");
+    }
     {
         let connection = database.get().await.expect("connection");
         connection
             .batch_execute(
-                "CREATE TABLE capture_packets_2026_01 PARTITION OF capture_packets
-                 FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')",
+                "CREATE TABLE capture_packets_2026_06 PARTITION OF capture_packets
+                 FOR VALUES FROM ('2026-06-01') TO ('2026-07-01')",
             )
             .await
-            .expect("an old partition");
+            .expect("a month from before the grain changed");
     }
-    let dropped = capture::prune(database, 30, now).await.expect("prune");
-    assert_eq!(dropped, vec!["capture_packets_2026_01".to_owned()]);
-    let again = capture::prune(database, 30, now).await.expect("prune");
-    assert!(again.is_empty(), "this month and next are kept");
+
+    // Seven days back from the 27th cuts at the 20th. The 20th's own partition runs to the 21st, so it
+    // is not yet wholly past the window and stays: the window is rounded up, never down.
+    let mut dropped = capture::prune(database, 7, now).await.expect("prune");
+    dropped.sort();
+    assert_eq!(
+        dropped,
+        vec![
+            "capture_packets_2026_06".to_owned(),
+            "capture_packets_2026_09_18".to_owned(),
+            "capture_packets_2026_09_19".to_owned(),
+        ],
+        "every day wholly past the window goes, and a legacy month by the same rule"
+    );
+    let since = day("2026-09-01");
+    let left: Vec<String> =
+        capture::recent_exchanges(database, CaptureScope::Everything, None, since, 50)
+            .await
+            .expect("exchanges")
+            .into_iter()
+            .map(|exchange| exchange.call_id)
+            .collect();
+    assert_eq!(
+        left,
+        vec![
+            "on-2026-09-21@192.0.2.10".to_owned(),
+            "on-2026-09-20@192.0.2.10".to_owned()
+        ],
+        "the boundary day is kept and the day before it is gone"
+    );
+
+    // Running again changes nothing, and running it twice at once does not drop anything twice: the
+    // second sweep finds the lock held and returns rather than queueing behind the first.
+    let again = capture::prune(database, 7, now).await.expect("prune");
+    assert!(again.is_empty(), "there is nothing left past the window");
+    let concurrent = database.get().await.expect("connection");
+    let held: bool = concurrent
+        .query_one(
+            &format!("SELECT pg_try_advisory_lock({})", capture::SWEEP_LOCK_KEY),
+            &[&capture::SWEEP_LOCK],
+        )
+        .await
+        .expect("take the sweep's lock")
+        .get(0);
+    assert!(held, "nothing else holds the sweep's lock");
+    assert!(
+        capture::prune(database, 1, now)
+            .await
+            .expect("prune")
+            .is_empty(),
+        "a sweep that cannot take the lock drops nothing, even with everything past the window"
+    );
+    concurrent
+        .execute(
+            &format!("SELECT pg_advisory_unlock({})", capture::SWEEP_LOCK_KEY),
+            &[&capture::SWEEP_LOCK],
+        )
+        .await
+        .expect("release");
+    assert!(
+        !capture::prune(database, 1, now)
+            .await
+            .expect("prune")
+            .is_empty(),
+        "once the lock is free the sweep runs again"
+    );
     test.finish().await.expect("cleanup");
 }
 

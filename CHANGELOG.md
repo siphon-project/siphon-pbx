@@ -8,6 +8,44 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **OPTIONS keepalives are no longer captured, and captured traffic is kept for a configured number of
+  days rather than a number of months.** A keepalive is a trunk or a phone asking the other end whether
+  it is alive, two packets every refresh interval, for as long as the deployment runs. A successful one
+  records that a peer answered, which is a liveness fact rather than a packet worth reading: liveness is
+  already reported by the registration state each trunk pushes, which is what the Trunks page shows.
+  Measured on a two-trunk, two-phone deployment, OPTIONS transactions were **38%** of every SIP packet
+  stored.
+
+  They are dropped at ingest, so nothing accumulates and nothing reaches the queue either, and
+  **requests and responses go together**: a response says which transaction it belongs to only in
+  `CSeq`, and half of that 38% was the `200 OK` and `401 Unauthorized` answers, which name no method on
+  their first line. `siphon_pbx_capture_filtered_total` counts what is left out, apart from the packets
+  that could not be filed at all.
+
+  **There is no carve-out for a failed keepalive.** It was considered, since a peer refusing one is the
+  only thing a keepalive says that nothing else reports, and rejected on the numbers: 17,295 of the
+  OPTIONS responses captured in eleven days on that deployment were `401`, because a peer challenging a
+  keepalive — and an unauthenticated probe from the internet being challenged — are both routine. An
+  unanswered one is not kept either, and deliberately: noticing that would mean holding per-transaction
+  state for the one method whose traffic is not wanted. **REGISTER is untouched**, since a registration
+  that will not complete is diagnosed from it, and it is attributed to the extension or trunk that sent
+  it.
+
+  `SIPHON_PBX_CAPTURE_RETENTION_DAYS` now defaults to **7 days** (366 at most) and is honoured, which it
+  was not: partitions were a month each, and a month is droppable only once the whole month is past the
+  window, so a setting of seven days kept up to five weeks. A partition is now a day. The window is
+  rounded up to whole days, never down, so seven days keeps seven to eight and nothing goes early. The
+  sweep runs at start and every six hours under an advisory lock keyed to the database, so sweeps cannot
+  queue up behind each other and two instances starting together cannot drop the same partition twice.
+  Deleting rows on a schedule was the alternative and was rejected: it leaves a live partition full of
+  dead tuples for autovacuum, where dropping a table leaves no bloat.
+
+  **On upgrade, migration 27 converts the months into days**, carrying over the traffic of the last seven
+  days and leaving its keepalives behind — a deployment configured for longer loses the excess once,
+  because the grain it was stored at cannot be split, and capture is a rolling trace rather than a record
+  anything is owed. It is the migration that takes longest so far (roughly eighty thousand rows on that
+  deployment), so the first start after the upgrade is slower than usual.
+
 - **Captured SIP that is not a call is no longer presented as one, and is attributed to the organisation
   it concerns.** A REGISTER and an OPTIONS keepalive were listed as calls with a length of `0.0 s` and an
   organisation column reading "no flow took it" — a call's answer to a question that is not about a call.
@@ -34,8 +72,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   included.
 
   Traffic already captured keeps no attribution — the message it would be read from is stored, but
-  nothing re-reads a month of packets — so a peer's trace fills in from its next registration or
-  keepalive.
+  nothing re-reads a month of packets — so a peer's trace fills in from its next registration or call.
+  With a retention of seven days the unattributed backlog ages out on its own.
 
 - The media engine moves to siphon-rtp 0.9.1, for the SRTP work in it. Upstream's fix is for a peer
   whose `a=crypto` carries a master key identifier, which the parser dropped, so the receiving context

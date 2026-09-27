@@ -69,7 +69,8 @@ pub struct Config {
     /// A HEP authenticate key senders must carry, when one is configured.
     #[serde(default)]
     pub hep_key: Option<String>,
-    /// How long captured packets are kept.
+    /// How long captured SIP and RTCP are kept, in days. A day of traffic is one partition, and a
+    /// partition past the window is dropped whole, so a day is the finest this is honoured to.
     #[serde(default = "default_retention_days")]
     pub capture_retention_days: u16,
     #[serde(default)]
@@ -288,6 +289,12 @@ impl Config {
                 "capture_retention_days must be at least 1; capture is turned off by leaving hep_listen unset".to_owned(),
             ));
         }
+        if self.capture_retention_days > crate::capture::MAX_RETENTION_DAYS {
+            return Err(ConfigError::Invalid(format!(
+                "capture_retention_days must be at most {}; a day of captured traffic is one partition, and a longer window than that belongs somewhere other than Postgres",
+                crate::capture::MAX_RETENTION_DAYS
+            )));
+        }
         if self.database.pool_size == 0 {
             return Err(ConfigError::Invalid(
                 "database.pool_size must be at least 1".to_owned(),
@@ -497,7 +504,8 @@ mod tests {
                 (environment::DATABASE_PASSWORD_FILE, "/run/secrets/db"),
                 (environment::METRICS_LISTEN, "0.0.0.0:9109"),
                 (environment::HEP_LISTEN, "0.0.0.0:9060"),
-                (environment::CAPTURE_RETENTION_DAYS, "7"),
+                // Not the default, so this proves the override rather than agreeing with it.
+                (environment::CAPTURE_RETENTION_DAYS, "14"),
             ]),
         )
         .expect("load");
@@ -510,7 +518,7 @@ mod tests {
         assert_eq!(config.database.pool_size, 4);
         assert_eq!(config.metrics_listen, "0.0.0.0:9109".parse().ok());
         assert_eq!(config.hep_listen, "0.0.0.0:9060".parse().ok());
-        assert_eq!(config.capture_retention_days, 7);
+        assert_eq!(config.capture_retention_days, 14);
         assert!(config.secure_cookies());
         assert_eq!(config.base_url(), "https://pbx.example.com");
         std::fs::remove_dir_all(&directory).expect("cleanup");
@@ -538,6 +546,35 @@ mod tests {
                 environment(&[(environment::PUBLIC_URL, "pbx.example.com")])
             ),
             Err(ConfigError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_retention_of_nothing_or_of_years_is_refused() {
+        let retention = |days: &str| {
+            Config::load(
+                None,
+                environment(&[(environment::CAPTURE_RETENTION_DAYS, days)]),
+            )
+        };
+        assert_eq!(
+            retention("7").expect("load").capture_retention_days,
+            crate::capture::DEFAULT_RETENTION_DAYS,
+            "seven days is the default and is of course allowed"
+        );
+        // A day of captured traffic is one partition, so the window has both ends.
+        assert!(matches!(retention("0"), Err(ConfigError::Invalid(_))));
+        assert!(
+            retention(&crate::capture::MAX_RETENTION_DAYS.to_string()).is_ok(),
+            "the longest window is itself allowed"
+        );
+        assert!(matches!(
+            retention(&(crate::capture::MAX_RETENTION_DAYS + 1).to_string()),
+            Err(ConfigError::Invalid(_))
+        ));
+        assert!(matches!(
+            retention("a fortnight"),
+            Err(ConfigError::Environment { .. })
         ));
     }
 

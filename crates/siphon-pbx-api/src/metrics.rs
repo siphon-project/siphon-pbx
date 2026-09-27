@@ -39,6 +39,7 @@ pub struct Metrics {
     mcp_rate_limited: AtomicU64,
     captured_total: AtomicU64,
     capture_refused: AtomicU64,
+    capture_filtered: AtomicU64,
     capture_dropped: AtomicU64,
     capture_stored: AtomicU64,
     capture_store_failures: AtomicU64,
@@ -87,6 +88,13 @@ impl Metrics {
         if !kept {
             self.capture_refused.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// A HEP packet arrived and was understood, and is deliberately not stored: a keepalive, which
+    /// nothing reads. Counted apart from a refusal, which is a packet this could make nothing of.
+    pub fn capture_filtered(&self) {
+        self.captured_total.fetch_add(1, Ordering::Relaxed);
+        self.capture_filtered.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A captured packet was thrown away because the writer was behind.
@@ -206,6 +214,13 @@ pub async fn render(state: &AppState) -> String {
         "counter",
         "HEP packets that were not readable or named no call.",
         load(&metrics.capture_refused),
+    );
+    metric(
+        &mut out,
+        "siphon_pbx_capture_filtered_total",
+        "counter",
+        "Captured packets not stored because they are keepalives.",
+        load(&metrics.capture_filtered),
     );
     metric(
         &mut out,
