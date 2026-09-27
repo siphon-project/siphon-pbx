@@ -65,7 +65,29 @@ pub trait CallControl: Send + Sync + 'static {
     /// Place the call out through the trunks in `legs`, trying them in order until one takes it. The
     /// outcome arrives as the same events a ring does; which family the flow reads them as is the
     /// caller's business.
-    fn dial_out(&self, legs: Vec<OutboundLeg>, timeout_ms: u64) -> VerbFuture<'_>;
+    ///
+    /// `caller` is needed because a dial anchors **both** legs under one media profile, and the caller's
+    /// leg is gated by it: one of our own phones is behind NAT and its signalled address is unusable,
+    /// while a carrier forwarding a call in signals an address its media really comes from. See
+    /// [`siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_PROFILE`].
+    fn dial_out(
+        &self,
+        legs: Vec<OutboundLeg>,
+        caller: CallerOrigin,
+        timeout_ms: u64,
+    ) -> VerbFuture<'_>;
+}
+
+/// Where the call being placed out came from, which decides how its caller's own leg is gated at the
+/// relay. Settled by the registrar: the only thing that says who is calling is the connection the
+/// INVITE arrived on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerOrigin {
+    /// The INVITE arrived from the source address of one of the organisation's live registrations, so
+    /// the caller is one of its own phones — behind NAT as often as not.
+    RegisteredPhone,
+    /// Anywhere else: a carrier delivering a call that a flow forwards on, most of all.
+    Elsewhere,
 }
 
 /// One attempt at placing a call out: the number as the carrier wants it, the trunk to send it to,

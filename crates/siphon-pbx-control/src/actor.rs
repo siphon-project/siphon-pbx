@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use crate::clock::Clock;
 use siphon_pbx_flow::model::CallerId;
 
-use crate::control::{CallControl, OutboundLeg, VerbError};
+use crate::control::{CallControl, CallerOrigin, OutboundLeg, VerbError};
 use crate::history::CallHistory;
 use crate::incoming::IncomingCall;
 use crate::mapping::{Action, translate};
@@ -179,14 +179,15 @@ pub async fn run(
     };
     // Every field named, no `..`: what a resolution carries is what the call is set up from, so a field
     // added there has to be answered here rather than quietly dropped. One was, and nothing read it.
-    let (tenant, flow_id, version, flow, directory) = match resolution {
+    let (tenant, flow_id, version, flow, directory, caller_origin) = match resolution {
         Ok(Resolution::Live {
             tenant,
             flow_id,
             version,
             flow,
             directory,
-        }) => (tenant, flow_id, version, flow, directory),
+            caller,
+        }) => (tenant, flow_id, version, flow, directory, caller),
         Ok(Resolution::Unknown) => {
             tracing::warn!(sip_call_id, %number, "no published flow claims the dialled number; rejecting the call 404");
             return refuse(
@@ -249,6 +250,7 @@ pub async fn run(
         recording: None,
         caller_number: handover.call.caller_number.clone(),
         caller_name: handover.call.caller_name.clone(),
+        caller_origin,
         final_code: None,
         unsupported: Vec::new(),
     };
@@ -365,6 +367,9 @@ struct Calling<'a> {
     recording: Option<ActiveRecording>,
     caller_number: String,
     caller_name: String,
+    /// Where the caller is, which decides how its own leg is gated when the flow places a call out: a
+    /// dial anchors both legs under one media profile. See [`CallerOrigin`].
+    caller_origin: CallerOrigin,
     final_code: Option<u16>,
     unsupported: Vec<&'static str>,
 }
@@ -761,7 +766,11 @@ impl Calling<'_> {
                     ));
                 }
                 self.dialling_out = true;
-                match self.control.dial_out(legs, timeout_ms).await {
+                match self
+                    .control
+                    .dial_out(legs, self.caller_origin, timeout_ms)
+                    .await
+                {
                     Ok(()) => Step::Next,
                     // Refused up front: no carrier took it, which is the no-route port, not an error.
                     Err(error) => {
@@ -976,6 +985,8 @@ async fn refuse(
         recording: None,
         caller_number: String::new(),
         caller_name: String::new(),
+        // A call refused before it entered a flow places nothing out, so this is never read.
+        caller_origin: CallerOrigin::Elsewhere,
         final_code: Some(code),
         unsupported: Vec::new(),
     };
@@ -1422,9 +1433,10 @@ mod tests {
         Hangup,
         Reject(u16, &'static str),
         Dial(Vec<String>),
-        /// The branches as the adapter built them, identity fields and all: what the dial verb carries
-        /// is the whole point of a call out.
-        DialOut(Vec<OutboundLeg>),
+        /// The branches as the adapter built them, identity fields and all, and where the caller is:
+        /// what the dial verb carries is the whole point of a call out, and the caller's origin decides
+        /// the media profile both its legs are anchored under.
+        DialOut(Vec<OutboundLeg>, CallerOrigin),
     }
 
     /// What a scripted ring leads to, delivered as the ring event after a successful dial.
@@ -1546,7 +1558,19 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::DialOut(legs) => Some(legs),
+                    Verb::DialOut(legs, _caller) => Some(legs),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Where each call out said its caller was, which is what names the media profile the dial
+        /// anchors both legs under.
+        fn dial_out_callers(&self) -> Vec<CallerOrigin> {
+            self.verbs()
+                .into_iter()
+                .filter_map(|verb| match verb {
+                    Verb::DialOut(_legs, caller) => Some(caller),
                     _ => None,
                 })
                 .collect()
@@ -1652,8 +1676,13 @@ mod tests {
             self.settle(self.reject.clone())
         }
 
-        fn dial_out(&self, legs: Vec<OutboundLeg>, timeout_ms: u64) -> VerbFuture<'_> {
-            self.record(Verb::DialOut(legs));
+        fn dial_out(
+            &self,
+            legs: Vec<OutboundLeg>,
+            caller: CallerOrigin,
+            timeout_ms: u64,
+        ) -> VerbFuture<'_> {
+            self.record(Verb::DialOut(legs, caller));
             // The outcome arrives the same way a ring's does, so the scripted result serves both.
             self.dial(Vec::new(), timeout_ms)
         }
@@ -1772,6 +1801,8 @@ mod tests {
         trunk_identity: Option<String>,
         /// What the trunk's carrier recognises a call out by.
         carrier_identifies_us_by: Identification,
+        /// Where the call came from, which names the media profile a call out anchors both legs under.
+        caller: CallerOrigin,
     }
 
     impl FakeResolver {
@@ -1783,12 +1814,22 @@ mod tests {
                 trunk_route: Some("sip:carrier.test:5060;transport=udp".to_owned()),
                 trunk_identity: Some("account".to_owned()),
                 carrier_identifies_us_by: Identification::PresentedNumber,
+                // A call out is only ever placed for a caller tied to a live registration, so that is
+                // the origin every dial-out test runs with unless it says otherwise.
+                caller: CallerOrigin::RegisteredPhone,
             }
         }
 
         /// The trunk's carrier recognises a call out by this.
         fn identifying_us_by(mut self, identification: Identification) -> Self {
             self.carrier_identifies_us_by = identification;
+            self
+        }
+
+        /// The call reached this flow from somewhere other than one of the organisation's phones — a
+        /// carrier delivering it, which a flow may divert straight back out.
+        fn called_in_from_elsewhere(mut self) -> Self {
+            self.caller = CallerOrigin::Elsewhere;
             self
         }
 
@@ -1821,6 +1862,7 @@ mod tests {
                         version: 3,
                         flow: Arc::new(flow.clone()),
                         directory: Arc::new(directory()),
+                        caller: self.caller,
                     }),
                     // A synthesised internal-ring flow: no stored flow, so no id and version 0.
                     Lookup::Synthesised(flow) => Ok(Resolution::Live {
@@ -1829,6 +1871,7 @@ mod tests {
                         version: 0,
                         flow: Arc::new(flow.clone()),
                         directory: Arc::new(directory()),
+                        caller: self.caller,
                     }),
                     Lookup::Unknown => Ok(Resolution::Unknown),
                     Lookup::Fails => Err(siphon_pbx_core::Error::Invalid(format!(
@@ -2488,6 +2531,7 @@ mod tests {
         rejects: Vec<(u16, &'static str)>,
         dials: Vec<Vec<String>>,
         dials_out: Vec<Vec<OutboundLeg>>,
+        dial_out_callers: Vec<CallerOrigin>,
         prompts_played: Vec<PromptId>,
         records: Vec<CallRecord>,
         claims: Vec<(TenantId, String, jiff::Timestamp)>,
@@ -2541,6 +2585,7 @@ mod tests {
             rejects: control.rejects(),
             dials: control.dials(),
             dials_out: control.dials_out(),
+            dial_out_callers: control.dial_out_callers(),
             prompts_played: prompts.requested(),
             records: history.records(),
             claims: history.claims(),
@@ -2586,6 +2631,40 @@ mod tests {
                 "{identification:?}: the number to present is asserted either way"
             );
             assert_eq!(legs[0].uri, "sip:+15550100@carrier.test:5060");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_dial_a_call_out_places_says_where_its_caller_is() {
+        // What gates the caller's own media. A dial anchors both legs under the one profile it names,
+        // so the dial has to carry where the caller is or the profile can only describe the carrier —
+        // which is how a call out from a phone behind NAT came to carry no audio to the far end.
+        for (resolver, expected) in [
+            (
+                FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Trunk))),
+                CallerOrigin::RegisteredPhone,
+            ),
+            (
+                FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Trunk)))
+                    .called_in_from_elsewhere(),
+                CallerOrigin::Elsewhere,
+            ),
+        ] {
+            let finished = run_call_with(
+                resolver,
+                handover(Some("0015550100")),
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                finished.dial_out_callers,
+                vec![expected],
+                "the resolution's caller has to reach the dial, not stop at the lookup"
+            );
         }
     }
 

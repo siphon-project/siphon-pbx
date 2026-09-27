@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A carrier taking a call out: answer the INVITE with plain RTP, send audio, answer the BYE.
+
+  This is the far end of a call the PBX places through a trunk, which nothing in this harness used to
+  provide — an outbound call could only be asserted as far as the dial verb's arguments, never on the
+  media that came back. It answers on its signalled address, the way a carrier does, so its own leg
+  keeps the strict source gate; the caller on the other side of the relay is the one pretending to be
+  behind NAT (invite_out_nat_uac.xml).
+
+  The To-tag is this scenario's to add: SIPp reflects the request's own To header, which on a UAS answer
+  carries no tag of its own.
+
+  siphon-sip also health-probes a gateway with an OPTIONS on this port, which SIPp answers by aborting that
+  call instance (see the `-m` comment where this is run). Nothing here has to handle it: a dial names its
+  own next hop, so where the INVITE goes does not depend on the probe.
+-->
+<scenario name="Carrier answers a call out with plain RTP">
+
+  <recv request="INVITE" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 100 Trying
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=carrier[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:carrier@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-carrier
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=carrier 7261 7261 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- The carrier talks too, so the relay has media to carry back toward the caller. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <recv request="BYE" timeout="30000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

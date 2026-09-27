@@ -24,6 +24,9 @@ use siphon_pbx_flow::model::{
     Block, Edge, Flow, Inbound, Node, Position, RingExtension, Voicemail, VoicemailTarget, port,
 };
 
+// `CallerOrigin` lives with the control plane, because that is where it is acted on.
+use crate::control::CallerOrigin;
+
 /// How long a directly-dialled extension rings before the call gives up.
 const AUTO_RING_SECS: u16 = 30;
 
@@ -40,6 +43,11 @@ pub enum Resolution {
         version: i32,
         flow: Arc<Flow>,
         directory: Arc<StaticDirectory>,
+        /// Whether the INVITE came from one of the organisation's own phones. Settled here because this
+        /// is where the registrar is consulted, and read again when the flow places a call out: the
+        /// caller's own leg is anchored under the dial's media profile, and a phone behind NAT needs a
+        /// different gate there from a carrier. See [`crate::control::CallerOrigin`].
+        caller: CallerOrigin,
     },
     /// No flow claims the number and it is not an extension to ring.
     Unknown,
@@ -139,6 +147,13 @@ impl FlowResolver for DatabaseResolver {
                 Some(source) => registrations::extension_by_source(&self.database, source).await?,
                 None => None,
             };
+            // A stored flow claims the number, and anyone may have dialled it — one of our phones on an
+            // internal number, or a carrier delivering a call to a DID. Which it was still matters: the
+            // flow may place a call out, and the caller's leg is anchored under that dial's profile.
+            let origin = match caller {
+                Some(_) => CallerOrigin::RegisteredPhone,
+                None => CallerOrigin::Elsewhere,
+            };
             if let Some(live) = flows::live_for_number(&self.database, number).await? {
                 let directory = directory::load(&self.database, &live.tenant, now).await?;
                 return Ok(Resolution::Live {
@@ -147,6 +162,7 @@ impl FlowResolver for DatabaseResolver {
                     version: live.version,
                     flow: Arc::new(live.document),
                     directory: Arc::new(directory),
+                    caller: origin,
                 });
             }
             // No stored flow claims the number.
@@ -161,6 +177,7 @@ impl FlowResolver for DatabaseResolver {
                     version: 0,
                     flow: Arc::new(flow),
                     directory: Arc::new(directory),
+                    caller: CallerOrigin::RegisteredPhone,
                 });
             }
             // A call from somewhere that is not one of our phones can still reach an extension of the
@@ -177,6 +194,8 @@ impl FlowResolver for DatabaseResolver {
                     version: 0,
                     flow: Arc::new(flow),
                     directory: Arc::new(directory),
+                    // This branch is reached only because the caller is not one of our phones.
+                    caller: CallerOrigin::Elsewhere,
                 });
             }
             // Nothing here answers on that number, so it is a call going out, which we pay for. It is
@@ -208,6 +227,9 @@ impl FlowResolver for DatabaseResolver {
                 version: live.version,
                 flow: Arc::new(live.document),
                 directory: Arc::new(directory),
+                // A call out is placed only for a caller tied to a live registration, which is the
+                // guard a few lines above: so this flow's caller is one of our own phones.
+                caller: CallerOrigin::RegisteredPhone,
             })
         })
     }

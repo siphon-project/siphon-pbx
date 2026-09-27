@@ -8,6 +8,7 @@
 // Test helpers unwrap: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use siphon_pbx_control::control::CallerOrigin;
 use siphon_pbx_control::prompts::{DatabasePrompts, PromptSource};
 use siphon_pbx_control::resolve::{DatabaseResolver, FlowResolver, Resolution};
 use siphon_pbx_core::audit::Actor;
@@ -303,6 +304,19 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
             Resolution::Live { flow_id: Some(id), .. } if id == &outbound.summary.id
         ),
         "the registered phone did not reach the outbound flow: {resolution:?}"
+    );
+    // And the resolution says the caller is one of our own phones, which is what the dial the flow
+    // places reads to gate the caller's own media: a phone is behind NAT and signals an address its
+    // media never leaves, so a call out that anchored it like a carrier carried no audio at all.
+    assert!(
+        matches!(
+            &resolution,
+            Resolution::Live {
+                caller: CallerOrigin::RegisteredPhone,
+                ..
+            }
+        ),
+        "a call out from a registered phone was not recognised as one: {resolution:?}"
     );
 
     test.finish().await.expect("cleanup");

@@ -6,7 +6,9 @@ use siphon_pbx_core::siphon_sip::ANCHOR_PROFILE;
 use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
-use crate::control::{CallControl, OutboundLeg, RecordingFuture, VerbError, VerbFuture};
+use crate::control::{
+    CallControl, CallerOrigin, OutboundLeg, RecordingFuture, VerbError, VerbFuture,
+};
 
 /// A handed-over call on the control plane.
 pub struct LiveCall {
@@ -102,10 +104,15 @@ impl CallControl for LiveCall {
         })
     }
 
-    fn dial_out(&self, legs: Vec<OutboundLeg>, timeout_ms: u64) -> VerbFuture<'_> {
+    fn dial_out(
+        &self,
+        legs: Vec<OutboundLeg>,
+        caller: CallerOrigin,
+        timeout_ms: u64,
+    ) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                .command("dial", outbound_arguments(&legs, timeout_ms))
+                .command("dial", outbound_arguments(&legs, caller, timeout_ms))
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -301,7 +308,11 @@ fn ring_arguments(aors: &[String], timeout_ms: u64) -> serde_json::Value {
 /// each, and presenting the wrong one leaves the carrier challenging the INVITE however correct the
 /// digest is. siphon-sip resolves a target's identity against the dial's field by field, and injects
 /// the asserted identity after the header policy, so a preset that strips `P-*` cannot drop it.
-fn outbound_arguments(legs: &[OutboundLeg], timeout_ms: u64) -> serde_json::Value {
+fn outbound_arguments(
+    legs: &[OutboundLeg],
+    caller: CallerOrigin,
+    timeout_ms: u64,
+) -> serde_json::Value {
     let targets: Vec<serde_json::Value> = legs
         .iter()
         .map(|leg| {
@@ -333,7 +344,16 @@ fn outbound_arguments(legs: &[OutboundLeg], timeout_ms: u64) -> serde_json::Valu
         // A carrier takes plain RTP at an address it can route to. Without this the phone's own SDP
         // goes out untouched: its crypto lines and its private connection address, neither of which
         // the carrier can use.
-        "profile": siphon_pbx_core::siphon_sip::TRUNK_PROFILE,
+        //
+        // Which profile depends on the caller, because one profile anchors both legs and the caller's
+        // leg is gated by it too. A phone of ours is behind NAT and its `c=` is its LAN address, so its
+        // leg has to be gated on the address its signalling came from or the relay refuses everything it
+        // sends; a carrier forwarding a call in signals an address its media really leaves, and gating
+        // that one on its signalling address would be a guess rather than a fix.
+        "profile": match caller {
+            CallerOrigin::RegisteredPhone => siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_PROFILE,
+            CallerOrigin::Elsewhere => siphon_pbx_core::siphon_sip::TRUNK_PROFILE,
+        },
     })
 }
 
@@ -353,14 +373,38 @@ mod tests {
                 p_asserted_identity: Some("sip:+15550123@carrier.test".to_owned()),
                 headers: Vec::new(),
             }],
+            CallerOrigin::RegisteredPhone,
             30_000,
         );
         let target = &arguments["targets"][0];
         assert_eq!(target["from"], "sip:account@carrier.test");
         assert_eq!(target["p_asserted_identity"], "sip:+15550123@carrier.test");
         assert_eq!(arguments["strategy"], "sequential");
+    }
+
+    #[test]
+    fn a_call_out_from_one_of_our_phones_anchors_the_callers_leg_for_a_phone_behind_nat() {
+        // The one-way-audio fault. A dial anchors both legs under the one profile it names, so naming
+        // the profile that describes only the carrier gated the caller's leg on the private address its
+        // phone signalled — and the relay refused every packet that phone sent. The called party heard
+        // silence for the whole call while the SDP, the ladder and every other counter read healthy.
+        let leg = OutboundLeg {
+            uri: "sip:+15550100@carrier.test".to_owned(),
+            next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
+            from: Some("sip:account@carrier.test".to_owned()),
+            p_asserted_identity: None,
+            headers: Vec::new(),
+        };
+        let legs = [leg];
         assert_eq!(
-            arguments["profile"],
+            outbound_arguments(&legs, CallerOrigin::RegisteredPhone, 30_000)["profile"],
+            serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_PROFILE),
+            "a phone of ours is behind NAT, so its own leg is gated on where its signalling came from"
+        );
+        // A carrier's call that a flow forwards back out is the other shape: it signals an address its
+        // media really leaves, so it keeps the gate that address earns.
+        assert_eq!(
+            outbound_arguments(&legs, CallerOrigin::Elsewhere, 30_000)["profile"],
             serde_json::json!(siphon_pbx_core::siphon_sip::TRUNK_PROFILE)
         );
     }
@@ -376,6 +420,7 @@ mod tests {
         };
         let arguments = outbound_arguments(
             &[leg("first.test", "one"), leg("second.test", "two")],
+            CallerOrigin::RegisteredPhone,
             30_000,
         );
         assert_eq!(arguments["targets"][0]["from"], "sip:one@first.test");
@@ -394,6 +439,7 @@ mod tests {
                 p_asserted_identity: None,
                 headers: Vec::new(),
             }],
+            CallerOrigin::RegisteredPhone,
             30_000,
         );
         let target = &arguments["targets"][0];

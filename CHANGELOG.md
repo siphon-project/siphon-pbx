@@ -54,6 +54,29 @@ All notable changes to siphon-pbx are documented here. The format follows
   transcripts and summaries.
 ### Fixed
 
+- **A call out from a phone behind NAT now carries the caller's voice.** The called party heard silence
+  for the whole call while the caller heard them normally: the SDP was right on both legs, the call
+  answered, the codecs matched, and the call record read clean. The relay was refusing every packet the
+  caller sent.
+
+  A dial anchors **both** legs of the call under the one media profile it names, and the profile named for
+  a call out described the carrier twice and the caller not at all. The caller's leg was therefore gated on
+  the private address the phone puts in its `c=` line, while its media arrives from its NAT's public
+  binding — an address that matches the gate never. A call out placed by one of the organisation's own
+  phones now names a profile whose caller-facing half carries the address its signalling arrived from, so
+  the relay gates and aims that leg where the phone really is. A call out a flow diverts from a carrier
+  keeps the old profile, because a carrier signals an address its media genuinely leaves and gating it on
+  its signalling address would be a guess.
+
+  The gate is *narrowed*, not opened: the carrier-facing leg keeps the strict address gate either way.
+  Widening it would have meant `symmetric`, which siphon-rtp reads from one half of the profile and applies
+  to both legs, so it cannot open the caller's gate without taking the defence off a public plain-RTP leg.
+
+  This was misattributed twice before, to the media engine both times, because the counter that would have
+  shown it read zero until siphon-rtp 0.9.1 began counting what its bridge refuses. The regression test is
+  a SIPp call whose media arrives from an address its own SDP does not name, asserted on the engine's
+  per-leg counters — the property every existing scenario was missing.
+
 - **A caller hears the start of what is played to them, and a mailbox beep no longer treads on the
   greeting.** Audio sent the instant a call is answered goes into a media path that is not carrying
   anything yet: the far end has not started sending, the jitter buffer is empty, and on a leg behind NAT

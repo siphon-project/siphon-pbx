@@ -32,6 +32,11 @@
 #                                      cannot be taken, 403 for another extension's mailbox, 404 for an
 #                                      extension that owns none, and a second 401 for a domain the
 #                                      phone has no credential in
+#   a call out from behind NAT        a registered phone dials an external number and a SIPp carrier
+#                                      answers it with plain RTP. The caller's SDP names an address it
+#                                      does not send from, the way a phone behind NAT does, and the
+#                                      engine's per-leg summary has to show none of its media refused
+#                                      and the carrier's leg transmitting
 #   a SUBSCRIBE for its own mailbox  the counts of the mailbox its extension owns, then a fresh NOTIFY
 #                                      when a message is left in it and another when that message is
 #                                      played back, then Expires: 0 and the terminating NOTIFY
@@ -133,6 +138,10 @@ fail() {
 
 finish() {
   local status=$?
+  # The carrier SIPp runs detached and outside the compose project, so `compose down` never reaches it.
+  if [ -n "${carrier_container:-}" ]; then
+    docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+  fi
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
     printf 'logs of the stack and of each SIPp run are in %s\n' "$work" >&2
@@ -262,11 +271,16 @@ place_answered_call() {
   fi
 }
 
-# register_phone <sip domain> <extension> <password> [timeout]: a phone REGISTERs with digest auth.
-# Exit 0 when it gets the 200 OK, non-zero otherwise. siphon-sip challenges with the SIP domain as the
-# realm (the minimal REGISTER script) and verifies the digest against the sip_credentials view.
+# register_phone <sip domain> <extension> <password> [timeout] [local port]: a phone REGISTERs with
+# digest auth. Exit 0 when it gets the 200 OK, non-zero otherwise. siphon-sip challenges with the SIP
+# domain as the realm (the minimal REGISTER script) and verifies the digest against the sip_credentials
+# view.
+#
+# The local port is a parameter because the registrar keys the binding on the connection's own source, and
+# a call out is placed only for a caller tied to a live registration: a phone that means to call has to
+# register from the port it will call from.
 register_phone() {
-  local domain="$1" extension="$2" password="$3" timeout="${4:-30s}"
+  local domain="$1" extension="$2" password="$3" timeout="${4:-30s}" port_local="${5:-5071}"
   cp "$here/register_uac.xml" "$work/scenarios/register_uac.xml"
   # A token unique to this run goes in the Via branch (register_uac.xml explains why SIPp's own
   # [branch] is not enough): without it, two runs from the same port are one SIP transaction and the
@@ -275,8 +289,8 @@ register_phone() {
   docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf /scenarios/register_uac.xml -inf /scenarios/register.csv -au "$extension" -ap "$password" \
-    -m 1 -timeout "$timeout" -i 127.0.0.1 -p 5071 127.0.0.1:5060 \
-    >"$work/sipp-register-$extension.log" 2>&1
+    -m 1 -timeout "$timeout" -i 127.0.0.1 -p "$port_local" 127.0.0.1:5060 \
+    >"$work/sipp-register-$extension-$port_local.log" 2>&1
 }
 
 # subscribe_refused <expected status> <name> <sip domain> <resource extension> <digest username or "">
@@ -316,6 +330,12 @@ call_record() {
     sleep 0.5
   done
   fail "siphon-pbx kept no record of the call $1"
+}
+
+# engine_log: siphon-rtp's log with the ANSI escapes stripped. The engine colours its own structured
+# fields, so a grep for `field=value` needs them gone; --no-color only takes care of compose's own.
+engine_log() {
+  compose logs --no-color siphon-rtp | sed "s/$(printf '\033')\[[0-9;]*m//g"
 }
 
 # logged <service> <text>: how many of the service's log lines contain the text.
@@ -768,7 +788,7 @@ step "a phone registers with digest auth against the sip_credentials view; a wro
 password_201="$(api_call POST /extensions/201/credential | jq -r .password)"
 [ -n "$password_201" ] && [ "$password_201" != null ] || fail "no credential was issued for extension 201"
 register_phone office.test 201 "$password_201" || {
-  tail -n 40 "$work/sipp-register-201.log" >&2
+  tail -n 40 "$work/sipp-register-201-5071.log" >&2
   fail "extension 201 did not register"
 }
 if register_phone office.test 201 "not-the-password" 5s; then
@@ -790,6 +810,132 @@ done
 api_call GET /extensions/registrations |
   jq -e 'any(.[]; .number == "201" and (.contacts | length) >= 1)' >/dev/null ||
   fail "extension 201's registration reached siphon-pbx with no contact"
+
+step "a call out from a phone behind NAT: its media arrives from an address its SDP never named, and the relay carries it both ways"
+# The one property no other scenario here has, and the whole of a week's one-way audio: the caller's
+# media arrives from a source address its own SDP does not name. A desk phone signals its LAN address in
+# `c=` and sends from its NAT's public binding; a call out anchors the caller's leg as well as the
+# carrier's, so gating the caller on the address it signalled refuses every packet it sends and the
+# called party hears silence for the whole call, with the SIP ladder and the call record both healthy.
+# Asserted on the engine's own per-leg counters, which is the only place it shows.
+grep -q 'c=IN IP4 192\.0\.2\.50' "$here/invite_out_nat_uac.xml" ||
+  fail "invite_out_nat_uac.xml no longer signals an address it does not send from, so this step proves nothing"
+# A call out is tied to the phone that placed it by the source its binding was registered from, so the
+# phone registers from the very port it is about to call from, and that binding has to reach siphon-pbx
+# before the INVITE does or the caller is a stranger and the call is refused.
+register_phone office.test 201 "$password_201" 30s 5075 || {
+  tail -n 40 "$work/sipp-register-201-5075.log" >&2
+  fail "extension 201 did not register from the port it calls out from"
+}
+registered_source=""
+for _ in $(seq 40); do
+  registered_source="$(api_call GET /extensions/registrations |
+    jq -r '[.[] | select(.number == "201") | .contacts[] | .source // empty |
+      select(test(":5075;"))] | first // empty')"
+  if [ -n "$registered_source" ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ -n "$registered_source" ] ||
+  fail "extension 201's binding from port 5075 never reached siphon-pbx with a source, so no call out can \
+be tied to the phone placing it"
+api_call PUT /organisation/dialling-plan \
+  '{"plan":{"country_code":"1","national_prefix":"1","international_prefix":"011"}}' >/dev/null
+carrier_trunk="$(api_call POST /trunks '{
+  "name": "Loopback carrier",
+  "direction": "outbound",
+  "host": "127.0.0.1",
+  "port": 5090,
+  "transport": "udp",
+  "authentication": "ip",
+  "source_networks": ["127.0.0.1"]
+}' | jq -r .id)"
+[ -n "$carrier_trunk" ] && [ "$carrier_trunk" != null ] || fail "the loopback carrier trunk was not created"
+# The dial out's four ports are all optional: a carrier's answer is final, so an unconnected port relays
+# it rather than asking the flow to decide. The ring is long enough that the caller is what ends the call.
+outbound_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" '{
+  name: "Calls going out",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+  ],
+  edges: [{from: "start", port: "next", to: "carrier"}]
+}')")"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
+cp "$here/carrier_uas.xml" "$work/scenarios/carrier_uas.xml"
+cp "$here/invite_out_nat_uac.xml" "$work/scenarios/invite_out_nat_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+# The carrier has to be listening before the INVITE reaches it. Not --rm: its log is read afterwards and a
+# container that removes itself races that.
+#
+# `-m 10` rather than 1, because siphon-sip health-probes a gateway with an OPTIONS on the same port and
+# SIPp's default is to abort that call instance rather than answer it (its `-nd` help lists the rule). The
+# probe is left unanswered deliberately: a dial names its own next hop, so the probe's result changes
+# nothing about where the INVITE goes, and this step is about the media. The allowance is only so a probe
+# does not use up the one call the carrier is here for. Its exit code is meaningless after that, and is not
+# read — the caller getting its 200 is what proves the carrier answered, and the far leg's counters below
+# prove which socket it answered from.
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_uas.xml \
+  -i 127.0.0.1 -p 5090 -mi 127.0.0.1 -mp 6090 \
+  -m 10 -timeout 120s)"
+call_id="e2e-out-$run@example.invalid"
+engine_lines_before="$(engine_log | wc -l)"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_nat_uac.xml \
+  -i 127.0.0.1 -p 5075 -mi 127.0.0.1 -mp 6075 \
+  -s +15550188 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$carrier_container" >"$work/sipp-carrier.log" 2>&1 || true
+  tail -n 40 "$work/sipp-carrier.log" >&2
+  fail "the call out from a phone behind NAT did not complete"
+fi
+docker logs "$carrier_container" >"$work/sipp-carrier.log" 2>&1 || true
+# The engine's per-leg summary for this call, from the log it wrote after the call started. A bridged
+# call is the only shape with two legs, so `leg="far"` names it; everything before it here is a single
+# anchored leg.
+call_legs=""
+for _ in $(seq 30); do
+  call_legs="$(engine_log | tail -n +"$((engine_lines_before + 1))" | grep -E 'leg="(near|far)"' || true)"
+  if printf '%s\n' "$call_legs" | grep -q 'leg="far"'; then
+    break
+  fi
+  sleep 1
+done
+printf '%s\n' "$call_legs" | grep -q 'leg="far"' ||
+  fail "siphon-rtp reported no two-leg call for the call out: $call_legs"
+leg_field() { printf '%s\n' "$call_legs" | grep "leg=\"$1\"" | grep -o "$2=[0-9]\+" | cut -d= -f2 | tail -n 1; }
+near_in="$(leg_field near packets_in)"
+near_dropped="$(leg_field near packets_dropped)"
+far_in="$(leg_field far packets_in)"
+far_out="$(leg_field far packets_out)"
+[ -n "$near_in" ] && [ -n "$near_dropped" ] && [ -n "$far_in" ] && [ -n "$far_out" ] ||
+  fail "siphon-rtp's per-leg summary is missing the counters this step reads: $call_legs"
+# The far leg is the SIPp carrier's own media socket, so the call this step reads is the call it placed.
+printf '%s\n' "$call_legs" | grep 'leg="far"' | grep -q 'remote=127\.0\.0\.1:6090' ||
+  fail "the far leg of the call out is not the carrier's media socket: $call_legs"
+[ "$far_in" -gt 0 ] ||
+  fail "the carrier sent no media, so the reverse direction proves nothing: $call_legs"
+# Without the caller's media there is nothing for the counters below to mean.
+[ "$near_in" -gt 0 ] ||
+  fail "no media from the caller reached the relay at all, so this step proves nothing: $call_legs"
+[ "$near_dropped" = 0 ] ||
+  fail "the relay refused $near_dropped of the caller's $near_in packets: a call out gates the caller's \
+own leg too, and a phone behind NAT sends from an address its SDP does not name"
+[ "$far_out" -gt 0 ] ||
+  fail "the relay forwarded none of the caller's media to the carrier: $call_legs"
+printf '   (caller sent %s, refused %s; carrier received %s, sent %s)\n' \
+  "$near_in" "$near_dropped" "$far_out" "$far_in"
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+jq -e --arg flow "$outbound_flow" '.flow_id == $flow and .dialled_number == "+15550188"' \
+  <<<"$record" >/dev/null || fail "the call out was kept as $record"
 
 step "the extension's own SIP trace holds its REGISTER, called a registration and not a call"
 # The capture is attributed from the message itself: the REGISTER names the organisation's SIP domain

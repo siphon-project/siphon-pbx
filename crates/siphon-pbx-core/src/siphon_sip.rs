@@ -31,10 +31,32 @@ pub const CREDENTIAL_QUERY: &str =
 /// entry the app would fall back to `voice_ai`, whose bridge and DSP flags do not belong on a prompt leg.
 pub const ANCHOR_PROFILE: &str = "ivr_anchor";
 
-/// The profile a leg toward a carrier is dialled with. A trunk takes plain RTP, while a desk phone may
-/// insist on SRTP, so the call is anchored at siphon-rtp and the two are bridged: without it the
-/// phone's own SDP goes to the carrier untouched, crypto lines, private `c=` address and all.
+/// The profile a call out is dialled with when the caller is **not** one of the organisation's own
+/// phones — a carrier delivering a call that a flow forwards on. A trunk takes plain RTP, while a desk
+/// phone may insist on SRTP, so the call is anchored at siphon-rtp and the two are bridged: without it
+/// the phone's own SDP goes to the carrier untouched, crypto lines, private `c=` address and all.
+///
+/// Both parties here signal an address their media really comes from, so both keep the strict gate. A
+/// call out placed by one of our own phones does not: see [`PHONE_TO_TRUNK_PROFILE`].
 pub const TRUNK_PROFILE: &str = "trunk";
+
+/// The profile a call out placed by one of the organisation's own phones is dialled with: the caller is
+/// a phone behind NAT, the dialled party a carrier.
+///
+/// It exists because a dial's profile describes **both** legs of the call, and those two legs are not
+/// alike here. [`TRUNK_PROFILE`] describes the carrier correctly and the caller not at all: a phone
+/// signals its LAN address in `c=` and then sends its media from its NAT's public binding, so the strict
+/// gate refuses every packet it sends. That is not a quality problem, it is the whole of the caller's
+/// audio — the called party hears silence for the entire call while every other counter reads healthy,
+/// which is what made it take a week to find.
+///
+/// The fix is one field, on the half of the profile that faces the caller: its `received_from` gates and
+/// aims the caller's leg at the address siphon-sip saw its signalling arrive from. The `answer` half stays
+/// as [`TRUNK_PROFILE`]'s, so the carrier keeps the gate its signalled address earns. Neither leg is
+/// widened to `symmetric`: that flag is read from the `answer` half only and applies to both directions at
+/// once, so it cannot open the caller's gate without opening the carrier's too. The private items in this
+/// module carry the detail — see the `MediaProfile` type and the `PHONE_RECEIVED_FROM` constant.
+pub const PHONE_TO_TRUNK_PROFILE: &str = "phone_to_trunk";
 
 /// The profile a leg toward one of the organisation's own phones is dialled with. Anchored for the
 /// same reason, and left on SRTP because that is what a phone that asked for it expects back.
@@ -805,6 +827,21 @@ struct Engine<'a> {
 
 /// A user-defined media profile: siphon-sip applies the `offer` flags to an incoming offer and the
 /// `answer` flags to the SDP it returns.
+///
+/// **One profile describes both legs of an anchored call, and its two halves do not describe the same
+/// party.** For a dial siphon-sip builds the engine's `offer` from the `offer` half and its `answer`
+/// from the `answer` half, and the engine reads each half against a different leg:
+///
+/// - the `offer` half's SDP settings (`transport_protocol`, `ice`, `dtls`, `replace`) shape what the
+///   **dialled** party is offered, while its [`NgFlags::received_from`] gates and aims the **caller's**
+///   leg — the offer is the caller's, so the address it was received from is the caller's;
+/// - the `answer` half's SDP settings shape what the **caller** is answered with, and its
+///   `received_from` gates and aims the **dialled** party's leg.
+///
+/// The gate *policy* (`flags`, so `symmetric`) is the exception: the engine takes it from the `answer`
+/// half alone and applies it to both legs, so it cannot be set for one party only. Writing the two
+/// halves as copies of each other therefore describes one party twice and the other never, which is
+/// exactly how a call out from a NAT'd phone came to carry no audio at all.
 #[derive(Serialize)]
 struct MediaProfile {
     offer: NgFlags,
@@ -823,12 +860,18 @@ struct NgFlags {
     /// is what a single anchored leg wants; a bridged pair names it, so each side gets what it takes.
     #[serde(skip_serializing_if = "Option::is_none")]
     transport_protocol: Option<&'static str>,
-    /// Source-gate flags for the leg. Empty keeps siphon-rtp's default gate, which accepts media only
+    /// Source-gate flags for the call. Empty keeps siphon-rtp's default gate, which accepts media only
     /// from the address the SDP signalled. See [`PHONE_GATE`].
+    ///
+    /// Read from the `answer` half only, and applied to **both** legs — see [`MediaProfile`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     flags: Vec<&'static str>,
-    /// Carry the address siphon-sip saw this party's signalling arrive from to the media engine, as
-    /// rtpengine's `received-from`. See [`PHONE_RECEIVED_FROM`].
+    /// Carry the address siphon-sip saw a party's signalling arrive from to the media engine, as
+    /// rtpengine's `received-from`, to gate and aim that party's leg.
+    ///
+    /// **Which party depends on the half this sits in**, and it is not the half's own party: on the
+    /// `offer` half it is the caller's address, on the `answer` half the dialled party's. See
+    /// [`MediaProfile`] and [`PHONE_RECEIVED_FROM`].
     #[serde(skip_serializing_if = "is_false")]
     received_from: bool,
 }
@@ -848,11 +891,18 @@ fn is_false(value: &bool) -> bool {
 /// It is the weakest of siphon-rtp's gates, so it is set on this profile only: a trunk signals a
 /// routable address and keeps the strict gate.
 ///
+/// **It cannot be set for one party alone.** siphon-rtp reads the gate policy from the `answer` half of
+/// the profile and installs it on both legs of the call ([`MediaProfile`]), so putting it on a profile
+/// whose dialled party is a carrier would open the carrier's gate as well. That is why a call out from a
+/// phone reaches for the source hint instead — see [`PHONE_TO_TRUNK_PROFILE`].
+///
 /// It is kept **beside** [`PHONE_RECEIVED_FROM`] rather than replaced by it, deliberately: see there.
 const PHONE_GATE: &str = "symmetric";
 
-/// Whether a leg toward one of the organisation's own phones carries `received-from`: the address
-/// siphon-sip saw that phone's signalling arrive from.
+/// Whether a phone's own leg carries `received-from`: the address siphon-sip saw that phone's
+/// signalling arrive from. Set on the half of the profile that faces the phone, whichever that is —
+/// the `answer` half when the phone is the party being dialled, the `offer` half when the phone is the
+/// caller and a carrier is being dialled ([`PHONE_TO_TRUNK_PROFILE`]).
 ///
 /// Worth carrying now that the hop prepends the phone's real address (see [`TlsListener`]); before that
 /// the hint was the proxy's own, which is no phone's media source and a worse guess than the private one.
@@ -873,6 +923,12 @@ const PHONE_GATE: &str = "symmetric";
 /// counter reading healthy. Nothing on a loopback stack can prove that does not happen; one live call
 /// from a NATed phone can, and that is the order to do it in. The hint costs nothing while the gate is
 /// open: it can only change where the relay aims before the latch takes over, never what it accepts.
+///
+/// **On [`PHONE_TO_TRUNK_PROFILE`] there is no `symmetric`, so there the hint *is* the gate** — and that
+/// is the point rather than a compromise. The alternative on that profile is not a looser gate but no
+/// audio at all: the caller's leg is gated on the private address the phone signalled, which matches
+/// nothing it will ever send. A phone whose media leaves a different public address than its signalling
+/// is no worse off than it already is, and every other phone starts being heard.
 const PHONE_RECEIVED_FROM: bool = true;
 
 /// The plain single-leg anchor: strip ICE and DTLS (a SIP desk phone offers neither) and let siphon-rtp
@@ -892,16 +948,21 @@ fn anchor_profile() -> MediaProfile {
     }
 }
 
-/// A leg dialled toward `transport`, anchored at siphon-rtp so the relay owns the addresses and the
-/// crypto rather than passing the other leg's SDP through, gated by `gate` on ingress and optionally
-/// carrying the address that party's signalling arrived from. See [`TRUNK_PROFILE`], [`PHONE_PROFILE`],
-/// [`PHONE_GATE`], [`PHONE_RECEIVED_FROM`].
+/// A call dialled toward `transport`, anchored at siphon-rtp so the relay owns the addresses and the
+/// crypto rather than passing the other leg's SDP through, gated by `gate` on ingress.
+///
+/// The two source hints are named for the party each one governs rather than for the half it is written
+/// into, because those are not the same thing: `caller_source_hint` lands on the `offer` half and
+/// `dialled_source_hint` on the `answer` half. [`MediaProfile`] has the whole mapping. See
+/// [`TRUNK_PROFILE`], [`PHONE_TO_TRUNK_PROFILE`], [`PHONE_PROFILE`], [`PHONE_GATE`],
+/// [`PHONE_RECEIVED_FROM`].
 fn bridged_profile(
     transport: &'static str,
     gate: Option<&'static str>,
-    received_from: bool,
+    caller_source_hint: bool,
+    dialled_source_hint: bool,
 ) -> MediaProfile {
-    let flags = move || NgFlags {
+    let flags = move |received_from: bool| NgFlags {
         ice: "remove",
         dtls: "off",
         replace: vec!["origin", "session-connection"],
@@ -910,8 +971,8 @@ fn bridged_profile(
         received_from,
     };
     MediaProfile {
-        offer: flags(),
-        answer: flags(),
+        offer: flags(caller_source_hint),
+        answer: flags(dialled_source_hint),
     }
 }
 
@@ -1116,12 +1177,27 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             reap_orphans_at_startup: true,
             profiles: BTreeMap::from([
                 (ANCHOR_PROFILE, anchor_profile()),
-                // A carrier's media often leaves a different address than its signalling, so no hint
-                // there: it would aim the relay at the wrong host for the whole pre-latch window.
-                (TRUNK_PROFILE, bridged_profile("RTP/AVP", None, false)),
+                // Neither party takes a hint: a carrier's media often leaves a different address than
+                // its signalling, so the hint would aim the relay at the wrong host for the whole
+                // pre-latch window — and gate it there, which is worse.
+                (
+                    TRUNK_PROFILE,
+                    bridged_profile("RTP/AVP", None, false, false),
+                ),
+                // The same call out, placed by one of our own phones: the caller takes the hint (it is
+                // behind NAT and its `c=` is unusable), the carrier still takes none.
+                (
+                    PHONE_TO_TRUNK_PROFILE,
+                    bridged_profile("RTP/AVP", None, PHONE_RECEIVED_FROM, false),
+                ),
                 (
                     PHONE_PROFILE,
-                    bridged_profile("RTP/SAVP", Some(PHONE_GATE), PHONE_RECEIVED_FROM),
+                    bridged_profile(
+                        "RTP/SAVP",
+                        Some(PHONE_GATE),
+                        PHONE_RECEIVED_FROM,
+                        PHONE_RECEIVED_FROM,
+                    ),
                 ),
             ]),
         },
@@ -1430,11 +1506,13 @@ mod tests {
         let config = rendered();
         let profiles = &config["media"]["profiles"];
         for direction in ["offer", "answer"] {
-            assert_eq!(
-                text(&profiles[TRUNK_PROFILE][direction]["transport_protocol"]),
-                "RTP/AVP",
-                "a carrier takes plain RTP ({direction})"
-            );
+            for carrier in [TRUNK_PROFILE, PHONE_TO_TRUNK_PROFILE] {
+                assert_eq!(
+                    text(&profiles[carrier][direction]["transport_protocol"]),
+                    "RTP/AVP",
+                    "a carrier takes plain RTP ({carrier}, {direction})"
+                );
+            }
             assert_eq!(
                 text(&profiles[PHONE_PROFILE][direction]["transport_protocol"]),
                 "RTP/SAVP",
@@ -1474,11 +1552,16 @@ mod tests {
                 gates.contains(&PHONE_GATE),
                 "a phone behind NAT answers with its LAN address, so its leg latches ({direction})"
             );
-            // The weakest gate is set on the one leg that cannot do without it, and nowhere else.
-            assert!(
-                profiles[TRUNK_PROFILE][direction]["flags"].is_null(),
-                "a carrier signals a routable address and keeps the strict gate ({direction})"
-            );
+            // The weakest gate is set on the one profile that cannot do without it, and nowhere else.
+            // It cannot be narrowed to one leg, so a profile whose dialled party is a carrier never
+            // carries it: that would take the carrier's gate off too.
+            for carrier in [TRUNK_PROFILE, PHONE_TO_TRUNK_PROFILE] {
+                assert!(
+                    profiles[carrier][direction]["flags"].is_null(),
+                    "a carrier signals a routable address and keeps the strict gate \
+                     ({carrier}, {direction})"
+                );
+            }
             assert!(
                 profiles[ANCHOR_PROFILE][direction]["flags"].is_null(),
                 "the prompt anchor keeps the strict gate ({direction})"
@@ -1518,6 +1601,36 @@ mod tests {
                 .map(text)
                 .collect();
             assert!(gates.contains(&PHONE_GATE), "{direction}");
+        }
+    }
+
+    #[test]
+    fn a_call_out_from_a_phone_gates_the_callers_own_leg_on_where_its_signalling_came_from() {
+        // The one-way-audio fault. A call out was dialled with a profile whose two halves were written
+        // as copies of each other, so it described the carrier twice and the caller never: the caller's
+        // leg — a phone behind NAT — was gated on the private address it put in `c=`, which matches
+        // nothing it ever sends. Every packet it sent was refused at the relay's source gate and the
+        // called party heard silence for the whole call, with the SDP correct on both legs, the call
+        // answered, and only one per-leg counter to show it.
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        let out_from_phone = &profiles[PHONE_TO_TRUNK_PROFILE];
+        assert_eq!(
+            out_from_phone["offer"]["received_from"].as_bool(),
+            Some(true),
+            "the offer half's hint is the caller's address, so it gates the phone's own leg"
+        );
+        assert!(
+            out_from_phone["answer"]["received_from"].is_null(),
+            "the answer half's hint is the carrier's, whose media need not leave its signalling address"
+        );
+        // And the profile that keeps both gates on the signalled address is still there, for a call out
+        // whose caller is not a phone of ours: a carrier's call that a flow forwards on.
+        for direction in ["offer", "answer"] {
+            assert!(
+                profiles[TRUNK_PROFILE][direction]["received_from"].is_null(),
+                "a call out from anywhere but our own phones takes no hint ({direction})"
+            );
         }
     }
 
