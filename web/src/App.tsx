@@ -14,6 +14,7 @@ import { clearDirectory, useDirectory } from "./directory";
 import { FlowEditor } from "./editor/FlowEditor";
 import { Console } from "./operator/Console";
 import { OperatorSetup } from "./operator/OperatorSetup";
+import { AiProviders } from "./pages/AiProviders";
 import { Calls } from "./pages/Calls";
 import { Extensions } from "./pages/Extensions";
 import { Flows } from "./pages/Flows";
@@ -260,6 +261,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
       label: "System",
       entries: [
         { to: "/trunks", label: "Trunks", icon: "server" },
+        { to: "/ai-providers", label: "AI providers", icon: "braces" },
         { to: "/tokens", label: "API tokens", icon: "shield" },
         { to: "/settings", label: "Settings", icon: "settings" },
       ],
@@ -276,6 +278,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   else if (path.startsWith("/voicemail")) page = <Mailboxes />;
   else if (path.startsWith("/prompts")) page = <Prompts />;
   else if (path.startsWith("/trunks")) page = <Trunks />;
+  else if (path.startsWith("/ai-providers")) page = <AiProviders />;
   else if (path.startsWith("/tokens")) page = <Tokens />;
   else if (path.startsWith("/settings")) page = <Settings me={me} />;
   else page = <Flows />;

@@ -21,5 +21,6 @@ siphon-control-client.workspace = true
 siphon-pbx-core = { path = "../siphon-pbx-core" }
 siphon-pbx-flow = { path = "../siphon-pbx-flow" }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+# io-util is for the tests' stub speech endpoint on loopback, so nothing here reaches a real provider.
+tokio = { workspace = true, features = ["fs", "io-util"] }
 tracing.workspace = true

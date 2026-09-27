@@ -564,3 +564,171 @@ async fn replaced_audio_gets_its_own_file_and_the_sweep_removes_what_nothing_ref
 
     test.finish().await.expect("cleanup");
 }
+
+/// A prompt spoken from text reaches the media engine exactly as a recorded one does: one file on the
+/// shared volume, named by the digest of its audio, holding the bytes the provider produced.
+///
+/// This is the whole claim that "a generated prompt is an ordinary prompt". The store is content
+/// addressed and knows nothing of where audio came from, so once the prompt row exists there is no
+/// second path and nothing to keep working: playing it needs no provider and no network, which is what
+/// lets a PBX with generated prompts run air-gapped.
+#[tokio::test]
+async fn a_prompt_spoken_from_text_reaches_the_engine_as_an_ordinary_prompt_file() {
+    use siphon_pbx_core::ai::providers::{
+        self as providers, ApiKey, Hosting, ProviderKind, ProviderSettings, VoiceSettings,
+    };
+    use siphon_pbx_core::ai::speech;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (test, tenant, user) = set_up().await;
+    let database = &test.database;
+    let directory = PromptDirectory::new("generated");
+    let key = MasterKey::new([0x3c; 32]);
+    // Larger than an inline blob can carry, so the file path is the only way it could reach the engine.
+    let audio = wav(30_000, 1);
+    assert!(audio.len() > 400 * 1024, "{} bytes", audio.len());
+
+    // A stub speech endpoint on loopback: nothing in this suite reaches a real provider.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the stub endpoint");
+    let base_url = format!(
+        "http://{}",
+        listener.local_addr().expect("the stub's address")
+    );
+    let answered = audio.clone();
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buffer = [0u8; 8192];
+        let mut seen = Vec::new();
+        loop {
+            let count = match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            seen.extend_from_slice(&buffer[..count]);
+            let text = String::from_utf8_lossy(&seen).into_owned();
+            if let Some(head_end) = text.find("\r\n\r\n") {
+                let length: usize = text
+                    .to_ascii_lowercase()
+                    .split("content-length:")
+                    .nth(1)
+                    .and_then(|rest| rest.split("\r\n").next())
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(0);
+                if seen.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            answered.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(&answered).await;
+        let _ = stream.flush().await;
+    });
+
+    let provider = providers::create(
+        database,
+        Actor::Operator(&user),
+        &tenant,
+        Some(&key),
+        &ProviderSettings {
+            name: "Our own box".to_owned(),
+            kind: ProviderKind::OpenAiCompatible,
+            hosting: Hosting::Local,
+            base_url: base_url.clone(),
+            api_key: Some(ApiKey::new("sk-the-key")),
+        },
+    )
+    .await
+    .expect("the provider");
+    let voice = providers::create_voice(
+        database,
+        Actor::Operator(&user),
+        &tenant,
+        &VoiceSettings {
+            name: "Receptionist".to_owned(),
+            provider_id: provider.id.clone(),
+            model: "a-speech-model".to_owned(),
+            voice: Some("a-voice".to_owned()),
+        },
+    )
+    .await
+    .expect("a voice");
+
+    let spoken = speech::generate(
+        database,
+        Some(&key),
+        &tenant,
+        &voice.id,
+        "Thank you for calling. Nobody is available to take your call.",
+    )
+    .await
+    .expect("speak the text");
+    let prompt = prompts::create_generated(
+        database,
+        Actor::Operator(&user),
+        &tenant,
+        "Spoken greeting",
+        &spoken,
+    )
+    .await
+    .expect("store the prompt");
+
+    // From here on nothing knows it was generated: the same store, the same digest naming, the same path.
+    let digest = prompts::digest(database, &tenant, &prompt.id)
+        .await
+        .expect("the prompt's digest");
+    let store = DatabasePrompts::new(database.clone(), directory.0.clone());
+    let path = store
+        .file(&tenant, &prompt.id)
+        .await
+        .expect("put the prompt where the engine reads it");
+    assert_eq!(path, directory.path_of(&format!("{digest}.wav")));
+    assert_eq!(directory.files(), vec![format!("{digest}.wav")]);
+    // What is on the volume is what the provider produced, whole.
+    assert_eq!(
+        std::fs::read(&path).expect("read the written prompt"),
+        audio
+    );
+
+    // Asked again it is the same file, untouched, and the endpoint is never reached a second time: the
+    // stub only ever answers once, and a play that needed it would hang rather than succeed.
+    let before = std::fs::metadata(&path).expect("metadata").modified().ok();
+    assert_eq!(
+        store
+            .file(&tenant, &prompt.id)
+            .await
+            .expect("ask for it again"),
+        path
+    );
+    assert_eq!(
+        std::fs::metadata(&path).expect("metadata").modified().ok(),
+        before
+    );
+
+    // And the sweep keeps it, because a prompt still hashes to it: deleting the provider and the voice
+    // changes nothing about the audio already in the library.
+    providers::delete(database, Actor::Operator(&user), &tenant, &provider.id)
+        .await
+        .expect("delete the provider");
+    let removed = siphon_pbx_control::prompts::sweep(database, &directory.0)
+        .await
+        .expect("sweep");
+    assert_eq!(removed, 0);
+    assert_eq!(directory.files(), vec![format!("{digest}.wav")]);
+    assert_eq!(
+        store
+            .file(&tenant, &prompt.id)
+            .await
+            .expect("it still plays with no provider at all"),
+        path
+    );
+
+    test.finish().await.expect("cleanup");
+}

@@ -6,6 +6,44 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **An organisation can configure its own AI providers, and write a prompt instead of recording one.**
+  Type what the prompt should say, pick a voice, and the audio joins the announcement library as an
+  ordinary prompt: the same row, the same conversion to 16-bit PCM, the same content-addressed store the
+  media engine plays from. There is no second path — once written, a prompt is indistinguishable from a
+  recorded one to everything downstream, so **playing it needs no network at all** and a PBX whose
+  prompts exist runs air-gapped as before.
+
+  **Local and hosted are the same kind of thing.** A provider is a kind (which interface the endpoint
+  speaks), a base URL and a key, so an OpenAI-compatible endpoint on the organisation's own hardware is
+  configured exactly as a hosted service is, with an address of its own. Three interfaces are
+  implemented, each read from its published documentation rather than guessed from another's shape: they
+  differ in where the model and the output format go, in the word in front of the key in
+  `Authorization`, and in whether a dated version header is required.
+
+  **Nothing here is required, and the console says so.** No provider configured is the normal state.
+  Where a provider is configured, the page and the editor say what leaves the machine and name the host
+  it goes to: for writing a prompt that is **the text and nothing else** — no call audio, no caller
+  information. The wording is scoped to writing prompts deliberately, because the features this is a
+  foundation for would send a caller's *voice* off the machine, which is a different thing to agree to
+  and will need its own wording.
+
+  **A key is write-only and sealed** under the master key with the table, the column and the provider's
+  row bound to it, like a trunk's password: it goes in a body and never comes back out in one, and a
+  provider as read back says only whether it has one. Two rules are enforced rather than advised — plain
+  HTTP only to an endpoint declared local, and a key only over `https` or to a loopback address written
+  out, since a key in clear text would be worse than no feature.
+
+  **A failed generation leaves nothing behind**, and not because anything is cleaned up: the endpoint is
+  called and its answer checked to be a WAV file before a prompt row exists, so there is no row, no file
+  and no half-written audio to undo. The editor shows the provider's own reason, read out of its answer,
+  with the key scrubbed from it in case the endpoint echoed the header back. Every outbound call carries
+  one deadline covering resolution, handshake, request and response, and a ceiling on the response, since
+  a prompt is seconds of audio and an endpoint is not trusted to agree.
+
+  Out of scope, and not built: speech recognition, language models in a call, voice bots, smart IVR,
+  transcripts and summaries.
 ### Fixed
 
 - **A caller who leaves no message is no longer a flow error, and a recording that lost one now says

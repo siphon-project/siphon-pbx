@@ -3,8 +3,10 @@
 // handed back to be picked in the block.
 
 import { Drawer } from "../components/Drawer";
+import { Modal } from "../components/Modal";
 import type { Directory } from "../directory";
 import { PromptEditor } from "../resources/PromptEditor";
+import { PromptFromTextField } from "../resources/PromptFromText";
 import { PromptAudio, PromptUpload } from "../resources/PromptUpload";
 import { QueueEditor } from "../resources/QueueEditor";
 import { ScheduleEditor, useOrganisationZone } from "../resources/ScheduleEditor";
@@ -45,6 +47,9 @@ export function ResourceDrawer({
       return prompt ? (
         <PromptEditor prompt={prompt} title={prompt.name} frame={Drawer} onClose={onClose}>
           <PromptAudio prompt={prompt} />
+          {/* Rewriting from text opens as a dialog over the drawer, not in it: the drawer is already
+              the flow editor's own panel. */}
+          <PromptFromTextField prompt={prompt} dialog={Modal} />
         </PromptEditor>
       ) : null;
     }

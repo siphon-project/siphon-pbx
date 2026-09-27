@@ -236,6 +236,32 @@ invalidate anything; what that leaves behind is audio no prompt hashes to any mo
 sweeps once before it takes calls. Outside compose, mount the same directory at the same path in both
 and set `SIPHON_PBX_PROMPTS_DIR` (default `/prompts`): writable by siphon-pbx, readable by the engine.
 
+## AI providers
+
+An organisation configures its own providers, and today one thing uses them: a prompt written as text
+instead of recorded. A provider is a *kind* (which interface the endpoint speaks), a base URL and a key
+sealed under the master key like a trunk's password, so an endpoint on the organisation's own hardware is
+configured exactly as a hosted service is. A *voice* is a name of the organisation's own over a provider's
+model, and it is what the prompt editor offers.
+
+**A generated prompt is an ordinary prompt.** The endpoint is called, its answer is checked to be a WAV
+file, and only then is a prompt row written — through the same function an upload goes through, into the
+same content-addressed store above. So the call path is untouched, playing a written prompt needs no
+network, and a generation that fails leaves nothing behind because nothing was created yet. The editor
+shows the provider's own reason, read out of its answer.
+
+The provider row is deliberately about the *connection* rather than about speech: a later feature that
+recognises speech or asks a language model on the same account adds a child table beside the voices rather
+than a second provider to configure and a second key to rotate. What leaves the machine today is the
+prompt text and nothing else — no call audio, no caller information — and the console says so, naming the
+host it goes to. The features this is a foundation for would send a caller's voice off the machine, which
+is a different thing for an organisation to agree to, so the wording stays scoped to what exists.
+
+Outbound HTTP goes over one request on one connection with a deadline and a response ceiling
+(`ai::https`), built on the hyper already compiled in, with the root certificates bundled so a distroless
+image can verify one. It follows no redirects: a redirect would send the organisation's key to a host it
+did not configure.
+
 ## Call flows
 
 A call flow is a graph: nodes are blocks, each block has typed output ports, and an edge connects a

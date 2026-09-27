@@ -27,4 +27,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# The tests stand up a stub speech endpoint on loopback, so nothing here reaches a real provider.
+tokio = { workspace = true, features = ["io-util"] }
 tower.workspace = true

@@ -17,6 +17,9 @@ workspace = true
 postgres-tests = []
 
 [dependencies]
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 jiff.workspace = true
 md-5.workspace = true
 ring.workspace = true
@@ -25,6 +28,8 @@ serde_json.workspace = true
 serde_yaml_ng.workspace = true
 siphon-pbx-flow = { path = "../siphon-pbx-flow" }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 tokio-postgres.workspace = true
+tokio-rustls.workspace = true
 tracing.workspace = true
+webpki-roots.workspace = true

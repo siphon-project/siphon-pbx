@@ -19,7 +19,19 @@ members = [
 # md-5 is approved for the MD5 HA1 of SIP digest credentials, which phones still use; it is already
 # compiled in through the Postgres driver (postgres-protocol), so it adds no new code. SHA-256 comes
 # from ring.
+# hyper, hyper-util, http-body-util, tokio-rustls and webpki-roots are the outbound HTTPS client an
+# organisation's configured speech provider is called over. Every one of them was already compiled
+# into this binary before it was named here, so none is a new edge in the dependency graph: axum
+# brings hyper (with `server` and `http1`), hyper-util and http-body-util, and siphon-control-client
+# brings tokio-rustls, rustls and webpki-roots through tokio-tungstenite. Naming them adds hyper's
+# `client` and rustls's `ring` and `tls12`, which compile more of crates already there. rustls's
+# `ring` resolves to the ring above, so the one cryptography implementation in this binary seals
+# secrets and speaks TLS. There is no connection pool and no second HTTP implementation: a
+# generation is one request on one connection, bounded by a deadline and a response ceiling.
 axum ={ version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
+http-body-util = "0.1.5"
+hyper = { version = "1.11.1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 jiff = { version = "0.2.35", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
 md-5 = "0.11.0"
 mime_guess = "2.0.5"
@@ -32,9 +44,11 @@ siphon-control-client = "=0.5.0"
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = "0.7.18"
+tokio-rustls = { version = "0.26.5", default-features = false, features = ["ring", "tls12"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
+webpki-roots = "0.26.11"
 
 [workspace.package]
 version = "0.1.0"

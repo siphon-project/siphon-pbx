@@ -136,6 +136,32 @@ pub async fn create(
     name: &str,
     upload: &[u8],
 ) -> Result<Prompt> {
+    insert(database, by, tenant, name, upload, "prompt.created").await
+}
+
+/// Add a prompt whose audio was spoken from text by a configured voice rather than recorded.
+///
+/// The same storage, the same conversion and the same row as an upload: a generated prompt is an
+/// ordinary prompt from here on, which is what keeps the call path untouched. Only the audit entry
+/// differs, so the log says where the audio came from.
+pub async fn create_generated(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    name: &str,
+    audio: &[u8],
+) -> Result<Prompt> {
+    insert(database, by, tenant, name, audio, "prompt.generated").await
+}
+
+async fn insert(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    name: &str,
+    upload: &[u8],
+    action: &'static str,
+) -> Result<Prompt> {
     let name = clean_name("prompt", name)?;
     let stored = stored_audio(upload)?;
     let mut connection = database.get().await?;
@@ -160,14 +186,7 @@ pub async fn create(
             format!("a prompt named \u{201c}{name}\u{201d} already exists")
         }))?;
     let prompt = from_row(&row)?;
-    audit::record(
-        &transaction,
-        Some(tenant),
-        by,
-        "prompt.created",
-        &prompt.name,
-    )
-    .await?;
+    audit::record(&transaction, Some(tenant), by, action, &prompt.name).await?;
     transaction.commit().await?;
     Ok(prompt)
 }
@@ -302,6 +321,29 @@ pub async fn replace_audio(
     id: &PromptId,
     upload: &[u8],
 ) -> Result<Prompt> {
+    replace(database, by, tenant, id, upload, "prompt.audio_replaced").await
+}
+
+/// Replace a prompt's audio with audio spoken from text, keeping its id and name. As with a new
+/// generated prompt, only the audit entry tells it from a replacement by upload.
+pub async fn replace_audio_generated(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &PromptId,
+    audio: &[u8],
+) -> Result<Prompt> {
+    replace(database, by, tenant, id, audio, "prompt.audio_generated").await
+}
+
+async fn replace(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &PromptId,
+    upload: &[u8],
+    action: &'static str,
+) -> Result<Prompt> {
     check_id(id)?;
     let stored = stored_audio(upload)?;
     let mut connection = database.get().await?;
@@ -324,14 +366,7 @@ pub async fn replace_audio(
         .await?
         .ok_or(Error::NotFound("prompt"))?;
     let prompt = from_row(&row)?;
-    audit::record(
-        &transaction,
-        Some(tenant),
-        by,
-        "prompt.audio_replaced",
-        &prompt.name,
-    )
-    .await?;
+    audit::record(&transaction, Some(tenant), by, action, &prompt.name).await?;
     transaction.commit().await?;
     Ok(prompt)
 }

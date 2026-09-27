@@ -7,6 +7,7 @@
 //! each.
 
 pub mod accounts;
+pub mod ai;
 pub mod api_tokens;
 pub mod audit;
 pub mod base64url;
@@ -114,6 +115,14 @@ uuid_id!(
 uuid_id!(
     /// A trunk of an organisation.
     TrunkId
+);
+uuid_id!(
+    /// An AI provider an organisation has configured.
+    AiProviderId
+);
+uuid_id!(
+    /// A voice an organisation has set up on one of its AI providers.
+    AiVoiceId
 );
 
 /// Whether `text` is a UUID in its canonical hyphenated form. Identifiers in URLs are checked with

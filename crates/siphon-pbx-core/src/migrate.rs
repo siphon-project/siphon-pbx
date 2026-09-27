@@ -257,6 +257,17 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 27,
         sql: include_str!("../migrations/0027_capture_by_the_day.sql"),
     },
+    // Expanding: it only adds the two tables an organisation's AI providers and voices live in. A
+    // release that knows nothing of them configures none, which is the state every organisation is in
+    // until somebody configures one, so nothing it does is affected. `compatible_from` stays at the
+    // previous migration's 27 rather than dropping back: 27 contracts, and an expanding migration after
+    // it cannot make an older release work again.
+    Migration {
+        version: 28,
+        name: "ai providers",
+        compatible_from: 27,
+        sql: include_str!("../migrations/0028_ai_providers.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

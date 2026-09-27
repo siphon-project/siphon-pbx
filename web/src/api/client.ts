@@ -2,6 +2,11 @@
 
 import type { Flow } from "../flow/model";
 import type {
+  AiProvider,
+  AiProviderKindDescription,
+  AiProviderSettings,
+  AiVoice,
+  AiVoiceSettings,
   ApiToken,
   AssertionCredentialJSON,
   CallRecord,
@@ -315,6 +320,29 @@ export const api = {
     rename: (id: string, name: string) => put<Prompt>(`/prompts/${segment(id)}`, { name }),
     remove: (id: string) => remove(`/prompts/${segment(id)}`),
     audioUrl: (id: string) => `/api/v1/prompts/${segment(id)}/audio`,
+    /** Spoken from text by a configured voice. Only the text leaves the machine, and the prompt it makes
+     *  is an ordinary prompt: the same library, the same audio endpoint. */
+    fromText: (name: string, voiceId: string, text: string) =>
+      post<Prompt>(`/prompts/from-text?name=${segment(name)}`, { voice_id: voiceId, text }),
+    /** The same, over a prompt that exists: it keeps its id and name. */
+    replaceAudioFromText: (id: string, voiceId: string, text: string) =>
+      put<Prompt>(`/prompts/${segment(id)}/audio/from-text`, { voice_id: voiceId, text }),
+  },
+
+  /** The AI providers an organisation configures for itself, and the voices on them. A provider's key
+   *  goes in and never comes back out. */
+  ai: {
+    /** What this build can speak to, and what each kind's form needs. */
+    kinds: () => get<AiProviderKindDescription[]>("/ai/provider-kinds"),
+    providers: () => get<AiProvider[]>("/ai/providers"),
+    createProvider: (settings: AiProviderSettings) => post<AiProvider>("/ai/providers", settings),
+    updateProvider: (id: string, settings: AiProviderSettings) =>
+      put<AiProvider>(`/ai/providers/${segment(id)}`, settings),
+    removeProvider: (id: string) => remove(`/ai/providers/${segment(id)}`),
+    voices: () => get<AiVoice[]>("/ai/voices"),
+    createVoice: (settings: AiVoiceSettings) => post<AiVoice>("/ai/voices", settings),
+    updateVoice: (id: string, settings: AiVoiceSettings) => put<AiVoice>(`/ai/voices/${segment(id)}`, settings),
+    removeVoice: (id: string) => remove(`/ai/voices/${segment(id)}`),
   },
 
   mailboxes: {

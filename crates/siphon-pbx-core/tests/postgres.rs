@@ -9,6 +9,10 @@
 
 use serde_json::{Value, json};
 use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged, ResetFor};
+use siphon_pbx_core::ai::providers::{
+    self as providers, ApiKey, Hosting, ProviderKind, ProviderSettings, VoiceSettings,
+};
+use siphon_pbx_core::ai::speech;
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
 use siphon_pbx_core::audit::{self, Actor, AuditScope};
 use siphon_pbx_core::calls::{self, CallRecord};
@@ -45,8 +49,8 @@ use siphon_pbx_core::trunks::{
 };
 use siphon_pbx_core::webauthn::Refusal;
 use siphon_pbx_core::{
-    ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId, base64url, directory, instances,
-    password, prompts, queues, sessions, sip_credentials, totp,
+    AiProviderId, AiVoiceId, ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId, base64url,
+    directory, instances, password, prompts, queues, sessions, sip_credentials, totp,
 };
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
@@ -1209,9 +1213,10 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 27 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
-    // and the day a captured packet is partitioned into. No mailbox reads any of them.
-    assert_eq!(report.applied, vec![23, 24, 25, 26, 27]);
+    // to 28 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // the day a captured packet is partitioned into, and an organisation's AI providers. No mailbox
+    // reads any of them.
+    assert_eq!(report.applied, vec![23, 24, 25, 26, 27, 28]);
     drop(connection);
 
     let listed = extensions::list(&test.database, &tenant)
@@ -3203,7 +3208,9 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        assert_eq!(report.applied, vec![27]);
+        // 27 repartitions the captured traffic; 28 rides along and adds an organisation's AI providers,
+        // which nothing about a capture reads.
+        assert_eq!(report.applied, vec![27, 28]);
     }
 
     // Every partition is a day now, and no month is left for the sweep to wait a month on.
@@ -11790,6 +11797,755 @@ async fn an_outbound_call_is_tied_to_the_connection_its_phone_registered_on() {
             .expect("read"),
         None
     );
+
+    test.finish().await.expect("cleanup");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The AI providers an organisation configures, and prompts spoken from text.
+// ---------------------------------------------------------------------------------------------------
+
+/// A provider on an endpoint of its own, so a test can point one at a stub on loopback.
+fn provider_settings(
+    name: &str,
+    kind: ProviderKind,
+    hosting: Hosting,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> ProviderSettings {
+    ProviderSettings {
+        name: name.to_owned(),
+        kind,
+        hosting,
+        base_url: base_url.to_owned(),
+        api_key: api_key.map(ApiKey::new),
+    }
+}
+
+fn voice_settings(
+    name: &str,
+    provider: &AiProviderId,
+    model: &str,
+    voice: Option<&str>,
+) -> VoiceSettings {
+    VoiceSettings {
+        name: name.to_owned(),
+        provider_id: provider.clone(),
+        model: model.to_owned(),
+        voice: voice.map(str::to_owned),
+    }
+}
+
+/// A provider's key as it is stored, sealed.
+async fn stored_api_key(test: &TestDatabase, id: &AiProviderId) -> Option<Vec<u8>> {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT api_key FROM ai_providers WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await
+        .expect("provider")
+        .get(0)
+}
+
+/// A stub speech endpoint on loopback: it answers each request with `answer` and records what it read.
+///
+/// Deliberately not a real provider. Nothing in this suite reaches the internet, and what the test is
+/// about is the shape of the request we send and what we do with the answer.
+async fn stub_endpoint(
+    answer: Vec<u8>,
+    requests: usize,
+) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the stub endpoint");
+    let base_url = format!(
+        "http://{}",
+        listener.local_addr().expect("the stub's address")
+    );
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        for _ in 0..requests {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let answer = answer.clone();
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buffer = [0u8; 8192];
+                loop {
+                    let count = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => count,
+                    };
+                    seen.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&seen).into_owned();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length: usize = text
+                            .to_ascii_lowercase()
+                            .split("content-length:")
+                            .nth(1)
+                            .and_then(|rest| rest.split("\r\n").next())
+                            .and_then(|value| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        if seen.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let _ = stream.write_all(&answer).await;
+                let _ = stream.flush().await;
+                let _ = sender.send(String::from_utf8_lossy(&seen).into_owned());
+            });
+        }
+    });
+    (base_url, receiver)
+}
+
+/// An HTTP/1.1 answer a stub endpoint gives.
+fn http_answer(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut bytes = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// The column's own check and `BaseUrl::parse` have to agree, or a base URL Rust accepts is a database
+/// error rather than a refusal with a reason. Every form each side produces or rejects is put to both.
+#[tokio::test]
+async fn the_endpoint_address_column_accepts_exactly_what_the_parser_produces() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let connection = test.database.get().await.expect("connection");
+    let tenant: String = connection
+        .query_one(
+            "INSERT INTO tenants (name, time_zone) VALUES ('Example Office', 'UTC') RETURNING id::text",
+            &[],
+        )
+        .await
+        .expect("organisation")
+        .get(0);
+
+    // What the parser hands back, in the canonical form it stores: the column must take all of it.
+    for accepted in [
+        "https://api.example.com",
+        "https://gateway.example.com/speech",
+        "http://127.0.0.1:8000",
+        "http://127.0.0.1:8000/v1",
+        "http://[::1]:8000/v1",
+        "http://192.0.2.7:8000",
+    ] {
+        let parsed = providers::BaseUrl::parse(accepted).expect(accepted);
+        assert_eq!(parsed.as_str(), accepted, "the parser changed {accepted}");
+        let stored = connection
+            .execute(
+                "INSERT INTO ai_providers (tenant_id, name, kind, hosting, base_url)
+                 VALUES ($1::text::uuid, $2, 'openai-compatible', 'local', $3)",
+                &[&tenant.as_str(), &accepted, &accepted],
+            )
+            .await;
+        assert!(stored.is_ok(), "the column refused {accepted}: {stored:?}");
+    }
+
+    // A trailing slash is normalised away rather than refused, and the column refuses the raw form —
+    // which is exactly why the parser's output and not the administrator's typing is what is stored.
+    for (typed, stored_as) in [
+        ("https://api.example.com/", "https://api.example.com"),
+        (
+            "  https://api.example.com/v1/  ",
+            "https://api.example.com/v1",
+        ),
+    ] {
+        let parsed = providers::BaseUrl::parse(typed).expect(typed);
+        assert_eq!(parsed.as_str(), stored_as);
+        let raw = connection
+            .execute(
+                "INSERT INTO ai_providers (tenant_id, name, kind, hosting, base_url)
+                 VALUES ($1::text::uuid, $2, 'openai-compatible', 'local', $3)",
+                &[&tenant.as_str(), &typed, &typed],
+            )
+            .await;
+        assert!(raw.is_err(), "the column took {typed} unnormalised");
+    }
+
+    // What the parser refuses, the column refuses too, so neither side is the only guard.
+    for refused in [
+        "https://api.example.com/v1?key=abc",
+        "https://api.example.com/v1#part",
+        "https://user:secret@api.example.com",
+        "api.example.com",
+        "ftp://api.example.com",
+        "https://",
+        "https://api example.com",
+    ] {
+        assert!(
+            providers::BaseUrl::parse(refused).is_err(),
+            "the parser took {refused}"
+        );
+        let stored = connection
+            .execute(
+                "INSERT INTO ai_providers (tenant_id, name, kind, hosting, base_url)
+                 VALUES ($1::text::uuid, $2, 'openai-compatible', 'local', $3)",
+                &[&tenant.as_str(), &refused, &refused],
+            )
+            .await;
+        assert!(stored.is_err(), "the column took {refused}");
+    }
+
+    // And the column's own rule: plain HTTP only for an endpoint declared local.
+    let exposed = connection
+        .execute(
+            "INSERT INTO ai_providers (tenant_id, name, kind, hosting, base_url)
+             VALUES ($1::text::uuid, 'Exposed', 'deepgram', 'cloud', 'http://speech.example.com')",
+            &[&tenant.as_str()],
+        )
+        .await;
+    assert!(
+        exposed.is_err(),
+        "the column took plain http for a cloud provider"
+    );
+
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+/// A provider's key is sealed to its own row under the master key, and nothing reads it back.
+#[tokio::test]
+async fn a_provider_key_is_sealed_to_its_row_and_never_comes_back_out() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x3c; 32]);
+    const SECRET: &str = "sk_the_organisations_own_key";
+
+    let provider = providers::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &provider_settings(
+            "Speech",
+            ProviderKind::Cartesia,
+            Hosting::Cloud,
+            "https://api.example.com",
+            Some(SECRET),
+        ),
+    )
+    .await
+    .expect("add the provider");
+    assert!(provider.has_api_key);
+    assert_eq!(provider.endpoint_host, "api.example.com");
+    assert_eq!(provider.voices, 0);
+
+    // What is in the column is sealed: the key is not in it, and it opens only in its own row.
+    let sealed = stored_api_key(&test, &provider.id)
+        .await
+        .expect("a sealed key");
+    assert!(
+        !String::from_utf8_lossy(&sealed).contains(SECRET),
+        "the key is stored in the clear"
+    );
+    fn context(row: &str) -> Context<'_> {
+        Context::new("ai_providers", "api_key", row)
+    }
+    assert_eq!(
+        seal::open(&key, &context(provider.id.as_str()), &sealed).expect("open it"),
+        SECRET.as_bytes()
+    );
+    // Not in another row, not in the column trunk passwords live in, and not under another key.
+    let elsewhere = "5d0e7a3c-8b1f-4c2e-9d6a-7f8e9a0b1c2d";
+    assert!(seal::open(&key, &context(elsewhere), &sealed).is_err());
+    assert!(
+        seal::open(
+            &key,
+            &Context::new("trunks", "password", provider.id.as_str()),
+            &sealed
+        )
+        .is_err()
+    );
+    assert!(
+        seal::open(
+            &MasterKey::new([0x5a; 32]),
+            &context(provider.id.as_str()),
+            &sealed
+        )
+        .is_err()
+    );
+
+    // A provider as read back says only whether it has a key, and its JSON carries no field for one.
+    let read = providers::get(database, &tenant, &provider.id)
+        .await
+        .expect("read it back");
+    let json = serde_json::to_string(&read).expect("serialize");
+    assert!(!json.contains(SECRET), "the key leaks into {json}");
+    // No field for the key at all, only whether there is one. (Spelled with the quotes, so the
+    // `has_api_key` this asserts is present does not satisfy it by accident.)
+    assert!(!json.contains("\"api_key\""), "{json}");
+    assert!(json.contains("\"has_api_key\":true"), "{json}");
+    let listed = providers::list(database, &tenant).await.expect("list");
+    let json = serde_json::to_string(&listed).expect("serialize");
+    assert!(!json.contains(SECRET), "the key leaks into {json}");
+
+    // A change that sends no key keeps the stored one, byte for byte.
+    let unchanged = providers::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &provider.id,
+        &provider_settings(
+            "Speech service",
+            ProviderKind::Cartesia,
+            Hosting::Cloud,
+            "https://api.example.com",
+            None,
+        ),
+    )
+    .await
+    .expect("rename it");
+    assert_eq!(unchanged.name, "Speech service");
+    assert!(unchanged.has_api_key);
+    assert_eq!(
+        stored_api_key(&test, &provider.id).await.as_deref(),
+        Some(&sealed[..])
+    );
+
+    // A change that sends one replaces it, and the new sealed value differs even for the same key.
+    providers::update(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &provider.id,
+        &provider_settings(
+            "Speech service",
+            ProviderKind::Cartesia,
+            Hosting::Cloud,
+            "https://api.example.com",
+            Some(SECRET),
+        ),
+    )
+    .await
+    .expect("replace the key");
+    let resealed = stored_api_key(&test, &provider.id).await.expect("a key");
+    assert_ne!(resealed, sealed, "a fresh seal must use a fresh nonce");
+    assert_eq!(
+        seal::open(&key, &context(provider.id.as_str()), &resealed).expect("open it"),
+        SECRET.as_bytes()
+    );
+
+    // Without the master key a provider with a key cannot be stored at all, rather than stored bare.
+    let refused = providers::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &provider_settings(
+            "Second",
+            ProviderKind::Deepgram,
+            Hosting::Cloud,
+            "https://api.example.com",
+            Some(SECRET),
+        ),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+
+    test.finish().await.expect("cleanup");
+}
+
+/// Providers and voices are one organisation's, and a self-hosted endpoint is configured like a hosted
+/// one: the same kind, told apart only by its base URL.
+#[tokio::test]
+async fn providers_and_voices_are_per_organisation_and_local_is_configured_like_hosted() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x3c; 32]);
+
+    let hosted = providers::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &provider_settings(
+            "Hosted speech",
+            ProviderKind::OpenAiCompatible,
+            Hosting::Cloud,
+            "https://api.example.com",
+            Some("sk-hosted"),
+        ),
+    )
+    .await
+    .expect("the hosted provider");
+    let local = providers::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &provider_settings(
+            "Our own box",
+            ProviderKind::OpenAiCompatible,
+            Hosting::Local,
+            "http://127.0.0.1:8000",
+            None,
+        ),
+    )
+    .await
+    .expect("the local provider");
+    assert_eq!(hosted.kind, local.kind);
+    assert!(!local.has_api_key);
+    assert_eq!(local.endpoint_host, "127.0.0.1");
+    assert_eq!(local.hosting, Hosting::Local);
+
+    // A voice on each. This kind needs an identifier beside the model, so one without is refused.
+    let voice = providers::create_voice(
+        database,
+        by,
+        &tenant,
+        &voice_settings(
+            "Receptionist",
+            &hosted.id,
+            "a-speech-model",
+            Some("a-voice"),
+        ),
+    )
+    .await
+    .expect("a voice");
+    assert_eq!(voice.provider_name, "Hosted speech");
+    assert_eq!(voice.endpoint_host, "api.example.com");
+    let refused = providers::create_voice(
+        database,
+        by,
+        &tenant,
+        &voice_settings("Nameless", &hosted.id, "a-speech-model", None),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+    providers::create_voice(
+        database,
+        by,
+        &tenant,
+        &voice_settings("On our box", &local.id, "a-local-model", Some("a-voice")),
+    )
+    .await
+    .expect("a voice on the local provider");
+    assert_eq!(
+        providers::get(database, &tenant, &hosted.id)
+            .await
+            .expect("read back")
+            .voices,
+        1
+    );
+
+    // Another organisation sees none of it and cannot reach any of it by id.
+    let other = TenantId::new(
+        database
+            .get()
+            .await
+            .expect("connection")
+            .query_one(
+                "INSERT INTO tenants (name, time_zone) VALUES ('Other Office', 'Europe/Amsterdam')
+                 RETURNING id::text",
+                &[],
+            )
+            .await
+            .expect("second organisation")
+            .get::<_, String>(0),
+    );
+    assert!(
+        providers::list(database, &other)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert!(
+        providers::list_voices(database, &other)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert!(matches!(
+        providers::get(database, &other, &hosted.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        providers::delete(database, by, &other, &hosted.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        providers::delete_voice(database, by, &other, &voice.id).await,
+        Err(Error::NotFound(_))
+    ));
+    // Nor can it put a voice on another organisation's provider.
+    assert!(matches!(
+        providers::create_voice(
+            database,
+            by,
+            &other,
+            &voice_settings("Borrowed", &hosted.id, "a-model", Some("a-voice"))
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    // And the organisation that owns it can, which is what shows the refusals above are about
+    // ownership rather than about the settings.
+    providers::create_voice(
+        database,
+        by,
+        &tenant,
+        &voice_settings("Second voice", &hosted.id, "a-model", Some("a-voice")),
+    )
+    .await
+    .expect("its own organisation may");
+
+    // A malformed id is "not found" rather than a database error.
+    assert!(matches!(
+        providers::get(database, &tenant, &AiProviderId::new("../../etc/passwd")).await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Deleting a provider takes its voices and its key with it.
+    providers::delete(database, by, &tenant, &hosted.id)
+        .await
+        .expect("delete the provider");
+    assert!(matches!(
+        providers::configured_voice(database, Some(&key), &tenant, &voice.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(
+        providers::list_voices(database, &tenant)
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A prompt spoken from text lands in the announcement library as an ordinary prompt, converted and
+/// measured like an upload, and reads back byte for byte.
+#[tokio::test]
+async fn a_prompt_spoken_from_text_is_stored_and_read_back_like_any_other_prompt() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x3c; 32]);
+    let audio = wav(1500);
+    let (base_url, mut requests) =
+        stub_endpoint(http_answer("200 OK", "audio/wav", &audio), 2).await;
+
+    let provider = providers::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &provider_settings(
+            "Speech",
+            ProviderKind::OpenAiCompatible,
+            Hosting::Local,
+            &base_url,
+            Some("sk-the-key"),
+        ),
+    )
+    .await
+    .expect("the provider");
+    let voice = providers::create_voice(
+        database,
+        by,
+        &tenant,
+        &voice_settings(
+            "Receptionist",
+            &provider.id,
+            "a-speech-model",
+            Some("a-voice"),
+        ),
+    )
+    .await
+    .expect("a voice");
+
+    let spoken = speech::generate(
+        database,
+        Some(&key),
+        &tenant,
+        &voice.id,
+        "  Thank you for calling Example Office.  ",
+    )
+    .await
+    .expect("speak the text");
+    assert_eq!(spoken, audio);
+
+    // The text went, trimmed, with the sealed key opened into the header, and nothing else went.
+    let sent = requests.recv().await.expect("the request the stub read");
+    assert!(
+        sent.starts_with("POST /v1/audio/speech HTTP/1.1\r\n"),
+        "{sent}"
+    );
+    assert!(sent.contains("authorization: Bearer sk-the-key"), "{sent}");
+    assert!(
+        sent.contains("\"input\":\"Thank you for calling Example Office.\""),
+        "{sent}"
+    );
+    assert!(sent.contains("\"response_format\":\"wav\""), "{sent}");
+
+    // Stored through exactly the path an upload takes.
+    let prompt = prompts::create_generated(database, by, &tenant, "Greeting", &spoken)
+        .await
+        .expect("store the prompt");
+    assert_eq!(prompt.duration_ms, 1500);
+    assert_eq!(prompt.sample_rate, 8000);
+    assert_eq!(
+        prompts::audio(database, &tenant, &prompt.id)
+            .await
+            .expect("the stored audio")
+            .wav,
+        audio
+    );
+    // It is in the library like any other, and the prompt store's own accounting knows its digest.
+    assert!(
+        prompts::list(database, &tenant)
+            .await
+            .expect("list")
+            .iter()
+            .any(|listed| listed.id == prompt.id)
+    );
+    let digest = prompts::digest(database, &tenant, &prompt.id)
+        .await
+        .expect("digest");
+    assert!(
+        prompts::digests(database)
+            .await
+            .expect("every digest")
+            .contains(&digest)
+    );
+
+    // Generating over the same prompt keeps its id and its name, so every flow that plays it plays the
+    // new audio.
+    let replaced = speech::generate(database, Some(&key), &tenant, &voice.id, "Second take.")
+        .await
+        .expect("speak again");
+    let same_prompt =
+        prompts::replace_audio_generated(database, by, &tenant, &prompt.id, &replaced)
+            .await
+            .expect("replace the audio");
+    assert_eq!(same_prompt.id, prompt.id);
+    assert_eq!(same_prompt.name, "Greeting");
+
+    // The audit log says where the audio came from, which is the only thing that tells it from an
+    // upload.
+    let entries = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("the audit log");
+    let actions: Vec<&str> = entries.iter().map(|entry| entry.action.as_str()).collect();
+    assert!(actions.contains(&"prompt.generated"), "{actions:?}");
+    assert!(actions.contains(&"prompt.audio_generated"), "{actions:?}");
+    assert!(actions.contains(&"ai_provider.created"), "{actions:?}");
+    assert!(actions.contains(&"ai_voice.created"), "{actions:?}");
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A generation that fails surfaces the provider's own reason and leaves nothing behind.
+#[tokio::test]
+async fn a_failed_generation_says_why_and_adds_no_prompt() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x3c; 32]);
+    const SECRET: &str = "sk_the_wrong_key";
+    let (base_url, _requests) = stub_endpoint(
+        http_answer(
+            "401 Unauthorized",
+            "application/json",
+            br#"{"error":{"message":"Incorrect API key provided."}}"#,
+        ),
+        2,
+    )
+    .await;
+
+    let provider = providers::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &provider_settings(
+            "Speech",
+            ProviderKind::OpenAiCompatible,
+            Hosting::Local,
+            &base_url,
+            Some(SECRET),
+        ),
+    )
+    .await
+    .expect("the provider");
+    let voice = providers::create_voice(
+        database,
+        by,
+        &tenant,
+        &voice_settings(
+            "Receptionist",
+            &provider.id,
+            "a-speech-model",
+            Some("a-voice"),
+        ),
+    )
+    .await
+    .expect("a voice");
+
+    let before = prompts::list(database, &tenant).await.expect("list").len();
+    let refused = speech::generate(database, Some(&key), &tenant, &voice.id, "Hello.").await;
+    let message = match refused {
+        Err(Error::Invalid(message)) => message,
+        other => panic!("expected the provider's refusal, got {other:?}"),
+    };
+    // The provider's own reason, named against the provider, and never the credential.
+    assert!(message.contains("Incorrect API key provided."), "{message}");
+    assert!(message.contains("Speech"), "{message}");
+    assert!(message.contains("401"), "{message}");
+    assert!(!message.contains(SECRET), "the key leaks into {message}");
+
+    // Nothing was written: no prompt, so nothing for the prompt store to hold either.
+    assert_eq!(
+        prompts::list(database, &tenant).await.expect("list").len(),
+        before
+    );
+
+    // Text with nothing to say is refused before anything leaves the machine at all.
+    assert!(matches!(
+        speech::generate(database, Some(&key), &tenant, &voice.id, "   ").await,
+        Err(Error::Invalid(_))
+    ));
+
+    // A voice the organisation does not have is "not found" rather than a call to anywhere.
+    assert!(matches!(
+        speech::generate(
+            database,
+            Some(&key),
+            &tenant,
+            &AiVoiceId::new("5d0e7a3c-8b1f-4c2e-9d6a-7f8e9a0b1c2d"),
+            "Hello."
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+
+    // With no master key the stored key cannot be opened, so nothing is sent bare instead.
+    assert!(matches!(
+        speech::generate(database, None, &tenant, &voice.id, "Hello.").await,
+        Err(Error::Conflict(_))
+    ));
 
     test.finish().await.expect("cleanup");
 }

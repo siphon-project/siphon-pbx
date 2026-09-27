@@ -373,6 +373,83 @@ export interface Prompt {
   created_at: string;
 }
 
+/** Which provider interface an endpoint speaks. It is the dialect, not the company: an endpoint on your
+ *  own hardware that serves the same route is reached with the same kind and a base URL of its own. */
+export type AiProviderKind = "cartesia" | "deepgram" | "openai-compatible";
+
+/** Where an endpoint runs, as the administrator declares it. */
+export type AiProviderHosting = "cloud" | "local";
+
+/** One kind as this build can speak to it: everything the form for it needs, so no request's shape is
+ *  written out a second time in the browser. */
+export interface AiProviderKindDescription {
+  kind: AiProviderKind;
+  default_base_url: string;
+  /** The path a generation appends to the base URL. */
+  speech_path: string;
+  /** Whether a voice on this kind carries a voice identifier beside its model. */
+  needs_a_voice_identifier: boolean;
+}
+
+/** A provider as created or changed. */
+export interface AiProviderSettings {
+  name: string;
+  kind: AiProviderKind;
+  hosting: AiProviderHosting;
+  /** The prefix each call's path is appended to. */
+  base_url: string;
+  /** Write-only. On a change, null keeps the stored key. */
+  api_key: string | null;
+}
+
+/** A provider as read back: whether it has a key, never the key. */
+export interface AiProvider {
+  id: string;
+  name: string;
+  kind: AiProviderKind;
+  hosting: AiProviderHosting;
+  base_url: string;
+  /** The host of `base_url`: where text goes, as a fact rather than a setting. */
+  endpoint_host: string;
+  has_api_key: boolean;
+  /** How many of the organisation's voices are set up on it. */
+  voices: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A voice as created or changed. */
+export interface AiVoiceSettings {
+  name: string;
+  provider_id: string;
+  /** The provider's own model identifier. */
+  model: string;
+  /** The provider's own voice identifier, for a kind whose model does not name the voice. */
+  voice: string | null;
+}
+
+/** A voice as read back, with the provider it is on. */
+export interface AiVoice {
+  id: string;
+  name: string;
+  provider_id: string;
+  provider_name: string;
+  provider_kind: AiProviderKind;
+  provider_hosting: AiProviderHosting;
+  /** Where speaking with this voice sends the text. */
+  endpoint_host: string;
+  model: string;
+  voice: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Text to speak with one of the organisation's voices. */
+export interface PromptFromText {
+  voice_id: string;
+  text: string;
+}
+
 export interface VoicemailMessage {
   id: string;
   caller_number: string | null;

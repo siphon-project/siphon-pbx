@@ -7557,3 +7557,477 @@ async fn a_flow_is_made_either_for_calls_coming_in_or_for_calls_going_out() {
 
     test.finish().await.expect("cleanup");
 }
+
+/// A stub speech endpoint on loopback, answering each request with `answer` and recording what it read.
+/// Nothing in this suite reaches a real provider.
+async fn stub_endpoint(
+    answer: Vec<u8>,
+    requests: usize,
+) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the stub endpoint");
+    let base_url = format!(
+        "http://{}",
+        listener.local_addr().expect("the stub's address")
+    );
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        for _ in 0..requests {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let answer = answer.clone();
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buffer = [0u8; 8192];
+                loop {
+                    let count = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => count,
+                    };
+                    seen.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&seen).into_owned();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length: usize = text
+                            .to_ascii_lowercase()
+                            .split("content-length:")
+                            .nth(1)
+                            .and_then(|rest| rest.split("\r\n").next())
+                            .and_then(|value| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        if seen.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let _ = stream.write_all(&answer).await;
+                let _ = stream.flush().await;
+                let _ = sender.send(String::from_utf8_lossy(&seen).into_owned());
+            });
+        }
+    });
+    (base_url, receiver)
+}
+
+/// An HTTP/1.1 answer a stub endpoint gives.
+fn http_answer(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut bytes = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// A WAV file of `milliseconds` of 8 kHz mono silence, as a provider would answer with.
+fn speech_wav(milliseconds: u32) -> Vec<u8> {
+    let data_len = milliseconds * 8000 / 1000 * 2;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((36 + data_len).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16u32.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(8000u32.to_le_bytes());
+    bytes.extend(16000u32.to_le_bytes());
+    bytes.extend(2u16.to_le_bytes());
+    bytes.extend(16u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(data_len.to_le_bytes());
+    bytes.extend(std::iter::repeat_n(0u8, data_len as usize));
+    bytes
+}
+
+/// An organisation configures its own providers and voices through the public API, the key it sends is
+/// never answered back on any endpoint, and another organisation sees none of it.
+#[tokio::test]
+async fn a_provider_key_goes_in_through_the_api_and_never_comes_back_out_of_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    const SECRET: &str = "sk_the_organisations_own_key";
+
+    // The catalogue says what this build can speak to and what each kind's form needs, so the browser
+    // holds no copy of any request's shape.
+    let catalogue = office.get("/api/v1/ai/provider-kinds").await;
+    assert_eq!(catalogue.status, StatusCode::OK, "{}", catalogue.body);
+    let kinds = catalogue.body.as_array().expect("kinds");
+    assert!(!kinds.is_empty());
+    for kind in kinds {
+        assert!(
+            kind["default_base_url"]
+                .as_str()
+                .expect("a base URL")
+                .starts_with("https://")
+        );
+        assert!(
+            kind["speech_path"]
+                .as_str()
+                .expect("a path")
+                .starts_with('/')
+        );
+        assert!(kind["needs_a_voice_identifier"].is_boolean());
+    }
+
+    let added = office
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": "Speech",
+                "kind": "cartesia",
+                "hosting": "cloud",
+                "base_url": "https://api.example.com",
+                "api_key": SECRET,
+            }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    // A provider is an account with a service, so no answer about one may be cached.
+    assert_eq!(added.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(added.body["has_api_key"], true);
+    assert_eq!(added.body["endpoint_host"], "api.example.com");
+    assert!(added.body.get("api_key").is_none(), "{}", added.body);
+    assert!(!added.body.to_string().contains(SECRET), "{}", added.body);
+    let id = added.body["id"].as_str().expect("an id").to_owned();
+
+    // Nor on reading it back, nor in the list, nor in the audit log.
+    for path in [
+        "/api/v1/ai/providers".to_owned(),
+        format!("/api/v1/ai/providers/{id}"),
+        "/api/v1/audit".to_owned(),
+    ] {
+        let read = office.get(&path).await;
+        assert_eq!(read.status, StatusCode::OK, "{path}: {}", read.body);
+        assert!(
+            !read.body.to_string().contains(SECRET),
+            "the key leaks out of {path}: {}",
+            read.body
+        );
+    }
+
+    // A change that sends no key keeps the stored one rather than clearing it.
+    let renamed = office
+        .json(
+            "PUT",
+            &format!("/api/v1/ai/providers/{id}"),
+            json!({
+                "name": "Speech service",
+                "kind": "cartesia",
+                "hosting": "cloud",
+                "base_url": "https://api.example.com",
+            }),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(renamed.body["has_api_key"], true);
+
+    // A key over plain HTTP to a host that is not loopback is refused rather than sent in the clear.
+    let unprotected = office
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": "Unprotected",
+                "kind": "deepgram",
+                "hosting": "local",
+                "base_url": "http://speech.example.com",
+                "api_key": SECRET,
+            }),
+        )
+        .await;
+    assert_eq!(
+        unprotected.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        unprotected.body
+    );
+    let message = unprotected.body["error"]["message"]
+        .as_str()
+        .expect("a reason");
+    assert!(message.contains("clear text"), "{message}");
+    assert!(!message.contains(SECRET), "the key leaks into {message}");
+    // The same endpoint without a key is accepted, so the refusal was about the key and not the address.
+    let bare = office
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": "Our own box",
+                "kind": "deepgram",
+                "hosting": "local",
+                "base_url": "http://speech.example.com",
+            }),
+        )
+        .await;
+    assert_eq!(bare.status, StatusCode::CREATED, "{}", bare.body);
+    assert_eq!(bare.body["has_api_key"], false);
+
+    // A voice on the first provider. Its kind takes an identifier beside the model.
+    let voice = office
+        .json(
+            "POST",
+            "/api/v1/ai/voices",
+            json!({
+                "name": "Receptionist",
+                "provider_id": id,
+                "model": "sonic-3.6",
+                "voice": "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4",
+            }),
+        )
+        .await;
+    assert_eq!(voice.status, StatusCode::CREATED, "{}", voice.body);
+    assert_eq!(voice.body["provider_name"], "Speech service");
+    let voice_id = voice.body["id"].as_str().expect("an id").to_owned();
+
+    // The other organisation sees none of it, and cannot reach it by id either.
+    assert_eq!(other.get("/api/v1/ai/providers").await.body, json!([]));
+    assert_eq!(other.get("/api/v1/ai/voices").await.body, json!([]));
+    assert_eq!(
+        other
+            .get(&format!("/api/v1/ai/providers/{id}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        other
+            .delete(&format!("/api/v1/ai/voices/{voice_id}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // The operator address has no providers of its own: they belong to an organisation.
+    assert_eq!(
+        operator.get("/api/v1/ai/providers").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Deleting the provider takes its voices with it.
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/ai/providers/{id}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(office.get("/api/v1/ai/voices").await.body, json!([]));
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A prompt written as text becomes an ordinary prompt: the same row, the same audio endpoint, the same
+/// entity tag. A generation that fails says why and leaves the library as it was.
+#[tokio::test]
+async fn a_prompt_written_as_text_becomes_an_ordinary_prompt_and_a_failure_leaves_nothing() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let audio = speech_wav(1200);
+    let (base_url, mut requests) =
+        stub_endpoint(http_answer("200 OK", "audio/wav", &audio), 4).await;
+
+    let provider = office
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": "Our own box",
+                "kind": "openai-compatible",
+                "hosting": "local",
+                "base_url": base_url,
+                "api_key": "sk-the-key",
+            }),
+        )
+        .await;
+    assert_eq!(provider.status, StatusCode::CREATED, "{}", provider.body);
+    let voice = office
+        .json(
+            "POST",
+            "/api/v1/ai/voices",
+            json!({
+                "name": "Receptionist",
+                "provider_id": provider.body["id"],
+                "model": "a-speech-model",
+                "voice": "a-voice",
+            }),
+        )
+        .await;
+    assert_eq!(voice.status, StatusCode::CREATED, "{}", voice.body);
+    let voice_id = voice.body["id"].as_str().expect("an id").to_owned();
+
+    let generated = office
+        .json(
+            "POST",
+            "/api/v1/prompts/from-text?name=Greeting",
+            json!({ "voice_id": voice_id, "text": "Thank you for calling." }),
+        )
+        .await;
+    assert_eq!(generated.status, StatusCode::CREATED, "{}", generated.body);
+    assert_eq!(generated.body["name"], "Greeting");
+    assert_eq!(generated.body["duration_ms"], 1200);
+    let prompt_id = generated.body["id"].as_str().expect("an id").to_owned();
+
+    // Only the text left the machine, and the key rode a header rather than the body.
+    let sent = requests.recv().await.expect("the request the stub read");
+    assert!(
+        sent.contains("\"input\":\"Thank you for calling.\""),
+        "{sent}"
+    );
+    assert!(sent.contains("authorization: Bearer sk-the-key"), "{sent}");
+
+    // It is an ordinary prompt from here: it is in the library, and its audio comes back from the same
+    // endpoint an uploaded prompt's does, with an entity tag, ready for a browser to play.
+    let listed = office.get("/api/v1/prompts").await;
+    assert_eq!(listed.body.as_array().expect("prompts").len(), 1);
+    let request = office
+        .builder("GET", &format!("/api/v1/prompts/{prompt_id}/audio"))
+        .body(Body::empty())
+        .unwrap();
+    let played = office.send(request).await;
+    assert_eq!(played.status, StatusCode::OK);
+    assert_eq!(
+        played
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("audio/wav")
+    );
+    assert!(played.headers.get(header::ETAG).is_some());
+
+    // Generating over it again keeps its id and its name, so everything that plays it plays the new
+    // audio.
+    let again = office
+        .json(
+            "PUT",
+            &format!("/api/v1/prompts/{prompt_id}/audio/from-text"),
+            json!({ "voice_id": voice_id, "text": "Second take." }),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["id"], prompt_id);
+    assert_eq!(again.body["name"], "Greeting");
+
+    // Text with nothing in it is refused, and the library is unchanged.
+    let empty = office
+        .json(
+            "POST",
+            "/api/v1/prompts/from-text?name=Nothing",
+            json!({ "voice_id": voice_id, "text": "   " }),
+        )
+        .await;
+    assert_eq!(
+        empty.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        empty.body
+    );
+    assert_eq!(
+        office
+            .get("/api/v1/prompts")
+            .await
+            .body
+            .as_array()
+            .expect("prompts")
+            .len(),
+        1
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A provider that refuses is reported with its own reason, and nothing is written.
+#[tokio::test]
+async fn a_provider_that_refuses_is_reported_with_its_reason_and_writes_no_prompt() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    const SECRET: &str = "sk_the_wrong_key";
+    let (base_url, _requests) = stub_endpoint(
+        http_answer(
+            "401 Unauthorized",
+            "application/json",
+            br#"{"error":{"message":"Incorrect API key provided."}}"#,
+        ),
+        2,
+    )
+    .await;
+
+    let provider = office
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": "Our own box",
+                "kind": "openai-compatible",
+                "hosting": "local",
+                "base_url": base_url,
+                "api_key": SECRET,
+            }),
+        )
+        .await;
+    assert_eq!(provider.status, StatusCode::CREATED, "{}", provider.body);
+    let voice = office
+        .json(
+            "POST",
+            "/api/v1/ai/voices",
+            json!({
+                "name": "Receptionist",
+                "provider_id": provider.body["id"],
+                "model": "a-speech-model",
+                "voice": "a-voice",
+            }),
+        )
+        .await;
+    let voice_id = voice.body["id"].as_str().expect("an id").to_owned();
+
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/prompts/from-text?name=Greeting",
+            json!({ "voice_id": voice_id, "text": "Thank you for calling." }),
+        )
+        .await;
+    // The administrator's to fix, so 422 rather than a server error.
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let message = refused.body["error"]["message"].as_str().expect("a reason");
+    assert!(message.contains("Incorrect API key provided."), "{message}");
+    assert!(message.contains("Our own box"), "{message}");
+    assert!(!message.contains(SECRET), "the key leaks into {message}");
+
+    // Nothing was written: no prompt row, so nothing for the prompt store to hold either.
+    assert_eq!(office.get("/api/v1/prompts").await.body, json!([]));
+
+    // A voice this organisation does not have is not found, and nothing is sent anywhere for it.
+    let unknown = office
+        .json(
+            "POST",
+            "/api/v1/prompts/from-text?name=Greeting",
+            json!({
+                "voice_id": "5d0e7a3c-8b1f-4c2e-9d6a-7f8e9a0b1c2d",
+                "text": "Thank you for calling.",
+            }),
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+
+    // Without a master key the stored key cannot be opened, so nothing is sent bare.
+    let mut keyless = office.without_master_key();
+    let blocked = keyless
+        .json(
+            "POST",
+            "/api/v1/prompts/from-text?name=Greeting",
+            json!({ "voice_id": voice_id, "text": "Thank you for calling." }),
+        )
+        .await;
+    assert_eq!(blocked.status, StatusCode::CONFLICT, "{}", blocked.body);
+
+    test.finish().await.expect("cleanup");
+}

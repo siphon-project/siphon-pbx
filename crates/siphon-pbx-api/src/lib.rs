@@ -327,6 +327,17 @@ pub fn router(state: AppState) -> Router {
                 .post(routes::prompts::create)
                 .layer(DefaultBodyLimit::max(MAX_PROMPT_UPLOAD_BYTES)),
         )
+        // Spoken from text by a configured voice, rather than uploaded. The audio lands in the same
+        // library, so everything below it is unchanged. A JSON body, not a WAV one, so the prompt body
+        // limit does not apply to it.
+        .route(
+            "/prompts/from-text",
+            post(routes::prompts::create_from_text),
+        )
+        .route(
+            "/prompts/{id}/audio/from-text",
+            put(routes::prompts::replace_audio_from_text),
+        )
         .route(
             "/prompts/{id}",
             put(routes::prompts::update).delete(routes::prompts::delete),
@@ -405,6 +416,27 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/flows/{id}/versions/{version}/live",
             post(routes::flows::make_live),
+        )
+        // The AI providers an organisation configures for itself, and the voices on them. A provider's
+        // key goes in and never comes back out.
+        .route("/ai/provider-kinds", get(routes::ai::kinds))
+        .route(
+            "/ai/providers",
+            get(routes::ai::list).post(routes::ai::create),
+        )
+        .route(
+            "/ai/providers/{id}",
+            get(routes::ai::get)
+                .put(routes::ai::update)
+                .delete(routes::ai::delete),
+        )
+        .route(
+            "/ai/voices",
+            get(routes::ai::list_voices).post(routes::ai::create_voice),
+        )
+        .route(
+            "/ai/voices/{id}",
+            put(routes::ai::update_voice).delete(routes::ai::delete_voice),
         )
         .route("/calls", get(routes::calls::list))
         .route("/captures", get(routes::captures::list))

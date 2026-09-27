@@ -1,5 +1,15 @@
 //! `/prompts`: uploaded as the raw WAV body, named in the query string, and replaced the same way at
 //! `/prompts/{id}/audio`.
+//!
+//! A prompt can also be spoken from text by a configured voice, at `/prompts/from-text` and
+//! `/prompts/{id}/audio/from-text`. Those two are the only endpoints here that reach outside the
+//! machine, and the only thing they send is the text. The prompt they produce is an ordinary prompt:
+//! the same row, the same conversion, the same store, so nothing about playing it is different.
+//!
+//! **The order is the failure story.** The voice is called first and its answer checked to be a WAV
+//! file; only then is a prompt written. So a generation that fails leaves nothing behind — no row, no
+//! file in the prompt store, no half-written audio — because nothing was created yet, and the answer
+//! carries the provider's own reason for the editor to show.
 
 use axum::Json;
 use axum::body::Bytes;
@@ -7,6 +17,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use siphon_pbx_core::AiVoiceId;
+use siphon_pbx_core::ai::speech;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::prompts::{self, Prompt, PromptUpdate};
 use siphon_pbx_flow::ids::PromptId;
@@ -75,6 +87,72 @@ pub async fn create(
     )
     .await?;
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// Text to speak with one of the organisation's voices.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FromText {
+    /// One of the organisation's configured voices.
+    voice_id: String,
+    text: String,
+}
+
+/// Add a prompt spoken from text by a configured voice.
+///
+/// The name is in the query string, as an upload's is, so the two ways of adding a prompt read the same
+/// in the API. Nothing is written until the audio is in hand.
+pub async fn create_from_text(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Query(upload): Query<Upload>,
+    ApiJson(body): ApiJson<FromText>,
+) -> ApiResult<(StatusCode, Json<Prompt>)> {
+    let audio = speech::generate(
+        &state.database,
+        state.master_key.as_deref(),
+        &user.tenant_id,
+        &AiVoiceId::new(body.voice_id),
+        &body.text,
+    )
+    .await?;
+    let created = prompts::create_generated(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &upload.name,
+        &audio,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// Replace a prompt's audio with text spoken by a configured voice. The prompt keeps its id and name,
+/// so everything that plays it plays the new audio; a generation that fails changes nothing.
+pub async fn replace_audio_from_text(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<FromText>,
+) -> ApiResult<Json<Prompt>> {
+    let audio = speech::generate(
+        &state.database,
+        state.master_key.as_deref(),
+        &user.tenant_id,
+        &AiVoiceId::new(body.voice_id),
+        &body.text,
+    )
+    .await?;
+    Ok(Json(
+        prompts::replace_audio_generated(
+            &state.database,
+            Actor::User(&user),
+            &user.tenant_id,
+            &PromptId::from(id),
+            &audio,
+        )
+        .await?,
+    ))
 }
 
 /// Whether the request's `If-None-Match` lists `entity_tag`, or is `*`: the client already has the

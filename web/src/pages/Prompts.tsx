@@ -8,11 +8,14 @@ import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
 import { duration } from "../format";
 import { PromptEditor } from "../resources/PromptEditor";
+import { PromptFromText } from "../resources/PromptFromText";
 import { AUDIO_FILES, PromptUpload, ReplaceAudio, replacePromptAudio } from "../resources/PromptUpload";
 
 export function Prompts() {
   const directory = useDirectory();
   const [uploading, setUploading] = useState<File | null>(null);
+  /** Writing a prompt from text: a prompt to rewrite, or null for a new one. */
+  const [writing, setWriting] = useState<{ prompt: Prompt | null } | null>(null);
   const [renaming, setRenaming] = useState<Prompt | null>(null);
   const [removing, setRemoving] = useState<Prompt | null>(null);
   const [replacing, setReplacing] = useState<{ prompt: Prompt; file: File } | null>(null);
@@ -91,6 +94,10 @@ export function Prompts() {
               onChange={pickedReplacement}
               className="sr-only"
             />
+            <button className="btn" type="button" onClick={() => setWriting({ prompt: null })}>
+              <Icon name="braces" size={14} strokeWidth={1.8} />
+              Write a prompt
+            </button>
             <button className="btn primary" type="button" onClick={() => picker.current?.click()}>
               <Icon name="upload" size={14} strokeWidth={1.8} />
               Upload audio
@@ -146,6 +153,14 @@ export function Prompts() {
                       <button className="link" style={{ marginLeft: 14 }} type="button" onClick={() => pickReplacement(prompt)}>
                         Replace audio
                       </button>
+                      <button
+                        className="link"
+                        style={{ marginLeft: 14 }}
+                        type="button"
+                        onClick={() => setWriting({ prompt })}
+                      >
+                        Rewrite from text
+                      </button>
                       <button className="link danger" style={{ marginLeft: 14 }} type="button" onClick={() => setRemoving(prompt)}>
                         Delete
                       </button>
@@ -158,6 +173,20 @@ export function Prompts() {
         </div>
       </div>
       {uploading ? <PromptUpload file={uploading} frame={Modal} onClose={() => setUploading(null)} /> : null}
+      {writing ? (
+        <PromptFromText
+          {...(writing.prompt ? { prompt: writing.prompt } : {})}
+          frame={Modal}
+          onClose={() => {
+            // What is playing is the audio that may just have been replaced.
+            if (writing.prompt && playing === writing.prompt.id) {
+              audio.current?.pause();
+              setPlaying(null);
+            }
+            setWriting(null);
+          }}
+        />
+      ) : null}
       {renaming ? <PromptEditor prompt={renaming} title="Rename prompt" frame={Modal} onClose={() => setRenaming(null)} /> : null}
       {replacing ? (
         <ReplaceAudio
