@@ -5,11 +5,16 @@ import type { Attributed, ExchangeKind, ExchangeSummary } from "./api/types";
 import type { IconName } from "./components/Icon";
 import { duration } from "./format";
 
-/** The kinds a list can be narrowed to, in the order the filter offers them. `null` is every kind. */
+/** The kinds a list can be narrowed to, in the order the filter offers them. `null` is every kind.
+ *
+ *  **No keepalive filter**, deliberately. A keepalive is dropped before it is stored, so the filter
+ *  could only ever answer "nothing captured", and its empty state read as a misconfiguration —
+ *  pointing the reader at their HEP settings for traffic that is working exactly as intended. A filter
+ *  that can never match is worse than no filter. `ExchangeKind` keeps the variant because a row
+ *  captured by an older release still reads back as one; it is just not something to go looking for. */
 export const KINDS: { value: ExchangeKind | null; label: string }[] = [
   { value: "call", label: "Calls" },
   { value: "registration", label: "Registrations" },
-  { value: "keepalive", label: "Keepalives" },
   { value: "subscription", label: "Subscriptions" },
   { value: "other", label: "Other" },
   { value: null, label: "Everything" },

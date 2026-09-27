@@ -42,7 +42,16 @@ describe("what a captured exchange is", () => {
   });
 
   it("offers each kind to filter by, and everything", () => {
-    expect(KINDS.map((entry) => entry.value)).toEqual(["call", "registration", "keepalive", "subscription", "other", null]);
+    expect(KINDS.map((entry) => entry.value)).toEqual(["call", "registration", "subscription", "other", null]);
+  });
+
+  // A keepalive is dropped before it is stored, so a filter for one could only ever answer "nothing
+  // captured" — and its empty state sent the reader to check their HEP settings over traffic that was
+  // working exactly as intended. The kind itself stays, because a row captured by an older release
+  // still reads back as one; it is only not something to go looking for.
+  it("does not offer a filter for a kind that can no longer be captured", () => {
+    expect(KINDS.map((entry) => entry.value)).not.toContain("keepalive");
+    expect(kindLabel("keepalive")).toBe("keepalive");
   });
 
   // The complaint this comes from: a REGISTER listed with a length of 0.0 s read as a call that failed

@@ -6,6 +6,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The captured-SIP list no longer offers a **Keepalives** filter. A keepalive is now dropped before it
+  is stored, so that filter could only ever answer "nothing captured" — and its empty state pointed the
+  reader at their HEP settings, which reads as a misconfiguration over traffic that is working exactly
+  as intended. The kind itself stays, because a row captured by an older release still reads back as
+  one; it is simply not something to go looking for.
+
 ### Added
 
 - **An organisation can configure its own AI providers, and write a prompt instead of recording one.**
