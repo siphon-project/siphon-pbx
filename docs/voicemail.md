@@ -60,6 +60,21 @@ only the finalised, non-empty WAV, then removes the temporary file after the dat
 Failed imports are logged and the engine file is retained for recovery. No background recovery or
 automatic message retention policy is configured; administrators delete messages through the inbox.
 
+## A recording with nothing in it
+
+The engine can finalise a WAV with no audio behind its header, and two very different things look like
+that: a caller who hung up on the beep without saying anything, and audio that never reached the file
+although the caller was speaking. Nothing on the control plane distinguishes them — the packet counters
+that would are in the media engine's own end-of-call summary, which is written to its CDR sink and not
+sent to a control application — so the flow reads it from how long the recording was open.
+
+Under three seconds it is a caller who left nothing: the call completes with the `no_message_left`
+outcome, no message is stored, and the engine's file is removed. That is deliberately not a message of
+zero length, which would claim one and light a message-waiting lamp for silence. At three seconds or
+more the recording had every chance to hold a message and holds none, so the call ends as a flow error
+naming that — the caller believes they left a message and it is gone. Either way nothing is left on the
+volume; a file is retained only when there was audio and storing it failed.
+
 For deployments outside compose, mount the same directory at the same path in PBX and the media
 engine, and set `SIPHON_PBX_RECORDINGS_DIR` (default `/recordings`). It must be writable by the engine
 and readable and writable by PBX. The API never accepts or exposes filesystem paths.

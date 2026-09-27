@@ -206,6 +206,7 @@ fn outcome_of(ending: Ending) -> CallOutcome {
         Ending::Flow(FlowEnding::FlowError) => CallOutcome::FlowError,
         Ending::Flow(FlowEnding::Answered) => CallOutcome::Answered,
         Ending::Flow(FlowEnding::VoicemailLeft) => CallOutcome::VoicemailLeft,
+        Ending::Flow(FlowEnding::NoMessageLeft) => CallOutcome::NoMessageLeft,
         Ending::Flow(FlowEnding::Rejected) => CallOutcome::Rejected,
         Ending::Flow(FlowEnding::DialledOut) => CallOutcome::DialledOut,
     }
@@ -279,6 +280,10 @@ mod tests {
             (
                 Ending::Flow(FlowEnding::VoicemailLeft),
                 CallOutcome::VoicemailLeft,
+            ),
+            (
+                Ending::Flow(FlowEnding::NoMessageLeft),
+                CallOutcome::NoMessageLeft,
             ),
         ];
         for (ending, outcome) in cases {

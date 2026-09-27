@@ -22,6 +22,10 @@
 #   siphon-pbx restarted             it reconnects, and calls reach the flows again
 #   siphon-sip restarted on its own  it reaches siphon-rtp again, siphon-pbx reconnects, calls get through
 #   the call log                     lists every call a flow took, newest first, and not the 404
+#   a recording with no audio        a caller who sends nothing for the whole recording ends as a flow
+#                                      error naming that the engine wrote no audio, a caller who hangs
+#                                      up on the beep completes with no message left, and neither
+#                                      stores a message or leaves the engine's file on the volume
 #   a provisioning link              returns the digest that stack just authenticated a REGISTER
 #                                    with, once, and is refused a second time
 #   a SUBSCRIBE it may not make      489 for a package that is not served, 406 for a body type that
@@ -705,6 +709,60 @@ place_call 15550100 480 "$call_id"
 record="$(call_record "$call_id")"
 jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .dialled_number == "15550100"' \
   <<<"$record" >/dev/null || fail "the +-less DID was kept as $record"
+
+step "a voicemail recording with no audio in it: a caller who left nothing, and one whose message went missing"
+# The two ends of the same empty WAV. A media engine that writes no audio for a caller whose packets are
+# arriving produces exactly this file, and so does a caller who hangs up on the beep; nothing on the
+# control rail says which, so the flow reads it from how long the recording was open. Neither may leave
+# the engine's file on the volume, and neither may be reported as a message that failed to save, which
+# sends whoever reads the call log to the database and the disk, where nothing is wrong.
+empty_mailbox="$(api_call POST /mailboxes '{"name":"Quiet callers","max_message_secs":10}' | jq -r .id)"
+publish_flow "$(jq -cn --arg mailbox "$empty_mailbox" '{name:"Quiet line",nodes:[
+  {id:"inbound",position:{x:0,y:0},block:{type:"inbound",numbers:["+15550105"]}},
+  {id:"message",position:{x:200,y:0},block:{type:"voicemail",mailbox:$mailbox}}],
+  edges:[{from:"inbound",port:"next",to:"message"}]}')" >/dev/null
+cp "$here/invite_voicemail_silent_uac.xml" "$work/scenarios/invite_voicemail_silent_uac.xml"
+cp "$here/invite_voicemail_no_message_uac.xml" "$work/scenarios/invite_voicemail_no_message_uac.xml"
+
+# Nothing sent for the whole recording. The mailbox's limit ends it, so the recording was open
+# ten seconds with not one packet written: well past the window in which a quiet caller explains it.
+call_id="e2e-voicemail-silent-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voicemail_silent_uac.xml -i 127.0.0.1 -p 5078 -mi 127.0.0.1 -mp 6078 \
+  -s +15550105 -cid_str "$call_id" -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 \
+  >"$work/sipp-voicemail-silent.log" 2>&1 || {
+  tail -n 40 "$work/sipp-voicemail-silent.log" >&2
+  fail "the silent voicemail call failed"
+}
+record="$(call_record "$call_id")"
+jq -e '.outcome.outcome == "flow_error" and .outcome.node == "message"
+  and (.outcome.message | contains("recorded no audio"))' <<<"$record" >/dev/null ||
+  fail "a recording that lost a message was kept as $record"
+jq -e '.outcome.message | contains("could not be saved") | not' <<<"$record" >/dev/null ||
+  fail "nothing failed to save; there was nothing to save: $record"
+
+# The caller who heard the beep and thought better of it. Same empty file, ordinary outcome.
+call_id="e2e-voicemail-nothing-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voicemail_no_message_uac.xml -i 127.0.0.1 -p 5079 -mi 127.0.0.1 -mp 6079 \
+  -s +15550105 -cid_str "$call_id" -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 \
+  >"$work/sipp-voicemail-nothing.log" 2>&1 || {
+  tail -n 40 "$work/sipp-voicemail-nothing.log" >&2
+  fail "the call that leaves no message failed"
+}
+record="$(call_record "$call_id")"
+jq -e --arg mailbox "$empty_mailbox" '.outcome.outcome == "no_message_left"
+  and .outcome.mailbox == $mailbox and .final_code == 200' <<<"$record" >/dev/null ||
+  fail "a caller who left no message was kept as $record"
+
+# Neither stored a message, and neither left the engine's file behind.
+api_call GET "/mailboxes/$empty_mailbox/messages" | jq -e 'length == 0' >/dev/null ||
+  fail "an empty recording was stored as a message"
+compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
+  'test -z "$(find /recordings -type f -name "*.wav" -print)"' ||
+  fail "an empty recording left its engine file on the volume"
 
 step "a phone registers with digest auth against the sip_credentials view; a wrong password is refused"
 password_201="$(api_call POST /extensions/201/credential | jq -r .password)"

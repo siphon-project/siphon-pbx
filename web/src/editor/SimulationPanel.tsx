@@ -272,6 +272,9 @@ function Outcome({ simulation }: { simulation: Simulation }) {
     case "voicemail_left":
       text = `Message left, ${duration(outcome.duration_ms)}`;
       break;
+    case "no_message_left":
+      text = `Reached voicemail and left no message at ${offset(simulation.duration_ms)}`;
+      break;
     case "hung_up":
       text = `Flow hung up at ${offset(simulation.duration_ms)}`;
       break;

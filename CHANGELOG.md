@@ -6,6 +6,38 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A caller who leaves no message is no longer a flow error, and a recording that lost one now says
+  so.** A voicemail recording can come back with nothing in it, and the two reasons for that could not
+  be told apart: both ended the call as `the voicemail message could not be saved`, left the engine's
+  file on the recordings volume, and put a red row in the call log. One of them is a caller who heard
+  the beep and hung up, which is ordinary; the other is a message the caller believes they left and
+  which is gone. Reading both as a storage failure was wrong twice over, since nothing had failed to
+  store and there had been nothing to store.
+
+  A recording that was open for less than three seconds and holds nothing is now the `no_message_left`
+  outcome: the call completed, no message was stored, and the engine's file is removed. Deliberately
+  not a message of zero length, which would claim one and light a message-waiting lamp for silence.
+  Three seconds or more and it stays an error, because a recording open that long with not one packet
+  written is not a quiet caller — at the 20 ms packetisation a SIP call uses, three seconds is a
+  hundred and fifty packets. The error names the symptom (`the media engine recorded no audio in
+  N ms`) rather than the storage, which is where the old wording sent whoever read it. A file is kept
+  for recovery only where there was audio and storing it failed, which is what that was always for.
+
+  **Where the line falls is a judgement, because the fact that would settle it is not available.**
+  Whether the caller's media reached the engine is in the engine's own end-of-call summary, which goes
+  to its CDR sink rather than to a control application, so a controller cannot ask. Three seconds is
+  set from both sides: long enough that a caller changing their mind is not accused of anything, short
+  enough that a hundred and fifty missing packets are not explained away.
+
+- **A `dial` to an extension whose phone is not registered no longer reports that the call is gone.**
+  siphon-sip answers both with the same `NotFound`, so the two were one error, and the one message they
+  shared was the wrong one for the common case: the ring says the caller has already hung up, on a call
+  that goes on to answer voicemail and last another twelve seconds, and whoever reads the log goes
+  hunting for a hangup that never happened. The two are now separate, the log line says which, and a
+  missing target no longer stops a command batch on a caller who is still holding the line.
+
 ### Changed
 
 - **Captured SIP that is not a call is no longer presented as one, and is attributed to the organisation

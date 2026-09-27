@@ -30,6 +30,23 @@ use crate::schedule::ScheduleOutcome;
 /// refuses loops of instant blocks; this bounds a flow that was never validated.
 pub const MAX_INSTANT_STEPS: u32 = 256;
 
+/// How long a voicemail recording may be open and still hold no audio without that being a fault.
+///
+/// A caller who hangs up on the beep leaves an empty recording, and so does a media engine that never
+/// gets a frame it can put in the file. The two are the same empty WAV, and nothing on the control
+/// rail says which: the packet counters that would settle it are in the media engine's own call
+/// summary, which never reaches a control application. So the discriminator is the only measure that
+/// is available — how long the recording was open, which the backend reports with the event.
+///
+/// Three seconds, set from both sides. A caller who hears the beep and decides against leaving a
+/// message hangs up within a second or two, so anything shorter than that would call an ordinary
+/// change of mind a fault. And at the 20 ms packetisation every codec on a SIP call uses, three
+/// seconds is a hundred and fifty packets: a recorder that received one of them writes a non-zero
+/// length, so an empty file past that mark is not a quiet caller, it is audio that went missing.
+/// Against the live fault this was written for it still has room to spare — that recording was open
+/// for 10.9 s — and messages that did record on the same deployment ran 4.3 s to 7.1 s.
+const EMPTY_RECORDING_GRACE_MS: u64 = 3_000;
+
 /// Who is calling, and what they dialled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CallInfo {
@@ -152,6 +169,18 @@ pub enum Event {
     TimerFired { timer: TimerId },
     /// The recording ended (stopped, limit reached).
     RecordingFinished { duration_ms: u64 },
+    /// The recording ended and there is no audio in it at all, having been open `open_ms`.
+    ///
+    /// Two very different things look like this: a caller who hangs up on the beep leaves nothing and
+    /// that is ordinary, while a recording that stayed open long enough to hold a message and holds
+    /// none is a media fault. Only the length tells them apart, and the executor decides which it was.
+    ///
+    /// The backend reports the length, the way it reports the audio in [`Event::RecordingFinished`],
+    /// because it is the backend that opened the recording and saw it end. Timing it from when this
+    /// event is *handled* instead would fold in however long the backend then spent reading the file
+    /// back — which has nothing to do with how long the caller had, and is enough on its own to push an
+    /// ordinary caller over the line.
+    RecordingEmpty { open_ms: u64 },
     /// A queue agent answered; the call is now connected to them.
     QueueConnected { by: ExtensionId },
     /// The queue sent the caller to its failover route.
@@ -179,6 +208,11 @@ pub enum Outcome {
         mailbox: MailboxId,
         duration_ms: u64,
     },
+    /// The caller reached the mailbox and left nothing: they hung up while the greeting or the beep
+    /// was playing, or in the moment after it. The call did what the flow drew; there is just no
+    /// message. Not an error, and deliberately not [`Outcome::VoicemailLeft`] with a zero length,
+    /// which would claim a message and light a message-waiting lamp for silence.
+    NoMessageLeft { mailbox: MailboxId },
     /// The flow hung up on purpose.
     HungUp { node: NodeId },
     /// The flow refused the call.
@@ -1268,6 +1302,53 @@ impl CallExecutor {
                 state.stage = VoicemailStage::Recording { started: now };
             }
             Event::Digit { key: '#' } if recording => out.push(Command::StopRecording),
+            Event::RecordingEmpty { open_ms } if recording => {
+                out.push(Command::Hangup {
+                    cause: HangupCause::Normal,
+                });
+                if open_ms >= EMPTY_RECORDING_GRACE_MS {
+                    // The recording was open long enough to hold a message and holds none. Whatever
+                    // the cause, a message the caller believes they left is gone, so this stays an
+                    // error and says what the symptom actually was — not "the message could not be
+                    // saved", which sends the reader to the database and the disk, where nothing is
+                    // wrong.
+                    self.record(
+                        now,
+                        Some(&state.node),
+                        Step::Note {
+                            text: format!(
+                                "the recording was open {open_ms} ms and the media engine wrote no \
+                                 audio to it"
+                            ),
+                        },
+                    );
+                    self.finish(
+                        Outcome::FlowError {
+                            node: Some(state.node),
+                            message: format!(
+                                "the media engine recorded no audio in {open_ms} ms, so the \
+                                 caller's message is lost"
+                            ),
+                        },
+                        now,
+                    );
+                } else {
+                    self.record(
+                        now,
+                        Some(&state.node),
+                        Step::Note {
+                            text: format!("no message left; the recording was open {open_ms} ms"),
+                        },
+                    );
+                    self.finish(
+                        Outcome::NoMessageLeft {
+                            mailbox: state.mailbox,
+                        },
+                        now,
+                    );
+                }
+                return;
+            }
             Event::RecordingFinished { duration_ms } if recording => {
                 out.push(Command::Hangup {
                     cause: HangupCause::Normal,
@@ -1401,6 +1482,7 @@ impl CallExecutor {
             Outcome::CallerHungUp { node } | Outcome::FlowError { node, .. } => node.clone(),
             Outcome::Answered { .. }
             | Outcome::VoicemailLeft { .. }
+            | Outcome::NoMessageLeft { .. }
             | Outcome::DialledOut { .. }
             | Outcome::Relayed { .. } => None,
         };

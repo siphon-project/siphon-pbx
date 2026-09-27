@@ -38,21 +38,19 @@ pub enum CallInput {
     RecordingFinished {
         recording_id: String,
         failed: bool,
+        /// How many milliseconds of audio the media engine says it wrote. Its own number, not the
+        /// file's: it counts the bytes it put there, so a zero is the engine stating that it recorded
+        /// nothing, and stating it in the log next to the call it happened on.
+        engine_duration_ms: u64,
     },
     /// siphon-sip ended the call (`StasisEnd`), for this reason.
-    Ended {
-        reason: String,
-    },
+    Ended { reason: String },
     /// The caller pressed a key on the anchored leg.
-    Digit {
-        key: char,
-    },
+    Digit { key: char },
     /// The prompt that was playing finished on its own.
     PlaybackFinished,
     /// The prompt that was playing failed at the engine; the flow cannot wait for it.
-    PlaybackFailed {
-        reason: String,
-    },
+    PlaybackFailed { reason: String },
     /// A dialled extension answered; siphon-sip has answered the caller and bridged the pair. Which
     /// extension is not carried (the control plane does not say yet), so the actor names the one it
     /// dialled.
@@ -62,9 +60,7 @@ pub enum CallInput {
     /// No dialled extension could be reached (none registered, or all declined), or — on a call
     /// going out — the far end refused it. `code` is the final response it gave, where there was one:
     /// a flow that catches nothing relays it to the caller rather than inventing a refusal.
-    RingUnavailable {
-        code: Option<u16>,
-    },
+    RingUnavailable { code: Option<u16> },
     /// The ring reached its timeout with nobody answering.
     RingNoAnswer,
 }
@@ -107,6 +103,7 @@ pub enum FlowEnding {
     FlowError,
     Answered,
     VoicemailLeft,
+    NoMessageLeft,
     Rejected,
     DialledOut,
 }
@@ -119,6 +116,7 @@ impl FlowEnding {
             Outcome::FlowError { .. } => Self::FlowError,
             Outcome::Answered { .. } => Self::Answered,
             Outcome::VoicemailLeft { .. } => Self::VoicemailLeft,
+            Outcome::NoMessageLeft { .. } => Self::NoMessageLeft,
             Outcome::Rejected { .. } => Self::Rejected,
             Outcome::DialledOut { .. } => Self::DialledOut,
             // The far end refused it and the flow passed that on: a refusal either way.
@@ -268,8 +266,14 @@ pub async fn run(
                     Some(CallInput::RecordingFinished { failed: true, .. }) => Event::CommandFailed {
                         reason: "the media engine could not finish the voicemail recording".to_owned(),
                     },
-                    Some(CallInput::RecordingFinished { .. } | CallInput::Ended { .. }) if calling.recording.is_some() => {
-                        calling.save_recording(services).await
+                    // The caller's own end is the recording's end too, so both arrive here. A hang-up
+                    // carries no engine count of its own; the file is what is stored either way.
+                    Some(CallInput::RecordingFinished { engine_duration_ms, .. }) if calling.recording.is_some() => {
+                        let reported = Some(*engine_duration_ms);
+                        calling.save_recording(services, reported).await
+                    }
+                    Some(CallInput::Ended { .. }) if calling.recording.is_some() => {
+                        calling.save_recording(services, None).await
                     }
                     _ => calling.event_for(input),
                 }
@@ -368,6 +372,11 @@ struct Calling<'a> {
 struct ActiveRecording {
     id: String,
     message: recordings::Message,
+    /// When the engine accepted the recording, on the injected clock. How long it was open is what
+    /// tells a caller who left nothing from a message that went missing, and it has to be read the
+    /// moment the recording ends: reading the file back takes seconds of its own, enough on its own to
+    /// push an ordinary caller past the line.
+    started_at: jiff::Timestamp,
     deadline: Instant,
     stopping: bool,
 }
@@ -383,16 +392,48 @@ enum Step {
 }
 
 impl Calling<'_> {
-    async fn save_recording(&mut self, services: &Services) -> Event {
+    /// Store what the engine recorded, and say what the flow should make of it.
+    ///
+    /// `engine_duration_ms` is what the media engine reported writing, and `None` when it has not
+    /// said — a caller's hang-up reaches the actor before the engine's own event. It is only logged.
+    /// What is stored comes from the file, because the file is what a mailbox serves back.
+    async fn save_recording(
+        &mut self,
+        services: &Services,
+        engine_duration_ms: Option<u64>,
+    ) -> Event {
         let Some(recording) = self.recording.take() else {
             return Event::CommandFailed {
                 reason: "no voicemail recording is active".to_owned(),
             };
         };
+        // Read before the file is, not after: importing it waits for the engine to finalise it, which
+        // takes seconds of its own and says nothing about how long the caller had.
+        let open_ms: u64 = services
+            .clock
+            .now()
+            .duration_since(recording.started_at)
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
         match services.recordings.save(&recording.message).await {
-            Ok(duration_ms) => Event::RecordingFinished { duration_ms },
+            Ok(recordings::Saved::Message { duration_ms }) => {
+                Event::RecordingFinished { duration_ms }
+            }
+            // Not an error here. Whether an empty recording is a caller who left nothing or audio
+            // that went missing depends on how long the recording was open, and the executor is what
+            // decides; it answers with the outcome or the flow error.
+            Ok(recordings::Saved::NoAudio) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    open_ms,
+                    ?engine_duration_ms,
+                    "the voicemail recording holds no audio; the engine's file has been removed"
+                );
+                Event::RecordingEmpty { open_ms }
+            }
             Err(error) => {
-                tracing::error!(sip_call_id = self.sip_call_id, %error, "could not save voicemail; engine file retained");
+                tracing::error!(sip_call_id = self.sip_call_id, %error, ?engine_duration_ms, "could not save voicemail; engine file retained");
                 Event::CommandFailed {
                     reason: "the voicemail message could not be saved".to_owned(),
                 }
@@ -489,6 +530,7 @@ impl Calling<'_> {
                                 caller_number: Some(self.caller_number.clone()),
                                 caller_name: Some(self.caller_name.clone()),
                             },
+                            started_at: services.clock.now(),
                             deadline: Instant::now() + Duration::from_secs(u64::from(max_secs)),
                             stopping: false,
                         });
@@ -621,6 +663,7 @@ impl Calling<'_> {
                     aors.push(aor);
                 }
                 self.ringing = targets;
+                let dialled = aors.join(", ");
                 match self.control.dial(aors, timeout_ms).await {
                     Ok(()) => Step::Next,
                     // A dial refused up front — no registered contact for the extension, or any other
@@ -628,11 +671,27 @@ impl Calling<'_> {
                     // caller already gone is treated the same; the flow's next step then finds it gone
                     // and does nothing, so no separate handling is needed.)
                     Err(error) => {
-                        tracing::info!(
-                            sip_call_id = self.sip_call_id,
-                            %error,
-                            "the ring could not be placed; treating the extension as unreachable"
-                        );
+                        // Say which subject the refusal was about. Both cases end up on the same port,
+                        // but they read nothing alike: an extension whose phone is not registered is
+                        // the ordinary case on a call that carries on for minutes afterwards, while a
+                        // caller that has gone is the end of it. Naming the caller for both sent
+                        // whoever read the line hunting for a hangup that never happened.
+                        if matches!(error, VerbError::Gone) {
+                            tracing::info!(
+                                sip_call_id = self.sip_call_id,
+                                dialled,
+                                "the caller had gone before the ring was placed; taking the ring's \
+                                 unreachable port"
+                            );
+                        } else {
+                            tracing::info!(
+                                sip_call_id = self.sip_call_id,
+                                dialled,
+                                %error,
+                                "no phone could be rung for the dialled extension; taking the ring's \
+                                 unreachable port"
+                            );
+                        }
                         Step::Restart(executor.handle(
                             services.clock.now(),
                             Event::RingUnavailable,
@@ -756,6 +815,12 @@ impl Calling<'_> {
 
     /// What a failed control verb means for the batch: a call already gone stops it (the end arrives
     /// on its own); any other refusal ends the flow as an error at this step.
+    ///
+    /// Only a gone *call* stops the batch. A verb that could not find what it aimed at
+    /// ([`VerbError::TargetNotFound`]) leaves a caller still holding the line, so stopping would
+    /// abandon it waiting for an end nobody is going to send. (`dial` is the one verb that reports
+    /// this and it never comes here — [`Action::Ring`] takes the ring's unreachable port itself — but
+    /// the two must not be the same thing here either.)
     fn verb_failed(
         &self,
         command: &Command,
@@ -1390,6 +1455,11 @@ mod tests {
         record_start: Option<VerbError>,
         after_record: Option<Vec<CallInput>>,
         save_fails: bool,
+        /// The engine's file holds no audio, so there is no message to store. Not the same thing as
+        /// `save_fails`, and the whole point of these two being separate fields.
+        save_finds_no_audio: bool,
+        /// How far the test clock moves on every reading. Zero freezes it.
+        clock_step_ms: u64,
         answer: Option<VerbError>,
         play: Option<VerbError>,
         reject: Option<VerbError>,
@@ -1512,6 +1582,7 @@ mod tests {
                     vec![CallInput::RecordingFinished {
                         recording_id: "test-recording".to_owned(),
                         failed: false,
+                        engine_duration_ms: 1_500,
                     }]
                 });
                 for event in events {
@@ -1528,6 +1599,7 @@ mod tests {
                     .send(CallInput::RecordingFinished {
                         recording_id: "test-recording".to_owned(),
                         failed: false,
+                        engine_duration_ms: 1_500,
                     })
                     .await;
                 Ok(())
@@ -1618,6 +1690,7 @@ mod tests {
 
     struct FakeRecordings {
         fail: bool,
+        no_audio: bool,
     }
     impl Recordings for FakeRecordings {
         fn path(&self, key: &str) -> String {
@@ -1628,8 +1701,10 @@ mod tests {
             Box::pin(async move {
                 if self.fail {
                     Err(siphon_pbx_core::Error::Invalid("disk failed".to_owned()))
+                } else if self.no_audio {
+                    Ok(recordings::Saved::NoAudio)
                 } else {
-                    Ok(1500)
+                    Ok(recordings::Saved::Message { duration_ms: 1500 })
                 }
             })
         }
@@ -1858,13 +1933,37 @@ mod tests {
         }
     }
 
-    struct FixedClock;
+    /// A clock that advances by a fixed step every time it is read.
+    ///
+    /// A step of zero freezes it, which is what almost every test wants: a flow's path must not depend
+    /// on how many times the adapter happens to read the clock. A test that needs real time to have
+    /// passed between two steps sets a step large enough that the number of readings cannot matter.
+    struct SteppingClock {
+        step_ms: u64,
+        readings: std::sync::atomic::AtomicU64,
+    }
 
-    impl Clock for FixedClock {
+    impl SteppingClock {
+        fn new(step_ms: u64) -> Self {
+            Self {
+                step_ms,
+                readings: std::sync::atomic::AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl Clock for SteppingClock {
         fn now(&self) -> jiff::Timestamp {
-            "2026-09-16T15:28:00Z"
+            let start: jiff::Timestamp = "2026-09-16T15:28:00Z"
                 .parse()
-                .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+                .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+            let readings = self
+                .readings
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let elapsed = jiff::SignedDuration::from_millis(
+                i64::try_from(self.step_ms.saturating_mul(readings)).unwrap_or(i64::MAX),
+            );
+            start.checked_add(elapsed).unwrap_or(start)
         }
     }
 
@@ -2187,6 +2286,7 @@ mod tests {
                 vec![CallInput::RecordingFinished {
                     recording_id: "test-recording".to_owned(),
                     failed: false,
+                    engine_duration_ms: 1_500,
                 }],
                 true,
                 FlowEnding::FlowError,
@@ -2195,6 +2295,7 @@ mod tests {
                 vec![CallInput::RecordingFinished {
                     recording_id: "test-recording".to_owned(),
                     failed: true,
+                    engine_duration_ms: 0,
                 }],
                 false,
                 FlowEnding::FlowError,
@@ -2228,6 +2329,88 @@ mod tests {
                 assert!(finished.verbs.contains(&Verb::StopRecording));
             }
         }
+    }
+
+    fn voicemail_flow() -> Flow {
+        flow(
+            vec![node(
+                "message",
+                Block::Voicemail(siphon_pbx_flow::model::Voicemail {
+                    mailbox: siphon_pbx_flow::model::VoicemailTarget::Mailbox(
+                        siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                    ),
+                }),
+            )],
+            vec![edge("inbound", port::NEXT, "message")],
+        )
+    }
+
+    /// The ordinary half of the distinction: the caller hung up on the greeting, the engine's file
+    /// holds nothing, and that is a completed call with no message — not a flow error, and not a
+    /// message of zero length either, which would light a message-waiting lamp for silence.
+    #[tokio::test]
+    async fn a_caller_who_leaves_nothing_completes_the_call_without_an_error() {
+        let finished = run_call(
+            Lookup::Live(voicemail_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                save_finds_no_audio: true,
+                // Frozen: the recording was open for no measurable time, which is a caller who left.
+                clock_step_ms: 0,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::NoMessageLeft)
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(&record.outcome, Outcome::NoMessageLeft { mailbox } if mailbox.as_str() == "inbox"),
+            "{:?}",
+            record.outcome
+        );
+    }
+
+    /// The other half, and the live fault this was written for: the recording stayed open long enough
+    /// to hold a message and the engine wrote no audio into it. The caller believes they left a
+    /// message and it is gone, so this stays an error — and it says what the symptom was rather than
+    /// blaming the store.
+    #[tokio::test]
+    async fn an_empty_recording_that_had_time_to_hold_a_message_stays_a_flow_error() {
+        let finished = run_call(
+            Lookup::Live(voicemail_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                save_finds_no_audio: true,
+                // Four seconds a reading: whatever else the adapter does, the recording was open
+                // well past the grace by the time it ended.
+                clock_step_ms: 4_000,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::FlowError));
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        let Outcome::FlowError { node, message } = &record.outcome else {
+            panic!("expected a flow error, got {:?}", record.outcome);
+        };
+        assert_eq!(node.as_ref().map(NodeId::as_str), Some("message"));
+        assert!(
+            message.contains("recorded no audio"),
+            "the reason an operator reads has to name the symptom: {message}"
+        );
+        assert!(
+            !message.contains("could not be saved"),
+            "nothing failed to save; there was nothing to save: {message}"
+        );
     }
 
     #[tokio::test]
@@ -2343,11 +2526,12 @@ mod tests {
         let services = Services {
             recordings: Arc::new(FakeRecordings {
                 fail: plan.save_fails,
+                no_audio: plan.save_finds_no_audio,
             }),
             resolver: Arc::new(resolver),
             history: Arc::clone(&history) as Arc<dyn CallHistory>,
             prompts: Arc::clone(&prompts) as Arc<dyn PromptSource>,
-            clock: Arc::new(FixedClock),
+            clock: Arc::new(SteppingClock::new(plan.clock_step_ms)),
         };
         let summary = run(handover, &control, mailbox, &services).await;
         drop(sender);
@@ -2413,7 +2597,7 @@ mod tests {
             vec![(
                 TenantId::new(TENANT),
                 "e2e-1@example.invalid".to_owned(),
-                FixedClock.now()
+                SteppingClock::new(0).now()
             )]
         );
     }

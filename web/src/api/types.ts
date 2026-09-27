@@ -579,12 +579,15 @@ export interface SimulateRequest {
   keys: KeyPress[];
   phones: Record<string, Phone>;
   caller_hangs_up_at_ms?: number | null;
+  /** The caller's voicemail recording ends up empty: they left nothing, or no audio was recorded. */
+  caller_leaves_no_message?: boolean;
   queue_logins?: Record<string, string[]> | null;
 }
 
 export type Outcome =
   | { outcome: "answered"; by: string }
   | { outcome: "voicemail_left"; mailbox: string; duration_ms: number }
+  | { outcome: "no_message_left"; mailbox: string }
   | { outcome: "hung_up"; node: string }
   | { outcome: "rejected"; node: string; cause: RejectCause }
   | { outcome: "dialled_out"; number: string }

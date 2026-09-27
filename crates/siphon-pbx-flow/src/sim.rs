@@ -89,6 +89,15 @@ pub struct Scenario {
     /// When the caller gives up, counted from the start of the call.
     #[serde(default)]
     pub caller_hangs_up_at_ms: Option<u64>,
+    /// The caller's voicemail recording ends up with nothing in it.
+    ///
+    /// Two things look like this on a real call and the flow has to tell them apart by how long the
+    /// recording was open, so both are worth a scenario: a caller who hangs up on the beep and leaves
+    /// nothing, and a media engine that wrote no audio for a caller who did speak. Set this with
+    /// `caller_hangs_up_at_ms` just after the beep for the first, and leave the call running for the
+    /// second.
+    #[serde(default)]
+    pub caller_leaves_no_message: bool,
     /// Which dynamic members are logged in to which queue. `None` takes the directory's logins.
     #[serde(default)]
     pub queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
@@ -548,14 +557,35 @@ impl<'scenario> World<'scenario> {
                         generation,
                         started,
                     } => (generation == self.recording).then(|| {
+                        let open_ms = at
+                            .duration_since(started)
+                            .as_millis()
+                            .try_into()
+                            .unwrap_or(0);
+                        if self.scenario.caller_leaves_no_message {
+                            return Delivery::Call(Event::RecordingEmpty { open_ms });
+                        }
                         Delivery::Call(Event::RecordingFinished {
-                            duration_ms: at
-                                .duration_since(started)
-                                .as_millis()
-                                .try_into()
-                                .unwrap_or(0),
+                            duration_ms: open_ms,
                         })
                     }),
+                    // A caller who leaves nothing usually ends the recording by hanging up, and what
+                    // the flow hears is the recording's end, not the hang-up: the live adapter
+                    // reports the caller's end while a recording is open as that recording's
+                    // outcome, so the simulator has to as well or the two backends disagree on the
+                    // same test case.
+                    Pending::CallerHangsUp
+                        if self.scenario.caller_leaves_no_message
+                            && self.recording_started.is_some() =>
+                    {
+                        let open_ms = self.recording_started.map_or(0, |started| {
+                            at.duration_since(started)
+                                .as_millis()
+                                .try_into()
+                                .unwrap_or(0)
+                        });
+                        call(Event::RecordingEmpty { open_ms })
+                    }
                     Pending::CallerHangsUp => call(Event::CallerHungUp),
                     Pending::QueueConnected { by } => call(Event::QueueConnected { by }),
                     Pending::QueueFailover { reason } => call(Event::QueueFailover { reason }),

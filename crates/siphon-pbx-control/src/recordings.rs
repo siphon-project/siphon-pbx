@@ -14,7 +14,24 @@ pub struct Message {
     pub caller_number: Option<String>,
     pub caller_name: Option<String>,
 }
-pub type SaveFuture<'a> = Pin<Box<dyn Future<Output = Result<u64, Error>> + Send + 'a>>;
+/// What became of the engine's file when a voicemail recording ended.
+///
+/// The empty case is its own answer rather than an error because a caller who hangs up during the
+/// greeting is ordinary and common, and an error there puts a red row in the call log — the one signal
+/// an operator has to be able to trust. It is not the same thing as a recording that could not be
+/// stored, and it is not the same thing as a recording that *should* have held audio: which of those
+/// two an empty file is depends on how long it was open, which is the flow executor's to judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Saved {
+    /// The message is stored. How long it plays.
+    Message { duration_ms: u64 },
+    /// The engine finalised the file and it holds no audio at all, so there was no message to store.
+    /// The file is removed: a WAV header with no samples behind it is not evidence of anything the log
+    /// does not already say, and leaving it behind is how the recordings volume fills up.
+    NoAudio,
+}
+
+pub type SaveFuture<'a> = Pin<Box<dyn Future<Output = Result<Saved, Error>> + Send + 'a>>;
 pub trait Recordings: Send + Sync {
     fn path(&self, key: &str) -> String;
     fn save<'a>(&'a self, message: &'a Message) -> SaveFuture<'a>;
@@ -47,10 +64,24 @@ fn io_error(error: impl std::fmt::Display) -> Error {
 // One hour of mono PCM at 48 kHz fits; refuse an unexpectedly large engine file before allocating it.
 const MAX_BYTES: u64 = 3600 * 48000 * 2 + 4096;
 
-async fn completed_audio(path: &std::path::Path) -> Result<Vec<u8>, Error> {
-    let mut last_error = "the engine did not finalise the recording".to_owned();
+/// What the engine's file turned out to hold.
+enum Finished {
+    /// Audio, as the bytes the engine wrote.
+    Audio(Vec<u8>),
+    /// A finalised WAV with no audio behind its header.
+    Empty,
+}
+
+/// Read the engine's recording once it has finalised the file.
+///
+/// An empty file is its own answer rather than a failure. A WAV whose header is complete and whose
+/// data chunk holds no whole sample frame is not a file still being written: three seconds of waiting
+/// on, it is everything the engine is ever going to put there. What that means for the call is
+/// [`Saved::NoAudio`]'s business, not this function's.
+async fn completed_audio(path: &std::path::Path) -> Result<Finished, Error> {
+    let mut last_error = None;
     // A caller's BYE may precede RecordingFinished (and close the SDK channel). The engine patches
-    // the RIFF sizes only when its writer finishes; require the complete non-empty WAV before import.
+    // the RIFF sizes only when its writer finishes; require the complete WAV before import.
     for _ in 0..30 {
         if let Ok(file) = tokio::fs::File::open(path).await {
             let mut audio = Vec::new();
@@ -62,13 +93,20 @@ async fn completed_audio(path: &std::path::Path) -> Result<Vec<u8>, Error> {
                 return Err(io_error("recording exceeds the size limit"));
             }
             match wav::normalise(&audio) {
-                Ok(_) => return Ok(audio),
-                Err(error) => last_error = error.to_string(),
+                // Under a millisecond of audio is no message either, and the store refuses a
+                // zero-length message outright, so it is the empty answer and not a failed insert.
+                Ok((_, info)) if info.duration_ms == 0 => return Ok(Finished::Empty),
+                Ok(_) => return Ok(Finished::Audio(audio)),
+                Err(error) => last_error = Some(error),
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Err(io_error(last_error))
+    match last_error {
+        Some(wav::WavError::Empty) => Ok(Finished::Empty),
+        Some(error) => Err(io_error(error)),
+        None => Err(io_error("the engine did not finalise the recording")),
+    }
 }
 
 impl Recordings for DatabaseRecordings {
@@ -82,7 +120,19 @@ impl Recordings for DatabaseRecordings {
         Box::pin(async move {
             // key is generated locally, never taken from a SIP header or completion-event path.
             let path = self.path(&message.key);
-            let bytes = completed_audio(std::path::Path::new(&path)).await?;
+            let bytes = match completed_audio(std::path::Path::new(&path)).await? {
+                Finished::Audio(bytes) => bytes,
+                Finished::Empty => {
+                    // Nothing to store, and nothing worth keeping: the file is a WAV header with no
+                    // samples behind it, which says no more than the log line already does. Leaving
+                    // it is how the recordings volume fills up with one 44-byte file per caller who
+                    // hung up on the greeting.
+                    if let Err(error) = tokio::fs::remove_file(&path).await {
+                        tracing::warn!(%error, %path, "could not remove the empty engine recording");
+                    }
+                    return Ok(Saved::NoAudio);
+                }
+            };
             let duration = voicemail::save(
                 &self.database,
                 self.notifier.as_deref(),
@@ -100,7 +150,9 @@ impl Recordings for DatabaseRecordings {
             if let Err(error) = tokio::fs::remove_file(&path).await {
                 tracing::error!(%error, %path, "saved voicemail but could not remove the engine file");
             }
-            Ok(duration)
+            Ok(Saved::Message {
+                duration_ms: duration,
+            })
         })
     }
 }
@@ -153,7 +205,48 @@ mod tests {
             tokio::fs::write(&path, &complete).await.expect("finalise");
         };
         let (result, ()) = tokio::join!(reading, finalise);
-        assert_eq!(result.expect("completed recording"), complete);
+        let Ok(Finished::Audio(audio)) = result else {
+            panic!("expected the finalised audio");
+        };
+        assert_eq!(audio, complete);
+        tokio::fs::remove_file(path).await.expect("cleanup");
+    }
+
+    /// The live shape of the fault this distinction exists for: the media engine finalises a WAV whose
+    /// data chunk is empty (44 bytes, header only) and that is what is on the volume. It is a complete
+    /// file, not a half-written one, so reading it must not be reported as unreadable storage.
+    #[tokio::test]
+    async fn a_finalised_wav_with_no_samples_reads_as_empty_rather_than_as_a_failure() {
+        let path = std::env::temp_dir().join(format!(
+            "pbx-recording-{}.wav",
+            siphon_pbx_core::password::random_hex(8).expect("key")
+        ));
+        let header = &beep()[..44];
+        let mut empty = header.to_vec();
+        // The sizes the engine patches in when it closes a file it wrote nothing to.
+        empty[4..8].copy_from_slice(&36u32.to_le_bytes());
+        empty[40..44].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(empty.len(), 44);
+        tokio::fs::write(&path, &empty).await.expect("empty wav");
+        assert!(matches!(completed_audio(&path).await, Ok(Finished::Empty)));
+        tokio::fs::remove_file(path).await.expect("cleanup");
+    }
+
+    /// A sliver of audio under a millisecond long is no message either, and the store refuses a
+    /// zero-length one, so it must not become a failed insert.
+    #[tokio::test]
+    async fn a_recording_too_short_to_measure_reads_as_empty() {
+        let path = std::env::temp_dir().join(format!(
+            "pbx-recording-{}.wav",
+            siphon_pbx_core::password::random_hex(8).expect("key")
+        ));
+        // Four 8 kHz frames: 0.5 ms, which rounds down to nothing.
+        let mut sliver = beep()[..44].to_vec();
+        sliver[4..8].copy_from_slice(&44u32.to_le_bytes());
+        sliver[40..44].copy_from_slice(&8u32.to_le_bytes());
+        sliver.extend_from_slice(&[1, 0, 2, 0, 3, 0, 4, 0]);
+        tokio::fs::write(&path, &sliver).await.expect("sliver wav");
+        assert!(matches!(completed_audio(&path).await, Ok(Finished::Empty)));
         tokio::fs::remove_file(path).await.expect("cleanup");
     }
 }

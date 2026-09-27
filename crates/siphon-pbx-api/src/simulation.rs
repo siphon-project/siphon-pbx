@@ -58,6 +58,11 @@ pub struct SimulateRequest {
     phones: BTreeMap<ExtensionId, Phone>,
     #[serde(default)]
     caller_hangs_up_at_ms: Option<u64>,
+    /// The caller's voicemail recording ends up empty: they left nothing, or the media engine wrote
+    /// no audio for them. Which of the two the flow reads it as depends on how long the recording was
+    /// open, so a scenario sets this together with `caller_hangs_up_at_ms`.
+    #[serde(default)]
+    caller_leaves_no_message: bool,
     #[serde(default)]
     queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
     /// What the carrier does with a call placed out through a trunk.
@@ -172,6 +177,7 @@ pub(crate) async fn run(
         keys: request.keys,
         phones: request.phones,
         caller_hangs_up_at_ms: request.caller_hangs_up_at_ms,
+        caller_leaves_no_message: request.caller_leaves_no_message,
         queue_logins: request.queue_logins,
         outside: request.outside,
         max_call_ms: DEFAULT_MAX_CALL_MS,

@@ -290,6 +290,10 @@ fn scenario_schema() -> Value {
                 "minimum": 0,
                 "description": "When the caller gives up, counted from the start of the call."
             },
+            "caller_leaves_no_message": {
+                "type": "boolean",
+                "description": "The caller's voicemail recording ends up empty. Together with a hang-up just after the beep this is a caller who left nothing; on a call that runs on it is a recording that should have held a message and does not, which the flow ends as an error."
+            },
             "queue_logins": {
                 "type": "object",
                 "description": "Which extensions are logged in to which queue, by queue id. The organisation's logins when left out.",
@@ -598,6 +602,7 @@ mod tests {
             "keys": [ { "at_ms": 800, "key": "1" } ],
             "phones": { "203": { "state": "available", "answer_after_ms": 4000 } },
             "caller_hangs_up_at_ms": 60000,
+            "caller_leaves_no_message": false,
             "queue_logins": { "sales": ["203"] }
         });
         // The document uses every property the schema lists, and nothing else.

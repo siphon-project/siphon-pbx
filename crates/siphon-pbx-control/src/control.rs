@@ -14,6 +14,15 @@ pub enum VerbError {
     /// answered it first.
     #[error("the call is already gone")]
     Gone,
+    /// The call is alive; what the verb aimed at is not there. A `dial` whose address-of-record has
+    /// no registered binding, which is an extension whose phone is switched off.
+    ///
+    /// Its own variant because the two are the same `NotFound` on the wire, and reading a missing
+    /// phone as a missing call is not a wording slip: it sends whoever is reading the log hunting
+    /// for a hangup that never happened, and it would stop the flow's batch (see
+    /// [`crate::actor`]'s `verb_failed`) on a caller who is still holding the line.
+    #[error("the dialled target is not there: {0}")]
+    TargetNotFound(String),
     /// siphon-sip refused the verb.
     #[error("siphon-sip refused it ({code}): {message}")]
     Refused { code: String, message: String },

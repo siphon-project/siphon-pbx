@@ -24,6 +24,8 @@ export function outcomeView(outcome: Outcome): { label: string; tone: Tone } {
       return { label: "answered", tone: "ok" };
     case "voicemail_left":
       return { label: "voicemail left", tone: "live" };
+    case "no_message_left":
+      return { label: "no message left", tone: "idle" };
     case "hung_up":
       return { label: "hung up", tone: "idle" };
     case "rejected":
@@ -48,6 +50,10 @@ export function outcomeSentence(outcome: Outcome, directory: Directory): string 
     case "voicemail_left": {
       const mailbox = directory.mailboxes.find((candidate) => candidate.id === outcome.mailbox)?.name;
       return `Left a ${duration(outcome.duration_ms)} message in ${mailbox ?? "a voicemail box"}.`;
+    }
+    case "no_message_left": {
+      const mailbox = directory.mailboxes.find((candidate) => candidate.id === outcome.mailbox)?.name;
+      return `Reached ${mailbox ?? "a voicemail box"} and left no message.`;
     }
     case "hung_up":
       return "The flow hung up.";

@@ -137,13 +137,32 @@ fn dial_failed(payload: &serde_json::Value) -> CallInput {
     }
 }
 
+/// What siphon-sip's "no registered contact" refusal says, at the front of the message.
+///
+/// The discriminator has to be the message because the code is not one: `dial` answers `NotFound`
+/// both for a channel that has gone and for an address-of-record nobody is registered under
+/// (siphon-sip 1.10.0, `src/control/sip_adapter/routing.rs`: `"call is gone"` against
+/// `DialError::NoContacts` → `"no registered contact for <aor>"`, and `"no registered contact for any
+/// target"` when every target resolved to nothing).
+///
+/// Matched on this one known string rather than by excluding the gone ones, so a `NotFound` message
+/// this does not recognise still means what it has always meant. Getting that the wrong way round
+/// would turn a gone call into a live one on every verb, not just `dial`.
+const NO_REGISTERED_CONTACT: &str = "no registered contact";
+
 /// What a control-plane error means for the call.
 fn verb_error(error: ControlError) -> VerbError {
     match error {
         ControlError::Command {
             code: ControlErrorCode::NotFound,
-            ..
-        } => VerbError::Gone,
+            message,
+        } => {
+            if message.contains(NO_REGISTERED_CONTACT) {
+                VerbError::TargetNotFound(message)
+            } else {
+                VerbError::Gone
+            }
+        }
         ControlError::Command { code, message } => VerbError::Refused {
             code: format!("{code:?}"),
             message,
@@ -204,6 +223,16 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
                         .get("reason")
                         .and_then(serde_json::Value::as_str)
                         == Some("error"),
+                    // The engine's own count of the audio it wrote. Worth carrying rather than
+                    // rediscovering from the file: a zero here is the engine saying the recording is
+                    // empty, which is otherwise only learned by reading the WAV back and failing to
+                    // parse audio out of it, three seconds later and as something that reads like a
+                    // storage fault.
+                    engine_duration_ms: event
+                        .payload
+                        .get("duration_ms")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or_default(),
                 })
             }
             // A dial's success: siphon-sip answers the caller and bridges the pair, and (once it
@@ -412,13 +441,48 @@ mod tests {
 
     #[test]
     fn a_call_that_no_longer_exists_is_gone_not_a_failure() {
-        assert_eq!(
-            verb_error(ControlError::Command {
-                code: ControlErrorCode::NotFound,
-                message: "no such channel".to_owned(),
-            }),
-            VerbError::Gone
-        );
+        for message in ["no such channel", "call is gone", "media session is gone"] {
+            assert_eq!(
+                verb_error(ControlError::Command {
+                    code: ControlErrorCode::NotFound,
+                    message: message.to_owned(),
+                }),
+                VerbError::Gone,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_extension_with_no_registered_phone_is_the_target_missing_not_the_call() {
+        // siphon-sip 1.10.0's own two wordings for it, verbatim: one target that resolved to nothing,
+        // and every target resolving to nothing.
+        for message in [
+            "no registered contact for sip:203@office.test",
+            "no registered contact for any target",
+        ] {
+            assert_eq!(
+                verb_error(ControlError::Command {
+                    code: ControlErrorCode::NotFound,
+                    message: message.to_owned(),
+                }),
+                VerbError::TargetNotFound(message.to_owned()),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_target_says_the_target_is_missing_and_never_that_the_call_is_gone() {
+        // The whole point of the variant: this string ends up in a log line an operator reads while
+        // the call it is about is still up, and it used to claim the caller had hung up.
+        let error = verb_error(ControlError::Command {
+            code: ControlErrorCode::NotFound,
+            message: "no registered contact for sip:203@office.test".to_owned(),
+        });
+        let said = error.to_string();
+        assert!(said.contains("target is not there"), "{said}");
+        assert!(!said.contains("call is already gone"), "{said}");
     }
 
     #[test]

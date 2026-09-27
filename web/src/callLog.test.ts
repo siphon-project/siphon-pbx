@@ -86,6 +86,10 @@ describe("the call log", () => {
       label: "voicemail left",
       tone: "live",
     });
+    expect(outcomeView({ outcome: "no_message_left", mailbox: "office" })).toEqual({
+      label: "no message left",
+      tone: "idle",
+    });
     expect(outcomeView({ outcome: "hung_up", node: "bye" })).toEqual({ label: "hung up", tone: "idle" });
     expect(outcomeView({ outcome: "caller_hung_up", node: "menu" })).toEqual({ label: "caller hung up", tone: "warn" });
     expect(outcomeView({ outcome: "flow_error", node: "desk", message: "no phone" })).toEqual({ label: "flow error", tone: "crit" });
@@ -103,6 +107,9 @@ describe("the call log", () => {
     expect(outcomeSentence({ outcome: "answered", by: "299" }, directory)).toBe("Answered by 299.");
     expect(outcomeSentence({ outcome: "voicemail_left", mailbox: "office", duration_ms: 4800 }, directory)).toBe(
       "Left a 4.8 s message in Office.",
+    );
+    expect(outcomeSentence({ outcome: "no_message_left", mailbox: "office" }, directory)).toBe(
+      "Reached Office and left no message.",
     );
     expect(outcomeSentence({ outcome: "hung_up", node: "bye" }, directory)).toBe("The flow hung up.");
     expect(outcomeSentence({ outcome: "caller_hung_up" }, directory)).toBe("The caller hung up before the flow finished.");

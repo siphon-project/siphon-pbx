@@ -259,6 +259,7 @@ fn scenario(start: &str) -> Scenario {
         keys: Vec::new(),
         phones: BTreeMap::new(),
         caller_hangs_up_at_ms: None,
+        caller_leaves_no_message: false,
         queue_logins: None,
         outside: None,
         max_call_ms: 3_600_000,
@@ -1162,6 +1163,60 @@ fn a_caller_hanging_up_mid_message_still_leaves_it() {
             duration_ms: 8_000
         }
     );
+}
+
+#[test]
+fn a_caller_who_hangs_up_on_the_beep_leaves_no_message_and_that_is_not_an_error() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.caller_leaves_no_message = true;
+    // A second past the beep: a caller who heard it and changed their mind.
+    scenario.caller_hangs_up_at_ms = Some(GREETING_MS + BEEP_MS + 1_000);
+    let simulation = run(voicemail_flow("general"), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::NoMessageLeft {
+            mailbox: MailboxId::from("general")
+        },
+        "hanging up during the greeting is ordinary, not a flow error"
+    );
+}
+
+#[test]
+fn an_empty_recording_the_caller_had_time_to_speak_into_is_a_flow_error() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    // The caller stays on the line to the mailbox's limit and the recording still holds nothing:
+    // the shape of the live fault this exists for, where the media engine wrote no audio at all
+    // while the caller's packets were arriving.
+    scenario.caller_leaves_no_message = true;
+    let simulation = run(voicemail_flow("general"), &scenario);
+    let Outcome::FlowError { node, message } = &simulation.outcome else {
+        panic!("expected a flow error, got {:?}", simulation.outcome);
+    };
+    assert_eq!(node.as_ref().map(NodeId::as_str), Some("vm"));
+    assert!(
+        message.contains("recorded no audio"),
+        "the message has to name the symptom, not the storage: {message}"
+    );
+    // 120 s is the mailbox limit the other tests assert; the message carries the window so nobody
+    // has to guess how long the engine had.
+    assert!(message.contains("120000"), "{message}");
+}
+
+#[test]
+fn three_seconds_is_the_line_between_no_message_and_a_recording_that_lost_one() {
+    // The grace is a judgement call, so pin it: either side of it must land on a different outcome.
+    for (open_ms, expect_error) in [(2_999_u64, false), (3_000, true)] {
+        let mut scenario = scenario(WEDNESDAY_1805);
+        scenario.caller_leaves_no_message = true;
+        scenario.caller_hangs_up_at_ms = Some(GREETING_MS + BEEP_MS + open_ms);
+        let simulation = run(voicemail_flow("general"), &scenario);
+        assert_eq!(
+            matches!(simulation.outcome, Outcome::FlowError { .. }),
+            expect_error,
+            "a recording open {open_ms} ms ended as {:?}",
+            simulation.outcome
+        );
+    }
 }
 
 #[test]
