@@ -289,6 +289,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 27,
         sql: include_str!("../migrations/0030_ai_models.sql"),
     },
+    // Expanding: one new table for the legs a call placed. A release that knows nothing of it writes no
+    // legs and reads none, which is what every call recorded before this has. `compatible_from` stays at
+    // 27 for the same reason as 28.
+    Migration {
+        version: 31,
+        name: "call legs",
+        compatible_from: 27,
+        sql: include_str!("../migrations/0031_call_legs.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

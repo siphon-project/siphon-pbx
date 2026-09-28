@@ -9,6 +9,8 @@ use crate::actor::CallInput;
 use crate::control::{
     CallControl, CallerOrigin, OutboundLeg, RecordingFuture, VerbError, VerbFuture,
 };
+use crate::legs::{Branch, BranchEnd};
+use siphon_pbx_core::calls::LegOutcome;
 
 /// A handed-over call on the control plane.
 pub struct LiveCall {
@@ -135,6 +137,80 @@ impl CallControl for LiveCall {
     }
 }
 
+/// The three events that name a branch of a dial, and which of them carries an outcome.
+///
+/// siphon-sip is a back-to-back user agent, so every phone or carrier a dial rings is its own SIP dialog
+/// on a Call-ID siphon-sip generated. These are the only thing that ties such a leg to the call that
+/// placed it; without them a controller holds every leg of every call in its capture and cannot say which
+/// call any of them belongs to. Documented in siphon-sip's control-plane reference under `dial`, present
+/// since 1.11.0.
+const DIAL_BRANCH: &str = "DialBranch";
+const DIAL_ANSWERED: &str = "DialAnswered";
+const DIAL_BRANCH_FAILED: &str = "DialBranchFailed";
+
+/// The branch a `DialBranch`, `DialAnswered` or `DialBranchFailed` payload names.
+///
+/// A leg is its `leg_id` and the Call-ID its INVITE carries: without the Call-ID there is no way back to
+/// the leg's own traffic, so a payload naming neither is reported and dropped rather than kept as a leg
+/// nobody can look at.
+fn branch(event: &str, payload: &serde_json::Value) -> Option<Branch> {
+    let text = |key: &str| {
+        payload
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let (Some(leg_id), Some(sip_call_id)) = (text("leg_id"), text("leg_sip_call_id")) else {
+        tracing::warn!(
+            event,
+            %payload,
+            "a dial branch names no leg, so the call cannot keep it"
+        );
+        return None;
+    };
+    let code = payload
+        .get("code")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok());
+    let ended = match event {
+        // Created: its INVITE goes out next, so there is no outcome yet.
+        DIAL_BRANCH => None,
+        // An answer carries no `cause` of its own: the event is the cause.
+        DIAL_ANSWERED => Some(BranchEnd {
+            outcome: LegOutcome::Answered,
+            code,
+            reason: None,
+        }),
+        _ => {
+            let cause = text("cause").unwrap_or_default();
+            let outcome = LegOutcome::parse(&cause).unwrap_or_else(|| {
+                tracing::warn!(
+                    event,
+                    cause,
+                    leg = leg_id,
+                    "a dial branch ended for a reason this release does not know; keeping the leg \
+                     without naming what happened to it"
+                );
+                LegOutcome::Unrecognised
+            });
+            Some(BranchEnd {
+                outcome,
+                code,
+                reason: text("reason"),
+            })
+        }
+    };
+    Some(Branch {
+        leg_id,
+        sip_call_id,
+        // Only a branch that resolved an `{aor}` target names one; a URI dialled as written names none.
+        aor: text("aor"),
+        target: text("target").unwrap_or_default(),
+        ended,
+    })
+}
+
 /// Which ring outcome a `DialFailed` payload (`{code, reason, timed_out}`) is: a timeout is no answer,
 /// a busy code is busy, and anything else (unreachable, declined, no registered contact) is
 /// unreachable.
@@ -229,6 +305,19 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
                 // Stopped or superseded: the flow already moved on, so there is nothing to deliver.
                 _ => None,
             },
+            // A branch of the dial now under way: one leg of this call, named on its way out and named
+            // again with its outcome. `DialAnswered` is also the dial's answer, which the actor takes
+            // from the same input.
+            //
+            // `DialFailed`'s own `branches` roll-call is deliberately not read: siphon-sip settles and
+            // reports every branch still open *before* it builds `DialFailed`
+            // (`dial_branches.rs::control_dial_branches_for_failure`), so the list only repeats the
+            // branches already delivered here.
+            SipEvent::Other(name)
+                if name == DIAL_BRANCH || name == DIAL_ANSWERED || name == DIAL_BRANCH_FAILED =>
+            {
+                branch(name, &event.payload).map(CallInput::Branch)
+            }
             // A dial's failure or timeout: the caller stays parked, so the flow takes the ring's
             // busy / unreachable / no-answer port.
             SipEvent::Other(name) if name == "DialFailed" => Some(dial_failed(&event.payload)),
@@ -257,10 +346,9 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
                         .unwrap_or_default(),
                 })
             }
-            // A dial's success: siphon-sip answers the caller and bridges the pair, and (once it
-            // surfaces the answer on the caller leg — upstream P2 residual) reports it as a state
-            // change to "answered". Until it emits that on the dial path this never fires, so a ring
-            // shows no answer; the failure ports above already work.
+            // The caller's own leg went to answered. A dial's answer arrives as `DialAnswered` above,
+            // which names the branch that took it; this stays because the caller leg can be answered
+            // without a dial — and because the actor ignores whichever of the two arrives second.
             SipEvent::ChannelStateChange
                 if event
                     .payload
@@ -636,6 +724,158 @@ mod tests {
             CallInput::RingUnavailable { code: Some(404) },
             "the far end's own answer is kept, for a flow that relays it"
         );
+    }
+
+    #[test]
+    fn a_branch_on_its_way_out_is_named_by_its_leg_and_its_own_call_id() {
+        // The payload siphon-sip's reference documents for `DialBranch`, field for field.
+        let parsed = branch(
+            DIAL_BRANCH,
+            &serde_json::json!({
+                "leg_id": "leg-1",
+                "leg_sip_call_id": "b2b-9f1c@example.invalid",
+                "target": "sip:201@192.0.2.10:5060",
+                "aor": "sip:201@office.test",
+            }),
+        )
+        .expect("a branch");
+        assert_eq!(
+            parsed,
+            Branch {
+                leg_id: "leg-1".to_owned(),
+                sip_call_id: "b2b-9f1c@example.invalid".to_owned(),
+                target: "sip:201@192.0.2.10:5060".to_owned(),
+                aor: Some("sip:201@office.test".to_owned()),
+                ended: None,
+            },
+            "a branch just created has no outcome yet"
+        );
+    }
+
+    #[test]
+    fn a_branch_that_answered_names_the_phone_that_picked_up() {
+        let parsed = branch(
+            DIAL_ANSWERED,
+            &serde_json::json!({
+                "leg_id": "leg-3",
+                "leg_sip_call_id": "b2b-4d2a@example.invalid",
+                "target": "sip:203@192.0.2.12:5060",
+                "aor": "sip:203@office.test",
+                "code": 200,
+            }),
+        )
+        .expect("a branch");
+        assert_eq!(parsed.aor.as_deref(), Some("sip:203@office.test"));
+        assert_eq!(
+            parsed.ended,
+            Some(BranchEnd {
+                outcome: LegOutcome::Answered,
+                code: Some(200),
+                reason: None,
+            }),
+            "an answer carries no cause of its own: the event is the cause"
+        );
+    }
+
+    #[test]
+    fn each_reason_a_branch_can_fail_reads_as_itself() {
+        // The four `cause` values siphon-sip sends, each with the code it sends them with. `cancelled` is
+        // the one that matters most on a ring group: it is siphon-sip stopping a phone because another
+        // answered, which is nothing like the far end declining.
+        for (cause, code, expected) in [
+            ("rejected", 486u16, LegOutcome::Rejected),
+            ("timeout", 408, LegOutcome::Timeout),
+            ("cancelled", 487, LegOutcome::Cancelled),
+            ("unsent", 503, LegOutcome::Unsent),
+        ] {
+            let parsed = branch(
+                DIAL_BRANCH_FAILED,
+                &serde_json::json!({
+                    "leg_id": "leg-1",
+                    "leg_sip_call_id": "b2b-9f1c@example.invalid",
+                    "target": "sip:201@192.0.2.10:5060",
+                    "code": code,
+                    "reason": "Because",
+                    "cause": cause,
+                }),
+            )
+            .expect("a branch");
+            assert_eq!(
+                parsed.ended,
+                Some(BranchEnd {
+                    outcome: expected,
+                    code: Some(code),
+                    reason: Some("Because".to_owned()),
+                }),
+                "{cause}"
+            );
+            assert_eq!(parsed.aor, None, "a raw URI target names no phone");
+        }
+    }
+
+    #[test]
+    fn a_branch_cancelled_because_another_answered_is_not_a_refusal() {
+        // The pair a ring group produces, and the whole reason the cause is recorded: 487 from siphon-sip
+        // cancelling a phone reads differently from 486 the phone itself sent.
+        let cancelled = branch(
+            DIAL_BRANCH_FAILED,
+            &serde_json::json!({"leg_id": "leg-1", "leg_sip_call_id": "b2b-1@example.invalid",
+                                "target": "sip:201@192.0.2.10:5060", "aor": "sip:201@office.test",
+                                "code": 487, "reason": "Request Terminated", "cause": "cancelled"}),
+        )
+        .expect("a branch");
+        let declined = branch(
+            DIAL_BRANCH_FAILED,
+            &serde_json::json!({"leg_id": "leg-2", "leg_sip_call_id": "b2b-2@example.invalid",
+                                "target": "sip:202@192.0.2.11:5060", "aor": "sip:202@office.test",
+                                "code": 486, "reason": "Busy Here", "cause": "rejected"}),
+        )
+        .expect("a branch");
+        assert_ne!(
+            cancelled.ended.as_ref().map(|ended| ended.outcome),
+            declined.ended.as_ref().map(|ended| ended.outcome)
+        );
+        assert_eq!(
+            cancelled.ended.map(|ended| ended.outcome),
+            Some(LegOutcome::Cancelled)
+        );
+        assert_eq!(
+            declined.ended.map(|ended| ended.outcome),
+            Some(LegOutcome::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_reason_this_release_does_not_know_still_keeps_the_leg() {
+        // A newer siphon-sip naming a cause that did not exist here. The leg was real and its Call-ID
+        // still reaches its traffic, so it is kept — and not called a rejection, which would put words in
+        // the far end's mouth.
+        let parsed = branch(
+            DIAL_BRANCH_FAILED,
+            &serde_json::json!({"leg_id": "leg-1", "leg_sip_call_id": "b2b-1@example.invalid",
+                                "target": "sip:201@192.0.2.10:5060",
+                                "code": 480, "reason": "Something New", "cause": "diverted"}),
+        )
+        .expect("a branch");
+        assert_eq!(
+            parsed.ended.map(|ended| ended.outcome),
+            Some(LegOutcome::Unrecognised)
+        );
+    }
+
+    #[test]
+    fn a_branch_event_that_names_no_leg_is_not_kept_as_one() {
+        // Without the Call-ID there is no way back to the leg's traffic, so the row would be a phone the
+        // console can say nothing about. The positive control is the test above: the same event with both
+        // fields does parse.
+        for payload in [
+            serde_json::json!({"leg_sip_call_id": "b2b-1@example.invalid", "target": "sip:201@a.test"}),
+            serde_json::json!({"leg_id": "leg-1", "target": "sip:201@a.test"}),
+            serde_json::json!({"leg_id": "", "leg_sip_call_id": "", "target": "sip:201@a.test"}),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(branch(DIAL_BRANCH, &payload), None, "{payload}");
+        }
     }
 
     #[test]

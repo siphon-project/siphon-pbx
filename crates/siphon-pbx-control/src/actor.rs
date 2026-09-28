@@ -71,6 +71,10 @@ pub enum CallInput {
     RingUnavailable { code: Option<u16> },
     /// The ring reached its timeout with nobody answering.
     RingNoAnswer,
+    /// One branch of the dial now under way, named on the control plane: a leg of this call. Bookkeeping
+    /// rather than a flow event — the flow hears one outcome per dial, not one per branch — except for
+    /// the branch that answered, which is the dial's answer and names the phone that took it.
+    Branch(crate::legs::Branch),
 }
 
 /// A call siphon-sip handed over, read and ready for its actor.
@@ -299,6 +303,8 @@ pub async fn run(
         timers: Timers::default(),
         answered: false,
         ringing: Vec::new(),
+        dialled_at: Vec::new(),
+        legs: crate::legs::Legs::default(),
         dialling: None,
         recording: None,
         caller_number: handover.call.caller_number.clone(),
@@ -314,24 +320,32 @@ pub async fn run(
     while !executor.is_finished() {
         let event = tokio::select! {
             input = mailbox.recv() => {
-                if let Some(CallInput::RecordingFinished { recording_id, .. }) = &input
-                    && !calling.recording.as_ref().is_some_and(|recording| &recording.id == recording_id) {
-                    continue;
-                }
-                match &input {
+                match input {
+                    // A recording that is not the one now open: nothing is waiting for it.
+                    Some(CallInput::RecordingFinished { ref recording_id, .. })
+                        if !calling.recording.as_ref().is_some_and(|recording| &recording.id == recording_id) => {
+                        continue;
+                    }
+                    // A branch of the dial is one leg of this call, kept on the call's own path. Only its
+                    // answer is a flow event; the rest carry on without troubling the flow.
+                    Some(CallInput::Branch(branch)) => {
+                        match calling.keep_branch(branch, services, &tenant).await {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
                     Some(CallInput::RecordingFinished { failed: true, .. }) => Event::CommandFailed {
                         reason: "the media engine could not finish the voicemail recording".to_owned(),
                     },
                     // The caller's own end is the recording's end too, so both arrive here. A hang-up
                     // carries no engine count of its own; the file is what is stored either way.
                     Some(CallInput::RecordingFinished { engine_duration_ms, .. }) if calling.recording.is_some() => {
-                        let reported = Some(*engine_duration_ms);
-                        calling.save_recording(services, reported).await
+                        calling.save_recording(services, Some(engine_duration_ms)).await
                     }
                     Some(CallInput::Ended { .. }) if calling.recording.is_some() => {
                         calling.save_recording(services, None).await
                     }
-                    _ => calling.event_for(input),
+                    other => calling.event_for(other),
                 }
             },
             () = sleep_until(calling.recording.as_ref().map(|recording| recording.deadline)) => {
@@ -380,6 +394,15 @@ pub async fn run(
     }
     let ending = Ending::Flow(FlowEnding::of(&outcome));
     let final_code = calling.final_code;
+    if calling.legs.dropped() > 0 {
+        tracing::warn!(
+            sip_call_id,
+            kept = calling.legs.len(),
+            dropped = calling.legs.dropped(),
+            "the call placed more legs than are kept; the later ones are not on its record"
+        );
+    }
+    let legs = calling.legs.take();
     let unsupported = calling.unsupported;
     let record = CallRecord {
         tenant,
@@ -394,6 +417,7 @@ pub async fn run(
         final_code,
         outcome,
         trace: executor.trace().to_vec(),
+        legs,
     };
     if let Err(error) = services.history.record(&record).await {
         tracing::error!(sip_call_id = %record.sip_call_id, %error, "cannot record the finished call");
@@ -412,9 +436,13 @@ struct Calling<'a> {
     timers: Timers,
     /// Whether the caller has been answered: once it has, ending the call is a hang-up, not a reject.
     answered: bool,
-    /// The extensions of the ring now under way, so an answer (which the control plane does not tag
-    /// with the extension) is recorded against the one that was dialled.
+    /// The extensions of the ring now under way, in the order they were dialled.
     ringing: Vec<siphon_pbx_flow::ids::ExtensionId>,
+    /// The address-of-record each of those extensions was dialled at, so the branch that answers — which
+    /// names its AoR and not the extension — is recorded against the right phone.
+    dialled_at: Vec<(String, siphon_pbx_flow::ids::ExtensionId)>,
+    /// Every leg this call placed, as the control plane named them. Written out with the call's record.
+    legs: crate::legs::Legs,
     /// What the dial now under way is for. The control plane reports every dial the same way, whether
     /// it rang a desk phone or placed a call through a carrier, so this is what says which family of
     /// outcome the flow is waiting for. One field rather than a flag per family: two flags can both be
@@ -469,6 +497,141 @@ enum Step {
 }
 
 impl Calling<'_> {
+    /// Keep one branch of the dial as a leg of this call, and say whether the flow needs to hear about
+    /// it.
+    ///
+    /// Only the branch that answered is a flow event: a dial reports one outcome for the whole ring, so
+    /// the flow must not be told four times that four phones were rung. Everything else is recorded and
+    /// the call carries on.
+    ///
+    /// The leg's captured traffic is claimed as the branch is created, not at the end of the call: a
+    /// claim only reaches back a minute, so claiming a ten-minute call's leg at its end would leave the
+    /// leg's own INVITE outside the window and the operator with a leg they cannot open.
+    async fn keep_branch(
+        &mut self,
+        branch: crate::legs::Branch,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Option<Event> {
+        let leg_id = branch.leg_id.clone();
+        let sip_call_id = branch.sip_call_id.clone();
+        let answered = branch
+            .ended
+            .as_ref()
+            .is_some_and(|ended| ended.outcome == siphon_pbx_core::calls::LegOutcome::Answered);
+        let ended = branch.ended.map(|ended| siphon_pbx_core::calls::LegEnd {
+            outcome: ended.outcome,
+            code: ended.code,
+            reason: ended.reason,
+            at: services.clock.now(),
+        });
+        let known = self.legs.len();
+        match ended {
+            // Created: its INVITE goes out next.
+            None => {
+                self.legs.created(siphon_pbx_core::calls::LegRecord {
+                    leg_id,
+                    sip_call_id: sip_call_id.clone(),
+                    target: branch.target,
+                    extension_number: branch
+                        .aor
+                        .as_deref()
+                        .and_then(|aor| self.extension_dialled_at(aor))
+                        .map(|extension| extension.as_str().to_owned()),
+                    aor: branch.aor,
+                    started_at: services.clock.now(),
+                    ended: None,
+                });
+                // A branch the store would not take is one past its cap; claiming a leg it did not keep
+                // would grant traffic nothing on the call detail can reach.
+                if self.legs.len() > known {
+                    self.claim_leg(&sip_call_id, services, tenant).await;
+                }
+            }
+            // Ended. A branch whose creation never arrived is not turned into a leg: the outcome carries
+            // no start and the row would read as a phone that was rung for no time at all.
+            Some(ended) => {
+                let outcome = ended.outcome;
+                if !self.legs.ended(&leg_id, ended) {
+                    tracing::debug!(
+                        sip_call_id = self.sip_call_id,
+                        leg = leg_id,
+                        ?outcome,
+                        "a dial branch ended that was never reported as created; it is not kept as a leg"
+                    );
+                }
+            }
+        }
+        if !answered {
+            return None;
+        }
+        if self.answered {
+            // The caller is answered already, so this is the second time it has been said (a
+            // `ChannelStateChange` beside the answer, or a re-INVITE). Recorded, not repeated to the
+            // flow, which would take the ring's answered port twice.
+            return None;
+        }
+        Some(self.answer_event())
+    }
+
+    /// Which extension an address-of-record was dialled for, as the ring recorded it.
+    ///
+    /// The control plane reports the registrar's own canonical form of the AoR, which need not be spelt
+    /// the way the ring asked for it, so an exact match is tried first and a case-insensitive one after.
+    fn extension_dialled_at(&self, aor: &str) -> Option<&siphon_pbx_flow::ids::ExtensionId> {
+        self.dialled_at
+            .iter()
+            .find(|(dialled, _)| dialled == aor)
+            .or_else(|| {
+                self.dialled_at
+                    .iter()
+                    .find(|(dialled, _)| dialled.eq_ignore_ascii_case(aor))
+            })
+            .map(|(_, extension)| extension)
+    }
+
+    /// Claim the leg's captured traffic for this organisation, so its own SIP can be read from the call.
+    async fn claim_leg(&self, sip_call_id: &str, services: &Services, tenant: &TenantId) {
+        match services
+            .history
+            .claim(tenant, sip_call_id, services.clock.now())
+            .await
+        {
+            Ok(_) => {}
+            Err(error) => tracing::error!(
+                sip_call_id = self.sip_call_id,
+                leg = sip_call_id,
+                %error,
+                "cannot claim a leg's capture; the call detail will not show that leg's traffic"
+            ),
+        }
+    }
+
+    /// The flow event for the dial being answered, and the state that goes with it.
+    ///
+    /// Named against the phone that actually answered when the control plane says which — a ring group
+    /// answered by its third phone used to be recorded against its first.
+    fn answer_event(&mut self) -> Event {
+        self.answered = true;
+        self.final_code = Some(200);
+        match self.dialling {
+            Some(Dialling::Divert) => Event::DivertAnswered,
+            Some(Dialling::OutThroughTrunk) => Event::DialOutAnswered,
+            // A ring, and a dial this call never recorded a family for: the ring's answer is what the
+            // flow has always been told, and naming the phone is the only part that is new.
+            Some(Dialling::Ring) | None => {
+                let by = self
+                    .legs
+                    .answered_aor()
+                    .and_then(|aor| self.extension_dialled_at(aor))
+                    .or_else(|| self.ringing.first())
+                    .cloned()
+                    .unwrap_or_else(|| siphon_pbx_flow::ids::ExtensionId::from(String::new()));
+                Event::RingAnswered { by }
+            }
+        }
+    }
+
     /// Store what the engine recorded, and say what the flow should make of it.
     ///
     /// `engine_duration_ms` is what the media engine reported writing, and `None` when it has not
@@ -718,6 +881,9 @@ impl Calling<'_> {
                     };
                     aors.push(aor);
                 }
+                // Which extension each address-of-record belongs to, so the branch that answers can be
+                // named by the phone that took it rather than by the first extension of the group.
+                self.dialled_at = aors.iter().cloned().zip(targets.iter().cloned()).collect();
                 self.ringing = targets;
                 self.dialling = Some(Dialling::Ring);
                 let dialled = aors.join(", ");
@@ -1216,21 +1382,11 @@ impl Calling<'_> {
             },
             // siphon-sip reports a dial the same way whether it rang a phone or went out a trunk, so
             // which family the outcome belongs to is what this call last asked for.
-            Some(CallInput::RingAnswered) => {
-                self.answered = true;
-                self.final_code = Some(200);
-                if self.dialling == Some(Dialling::Divert) {
-                    Event::DivertAnswered
-                } else if self.dialling == Some(Dialling::OutThroughTrunk) {
-                    Event::DialOutAnswered
-                } else {
-                    Event::RingAnswered {
-                        by: self.ringing.first().cloned().unwrap_or_else(|| {
-                            siphon_pbx_flow::ids::ExtensionId::from(String::new())
-                        }),
-                    }
-                }
-            }
+            Some(CallInput::RingAnswered) => self.answer_event(),
+            // Handled before this, on the call's own path: a branch is a leg to keep, not a flow event.
+            Some(CallInput::Branch(branch)) => Event::CommandFailed {
+                reason: format!("a dial branch reached the flow ({})", branch.leg_id),
+            },
             Some(CallInput::RingBusy) if self.dialling == Some(Dialling::Divert) => {
                 Event::DivertBusy
             }
@@ -1280,6 +1436,8 @@ async fn refuse(
         timers: Timers::default(),
         answered: false,
         ringing: Vec::new(),
+        dialled_at: Vec::new(),
+        legs: crate::legs::Legs::default(),
         dialling: None,
         recording: None,
         caller_number: String::new(),
@@ -1777,6 +1935,7 @@ mod tests {
     use std::sync::{Mutex, PoisonError};
 
     use siphon_pbx_core::FlowId;
+    use siphon_pbx_core::calls::LegOutcome;
     use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId, PromptId, TrunkId};
     use siphon_pbx_flow::model::{
         Announcement, Block, DialOut, Edge, Flow, Inbound, IvrMenu, IvrOption, Node, Position,
@@ -1861,6 +2020,10 @@ mod tests {
         dial: Option<VerbError>,
         /// What a successful dial's ring leads to, delivered as its ring event.
         ring: Option<RingResult>,
+        /// The per-branch events the control plane sends after a successful dial, in order, before the
+        /// ring outcome. This is how a real ring reports itself: each branch named on its way out, then
+        /// each named again with its outcome.
+        branches: Vec<CallInput>,
         /// The events the media backend delivers after each successful play, in order; an empty list
         /// for a play means it just finishes.
         after_play: Vec<Vec<CallInput>>,
@@ -1882,6 +2045,7 @@ mod tests {
         drop_call: Result<(), VerbError>,
         dial: Result<(), VerbError>,
         ring: Option<RingResult>,
+        branches: Vec<CallInput>,
     }
 
     impl FakeControl {
@@ -1900,6 +2064,7 @@ mod tests {
                 drop_call: plan.drop_call.clone().map_or(Ok(()), Err),
                 dial: plan.dial.clone().map_or(Ok(()), Err),
                 ring: plan.ring,
+                branches: plan.branches.clone(),
             }
         }
 
@@ -2103,11 +2268,13 @@ mod tests {
                 reason: "bye".to_owned(),
             };
             let follow: Vec<CallInput> = if result.is_ok() {
+                let mut follow = self.branches.clone();
                 match self.ring {
-                    Some(RingResult::Answered) => vec![CallInput::RingAnswered, bye()],
-                    Some(other) => vec![other.input()],
-                    None => Vec::new(),
+                    Some(RingResult::Answered) => follow.extend([CallInput::RingAnswered, bye()]),
+                    Some(other) => follow.push(other.input()),
+                    None => {}
                 }
+                follow
             } else if matches!(result, Err(VerbError::Gone)) {
                 vec![bye()]
             } else {
@@ -3054,6 +3221,267 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A branch on its way out, as `DialBranch` names it.
+    fn branch_created(leg: &str, aor: &str) -> CallInput {
+        CallInput::Branch(crate::legs::Branch {
+            leg_id: leg.to_owned(),
+            sip_call_id: format!("b2b-{leg}@example.invalid"),
+            target: format!("sip:{}@192.0.2.10:5060", aor_user(aor)),
+            aor: Some(aor.to_owned()),
+            ended: None,
+        })
+    }
+
+    /// A branch reported with its outcome, as `DialAnswered` and `DialBranchFailed` name it.
+    fn branch_ended(leg: &str, aor: &str, outcome: LegOutcome, code: u16) -> CallInput {
+        CallInput::Branch(crate::legs::Branch {
+            leg_id: leg.to_owned(),
+            sip_call_id: format!("b2b-{leg}@example.invalid"),
+            target: format!("sip:{}@192.0.2.10:5060", aor_user(aor)),
+            aor: Some(aor.to_owned()),
+            ended: Some(crate::legs::BranchEnd {
+                outcome,
+                code: Some(code),
+                reason: Some("Request Terminated".to_owned()),
+            }),
+        })
+    }
+
+    fn aor_user(aor: &str) -> &str {
+        aor.trim_start_matches("sip:")
+            .split('@')
+            .next()
+            .unwrap_or_default()
+    }
+
+    fn ring_group(extensions: &[&str]) -> Flow {
+        flow(
+            vec![
+                node(
+                    "desk",
+                    Block::RingGroup(siphon_pbx_flow::model::RingGroup {
+                        extensions: extensions.iter().map(|at| ExtensionId::from(*at)).collect(),
+                        strategy: siphon_pbx_flow::model::RingStrategy::All,
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "desk"),
+                edge("desk", port::NO_ANSWER, "bye"),
+                edge("desk", port::BUSY, "bye"),
+                edge("desk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_branch_of_a_ring_group_is_kept_as_its_own_leg_with_its_own_outcome() {
+        // What the operator could not see: four phones rang, the call went somewhere else, and the
+        // console showed only the caller's own leg. Each branch is its own SIP dialog on a Call-ID
+        // siphon-sip generated, so the Call-ID is the only way back to what that phone actually did.
+        let finished = run_call(
+            Lookup::Live(ring_group(&["201", "202", "203"])),
+            handover(Some(NUMBER)),
+            Plan {
+                branches: vec![
+                    branch_created("leg-1", "sip:201@office.test"),
+                    branch_created("leg-2", "sip:202@office.test"),
+                    branch_created("leg-3", "sip:203@office.test"),
+                    branch_ended("leg-1", "sip:201@office.test", LegOutcome::Rejected, 486),
+                    branch_ended("leg-2", "sip:202@office.test", LegOutcome::Timeout, 408),
+                    branch_ended("leg-3", "sip:203@office.test", LegOutcome::Cancelled, 487),
+                ],
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            record
+                .legs
+                .iter()
+                .map(|leg| (
+                    leg.sip_call_id.as_str(),
+                    leg.extension_number.as_deref(),
+                    leg.ended.as_ref().map(|ended| ended.outcome),
+                    leg.ended.as_ref().and_then(|ended| ended.code),
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "b2b-leg-1@example.invalid",
+                    Some("201"),
+                    Some(LegOutcome::Rejected),
+                    Some(486)
+                ),
+                (
+                    "b2b-leg-2@example.invalid",
+                    Some("202"),
+                    Some(LegOutcome::Timeout),
+                    Some(408)
+                ),
+                (
+                    "b2b-leg-3@example.invalid",
+                    Some("203"),
+                    Some(LegOutcome::Cancelled),
+                    Some(487)
+                ),
+            ],
+            "a declined phone, one that rang out and one that was cancelled must read differently"
+        );
+        // Each leg's captured traffic is claimed for the organisation as its branch is created, or the
+        // console cannot open it: a claim only reaches a minute back, so claiming at the end of the call
+        // would leave the leg's own INVITE outside the window.
+        let claimed: Vec<String> = finished
+            .claims
+            .iter()
+            .map(|(_, call_id, _)| call_id.clone())
+            .collect();
+        for leg in &record.legs {
+            assert!(
+                claimed.contains(&leg.sip_call_id),
+                "leg {} was not claimed: {claimed:?}",
+                leg.sip_call_id
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_phone_that_answered_is_the_one_the_call_is_recorded_against() {
+        // The stale premise this closes: "a dial never says which rung phone answered", so an answer was
+        // recorded against the first extension of the group. `DialAnswered` names the address-of-record
+        // the branch was dialled for, which is the phone that picked up.
+        let finished = run_call(
+            Lookup::Live(ring_group(&["201", "202", "203"])),
+            handover(Some(NUMBER)),
+            Plan {
+                branches: vec![
+                    branch_created("leg-1", "sip:201@office.test"),
+                    branch_created("leg-2", "sip:202@office.test"),
+                    branch_created("leg-3", "sip:203@office.test"),
+                    // The third phone answers, and the other two are cancelled because it did.
+                    branch_ended("leg-3", "sip:203@office.test", LegOutcome::Answered, 200),
+                    branch_ended("leg-1", "sip:201@office.test", LegOutcome::Cancelled, 487),
+                    branch_ended("leg-2", "sip:202@office.test", LegOutcome::Cancelled, 487),
+                    CallInput::Ended {
+                        reason: "bye".to_owned(),
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(&record.outcome, Outcome::Answered { by } if by.as_str() == "203"),
+            "the answer must name the phone that took it, not the first one dialled: {:?}",
+            record.outcome
+        );
+        assert_eq!(record.final_code, Some(200));
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Answered),
+            "a dial-answered event is what records the answered outcome at all"
+        );
+        assert_eq!(
+            record
+                .legs
+                .iter()
+                .filter(|leg| leg
+                    .ended
+                    .as_ref()
+                    .is_some_and(|ended| ended.outcome == LegOutcome::Answered))
+                .map(|leg| leg.extension_number.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("203")],
+            "exactly one leg answered"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_target_that_yielded_no_branch_leaves_no_leg_behind() {
+        // An address-of-record nobody has registered contributes no branch at all, so there was nothing
+        // on the wire and there must be no row claiming a phone was rung. The positive control is the
+        // test above: the same flow with branches reported does record them.
+        let finished = run_call(
+            Lookup::Live(ring_group(&["201", "202"])),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Unavailable),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            record.legs.is_empty(),
+            "no branch was created, so the call placed no leg: {:?}",
+            record.legs
+        );
+        // And nothing beyond the caller's own leg was claimed.
+        assert_eq!(
+            finished
+                .claims
+                .iter()
+                .map(|(_, call_id, _)| call_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![record.sip_call_id.as_str()]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_branch_that_answers_and_a_state_change_that_follows_it_answer_the_flow_once() {
+        // siphon-sip can report the answer twice: the branch that took it, and the caller's own leg
+        // going to answered. The flow must take its answered port once.
+        let finished = run_call(
+            Lookup::Live(ring_group(&["201"])),
+            handover(Some(NUMBER)),
+            Plan {
+                branches: vec![
+                    branch_created("leg-1", "sip:201@office.test"),
+                    branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
+                ],
+                // `RingResult::Answered` delivers the state change and then the caller's hang-up.
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(&record.outcome, Outcome::Answered { by } if by.as_str() == "201"),
+            "{:?}",
+            record.outcome
+        );
+        assert_eq!(
+            record
+                .trace
+                .iter()
+                .filter(|entry| matches!(
+                    entry.step,
+                    siphon_pbx_flow::executor::Step::Connected { .. }
+                ))
+                .count(),
+            1,
+            "the call was connected once, however many times the answer was reported"
+        );
     }
 
     #[tokio::test(start_paused = true)]

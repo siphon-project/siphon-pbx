@@ -2760,6 +2760,7 @@ async fn a_finished_call_is_read_back_by_its_call_id() {
                 node: siphon_pbx_flow::ids::NodeId::from("bye"),
             },
             trace: Vec::new(),
+            legs: Vec::new(),
         },
     )
     .await
@@ -2825,6 +2826,7 @@ async fn the_call_log_lists_an_organisations_own_calls_over_a_window_of_hours() 
                     node: siphon_pbx_flow::ids::NodeId::from("bye"),
                 },
                 trace: Vec::new(),
+                legs: Vec::new(),
             },
         )
         .await

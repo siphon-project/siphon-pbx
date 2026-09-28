@@ -4,6 +4,11 @@
 //! version it entered, the final response siphon-pbx sent, how the flow says it ended and the path it
 //! took. The outcome and the path are stored as the JSON the flow crate writes and read back as JSON,
 //! so old records keep their shape when the flow crate's types move on.
+//!
+//! A call also keeps **every leg it placed**. siphon-sip is a back-to-back user agent, so each phone or
+//! carrier the call rang is its own SIP dialog under a Call-ID siphon-sip generated, and that Call-ID is
+//! the only way back to the leg's own captured traffic. The legs are written with the call, in the same
+//! transaction, and go with it.
 
 use std::time::SystemTime;
 
@@ -32,6 +37,112 @@ pub struct CallRecord {
     pub final_code: Option<u16>,
     pub outcome: Outcome,
     pub trace: Vec<TraceEntry>,
+    /// Every leg the call placed, in the order the control plane named them. Empty for a call that rang
+    /// nobody, and for one whose every target had no registered phone: a target that yields no branch
+    /// put nothing on the wire, so it gets no leg.
+    pub legs: Vec<LegRecord>,
+}
+
+/// One leg a call placed, as the control plane's per-branch dial events name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegRecord {
+    /// siphon-sip's own id for the leg, stable across a 401/407 or 422 retry of it.
+    pub leg_id: String,
+    /// The Call-ID the leg's INVITE carries, which its captured traffic is filed under.
+    pub sip_call_id: String,
+    /// The URI the branch rang. For a target given as an address-of-record this is the contact it
+    /// resolved to.
+    pub target: String,
+    /// The registered address-of-record the branch was dialled for, when the target was one.
+    pub aor: Option<String>,
+    /// The extension that address-of-record belongs to, when the ring was for one of ours.
+    pub extension_number: Option<String>,
+    pub started_at: jiff::Timestamp,
+    /// How the leg ended, or `None` for a leg the control plane never reported an outcome for — which a
+    /// call that ended mid-ring can leave behind.
+    pub ended: Option<LegEnd>,
+}
+
+/// How a leg ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegEnd {
+    pub outcome: LegOutcome,
+    /// The leg's own final response, where it had one.
+    pub code: Option<u16>,
+    pub reason: Option<String>,
+    pub at: jiff::Timestamp,
+}
+
+/// What became of a leg, as `DialAnswered` and `DialBranchFailed`'s `cause` say.
+///
+/// A leg still ringing is not a value here: that is [`LegRecord::ended`] being `None`, so a leg cannot be
+/// recorded as ended without an outcome or as ringing with one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegOutcome {
+    /// This leg answered.
+    Answered,
+    /// The far end refused it, with its own final response.
+    Rejected,
+    /// It rang out.
+    Timeout,
+    /// siphon-sip cancelled it: another leg answered, the caller hung up, or a `6xx` ended the fork.
+    Cancelled,
+    /// Its INVITE never reached the transport.
+    Unsent,
+    /// It ended for a reason this release does not know — a newer siphon-sip naming a cause that did not
+    /// exist when this was written. Kept rather than dropped: the leg was real and its Call-ID still
+    /// reaches its traffic, and calling it a rejection would put words in the far end's mouth.
+    Unrecognised,
+}
+
+/// What a leg still ringing is stored as. Not a [`LegOutcome`]: see that type.
+const RINGING: &str = "ringing";
+
+impl LegOutcome {
+    /// How the outcome is stored, and how the API reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Answered => "answered",
+            Self::Rejected => "rejected",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::Unsent => "unsent",
+            Self::Unrecognised => "other",
+        }
+    }
+
+    /// Read one back, from storage or from the `cause` the control plane sent.
+    ///
+    /// `ringing` is deliberately not accepted: it is the absence of an outcome. A cause this release does
+    /// not know is [`LegOutcome::Unrecognised`] rather than nothing, so the leg survives.
+    pub fn parse(cause: &str) -> Option<Self> {
+        match cause {
+            "answered" => Some(Self::Answered),
+            "rejected" => Some(Self::Rejected),
+            "timeout" => Some(Self::Timeout),
+            "cancelled" => Some(Self::Cancelled),
+            "unsent" => Some(Self::Unsent),
+            "other" => Some(Self::Unrecognised),
+            _ => None,
+        }
+    }
+}
+
+/// A call's leg read back from the history, flat so the console can render it as it comes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Leg {
+    pub leg_id: String,
+    pub sip_call_id: String,
+    pub target: String,
+    pub aor: Option<String>,
+    pub extension_number: Option<String>,
+    /// One of [`LegOutcome`]'s values, or `ringing` for a leg that never got an outcome.
+    pub outcome: String,
+    pub code: Option<u16>,
+    pub reason: Option<String>,
+    pub started_at: jiff::Timestamp,
+    pub ended_at: Option<jiff::Timestamp>,
 }
 
 /// A call read back from the history.
@@ -52,6 +163,9 @@ pub struct Call {
     pub final_code: Option<u16>,
     pub outcome: serde_json::Value,
     pub trace: serde_json::Value,
+    /// Every leg the call placed, in the order they were placed. The call's own `sip_call_id` names the
+    /// leg it arrived on, which is not repeated here.
+    pub legs: Vec<Leg>,
 }
 
 /// What [`from_row`] reads. A deleted flow has left `calls.flow_id` null, so the join finds no name
@@ -63,7 +177,13 @@ const SELECT_CALLS: &str =
      FROM calls
      LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id";
 
-/// Write a finished call.
+/// Write a finished call and the legs it placed, in one transaction.
+///
+/// The legs go with the call rather than being written as the control plane names them: they are part of
+/// the record, and a call whose record is never written placed nothing worth keeping either. What cannot
+/// wait for the end is the *claim* on each leg's captured traffic, which the adapter makes as the branch
+/// is created — a claim made at the end of a long call would leave the leg's early packets outside the
+/// window the claim opens.
 pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
     if call.ended_at < call.started_at {
         return Err(Error::Invalid(format!(
@@ -79,17 +199,37 @@ pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
             call.sip_call_id
         )));
     }
+    for leg in &call.legs {
+        if let Some(ended) = &leg.ended {
+            if ended.at < leg.started_at {
+                return Err(Error::Invalid(format!(
+                    "leg {} of call {} cannot end before it started",
+                    leg.sip_call_id, call.sip_call_id
+                )));
+            }
+            if let Some(code) = ended.code
+                && !(100..=699).contains(&code)
+            {
+                return Err(Error::Invalid(format!(
+                    "leg {} of call {} has no SIP response code {code}",
+                    leg.sip_call_id, call.sip_call_id
+                )));
+            }
+        }
+    }
     let outcome = to_stored("call outcome", &call.outcome)?;
     let trace = to_stored("call trace", &call.trace)?;
     let final_code = call.final_code.map(i32::from);
     let flow_id = call.flow_id.as_ref().map(FlowId::as_str);
-    let connection = database.get().await?;
-    connection
-        .execute(
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let id: String = transaction
+        .query_one(
             "INSERT INTO calls (tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
                                 flow_id, flow_version, started_at, ended_at, final_code, outcome, trace)
              VALUES ($1::text::uuid, $2, $3, $4, $5, $6::text::uuid, $7, $8, $9, $10,
-                     $11::text::jsonb, $12::text::jsonb)",
+                     $11::text::jsonb, $12::text::jsonb)
+             RETURNING id::text",
             &[
                 &call.tenant.as_str(),
                 &call.sip_call_id,
@@ -105,7 +245,45 @@ pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
                 &trace,
             ],
         )
-        .await?;
+        .await?
+        .get(0);
+    for (position, leg) in call.legs.iter().enumerate() {
+        let position = i32::try_from(position)
+            .map_err(|_| Error::Invalid(format!("call {} has too many legs", call.sip_call_id)))?;
+        let outcome = leg
+            .ended
+            .as_ref()
+            .map_or(RINGING, |ended| ended.outcome.as_str());
+        let code = leg
+            .ended
+            .as_ref()
+            .and_then(|ended| ended.code)
+            .map(i32::from);
+        let reason = leg.ended.as_ref().and_then(|ended| ended.reason.as_deref());
+        let ended_at = leg.ended.as_ref().map(|ended| time::system_time(ended.at));
+        transaction
+            .execute(
+                "INSERT INTO call_legs (call_id, position, leg_id, sip_call_id, target, aor,
+                                        extension_number, outcome, code, reason, started_at, ended_at)
+                 VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                &[
+                    &id,
+                    &position,
+                    &leg.leg_id,
+                    &leg.sip_call_id,
+                    &leg.target,
+                    &leg.aor,
+                    &leg.extension_number,
+                    &outcome,
+                    &code,
+                    &reason,
+                    &time::system_time(leg.started_at),
+                    &ended_at,
+                ],
+            )
+            .await?;
+    }
+    transaction.commit().await?;
     Ok(())
 }
 
@@ -129,7 +307,8 @@ pub async fn list(
             &[&tenant.as_str(), &time::system_time(since), &limit],
         )
         .await?;
-    rows.iter().map(from_row).collect()
+    let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
+    with_legs(&connection, calls).await
 }
 
 /// The calls carrying this SIP Call-ID, oldest first. A Call-ID names one call in practice, but a
@@ -148,7 +327,73 @@ pub async fn by_sip_call_id(
     let rows = connection
         .query(sql.as_str(), &[&tenant.as_str(), &sip_call_id])
         .await?;
-    rows.iter().map(from_row).collect()
+    let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
+    with_legs(&connection, calls).await
+}
+
+/// Fill in each call's legs, in one query for the whole page of calls.
+///
+/// One query rather than one per call: the call log lists up to five hundred at a time and most of them
+/// placed no leg at all.
+async fn with_legs(connection: &crate::db::Connection, mut calls: Vec<Call>) -> Result<Vec<Call>> {
+    if calls.is_empty() {
+        return Ok(calls);
+    }
+    let ids: Vec<&str> = calls.iter().map(|call| call.id.as_str()).collect();
+    let rows = connection
+        .query(
+            "SELECT call_id::text, leg_id, sip_call_id, target, aor, extension_number, outcome, code,
+                    reason, started_at, ended_at
+             FROM call_legs
+             WHERE call_id = ANY ($1::text[]::uuid[])
+             ORDER BY call_id, position",
+            &[&ids],
+        )
+        .await?;
+    let mut by_call: std::collections::HashMap<String, Vec<Leg>> = std::collections::HashMap::new();
+    for row in &rows {
+        let code = row
+            .get::<_, Option<i32>>(7)
+            .map(|code| {
+                u16::try_from(code).map_err(|_| Error::Corrupt {
+                    what: "call leg",
+                    reason: format!("response code {code} out of range"),
+                })
+            })
+            .transpose()?;
+        let ended_at = row
+            .get::<_, Option<SystemTime>>(10)
+            .map(time::timestamp)
+            .transpose()?;
+        // The column's CHECK allows only these, so anything else is a database written by something that
+        // is not this release. Refused rather than passed through: the console reads the outcome as what
+        // the phone did, and a value it does not know would read as no outcome at all.
+        let outcome: String = row.get(6);
+        if outcome != RINGING && LegOutcome::parse(&outcome).is_none() {
+            return Err(Error::Corrupt {
+                what: "call leg",
+                reason: format!("outcome {outcome} is not one this release knows"),
+            });
+        }
+        by_call.entry(row.get(0)).or_default().push(Leg {
+            leg_id: row.get(1),
+            sip_call_id: row.get(2),
+            target: row.get(3),
+            aor: row.get(4),
+            extension_number: row.get(5),
+            outcome,
+            code,
+            reason: row.get(8),
+            started_at: time::timestamp(row.get::<_, SystemTime>(9))?,
+            ended_at,
+        });
+    }
+    for call in &mut calls {
+        if let Some(legs) = by_call.remove(&call.id) {
+            call.legs = legs;
+        }
+    }
+    Ok(calls)
 }
 
 fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
@@ -175,5 +420,58 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
         final_code,
         outcome: parse_stored("call outcome", row.get(10))?,
         trace: parse_stored("call trace", row.get(11))?,
+        // Filled in by `with_legs`, in one query for the whole page.
+        legs: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_stored_leg_outcome_reads_back_as_the_one_that_wrote_it() {
+        for outcome in [
+            LegOutcome::Answered,
+            LegOutcome::Rejected,
+            LegOutcome::Timeout,
+            LegOutcome::Cancelled,
+            LegOutcome::Unsent,
+        ] {
+            assert_eq!(
+                LegOutcome::parse(outcome.as_str()),
+                Some(outcome),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_leg_still_ringing_is_not_an_outcome() {
+        // The absence of an outcome is `LegRecord::ended` being None, so nothing may parse the stored
+        // stand-in back into one: a leg that read as ended would claim the phone did something it never
+        // did.
+        assert_eq!(LegOutcome::parse(RINGING), None);
+        assert_eq!(LegOutcome::parse("something-new"), None);
+    }
+
+    #[test]
+    fn the_outcomes_the_console_reads_are_the_ones_the_database_allows() {
+        // The column's CHECK lists them; a value added here and not there is an insert that fails at the
+        // end of a real call, where nothing can be done about it.
+        let allowed = include_str!("../migrations/0031_call_legs.sql");
+        for outcome in [
+            LegOutcome::Answered,
+            LegOutcome::Rejected,
+            LegOutcome::Timeout,
+            LegOutcome::Cancelled,
+            LegOutcome::Unsent,
+        ] {
+            assert!(
+                allowed.contains(&format!("'{}'", outcome.as_str())),
+                "the call_legs outcome check does not allow {outcome:?}"
+            );
+        }
+        assert!(allowed.contains(&format!("'{RINGING}'")));
+    }
 }

@@ -1216,11 +1216,11 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 30 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // to 31 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
     // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
-    // headers a trunk sends, and the recognisers and language models on those providers. No mailbox
-    // reads any of them.
-    assert_eq!(report.applied, vec![23, 24, 25, 26, 27, 28, 29, 30]);
+    // headers a trunk sends, the recognisers and language models on those providers, and the legs a call
+    // placed. No mailbox reads any of them.
+    assert_eq!(report.applied, vec![23, 24, 25, 26, 27, 28, 29, 30, 31]);
     drop(connection);
 
     let listed = extensions::list(&test.database, &tenant)
@@ -3212,10 +3212,10 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 to 30 ride along and add an organisation's AI
-        // providers, the diversion headers a trunk sends and the models on those providers, none of
-        // which a capture reads.
-        assert_eq!(report.applied, vec![27, 28, 29, 30]);
+        // 27 repartitions the captured traffic; 28 to 31 ride along and add an organisation's AI
+        // providers, the diversion headers a trunk sends, the models on those providers and the legs a
+        // call placed, none of which a capture reads.
+        assert_eq!(report.applied, vec![27, 28, 29, 30, 31]);
     }
 
     // Every partition is a day now, and no month is left for the sweep to wait a month on.
@@ -3707,6 +3707,7 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
         final_code: Some(500),
         outcome: outcome.clone(),
         trace: trace.clone(),
+        legs: Vec::new(),
     };
     calls::record(database, &record).await.expect("record");
 
@@ -3755,6 +3756,202 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
 }
 
 #[tokio::test]
+async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let started: jiff::Timestamp = "2026-09-28T09:00:00Z".parse().expect("timestamp");
+    let rang: jiff::Timestamp = "2026-09-28T09:00:01Z".parse().expect("timestamp");
+    let ended: jiff::Timestamp = "2026-09-28T09:00:09Z".parse().expect("timestamp");
+    let leg = |number: &str, outcome: Option<calls::LegOutcome>, code: u16| calls::LegRecord {
+        leg_id: format!("leg-{number}"),
+        sip_call_id: format!("b2b-{number}@example.invalid"),
+        target: format!("sip:{number}@192.0.2.10:5060"),
+        aor: Some(format!("sip:{number}@office.test")),
+        extension_number: Some(number.to_owned()),
+        started_at: rang,
+        ended: outcome.map(|outcome| calls::LegEnd {
+            outcome,
+            code: Some(code),
+            reason: Some("Request Terminated".to_owned()),
+            at: ended,
+        }),
+    };
+    let record = CallRecord {
+        tenant: tenant.clone(),
+        sip_call_id: "legs-1@example.invalid".to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        flow_id: None,
+        flow_version: 0,
+        started_at: started,
+        ended_at: ended,
+        final_code: Some(200),
+        outcome: Outcome::Answered {
+            by: siphon_pbx_flow::ids::ExtensionId::from("202"),
+        },
+        trace: Vec::new(),
+        legs: vec![
+            leg("201", Some(calls::LegOutcome::Cancelled), 487),
+            leg("202", Some(calls::LegOutcome::Answered), 200),
+            // A branch the control plane never reported an outcome for: it must read as still ringing
+            // rather than borrow an outcome from the call.
+            leg("203", None, 0),
+        ],
+    };
+    calls::record(database, &record).await.expect("record");
+
+    let found = calls::by_sip_call_id(database, &tenant, "legs-1@example.invalid")
+        .await
+        .expect("read");
+    let [call] = found.as_slice() else {
+        panic!("expected one call, got {found:?}");
+    };
+    assert_eq!(
+        call.legs
+            .iter()
+            .map(|leg| (
+                leg.sip_call_id.as_str(),
+                leg.extension_number.as_deref(),
+                leg.outcome.as_str(),
+                leg.code,
+                leg.ended_at.is_some()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "b2b-201@example.invalid",
+                Some("201"),
+                "cancelled",
+                Some(487),
+                true
+            ),
+            (
+                "b2b-202@example.invalid",
+                Some("202"),
+                "answered",
+                Some(200),
+                true
+            ),
+            (
+                "b2b-203@example.invalid",
+                Some("203"),
+                "ringing",
+                None,
+                false
+            ),
+        ],
+        "the legs read back in the order they were placed, each with its own outcome"
+    );
+    assert_eq!(call.legs[0].aor.as_deref(), Some("sip:201@office.test"));
+    assert_eq!(call.legs[0].target, "sip:201@192.0.2.10:5060");
+
+    // The call log lists them too, so the console does not need a second request per call.
+    let listed = calls::list(
+        database,
+        &tenant,
+        started - jiff::SignedDuration::from_hours(1),
+        10,
+    )
+    .await
+    .expect("list");
+    let [listed] = listed.as_slice() else {
+        panic!("expected one call, got {listed:?}");
+    };
+    assert_eq!(listed.legs.len(), 3);
+
+    // A leg is part of its call and goes with it. Nothing else can reach these rows, so a deleted call
+    // must not leave them behind.
+    let connection = database.get().await.expect("connection");
+    connection
+        .execute(
+            "DELETE FROM calls WHERE tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("delete");
+    let left: i64 = connection
+        .query_one("SELECT count(*) FROM call_legs", &[])
+        .await
+        .expect("count")
+        .get(0);
+    assert_eq!(left, 0, "the call's legs outlived the call");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_leg_that_cannot_be_stored_takes_its_whole_call_with_it() {
+    // The legs are written in the call's own transaction, so a leg the database refuses must not leave a
+    // call recorded as if it rang nobody. The refusal is a response code outside SIP's range, which the
+    // column's own CHECK would also refuse.
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let at: jiff::Timestamp = "2026-09-28T09:00:00Z".parse().expect("timestamp");
+    let record = CallRecord {
+        tenant: tenant.clone(),
+        sip_call_id: "legs-bad@example.invalid".to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        flow_id: None,
+        flow_version: 0,
+        started_at: at,
+        ended_at: at,
+        final_code: Some(200),
+        outcome: Outcome::HungUp {
+            node: NodeId::from("bye"),
+        },
+        trace: Vec::new(),
+        legs: vec![calls::LegRecord {
+            leg_id: "leg-201".to_owned(),
+            sip_call_id: "b2b-201@example.invalid".to_owned(),
+            target: "sip:201@192.0.2.10:5060".to_owned(),
+            aor: None,
+            extension_number: None,
+            started_at: at,
+            ended: Some(calls::LegEnd {
+                outcome: calls::LegOutcome::Rejected,
+                code: Some(999),
+                reason: None,
+                at,
+            }),
+        }],
+    };
+    assert!(calls::record(database, &record).await.is_err());
+    assert!(
+        calls::by_sip_call_id(database, &tenant, "legs-bad@example.invalid")
+            .await
+            .expect("read")
+            .is_empty(),
+        "the call was recorded although one of its legs could not be"
+    );
+    // The positive control: the same call with a response code in range is stored, legs and all, so the
+    // refusal above is the code and not something else about this call.
+    let good = CallRecord {
+        legs: vec![calls::LegRecord {
+            ended: Some(calls::LegEnd {
+                outcome: calls::LegOutcome::Rejected,
+                code: Some(486),
+                reason: None,
+                at,
+            }),
+            ..record.legs[0].clone()
+        }],
+        ..record
+    };
+    calls::record(database, &good).await.expect("record");
+    assert_eq!(
+        calls::by_sip_call_id(database, &tenant, "legs-bad@example.invalid")
+            .await
+            .expect("read")[0]
+            .legs
+            .len(),
+        1
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_flows_current_name() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -3799,6 +3996,7 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
                 node: NodeId::from("bye"),
             },
             trace: Vec::new(),
+            legs: Vec::new(),
         }
     };
     // Written out of order, so the order read back is the list's own.
