@@ -17,7 +17,7 @@ use siphon_pbx_core::voice_sessions::{
 };
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::executor::{
-    CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId,
+    CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId, VoiceOption,
 };
 use siphon_pbx_flow::ids::{ExtensionId, TrunkId};
 use tokio::sync::mpsc;
@@ -1326,7 +1326,7 @@ impl Calling<'_> {
     async fn start_voice_bot(
         &mut self,
         instructions: String,
-        options: Vec<siphon_pbx_flow::ids::PortId>,
+        options: Vec<VoiceOption>,
         timeout_ms: u64,
         executor: &mut CallExecutor,
         services: &Services,
@@ -1395,11 +1395,14 @@ impl Calling<'_> {
         let brief = SessionBrief {
             call_id: self.sip_call_id.to_owned(),
             instructions,
+            // Both halves: the word to report, and what it covers. Sending the word alone was a bug —
+            // an operator could describe an option, the flow kept the description and the validator
+            // bounded it, and the bot was never told.
             options: options
                 .iter()
-                .map(|port| BriefOption {
-                    option: port.as_str().to_owned(),
-                    means: String::new(),
+                .map(|option| BriefOption {
+                    option: option.port.as_str().to_owned(),
+                    means: option.description.clone(),
                 })
                 .collect(),
             deadline_secs: u16::try_from(timeout_ms / 1000).unwrap_or(u16::MAX),
@@ -2049,7 +2052,7 @@ fn command_arguments(command: &Command) -> String {
             "options=[{}] timeout_ms={timeout_ms}",
             options
                 .iter()
-                .map(siphon_pbx_flow::ids::PortId::as_str)
+                .map(|option| option.port.as_str())
                 .collect::<Vec<_>>()
                 .join(",")
         ),

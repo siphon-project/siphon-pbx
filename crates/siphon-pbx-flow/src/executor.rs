@@ -153,6 +153,18 @@ pub enum HangupCause {
 /// a transcript is worth none of a caller's patience, so the call takes the `failed` port and goes on.
 /// Two seconds is long enough that a busy engine is not mistaken for a broken one.
 pub const TRANSCRIPTION_START_MS: u64 = 2_000;
+/// One option a voice block offers, as the executor hands it to the backend.
+///
+/// Both halves travel, because both are needed and for different things: the port is what the executor
+/// matches a report against, and the description is what lets whatever is listening tell two options
+/// apart. Passing the port alone was a bug — an operator could write a description, the flow stored it and
+/// the validator checked it, and nothing ever received it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VoiceOption {
+    pub port: PortId,
+    /// What the option covers. Empty where the port's own name says it.
+    pub description: String,
+}
 
 /// What the executor asks the backend to do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -223,7 +235,7 @@ pub enum Command {
     /// list before routing. The bot is told the list as a courtesy; it is refused the list as a rule.
     StartVoiceBot {
         instructions: String,
-        options: Vec<PortId>,
+        options: Vec<VoiceOption>,
         timeout_ms: u64,
     },
     /// Stop a voice bot: the flow has left the block it was serving. Best effort — the socket also
@@ -975,7 +987,10 @@ impl CallExecutor {
                     let options = block
                         .options
                         .iter()
-                        .map(|option| option.port.clone())
+                        .map(|option| VoiceOption {
+                            port: option.port.clone(),
+                            description: option.description.clone(),
+                        })
                         .collect();
                     self.start_voice(
                         node.id.clone(),
@@ -1866,7 +1881,7 @@ impl CallExecutor {
         &mut self,
         node: NodeId,
         instructions: String,
-        options: Vec<PortId>,
+        options: Vec<VoiceOption>,
         max_secs: u16,
         out: &mut Vec<Command>,
     ) {

@@ -70,9 +70,11 @@
 #     menu does not declare            draws, so an option a model invented cannot route a live call.
 #                                      The trace has to name the word and say it was not on offer, or
 #                                      this would pass for a bot that simply failed
-#   a bot that refuses the call,      the block's unavailable port, in both cases, and with no bot
-#     and no bot configured at all     configured the port is taken at once rather than after the
-#                                      block's whole deadline
+#   a bot that refuses the call,      the block's unavailable port in both cases. With no bot configured
+#     and no bot configured at all     the port is taken at once rather than after the block's whole
+#                                      deadline, and the caller is never answered — so the flow's hang up
+#                                      is a 480 rather than a BYE, and nobody is billed for a call a bot
+#                                      never took
 #   a brief read without the          404 with nothing in it, the same answer an unknown session gets:
 #     organisation's bot secret        the token in the address names a call and grants nothing, and
 #                                      telling the two apart would let a bot enumerate live calls
@@ -1030,6 +1032,12 @@ jq -e '.brief_status == 200 and .report_status == 204
   and (.brief.instructions | contains("Ask what the caller is calling about"))
   and (.brief | has("caller_number") | not)' <<<"$seen" >/dev/null ||
   fail "the stub bot's view of its session was $seen"
+# The description of an option reaches the bot too, and an empty one is left out rather than sent blank.
+# It is what lets a model tell two options apart, so a description that is stored and never sent would be
+# a setting connected to nothing.
+jq -e '(.brief.options[0].means == "buying something new")
+  and (.brief.options[1] | has("means") | not)' <<<"$seen" >/dev/null ||
+  fail "the options' descriptions did not reach the bot: $seen"
 # The engine really carried audio both ways: the caller's frames reached the bot, and the bot's reached
 # the engine. A socket that opens and carries nothing is the failure this asserts against.
 jq -e '.audio_frames_in > 25 and .audio_frames_out > 25' <<<"$seen" >/dev/null ||
@@ -1082,9 +1090,12 @@ step "a call to the menu with no bot configured takes the unavailable port witho
 # through the block's whole deadline to find out.
 api_call DELETE /voice-bot >/dev/null
 call_id="e2e-voice-none-$run@example.invalid"
-place_answered_call +15550106 "$call_id"
+# 480, not 200: with nowhere to send the audio the block takes its unavailable port without answering, so
+# the flow's hang-up is a final response rather than a BYE. That the caller is never answered is the point
+# — an organisation with no bot should not be billing for calls a bot never took.
+place_call +15550106 480 "$call_id"
 record="$(call_record "$call_id")"
-jq -e --arg flow "$voice_flow" '.final_code == 200 and .flow_id == $flow
+jq -e --arg flow "$voice_flow" '.final_code == 480 and .flow_id == $flow
   and .outcome.outcome == "hung_up" and .outcome.node == "no-bot"' \
   <<<"$record" >/dev/null || fail "a menu with no bot configured was kept as $record"
 # It took the port at once rather than waiting out the block's 30 seconds.

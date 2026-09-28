@@ -6,8 +6,8 @@
 //! extension numbers into those, since it knows the organisation). Voicemail plays a beep and records
 //! the caller through the media engine. The queue engine still needs a live adapter.
 
-use siphon_pbx_flow::executor::{Command, DivertTo, HangupCause, TimerId};
-use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PortId, PromptId, TrunkId};
+use siphon_pbx_flow::executor::{Command, DivertTo, HangupCause, TimerId, VoiceOption};
+use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, TrunkId};
 use siphon_pbx_flow::model::{CallerId, DivertReason};
 
 /// What the adapter does for one command.
@@ -57,7 +57,7 @@ pub enum Action {
     /// block's own list before routing. One copy is advice to a stranger; the other is the rule.
     StartVoiceBot {
         instructions: String,
-        options: Vec<PortId>,
+        options: Vec<VoiceOption>,
         timeout_ms: u64,
     },
     /// Let go of the bot: the flow has left the block it was serving.

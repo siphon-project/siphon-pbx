@@ -16,7 +16,7 @@ use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
     CallExecutor, CallInfo, Command, Event, HangupCause, MEDIA_SETTLE_MS, Outcome, Step,
-    TRANSCRIPTION_START_MS, TimerId, VOICEMAIL_BEEP_GAP_MS,
+    TRANSCRIPTION_START_MS, TimerId, VOICEMAIL_BEEP_GAP_MS, VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
@@ -4055,10 +4055,21 @@ fn a_spoken_menu_hands_the_bot_its_instructions_and_exactly_the_options_it_decla
         })
         .expect("the menu starts a bot");
     assert_eq!(started.0, "Ask what the caller is calling about.");
+    // Both halves reach the bot: the word it reports to choose an option, and what that option covers.
+    // Passing the word alone was a bug — the description was stored, validated, and dropped on the way out.
     assert_eq!(
         started.1,
-        vec![PortId::from("sales"), PortId::from("support")],
-        "the bot is told the options the flow draws, in order, and no others"
+        vec![
+            VoiceOption {
+                port: PortId::from("sales"),
+                description: "anything about sales".to_owned(),
+            },
+            VoiceOption {
+                port: PortId::from("support"),
+                description: "anything about support".to_owned(),
+            },
+        ],
+        "the bot is told the options the flow draws, with their descriptions, in order, and no others"
     );
     assert_eq!(started.2, 60_000);
     // An open conversation declares none, so the bot is told there is nothing to choose.
