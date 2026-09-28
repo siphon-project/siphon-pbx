@@ -4394,3 +4394,119 @@ fn a_voice_block_warns_while_the_organisation_has_no_bot_endpoint() {
         0
     );
 }
+
+#[test]
+fn a_flow_may_not_send_a_call_to_a_voice_block_once_something_else_has_answered_it() {
+    // The commonest flow anybody will draw: greet the caller, then let the assistant take over. It cannot
+    // work — handing the caller to a bot IS the answer, and the engine will not give a leg it has already
+    // answered locally to a bot afterwards — so it is refused here rather than on every live call.
+    //
+    // This was claimed before it was written, which is why it has a test of its own: the downstream half
+    // of the rule walks forward from a voice block and would never have noticed a prompt in front of one.
+    let answering = [
+        (
+            "an announcement",
+            Block::Announcement(Announcement {
+                prompt: PromptId::from("closed"),
+            }),
+        ),
+        ("a menu", menu_block(&[("1", "one")], 1, false)),
+        (
+            "a queue",
+            Block::Queue(QueueBlock {
+                queue: QueueId::from("sales_q"),
+                breakout_key: None,
+            }),
+        ),
+    ];
+    for (what, block) in answering {
+        let mut build = Build::new();
+        build.node("first", block);
+        build.node("ask", spoken_menu(&["sales"], 60));
+        build.wire("in", port::NEXT, "first");
+        // Whatever that block's own first output is, send it at the voice block.
+        let port = build.nodes[1]
+            .block
+            .ports()
+            .first()
+            .cloned()
+            .expect("the block has a port");
+        build.wire("first", port.as_str(), "ask");
+        let flow = Flow {
+            name: "answered first".to_owned(),
+            nodes: build.nodes.clone(),
+            edges: build.edges.clone(),
+        };
+        let validation = validate(&flow, &directory());
+        let refused: Vec<&NodeId> = validation
+            .with_code(IssueCode::AlreadyAnswered)
+            .filter_map(|issue| issue.node.as_ref())
+            .collect();
+        assert_eq!(
+            refused,
+            vec![&NodeId::from("ask")],
+            "{what} before a voice block should be refused: {:#?}",
+            validation.issues
+        );
+        assert!(!validation.is_publishable(), "{what}");
+    }
+}
+
+#[test]
+fn a_voice_block_after_a_ring_that_nobody_answered_is_allowed() {
+    // The positive control, and a flow worth having: ring the team, and if nobody picks up let the
+    // assistant take it. A ring rings while the caller waits and an answered one ends the flow, so a call
+    // leaving by a failure port was never answered and the bot can still be the thing that answers it.
+    // Without this case the rule above could have been written as "nothing may precede a voice block",
+    // which would have refused the most useful shape there is.
+    let mut build = Build::new();
+    build.node(
+        "team",
+        Block::RingGroup(RingGroup {
+            extensions: vec![ExtensionId::from("201"), ExtensionId::from("202")],
+            strategy: RingStrategy::All,
+            timeout_secs: 20,
+        }),
+    );
+    build.node("ask", spoken_menu(&["sales"], 60));
+    build.wire("in", port::NEXT, "team");
+    for failure in [port::NO_ANSWER, port::BUSY, port::UNAVAILABLE] {
+        build.wire("team", failure, "ask");
+    }
+    let flow = build.finish();
+    let validation = validate(&flow, &directory());
+    assert_eq!(
+        validation.with_code(IssueCode::AlreadyAnswered).count(),
+        0,
+        "{:#?}",
+        validation.issues
+    );
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+    // And it really runs: the ring finds nobody, and the bot answers and reports.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = bot_says("sales", 3_000);
+    let simulation = run(flow, &scenario);
+    assert_eq!(simulation.path()[..3], ["in", "team", "ask"]);
+    assert_eq!(ended_at_node(&simulation), "end:ask:sales");
+}
+
+#[test]
+fn one_voice_block_may_follow_another_because_the_takeover_is_re_pointed() {
+    // A voice block answers too, so a naive "has anything answered?" rule would refuse this — and it is
+    // exactly the shape that does work, because the engine re-points a takeover at another server without
+    // renegotiating. The rule has to tell "answered with a bot" from "answered without one".
+    let mut build = Build::new();
+    build.node("ask", spoken_menu(&["sales"], 60));
+    build.node("sales_bot", voice_bot(120));
+    build.wire("in", port::NEXT, "ask");
+    build.wire("ask", "sales", "sales_bot");
+    let flow = build.finish();
+    let validation = validate(&flow, &directory());
+    assert_eq!(
+        validation.with_code(IssueCode::AlreadyAnswered).count(),
+        0,
+        "{:#?}",
+        validation.issues
+    );
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+}

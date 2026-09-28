@@ -84,6 +84,7 @@ pub enum IssueCode {
     NoVoiceBot,
     NeedsTheAudioBack,
     NoRelayToTee,
+    AlreadyAnswered,
 }
 
 /// One problem found in a flow.
@@ -164,6 +165,7 @@ pub fn validate(flow: &Flow, directory: &dyn Directory) -> Validation {
     check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
     check_diverts_reach_an_unanswered_caller(flow, &nodes, &reached, &mut validation);
     check_after_a_voice_block(flow, &nodes, &reached, &mut validation);
+    check_before_a_voice_block(flow, &nodes, &reached, &mut validation);
     validation
 }
 
@@ -660,6 +662,114 @@ fn check_after_a_voice_block(
                     .iter()
                     .filter(|edge| &edge.from == node)
                     .map(|edge| &edge.to),
+            );
+        }
+    }
+}
+
+/// Whether a block answers the caller and carries on, so what follows it runs on an answered call.
+///
+/// Read off the executor rather than guessed: these are the four blocks that call `ensure_answered` before
+/// waiting. A ring, a group and a dial out are deliberately **not** among them — they ring while the caller
+/// waits, and an answered one ends the flow, so a call that leaves one by a failure port was never
+/// answered. That is what makes "ring, and if nobody picks up let the assistant take it" a flow that works.
+fn answers_the_caller(kind: BlockKind) -> bool {
+    match kind {
+        // Answers and anchors the leg at the engine so it can play, collect keys or record.
+        BlockKind::Announcement | BlockKind::IvrMenu | BlockKind::Queue | BlockKind::Voicemail => {
+            true
+        }
+        // Answers too, but with a bot as the far side — which a following voice block re-points rather
+        // than answering again, so it is not what this rule is about. Tracked separately below.
+        BlockKind::VoiceBot | BlockKind::VoiceMenu => false,
+        // Rings or dials without answering the caller, or decides and moves on, or ends the call.
+        BlockKind::Inbound
+        | BlockKind::Outbound
+        | BlockKind::Destination
+        | BlockKind::TimeSchedule
+        | BlockKind::Override
+        | BlockKind::SetVariable
+        | BlockKind::MatchVariable
+        | BlockKind::ExtensionStatus
+        | BlockKind::RingExtension
+        | BlockKind::RingGroup
+        | BlockKind::DialOut
+        // A divert forwards a caller who is still waiting, and a transcript is a copy taken off a call
+        // in whatever state it is already in. Neither answers.
+        | BlockKind::Divert
+        | BlockKind::Transcribe
+        | BlockKind::Reject
+        | BlockKind::HangUp => false,
+    }
+}
+
+/// Refuse a flow where a call can reach a voice block with the caller already answered by something that
+/// is not a bot.
+///
+/// **Handing the caller to a bot is the answer.** The media engine will not take over a leg it has already
+/// answered locally — a takeover displaces a two-party relay and an anchored single leg has none
+/// (`ws-takeover-not-answered`, siphon-rtp 0.9.x) — so the takeover has to be negotiated on the answer
+/// itself, and a voice block therefore has to be the block that answers the call. A prompt, a menu or a
+/// queue before it makes it unservable.
+///
+/// This is the upstream half of [`check_after_a_voice_block`], and the commonest flow anybody will draw:
+/// greet the caller, then let the assistant take over. It is refused here rather than at run time because
+/// the alternative is every such call ending on the block's unavailable port with the operator reading a
+/// message about an engine they have never heard of.
+///
+/// A forward walk to a fixed point over the reachable graph, the same shape as [`ringing_extensions`]: each
+/// node starts at "not answered" and only ever gains the possibility, so a loop settles.
+fn check_before_a_voice_block(
+    flow: &Flow,
+    nodes: &BTreeMap<&NodeId, &Block>,
+    reached: &BTreeSet<&NodeId>,
+    validation: &mut Validation,
+) {
+    let entries: BTreeSet<&NodeId> = flow.entries().map(|node| &node.id).collect();
+    // Per node: may a call arrive here already answered by a block that is not a voice block?
+    let mut answered: BTreeMap<&NodeId, bool> =
+        flow.nodes.iter().map(|node| (&node.id, false)).collect();
+    loop {
+        let mut changed = false;
+        for node in &flow.nodes {
+            if entries.contains(&node.id) || !reached.contains(&node.id) {
+                continue;
+            }
+            let arriving = flow.edges.iter().any(|edge| {
+                edge.to == node.id
+                    && reached.contains(&edge.from)
+                    && nodes.get(&edge.from).is_some_and(|block| {
+                        answers_the_caller(block.kind())
+                            || answered.get(&edge.from).copied().unwrap_or(false)
+                    })
+            });
+            if answered.get(&node.id) != Some(&arriving) {
+                answered.insert(&node.id, arriving);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for node in &flow.nodes {
+        let voice = matches!(
+            node.block.kind(),
+            BlockKind::VoiceBot | BlockKind::VoiceMenu
+        );
+        if !voice || !reached.contains(&node.id) {
+            continue;
+        }
+        if answered.get(&node.id).copied().unwrap_or(false) {
+            validation.error(
+                IssueCode::AlreadyAnswered,
+                Some(&node.id),
+                None,
+                "a call can reach this block with the caller already answered, and handing the caller to \
+                 a bot is itself the answer: the media engine cannot give a leg it has already answered to \
+                 a bot afterwards. Put the voice block before anything that answers — a prompt, a menu or \
+                 a queue — or let the bot say the greeting itself"
+                    .to_owned(),
             );
         }
     }
