@@ -37,6 +37,15 @@ fn samples() -> Vec<Value> {
         json!({ "type": "ivr_menu", "prompt": "menu", "attempts": 3, "response_timeout_ms": 5000,
                 "digit_timeout_ms": 3000, "invalid_prompt": null,
                 "options": [ { "port": "sales", "digits": "1" }, { "port": "support", "digits": "2" } ] }),
+        json!({ "type": "voice_bot", "instructions": "Answer questions about opening hours.",
+                "max_secs": 300 }),
+        json!({ "type": "voice_menu", "instructions": "Ask what the caller is calling about.",
+                "max_secs": 120,
+                "options": [ { "port": "sales", "description": "buying something new" },
+                             { "port": "support", "description": "" } ] }),
+        // A menu with no option left, so the editor and the model agree that what is left is the two
+        // ports the block owns — the shape an author passes through while deleting the last one.
+        json!({ "type": "voice_menu", "instructions": "Ask.", "max_secs": 60, "options": [] }),
         json!({ "type": "ring_extension", "extension": "204", "timeout_secs": 20 }),
         json!({ "type": "ring_group", "extensions": ["201", "202"], "strategy": "sequential", "timeout_secs": 15 }),
         json!({ "type": "queue", "queue": "sales", "breakout_key": null }),

@@ -508,6 +508,28 @@ export interface PromptFromText {
   text: string;
 }
 
+/**
+ * Where the organisation's voice bot is. Its secret is write-only, so this says only whether it has one.
+ *
+ * `endpoint_host` and `is_protected` are facts the server reads off the address rather than settings: the
+ * host is where a caller's voice goes, and protected means TLS or loopback — the two shapes an
+ * unprotected address is refused in favour of.
+ */
+export interface VoiceBot {
+  endpoint: string;
+  endpoint_host: string;
+  is_protected: boolean;
+  has_secret: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** The bot as configured. A null secret keeps the stored one. */
+export interface VoiceBotSettings {
+  endpoint: string;
+  secret: string | null;
+}
+
 export interface VoicemailMessage {
   id: string;
   caller_number: string | null;

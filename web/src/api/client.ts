@@ -67,6 +67,8 @@ import type {
   TrunkRegistration,
   TrunkSettings,
   Validation,
+  VoiceBot,
+  VoiceBotSettings,
 } from "./types";
 
 /** An error the API answered with, or a network failure (status 0). */
@@ -333,6 +335,12 @@ export const api = {
 
   /** The AI providers an organisation configures for itself, and the voices on them. A provider's key
    *  goes in and never comes back out. */
+  /** Where the organisation's voice bot is. Its secret goes in and never comes back out. */
+  voiceBot: {
+    get: () => get<VoiceBot | null>("/voice-bot"),
+    set: (settings: VoiceBotSettings) => put<VoiceBot>("/voice-bot", settings),
+    remove: () => remove("/voice-bot"),
+  },
   ai: {
     /** What this build can speak to, and what each kind's form needs. */
     kinds: () => get<AiProviderKindDescription[]>("/ai/provider-kinds"),

@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""A voice bot that needs no model, no API key and no network beyond this machine.
+
+The point of this is to prove the *path*, which is the part that breaks: the media engine dials a
+WebSocket, the audio arrives as linear PCM, the bot reads its brief from siphon-pbx, reports a decision,
+and the flow routes on it. None of that involves recognising speech or asking a language model, so none of
+that is here. What is here speaks the engine's half of the wire and answers with a fixed decision, so CI
+can run the whole feature end to end with nothing to configure and nothing to pay for.
+
+It also answers with **audio**, and that is deliberate rather than tidy. Every way a bot can be broken
+above the media path looks identical from outside — a socket that connects, a bot that reports healthy,
+and silence — so a harness that only asserts the socket opened would pass against a bot nobody can hear.
+This one sends a tone for as long as the call lasts, so the engine's own packet counters prove the caller
+was spoken to.
+
+Standard library only, on purpose: nothing in this repo pip-installs anything, no container in the stack
+has Python, and `websockets` is not available anywhere. So the RFC 6455 handshake and framing are done by
+hand here, the same way `tls_phone.py` does SIP digest by hand. It is about a hundred lines of protocol and
+it is the difference between a live test and no live test.
+
+    python3 stub_bot.py --port 9001 --pbx http://127.0.0.1:8080 --secret <the bot secret> \
+        --report sales --result /tmp/bot.json
+
+The decision is `--report <option>` for a spoken menu, `--finish` for a conversation that just ends, or
+`--fail` for a bot that cannot serve the call. `--result` is a file this writes a summary into, so the
+harness can assert on what the bot actually saw rather than only on what the PBX recorded.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import math
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# RFC 6455 section 1.3: the fixed string a server appends to the client's key before hashing.
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+OPCODE_CONTINUATION = 0x0
+OPCODE_TEXT = 0x1
+OPCODE_BINARY = 0x2
+OPCODE_CLOSE = 0x8
+OPCODE_PING = 0x9
+OPCODE_PONG = 0xA
+
+# How loud the tone is, as a fraction of full scale. Quiet enough not to clip after the engine resamples
+# and re-encodes it, loud enough to be unmistakably not silence.
+TONE_AMPLITUDE = 0.25
+TONE_HZ = 440.0
+
+
+def handshake(connection: socket.socket) -> str:
+    """Complete the RFC 6455 upgrade and return the request target.
+
+    The target is what carries the call's identifiers: the engine expands `{call_id}` into the address it
+    dials and siphon-pbx put the session token there, so this is where the bot learns which call it is on.
+    """
+    request = b""
+    while b"\r\n\r\n" not in request:
+        chunk = connection.recv(4096)
+        if not chunk:
+            raise ConnectionError("the engine closed the connection during the handshake")
+        request += chunk
+        if len(request) > 65536:
+            raise ConnectionError("the handshake request is implausibly large")
+    head, _, _ = request.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    target = lines[0].split(" ")[1] if " " in lines[0] else "/"
+    key = ""
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        if name.strip().lower() == "sec-websocket-key":
+            key = value.strip()
+    if not key:
+        raise ConnectionError("the upgrade request carried no Sec-WebSocket-Key")
+    accept = base64.b64encode(
+        hashlib.sha1((key + WEBSOCKET_GUID).encode("ascii")).digest()
+    ).decode("ascii")
+    connection.sendall(
+        b"HTTP/1.1 101 Switching Protocols\r\n"
+        b"Upgrade: websocket\r\n"
+        b"Connection: Upgrade\r\n"
+        b"Sec-WebSocket-Accept: " + accept.encode("ascii") + b"\r\n\r\n"
+    )
+    return target
+
+
+def read_frame(connection: socket.socket) -> tuple[int, bytes] | None:
+    """Read one frame. `None` at end of stream.
+
+    Client-to-server frames are masked (RFC 6455 section 5.3) and a server that ignored the mask would
+    read noise, so the mask is applied rather than assumed absent. Continuation frames are joined, because
+    nothing says the engine may not fragment.
+    """
+    opcode: int | None = None
+    payload = b""
+    while True:
+        header = receive_exactly(connection, 2)
+        if header is None:
+            return None
+        first, second = header[0], header[1]
+        final = bool(first & 0x80)
+        this_opcode = first & 0x0F
+        masked = bool(second & 0x80)
+        length = second & 0x7F
+        if length == 126:
+            extended = receive_exactly(connection, 2)
+            if extended is None:
+                return None
+            length = struct.unpack("!H", extended)[0]
+        elif length == 127:
+            extended = receive_exactly(connection, 8)
+            if extended is None:
+                return None
+            length = struct.unpack("!Q", extended)[0]
+        mask = b""
+        if masked:
+            mask = receive_exactly(connection, 4) or b""
+            if len(mask) != 4:
+                return None
+        body = receive_exactly(connection, length) if length else b""
+        if body is None:
+            return None
+        if masked:
+            body = bytes(byte ^ mask[index % 4] for index, byte in enumerate(body))
+        if this_opcode != OPCODE_CONTINUATION:
+            opcode = this_opcode
+        payload += body
+        if final:
+            return (opcode if opcode is not None else OPCODE_CONTINUATION), payload
+
+
+def receive_exactly(connection: socket.socket, count: int) -> bytes | None:
+    data = b""
+    while len(data) < count:
+        chunk = connection.recv(count - len(data))
+        if not chunk:
+            return None
+        data += chunk
+    return data
+
+
+def write_frame(connection: socket.socket, opcode: int, payload: bytes) -> None:
+    """Write one unmasked frame. A server never masks (RFC 6455 section 5.1)."""
+    header = bytearray([0x80 | opcode])
+    length = len(payload)
+    if length < 126:
+        header.append(length)
+    elif length < 65536:
+        header.append(126)
+        header += struct.pack("!H", length)
+    else:
+        header.append(127)
+        header += struct.pack("!Q", length)
+    connection.sendall(bytes(header) + payload)
+
+
+def tone(samples: int, sample_rate: int, phase: float) -> tuple[bytes, float]:
+    """`samples` of a sine at [`TONE_HZ`], little-endian signed 16-bit, and the phase to carry on from."""
+    step = 2.0 * math.pi * TONE_HZ / sample_rate
+    values = []
+    for index in range(samples):
+        values.append(int(TONE_AMPLITUDE * 32767 * math.sin(phase + index * step)))
+    return struct.pack(f"<{samples}h", *values), (phase + samples * step) % (2.0 * math.pi)
+
+
+def session_parameters(target: str) -> dict[str, str]:
+    """The query parameters of the address the engine dialled, unescaped enough for these two values."""
+    _, _, query = target.partition("?")
+    parameters: dict[str, str] = {}
+    for pair in query.split("&"):
+        name, _, value = pair.partition("=")
+        if name:
+            # The engine substitutes the SIP Call-ID into `{call_id}` verbatim rather than escaping it, so
+            # this is usually a no-op — but a Call-ID is a free-form token and a bot that reported one it
+            # had half-decoded would be naming a call nobody has.
+            parameters[name] = urllib.parse.unquote(value)
+    return parameters
+
+
+def call_pbx(
+    base: str, path: str, secret: str, body: dict | None
+) -> tuple[int, dict | None]:
+    """One request to siphon-pbx, carrying the bot's secret as a bearer credential.
+
+    In a header rather than in the URL, which is the rule the endpoint enforces: the session token in the
+    address names a call and grants nothing, the secret is the credential and never travels in a URL.
+    """
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    request = urllib.request.Request(
+        base.rstrip("/") + path,
+        data=data,
+        method="POST" if data is not None else "GET",
+        headers={
+            "authorization": f"Bearer {secret}",
+            **({"content-type": "application/json"} if data is not None else {}),
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            raw = answer.read()
+            return answer.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as error:
+        return error.code, None
+    except OSError as error:
+        print(f"the PBX could not be reached: {error}", file=sys.stderr)
+        return 0, None
+
+
+def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> dict:
+    """Serve one call: read its brief, speak, report, and say what happened."""
+    seen: dict = {"brief": None, "audio_frames_in": 0, "audio_frames_out": 0, "report": None}
+    target = handshake(connection)
+    parameters = session_parameters(target)
+    seen["target"] = target
+    seen["call_id"] = parameters.get("call", "")
+    token = parameters.get("session", "")
+
+    # The brief first: what this block is for and which options it may report. A real bot needs it before
+    # it can say anything useful, and fetching it here is what proves the token in the address works.
+    if token and arguments.pbx:
+        status, brief = call_pbx(arguments.pbx, f"/voice/sessions/{token}", arguments.secret, None)
+        seen["brief_status"] = status
+        seen["brief"] = brief
+
+    # `start` is always the engine's first text frame, and its media format is authoritative: never assume
+    # 8000, because this profile asks the engine to run the wire at 16 kHz over an 8 kHz call.
+    sample_rate = 16000
+    ptime_ms = 20
+    first = read_frame(connection)
+    if first and first[0] == OPCODE_TEXT:
+        envelope = json.loads(first[1].decode("utf-8"))
+        if envelope.get("type") == "start":
+            media = envelope.get("data", {}).get("media", {})
+            sample_rate = int(media.get("sampleRate", sample_rate))
+            ptime_ms = int(media.get("ptime", ptime_ms))
+            seen["start"] = envelope["data"]
+
+    speaking = threading.Event()
+    speaking.set()
+
+    def speak() -> None:
+        """Send a tone at the ptime clock, so the caller is audibly spoken to for the whole call."""
+        samples = sample_rate * ptime_ms // 1000
+        phase = 0.0
+        due = time.monotonic()
+        while speaking.is_set():
+            payload, phase = tone(samples, sample_rate, phase)
+            try:
+                write_frame(connection, OPCODE_BINARY, payload)
+            except OSError:
+                return
+            seen["audio_frames_out"] += 1
+            due += ptime_ms / 1000
+            time.sleep(max(0.0, due - time.monotonic()))
+
+    voice = threading.Thread(target=speak, daemon=True)
+    voice.start()
+
+    # Listen for a moment, so the engine has really carried the caller's audio up before anything is
+    # reported: a decision sent before a single frame arrived would prove nothing about the uplink.
+    deadline = time.monotonic() + arguments.listen_secs
+    while time.monotonic() < deadline:
+        connection.settimeout(max(0.1, deadline - time.monotonic()))
+        try:
+            frame = read_frame(connection)
+        except (TimeoutError, socket.timeout):
+            break
+        except OSError:
+            break
+        if frame is None:
+            break
+        opcode, payload = frame
+        if opcode == OPCODE_BINARY:
+            seen["audio_frames_in"] += 1
+        elif opcode == OPCODE_PING:
+            write_frame(connection, OPCODE_PONG, payload)
+        elif opcode == OPCODE_CLOSE:
+            break
+
+    # Report, then stop speaking, then close — in that order and never the other way round. A socket that
+    # closes before the report lands is a bot that went away without answering, which is exactly how the
+    # PBX reads it, and the flow would take its unavailable port instead of the decision.
+    if arguments.fail:
+        report = {"outcome": "failed", "reason": "the stub bot was told to fail"}
+    elif arguments.finish:
+        report = {"outcome": "finished"}
+    else:
+        report = {"outcome": "chose", "option": arguments.report}
+    seen["report"] = report
+    if token and arguments.pbx:
+        status, _ = call_pbx(
+            arguments.pbx, f"/voice/sessions/{token}/report", arguments.secret, report
+        )
+        seen["report_status"] = status
+
+    # Keep speaking briefly after the report: the flow is deciding, and a caller who is routed to a
+    # hang-up should not hear the tone stop before the call does.
+    time.sleep(arguments.linger_secs)
+    speaking.clear()
+    voice.join(timeout=2)
+    try:
+        write_frame(connection, OPCODE_CLOSE, b"")
+    except OSError:
+        pass
+    return seen
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=9001)
+    parser.add_argument("--pbx", default="", help="siphon-pbx's base URL, for the brief and the report")
+    parser.add_argument("--secret", default="", help="the organisation's bot secret")
+    parser.add_argument("--report", default="sales", help="the option to report")
+    parser.add_argument("--finish", action="store_true", help="finish without naming an option")
+    parser.add_argument("--fail", action="store_true", help="report that the call cannot be served")
+    parser.add_argument("--listen-secs", type=float, default=2.0)
+    parser.add_argument("--linger-secs", type=float, default=1.0)
+    parser.add_argument("--calls", type=int, default=1, help="how many calls to serve before exiting")
+    parser.add_argument("--result", default="", help="a file to write what the bot saw into")
+    arguments = parser.parse_args()
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((arguments.host, arguments.port))
+    listener.listen(4)
+    print(f"the stub bot is listening on ws://{arguments.host}:{arguments.port}/", flush=True)
+
+    served = []
+    for _ in range(arguments.calls):
+        connection, _peer = listener.accept()
+        with connection:
+            try:
+                served.append(serve_one_call(connection, arguments))
+            except (ConnectionError, OSError, ValueError) as error:
+                print(f"the call could not be served: {error}", file=sys.stderr, flush=True)
+                served.append({"error": str(error)})
+        print(f"served: {json.dumps(served[-1])}", flush=True)
+        if arguments.result:
+            # Written after every call, so a harness that gives up early still has what happened.
+            temporary = arguments.result + ".partial"
+            with open(temporary, "w", encoding="utf-8") as file:
+                json.dump(served, file)
+            os.replace(temporary, arguments.result)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

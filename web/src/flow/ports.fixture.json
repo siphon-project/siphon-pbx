@@ -195,6 +195,52 @@
   },
   {
     "block": {
+      "instructions": "Answer questions about opening hours.",
+      "max_secs": 300,
+      "type": "voice_bot"
+    },
+    "ports": [
+      "completed",
+      "unavailable"
+    ]
+  },
+  {
+    "block": {
+      "instructions": "Ask what the caller is calling about.",
+      "max_secs": 120,
+      "options": [
+        {
+          "description": "buying something new",
+          "port": "sales"
+        },
+        {
+          "description": "",
+          "port": "support"
+        }
+      ],
+      "type": "voice_menu"
+    },
+    "ports": [
+      "sales",
+      "support",
+      "no_match",
+      "unavailable"
+    ]
+  },
+  {
+    "block": {
+      "instructions": "Ask.",
+      "max_secs": 60,
+      "options": [],
+      "type": "voice_menu"
+    },
+    "ports": [
+      "no_match",
+      "unavailable"
+    ]
+  },
+  {
+    "block": {
       "extension": "204",
       "timeout_secs": 20,
       "type": "ring_extension"

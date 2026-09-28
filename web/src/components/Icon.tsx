@@ -45,6 +45,20 @@ const paths = {
       <path d="M12.9 3.8a6 6 0 0 1 0 8.4" />
     </>
   ),
+  bot: (
+    <>
+      <rect x="2.5" y="4.5" width="11" height="8" rx="2.5" />
+      <circle cx="6" cy="8.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="10" cy="8.5" r="1" fill="currentColor" stroke="none" />
+      <path d="M8 2v2.5" />
+    </>
+  ),
+  speech: (
+    <>
+      <path d="M13.5 9.3a2 2 0 0 1-2 2H6.2L2.5 13.8V4.7a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2z" />
+      <path d="M5.5 6.2h5M5.5 8.6h3" />
+    </>
+  ),
   keypad: (
     <g fill="currentColor" stroke="none">
       {[4, 8, 12].flatMap((y) =>

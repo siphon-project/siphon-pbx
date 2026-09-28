@@ -685,6 +685,8 @@ button.chip:hover {
   color: #be185d;
 }
 
+/* Fuchsia, deliberately away from the pink the message family already has: the two would otherwise read
+   as the same tint at a glance on a canvas that shows both. */
 .t-voice_ai {
   background: #fae8ff;
   color: #a21caf;

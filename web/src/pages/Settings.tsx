@@ -1,16 +1,25 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Me, Organisation, OrganisationSystem } from "../api/types";
+import type { Me, Organisation, OrganisationSystem, VoiceBot } from "../api/types";
 import { ChangePassword } from "../components/ChangePassword";
 import { DiallingPlan } from "../components/DiallingPlan";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
+import { Confirm } from "../components/Modal";
 import { Topbar } from "../components/Page";
 import { Passkeys } from "../components/Passkeys";
 import { toast, toastError } from "../components/Toasts";
 import { TwoStepSignIn } from "../components/TwoStepSignIn";
 import { avatarTint, initials } from "../format";
 import { timeZones } from "../timezones";
+import {
+  blankVoiceBotForm,
+  endpointHost,
+  type VoiceBotForm,
+  voiceBotForm,
+  voiceBotProblems,
+  voiceBotSettings,
+} from "../voiceBot";
 
 export function Settings({ me }: { me: Me }) {
   const [organisation, setOrganisation] = useState<Organisation>(me.organisation);
@@ -72,6 +81,8 @@ export function Settings({ me }: { me: Me }) {
 
             <DiallingPlan />
 
+            <VoiceBotCard />
+
             <div className="card panel stack">
               <div className="panel-head">
                 <h2>Live calls</h2>
@@ -127,5 +138,154 @@ export function Settings({ me }: { me: Me }) {
       {twoStep ? <TwoStepSignIn secondFactor={api.secondFactor} onClose={() => setTwoStep(false)} /> : null}
       {managingPasskeys ? <Passkeys passkeys={api.passkeys} onClose={() => setManagingPasskeys(false)} /> : null}
     </>
+  );
+}
+
+/**
+ * Where the organisation's voice bot is.
+ *
+ * Two things this card has to be honest about, because nothing else in the product is:
+ *   * **what leaves the machine** — the caller's audio and the block's instructions, which is a
+ *     materially bigger disclosure than a prompt's text, and the host it goes to is shown as a fact read
+ *     off the address rather than as a setting;
+ *   * **that none of it is required** — a PBX with no bot configured is the normal state, and the voice
+ *     blocks in a flow then take their unavailable output.
+ */
+function VoiceBotCard() {
+  const [stored, setStored] = useState<VoiceBot | null | undefined>(undefined);
+  const [form, setForm] = useState<VoiceBotForm>(blankVoiceBotForm());
+  const [busy, setBusy] = useState(false);
+  const [removing, setRemoving] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const found = await api.voiceBot.get();
+      setStored(found);
+      setForm(voiceBotForm(found));
+    } catch (error) {
+      setStored(null);
+      toastError(error);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const problems = voiceBotProblems(form, stored?.has_secret ?? false);
+  const host = endpointHost(form.endpoint);
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      const saved = await api.voiceBot.set(voiceBotSettings(form));
+      setStored(saved);
+      setForm(voiceBotForm(saved));
+      toast("Voice bot saved");
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    setBusy(true);
+    try {
+      await api.voiceBot.remove();
+      setStored(null);
+      setForm(blankVoiceBotForm());
+      setRemoving(false);
+      toast("Voice bot removed");
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card panel stack">
+      <div className="panel-head">
+        <h2>Voice bot</h2>
+      </div>
+      <div className="notice">
+        <Icon name="bot" />
+        <span>
+          Optional. With one configured, a flow&rsquo;s voice blocks hand the caller&rsquo;s audio to it;
+          without one they take their unavailable output.{" "}
+          {host ? (
+            <>
+              Everything a caller says on such a call, and the block&rsquo;s instructions, go to{" "}
+              <span className="mono">{host}</span>. Nothing else about the call does: not their number,
+              not their name.
+            </>
+          ) : (
+            <>
+              The bot runs recognition, the model and the voice itself, so no keys of yours are sent to
+              it.
+            </>
+          )}
+        </span>
+      </div>
+      <Field
+        label="Address"
+        hint="What the media engine dials. wss://, or ws:// only to a loopback address — a caller's voice must not cross a network in clear text."
+      >
+        <input
+          className="input mono"
+          placeholder="wss://bot.example.com/stream"
+          value={form.endpoint}
+          onChange={(event) => setForm({ ...form, endpoint: event.target.value })}
+        />
+      </Field>
+      <Field
+        label={stored?.has_secret ? "Replace the secret" : "Secret"}
+        hint={
+          stored?.has_secret
+            ? "Stored. It never comes back out, so leave this blank to keep it."
+            : "The bot presents this when it reads a call's brief and reports what it made of the conversation. Give the same value to the bot."
+        }
+      >
+        <input
+          className="input mono"
+          type="password"
+          autoComplete="off"
+          placeholder={stored?.has_secret ? "unchanged" : ""}
+          value={form.secret}
+          onChange={(event) => setForm({ ...form, secret: event.target.value })}
+        />
+      </Field>
+      {problems.length ? (
+        <div className="notice warn">
+          <Icon name="warning" />
+          <span>{problems[0]}</span>
+        </div>
+      ) : null}
+      <div className="panel-foot">
+        <button
+          className="btn primary"
+          type="button"
+          disabled={busy || problems.length > 0}
+          onClick={() => void save()}
+        >
+          {busy ? "Saving…" : "Save"}
+        </button>
+        {stored ? (
+          <button className="btn" type="button" disabled={busy} onClick={() => setRemoving(true)}>
+            Remove
+          </button>
+        ) : null}
+      </div>
+      {removing ? (
+        <Confirm
+          title="Remove the voice bot?"
+          message="Flows that use a voice block keep it, and every call reaching one takes its unavailable output until a bot is configured again."
+          confirm="Remove"
+          onConfirm={() => void remove()}
+          onClose={() => setRemoving(false)}
+        />
+      ) : null}
+    </div>
   );
 }

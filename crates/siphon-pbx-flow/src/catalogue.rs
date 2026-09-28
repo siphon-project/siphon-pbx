@@ -15,8 +15,6 @@ pub enum Family {
     Start,
     Route,
     Prompt,
-    /// Blocks that hand the caller's audio to a voice bot.
-    Voice,
     People,
     Message,
     /// A block that hands part of the call to a model. Its own family because what these have in common
@@ -169,7 +167,7 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
         ),
         BlockKind::VoiceBot => (
             "Voice bot",
-            Family::Voice,
+            Family::VoiceAi,
             "Let the caller talk to a voice bot.",
             PortRule::Fixed {
                 ports: &[port::COMPLETED, port::UNAVAILABLE],
@@ -177,7 +175,7 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
         ),
         BlockKind::VoiceMenu => (
             "Spoken menu",
-            Family::Voice,
+            Family::VoiceAi,
             "Ask what the caller wants in words, and route on one of the options you list.",
             PortRule::PerEntry {
                 field: "options",

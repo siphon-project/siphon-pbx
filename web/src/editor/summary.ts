@@ -52,6 +52,10 @@ export function blockTitle(block: Block, directory: Directory): string {
       // The title carries the summary, because that is the setting an operator scanning a canvas wants
       // to see: a transcript stays here, a summary goes to a second provider.
       return block.summarise ? "Transcribe and summarise" : "Transcribe";
+    case "voice_bot":
+      return block.instructions.trim() ? "Voice bot" : "no instructions";
+    case "voice_menu":
+      return block.instructions.trim() ? "Spoken menu" : "no instructions";
     case "voicemail":
       if (isOwnMailbox(block.mailbox)) return MAILBOX_OWNER_LABELS[block.mailbox.of];
       return directory.mailboxes.find((mailbox) => mailbox.id === block.mailbox)?.name ?? "no mailbox";
@@ -94,6 +98,10 @@ export function blockParams(block: Block, directory: Directory): string[] {
         `${block.options.length} options · ×${block.attempts}`,
         `wait ${Math.round(block.response_timeout_ms / 1000)} s`,
       ];
+    case "voice_bot":
+      return [`up to ${block.max_secs} s`];
+    case "voice_menu":
+      return [`${block.options.length} spoken options`, `up to ${block.max_secs} s`];
     case "ring_extension":
       return [`${block.timeout_secs} s`];
     case "ring_group":

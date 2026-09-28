@@ -61,6 +61,21 @@
 #                                      From and the same caller asserted
 #   a carrier that takes one header   the same call with the trunk narrowed to History-Info only: the
 #                                      carrier gets that one and no Diversion
+#   a spoken menu and a voice bot    200: the caller's audio is handed to a stub bot over the media
+#                                      engine's WebSocket, the bot reads its brief through the session
+#                                      token in the address the engine dialled, audio flows both ways,
+#                                      and the call leaves the menu by the port of the option the bot
+#                                      reported. The bot needs no model and no API key
+#   a bot reporting an option the     no_match: the PBX checks the report against the ports the block
+#     menu does not declare            draws, so an option a model invented cannot route a live call.
+#                                      The trace has to name the word and say it was not on offer, or
+#                                      this would pass for a bot that simply failed
+#   a bot that refuses the call,      the block's unavailable port, in both cases, and with no bot
+#     and no bot configured at all     configured the port is taken at once rather than after the
+#                                      block's whole deadline
+#   a brief read without the          404 with nothing in it, the same answer an unknown session gets:
+#     organisation's bot secret        the token in the address names a call and grants nothing, and
+#                                      telling the two apart would let a bot enumerate live calls
 #   a SUBSCRIBE for its own mailbox  the counts of the mailbox its extension owns, then a fresh NOTIFY
 #                                      when a message is left in it and another when that message is
 #                                      played back, then Expires: 0 and the terminating NOTIFY
@@ -97,6 +112,13 @@ deploy="$(dirname "$here")"
 host_network="${HOST_NETWORK:-0}"
 project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-e2e}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
+# The stub voice bot runs in this, because nothing in the stack has Python: the runtime image is
+# debian-slim with ca-certificates and openssl, and siphon-rtp's has no shell at all. Digest-pinned like
+# every other image here. The bot script itself is standard library only — no pip install, ever.
+python_image="python:3.13-alpine@sha256:79e7a9b9ff1cbceff819f856fb374477792a5967759d94df266de7b7b4120e6f"
+# Where the stub voice bot listens, inside the shared namespace. Free in both compose shapes, and clear of
+# every port the stack binds there (5060, 5061, 8080, 8081, 8090, 8888, 9060, 9091, 9092, 9109).
+BOT_PORT=9101
 run="$(date +%s)"
 
 # Every call comes from inside the stack, so siphon-sip advertises loopback.
@@ -171,6 +193,11 @@ finish() {
   # The carrier SIPp runs detached and outside the compose project, so `compose down` never reaches it.
   if [ -n "${carrier_container:-}" ]; then
     docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+  fi
+  # The stub voice bot, for the same reason: outside the project, so neither `compose down` nor
+  # `teardown.sh` (which sweeps by compose label) would ever find it.
+  if [ -n "${bot_container:-}" ]; then
+    docker rm --force "$bot_container" >/dev/null 2>&1 || true
   fi
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
@@ -905,6 +932,181 @@ api_call GET "/mailboxes/$empty_mailbox/messages" | jq -e 'length == 0' >/dev/nu
 compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
   'test -z "$(find /recordings -type f -name "*.wav" -print)"' ||
   fail "an empty recording left its engine file on the volume"
+
+step "a spoken menu hands the caller's audio to a bot and routes on what the bot reports"
+# The bot is a stub: it speaks the media engine's WebSocket wire, reads its brief from siphon-pbx and
+# answers with a fixed option. No model, no API key, no network beyond this stack — what is being proved
+# is the path, which is the part that breaks.
+#
+# It runs inside the shared network namespace, like every SIPp container, for two reasons: the media
+# engine has to be able to dial *it*, and the endpoint it is reached at has to be loopback, because a
+# caller's voice may only cross a network in the clear to a written-out loopback address. A host process
+# would satisfy neither in the published-port shape.
+bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://127.0.0.1:$BOT_PORT/stream" --arg secret "$bot_secret" \
+  '{endpoint: $endpoint, secret: $secret}')" |
+  jq -e '.endpoint_host == "127.0.0.1" and .has_secret == true and .is_protected == true' >/dev/null ||
+  fail "the organisation's voice bot was not configured"
+
+# Every port its own hang-up, so the path trace says which one the call took rather than only that it
+# ended. `unavailable` is wired like the rest: a bot that cannot be reached is a thing flows cope with.
+voice_flow="$(publish_flow '{
+  "name": "Spoken menu line",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550106"]}},
+    {"id": "ask", "position": {"x": 200, "y": 0}, "block": {"type": "voice_menu",
+      "instructions": "Ask what the caller is calling about, and report which option fits.",
+      "max_secs": 30,
+      "options": [{"port": "sales", "description": "buying something new"},
+                  {"port": "support", "description": "a problem with something they already have"}]}},
+    {"id": "chose-sales", "position": {"x": 400, "y": 0}, "block": {"type": "hang_up"}},
+    {"id": "chose-support", "position": {"x": 400, "y": 100}, "block": {"type": "hang_up"}},
+    {"id": "not-offered", "position": {"x": 400, "y": 200}, "block": {"type": "hang_up"}},
+    {"id": "no-bot", "position": {"x": 400, "y": 300}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [
+    {"from": "inbound", "port": "next", "to": "ask"},
+    {"from": "ask", "port": "sales", "to": "chose-sales"},
+    {"from": "ask", "port": "support", "to": "chose-support"},
+    {"from": "ask", "port": "no_match", "to": "not-offered"},
+    {"from": "ask", "port": "unavailable", "to": "no-bot"}
+  ]
+}')"
+
+cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
+cp "$here/invite_voice_bot_uac.xml" "$work/scenarios/invite_voice_bot_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+
+# Serve one call with the stub bot reporting `$1`, place a call to the menu, and print the bot's own
+# summary of what it saw. The bot container is detached and outside the compose project, so `finish`
+# removes it; it is not `--rm`, because its log is read after it exits.
+serve_one_bot_call() {
+  local reported="$1" call_id="$2" flags="$3"
+  bot_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_bot.py --host 127.0.0.1 --port "$BOT_PORT" \
+    --pbx "http://127.0.0.1:8080" --secret "$bot_secret" \
+    --report "$reported" $flags --listen-secs 4 --linger-secs 1 --calls 1)"
+  local listening=""
+  for _ in $(seq 40); do
+    if docker logs "$bot_container" 2>&1 | grep -q "is listening on"; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$listening" ] || {
+    docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+    fail "the stub bot did not start listening"
+  }
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/invite_voice_bot_uac.xml" -i 127.0.0.1 -p 5083 -mi 127.0.0.1 -mp 6083 \
+    -s +15550106 -cid_str "$call_id" \
+    -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+    fail "the call to the spoken menu did not complete"
+  fi
+  # The bot exits after one call; wait for it so its whole log is there to read.
+  docker wait "$bot_container" >/dev/null 2>&1 || true
+  docker logs "$bot_container" >"$work/bot-$call_id.log" 2>&1 || true
+  docker rm --force "$bot_container" >/dev/null 2>&1 || true
+  bot_container=""
+  sed -n 's/^served: //p' "$work/bot-$call_id.log" | tail -n 1
+}
+
+# 1. The bot reports an option the menu declares, and the call takes that option's port.
+call_id="e2e-voice-sales-$run@example.invalid"
+seen="$(serve_one_bot_call sales "$call_id" "")"
+[ -n "$seen" ] || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "the stub bot said nothing about the call it served"
+}
+# The bot read its brief through the session token in the address the engine dialled, and was told exactly
+# the options the flow draws — no more, and nothing about the caller.
+jq -e '.brief_status == 200 and .report_status == 204
+  and (.brief.options | map(.option)) == ["sales", "support"]
+  and (.brief.instructions | contains("Ask what the caller is calling about"))
+  and (.brief | has("caller_number") | not)' <<<"$seen" >/dev/null ||
+  fail "the stub bot's view of its session was $seen"
+# The engine really carried audio both ways: the caller's frames reached the bot, and the bot's reached
+# the engine. A socket that opens and carries nothing is the failure this asserts against.
+jq -e '.audio_frames_in > 25 and .audio_frames_out > 25' <<<"$seen" >/dev/null ||
+  fail "the bot's socket carried no audio: $seen"
+# The wire ran at the rate the rendered profile asks for, over a narrowband call.
+jq -e '.start.media.sampleRate == 16000 and .start.media.encoding == "L16"' <<<"$seen" >/dev/null ||
+  fail "the bot's wire was not the 16 kHz L16 the profile asks for: $seen"
+# And the address carried the call's real SIP Call-ID, expanded by siphon-sip, not the literal placeholder.
+jq -e --arg id "$call_id" '.call_id == $id' <<<"$seen" >/dev/null ||
+  fail "the engine did not expand the call id into the bot's address: $seen"
+
+record="$(call_record "$call_id")"
+jq -e --arg flow "$voice_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "chose-sales"
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "sales"))' \
+  <<<"$record" >/dev/null || fail "the spoken-menu call was kept as $record"
+# The engine says it opened the bridge, which is the line that tells a broken bot from a broken media path.
+wait_for_logged siphon-pbx "the media engine opened the voice bot's socket" 1
+
+step "an option the menu does not declare cannot route a live call, and takes its no-match port"
+# THE POINT OF THE BLOCK, on the wire: the bot answers with a department that exists in the world and not
+# in this flow. The PBX checks the answer against the ports the block draws, so the call leaves by
+# `no_match` — the same path it would take for a caller nobody understood.
+call_id="e2e-voice-invented-$run@example.invalid"
+seen="$(serve_one_bot_call finance "$call_id" "")"
+jq -e '.report_status == 204' <<<"$seen" >/dev/null ||
+  fail "the stub bot's invented option was not delivered: $seen"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$voice_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "not-offered"
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "no_match"))' \
+  <<<"$record" >/dev/null || fail "an undeclared option routed the call: $record"
+# It is refused as a word, not as a failure: the bot was reached and answered, and the trace says what it
+# said. If this read "unavailable" the test would be passing for the wrong reason.
+jq -e '.trace | any(.step == "left" and .port == "no_match"
+  and (.reason | contains("finance") and contains("does not offer")))' <<<"$record" >/dev/null ||
+  fail "the trace does not say the bot's answer was not on offer: $record"
+
+step "a bot that cannot serve the call takes the block's unavailable port"
+call_id="e2e-voice-failed-$run@example.invalid"
+seen="$(serve_one_bot_call sales "$call_id" "--fail")"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$voice_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "no-bot"
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "unavailable"))' \
+  <<<"$record" >/dev/null || fail "a bot that refused the call was kept as $record"
+
+step "a call to the menu with no bot configured takes the unavailable port without waiting for one"
+# The ordinary state of a PBX that does not use this. Nothing is dialled, and the caller is not left
+# through the block's whole deadline to find out.
+api_call DELETE /voice-bot >/dev/null
+call_id="e2e-voice-none-$run@example.invalid"
+place_answered_call +15550106 "$call_id"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$voice_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "no-bot"' \
+  <<<"$record" >/dev/null || fail "a menu with no bot configured was kept as $record"
+# It took the port at once rather than waiting out the block's 30 seconds.
+jq -e '((.ended_at | fromdateiso8601) - (.started_at | fromdateiso8601)) < 20' <<<"$record" >/dev/null ||
+  fail "a menu with no bot configured waited for one: $record"
+
+step "a bot cannot read or report on a call without the organisation's secret"
+# The session token in the address names a call and grants nothing; the secret is the credential. Both
+# halves are checked here, and a wrong one is answered exactly as an unknown token is — otherwise a bot
+# could tell which tokens exist.
+api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://127.0.0.1:$BOT_PORT/stream" --arg secret "$bot_secret" \
+  '{endpoint: $endpoint, secret: $secret}')" >/dev/null
+for attempt in "no-secret" "wrong-secret"; do
+  case "$attempt" in
+    no-secret) authorization="" ;;
+    *) authorization="Authorization: Bearer not-the-secret" ;;
+  esac
+  status="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+    --resolve "office.test:$port:127.0.0.1" ${authorization:+--header "$authorization"} \
+    "http://office.test:$port/voice/sessions/0123456789abcdef0123456789abcdef")"
+  [ "$status" = 404 ] || fail "a brief read with $attempt answered $status, not 404"
+done
 
 step "a phone registers with digest auth against the sip_credentials view; a wrong password is refused"
 password_201="$(api_call POST /extensions/201/credential | jq -r .password)"

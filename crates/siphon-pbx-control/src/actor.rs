@@ -90,7 +90,7 @@ pub enum CallInput {
     VoiceBotAttached {
         stream_id: String,
         /// The rate the wire settled on, which the engine decides and the bot has to follow.
-        sample_rate: Option<u64>,
+        sample_rate: u32,
     },
     /// The bot went away on a call that is still up, so the caller has no media far side at all.
     VoiceBotGone { reason: String },
@@ -2620,7 +2620,7 @@ mod tests {
                 // What a real engine sends: the bridge is up, then whatever the bot does with it.
                 let mut events = vec![CallInput::VoiceBotAttached {
                     stream_id: "ws-test".to_owned(),
-                    sample_rate: Some(16_000),
+                    sample_rate: 16_000,
                 }];
                 events.extend(self.bot_events());
                 events
@@ -2646,7 +2646,7 @@ mod tests {
             let follow = if result.is_ok() {
                 let mut events = vec![CallInput::VoiceBotAttached {
                     stream_id: "ws-test-2".to_owned(),
-                    sample_rate: Some(16_000),
+                    sample_rate: 16_000,
                 }];
                 events.extend(self.bot_events());
                 events

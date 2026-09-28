@@ -350,9 +350,20 @@ answer "what happens if" questions exactly.
   AI-originated changes are recorded in the audit log.
 - **Questions answered by running the flow.** "What happens when this number calls on Sunday at 18:05?"
   is answered by the simulator, not by the model's guess.
-- **AI blocks.** An agent block connects the caller to a voice agent (a pipecat bot or the local GPU
-  agent) over siphon-rtp's WebSocket bridge. The agent's tools (transfer, end, set a variable) call
-  the PBX API, and the block exits to the matching port so the flow continues.
+- **Voice blocks.** A voice-bot block hands the caller's audio to a bot the organisation runs (a pipecat
+  bot, or the local GPU agent) over siphon-rtp's WebSocket bridge: the engine decodes the leg to linear
+  PCM going up and encodes the bot's speech back into RTP coming down, so the bot never touches RTP, a
+  codec or a jitter buffer. **The bot is a media peer and nothing else.** It never joins siphon-sip's
+  control plane — control-plane calls are owned per application, one application cannot touch another's
+  call, and a media peer holding the authority to hang up or divert anything on the node is not a trade
+  worth making. It reports what it made of the conversation to siphon-pbx over siphon-pbx's own API,
+  naming the call by a per-call session token, and the flow acts on that report.
+- **A spoken menu is policed by the PBX, not by the prompt.** The block declares its options, one output
+  port each; the bot is told what they are, and when it answers, the answer is checked against the ports
+  the block draws. Anything else takes `no_match`. So an option a model invents, or one a caller talks it
+  into naming, cannot route a call somewhere the flow was not drawn to send it. That check is what makes
+  it an IVR rather than a conversation, and it lives in the executor because a prompt is advice and a port
+  list is not.
 - **Transcripts.** Voicemail transcription and summaries, locally or through a configured provider.
 - **Keys.** Provider keys are entered in the UI and sealed at rest with AES-256-GCM under a master key
   generated on first start.

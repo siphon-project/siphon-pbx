@@ -10,7 +10,7 @@ import { OverrideState, stateName } from "../components/OverrideState";
 import { toastError } from "../components/Toasts";
 import { type Directory, refresh } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
-import type { Block, CallerId, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, RejectCause } from "../flow/model";
+import type { Block, CallerId, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, RejectCause, SpokenOption } from "../flow/model";
 import {
   CALLER_ID_LABELS,
   DIVERT_REASON_LABELS,
@@ -956,6 +956,132 @@ function Settings({
         </>
       );
 
+    case "voice_bot":
+      return (
+        <>
+          <Field
+            label="What the bot is for"
+            hint="Reaches the bot as its instructions for this call. With the caller's audio, it is the only thing about the call that leaves this machine."
+          >
+            <textarea
+              className="textarea"
+              rows={5}
+              value={block.instructions}
+              onChange={(event) => onChange({ ...block, instructions: event.target.value })}
+            />
+          </Field>
+          <Field
+            label="Give up after"
+            hint="If the bot has said nothing by then, the call takes the unavailable output."
+          >
+            <NumberInput
+              value={block.max_secs}
+              min={1}
+              max={600}
+              suffix="s"
+              onChange={(value) => onChange({ ...block, max_secs: value ?? 300 })}
+            />
+          </Field>
+          <p className="faint" style={{ fontSize: 12, margin: 0 }}>
+            The bot answers the call, so nothing can be played to the caller before it, and nothing that
+            needs the audio back — a prompt, a recording, ringing somebody — can follow it. Send its
+            outputs to a hang up, a refusal, or another voice block.
+          </p>
+        </>
+      );
+    case "voice_menu": {
+      const setOption = (index: number, option: SpokenOption) =>
+        onChange({
+          ...block,
+          options: block.options.map((candidate, other) => (other === index ? option : candidate)),
+        });
+      return (
+        <>
+          <Field
+            label="What to ask"
+            hint="The options are sent separately, so this need not list them. Say how to handle a caller who is unclear."
+          >
+            <textarea
+              className="textarea"
+              rows={4}
+              value={block.instructions}
+              onChange={(event) => onChange({ ...block, instructions: event.target.value })}
+            />
+          </Field>
+          <Field
+            label="Give up after"
+            hint="If the caller has not been understood by then, the call takes the unavailable output."
+          >
+            <NumberInput
+              value={block.max_secs}
+              min={1}
+              max={600}
+              suffix="s"
+              onChange={(value) => onChange({ ...block, max_secs: value ?? 120 })}
+            />
+          </Field>
+          <div className="stack-tight">
+            <span className="section-title">Options</span>
+            <p className="faint" style={{ fontSize: 12, margin: 0 }}>
+              A call can only leave by one of these. Anything else the bot comes back with — an option it
+              invented, or one a caller talked it into — takes the no-match output.
+            </p>
+            {block.options.map((option, index) => (
+              <div key={index} className="match-case">
+                <div className="case-row">
+                  <input
+                    className="input"
+                    value={option.port}
+                    aria-label="Option name"
+                    onChange={(event) =>
+                      setOption(index, { ...option, port: portId(event.target.value) })
+                    }
+                  />
+                  <button
+                    className="ghost"
+                    type="button"
+                    aria-label="Remove option"
+                    onClick={() =>
+                      onChange({
+                        ...block,
+                        options: block.options.filter((_, other) => other !== index),
+                      })
+                    }
+                  >
+                    <Icon name="trash" size={14} />
+                  </button>
+                </div>
+                <Field
+                  label="What it covers"
+                  hint="Optional. What tells this option from the others: a problem with something they already have."
+                >
+                  <input
+                    className="input"
+                    value={option.description}
+                    onChange={(event) =>
+                      setOption(index, { ...option, description: event.target.value })
+                    }
+                  />
+                </Field>
+              </div>
+            ))}
+            <button
+              className="btn small"
+              type="button"
+              onClick={() =>
+                onChange({
+                  ...block,
+                  options: [...block.options, { port: freePortId(block, "option"), description: "" }],
+                })
+              }
+            >
+              <Icon name="plus" size={13} strokeWidth={1.8} />
+              Add option
+            </button>
+          </div>
+        </>
+      );
+    }
     case "voicemail": {
       const chosen = isOwnMailbox(block.mailbox) ? OWN_MAILBOX : block.mailbox;
       const own = chosen === OWN_MAILBOX;

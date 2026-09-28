@@ -272,15 +272,6 @@ fn dial_failed(payload: &serde_json::Value) -> CallInput {
 /// would turn a gone call into a live one on every verb, not just `dial`.
 const NO_REGISTERED_CONTACT: &str = "no registered contact";
 
-/// A string field of an event payload, or empty.
-fn string_field(payload: &serde_json::Value, name: &str) -> String {
-    payload
-        .get(name)
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
-}
-
 /// What the end of a bot's bridge means for the flow.
 ///
 /// Branching on the reason rather than on the event's own `unexpected` flag, which is
@@ -390,18 +381,21 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
             // line of its own because everything that can go wrong above the media path looks identical
             // from outside — a socket that connects, a bot that reports healthy, and silence — so this
             // is the one line that says which side of that boundary to look at.
-            SipEvent::Other(name) if name == "WsBridgeStarted" => {
-                Some(CallInput::VoiceBotAttached {
-                    stream_id: string_field(&event.payload, "stream_id"),
-                    sample_rate: event
-                        .payload
-                        .get("sample_rate")
-                        .and_then(serde_json::Value::as_u64),
-                })
+            //
+            // Both of these are typed variants of the SDK's own, not `Other`: reaching for `Other` here
+            // looked right, compiled, and matched nothing — the events arrived and were logged as needing
+            // no action. Only a live call found it.
+            SipEvent::WsBridgeStarted => {
+                event
+                    .ws_bridge_started()
+                    .map(|bridge| CallInput::VoiceBotAttached {
+                        stream_id: bridge.stream_id,
+                        sample_rate: bridge.sample_rate,
+                    })
             }
-            SipEvent::Other(name) if name == "WsBridgeEnded" => {
-                bridge_ended(&string_field(&event.payload, "reason"))
-            }
+            SipEvent::WsBridgeEnded => event
+                .ws_bridge_ended()
+                .and_then(|bridge| bridge_ended(&bridge.reason)),
             SipEvent::Other(name) if name == "RecordingFinished" => {
                 Some(CallInput::RecordingFinished {
                     recording_id: event
@@ -792,6 +786,56 @@ mod tests {
                 message: "already answered".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn the_bridge_events_the_engine_sends_are_the_sdks_typed_ones_and_not_opaque_names() {
+        // The regression test for a bug a live call had to find. `pump_events` matched
+        // `SipEvent::Other("WsBridgeStarted")` because that is how `DialFailed` arrives, it compiled, and
+        // it matched nothing: the events reached the adapter and were logged as needing no action, so a
+        // bot that never opened its socket and one that opened it looked identical from the call log.
+        //
+        // Asserting the mapping rather than the handler, because it is the mapping that was wrong. A name
+        // that gains a typed variant in a later SDK silently stops matching an `Other` arm, and a name
+        // that loses one silently stops matching a typed arm, so this pins both directions.
+        for (name, expected) in [
+            ("WsBridgeStarted", SipEvent::WsBridgeStarted),
+            ("WsBridgeEnded", SipEvent::WsBridgeEnded),
+        ] {
+            let kind = SipEvent::from(name);
+            assert_eq!(kind, expected, "{name} is a typed event");
+            assert!(
+                !matches!(kind, SipEvent::Other(_)),
+                "{name} must not be reached for as an opaque name"
+            );
+        }
+        // The control: a name the SDK has no variant for really is opaque, which is what made the wrong
+        // arm look reasonable.
+        assert!(matches!(SipEvent::from("DialFailed"), SipEvent::Other(_)));
+    }
+
+    #[test]
+    fn only_a_bridge_that_died_on_a_live_call_reaches_the_flow() {
+        // `unexpected` on the event is `reason != detached`, so it is true for `call_ended` as well — and
+        // acting on that would race the call's own end and record a caller's hang-up as a bot failure.
+        assert_eq!(bridge_ended("detached"), None, "this side asked for it");
+        assert_eq!(
+            bridge_ended("call_ended"),
+            None,
+            "the call's own end is already on its way"
+        );
+        for reason in ["server_closed", "server_stopped", "transport_error"] {
+            let input = bridge_ended(reason).unwrap_or_else(|| panic!("{reason} reaches the flow"));
+            let CallInput::VoiceBotGone { reason: said } = input else {
+                panic!("{reason} is the bot going away");
+            };
+            assert!(!said.is_empty(), "{reason} says what happened");
+        }
+        // A reason this build has never heard of still ends the call's audio, so it still reaches the
+        // flow rather than being swallowed.
+        let unknown =
+            bridge_ended("something_new").expect("an unknown reason still reaches the flow");
+        assert!(matches!(unknown, CallInput::VoiceBotGone { .. }));
     }
 
     #[test]

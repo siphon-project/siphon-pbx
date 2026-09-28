@@ -43,6 +43,14 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "dial_out", name: "Dial out", family: "people", icon: "outbound", description: "Place the call out through a trunk." },
   { type: "voicemail", name: "Voicemail", family: "message", icon: "voicemail", description: "Let the caller leave a message." },
   { type: "transcribe", name: "Transcribe", family: "voice_ai", icon: "transcript", description: "Transcribe the call, and optionally summarise it." },
+  { type: "voice_bot", name: "Voice bot", family: "voice_ai", icon: "bot", description: "Let the caller talk to a voice bot." },
+  {
+    type: "voice_menu",
+    name: "Spoken menu",
+    family: "voice_ai",
+    icon: "speech",
+    description: "Ask what the caller wants in words, and route on one of the options you list.",
+  },
   { type: "reject", name: "Reject", family: "end", icon: "reject", description: "Refuse the call and say why." },
   { type: "hang_up", name: "Hang up", family: "end", icon: "hangup", description: "End the call." },
 ];
@@ -125,6 +133,12 @@ export function newBlock(
       // A summary is off to begin with: it sends the transcript to a second provider, which is a
       // separate thing to have agreed to, so it is never on by default.
       return { type, summarise: false };
+    case "voice_bot":
+      return { type, instructions: "", max_secs: 300 };
+    // One option out of the box, as a fresh IVR menu gets one: a menu with none can only ever take its
+    // no-match port, and a new block ought to have somewhere to go.
+    case "voice_menu":
+      return { type, instructions: "", options: [{ port: "option_1", description: "" }], max_secs: 120 };
     case "voicemail":
       return { type, mailbox: first.mailbox ?? "" };
     case "reject":
