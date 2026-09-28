@@ -124,12 +124,12 @@ together.
 
 ### Taking calls
 
-`deploy/docker-compose.telephony.yml` adds siphon-sip 1.9.1 and siphon-rtp 0.7.2, both pinned by
+`deploy/docker-compose.telephony.yml` adds siphon-sip 1.11.0 and siphon-rtp 0.9.1, both pinned by
 digest, on top of the stack above:
 
 ```sh
 cd deploy
-export SIPHON_PBX_SIP_ADDRESS=192.0.2.10    # the address phones and trunks reach this machine at
+export SIPHON_PBX_SIP_ADDRESS=192.0.2.10    # the host phones and trunks reach this machine at, no port
 docker compose -f docker-compose.yml -f docker-compose.telephony.yml up -d --build
 docker compose -f docker-compose.yml -f docker-compose.telephony.yml run --rm telephony-ready
 ```

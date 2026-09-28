@@ -6,7 +6,41 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The telephony stack runs siphon-sip 1.11.0, and **an inbound call the caller abandons stops ringing**.
+  A `CANCEL` for a call driven over the control plane used to be answered "no such transaction" and
+  cancel nothing, so the phones rang on and the flow went to voicemail, recorded the silence, and filed a
+  call record claiming it was answered. The caller giving up now ends the call, as it always read as
+  doing: the flow hears the hangup at whatever step it had reached, and the record says the caller hung
+  up. Nothing on this side compensated for it, so nothing had to be taken out — the hangup path was
+  already there and simply never fired.
+
+  **A phone is also told its mailbox changed in the right order.** The `200` accepting a subscription
+  used to leave after the first `NOTIFY` that followed it, which a phone has to tolerate and most do;
+  now it goes first (RFC 6665 section 4.1.2.3). The end-to-end scenario asserted neither order and still
+  does not, because a subscriber must not depend on one.
+
+  **The address of the hop that carries a message-waiting light is set once.** siphon-sip expands
+  `${...}` in the http extension's own config from this release, so the port is no longer written out in
+  `deploy/siphon-sip/http.yaml` and kept in step by hand with the URL siphon-pbx pushes to; both now come
+  from `SIPHON_PBX_SIP_HTTP_LISTEN`. Changing it on one side only is no longer possible, and a listener
+  that cannot bind stops siphon-sip at startup instead of leaving the route quietly unreachable.
+
+  The release refuses at load any transport it cannot register or dial over — a mistake that used to
+  parse and then carry a carrier's traffic in the clear over UDP. Nothing here renders one: a trunk
+  offers exactly `udp`, `tcp` and `tls`, the carriers served to siphon-sip name the same three, and the
+  URIs they are named by carry no `;transport=` parameter at all.
+
 ### Fixed
+
+- An address for phones and trunks that siphon-sip would refuse to start with is refused where the
+  configuration is rendered, instead of becoming a stack that does not come up. From siphon-sip 1.11.0 a
+  port on the advertised address is a startup error, because one port cannot be right for both the
+  plaintext and the TLS listener; before it, the same value was taken for part of the host and emitted as
+  `host:port:port` in every header that tells a peer where to reach this machine. Either way the fix is
+  the same — name the host alone and let the listener's own port be advertised — so it is now said at the
+  point the value is read, with the reason.
 
 - The captured-SIP list no longer offers a **Keepalives** filter. A keepalive is now dropped before it
   is stored, so that filter could only ever answer "nothing captured" — and its empty state pointed the

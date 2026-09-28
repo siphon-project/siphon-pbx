@@ -16,6 +16,11 @@ coroutine, which is truthy — a bug that would silently accept an unauthenticat
 NOTIFY. So the stand-ins for those APIs are AsyncMocks, an un-awaited call is turned into an error, and
 the tests assert they were awaited.
 
+The ones that stay synchronous are stand-ins that would raise if awaited, which is the whole guard needed
+in that direction: `registrar.save`, `subscribe_state.accept` — which stages the SUBSCRIBE's 200 and hands
+back the handle that holds a NOTIFY behind it (siphon-sip 1.11.0) — and the `local_count` property, which
+from 1.11.0 reads local state only and so can no longer pin the driver.
+
 Run with: python3 -m unittest discover -s deploy/e2e -p 'test_*.py'
 """
 
@@ -523,6 +528,17 @@ class Pushes(unittest.IsolatedAsyncioTestCase):
         self.handle.notify.return_value = False
         answer = await self.push()
         self.assertEqual(answer.status, 502)
+        self.handle.notify.assert_awaited_once()
+
+    async def test_a_dialog_reaped_between_the_lookup_and_the_notify_is_reported_as_gone(self):
+        # From siphon-sip 1.11.0 a send on a handle whose dialog the sweeper has already taken raises
+        # LookupError instead of reviving it from the cache, and the sweeper can take it between the two
+        # awaits here. That is the same fact as a lookup that found nothing, so it gets the same answer:
+        # 404, which makes siphon-pbx drop the index entry. Escaping, it would be a 500 and siphon-pbx
+        # would go on pushing to a dialog that no longer exists.
+        self.handle.notify.side_effect = LookupError("subscribe_state dialog '7f3a9c' not found")
+        answer = await self.push()
+        self.assertEqual(answer.status, 404)
         self.handle.notify.assert_awaited_once()
 
 

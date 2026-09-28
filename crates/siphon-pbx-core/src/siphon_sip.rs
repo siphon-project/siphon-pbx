@@ -189,6 +189,62 @@ pub enum RenderError {
         "the TLS proxy network \"{value}\" is not a usable CIDR: write a single host as \"198.51.100.7/32\", and never a whole address family (\"0.0.0.0/0\"), which would let anyone claim to be any phone"
     )]
     ProxyNetwork { value: String },
+    #[error(
+        "the advertised address \"{value}\" is not one siphon-sip will start with: {reason}. Give it the host alone — the port a phone or a carrier reaches is the one the listener binds, and siphon-sip fills it in itself"
+    )]
+    AdvertisedAddress { value: String, reason: &'static str },
+}
+
+/// Why siphon-sip would refuse `value` as its `advertised_address`, or `None` if it would take it.
+///
+/// **This is a startup gate, not a nicety.** siphon-sip parses the value when it loads its config and
+/// stops with an error on anything it cannot put in a header, so a value this would let through is not a
+/// degraded deployment but one that never comes up — and the whole point of rendering the file here is
+/// that the operator never sees it to debug. A port is the mistake worth catching: the variable is
+/// described as the address phones and trunks reach this machine at, which invites `<host>:5060`, and up
+/// to siphon-sip 1.10.0 that parsed and was emitted as part of the host (`host:port:port`) — wrong on
+/// every Via, Contact and Record-Route, silently. From 1.11.0 it is refused, because one port cannot be
+/// right for UDP on 5060 and TLS on 5061 at once; a translated port belongs on the listener.
+///
+/// The grammar mirrors siphon-sip's own (`config::listen::AdvertisedAddress::parse`): a bracketed IPv6
+/// literal, a bare IP literal of either family, or an RFC 3261 section 25.1 hostname (alphanumerics, `-`
+/// and `.`, with `_` tolerated for the internal names operators really use).
+fn advertised_address_fault(value: &str) -> Option<&'static str> {
+    if let Some(rest) = value.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return Some("its IPv6 literal opens a bracket it never closes");
+        };
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return Some("what stands inside the brackets is not an IPv6 address");
+        }
+        if after.starts_with(':') {
+            return Some("it carries a port");
+        }
+        if !after.is_empty() {
+            return Some("its IPv6 literal is followed by something that is not a port");
+        }
+        return None;
+    }
+    // A bare IP literal, either family: `2001:db8::1` is an address and never an address plus a port,
+    // so its colons are not a port and it has to be tested before they are read as one.
+    if value.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if let Some((host, _)) = value.rsplit_once(':') {
+        if host.contains(':') {
+            return Some("an IPv6 literal carrying a port has to be written in brackets");
+        }
+        if host.is_empty() {
+            return Some("it carries a port and names no host");
+        }
+        return Some("it carries a port");
+    }
+    if value.chars().any(|character| {
+        !(character.is_ascii_alphanumeric() || matches!(character, '-' | '.' | '_'))
+    }) {
+        return Some("it is neither an IP address nor a hostname a peer could put in a SIP URI");
+    }
+    None
 }
 
 /// What siphon-sip calls itself in its `Server` and `User-Agent` headers.
@@ -567,12 +623,16 @@ struct ScannerBlock {
 /// Every configured trunk network is therefore in [`Security::trusted_cidrs`], derived from
 /// [`Telephony::trunk_networks`].
 ///
-/// One signal does reach this store from the transaction layer — a non-ACK INVITE server-transaction
-/// timeout (Timer H) scores 1 against the originator — and the abandoned-ring path that looked like a way
-/// into it turns out not to be one. Timer H is armed only after a **non-2xx** final has been sent; with
-/// the `CANCEL` gate of upstream P24 a script-free deployment answers the abandoned call at its voicemail
-/// step instead, so the final is a `200 OK`, captured twice as ACKed within 1.5 ms. What P24 costs there
-/// is a recorded silence and a CDR claiming an answer, not a ban.
+/// One signal does reach this store from the transaction layer: a non-ACK INVITE server-transaction
+/// timeout (Timer H) scores 1 against the originator. Timer H is armed only after a **non-2xx** final has
+/// been sent, and since siphon-sip 1.11.0 an abandoned call gets one — a CANCEL for a call driven over the
+/// control plane cancels it (upstream P24), so the caller is answered `487` instead of the call running on
+/// to be answered `200 OK` at its voicemail step. So the abandoned-ring path does reach this store, and
+/// what it takes is a caller that CANCELs and then never ACKs the `487`: [`FAILED_AUTH_BAN_THRESHOLD`] of
+/// those from one address inside the window. A caller that CANCELs is by definition still there, and a
+/// carrier is exempt through [`Security::trusted_cidrs`] anyway, so the reachable case is a phone whose
+/// network drops on it ten times in the window — narrow, and no longer impossible, which is why it is
+/// written down rather than argued away.
 #[derive(Serialize)]
 struct FailedAuthBan {
     threshold: u32,
@@ -1049,6 +1109,12 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         if value.contains("${") {
             return Err(RenderError::Expansion { field });
         }
+    }
+    if let Some(reason) = advertised_address_fault(&telephony.advertised_address) {
+        return Err(RenderError::AdvertisedAddress {
+            value: telephony.advertised_address.clone(),
+            reason,
+        });
     }
     if telephony.sip_tls_proxy_cidrs.is_empty() {
         return Err(RenderError::NoProxyNetworks);
@@ -2163,6 +2229,56 @@ mod tests {
         let mut telephony = telephony();
         telephony.sip_tls_proxy_cidrs = Vec::new();
         assert_eq!(render(&telephony), Err(RenderError::NoProxyNetworks));
+    }
+
+    #[test]
+    fn an_advertised_address_siphon_sip_would_not_start_with_stops_the_render() {
+        // siphon-sip refuses a port here when it loads its config, so rendering one is not a wrong
+        // header but a stack that never comes up. Up to 1.10.0 the same value parsed and went out as
+        // `host:port:port`, which is why the mistake is worth catching rather than assuming nobody
+        // makes it: the variable is described as the address phones and trunks reach this machine at.
+        //
+        // These are the values siphon-sip's own parser refuses, so the two cannot drift apart. A bare
+        // `2001:db8::1:5061` is deliberately absent: that is a valid IPv6 address, not an address and
+        // port 5061, and siphon-sip takes it as a host.
+        for value in [
+            "192.0.2.10:5060",
+            "pbx.example.com:5061",
+            "[2001:db8::1]:5061",
+            "2001:db8::zz:5061",
+            "[2001:db8::1",
+            "[2001:db8::1]5061",
+            "[not-an-address]",
+            "pbx.example.com/admin",
+            "pbx.example.com:",
+            ":5061",
+        ] {
+            let mut telephony = telephony();
+            telephony.advertised_address = value.to_owned();
+            let error = render(&telephony).expect_err(value);
+            let refused = matches!(
+                &error,
+                RenderError::AdvertisedAddress { value: refused, .. } if refused == value
+            );
+            assert!(
+                refused,
+                "{value} must be refused as an advertised address, got {error}"
+            );
+        }
+        // And every shape siphon-sip does take still renders: both families as literals, bracketed
+        // IPv6, and a hostname with the characters an internal name really uses.
+        for value in [
+            "192.0.2.10",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "pbx.example.com",
+            "sip_edge-2.example.test",
+        ] {
+            let mut telephony = telephony();
+            telephony.advertised_address = value.to_owned();
+            telephony.local_domains = vec![value.to_owned()];
+            render(&telephony).unwrap_or_else(|error| panic!("{value} must render: {error}"));
+        }
     }
 
     #[test]

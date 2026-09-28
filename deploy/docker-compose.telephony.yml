@@ -1,6 +1,6 @@
 # Telephony: siphon-sip and siphon-rtp next to siphon-pbx, so calls reach the flows.
 #
-#   export SIPHON_PBX_SIP_ADDRESS=<the address phones and trunks reach this machine at>
+#   export SIPHON_PBX_SIP_ADDRESS=<the host phones and trunks reach this machine at, without a port>
 #   docker compose -f docker-compose.yml -f docker-compose.telephony.yml up -d --build
 #   docker compose -f docker-compose.yml -f docker-compose.telephony.yml run --rm telephony-ready
 #
@@ -143,7 +143,7 @@ services:
     restart: unless-stopped
 
   siphon-sip:
-    image: ghcr.io/siphon-project/siphon-sip:1.10.0@sha256:edaadb6bfe13057bdc36f91742e3e98920e2eccfd5c06f0b40cdedd7ab20336a
+    image: ghcr.io/siphon-project/siphon-sip:1.11.0@sha256:48901cc6bd7d4e19120ca476214f7f16ce91872310ad012fbf3d9f151157c1a2
     network_mode: "service:telephony-net"
     command: ["--config", "/etc/siphon/pbx/siphon.yaml"]
     environment:
@@ -151,6 +151,13 @@ services:
       # loopback in the shared namespace, authenticated with the shared token from the secrets volume.
       SIPHON_PBX_INTERNAL_URL: http://127.0.0.1:8080
       SIPHON_PBX_REGISTRATION_TOKEN_FILE: /secrets/registration_token
+      # Where the script's own route listens, read by ./siphon-sip/http.yaml through the `${VAR}`
+      # expansion siphon-http gained in 1.1.0 — so this address is set once and siphon-pbx's
+      # SIPHON_PBX_SIP_NOTIFY_URL below is built from the same value instead of agreeing by hand.
+      # Loopback in the shared namespace: siphon-pbx is its one client. If this cannot bind, siphon-sip
+      # now exits at startup rather than running with the route unreachable, so a changed port that
+      # collides is a stack that does not come up rather than a light that never lights.
+      SIPHON_PBX_SIP_HTTP_LISTEN: ${SIPHON_PBX_SIP_HTTP_LISTEN:-127.0.0.1:8090}
     volumes:
       - siphon-sip-config:/etc/siphon/pbx:ro
       # 1.9.0 takes calls with no script (control.inbound). Only REGISTER needs one: this handles it
@@ -242,13 +249,10 @@ services:
       # The other direction of that hop: where siphon-sip's script serves the route a changed mailbox is
       # pushed to, so a phone's message-waiting light follows it. Same shared token, same namespace.
       #
-      # The port is written twice on purpose, here and in ./siphon-sip/http.yaml, because the siphon-http
-      # in siphon-sip 1.10.0 expands no variables in its own config. That is fixed upstream and ships with
-      # a later image: **when the `siphon-sip:` image above is bumped, take the duplication out** — give
-      # http.yaml back its `${SIPHON_PBX_SIP_HTTP_LISTEN:-127.0.0.1:8090}`, set that variable here, and
-      # build this URL from it. The step-by-step is in http.yaml's header, which is the other end of the
-      # pair; either end leads to it.
-      SIPHON_PBX_SIP_NOTIFY_URL: http://127.0.0.1:8090
+      # One value, two readers: compose substitutes SIPHON_PBX_SIP_HTTP_LISTEN into this URL, and
+      # siphon-sip expands the same variable inside ./siphon-sip/http.yaml when it binds the listener.
+      # So the address cannot be changed on one side only.
+      SIPHON_PBX_SIP_NOTIFY_URL: http://${SIPHON_PBX_SIP_HTTP_LISTEN:-127.0.0.1:8090}
     depends_on:
       telephony-net:
         condition: service_started

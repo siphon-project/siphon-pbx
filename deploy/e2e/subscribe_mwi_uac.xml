@@ -28,11 +28,14 @@
                server, which would replay an earlier run's response (register_uac.xml explains it)
     -au / -ap  the digest username and password
 
-  RFC 6665 section 4.2.1 lets the first NOTIFY arrive before the SUBSCRIBE's 200, and it does here:
-  siphon-sip performs a script's reply once the handler has returned, while the NOTIFY the handler sends
-  leaves inside it. Either order is handled, through the `_unexp.main` handler at the end rather than an
-  optional recv in the flow — a response landing a fraction of a millisecond after the NOTIFY arrives
-  while this scenario is at a send, which is where SIPp aborts a call unless that handler exists.
+  The SUBSCRIBE's 200 and its first NOTIFY can arrive in either order, and this scenario takes both.
+  From siphon-sip 1.11.0 the 200 comes first: `accept` stages it and the handle holds the handler's
+  NOTIFY behind it (RFC 6665 section 4.1.2.3). Before 1.11.0 the reply was performed only once the
+  handler had returned while the NOTIFY left from inside it, so the NOTIFY overtook the 200. Neither
+  order is assumed here, because a subscriber must not depend on one — and because the flow waits on a
+  NOTIFY at that point either way, so on 1.11.0 it is the 200 that lands out of step. Both are handled
+  through the `_unexp.main` handler at the end rather than an optional recv in the flow: a message
+  arriving off a recv step is where SIPp aborts a call unless that handler exists.
 
   Each NOTIFY's own headers are captured rather than read back with [last_*]: a SUBSCRIBE response
   arriving in between would otherwise become "the last message" and the 200 we send would echo its
@@ -258,13 +261,14 @@ Content-Length: 0
   <label id="done" />
   <nop next="end" />
 
-  <!-- Either SUBSCRIBE's own 200 can land while this scenario is at a send or a nop: siphon-sip performs
-       a script's reply after the handler has returned, so the NOTIFY the handler sent overtakes it, and
-       the response then arrives a fraction of a millisecond into the next step. SIPp aborts a call on a
-       message received off a recv step unless the scenario has this handler, which is what it jumps to
-       instead; `_unexp.retaddr` is the step to resume, so the NOTIFY already received is not awaited a
-       second time. Both transactions are handled here, and whichever order a response comes in, the
-       `nop`s above skip the recv that has already been satisfied. -->
+  <!-- Either SUBSCRIBE's own 200 can land at a step that is not waiting for it. On siphon-sip 1.11.0 it
+       is sent before the handler's NOTIFY, so it arrives while the flow above is at the `recv` for that
+       NOTIFY; before 1.11.0 the NOTIFY overtook it and the response landed a fraction of a millisecond
+       into the next send or nop instead. SIPp aborts a call on a message received off a recv step unless
+       the scenario has this handler, which is what it jumps to instead; `_unexp.retaddr` is the step to
+       resume, so the NOTIFY already received is not awaited a second time. Both transactions are handled
+       here, and whichever order a response comes in, the `nop`s above skip the recv that has already
+       been satisfied. -->
   <label id="_unexp.main" />
   <recv response="200" response_txn="subscribe" optional="true" next="response_return">
     <action>

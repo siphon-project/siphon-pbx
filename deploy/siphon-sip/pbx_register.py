@@ -27,9 +27,16 @@
 # every other coroutine on that driver — which is the stall 1.10.0's awaitable APIs exist to remove.
 #
 # Every siphon API that waits on the network is awaitable from 1.10.0, and an un-awaited call returns a
-# coroutine, which is truthy — so `auth.require_digest`, `handle.notify` and `handle.terminate` are all
-# awaited here, and every handler that reaches one is `async def`. Handlers are registered per method,
-# so nothing but REGISTER and SUBSCRIBE pays for asyncio dispatch.
+# coroutine, which is truthy — so `auth.require_digest`, `subscribe_state.get`, `handle.notify` and
+# `handle.terminate` are all awaited here, and every handler that reaches one is `async def`. Handlers
+# are registered per method, so nothing but REGISTER and SUBSCRIBE pays for asyncio dispatch.
+#
+# The three that are deliberately *not* awaited are not oversights. `registrar.save` answers the REGISTER
+# synchronously and returns whether it stored the binding. `subscribe_state.accept` is synchronous too,
+# and has to be: it stages the 200 and hands back the handle that holds it. And `subscribe_state`'s
+# `local_count` is a property over local state, so there is nothing in it to wait for. From siphon-sip
+# 1.11.0 that is true of every `SubscribeHandle` property as well — they used to fall back to the shared
+# cache, which could pin the asyncio driver from inside a property that cannot be awaited.
 #
 # This file is written by siphon-pbx and mounted read-only. Do not edit it here.
 
@@ -237,7 +244,9 @@ SHORTEST_SUBSCRIPTION_SECS = 60
 LONGEST_SUBSCRIPTION_SECS = 3600
 
 # How many subscribe dialogs this node holds before it refuses a new one. The count is siphon-sip's own
-# (`subscribe_state.local_count`), not a tally kept here, so it cannot drift from what is really held.
+# (`subscribe_state.local_count`), not a tally kept here, so it cannot drift from what is really held. It
+# is a live read of local state and reaches no network, so it stays a property rather than something to
+# await.
 MAX_SUBSCRIPTIONS = 2000
 
 # Serving message summaries needs the http extension in both directions: its client to ask siphon-pbx,
@@ -328,7 +337,9 @@ async def subscribe(request):
         return
 
     if requested == 0:
-        # An unsubscribe: the 200 goes out, then the final NOTIFY says the subscription is over.
+        # An unsubscribe: the 200 goes out, then the final NOTIFY says the subscription is over. That
+        # order is siphon-sip's from 1.11.0 — `accept` stages the 200 and the handle holds every NOTIFY
+        # sent while this handler runs behind it — so nothing here has to arrange it.
         handle = proxy.subscribe_state.accept(request, expires=0)
         if handle is None:
             return  # 481, already sent: an in-dialog request for a dialog this node does not hold
@@ -387,7 +398,11 @@ async def subscribe(request):
     log.info(
         f"message-summary subscription {extension}@{realm} from {source} accepted for {granted}s"
     )
-    # RFC 6665 section 4.1.2.2: the first NOTIFY follows the 200 immediately, on a refresh as well.
+    # RFC 6665 section 4.1.2.3: the first NOTIFY follows the 200 immediately, on a refresh as well. It
+    # really does follow it from siphon-sip 1.11.0: the handle `accept` returned holds this NOTIFY until
+    # the handler returns and the staged 200 has gone. Before that the NOTIFY overtook the 200, which the
+    # subscriber had to tolerate; a subscriber still must (RFC 6665 allows either order from a notifier
+    # that has not read this), but nothing here sends one out of order any more.
     if not await handle.notify(body=summary["body"], content_type=summary["content_type"]):
         log.warn(f"the first NOTIFY for {extension}@{realm} was not sent; ending the subscription")
         await _forget(handle.id, realm, extension)
@@ -449,7 +464,17 @@ async def message_waiting(request):
         # makes siphon-pbx drop it instead of pushing to it forever.
         log.info(f"a message summary was pushed for the unknown subscription {dialog}")
         return http.Response(status=404, body=b"")
-    if not await handle.notify(body=body, content_type=content_type):
+    try:
+        sent = await handle.notify(body=body, content_type=content_type)
+    except LookupError:
+        # The same answer for the same fact, arrived at one await later: from siphon-sip 1.11.0 a send on
+        # a handle whose dialog has been reaped raises rather than reviving it, and the sweeper can take
+        # it between the lookup above and this send. Reported as gone, so siphon-pbx drops the index
+        # entry; left to escape it would be a 500, and siphon-pbx would keep pushing to a dialog that no
+        # longer exists until its expiry passed.
+        log.info(f"the subscription {dialog} was reaped while a message summary was being pushed to it")
+        return http.Response(status=404, body=b"")
+    if not sent:
         log.warn(f"the message-summary NOTIFY for {dialog} was not sent")
         return http.Response(status=502, body=b"")
     log.info(f"message-summary NOTIFY sent on {dialog}")
