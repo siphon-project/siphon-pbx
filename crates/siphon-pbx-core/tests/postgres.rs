@@ -3317,7 +3317,35 @@ async fn capture_retention_drops_the_days_past_the_window_and_keeps_the_boundary
     // the offset were dropped: partitions made under two different sessions either collide, as here, or
     // leave a gap between them that a packet has nowhere to go in.
     {
+        // Two days nothing else has made, and they are worked out from the real clock rather than
+        // written down: the migration creates the retention window around `now()`, so a fixed pair of
+        // dates eventually falls inside it and the create below collides with the migration's own
+        // partition instead of with the neighbour this is about. Well past that window, so the prune
+        // assertions after this block are untouched — a day in the future is never past the window.
+        let midnight = jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .checked_add(jiff::ToSpan::days(60))
+            .expect("a day well past the retention window");
+        let before = midnight.yesterday().expect("the day before");
+        let after = midnight.tomorrow().expect("the day after");
+        let named = |day: jiff::civil::Date| {
+            format!(
+                "capture_packets_{:04}_{:02}_{:02}",
+                day.year(),
+                day.month(),
+                day.day()
+            )
+        };
         let connection = database.get().await.expect("connection");
+        connection
+            .batch_execute(&format!(
+                "CREATE TABLE {} PARTITION OF capture_packets
+                 FOR VALUES FROM ('{before} 00:00:00+00') TO ('{midnight} 00:00:00+00')",
+                named(before)
+            ))
+            .await
+            .expect("the neighbour a bare date would run into");
         connection
             // Ahead of UTC, so a bare date means an instant inside the previous day rather than one
             // after it: the collision is the half of the hazard a create can report.
@@ -3325,32 +3353,36 @@ async fn capture_retention_drops_the_days_past_the_window_and_keeps_the_boundary
             .await
             .expect("a session away from UTC");
         let bare = connection
-            .batch_execute(
-                "CREATE TABLE capture_packets_2026_09_30 PARTITION OF capture_packets
-                 FOR VALUES FROM ('2026-09-30') TO ('2026-10-01')",
-            )
+            .batch_execute(&format!(
+                "CREATE TABLE {} PARTITION OF capture_packets
+                 FOR VALUES FROM ('{midnight}') TO ('{after}')",
+                named(midnight)
+            ))
             .await;
         assert!(
             bare.is_err(),
             "a bare date means midnight in the session's zone, which runs into the day beside it"
         );
         connection
-            .batch_execute(
-                "CREATE TABLE capture_packets_2026_09_30 PARTITION OF capture_packets
-                 FOR VALUES FROM ('2026-09-30 00:00:00+00') TO ('2026-10-01 00:00:00+00')",
-            )
+            .batch_execute(&format!(
+                "CREATE TABLE {} PARTITION OF capture_packets
+                 FOR VALUES FROM ('{midnight} 00:00:00+00') TO ('{after} 00:00:00+00')",
+                named(midnight)
+            ))
             .await
             .expect("the offset said outright lines the day up");
         connection
             .execute(
-                "INSERT INTO capture_packets (captured_at, call_id, protocol, transport,
-                     source_address, source_port, destination_address, destination_port, payload)
-                 VALUES ('2026-09-30T00:00:00Z', 'at-midnight@192.0.2.10', 1, 17,
-                     '192.0.2.10', 5060, '192.0.2.20', 5060, ''::bytea)",
+                &format!(
+                    "INSERT INTO capture_packets (captured_at, call_id, protocol, transport,
+                         source_address, source_port, destination_address, destination_port, payload)
+                     VALUES ('{midnight}T00:00:00Z', 'at-midnight@192.0.2.10', 1, 17,
+                         '192.0.2.10', 5060, '192.0.2.20', 5060, ''::bytea)"
+                ),
                 &[],
             )
             .await
-            .expect("the first instant of the 30th");
+            .expect("the first instant of that day");
         let holds: String = connection
             .query_one(
                 "SELECT tableoid::regclass::text FROM capture_packets
@@ -3361,7 +3393,8 @@ async fn capture_retention_drops_the_days_past_the_window_and_keeps_the_boundary
             .expect("the packet")
             .get(0);
         assert_eq!(
-            holds, "capture_packets_2026_09_30",
+            holds,
+            named(midnight),
             "UTC midnight is the first instant of that UTC day, whatever the session is set to"
         );
         // The connection goes back to the pool, so it must not take that time zone with it.
