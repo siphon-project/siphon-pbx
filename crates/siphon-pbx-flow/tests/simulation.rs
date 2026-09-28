@@ -3758,6 +3758,78 @@ fn spoken_menu(options: &[&str], max_secs: u16) -> Block {
     })
 }
 
+#[test]
+fn a_divert_after_a_voice_block_is_refused_for_the_reason_that_is_actually_true() {
+    // Handing the caller to a bot IS the answer, so a divert cannot follow one either — and it has to be
+    // refused for THAT reason. `answers_the_call` is the single definition of what answers, and the voice
+    // blocks are in it, so the divert rule picks them up without knowing anything about bots.
+    //
+    // It also pins the division of labour: the voice rule stays quiet here rather than adding a second,
+    // misleading complaint about the media engine not handing audio back. A divert does not want the
+    // audio; it wants a caller who is still waiting.
+    let mut build = Build::new();
+    build
+        .node("bot", voice_bot(120))
+        .node("fwd", divert_to_number(DivertReason::Unconditional))
+        .wire("in", port::NEXT, "bot")
+        .wire("bot", port::COMPLETED, "fwd");
+    let mut nodes = build.nodes.clone();
+    let mut edges = build.edges.clone();
+    for (from, port) in [
+        ("bot", port::UNAVAILABLE),
+        ("fwd", port::NO_ANSWER),
+        ("fwd", port::BUSY),
+        ("fwd", port::UNAVAILABLE),
+    ] {
+        let end = format!("end:{from}:{port}");
+        nodes.push(Node {
+            id: NodeId::from(end.as_str()),
+            position: Position::default(),
+            label: None,
+            block: Block::HangUp,
+        });
+        edges.push(Edge {
+            from: NodeId::from(from),
+            port: PortId::from(port),
+            to: NodeId::from(end.as_str()),
+        });
+    }
+    let flow = Flow {
+        name: "bot then forward".to_owned(),
+        nodes,
+        edges,
+    };
+    let validation = validate(&flow, &with_trunk());
+    let answered: Vec<&str> = validation
+        .with_code(IssueCode::DivertAfterAnswer)
+        .map(|issue| issue.message.as_str())
+        .collect();
+    assert_eq!(
+        answered.len(),
+        1,
+        "the divert is refused once, for being after an answer: {:#?}",
+        validation.issues
+    );
+    assert!(
+        answered[0].contains("already been answered"),
+        "{}",
+        answered[0]
+    );
+    // And NOT a second time by the voice rule, with a reason about audio that would send the author
+    // looking for the wrong fault.
+    assert_eq!(
+        validation.with_code(IssueCode::NeedsTheAudioBack).count(),
+        0,
+        "the voice rule should stay quiet about a divert: {:#?}",
+        validation.issues
+    );
+    assert!(!validation.is_publishable());
+    // The positive control, and the reason this is not just "diverts never publish": the same divert with
+    // the bot taken out publishes, so the refusal is about the answer and not about the divert.
+    let publishable = diverting(divert_to_number(DivertReason::Unconditional));
+    assert!(validate(&publishable, &with_trunk()).is_publishable());
+}
+
 fn voice_bot(max_secs: u16) -> Block {
     Block::VoiceBot(VoiceBot {
         instructions: "Answer questions about opening hours.".to_owned(),

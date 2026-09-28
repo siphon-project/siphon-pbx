@@ -169,8 +169,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   than letting the call fail live. For the same reason a voice block has to be the block that answers the
   call: one placed after a prompt cannot be served, and is refused on the canvas — while a bot *after* a
   ring nobody answered is fine and stays fine, because a ring never answers the caller. Both limits are
-  upstream's to lift, and both are written up; when they are, the two block-kind lists in the validator
-  change and nothing else does.
+  upstream's to lift, and both are written up; when they are, one classification in the validator changes
+  and nothing else does — what counts as answering the caller is not restated there, it is read off the
+  block kind, the same one definition a divert is checked against.
 
   **A phone behind NAT is heard.** A desk phone signals its LAN address and sends from its NAT's public
   binding, so a bot leg's ingress gate is opened rather than pinned to the address the caller advertised,

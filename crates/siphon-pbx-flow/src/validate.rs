@@ -603,7 +603,7 @@ fn check_after_a_voice_block(
     let is_voice = |id: &NodeId| {
         nodes
             .get(id)
-            .is_some_and(|block| matches!(block.kind(), BlockKind::VoiceBot | BlockKind::VoiceMenu))
+            .is_some_and(|block| is_a_voice_block(block.kind()))
     };
     // Every node a call can arrive at while a bot holds the media: straight off a voice block's port,
     // or through any number of blocks that decide without touching the caller.
@@ -667,40 +667,20 @@ fn check_after_a_voice_block(
     }
 }
 
-/// Whether a block answers the caller and carries on, so what follows it runs on an answered call.
+/// Whether a call is a voice block's to answer, or somebody else already answered it.
 ///
-/// Read off the executor rather than guessed: these are the four blocks that call `ensure_answered` before
-/// waiting. A ring, a group and a dial out are deliberately **not** among them — they ring while the caller
-/// waits, and an answered one ends the flow, so a call that leaves one by a failure port was never
-/// answered. That is what makes "ring, and if nobody picks up let the assistant take it" a flow that works.
-fn answers_the_caller(kind: BlockKind) -> bool {
-    match kind {
-        // Answers and anchors the leg at the engine so it can play, collect keys or record.
-        BlockKind::Announcement | BlockKind::IvrMenu | BlockKind::Queue | BlockKind::Voicemail => {
-            true
-        }
-        // Answers too, but with a bot as the far side — which a following voice block re-points rather
-        // than answering again, so it is not what this rule is about. Tracked separately below.
-        BlockKind::VoiceBot | BlockKind::VoiceMenu => false,
-        // Rings or dials without answering the caller, or decides and moves on, or ends the call.
-        BlockKind::Inbound
-        | BlockKind::Outbound
-        | BlockKind::Destination
-        | BlockKind::TimeSchedule
-        | BlockKind::Override
-        | BlockKind::SetVariable
-        | BlockKind::MatchVariable
-        | BlockKind::ExtensionStatus
-        | BlockKind::RingExtension
-        | BlockKind::RingGroup
-        | BlockKind::DialOut
-        // A divert forwards a caller who is still waiting, and a transcript is a copy taken off a call
-        // in whatever state it is already in. Neither answers.
-        | BlockKind::Divert
-        | BlockKind::Transcribe
-        | BlockKind::Reject
-        | BlockKind::HangUp => false,
-    }
+/// Derived from [`BlockKind::answers_the_call`] rather than listed again beside it. A voice block answers
+/// too, but it is the one answered state another voice block can follow: the engine re-points a takeover
+/// at a different server without renegotiating, so bot-to-bot is legal where prompt-to-bot is not. Keeping
+/// this as a derivation means a new block that answers is classified once, in the model, and both rules
+/// pick it up.
+fn answered_beyond_a_bots_reach(kind: BlockKind) -> bool {
+    kind.answers_the_call() && !is_a_voice_block(kind)
+}
+
+/// Whether this block hands the caller to a bot.
+fn is_a_voice_block(kind: BlockKind) -> bool {
+    matches!(kind, BlockKind::VoiceBot | BlockKind::VoiceMenu)
 }
 
 /// Refuse a flow where a call can reach a voice block with the caller already answered by something that
@@ -739,7 +719,7 @@ fn check_before_a_voice_block(
                 edge.to == node.id
                     && reached.contains(&edge.from)
                     && nodes.get(&edge.from).is_some_and(|block| {
-                        answers_the_caller(block.kind())
+                        answered_beyond_a_bots_reach(block.kind())
                             || answered.get(&edge.from).copied().unwrap_or(false)
                     })
             });
@@ -753,11 +733,7 @@ fn check_before_a_voice_block(
         }
     }
     for node in &flow.nodes {
-        let voice = matches!(
-            node.block.kind(),
-            BlockKind::VoiceBot | BlockKind::VoiceMenu
-        );
-        if !voice || !reached.contains(&node.id) {
+        if !is_a_voice_block(node.block.kind()) || !reached.contains(&node.id) {
             continue;
         }
         if answered.get(&node.id).copied().unwrap_or(false) {
