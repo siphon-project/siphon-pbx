@@ -114,6 +114,11 @@ pub const PHONE_PROFILE: &str = "phone";
 /// This one takes **no** caller source hint, for a caller that is not one of the organisation's own
 /// phones. For one that is, see [`PHONE_VOICE_BOT_PROFILE`]: the split is the same one
 /// [`ANCHOR_PROFILE`] and [`PHONE_ANCHOR_PROFILE`] make, and made for the same reason.
+///
+/// **On a bot leg the hint is also the gate**, because siphon-rtp gates a single-leg call as `Exact`
+/// whatever the profile's `flags` say and a takeover is a single leg. So an unhinted bot leg accepts the
+/// caller's media only from the address its own SDP named, which is right for a carrier and is why one of
+/// our phones must have the hint rather than merely benefit from it.
 pub const VOICE_BOT_PROFILE: &str = "voice_bot";
 
 /// The same bot leg as [`VOICE_BOT_PROFILE`], for a caller that **is** one of the organisation's own
@@ -1163,12 +1168,11 @@ fn anchor_profile(caller_source_hint: bool) -> MediaProfile {
 fn voice_bot_profile(caller_source_hint: bool) -> MediaProfile {
     let flags = move |received_from: bool| NgFlags {
         replace: vec!["origin"],
+        // On this leg the hint is the gate, and `symmetric` is not an option: siphon-rtp builds a
+        // single-leg call's gate as `Exact` whatever `flags` says (see [`PHONE_RECEIVED_FROM`]), and a
+        // takeover is a single-leg call. So naming `symmetric` here would be a flag that cannot take
+        // effect — and a profile carrying one reads as a protection that is not there.
         received_from,
-        // The gate stays open on both halves. `symmetric` is read from the `answer` half and applied to
-        // both legs, and on a takeover there is only one leg anyway — so a phone whose media leaves a
-        // different public address than its signalling is still heard, and the hint above only decides
-        // where the relay aims before the first packet latches it.
-        flags: vec![PHONE_GATE],
         noise_suppression: true,
         echo_cancellation: true,
         ws_vad: true,
@@ -1844,13 +1848,13 @@ mod tests {
                     flags["transport_protocol"].is_null(),
                     "{name}'s {half}: a bot leg does not force a transport"
                 );
-                let gates: Vec<&str> = flags["flags"]
-                    .as_sequence()
-                    .unwrap_or_else(|| panic!("a bot leg names no flags ({name} {half})"))
-                    .iter()
-                    .map(text)
-                    .collect();
-                assert_eq!(gates, vec![PHONE_GATE], "{name} {half}");
+                // No gate flag: siphon-rtp gates a single-leg call as `Exact` whatever `flags` says,
+                // so one here could not take effect and would read as a protection that is not there.
+                // The source hint is the only thing that moves this leg's gate, which is asserted below.
+                assert!(
+                    flags["flags"].is_null(),
+                    "{name}'s {half}: a single-leg gate is not changed by a flag"
+                );
             }
         }
 
