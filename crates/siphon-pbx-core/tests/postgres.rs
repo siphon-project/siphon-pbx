@@ -12796,7 +12796,7 @@ async fn a_recogniser_and_a_language_model_are_set_up_on_the_providers_that_serv
         Some(&key),
         &provider_settings(
             "Reasoning",
-            ProviderKind::MessagesApi,
+            ProviderKind::Anthropic,
             Hosting::Cloud,
             "https://api.example.com",
             Some("sk-the-key"),
@@ -12979,7 +12979,7 @@ async fn a_recogniser_and_a_language_model_are_set_up_on_the_providers_that_serv
     let configured = providers::configured_model(database, Some(&key), &tenant, &summariser.id)
         .await
         .expect("the summariser");
-    assert_eq!(configured.kind, ProviderKind::MessagesApi);
+    assert_eq!(configured.kind, ProviderKind::Anthropic);
     assert_eq!(configured.capability, Capability::LanguageModel);
     assert_eq!(configured.base_url, "https://api.example.com");
     assert!(configured.api_key.is_some());

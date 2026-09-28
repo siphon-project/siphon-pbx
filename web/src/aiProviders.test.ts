@@ -92,8 +92,8 @@ const KINDS: AiProviderKindDescription[] = [
     needs_a_voice_identifier: true,
   },
   {
-    kind: "messages-api",
-    default_base_url: "https://api.example.com",
+    kind: "anthropic",
+    default_base_url: "https://api.anthropic.com",
     capabilities: [reasons("/v1/messages")],
     needs_a_voice_identifier: false,
   },
@@ -243,7 +243,7 @@ describe("what an administrator is told when they choose where a provider runs",
       "cartesia",
       "deepgram",
       "openai-compatible",
-      "messages-api",
+      "anthropic",
     ]);
     // The kind is the interface, not the company: a self-hosted endpoint serving the same route uses it.
     expect(kindLabel("openai-compatible")).toBe("OpenAI-compatible");
@@ -373,12 +373,12 @@ describe("what a provider can be set up for", () => {
       "text-to-speech",
       "speech-to-text",
     ]);
-    expect(capabilitiesOf("messages-api", KINDS).map((candidate) => candidate.capability)).toEqual(["language-model"]);
+    expect(capabilitiesOf("anthropic", KINDS).map((candidate) => candidate.capability)).toEqual(["language-model"]);
     // A kind the catalogue has not sent yet serves nothing, rather than everything.
     expect(capabilitiesOf("deepgram", [])).toEqual([]);
     expect(kindServes("deepgram", "speech-to-text", KINDS)).toBe(true);
     expect(kindServes("cartesia", "speech-to-text", KINDS)).toBe(false);
-    expect(kindServes("messages-api", "text-to-speech", KINDS)).toBe(false);
+    expect(kindServes("anthropic", "text-to-speech", KINDS)).toBe(false);
   });
 
   it("only speaking sends something that did not come off a call, which is the whole disclosure", () => {
@@ -427,7 +427,7 @@ describe("what a provider can be set up for", () => {
 describe("a recogniser or language model's form", () => {
   const providers = [
     stored({ id: "local", name: "Our own box", kind: "openai-compatible", hosting: "local", capabilities: capabilitiesOf("openai-compatible", KINDS) }),
-    stored({ id: "reasoning", name: "Reasoning", kind: "messages-api", capabilities: capabilitiesOf("messages-api", KINDS) }),
+    stored({ id: "reasoning", name: "Reasoning", kind: "anthropic", capabilities: capabilitiesOf("anthropic", KINDS) }),
     stored({ id: "speaks", name: "Speech only", kind: "cartesia", capabilities: capabilitiesOf("cartesia", KINDS) }),
   ];
 

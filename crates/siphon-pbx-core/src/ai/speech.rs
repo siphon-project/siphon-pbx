@@ -171,7 +171,7 @@ fn request(voice: &ConfiguredVoice, text: &str) -> std::result::Result<Request, 
         // This kind serves a language model and nothing else, so `endpoint_url` returned none above and
         // this arm is unreachable. Kept explicit rather than folded into a wildcard so that adding a kind
         // that *does* speak is a compile error here, where its body shape has to be written.
-        ProviderKind::MessagesApi => {
+        ProviderKind::Anthropic => {
             return Err(HttpError::Url(format!(
                 "{} does not turn text into speech",
                 voice.provider_name
@@ -183,7 +183,7 @@ fn request(voice: &ConfiguredVoice, text: &str) -> std::result::Result<Request, 
             "{url}?model={}&encoding=linear16&container=wav&sample_rate={SAMPLE_RATE}",
             query_escaped(&voice.model)
         ),
-        ProviderKind::Cartesia | ProviderKind::OpenAiCompatible | ProviderKind::MessagesApi => url,
+        ProviderKind::Cartesia | ProviderKind::OpenAiCompatible | ProviderKind::Anthropic => url,
     };
     let body = serde_json::to_vec(&body).map_err(|error| {
         // The value above is built here from checked fields, so this cannot happen; if it ever did,
@@ -211,7 +211,7 @@ fn authorization_scheme(kind: ProviderKind) -> &'static str {
         ProviderKind::Deepgram => "Token",
         // It takes the bare key in a header of its own rather than an `Authorization` scheme, so no word
         // in front of it is the right one. Unreachable for a generation, since it does not speak.
-        ProviderKind::MessagesApi => "Bearer",
+        ProviderKind::Anthropic => "Bearer",
     }
 }
 
@@ -265,7 +265,7 @@ fn refusal_reason(kind: ProviderKind, body: &[u8], key: Option<&ApiKey>) -> Stri
             ProviderKind::OpenAiCompatible => &[&["error", "message"], &["message"], &["detail"]],
             // Reached only through a base URL pointed at something unexpected, since this kind does not
             // speak; its refusals nest the message under `error`.
-            ProviderKind::MessagesApi => &[&["error", "message"], &["message"], &["detail"]],
+            ProviderKind::Anthropic => &[&["error", "message"], &["message"], &["detail"]],
         };
         paths.iter().find_map(|path| field(value, path))
     });
@@ -419,7 +419,7 @@ mod tests {
             model: match kind {
                 ProviderKind::Cartesia => "sonic-3.6".to_owned(),
                 ProviderKind::Deepgram => "aura-2-thalia-en".to_owned(),
-                ProviderKind::OpenAiCompatible | ProviderKind::MessagesApi => {
+                ProviderKind::OpenAiCompatible | ProviderKind::Anthropic => {
                     "a-speech-model".to_owned()
                 }
             },
@@ -582,7 +582,7 @@ mod tests {
     #[tokio::test]
     async fn a_voice_on_a_provider_that_does_not_speak_says_so_and_sends_nothing() {
         // An address nothing listens on, so reaching it at all would be an Unreachable rather than this.
-        let mut wrong = voice(ProviderKind::MessagesApi, "http://127.0.0.1:1", Some(KEY));
+        let mut wrong = voice(ProviderKind::Anthropic, "http://127.0.0.1:1", Some(KEY));
         wrong.voice = None;
         assert_eq!(endpoint_url(&wrong), None);
         let error = synthesise(&wrong, "Thank you for calling.")

@@ -7951,7 +7951,7 @@ async fn a_recogniser_and_a_language_model_go_on_through_the_api_and_say_what_th
             "/api/v1/ai/providers",
             json!({
                 "name": "Reasoning",
-                "kind": "messages-api",
+                "kind": "anthropic",
                 "hosting": "cloud",
                 "base_url": "https://api.example.com",
                 "api_key": "sk_the_organisations_own_key",

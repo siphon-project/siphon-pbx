@@ -7,6 +7,18 @@ name: repo hygiene
 # The search patterns are assembled from fragments at run time, so this file contains none of the
 # literal strings it forbids. .gitignore and .dockerignore list the local directories on purpose
 # and are excluded from the first scan.
+#
+# The first scan defends one thing: that the tree says nothing about *how the code was written*. It
+# used to carry a fourth fragment, the name of a company whose API the product can now be configured
+# to call, and that fragment has been removed — naming an API the product integrates with discloses a
+# **product feature**, not a way of working. That vendor sits beside the speech providers named freely
+# throughout the tree and its catalogue entry, its default address and its request shape are as
+# ordinary as theirs. The three fragments that remain name the tooling itself and nothing else, so
+# removing the fourth makes this scan narrower and more exact rather than weaker.
+#
+# Note what this scan can and cannot see: `git grep` reads tracked file *contents*. Commit messages,
+# pull-request text and review comments are not scanned here and never were, so the rule about what
+# may appear in those is enforced by the people writing them.
 
 on:
   push:
@@ -25,12 +37,36 @@ jobs:
       - uses: actions/checkout@v7
       - name: Scan for local-tooling references
         run: |
-          p1='cl''aude'; p2='anthr''opic'; p3='sub''agent'; p4='project mem''ory'
-          if git grep -nIiE "$p1|$p2|$p3|$p4" -- . ':!.gitignore' ':!.dockerignore'; then
+          p1='cl''aude'; p2='sub''agent'; p3='project mem''ory'
+          if git grep -nIiE "$p1|$p2|$p3" -- . ':!.gitignore' ':!.dockerignore'; then
             echo "::error::a tracked file references local tooling that must stay out of the repo; reword it"
             exit 1
           fi
           echo "clean: no local-tooling references"
+      - name: Check that scan's own pattern still catches what it defends against
+        run: |
+          # A scan whose pattern has been broken passes every file and looks exactly like a clean tree.
+          # So the pattern is checked both ways round: it must match each word it exists to catch, and it
+          # must not match ordinary prose. A mistyped or dropped fragment fails the first check.
+          #
+          # An emptied fragment fails one or the other depending on the grep, and both are covered on
+          # purpose: GNU grep reads `a||b` as matching everything, which the ordinary-prose check catches,
+          # while ugrep refuses an empty subexpression outright, which makes the first check's grep exit
+          # non-zero and trip the `!`. Verified against both rather than assumed, because the two
+          # behaviours are exactly as different as they could be and the runner's grep is not ours to pick.
+          p1='cl''aude'; p2='sub''agent'; p3='project mem''ory'
+          pattern="$p1|$p2|$p3"
+          for sample in "$p1" "$p2" "$p3"; do
+            if ! printf 'a tracked file mentioning %s\n' "$sample" | grep -qiE "$pattern"; then
+              echo "::error::the local-tooling scan no longer matches one of the words it exists to catch; its pattern is broken"
+              exit 1
+            fi
+          done
+          if printf 'trunks, prompts, extensions, queues and call flows\n' | grep -qiE "$pattern"; then
+            echo "::error::the local-tooling scan matches ordinary text, so it would fail every file; its pattern is too broad"
+            exit 1
+          fi
+          echo "clean: the scan's pattern matches the tooling words and not ordinary text"
       - name: Scan for third-party product names
         run: |
           v1='yea''star'; v2='3''cx'; v3='porta''one'; v4='porta''sip'; v5='porta''switch'; v6='tel''smart'

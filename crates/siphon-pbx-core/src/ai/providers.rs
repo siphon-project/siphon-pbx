@@ -92,10 +92,11 @@ word_setting!(
         /// The `v1/messages` shape: one instruction field beside a list of messages, and the key in a
         /// header of its own. A language model and nothing else.
         ///
-        /// Named for the interface and not for the company that publishes it, as every kind here is —
-        /// the same reason the shape above is `openai-compatible`. A gateway or a proxy in front of
-        /// that service speaks it too, and is configured with a base URL of its own.
-        MessagesApi = "messages-api",
+        /// Named for the vendor, like the two speech kinds above, because that is what an administrator
+        /// is looking for when they pick one. A gateway or a proxy that speaks the same shape is
+        /// configured as this kind with a base URL of its own, which is the whole reason a provider is
+        /// reached by base URL rather than by name.
+        Anthropic = "anthropic",
     }
 );
 
@@ -136,7 +137,7 @@ impl ProviderKind {
         Self::Cartesia,
         Self::Deepgram,
         Self::OpenAiCompatible,
-        Self::MessagesApi,
+        Self::Anthropic,
     ];
 
     /// Whether this kind's voice is named by a voice identifier beside the model, or by the model on its
@@ -145,7 +146,7 @@ impl ProviderKind {
     pub fn needs_a_voice_identifier(self) -> bool {
         match self {
             Self::Cartesia | Self::OpenAiCompatible => true,
-            Self::Deepgram | Self::MessagesApi => false,
+            Self::Deepgram | Self::Anthropic => false,
         }
     }
 
@@ -166,7 +167,7 @@ impl ProviderKind {
                 Capability::SpeechToText,
                 Capability::LanguageModel,
             ],
-            Self::MessagesApi => &[Capability::LanguageModel],
+            Self::Anthropic => &[Capability::LanguageModel],
         }
     }
 
@@ -186,7 +187,7 @@ impl ProviderKind {
             (Self::OpenAiCompatible, Capability::TextToSpeech) => "/v1/audio/speech",
             (Self::OpenAiCompatible, Capability::SpeechToText) => "/v1/audio/transcriptions",
             (Self::OpenAiCompatible, Capability::LanguageModel) => "/v1/chat/completions",
-            (Self::MessagesApi, Capability::LanguageModel) => "/v1/messages",
+            (Self::Anthropic, Capability::LanguageModel) => "/v1/messages",
             _ => return None,
         })
     }
@@ -404,11 +405,7 @@ impl ProviderKind {
             Self::Cartesia => "https://api.cartesia.ai",
             Self::Deepgram => "https://api.deepgram.com",
             Self::OpenAiCompatible => "https://api.openai.com",
-            // No single right default: this dialect is as often served by a gateway or a proxy on an
-            // organisation's own address as by the service that defined it, so the console offers a
-            // documentation address and the administrator puts their own in. The path beside it in the
-            // catalogue is what tells them which endpoint it is.
-            Self::MessagesApi => "https://api.example.com",
+            Self::Anthropic => "https://api.anthropic.com",
         }
     }
 }
@@ -1894,10 +1891,10 @@ mod tests {
         // A language model and nothing else. It has no voices and no recogniser, which is why it could
         // not be configured at all before a capability existed to configure it for.
         assert_eq!(
-            ProviderKind::MessagesApi.capabilities(),
+            ProviderKind::Anthropic.capabilities(),
             [Capability::LanguageModel]
         );
-        assert!(!ProviderKind::MessagesApi.serves(Capability::TextToSpeech));
+        assert!(!ProviderKind::Anthropic.serves(Capability::TextToSpeech));
         assert!(!ProviderKind::Cartesia.serves(Capability::SpeechToText));
     }
 

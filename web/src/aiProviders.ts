@@ -25,7 +25,7 @@ export const PROVIDER_KINDS: { value: AiProviderKind; label: string }[] = [
   { value: "cartesia", label: "Cartesia" },
   { value: "deepgram", label: "Deepgram" },
   { value: "openai-compatible", label: "OpenAI-compatible" },
-  { value: "messages-api", label: "Messages API" },
+  { value: "anthropic", label: "Anthropic" },
 ];
 
 /** What each capability is called, and what a model set up for it is *for*. The sentence about what
