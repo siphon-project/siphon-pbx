@@ -14,6 +14,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::hostnames::Hostname;
+use siphon_pbx_core::trunk_hosts::TrunkHosts;
 use siphon_pbx_core::{
     FlowId, TenantId, TrunkId, directory, extensions, flows, organisation, registrations, tenants,
     trunks,
@@ -65,6 +66,10 @@ pub enum Peer {
     /// hears nothing at all unless the call gets a final response, and a carrier delivering a number
     /// we do not host needs the `404` to stop offering it — silence makes it retry and then mark us
     /// down.
+    ///
+    /// **A source that cannot be settled counts as this**, and deliberately: when a trunk host named by
+    /// DNS is not currently resolved, or nothing says where the call came from at all, a carrier cannot
+    /// be ruled out, and the wrong guess in that direction costs inbound calling.
     Known,
     /// A source no organisation has any relationship with. Such a call is owed nothing, and answering
     /// it is worse than nothing: a `404` separates a number that does not exist from one that is
@@ -125,8 +130,9 @@ pub trait FlowResolver: Send + Sync + 'static {
     /// Whether a call's source is a peer the system has a relationship with, for a call that cannot
     /// be routed at all and so never reaches [`Self::resolve`] — one that dials no number. A
     /// resolution carries the same answer in [`Resolution::Unknown`], settled there without a second
-    /// lookup, so this is not the path a swept number takes.
-    fn peer<'a>(&'a self, source: CallSource<'a>) -> PeerFuture<'a>;
+    /// lookup, so this is not the path a swept number takes. `now` is the call's own instant, because
+    /// part of the answer is how current what is known about the trunks' hosts is.
+    fn peer<'a>(&'a self, source: CallSource<'a>, now: Timestamp) -> PeerFuture<'a>;
     /// The organisation's SIP domain, for building an extension's address-of-record
     /// `sip:<number>@<domain>` to dial. `None` when it has no SIP domain, so extensions cannot be
     /// dialled.
@@ -148,11 +154,18 @@ pub trait FlowResolver: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct DatabaseResolver {
     database: Database,
+    /// The addresses every trunk host named by DNS was last resolved to, kept current by a task of its
+    /// own. Read from memory here: the calls that ask who their source is are the enumeration sweep, so
+    /// a lookup on this path would be a denial of service we inflict on ourselves.
+    trunk_hosts: Arc<TrunkHosts>,
 }
 
 impl DatabaseResolver {
-    pub fn new(database: Database) -> Self {
-        Self { database }
+    pub fn new(database: Database, trunk_hosts: Arc<TrunkHosts>) -> Self {
+        Self {
+            database,
+            trunk_hosts,
+        }
     }
 
     /// Who a source is, for a call nothing can route, once the registrar has already said no binding
@@ -161,6 +174,7 @@ impl DatabaseResolver {
     async fn unregistered_peer(
         &self,
         source: CallSource<'_>,
+        now: Timestamp,
     ) -> Result<Peer, siphon_pbx_core::Error> {
         let Some(address) = source.address else {
             // The handover said nothing about where the call came from, so there is nothing to tell a
@@ -168,10 +182,23 @@ impl DatabaseResolver {
             // retrying and then marking us down, so what cannot be told apart is answered.
             return Ok(Peer::Known);
         };
-        Ok(match trunks::peer_at(&self.database, address).await? {
-            Some(_) => Peer::Known,
-            None => Peer::Stranger,
-        })
+        Ok(
+            match trunks::peer_at(&self.database, &self.trunk_hosts, address, now).await? {
+                trunks::PeerAt::Trunk { .. } => Peer::Known,
+                trunks::PeerAt::Stranger => Peer::Stranger,
+                trunks::PeerAt::Unsettled(why) => {
+                    // Fail open: a carrier whose name is not currently resolved must not be silenced. At
+                    // debug because this is the swept path — the task that resolves the hosts warns about
+                    // the same fact once a sweep, which is where an operator will read it.
+                    tracing::debug!(
+                        %address,
+                        %why,
+                        "a call from a source nothing else recognises is refused rather than dropped"
+                    );
+                    Peer::Known
+                }
+            },
+        )
     }
 }
 
@@ -256,7 +283,7 @@ impl FlowResolver for DatabaseResolver {
                 // at its address. This is the path a swept number takes, and the only extra lookup it
                 // costs — the registrar has already answered above.
                 return Ok(Resolution::Unknown {
-                    peer: self.unregistered_peer(source).await?,
+                    peer: self.unregistered_peer(source, now).await?,
                 });
             };
             let Some(flow_id) = organisation::outbound_flow(&self.database, &tenant).await? else {
@@ -290,7 +317,7 @@ impl FlowResolver for DatabaseResolver {
         })
     }
 
-    fn peer<'a>(&'a self, source: CallSource<'a>) -> PeerFuture<'a> {
+    fn peer<'a>(&'a self, source: CallSource<'a>, now: Timestamp) -> PeerFuture<'a> {
         Box::pin(async move {
             if let Some(binding) = source.binding
                 && registrations::extension_by_source(&self.database, binding)
@@ -299,7 +326,7 @@ impl FlowResolver for DatabaseResolver {
             {
                 return Ok(Peer::Known);
             }
-            self.unregistered_peer(source).await
+            self.unregistered_peer(source, now).await
         })
     }
 

@@ -1,5 +1,11 @@
 //! `/trunks`: the organisation's trunks. A trunk's password is write-only: it comes in a body and
 //! never goes out in one, and no answer here may be cached.
+//!
+//! Creating, changing and deleting one all ask for the trunk hosts to be resolved again
+//! ([`siphon_pbx_core::trunk_hosts`]). A trunk whose host is a DNS name is recognised as a configured
+//! peer only once that name's addresses are known, and editing the trunk is the first thing an operator
+//! reaches for, so making them wait out the interval is the one delay they would notice. It is a nudge,
+//! not a lookup: nothing resolves in a request's path either.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -65,6 +71,7 @@ pub async fn create(
         &body,
     )
     .await?;
+    state.trunk_hosts.resolve_soon();
     Ok((StatusCode::CREATED, no_store(), Json(created)))
 }
 
@@ -84,6 +91,7 @@ pub async fn update(
         &body,
     )
     .await?;
+    state.trunk_hosts.resolve_soon();
     Ok((no_store(), Json(updated)))
 }
 
@@ -100,5 +108,6 @@ pub async fn delete(
         &TrunkId::new(id),
     )
     .await?;
+    state.trunk_hosts.resolve_soon();
     Ok((StatusCode::NO_CONTENT, no_store()))
 }

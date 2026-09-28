@@ -26,9 +26,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   and nothing else: a domain in the Request-URI is the sender's to write, and a real carrier sends the
   same bare-address Request-URI a scanner does. A trunk is recognised by the address its SIP is already
   sent to or by a source network an operator declared for it — the same two facts the peer exemption
-  siphon-sip is given is built from. **A carrier known only by a DNS name is therefore recognised only
-  once its source networks are declared**, as it already had to be to be exempt from the auth-failure
-  ban; until then a number it offers that we do not host gets silence rather than a `404`.
+  siphon-sip is given is built from — or, for a host that is a DNS name, by the addresses that name was
+  last resolved to (see Fixed, below).
 
   **A dropped call is still visible.** It is counted on
   `siphon_pbx_calls_ended_total{outcome="dropped"}`, its INVITE stays in the operator's capture the way
@@ -77,6 +76,27 @@ All notable changes to siphon-pbx are documented here. The format follows
   URIs they are named by carry no `;transport=` parameter at all.
 
 ### Fixed
+
+- **A carrier whose host is a DNS name is recognised as the configured peer it is**, so a number it
+  offers that no flow claims gets its `404` again instead of silence. Such a trunk names no address
+  anywhere in the database, and with nothing else to go by it read as a source with no relationship to
+  anybody. The addresses each name is at are now resolved by a task of its own — every five minutes, and
+  at once whenever a trunk is created, changed or deleted — and a call reads the answer from memory.
+  **Nothing is ever resolved while a call is being decided:** the calls that reach this decision are the
+  enumeration sweep itself, so a lookup per probe would be a denial of service we inflict on ourselves,
+  triggered by a stranger at will. A and AAAA records both count, and a name may be at several addresses.
+
+  **It fails open.** While a name's addresses are unknown — nothing resolved yet, a sweep that could not
+  resolve every host, or an answer too old to go by — no source is ruled a stranger at all, so every call
+  nothing can route is refused with its `404` as before. Refusing a scanner costs one response; silencing
+  a carrier costs inbound calling, because a carrier that gets silence retries and then marks us down.
+
+  What this deliberately does **not** change is the peer exemption rendered into siphon-sip's
+  configuration, which is still derived from declared networks and literal addresses only: that is written
+  into a file that outlives the lookup, so an address a carrier has since given up would stay exempt from
+  the abuse controls for whoever holds it next. A carrier known only by a name therefore still needs its
+  source networks declared to be exempt from the auth-failure ban. Whether that should change is its own
+  decision.
 
 - An address for phones and trunks that siphon-sip would refuse to start with is refused where the
   configuration is rendered, instead of becoming a stack that does not come up. From siphon-sip 1.11.0 a

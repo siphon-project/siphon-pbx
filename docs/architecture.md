@@ -136,9 +136,13 @@ On siphon-sip 1.9.0 that means:
   enumeration sweep places the call for. A dropped call is counted on
   `siphon_pbx_calls_ended_total{outcome="dropped"}` and its INVITE stays in the operator's capture; it
   writes no call record, because at a swept port's rate a row per probe is itself a denial of service. A
-  trunk is recognised by the address its SIP is already sent to or a source network an operator declared
-  — the same two facts siphon-sip's peer exemption is built from, so a carrier known only by a DNS name
-  is recognised only once its source networks are declared;
+  trunk is recognised by the address its SIP is already sent to, by a source network an operator declared,
+  or — for a host that is a DNS name — by the addresses that name was last resolved to. Those are resolved
+  on a schedule and on every trunk change, never while a call is being decided, since the calls that reach
+  this decision are the sweep itself; and the decision **fails open**, so while a name's addresses are
+  unknown nothing is dropped at all. Refusing a scanner costs one response, silencing a carrier costs
+  inbound calling. The exemption rendered into siphon-sip's own configuration stays name-blind, because
+  that one is written into a file that outlives its lookup;
 - a flow that hangs up before answering gets 480, not a 6xx, so a trunk can still try elsewhere;
 - an announcement or an IVR menu answers the call (200), plays its prompt on the media anchored at the
   engine, and an IVR menu branches on the key the caller presses;

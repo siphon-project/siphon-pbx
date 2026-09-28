@@ -92,6 +92,7 @@ impl App {
             master_key,
             registration_token: None,
             sip_notifier: None,
+            trunk_hosts: Arc::default(),
         };
         Self {
             router: router(state.clone()),

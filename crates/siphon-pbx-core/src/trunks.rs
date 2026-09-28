@@ -15,6 +15,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
 
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::{GenericClient, Row, Transaction};
 
@@ -24,7 +25,7 @@ use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, is_exclusion_violation};
 use crate::hostnames::Hostname;
 use crate::seal::{self, Context, MasterKey, SealError};
-use crate::{TenantId, TrunkId, clean_name, is_uuid, time};
+use crate::{TenantId, TrunkId, clean_name, is_uuid, time, trunk_hosts};
 
 /// The port a trunk is reached on unless given one (RFC 3261 section 19.1.2).
 pub const DEFAULT_PORT: u16 = 5060;
@@ -855,8 +856,14 @@ fn opened(row: &Row, key: &MasterKey) -> Result<RegisteringTrunk> {
 ///
 /// **A host that is a DNS name contributes nothing, deliberately.** There is no resolver here and
 /// adding one would be worse than the gap: it would freeze one lookup into a file that outlives it, so a
-/// carrier that moved would be exempt at its old address and banned at its new one, silently. Such a
-/// trunk is exempt only once its source networks are declared, which the trunk page already takes.
+/// carrier that moved would be exempt at its old address and banned at its new one, silently. Worse, an
+/// address reassigned to somebody else would carry the exemption over to them. Such a trunk is exempt
+/// only once its source networks are declared, which the trunk page already takes.
+///
+/// **[`peer_at`] does resolve a name, and the difference is the file.** That decision is made in this
+/// process at the moment a call arrives, from an answer that is refreshed and that expires, so nothing
+/// outlives its lookup. Whether a *rendered* exemption should be derived from a name at all is a separate
+/// question, with the staleness objection above still against it, and it is deliberately left open here.
 pub async fn peer_networks(database: &Database) -> Result<Vec<String>> {
     let connection = database.get().await?;
     let rows = connection
@@ -883,25 +890,56 @@ pub async fn peer_networks(database: &Database) -> Result<Vec<String>> {
     Ok(networks)
 }
 
+/// Who the system has a relationship with at a source address, as far as its trunks go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerAt {
+    /// A trunk some organisation configured there.
+    Trunk { tenant: TenantId, trunk: TrunkId },
+    /// No trunk is configured there, and enough is known to say so.
+    Stranger,
+    /// No trunk names the address outright and at least one trunk host named by DNS is not currently
+    /// resolved, so a carrier cannot be ruled out. **The caller must treat this as a peer**: what reads
+    /// this decides whether an unroutable call is answered or silently abandoned, and silencing a
+    /// carrier costs inbound calling where refusing a stranger costs one response. The reason is carried
+    /// so it can be logged where it will be read — out of the call's path, not once per probe.
+    Unsettled(trunk_hosts::Unsettled),
+}
+
 /// The trunk whose calls come from `address`, when some organisation configured one there.
 ///
-/// **The same two sources [`peer_networks`] is built from, asked the other way round**: a source
-/// network an operator declared for the trunk, or the trunk's `host` where that host is an address
-/// rather than a name — the address siphon-pbx already sends this trunk's SIP to. Networks cannot
+/// **Three sources, asked as one question.** A source network an operator declared for the trunk; the
+/// trunk's `host` where that host is an address rather than a name — the address siphon-pbx already
+/// sends this trunk's SIP to; and, for a host that is a name, the addresses that name was last resolved
+/// to, learned out of the call path and passed in as `hosts` ([`crate::trunk_hosts`]). Networks cannot
 /// overlap system-wide (`trunk_source_networks_exclusive`), so at most one trunk claims an address by
 /// network; the first row is taken in the order trunks are listed either way, since the answer is
 /// needed to tell a configured peer from a stranger rather than to route anything.
 ///
-/// **A host that is a DNS name contributes nothing, deliberately**, exactly as in [`peer_networks`]:
-/// there is no resolver here, and a call from such a carrier is therefore not recognised until its
-/// source networks are declared, which the trunk page already takes. The same gap already decides
-/// which peers siphon-sip is told to exempt from its auth-failure ban, so declaring them is an
-/// operator's existing job rather than a new one.
+/// **Why a name is resolved for this and not for [`peer_networks`].** That one renders siphon-sip's
+/// `trusted_cidrs`: bytes in a file that outlive the lookup, so a resolved address frozen into it would
+/// still exempt whoever the address was reassigned to. This decision is made in this process at the
+/// moment a call arrives, from an answer that is refreshed and that expires. A cached answer that is
+/// refreshed is honest; one baked into a rendered config is not. So the `trusted_cidrs` gap stands, and
+/// a carrier known only by a name is still exempt from siphon-sip's abuse controls only once its source
+/// networks are declared.
+///
+/// **Nothing is resolved here.** The calls that reach this question are the sweep itself, so a lookup per
+/// unroutable call would be a denial of service we inflict on ourselves. `hosts` is read from memory.
 ///
 /// A name in the `From` is deliberately not consulted. A carrier's inbound INVITE carries the
 /// *caller's* number there, not its own account, so [`crate::capture::attribution`]'s host-naming
 /// rule does not match one anyway — and a header the sender writes is not a relationship.
-pub async fn peer_at(database: &Database, address: IpAddr) -> Result<Option<(TenantId, TrunkId)>> {
+pub async fn peer_at(
+    database: &Database,
+    hosts: &trunk_hosts::TrunkHosts,
+    address: IpAddr,
+    now: Timestamp,
+) -> Result<PeerAt> {
+    // The resolved hosts first: in memory, so a carrier that is known costs no round trip at all.
+    let by_name = hosts.peer_at(address, now);
+    if let trunk_hosts::HostPeer::Trunk { tenant, trunk } = by_name {
+        return Ok(PeerAt::Trunk { tenant, trunk });
+    }
     let host = match address {
         IpAddr::V4(address) => address.to_string(),
         // Stored in brackets, the one form `Hostname` keeps an IPv6 address in.
@@ -922,12 +960,19 @@ pub async fn peer_at(database: &Database, address: IpAddr) -> Result<Option<(Ten
             &[&host, &address],
         )
         .await?;
-    Ok(row.map(|row| {
-        (
-            TenantId::new(row.get::<_, &str>(0)),
-            TrunkId::new(row.get::<_, &str>(1)),
-        )
-    }))
+    if let Some(row) = row {
+        return Ok(PeerAt::Trunk {
+            tenant: TenantId::new(row.get::<_, &str>(0)),
+            trunk: TrunkId::new(row.get::<_, &str>(1)),
+        });
+    }
+    Ok(match by_name {
+        // Ruled out by the database and by every name: nobody is there.
+        trunk_hosts::HostPeer::NoTrunk => PeerAt::Stranger,
+        trunk_hosts::HostPeer::Unsettled(why) => PeerAt::Unsettled(why),
+        // Answered above, and the compiler is right to make us say so.
+        trunk_hosts::HostPeer::Trunk { tenant, trunk } => PeerAt::Trunk { tenant, trunk },
+    })
 }
 
 /// A trunk's host as an address, or `None` when it is a DNS name and so names no address here. IPv6 is

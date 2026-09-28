@@ -160,7 +160,7 @@ pub async fn run(
         // peer is owed an answer, a stranger nothing. The resolver is asked directly because there is
         // no number for it to resolve; a lookup that fails leaves us unable to tell, so the call is
         // answered rather than silently abandoned.
-        let peer = match services.resolver.peer(source).await {
+        let peer = match services.resolver.peer(source, started_at).await {
             Ok(peer) => peer,
             Err(error) => {
                 tracing::error!(sip_call_id, %error, "cannot tell who placed a call that dials no number; answering it");
@@ -2008,6 +2008,7 @@ mod tests {
         fn peer<'a>(
             &'a self,
             _source: crate::incoming::CallSource<'a>,
+            _now: jiff::Timestamp,
         ) -> crate::resolve::PeerFuture<'a> {
             Box::pin(async move {
                 match &self.lookup {

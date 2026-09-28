@@ -12,6 +12,10 @@
 #                                      100 Trying, which precedes the handover and is not siphon-pbx's
 #                                      to suppress; the drop counter goes up by one, no response
 #                                      counter moves, and nothing is written to the call log
+#   the same number once a carrier   404, because the addresses that name was resolved to are read from
+#     is configured at a DNS name      memory when the call arrives — nothing is looked up on a call's
+#     with no source network           path. Deleting that trunk drops the identical INVITE again, so the
+#                                      404 turned on the trunk and not on the weather
 #   the same number once a trunk     404, its SIP captured for the operator and for no organisation. The
 #     is configured at its source      only thing that changed is that the source is now a configured
 #                                      peer, so the pair of these two steps is what proves the rule:
@@ -563,6 +567,46 @@ done
 # Counted, never written: a row per probe would be the denial of service the drop exists to avoid.
 [ "$(api_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq 'length')" = 0 ] ||
   fail "the dropped call was written to the call log"
+
+step "a carrier configured by a DNS name, with no source network declared: the same number gets its 404"
+# The trunk shape nothing in the database names an address for. `localhost` is the one name that resolves
+# the same inside every container without a network (RFC 6761), and it resolves to the address these calls
+# come from. Nothing is looked up on the call's path: the addresses are resolved by a task of its own, which
+# creating the trunk asks to run at once rather than at the end of its interval.
+resolutions="$(logged siphon-pbx 'resolved the addresses of the trunks named by DNS')"
+named_trunk="$(api_call POST /trunks '{
+  "name": "Carrier by name",
+  "direction": "inbound",
+  "host": "localhost",
+  "port": 5091,
+  "transport": "udp",
+  "authentication": "digest",
+  "username": "office-pbx",
+  "password": "carrier secret for the office",
+  "registers": false,
+  "source_networks": []
+}' | jq -r .id)"
+[ -n "$named_trunk" ] && [ "$named_trunk" != null ] || fail "the trunk named by DNS was not created"
+wait_for_logged siphon-pbx "resolved the addresses of the trunks named by DNS" $((resolutions + 1))
+call_id="e2e-404-named-trunk-$run@example.invalid"
+place_call +15550199 404 "$call_id"
+captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 404"))'
+# And the other half, which is what stops this step passing for the wrong reason: with that trunk deleted
+# the identical INVITE from the identical source is dropped again, so what the 404 above turned on really
+# was the trunk. Deleting one asks for a resolution at once too.
+api_call DELETE "/trunks/$named_trunk" >/dev/null
+wait_for_logged siphon-pbx "resolved the addresses of the trunks named by DNS" $((resolutions + 2))
+dropped_before="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+call_id="e2e-dropped-again-$run@example.invalid"
+place_dropped_call +15550199 "$call_id"
+for _ in $(seq 20); do
+  dropped_after="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+  [ "$dropped_after" != "$dropped_before" ] && break
+  sleep 0.5
+done
+[ "$dropped_after" = "$((dropped_before + 1))" ] ||
+  fail "the call was not dropped again once the trunk named by DNS was gone: the drop counter went from \
+$dropped_before to $dropped_after"
 
 step "a flow that hangs up: 480, kept with its path, its SIP captured"
 call_id="e2e-480-$run@example.invalid"

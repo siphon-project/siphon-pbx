@@ -130,6 +130,10 @@ pub struct AppState {
     /// How a mailbox that changed reaches the phones watching it: the route siphon-sip's script serves
     /// to send a NOTIFY. Configured together with the token above, so without one nothing is pushed.
     pub sip_notifier: Option<Arc<message_waiting::Notifier>>,
+    /// Which addresses the trunks whose host is a DNS name are at, resolved by a task of its own and
+    /// read when a call nothing can route has to be told from a carrier's. Held here only so a trunk
+    /// that changed is resolved again at once instead of at the end of the interval.
+    pub trunk_hosts: Arc<siphon_pbx_core::trunk_hosts::TrunkHosts>,
 }
 
 /// The whole application: API, UI and the middleware around them.

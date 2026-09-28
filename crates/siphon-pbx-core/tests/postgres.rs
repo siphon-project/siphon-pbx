@@ -44,6 +44,7 @@ use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
 use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::toggles::{self, ToggleSettings};
+use siphon_pbx_core::trunk_hosts;
 use siphon_pbx_core::trunks::{
     self, Authentication, Direction, Identification, Password, Transport, Trunk, TrunkSettings,
 };
@@ -9946,9 +9947,9 @@ async fn every_network_a_carrier_is_configured_at_is_collected_for_the_abuse_con
 #[tokio::test]
 async fn a_call_is_matched_to_the_trunk_configured_at_its_address() {
     // The other side of the exemption above, and what decides whether a call nothing can route is owed
-    // a final response: the same two sources, asked about one address. A carrier known only by name is
-    // deliberately not matched — there is no resolver here — which is the documented gap an operator
-    // closes by declaring its source networks.
+    // a final response: the three sources, asked about one address. A declared source network, a host
+    // that is an address, and — read from memory, resolved by a task of its own — the addresses a host
+    // that is a name was last at.
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     let administrator = the_administrator(&test, &tenant).await;
@@ -9995,7 +9996,7 @@ async fn a_call_is_matched_to_the_trunk_configured_at_its_address() {
     )
     .await
     .expect("the digest trunk at an IPv6 address");
-    trunks::create(
+    let by_name = trunks::create(
         database,
         by,
         &tenant,
@@ -10009,6 +10010,33 @@ async fn a_call_is_matched_to_the_trunk_configured_at_its_address() {
     .await
     .expect("the digest trunk at a name");
 
+    // What the sweep is standing in for: both names resolved, nothing left over. Stated rather than
+    // resolved, so the decision is tested without a resolver in the way — the lookup itself has its own
+    // test below.
+    let hosts = trunk_hosts::TrunkHosts::default();
+    let resolved_at = jiff::Timestamp::now();
+    hosts.install(trunk_hosts::Resolved::new(
+        resolved_at,
+        [
+            (
+                "192.0.2.60".parse().expect("address"),
+                tenant.clone(),
+                by_network.id.clone(),
+            ),
+            (
+                "192.0.2.77".parse().expect("address"),
+                tenant.clone(),
+                by_name.id.clone(),
+            ),
+            (
+                "2001:db8:cccc::7".parse().expect("address"),
+                tenant.clone(),
+                by_name.id.clone(),
+            ),
+        ],
+        0,
+    ));
+
     for (address, expected) in [
         // Inside a declared network, at both its edges, and the whole point of storing a network.
         ("198.51.100.7", Some(&by_network)),
@@ -10019,28 +10047,185 @@ async fn a_call_is_matched_to_the_trunk_configured_at_its_address() {
         ("203.0.113.9", Some(&by_address)),
         // IPv6 is stored in brackets, so a bare address has to be matched to the bracketed form.
         ("2001:db8:bbbb::9", Some(&by_ipv6_address)),
+        // A carrier known only by a DNS name, at an address that name was resolved to. The gap this
+        // closes: that trunk declares no source network at all, so nothing else here names it.
+        ("192.0.2.77", Some(&by_name)),
+        // Both record types count, and a name may be at several addresses.
+        ("2001:db8:cccc::7", Some(&by_name)),
+        ("192.0.2.60", Some(&by_network)),
         // One step outside the network, which is what proves it is read as a network and not as the
         // prefix of a string.
         ("198.51.100.16", None),
         ("198.51.100.200", None),
         ("2001:db8:aaab::1", None),
-        // A carrier known only by a DNS name names no address here, deliberately.
-        ("192.0.2.77", None),
+        // An address no network holds and no name was resolved to: a stranger, and the positive control
+        // for the fail-open case below. Without it, that case would pass with the whole lookup removed.
+        ("192.0.2.78", None),
     ] {
         let address: std::net::IpAddr = address.parse().expect("a test address");
-        let found = trunks::peer_at(database, address).await.expect("peer");
+        let found = trunks::peer_at(database, &hosts, address, resolved_at)
+            .await
+            .expect("peer");
         match expected {
             Some(trunk) => assert_eq!(
-                found.as_ref().map(|(tenant, id)| (tenant, id)),
-                Some((&tenant, &trunk.id)),
+                found,
+                trunks::PeerAt::Trunk {
+                    tenant: tenant.clone(),
+                    trunk: trunk.id.clone()
+                },
                 "{address} did not match the trunk configured for it"
             ),
             None => assert_eq!(
-                found, None,
+                found,
+                trunks::PeerAt::Stranger,
                 "{address} matched a trunk configured for nothing"
             ),
         }
     }
+
+    // And with a name left unresolved, nobody at all is ruled out: a carrier whose name we cannot
+    // resolve must be refused its number rather than silenced, so the answer says so instead of saying
+    // "stranger". The addresses that did resolve are still matched.
+    hosts.install(trunk_hosts::Resolved::new(resolved_at, [], 1));
+    assert_eq!(
+        trunks::peer_at(
+            database,
+            &hosts,
+            "192.0.2.78".parse().expect("address"),
+            resolved_at
+        )
+        .await
+        .expect("peer"),
+        trunks::PeerAt::Unsettled(trunk_hosts::Unsettled::HostsUnresolved(1))
+    );
+    // A trunk the database itself names is unaffected by any of it.
+    assert_eq!(
+        trunks::peer_at(
+            database,
+            &hosts,
+            "203.0.113.9".parse().expect("address"),
+            resolved_at
+        )
+        .await
+        .expect("peer"),
+        trunks::PeerAt::Trunk {
+            tenant: tenant.clone(),
+            trunk: by_address.id.clone()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_trunk_host_that_is_a_name_is_resolved_to_its_addresses_and_one_that_is_not_is_reported()
+{
+    // The lookup itself, against the real resolver. `localhost` is the one name that resolves the same
+    // everywhere without a network (RFC 6761 reserves it to the loopback addresses), and `.invalid` is
+    // the one name guaranteed never to resolve (RFC 2606) — so this covers both halves offline.
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([9; 32]);
+
+    let loopback = trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            host: "localhost".to_owned(),
+            source_networks: Vec::new(),
+            ..digest_trunk("Carrier by name", Some("carrier secret"))
+        },
+    )
+    .await
+    .expect("the trunk at a name that resolves");
+    // A host that is already an address is never looked up, so it cannot be what makes this pass.
+    trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            host: "203.0.113.9".to_owned(),
+            source_networks: Vec::new(),
+            ..digest_trunk("Carrier by address", Some("another carrier secret"))
+        },
+    )
+    .await
+    .expect("the trunk at an address");
+
+    let hosts = trunk_hosts::TrunkHosts::default();
+    let now = jiff::Timestamp::now();
+    hosts.install(
+        trunk_hosts::resolve(database, now)
+            .await
+            .expect("the first sweep"),
+    );
+    // The name resolved, so a call from what it resolved to is that carrier's.
+    assert_eq!(
+        trunks::peer_at(database, &hosts, "127.0.0.1".parse().expect("address"), now)
+            .await
+            .expect("peer"),
+        trunks::PeerAt::Trunk {
+            tenant: tenant.clone(),
+            trunk: loopback.id.clone()
+        }
+    );
+    // Every host resolved, so an address none of them is at is settled as nobody's. This is what makes
+    // the assertion above mean something: the sweep learned one address and not every address.
+    assert_eq!(
+        trunks::peer_at(
+            database,
+            &hosts,
+            "192.0.2.78".parse().expect("address"),
+            now
+        )
+        .await
+        .expect("peer"),
+        trunks::PeerAt::Stranger
+    );
+
+    // A name that cannot be resolved leaves nobody ruled out, however many others did resolve.
+    trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            host: "a-carrier-nobody-configured.invalid".to_owned(),
+            source_networks: Vec::new(),
+            ..digest_trunk("Carrier at a name that does not resolve", Some("a secret"))
+        },
+    )
+    .await
+    .expect("the trunk at a name that does not resolve");
+    hosts.install(
+        trunk_hosts::resolve(database, now)
+            .await
+            .expect("the second sweep"),
+    );
+    assert_eq!(
+        trunks::peer_at(
+            database,
+            &hosts,
+            "192.0.2.78".parse().expect("address"),
+            now
+        )
+        .await
+        .expect("peer"),
+        trunks::PeerAt::Unsettled(trunk_hosts::Unsettled::HostsUnresolved(1))
+    );
+    // And what did resolve is still known, so one broken name does not lose the rest.
+    assert_eq!(
+        trunks::peer_at(database, &hosts, "127.0.0.1".parse().expect("address"), now)
+            .await
+            .expect("peer"),
+        trunks::PeerAt::Trunk {
+            tenant,
+            trunk: loopback.id
+        }
+    );
 }
 
 #[tokio::test]

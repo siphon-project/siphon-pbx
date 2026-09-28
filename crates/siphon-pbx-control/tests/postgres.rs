@@ -8,11 +8,14 @@
 // Test helpers unwrap: a failure here is the test failing, which is what should happen.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::sync::Arc;
+
 use siphon_pbx_control::control::CallerOrigin;
 use siphon_pbx_control::incoming::CallSource;
 use siphon_pbx_control::prompts::{DatabasePrompts, PromptSource};
 use siphon_pbx_control::resolve::{DatabaseResolver, FlowResolver, Peer, Resolution};
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::db::Database;
 use siphon_pbx_core::directory;
 use siphon_pbx_core::extensions::{self, NewExtension};
 use siphon_pbx_core::flows::PublishOutcome;
@@ -23,6 +26,7 @@ use siphon_pbx_core::prompts;
 use siphon_pbx_core::registrations::{self, Binding};
 use siphon_pbx_core::seal::MasterKey;
 use siphon_pbx_core::testing::TestDatabase;
+use siphon_pbx_core::trunk_hosts::{self, TrunkHosts};
 use siphon_pbx_core::trunks::{
     self, Authentication, Direction, Identification, Password, Transport, TrunkSettings,
 };
@@ -35,6 +39,24 @@ const PASSWORD: &str = "correct horse battery staple";
 
 fn now() -> jiff::Timestamp {
     "2026-09-17T09:00:00Z".parse().expect("timestamp")
+}
+
+/// A resolver whose trunk hosts have been resolved and came to nothing: what a sweep produces on a
+/// system whose trunks all name an address, or that has none at all, which is every test here but the
+/// one that configures a carrier by name.
+///
+/// It has to be said rather than left out. Until a sweep has finished no source can be ruled a stranger,
+/// so a resolver with nothing installed owes every call a response — see
+/// `a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_are_known`.
+fn resolver_for(database: &Database) -> DatabaseResolver {
+    let hosts = Arc::new(TrunkHosts::default());
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 0));
+    DatabaseResolver::new(database.clone(), hosts)
+}
+
+/// A resolver reading `hosts`, so a test can say what the sweep learned without a resolver in the way.
+fn resolver_with(database: &Database, hosts: &Arc<TrunkHosts>) -> DatabaseResolver {
+    DatabaseResolver::new(database.clone(), Arc::clone(hosts))
 }
 
 /// Where a call came from, the two shapes a handover gives it in: the binding the registrar would have
@@ -158,7 +180,7 @@ async fn set_up() -> (TestDatabase, TenantId, SessionOperator) {
 #[tokio::test]
 async fn a_directly_dialled_extension_resolves_to_a_synthesised_ring_flow() {
     let (test, tenant, _operator) = set_up().await;
-    let resolver = DatabaseResolver::new(test.database.clone());
+    let resolver = resolver_for(&test.database);
 
     // 202 is an extension of the organisation the call was placed to, and no stored flow claims it, so
     // the resolver synthesises a ring flow with no stored flow id and version 0.
@@ -192,7 +214,7 @@ async fn a_directly_dialled_extension_resolves_to_a_synthesised_ring_flow() {
 #[tokio::test]
 async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
     let (test, _tenant, _operator) = set_up().await;
-    let resolver = DatabaseResolver::new(test.database.clone());
+    let resolver = resolver_for(&test.database);
 
     // 999 is no extension and no stored flow claims it. The handover says nothing about where the call
     // came from, so nothing can be told about it and it is answered rather than dropped.
@@ -243,7 +265,7 @@ async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
 async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it() {
     let (test, tenant, operator) = set_up().await;
     let database = &test.database;
-    let resolver = DatabaseResolver::new(database.clone());
+    let resolver = resolver_for(database);
     extensions::create(
         database,
         Actor::Operator(&operator),
@@ -406,12 +428,16 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
     // differs is who placed it.
     let (test, tenant, operator) = set_up().await;
     let database = &test.database;
-    let resolver = DatabaseResolver::new(database.clone());
+    // Every trunk host that is a name has been resolved, which is what lets any source be ruled a
+    // stranger at all. The named carrier below is at 192.0.2.60.
+    let hosts = Arc::new(TrunkHosts::default());
+    let resolver = resolver_with(database, &hosts);
     let key = MasterKey::new([7; 32]);
 
     // A carrier configured by a declared source network, and another configured by an address for its
-    // host: the two ways a trunk is recognised, and the only two.
-    trunks::create(
+    // host: two of the three ways a trunk is recognised. The third — a host that is a name, resolved out
+    // of the call path — has its own test below.
+    let by_network = trunks::create(
         database,
         Actor::Operator(&operator),
         &tenant,
@@ -434,6 +460,15 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
     )
     .await
     .expect("trunk by network");
+    hosts.install(trunk_hosts::Resolved::new(
+        now(),
+        [(
+            "192.0.2.60".parse().expect("address"),
+            tenant.clone(),
+            by_network.id.clone(),
+        )],
+        0,
+    ));
     trunks::create(
         database,
         Actor::Operator(&operator),
@@ -490,10 +525,12 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
     let swept = "+15550199";
 
     // A configured trunk delivering a number we do not host is owed its 404: silence makes a carrier
-    // retry and then mark us down. Both the trunk declared by network and the one named by address.
+    // retry and then mark us down. The trunk declared by network, the one named by address, and the
+    // address the named one was resolved to.
     for carrier in [
         "sip:198.51.100.7:5060;transport=udp",
         "sip:192.0.2.50:5060;transport=udp",
+        "sip:192.0.2.60:5060;transport=udp",
     ] {
         unknown_to_a_peer(
             &resolver
@@ -543,6 +580,10 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
             Peer::Known,
         ),
         (
+            arriving_from("sip:192.0.2.60:5060;transport=udp"),
+            Peer::Known,
+        ),
+        (
             arriving_from("sip:203.0.113.9:5060;transport=udp"),
             Peer::Stranger,
         ),
@@ -550,7 +591,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         (CallSource::default(), Peer::Known),
     ] {
         assert_eq!(
-            resolver.peer(source).await.expect("peer"),
+            resolver.peer(source, now()).await.expect("peer"),
             expected,
             "{source:?}"
         );
@@ -571,13 +612,173 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
 }
 
 #[tokio::test]
+async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_are_known() {
+    // The trunk shape nothing else in the system names: a host that is a DNS name, with no source
+    // network declared. Until that name's addresses are known, no source can be ruled a stranger, so
+    // every call nothing can route is refused rather than dropped — and once they are known, the
+    // carrier is recognised and a genuine stranger is dropped again. The pair is the point: on its own,
+    // "it is not dropped" would read the same with the whole lookup taken out.
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let hosts = Arc::new(TrunkHosts::default());
+    let resolver = resolver_with(database, &hosts);
+    let key = MasterKey::new([7; 32]);
+
+    let carrier = trunks::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            name: "Carrier by name".to_owned(),
+            direction: Direction::Both,
+            host: "carrier.example.test".to_owned(),
+            port: None,
+            transport: Transport::Udp,
+            authentication: Authentication::Digest,
+            carrier_identifies_us_by: Identification::PresentedNumber,
+            username: Some("office-pbx".to_owned()),
+            password: Some(Password::new("carrier secret for the office")),
+            realm: None,
+            registers: true,
+            registration_interval_secs: None,
+            // The gap this closes: nothing here names an address at all.
+            source_networks: Vec::new(),
+        },
+    )
+    .await
+    .expect("trunk by name");
+
+    let swept = "+15550199";
+    // Where that carrier's calls will turn out to come from, and a source nothing will ever recognise.
+    let from_the_carrier = "sip:192.0.2.60:5060;transport=udp";
+    let from_a_stranger = "sip:203.0.113.9:5060;transport=udp";
+
+    // Nothing has been resolved yet — the window right after a restart. Both are owed a response,
+    // including the one that is about to be settled as a stranger.
+    for source in [from_the_carrier, from_a_stranger] {
+        unknown_to_a_peer(
+            &resolver
+                .resolve(swept, Some("office.test"), arriving_from(source), now())
+                .await
+                .expect("resolve"),
+        );
+        assert_eq!(
+            resolver
+                .peer(arriving_from(source), now())
+                .await
+                .expect("peer"),
+            Peer::Known,
+            "a call from {source} was not owed a response while the trunk hosts were unresolved"
+        );
+    }
+
+    // The sweep resolves the name. Now the carrier is recognised — and the stranger is dropped, which is
+    // the positive control for every fail-open assertion here.
+    hosts.install(trunk_hosts::Resolved::new(
+        now(),
+        [(
+            "192.0.2.60".parse().expect("address"),
+            tenant.clone(),
+            carrier.id.clone(),
+        )],
+        0,
+    ));
+    unknown_to_a_peer(
+        &resolver
+            .resolve(
+                swept,
+                Some("office.test"),
+                arriving_from(from_the_carrier),
+                now(),
+            )
+            .await
+            .expect("resolve"),
+    );
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(
+                swept,
+                Some("office.test"),
+                arriving_from(from_a_stranger),
+                now(),
+            )
+            .await
+            .expect("resolve"),
+    );
+    assert_eq!(
+        resolver
+            .peer(arriving_from(from_the_carrier), now())
+            .await
+            .expect("peer"),
+        Peer::Known
+    );
+    assert_eq!(
+        resolver
+            .peer(arriving_from(from_a_stranger), now())
+            .await
+            .expect("peer"),
+        Peer::Stranger
+    );
+
+    // A sweep that could not resolve every host puts it back: one name we cannot resolve could be at
+    // any address, so nobody is ruled out.
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 1));
+    unknown_to_a_peer(
+        &resolver
+            .resolve(
+                swept,
+                Some("office.test"),
+                arriving_from(from_a_stranger),
+                now(),
+            )
+            .await
+            .expect("resolve"),
+    );
+
+    // So does an answer that has gone stale: what expires is the claim that every name is known, which
+    // is the claim a drop rests on.
+    hosts.install(trunk_hosts::Resolved::new(
+        now() - trunk_hosts::STALE_AFTER - jiff::SignedDuration::from_secs(1),
+        [(
+            "192.0.2.60".parse().expect("address"),
+            tenant.clone(),
+            carrier.id.clone(),
+        )],
+        0,
+    ));
+    unknown_to_a_peer(
+        &resolver
+            .resolve(
+                swept,
+                Some("office.test"),
+                arriving_from(from_a_stranger),
+                now(),
+            )
+            .await
+            .expect("resolve"),
+    );
+    // And the carrier stays recognised however old the answer is: reading it that way can only make a
+    // call more likely to be answered.
+    assert_eq!(
+        resolver
+            .peer(arriving_from(from_the_carrier), now())
+            .await
+            .expect("peer"),
+        Peer::Known
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     // The last link of the outbound identity: what an administrator stored on the trunk is what the
     // route a call out is built from carries. The builder's two modes are covered by the actor's own
     // tests; this proves the setting reaches it from storage rather than being defaulted on the way.
     let (test, tenant, operator) = set_up().await;
     let database = &test.database;
-    let resolver = DatabaseResolver::new(database.clone());
+    let resolver = resolver_for(database);
     let key = MasterKey::new([7; 32]);
     let settings = |carrier_identifies_us_by| TrunkSettings {
         name: "Registrar".to_owned(),

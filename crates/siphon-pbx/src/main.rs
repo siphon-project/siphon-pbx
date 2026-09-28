@@ -42,7 +42,8 @@ use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
 use siphon_pbx_core::siphon_sip::RegistrantEntry;
 use siphon_pbx_core::{
-    hostnames, instances, message_waiting, operators, password, sip_credentials, trunks,
+    hostnames, instances, message_waiting, operators, password, sip_credentials, trunk_hosts,
+    trunks,
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -384,6 +385,15 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         .await
         .map_err(|error| format!("cannot register this instance: {error}"))?;
     let heartbeat = tokio::spawn(beat(database.clone(), registration.clone()));
+    // Which addresses the trunks whose host is a DNS name are at. A call that nothing can route reads
+    // this to tell a carrier from a stranger, so it is resolved here, on a schedule and whenever an
+    // operator changes a trunk, and never on a call's path. Until the first sweep finishes nothing is
+    // ruled a stranger, so such a call is refused rather than dropped.
+    let trunk_hosts = Arc::new(trunk_hosts::TrunkHosts::default());
+    let resolving_trunk_hosts = tokio::spawn(trunk_hosts::keep_resolved(
+        database.clone(),
+        Arc::clone(&trunk_hosts),
+    ));
     // A safety net so the registration table drains even if an expiry event is ever missed (a
     // deregister or an expiry deletes the bindings on its own). Only when ingest is enabled.
     let pruning = registration_token
@@ -453,7 +463,10 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
                         .unwrap_or_else(|| "/recordings".into()),
                     sip_notifier.clone(),
                 )),
-                resolver: Arc::new(DatabaseResolver::new(database.clone())),
+                resolver: Arc::new(DatabaseResolver::new(
+                    database.clone(),
+                    Arc::clone(&trunk_hosts),
+                )),
                 history: Arc::new(DatabaseHistory::new(database.clone())),
                 prompts: Arc::new(DatabasePrompts::new(database.clone(), prompt_directory)),
                 clock: Arc::new(SystemClock),
@@ -491,6 +504,7 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         master_key,
         registration_token,
         sip_notifier,
+        trunk_hosts,
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),
@@ -532,6 +546,7 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         metrics.abort();
     }
     heartbeat.abort();
+    resolving_trunk_hosts.abort();
     if let Some(pruning) = pruning {
         pruning.abort();
     }
