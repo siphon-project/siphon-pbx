@@ -50,8 +50,8 @@ pub const ANCHOR_PROFILE: &str = "ivr_anchor";
 /// for everybody.
 ///
 /// The one field is on the **`answer`** half here, not the `offer` half a dial uses — an anchored answer
-/// has one party and siphon-sip reads that half for it. [`MediaProfile`] has the mapping and why it
-/// differs.
+/// has one party and siphon-sip reads that half for it. The private items in this module carry the whole
+/// mapping and why it differs: see the `MediaProfile` type and the `PHONE_RECEIVED_FROM` constant.
 pub const PHONE_ANCHOR_PROFILE: &str = "phone_anchor";
 
 /// The profile a call out is dialled with when the caller is **not** one of the organisation's own
