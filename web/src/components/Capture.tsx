@@ -85,7 +85,16 @@ export function SipTrace({
 
 export function CallQuality({ quality }: { quality: Quality | null }) {
   if (!quality) {
-    return <span className="hint">No RTCP was captured for this call, so there is nothing to say about how it sounded.</span>;
+    // Deliberately not "no RTCP was captured": the phones and carriers do send it, and the media engine
+    // does export it, but it is filed under the media session's own identifier rather than under the
+    // Call-ID of either leg that shares it — so a relayed call's reports are never found here, however
+    // many of them arrived.
+    return (
+      <span className="hint">
+        No RTCP report is filed under this Call-ID, so there is nothing to say about how it sounded. A relayed call's reports
+        arrive under the media session's own identifier, which is not the Call-ID of either leg.
+      </span>
+    );
   }
   return (
     <div className="quality">

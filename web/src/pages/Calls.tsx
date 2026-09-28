@@ -4,7 +4,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, api } from "../api/client";
 import type { CallRecord, ExchangeView } from "../api/types";
-import { type Leg, callLegs, callLength, callPath, outcomeSentence, outcomeView, stepLabel } from "../callLog";
+import { type Leg, callLegs, callLength, callPath, legOutcome, outcomeSentence, outcomeView, stepLabel } from "../callLog";
 import { CallQuality, Ladder, PcapLink } from "../components/Capture";
 import { Icon } from "../components/Icon";
 import { Empty, Topbar, WindowPicker } from "../components/Page";
@@ -268,9 +268,16 @@ function LegDetail({ leg }: { leg: Leg }) {
       <div className="panel-head" style={{ marginBottom: 0 }}>
         <span style={{ fontWeight: 600 }}>
           Leg {leg.number}, {leg.direction}
+          {leg.who ? ` to ${leg.who}` : ""}
         </span>
         {capture.state === "captured" ? <PcapLink href={api.captures.pcapUrl(leg.sip_call_id)} /> : null}
       </div>
+      {leg.outcome ? (
+        <span className="muted" style={{ fontSize: 12.5 }}>
+          {legOutcome(leg.outcome)}
+          {leg.code ? <span className="mono"> {leg.code}</span> : null}
+        </span>
+      ) : null}
       <span className="mono faint" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
         {leg.sip_call_id}
       </span>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { CallRecord, RecordedTraceEntry } from "./api/types";
-import { callLegs, callLength, callPath, outcomeSentence, outcomeView, stepLabel } from "./callLog";
+import type { CallLeg, CallRecord, LegOutcome, RecordedTraceEntry } from "./api/types";
+import { callLegs, callLength, callPath, legOutcome, outcomeSentence, outcomeView, stepLabel } from "./callLog";
 import type { Directory } from "./directory";
 import type { Flow } from "./flow/model";
 
@@ -75,6 +75,7 @@ function record(overrides: Partial<CallRecord> = {}): CallRecord {
     final_code: null,
     outcome: { outcome: "answered", by: "201" },
     trace: answered,
+    legs: [],
     ...overrides,
   };
 }
@@ -234,8 +235,84 @@ describe("the call log", () => {
     ).toEqual({ title: "gone", kind: "teleport", family: "end", icon: "flows", leftBy: null });
   });
 
-  it("has one leg per call, the caller's, named by its SIP Call-ID", () => {
-    expect(callLegs(record())).toEqual([{ number: 1, direction: "inbound", sip_call_id: "3c26700a1e91@192.0.2.10" }]);
+  it("names the leg the call arrived on by its SIP Call-ID", () => {
+    expect(callLegs(record())).toEqual([
+      { number: 1, direction: "inbound", sip_call_id: "3c26700a1e91@192.0.2.10", who: null, outcome: null, code: null },
+    ]);
+  });
+
+  it("names every leg the call placed after the one it arrived on, in ring order", () => {
+    const leg = (number: string, outcome: LegOutcome, code: number): CallLeg => ({
+      leg_id: `leg-${number}`,
+      sip_call_id: `b2b-${number}@192.0.2.10`,
+      target: `sip:${number}@192.0.2.20:5060`,
+      aor: `sip:${number}@office.test`,
+      extension_number: number,
+      outcome,
+      code,
+      reason: null,
+      started_at: "2026-09-16T15:27:01Z",
+      ended_at: "2026-09-16T15:27:09Z",
+    });
+    expect(callLegs(record({ legs: [leg("201", "cancelled", 487), leg("202", "answered", 200)] }))).toEqual([
+      { number: 1, direction: "inbound", sip_call_id: "3c26700a1e91@192.0.2.10", who: null, outcome: null, code: null },
+      {
+        number: 2,
+        direction: "outbound",
+        sip_call_id: "b2b-201@192.0.2.10",
+        who: "extension 201",
+        outcome: "cancelled",
+        code: 487,
+      },
+      {
+        number: 3,
+        direction: "outbound",
+        sip_call_id: "b2b-202@192.0.2.10",
+        who: "extension 202",
+        outcome: "answered",
+        code: 200,
+      },
+    ]);
+  });
+
+  it("names a leg to a carrier by the number it rang, since no extension of ours owns it", () => {
+    const legs = callLegs(
+      record({
+        legs: [
+          {
+            leg_id: "leg-1",
+            sip_call_id: "b2b-1@192.0.2.10",
+            target: "sip:+15550177@carrier.test",
+            aor: null,
+            extension_number: null,
+            outcome: "rejected",
+            code: 404,
+            reason: "Not Found",
+            started_at: "2026-09-16T15:27:01Z",
+            ended_at: "2026-09-16T15:27:02Z",
+          },
+        ],
+      }),
+    );
+    expect(legs).toHaveLength(2);
+    expect(legs[1]?.who).toBe("+15550177");
+    expect(legs[1]?.outcome).toBe("rejected");
+  });
+
+  it("says what became of each leg in words an operator reads, and never confuses a cancel with a refusal", () => {
+    expect(legOutcome("cancelled")).toBe("cancelled");
+    expect(legOutcome("rejected")).toBe("refused by the far end");
+    expect(legOutcome("timeout")).toBe("rang out");
+    expect(legOutcome("answered")).toBe("answered");
+    expect(legOutcome("unsent")).toBe("never reached the network");
+    expect(legOutcome("ringing")).toBe("still ringing when the call ended");
+    // A value a later release records still reads as something rather than as nothing.
+    expect(legOutcome("other")).toBe("ended");
+  });
+
+  it("shows only the leg it arrived on for a call that placed none", () => {
+    // Every call that rang nobody, and every call recorded before legs were kept.
+    expect(callLegs(record({ legs: [] }))).toHaveLength(1);
   });
 
   it("measures a call from start to end", () => {

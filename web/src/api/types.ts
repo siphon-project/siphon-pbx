@@ -762,6 +762,36 @@ export interface CallRecord {
   final_code: number | null;
   outcome: Outcome;
   trace: RecordedTraceEntry[];
+  /**
+   * Every leg the call placed, in the order they were placed. The call's own `sip_call_id` names the leg
+   * it arrived on and is not repeated here. Empty for a call that rang nobody, and for one recorded
+   * before legs were kept.
+   */
+  legs: CallLeg[];
+}
+
+/** What became of one leg a call placed. `ringing` is a leg the control plane never reported an end for. */
+export type LegOutcome = "ringing" | "answered" | "rejected" | "timeout" | "cancelled" | "unsent" | "other";
+
+/**
+ * One leg a call placed: a phone or a carrier it rang, as its own SIP dialog under a Call-ID siphon-sip
+ * generated. That Call-ID is what the leg's own captured traffic is filed under.
+ */
+export interface CallLeg {
+  leg_id: string;
+  sip_call_id: string;
+  /** The URI the branch rang; for an extension, the contact its address-of-record resolved to. */
+  target: string;
+  /** The registered address-of-record the branch was dialled for; null for a URI dialled as written. */
+  aor: string | null;
+  /** The extension that address-of-record belongs to, when the ring was for one of ours. */
+  extension_number: string | null;
+  outcome: LegOutcome;
+  /** The leg's own final response, where it had one. */
+  code: number | null;
+  reason: string | null;
+  started_at: string;
+  ended_at: string | null;
 }
 
 export interface TimedCommand {

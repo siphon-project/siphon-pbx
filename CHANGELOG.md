@@ -110,6 +110,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   says so plainly, and more than one is reported as ambiguous rather than resolved by picking the first by
   name, which would send a call's audio somewhere nobody chose.
 
+- **A call's detail shows every leg, not just the one it arrived on.** Each leg a call placed now sits
+  beside the caller's own with who was rung, what became of it, its own on-the-wire view and its own pcap —
+  so a ring group that went to voicemail finally says which phone declined, which rang out and which was
+  cancelled because another answered. The legs themselves are what the entry below records; this is where an
+  operator reads them.
+
 - **A call keeps every leg it placed, not just the one it arrived on.** siphon-sip is a back-to-back user
   agent, so each phone or carrier a call rings is its own SIP dialog under a Call-ID siphon-sip generated,
   and nothing on the wire ties it to the call that placed it. Those legs were already in the capture and
@@ -164,6 +170,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   we have decided to ignore.
 
 ### Changed
+
+- **A leg with no quality figures no longer says no RTCP was captured**, because that is not what happened.
+  The phones and carriers do send receiver reports and the media engine does export them, but it files them
+  under the media session's own identifier rather than under the Call-ID of either leg sharing it — so for a
+  relayed call no report is ever found under a leg, however many arrived. The console says that instead of
+  implying the line was silent. Reading them needs a change in the engine or the signalling, which is
+  written up upstream; nothing here can join what nothing names.
 
 - The telephony stack runs siphon-sip 1.11.0, and **an inbound call the caller abandons stops ringing**.
   A `CANCEL` for a call driven over the control plane used to be answered "no such transaction" and

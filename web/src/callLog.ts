@@ -1,7 +1,7 @@
 // How the call log reads a call record: how the call ended, the blocks it passed through, and its
 // legs. Kept apart from the page so the reading is tested on its own.
 
-import type { CallRecord, Outcome, RecordedTraceEntry } from "./api/types";
+import type { CallLeg, CallRecord, LegOutcome, Outcome, RecordedTraceEntry } from "./api/types";
 import type { IconName } from "./components/Icon";
 import type { Directory } from "./directory";
 import { nodeSummary } from "./editor/summary";
@@ -168,20 +168,72 @@ export function stepLabel(step: PathStep, flow: Flow | null, directory: Director
   };
 }
 
-/** One SIP leg of a call. */
+/** One SIP leg of a call: the one it arrived on, or one it placed. */
 export interface Leg {
   /** Counted from 1, in the order the legs began. */
   number: number;
-  direction: "inbound";
+  direction: "inbound" | "outbound";
   sip_call_id: string;
+  /** Who this leg reached, in as few words as the record allows. Null for the leg the call arrived on. */
+  who: string | null;
+  /** What became of it, and the response it ended on. Both null for the leg the call arrived on. */
+  outcome: LegOutcome | null;
+  code: number | null;
 }
 
 /**
- * The legs of a call. A record names the caller's leg by its Call-ID and no other: siphon-sip 1.8.7
- * cannot place an outbound leg, so no call has a second one yet.
+ * The legs of a call, the one it arrived on first.
+ *
+ * The caller's leg is the call's own Call-ID; each leg the call placed is its own SIP dialog under a
+ * Call-ID siphon-sip generated, which is the only way back to that leg's captured traffic.
  */
 export function callLegs(call: CallRecord): Leg[] {
-  return [{ number: 1, direction: "inbound", sip_call_id: call.sip_call_id }];
+  const legs: Leg[] = [
+    { number: 1, direction: "inbound", sip_call_id: call.sip_call_id, who: null, outcome: null, code: null },
+  ];
+  for (const leg of call.legs) {
+    legs.push({
+      number: legs.length + 1,
+      direction: "outbound",
+      sip_call_id: leg.sip_call_id,
+      who: legWho(leg),
+      outcome: leg.outcome,
+      code: leg.code,
+    });
+  }
+  return legs;
+}
+
+/**
+ * Who a leg reached. An extension of ours is named by its number; anything else by the user part of what
+ * was rung, which for a carrier is the number dialled.
+ */
+function legWho(leg: CallLeg): string {
+  if (leg.extension_number) {
+    return `extension ${leg.extension_number}`;
+  }
+  const user = (leg.aor ?? leg.target).replace(/^sips?:/, "").split("@")[0];
+  return user || leg.target;
+}
+
+/** What a leg's outcome says happened to it, in the words an operator reads. */
+export function legOutcome(outcome: LegOutcome): string {
+  switch (outcome) {
+    case "ringing":
+      return "still ringing when the call ended";
+    case "answered":
+      return "answered";
+    case "rejected":
+      return "refused by the far end";
+    case "timeout":
+      return "rang out";
+    case "cancelled":
+      return "cancelled";
+    case "unsent":
+      return "never reached the network";
+    default:
+      return "ended";
+  }
 }
 
 /** How long a call lasted, in milliseconds. */
