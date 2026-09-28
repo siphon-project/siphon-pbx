@@ -17,6 +17,10 @@ pub enum Family {
     Prompt,
     People,
     Message,
+    /// A block that hands part of the call to a model. Its own family because what these have in common
+    /// is not what they do to the call but what they send off the machine, which is the thing an operator
+    /// most needs to see at a glance on the canvas.
+    VoiceAi,
     End,
 }
 
@@ -189,6 +193,14 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
             "Place the call out through a trunk.",
             PortRule::Fixed {
                 ports: &[port::NO_ANSWER, port::BUSY, port::REJECTED, port::NO_ROUTE],
+            },
+        ),
+        BlockKind::Transcribe => (
+            "Transcribe",
+            Family::VoiceAi,
+            "Transcribe the call, and optionally summarise it.",
+            PortRule::Fixed {
+                ports: &[port::NEXT, port::FAILED],
             },
         ),
         BlockKind::Voicemail => (

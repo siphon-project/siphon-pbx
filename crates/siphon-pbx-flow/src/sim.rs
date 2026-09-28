@@ -100,6 +100,14 @@ pub struct Scenario {
     /// second.
     #[serde(default)]
     pub caller_leaves_no_message: bool,
+    /// What the backend says when the flow asks for the call to be transcribed.
+    ///
+    /// `None` attaches it, which is the ordinary case. `Some(reason)` refuses with that reason, so a
+    /// scenario can take the block's `failed` port — nothing configured to do it, a media engine that
+    /// would not, a leg a bot has already taken over. Nothing here waits it out: for the timeout there
+    /// is [`TranscriptionAnswer::Never`].
+    #[serde(default)]
+    pub transcription: Option<TranscriptionAnswer>,
     /// Which dynamic members are logged in to which queue. `None` takes the directory's logins.
     #[serde(default)]
     pub queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
@@ -113,6 +121,18 @@ pub struct Scenario {
 
 fn default_max_call_ms() -> u64 {
     DEFAULT_MAX_CALL_MS
+}
+
+/// What the backend does when the flow asks for a transcription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum TranscriptionAnswer {
+    /// It refuses, and this is the reason the flow shows.
+    Refused { reason: String },
+    /// Nothing answers at all, so the flow's own deadline is what ends the wait. A separate case from a
+    /// refusal because a backend that has gone quiet is exactly what a deadline is for, and a scenario
+    /// that only ever tested a prompt refusal would leave that deadline unproven.
+    Never,
 }
 
 /// A command the executor issued, and when.
@@ -189,6 +209,10 @@ enum Pending {
     RecordingFinished {
         generation: u64,
         started: Timestamp,
+    },
+    /// The backend's answer to a request to transcribe, which is either attached or refused.
+    TranscriptionSettled {
+        event: Event,
     },
     CallerHangsUp,
     QueueOfferAnswered {
@@ -421,6 +445,28 @@ impl<'scenario> World<'scenario> {
                 Command::CancelTimer { timer } => {
                     self.cancelled_timers.insert(*timer);
                 }
+                // A control verb and no media: the answer comes back in the same instant rather than
+                // after a duration, so nothing about the call's timing moves. `Never` schedules nothing
+                // at all, which is what leaves the flow's own deadline to end the wait.
+                Command::StartTranscription { .. } => match &self.scenario.transcription {
+                    None => self.schedule(
+                        now,
+                        Pending::TranscriptionSettled {
+                            event: Event::TranscriptionStarted,
+                        },
+                    ),
+                    Some(TranscriptionAnswer::Refused { reason }) => {
+                        self.schedule(
+                            now,
+                            Pending::TranscriptionSettled {
+                                event: Event::TranscriptionUnavailable {
+                                    reason: reason.clone(),
+                                },
+                            },
+                        );
+                    }
+                    Some(TranscriptionAnswer::Never) => {}
+                },
                 Command::JoinQueue { queue } => {
                     let Some(settings) = directory.queue(queue).cloned() else {
                         continue;
@@ -612,6 +658,7 @@ impl<'scenario> World<'scenario> {
                     }
                     Pending::Timer(timer) => (!self.cancelled_timers.contains(&timer))
                         .then_some(Delivery::Call(Event::TimerFired { timer })),
+                    Pending::TranscriptionSettled { event } => Some(Delivery::Call(event)),
                     Pending::RecordingFinished {
                         generation,
                         started,

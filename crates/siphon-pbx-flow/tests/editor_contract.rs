@@ -43,6 +43,7 @@ fn samples() -> Vec<Value> {
         json!({ "type": "queue", "queue": "sales", "breakout_key": "0" }),
         json!({ "type": "dial_out", "trunks": ["carrier"], "number": { "form": "e164" },
                 "caller_id": { "from": "trunk" }, "ring_secs": 45 }),
+        json!({ "type": "transcribe", "summarise": false }),
         json!({ "type": "voicemail", "mailbox": "general" }),
         json!({ "type": "voicemail", "mailbox": { "of": "ringing_extension" } }),
         json!({ "type": "reject", "cause": "not_allowed" }),

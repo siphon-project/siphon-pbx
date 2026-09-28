@@ -38,6 +38,41 @@ All notable changes to siphon-pbx are documented here. The format follows
   announcement, an IVR menu or a queue, which do answer — the validator refuses such a flow at publishing
   time and says why, and a divert that is refused at run time anyway ends the call as a flow error naming
   the verb and the refusal rather than reporting a destination that was never reached.
+- **A Transcribe step, so a flow can have its calls transcribed and optionally summarised.** It starts the
+  transcription and the call carries straight on: it does not hold the caller while anything is
+  recognised, does not answer the call to do it, and costs the conversation nothing. A copy of the audio
+  is streamed out while the two parties talk, and the transcript is made when the call ends, which is the
+  only moment there is a whole call to transcribe. The block is in the designer in its own **Voice AI**
+  family, which exists because what these blocks have in common is not what they do to the call but what
+  they send off the machine — the thing an operator most needs to see at a glance on a canvas.
+
+  **The step is the consent, and it is per flow.** Nothing transcribes a call unless a flow it ran through
+  has one of these in it. There is no organisation-wide setting that turns it on, and a call whose flow
+  does not reach the step sends nothing anywhere. That is also why the block's only option is the
+  *summary* and not whether to transcribe: a Transcribe step that did not transcribe would be a setting
+  pretending to be a step. The summary is off by default and is a second decision, because it sends the
+  finished transcript to a second provider.
+
+  **Two output ports, and `failed` is required rather than optional.** Transcription failing must not fail
+  the call, so something has to happen on that path, and an author saying what it is beats the block
+  guessing: an office that wants a record of its calls wires `failed` to the same place as `next`, and one
+  that may not proceed untranscribed does not. Nothing configured, a media engine that refuses, and
+  nothing answering within the step's own two-second deadline all take that port, each with its reason in
+  the call's trace — because "not transcribed" is not enough for whoever reads the call afterwards. The
+  deadline exists precisely so that a backend which has gone quiet costs the caller two seconds rather
+  than the call.
+
+  On the canvas the block says **"call audio leaves"**, or "call audio and transcript leave" with a summary
+  on, so somebody reading a flow they did not draw can see what it does without opening it. The form says
+  it in full before anything is saved.
+
+  **Not yet live: the adapter half is not connected, and the step says so rather than pretending.** The
+  media tee, the per-call session the transcriber reads its configuration from and the endpoint it posts a
+  transcript back to are still to come, and that session contract is shared with the voice-bot work rather
+  than duplicated. Until then a live call through a flow with this step in it is answered, takes the
+  step's `failed` port with a reason naming what is missing, carries on and is recorded — exactly as it
+  would be with the step removed. Nothing reports success for work that did not happen.
+
 - **A provider is now a kind *and* a capability, so an organisation can configure a recogniser and a
   language model beside its voices.** Until now every provider was a synthesiser: the kind said which
   dialect to speak and the path was always the one that turns text into audio. It is now the pair that

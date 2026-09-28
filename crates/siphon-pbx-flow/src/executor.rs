@@ -145,6 +145,15 @@ pub enum HangupCause {
     Relayed { code: u16 },
 }
 
+/// How long the flow waits for the transcription to be attached before carrying on without it.
+///
+/// Attaching is one control verb to the signalling side and one from there to the media engine, on
+/// loopback in the deployment this is built for, so it is milliseconds when it works. This is therefore
+/// not a tuning knob but the point at which something is wrong, and the caller must not be held for it:
+/// a transcript is worth none of a caller's patience, so the call takes the `failed` port and goes on.
+/// Two seconds is long enough that a busy engine is not mistaken for a broken one.
+pub const TRANSCRIPTION_START_MS: u64 = 2_000;
+
 /// What the executor asks the backend to do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -190,6 +199,15 @@ pub enum Command {
         target: DivertTo,
         timeout_ms: u64,
     },
+    /// Start transcribing the call: stream a copy of the audio out while the two parties keep talking,
+    /// and make a transcript of it when the call ends. [`Event::TranscriptionStarted`] follows, or
+    /// [`Event::TranscriptionUnavailable`] with the reason it could not be.
+    ///
+    /// The copy is additive — the call keeps relaying between its two parties either way — so this never
+    /// changes what either of them hears. `summarise` asks for the transcript to be summarised as well,
+    /// which is a second provider and a second thing to have agreed to, so it travels with the command
+    /// rather than being read from a setting somewhere else.
+    StartTranscription { summarise: bool },
     /// Record the caller into a mailbox for at most `max_secs`.
     Record { mailbox: MailboxId, max_secs: u32 },
     /// Stop the recording early; [`Event::RecordingFinished`] follows.
@@ -291,6 +309,12 @@ pub enum Event {
     DivertUnavailable,
     /// A timer fired.
     TimerFired { timer: TimerId },
+    /// The copy of the call's audio is being streamed out; a transcript will be made when the call ends.
+    TranscriptionStarted,
+    /// The call is not being transcribed, and this is why: nothing is configured to do it, the media
+    /// engine refused, or nothing answered in [`TRANSCRIPTION_START_MS`]. The call is unaffected and
+    /// takes the block's `failed` port.
+    TranscriptionUnavailable { reason: String },
     /// The recording ended (stopped, limit reached).
     RecordingFinished { duration_ms: u64 },
     /// The recording ended and there is no audio in it at all, having been open `open_ms`.
@@ -404,6 +428,12 @@ enum Phase {
     Diverting {
         node: NodeId,
         to: DivertedTo,
+    },
+    /// Waiting for the transcription to be attached. The call is up and the two parties can talk; this
+    /// only holds the flow's next step, and only for [`TRANSCRIPTION_START_MS`].
+    Transcribing {
+        node: NodeId,
+        timer: TimerId,
     },
     Voicemail(VoicemailState),
     Finished,
@@ -565,7 +595,9 @@ impl CallExecutor {
         self.instant_steps = 0;
         match event {
             Event::CallerHungUp => self.caller_hung_up(now, out),
-            Event::CommandFailed { reason } => self.command_failed(reason, now, out),
+            Event::CommandFailed { reason } => {
+                self.command_failed(reason, now, directory, out);
+            }
             Event::CalleeHungUp => {
                 if matches!(self.phase, Phase::Connected) {
                     self.close(now);
@@ -595,6 +627,9 @@ impl CallExecutor {
                     }
                     Phase::Diverting { node, to } => {
                         self.divert_event(node, to, event, now, directory, out);
+                    }
+                    Phase::Transcribing { node, timer } => {
+                        self.transcribing_event(node, timer, event, now, directory, out);
                     }
                     other => self.phase = other,
                 }
@@ -787,6 +822,21 @@ impl CallExecutor {
                     };
                     let reason = format!("{available} of {total} available");
                     self.follow(&node.id, port, reason, now, out)
+                }
+                Block::Transcribe(block) => {
+                    // No `ensure_answered`: a tee copies whatever audio the call already has, and a
+                    // call that has not been answered has none worth copying. Transcribe is for a
+                    // conversation, so it is put after whatever connected the two parties — and
+                    // answering here would silently turn a ring into an answered call.
+                    out.push(Command::StartTranscription {
+                        summarise: block.summarise,
+                    });
+                    let timer = self.start_timer(TRANSCRIPTION_START_MS, out);
+                    self.phase = Phase::Transcribing {
+                        node: node.id.clone(),
+                        timer,
+                    };
+                    return;
                 }
                 Block::Announcement(block) => {
                     self.ensure_answered(out);
@@ -1211,6 +1261,67 @@ impl CallExecutor {
                 self.exit(&node, port::NEXT, "played".to_owned(), now, directory, out);
             }
             _ => self.phase = Phase::Announcement { node },
+        }
+    }
+
+    // ── transcription ────────────────────────────────────────────────────────
+
+    /// Attached, or not attached and why. Either way the call carries on: `next` when a transcript will
+    /// be made, `failed` when it will not.
+    ///
+    /// Both exits leave through a port rather than ending anything. Transcription is a record of a call
+    /// and not a part of it, so there is no failure here worth a caller's call — an author who disagrees
+    /// wires `failed` to a refusal, which is exactly what that port is for.
+    fn transcribing_event(
+        &mut self,
+        node: NodeId,
+        timer: TimerId,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::TranscriptionStarted => {
+                out.push(Command::CancelTimer { timer });
+                self.exit(
+                    &node,
+                    port::NEXT,
+                    "transcribing".to_owned(),
+                    now,
+                    directory,
+                    out,
+                );
+            }
+            Event::TranscriptionUnavailable { reason } => {
+                out.push(Command::CancelTimer { timer });
+                // Recorded as a note as well as a port, because the port only says that it did not
+                // start and an operator reading the call afterwards needs to know which of the several
+                // reasons it was.
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call is not being transcribed: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+            }
+            // Nothing answered. The same exit as a refusal, because from the flow's point of view they
+            // are the same thing — the call is not being transcribed — and a port of its own would be a
+            // second cable an author has to draw to the same place. The reason says which it was.
+            Event::TimerFired { timer: fired } if fired == timer => {
+                let reason = format!("nothing answered within {TRANSCRIPTION_START_MS} ms");
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call is not being transcribed: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+            }
+            _ => self.phase = Phase::Transcribing { node, timer },
         }
     }
 
@@ -1820,8 +1931,11 @@ impl CallExecutor {
                     duration_ms,
                 }
             }
+            // Nothing to undo: the media engine ends the copy when the call ends, and the adapter
+            // stops it as part of its own teardown, so there is no verb for the flow to issue here.
             Phase::Settling(SettlingState { node, .. })
             | Phase::Voicemail(VoicemailState { node, .. })
+            | Phase::Transcribing { node, .. }
             | Phase::Announcement { node }
             | Phase::DiallingOut { node, .. }
             | Phase::Diverting { node, .. } => Outcome::CallerHungUp { node: Some(node) },
@@ -1846,13 +1960,35 @@ impl CallExecutor {
     /// The backend could not carry out a command. Undo what the waiting block had started, then end
     /// the call as a flow error at that block. A connected call is past the flow: it is hung up and
     /// keeps its answered outcome, with the failure noted in the trace.
-    fn command_failed(&mut self, reason: String, now: Timestamp, out: &mut Vec<Command>) {
+    fn command_failed(
+        &mut self,
+        reason: String,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
         let message = format!("this step could not be carried out: {reason}");
         let phase = std::mem::replace(&mut self.phase, Phase::Finished);
         if let Some(timer) = Self::pending_timer(&phase) {
             out.push(Command::CancelTimer { timer });
         }
         let node = match phase {
+            // The one command whose failure is not the call's problem. Everything else the flow asks
+            // for is something the caller is waiting on; a copy of the audio for a transcript is not,
+            // so a backend that cannot start one sends the call out of the block's `failed` port with
+            // the reason, exactly as a refusal from the media engine does. Treating it like any other
+            // failed verb would end a working call over a record of it.
+            Phase::Transcribing { node, .. } => {
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call is not being transcribed: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+                return;
+            }
             Phase::Connected => {
                 self.record(now, None, Step::Note { text: message });
                 out.push(Command::Hangup {
@@ -1941,6 +2077,7 @@ impl CallExecutor {
                 stage: VoicemailStage::BeepPending { timer },
                 ..
             }) => Some(*timer),
+            Phase::Transcribing { timer, .. } => Some(*timer),
             Phase::Announcement { .. }
             | Phase::Ringing(_)
             | Phase::Queued { .. }

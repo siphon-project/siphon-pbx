@@ -685,6 +685,11 @@ button.chip:hover {
   color: #be185d;
 }
 
+.t-voice_ai {
+  background: #fae8ff;
+  color: #a21caf;
+}
+
 .t-end {
   background: #f1f2f4;
   color: #6b7280;
@@ -708,6 +713,10 @@ button.chip:hover {
 
 .c-message {
   color: #be185d;
+}
+
+.c-voice_ai {
+  color: #a21caf;
 }
 
 .c-end {

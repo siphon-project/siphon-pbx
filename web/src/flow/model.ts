@@ -132,6 +132,7 @@ export type Block =
   | { type: "ring_group"; extensions: string[]; strategy: RingStrategy; timeout_secs: number }
   | { type: "queue"; queue: string; breakout_key: string | null }
   | { type: "dial_out"; trunks: string[]; number: NumberForm; caller_id: CallerId; ring_secs: number }
+  | { type: "transcribe"; summarise: boolean }
   | { type: "voicemail"; mailbox: MailboxTarget }
   | { type: "reject"; cause: RejectCause }
   | { type: "hang_up" };
@@ -185,6 +186,8 @@ export function ports(block: Block): string[] {
       return ["no_answer", "busy", "rejected", "no_route"];
     case "queue":
       return block.breakout_key ? ["failover", "breakout"] : ["failover"];
+    case "transcribe":
+      return ["next", "failed"];
     case "voicemail":
     case "reject":
     case "hang_up":
@@ -206,6 +209,7 @@ const PORT_LABELS: Record<string, string> = {
   none_available: "none available",
   no_input: "no input",
   no_answer: "no answer",
+  failed: "not transcribed",
 };
 
 /** What a port is called on the canvas. */

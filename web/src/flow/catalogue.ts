@@ -5,7 +5,7 @@
 import type { IconName } from "../components/Icon";
 import type { Block, BlockType } from "./model";
 
-export type Family = "start" | "route" | "prompt" | "people" | "message" | "end";
+export type Family = "start" | "route" | "prompt" | "people" | "message" | "voice_ai" | "end";
 
 export interface BlockInfo {
   type: BlockType;
@@ -21,6 +21,7 @@ export const FAMILY_NAMES: Record<Family, string> = {
   prompt: "Prompts",
   people: "People",
   message: "Messages",
+  voice_ai: "Voice AI",
   end: "End",
 };
 
@@ -41,6 +42,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "queue", name: "Queue", family: "people", icon: "queue", description: "Wait in line for the next free agent." },
   { type: "dial_out", name: "Dial out", family: "people", icon: "outbound", description: "Place the call out through a trunk." },
   { type: "voicemail", name: "Voicemail", family: "message", icon: "voicemail", description: "Let the caller leave a message." },
+  { type: "transcribe", name: "Transcribe", family: "voice_ai", icon: "transcript", description: "Transcribe the call, and optionally summarise it." },
   { type: "reject", name: "Reject", family: "end", icon: "reject", description: "Refuse the call and say why." },
   { type: "hang_up", name: "Hang up", family: "end", icon: "hangup", description: "End the call." },
 ];
@@ -119,6 +121,10 @@ export function newBlock(
         caller_id: { from: "trunk" },
         ring_secs: 30,
       };
+    case "transcribe":
+      // A summary is off to begin with: it sends the transcript to a second provider, which is a
+      // separate thing to have agreed to, so it is never on by default.
+      return { type, summarise: false };
     case "voicemail":
       return { type, mailbox: first.mailbox ?? "" };
     case "reject":
