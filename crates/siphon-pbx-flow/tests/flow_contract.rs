@@ -58,6 +58,8 @@ fn samples() -> Vec<Value> {
         json!({ "type": "dial_out", "trunks": ["carrier", "backup"],
                 "number": { "form": "digits", "strip_prefix": "0", "prepend": "+99" },
                 "caller_id": { "from": "fixed", "number": "+15550100" }, "ring_secs": 30 }),
+        json!({ "type": "transcribe" }),
+        json!({ "type": "transcribe", "summarise": true }),
         json!({ "type": "voicemail", "mailbox": "general" }),
         json!({ "type": "voicemail", "mailbox": { "of": "ringing_extension" } }),
         json!({ "type": "reject", "cause": "not_allowed" }),
@@ -75,7 +77,13 @@ fn block_schema() -> Value {
     json!({ "$ref": "#/$defs/Block" })
 }
 
-/// The keywords the schema may use: the ones `check` knows how to apply.
+/// The keywords the schema may use: the ones `check` knows how to apply, plus the few that constrain
+/// nothing and so have nothing to apply.
+///
+/// The point of this list is that a *constraint* in the schema cannot go unchecked — a `minimum` nobody
+/// applied would let the schema promise something the model does not hold. An annotation is a different
+/// thing: `description`, `title` and `default` describe a field for whoever reads the schema and forbid
+/// no value, so there is no check for them to be missing. They are listed here rather than checked.
 const KEYWORDS: &[&str] = &[
     "$schema",
     "$id",
@@ -83,6 +91,7 @@ const KEYWORDS: &[&str] = &[
     "$defs",
     "title",
     "description",
+    "default",
     "type",
     "properties",
     "required",

@@ -25,7 +25,7 @@ use siphon_pbx_flow::queue::QueueAction;
 use siphon_pbx_flow::schedule::ZoneName;
 use siphon_pbx_flow::sim::{
     DEFAULT_MAX_CALL_MS, KeyPress, OutsideAnswer, Phone, Scenario, SimulationError,
-    simulate as simulate_call,
+    TranscriptionAnswer, simulate as simulate_call,
 };
 use siphon_pbx_flow::validate::{Validation, validate};
 use tokio::sync::Semaphore;
@@ -63,6 +63,11 @@ pub struct SimulateRequest {
     /// open, so a scenario sets this together with `caller_hangs_up_at_ms`.
     #[serde(default)]
     caller_leaves_no_message: bool,
+    /// What the backend says when the flow asks for the call to be transcribed. Nothing said attaches
+    /// it, which is the ordinary case; a refusal or silence is how a scenario takes the step's `failed`
+    /// port, which is the path an organisation with nothing set up would take on every call.
+    #[serde(default)]
+    transcription: Option<TranscriptionAnswer>,
     #[serde(default)]
     queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
     /// What the carrier does with a call placed out through a trunk.
@@ -178,6 +183,7 @@ pub(crate) async fn run(
         phones: request.phones,
         caller_hangs_up_at_ms: request.caller_hangs_up_at_ms,
         caller_leaves_no_message: request.caller_leaves_no_message,
+        transcription: request.transcription,
         queue_logins: request.queue_logins,
         outside: request.outside,
         max_call_ms: DEFAULT_MAX_CALL_MS,

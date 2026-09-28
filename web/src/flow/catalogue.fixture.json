@@ -215,6 +215,19 @@
       "type": "voicemail"
     },
     {
+      "description": "Transcribe the call, and optionally summarise it.",
+      "family": "voice_ai",
+      "name": "Transcribe",
+      "ports": {
+        "ports": [
+          "next",
+          "failed"
+        ],
+        "rule": "fixed"
+      },
+      "type": "transcribe"
+    },
+    {
       "description": "Refuse the call and say why.",
       "family": "end",
       "name": "Reject",

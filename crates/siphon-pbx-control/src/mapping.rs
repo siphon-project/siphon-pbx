@@ -75,6 +75,21 @@ pub enum Action {
 const NO_QUEUE: &str =
     "queues are not available yet: connecting a queued caller to an agent is not wired up";
 
+/// Why a Transcribe step cannot be carried out on a live call yet.
+///
+/// The step, its ports and its simulator coverage are finished; what is missing is the adapter half —
+/// the media tee (`stream_start` with `mode: "tee"`, `channels: 2`), the per-call session the
+/// transcriber fetches its configuration from, and the endpoint it posts the transcript back to. That
+/// session contract is shared with the voice-bot work and is deliberately not duplicated here.
+///
+/// **This is not a stub, and the difference matters.** An `Unsupported` action becomes a
+/// `CommandFailed` event, and the executor answers that one by taking the block's `failed` port with
+/// this reason in the call's trace — so a live call through a flow with a Transcribe step in it is
+/// answered, carries on and is recorded, exactly as it would be with the step removed, and the trace
+/// says why it was not transcribed. Nothing reports success for work that did not happen.
+const NO_TRANSCRIPTION: &str = "transcribing a call is not wired up yet: the flow step works, but the media tee and the \
+     transcriber it streams to are not connected";
+
 /// The reason phrase for a relayed final response.
 ///
 /// A phrase is decoration — the code is what a caller's phone reads (RFC 3261 §7.2) — but a wrong one
@@ -151,6 +166,9 @@ pub fn translate(command: &Command) -> Action {
             timeout_ms: *timeout_ms,
         },
         Command::JoinQueue { .. } => Action::Unsupported { reason: NO_QUEUE },
+        Command::StartTranscription { .. } => Action::Unsupported {
+            reason: NO_TRANSCRIPTION,
+        },
         Command::DialOut {
             trunks,
             number,
@@ -311,6 +329,24 @@ mod tests {
                     assert!(reason.contains(mentions), "{command:?}: {reason}");
                 }
                 other => panic!("{command:?} should be refused, got {other:?}"),
+            }
+        }
+    }
+
+    /// Until the adapter half exists, a Transcribe step is refused with a reason that says which half is
+    /// missing. The executor answers this refusal by taking the block's `failed` port, so the call is
+    /// unharmed — that behaviour is asserted in the flow crate, beside the executor that decides it.
+    #[test]
+    fn transcribing_is_refused_with_a_reason_that_says_what_is_missing() {
+        for summarise in [false, true] {
+            match translate(&Command::StartTranscription { summarise }) {
+                Action::Unsupported { reason } => {
+                    assert!(reason.contains("transcrib"), "{reason}");
+                    // It must say what is missing, not only that something is. An operator reading this
+                    // in a log needs to know the flow is right and the plumbing is not.
+                    assert!(reason.contains("media tee"), "{reason}");
+                }
+                other => panic!("transcription should be refused, got {other:?}"),
             }
         }
     }

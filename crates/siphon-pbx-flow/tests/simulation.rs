@@ -15,8 +15,8 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
-    CallExecutor, CallInfo, Command, Event, HangupCause, MEDIA_SETTLE_MS, Outcome, Step, TimerId,
-    VOICEMAIL_BEEP_GAP_MS,
+    CallExecutor, CallInfo, Command, Event, HangupCause, MEDIA_SETTLE_MS, Outcome, Step,
+    TRANSCRIPTION_START_MS, TimerId, VOICEMAIL_BEEP_GAP_MS,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
@@ -26,8 +26,8 @@ use siphon_pbx_flow::model::{
     Announcement, Block, CallerId, DialOut, Divert, DivertReason, DivertTarget, DivertToExtension,
     DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection, Inbound, IvrMenu, IvrOption,
     MatchCase, MatchVariable, Matcher, Node, Override, Position, QueueBlock, Reject, RejectCause,
-    RingExtension, RingGroup, RingStrategy, SetVariable, TimeSchedule, ValueSource, Voicemail,
-    VoicemailTarget, port, variable,
+    RingExtension, RingGroup, RingStrategy, SetVariable, TimeSchedule, Transcribe, ValueSource,
+    Voicemail, VoicemailTarget, port, variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -35,6 +35,7 @@ use siphon_pbx_flow::schedule::{
     ClockTime, Day, Holiday, HolidayHours, OverrideReset, Schedule, ScheduleOutcome,
     ScheduleOverride, WeeklyRule, ZoneName,
 };
+use siphon_pbx_flow::sim::TranscriptionAnswer;
 use siphon_pbx_flow::sim::{
     BEEP_MS, KeyPress, OutsideAnswer, Phone, PhoneState, Scenario, Simulation, simulate,
 };
@@ -267,6 +268,7 @@ fn scenario(start: &str) -> Scenario {
         phones: BTreeMap::new(),
         caller_hangs_up_at_ms: None,
         caller_leaves_no_message: false,
+        transcription: None,
         queue_logins: None,
         outside: None,
         max_call_ms: 3_600_000,
@@ -2244,6 +2246,203 @@ fn start_call(flow: Arc<Flow>) -> (CallExecutor, Vec<Command>) {
     )
 }
 
+/// A flow that transcribes and then plays an announcement, so `next` leads somewhere recognisable.
+fn transcribe_flow(summarise: bool) -> Arc<Flow> {
+    Build::new()
+        .node("record", Block::Transcribe(Transcribe { summarise }))
+        .wire("in", port::NEXT, "record")
+        .node("greeting", announcement_block("closed"))
+        .wire("record", port::NEXT, "greeting")
+        .finish()
+}
+
+/// The `next` port: the transcription is attached and the call carries straight on.
+///
+/// The timing is the point of this test as much as the path is. A transcription is a copy of audio two
+/// parties are already exchanging, so nothing about it may be allowed to make a caller wait: the block
+/// asks, the backend answers in the same instant, and the call is where it would have been anyway.
+#[test]
+fn transcribe_attaches_and_the_call_carries_straight_on() {
+    let scenario = scenario(WEDNESDAY_1805);
+    let simulation = run(transcribe_flow(false), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:greeting:next");
+
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    // The transcription is asked for before anything is answered or played: it is the first thing the
+    // flow does, and it does not answer the call to do it.
+    assert_eq!(
+        commands[0],
+        &Command::StartTranscription { summarise: false }
+    );
+    assert!(
+        matches!(commands[1], Command::StartTimer { after_ms, .. } if *after_ms == TRANSCRIPTION_START_MS),
+        "{commands:?}"
+    );
+    // The deadline is called off the moment the backend answers, so nothing fires later into a call
+    // that has moved on.
+    assert!(
+        matches!(commands[2], Command::CancelTimer { .. }),
+        "{commands:?}"
+    );
+    assert_eq!(commands[3], &Command::Answer);
+
+    // Not one millisecond of the caller's time: the announcement is where it would be without the
+    // block, which is the settling pause after the answer and nothing more.
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS + CLOSED_MS),
+        "transcribing must not cost the caller any time at all"
+    );
+    let trace = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Left { port, reason } => Some((port.to_string(), reason.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        trace.contains(&("next".to_owned(), "transcribing".to_owned())),
+        "{trace:?}"
+    );
+}
+
+/// A summary is asked for by the block and by nothing else, so the command has to carry it.
+///
+/// This is the per-flow opt-in in mechanical form: the same flow with the option off and on produces a
+/// different command, and there is no other input that could turn it on.
+#[test]
+fn a_summary_is_asked_for_only_when_the_block_asks_for_one() {
+    for summarise in [false, true] {
+        let simulation = run(transcribe_flow(summarise), &scenario(WEDNESDAY_1805));
+        let asked: Vec<&Command> = simulation
+            .commands
+            .iter()
+            .map(|timed| &timed.command)
+            .filter(|command| matches!(command, Command::StartTranscription { .. }))
+            .collect();
+        assert_eq!(
+            asked,
+            vec![&Command::StartTranscription { summarise }],
+            "summarise={summarise}"
+        );
+    }
+}
+
+/// The `failed` port: the backend refuses, and the call carries on regardless.
+///
+/// A transcript is a record of a call and not a part of it, so a refusal must cost the call nothing. The
+/// reason reaches the trace, because "not transcribed" is not enough for whoever reads the call later.
+#[test]
+fn transcribe_takes_the_failed_port_when_the_backend_refuses_and_the_call_is_unharmed() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.transcription = Some(TranscriptionAnswer::Refused {
+        reason: "no recogniser is set up".to_owned(),
+    });
+    let flow = Build::new()
+        .node("record", Block::Transcribe(Transcribe { summarise: false }))
+        .wire("in", port::NEXT, "record")
+        .node("greeting", announcement_block("closed"))
+        // Both ports lead to the announcement, which is what an office that wants a record of its
+        // calls but will not lose one over it draws. So the path is the same and only the trace differs.
+        .wire("record", port::NEXT, "greeting")
+        .wire("record", port::FAILED, "greeting")
+        .finish();
+    let simulation = run(flow, &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:greeting:next");
+    // The call ran its course: it was answered and the prompt played.
+    assert!(
+        simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::Answer)),
+        "the call must still be answered"
+    );
+    let left: Vec<(String, String)> = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Left { port, reason } => Some((port.to_string(), reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        left.contains(&("failed".to_owned(), "no recogniser is set up".to_owned())),
+        "{left:?}"
+    );
+    // And the reason is in the call's own notes, not only on the edge it took.
+    let notes: Vec<String> = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Note { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("not being transcribed")
+                && note.contains("no recogniser is set up")),
+        "{notes:?}"
+    );
+}
+
+/// The timeout: nothing answers, and the flow's own deadline ends the wait rather than the caller's
+/// patience. Same port as a refusal, with a reason that says which it was.
+#[test]
+fn transcribe_gives_up_on_its_own_deadline_when_nothing_answers() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.transcription = Some(TranscriptionAnswer::Never);
+    let simulation = run(transcribe_flow(false), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:record:failed");
+    // The caller waited exactly the deadline and not a moment more.
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(TRANSCRIPTION_START_MS),
+        "the wait is the deadline"
+    );
+    let notes: Vec<String> = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Note { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes.iter().any(|note| note.contains("nothing answered")),
+        "the trace must say it was a deadline and not a refusal: {notes:?}"
+    );
+}
+
+/// A caller who hangs up while the backend is being asked must not leave the deadline armed, and must
+/// be recorded as having hung up at the block they were in.
+#[test]
+fn a_caller_who_hangs_up_while_transcription_is_starting_ends_the_call_cleanly() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.transcription = Some(TranscriptionAnswer::Never);
+    scenario.caller_hangs_up_at_ms = Some(TRANSCRIPTION_START_MS / 2);
+    let simulation = run(transcribe_flow(false), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::CallerHungUp {
+            node: Some(NodeId::from("record")),
+        }
+    );
+    // The deadline was called off. A timer left armed on a call that has ended is the bug this asserts
+    // against, and it would not show up as a failure anywhere else.
+    let cancelled = simulation
+        .commands
+        .iter()
+        .any(|timed| matches!(timed.command, Command::CancelTimer { .. }));
+    assert!(cancelled, "the deadline must be cancelled on a hang-up");
+}
+
 fn feed(executor: &mut CallExecutor, event: Event) -> Vec<Command> {
     executor.handle(at(WEDNESDAY_1728), event, &directory())
 }
@@ -2291,6 +2490,137 @@ fn failed_at(executor: &CallExecutor, id: &str) -> bool {
             if *node == NodeId::from(id)
                 && message == &format!("this step could not be carried out: {REFUSAL}")
     )
+}
+
+/// **The one command whose failure must not end the call.** Every other verb the flow issues is something
+/// the caller is waiting on, so a backend that cannot carry it out ends the call as a flow error. A copy
+/// of the audio for a transcript is not: the two parties are talking either way. So this takes the
+/// block's `failed` port with the backend's own reason and the call goes on.
+///
+/// Only a live backend can cause this — the simulator always answers — which is why it is driven against
+/// the executor directly. It is also exactly what happens today on a real call, since the adapter has no
+/// verb for it yet, so this test is the live behaviour and not only a guard.
+#[test]
+fn a_transcription_the_backend_cannot_start_takes_the_failed_port_and_keeps_the_call() {
+    let flow = Build::new()
+        .node("record", Block::Transcribe(Transcribe { summarise: false }))
+        .wire("in", port::NEXT, "record")
+        .node("greeting", announcement_block("closed"))
+        .wire("record", port::NEXT, "greeting")
+        .node("sorry", announcement_block("invalid"))
+        .wire("record", port::FAILED, "sorry")
+        .finish();
+    let (mut executor, commands) = start_call(flow);
+    assert_eq!(
+        commands.first(),
+        Some(&Command::StartTranscription { summarise: false })
+    );
+    let deadline = match commands.get(1) {
+        Some(Command::StartTimer { timer, after_ms }) if *after_ms == TRANSCRIPTION_START_MS => {
+            *timer
+        }
+        other => panic!("expected the deadline to be armed, got {other:?}"),
+    };
+
+    let after = fail_command(&mut executor);
+    // The call is emphatically NOT over.
+    assert!(
+        executor.outcome().is_none(),
+        "a transcription that cannot be started must not end the call: {:?}",
+        executor.outcome()
+    );
+    // The deadline is called off, so nothing fires into a call that has moved on.
+    assert!(
+        after.contains(&Command::CancelTimer { timer: deadline }),
+        "{after:?}"
+    );
+    // And the call went out of `failed`, which here leads somewhere different from `next`, so the port
+    // it took is distinguishable rather than being the only path there was. The announcement it reaches
+    // answers and waits out the settling pause before its prompt, like any other, so the prompt is what
+    // comes back one step later.
+    let played = past_settling(&mut executor, &after);
+    assert!(
+        played.iter().any(|command| matches!(
+            command,
+            Command::Play { prompt } if *prompt == PromptId::from("invalid")
+        )),
+        "the call should have taken the failed port to the other announcement: {played:?}"
+    );
+    let notes: Vec<String> = executor
+        .trace()
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Note { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("not being transcribed") && note.contains(REFUSAL)),
+        "{notes:?}"
+    );
+}
+
+/// The other half of the rule above: `failed` being unwired is a flow that cannot be published, so the
+/// call can never be left with nowhere to go. That is why the port is required rather than optional.
+#[test]
+fn a_transcribe_block_with_its_failed_port_unwired_cannot_be_published() {
+    let flow = Flow {
+        name: "unwired".to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("in"),
+                position: Position::default(),
+                label: None,
+                block: Block::Inbound(Inbound {
+                    numbers: vec!["+15550100".to_owned()],
+                }),
+            },
+            Node {
+                id: NodeId::from("record"),
+                position: Position::default(),
+                label: None,
+                block: Block::Transcribe(Transcribe { summarise: false }),
+            },
+            Node {
+                id: NodeId::from("bye"),
+                position: Position::default(),
+                label: None,
+                block: Block::HangUp,
+            },
+        ],
+        edges: vec![
+            Edge {
+                from: NodeId::from("in"),
+                port: PortId::from(port::NEXT),
+                to: NodeId::from("record"),
+            },
+            Edge {
+                from: NodeId::from("record"),
+                port: PortId::from(port::NEXT),
+                to: NodeId::from("bye"),
+            },
+        ],
+    };
+    let validation = validate(&flow, &directory());
+    assert!(!validation.is_publishable(), "{:#?}", validation.issues);
+    assert!(
+        validation.issues.iter().any(|issue| {
+            issue.port.as_ref() == Some(&PortId::from(port::FAILED))
+                && issue.node.as_ref() == Some(&NodeId::from("record"))
+        }),
+        "the unwired failed port should be the complaint: {:#?}",
+        validation.issues
+    );
+    // Wiring it is all that is missing, which is what shows the refusal is about that port.
+    let mut wired = flow.clone();
+    wired.edges.push(Edge {
+        from: NodeId::from("record"),
+        port: PortId::from(port::FAILED),
+        to: NodeId::from("bye"),
+    });
+    assert!(validate(&wired, &directory()).is_publishable());
 }
 
 #[test]

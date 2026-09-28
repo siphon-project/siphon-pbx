@@ -773,6 +773,13 @@ fn check_block(
                 );
             }
         }
+        // Whether the organisation has a recogniser set up is deliberately NOT checked here. A flow is
+        // validated when it is drawn and published, and providers are configured on a page of their own:
+        // refusing to publish a flow because nothing is set up yet would make the order of two unrelated
+        // jobs matter, and a flow published while one was configured would not become invalid when it was
+        // removed. The step reports it at the moment it runs instead, and takes its `failed` port, which
+        // is why that port cannot be left unwired.
+        Block::Transcribe(_) => {}
         // An entry block carries no settings, and a refusal names one of a fixed set of causes, so
         // there is nothing left to check on either.
         Block::Outbound | Block::Reject(_) | Block::HangUp => {}

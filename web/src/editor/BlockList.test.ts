@@ -9,7 +9,7 @@ function types(groups: ReturnType<typeof blockGroups>): [string, string[]][] {
 describe("the list of blocks to add", () => {
   it("lists every block under its family, in catalogue order", () => {
     const groups = blockGroups("");
-    expect(groups.map(([family]) => family)).toEqual(["start", "route", "prompt", "people", "message", "end"]);
+    expect(groups.map(([family]) => family)).toEqual(["start", "route", "prompt", "people", "message", "voice_ai", "end"]);
     expect(groups.flatMap(([, entries]) => entries)).toEqual(CATALOGUE);
   });
 

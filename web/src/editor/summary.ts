@@ -48,6 +48,10 @@ export function blockTitle(block: Block, directory: Directory): string {
     case "divert":
       if (block.target.to === "extension") return extensionLabel(directory, block.target.extension);
       return block.target.number || "no number";
+    case "transcribe":
+      // The title carries the summary, because that is the setting an operator scanning a canvas wants
+      // to see: a transcript stays here, a summary goes to a second provider.
+      return block.summarise ? "Transcribe and summarise" : "Transcribe";
     case "voicemail":
       if (isOwnMailbox(block.mailbox)) return MAILBOX_OWNER_LABELS[block.mailbox.of];
       return directory.mailboxes.find((mailbox) => mailbox.id === block.mailbox)?.name ?? "no mailbox";
@@ -108,6 +112,10 @@ export function blockParams(block: Block, directory: Directory): string[] {
       const trunk = directory.trunks.find((candidate) => candidate.id === target.trunks[0]);
       return [`${why} · ${block.ring_secs} s`, trunk ? trunk.name : "no trunk"];
     }
+    case "transcribe":
+      // Said on the block itself and not only in the form. Someone reading a flow they did not draw
+      // should be able to see that this one sends the call's audio away without opening it.
+      return block.summarise ? ["call audio and transcript leave"] : ["call audio leaves"];
     case "voicemail": {
       // The title already says whose mailbox it is; a greeting is the mailbox's own, and which
       // mailbox that is is only known while the call runs.

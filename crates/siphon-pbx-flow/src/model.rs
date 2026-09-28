@@ -37,6 +37,7 @@ pub mod port {
     pub const OTHER: &str = "other";
     pub const REJECTED: &str = "rejected";
     pub const NO_ROUTE: &str = "no_route";
+    pub const FAILED: &str = "failed";
 }
 
 /// A call flow: one entry block and everything reachable from it.
@@ -117,6 +118,8 @@ pub enum Block {
     Queue(QueueBlock),
     /// Place the call out through a trunk. A call that is answered ends the flow.
     DialOut(DialOut),
+    /// Start transcribing the call. The call carries on; the transcript is made when it ends.
+    Transcribe(Transcribe),
     /// Let the caller leave a message. Ends the flow.
     Voicemail(Voicemail),
     /// Refuse the call with a reason. Ends the flow.
@@ -143,6 +146,7 @@ pub enum BlockKind {
     RingGroup,
     Queue,
     DialOut,
+    Transcribe,
     Voicemail,
     Reject,
     HangUp,
@@ -150,7 +154,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 18] = [
+    pub const ALL: [BlockKind; 19] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -167,6 +171,7 @@ impl BlockKind {
         Self::Queue,
         Self::DialOut,
         Self::Voicemail,
+        Self::Transcribe,
         Self::Reject,
         Self::HangUp,
     ];
@@ -189,6 +194,7 @@ impl BlockKind {
             Self::RingGroup => "ring_group",
             Self::Queue => "queue",
             Self::DialOut => "dial_out",
+            Self::Transcribe => "transcribe",
             Self::Voicemail => "voicemail",
             Self::Reject => "reject",
             Self::HangUp => "hang_up",
@@ -245,6 +251,7 @@ impl Block {
             Self::RingGroup(_) => BlockKind::RingGroup,
             Self::Queue(_) => BlockKind::Queue,
             Self::DialOut(_) => BlockKind::DialOut,
+            Self::Transcribe(_) => BlockKind::Transcribe,
             Self::Voicemail(_) => BlockKind::Voicemail,
             Self::Reject(_) => BlockKind::Reject,
             Self::HangUp => BlockKind::HangUp,
@@ -310,6 +317,11 @@ impl Block {
             Self::Queue(block) => std::iter::once(PortId::from(port::FAILOVER))
                 .chain(block.breakout_key.map(|_| PortId::from(port::BREAKOUT)))
                 .collect(),
+            // `failed` is deliberately required rather than optional. Transcription failing must not
+            // fail the call, so something has to happen on that path, and an author saying what it is
+            // beats this block guessing: an office that only wants a record of its calls wires it to
+            // the same place as `next`, and one that may not proceed untranscribed does not.
+            Self::Transcribe(_) => fixed(&[port::NEXT, port::FAILED]),
             Self::Voicemail(_) | Self::Reject(_) | Self::HangUp => Vec::new(),
         }
     }
@@ -686,6 +698,29 @@ pub enum CallerId {
     Withheld,
 }
 
+/// Transcribe the call from here on.
+///
+/// The step starts the transcription and the call carries straight on through `next`; it does not hold
+/// the caller while anything is recognised. A copy of the audio is streamed out while the two parties
+/// talk, and the transcript is made when the call ends, which is the only moment there is a whole call
+/// to transcribe.
+///
+/// **This step is the consent.** Nothing transcribes a call unless a flow it ran through has one of
+/// these in it, there is no organisation-wide setting that turns it on, and a flow without the step
+/// sends nothing anywhere. That is why the option below is about the summary and not about whether to
+/// transcribe: a Transcribe step that did not transcribe would be a setting pretending to be a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transcribe {
+    /// Whether to also ask a language model to summarise the transcript once the call has ended.
+    ///
+    /// Off by default, and a separate decision from transcribing: a summary sends the transcript to a
+    /// second provider, so an organisation that is content for its calls to be recognised has not
+    /// thereby agreed to that. `default` so a flow drawn before this existed reads back unchanged.
+    #[serde(default)]
+    pub summarise: bool,
+}
+
 /// Leave a message in a mailbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -853,11 +888,16 @@ impl Block {
     /// Everything outside the flow this block names, in the order its settings list them.
     pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
+            // A Transcribe step names nothing: which recogniser and which language model to use are the
+            // organisation's own settings rather than the flow's, so there is no id here to go stale when
+            // one is changed. That is deliberate — a published flow version is immutable, and pinning a
+            // provider into one would outlive the key it was configured with.
             Self::Inbound(_)
             | Self::Outbound
             | Self::Destination
             | Self::SetVariable(_)
             | Self::MatchVariable(_)
+            | Self::Transcribe(_)
             | Self::Reject(_)
             | Self::HangUp => Vec::new(),
             Self::TimeSchedule(block) => vec![Reference::Schedule(&block.schedule)],

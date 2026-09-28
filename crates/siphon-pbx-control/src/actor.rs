@@ -1485,6 +1485,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Play { .. } => "play",
         Command::PlayTone { .. } => "play_tone",
         Command::StopPlayback => "stop_playback",
+        Command::StartTranscription { .. } => "start_transcription",
         Command::Ring { .. } => "ring",
         Command::DialOut { .. } => "dial_out",
         Command::Divert { .. } => "divert",
@@ -1508,6 +1509,7 @@ fn command_arguments(command: &Command) -> String {
     match command {
         Command::Play { prompt } => format!("prompt={prompt}"),
         Command::PlayTone { tone } => format!("tone={tone:?}"),
+        Command::StartTranscription { summarise } => format!("summarise={summarise}"),
         Command::Ring {
             targets,
             timeout_ms,

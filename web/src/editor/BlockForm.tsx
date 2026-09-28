@@ -921,6 +921,41 @@ function Settings({
         </>
       );
 
+    case "transcribe":
+      return (
+        <>
+          <div className="notice warn">
+            <Icon name="warning" />
+            <span>
+              From this step on, <b>a copy of the call's audio leaves this machine</b> — both sides of the
+              conversation, in the callers' own voices — and is sent to the recogniser this organisation has
+              set up. The transcript is made when the call ends. Nothing else in a flow does this: a call
+              that does not reach this step sends nothing.
+            </span>
+          </div>
+          <div className="field">
+            <label className="picker-row" style={{ paddingLeft: 0 }}>
+              <input
+                type="checkbox"
+                checked={block.summarise}
+                onChange={(event) => onChange({ ...block, summarise: event.target.checked })}
+              />
+              <span>Also summarise the call</span>
+            </label>
+            <span className="hint">
+              A second step, and a second decision: the finished transcript is sent to the language model this
+              organisation has set up, and its summary is kept with the call. Leave this off and the transcript
+              goes nowhere else.
+            </span>
+          </div>
+          <span className="hint">
+            Which recogniser and which language model are used is set once for the organisation, under AI
+            providers, so this step names neither. If none is set up the call takes the step's{" "}
+            <b>not transcribed</b> output and carries on.
+          </span>
+        </>
+      );
+
     case "voicemail": {
       const chosen = isOwnMailbox(block.mailbox) ? OWN_MAILBOX : block.mailbox;
       const own = chosen === OWN_MAILBOX;

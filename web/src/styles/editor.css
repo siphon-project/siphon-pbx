@@ -694,6 +694,10 @@
   background: #fbcfe8;
 }
 
+.timeline-part.family-voice_ai {
+  background: #f5d0fe;
+}
+
 .timeline-part.family-end {
   background: #e2e8f0;
 }

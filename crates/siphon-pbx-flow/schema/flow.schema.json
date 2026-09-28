@@ -68,6 +68,7 @@
         { "$ref": "#/$defs/RingGroup" },
         { "$ref": "#/$defs/Queue" },
         { "$ref": "#/$defs/DialOut" },
+        { "$ref": "#/$defs/Transcribe" },
         { "$ref": "#/$defs/Voicemail" },
         { "$ref": "#/$defs/Reject" },
         { "$ref": "#/$defs/HangUp" }
@@ -401,6 +402,20 @@
           "description": "Why the call is being diverted. It becomes the RFC 4458 cause code in History-Info (302, 486, 408, 503) and the RFC 5806 reason token in Diversion."
         },
         "ring_secs": { "type": "integer", "minimum": 1, "maximum": 600 }
+      }
+    },
+    "Transcribe": {
+      "type": "object",
+      "description": "Transcribe the call from here on, and optionally summarise it. The call carries straight on; the transcript is made when the call ends. Output ports: next, failed.",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "transcribe" },
+        "summarise": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether to also ask a language model to summarise the transcript once the call has ended. A separate decision from transcribing, because it sends the transcript to a second provider."
+        }
       }
     },
     "Voicemail": {

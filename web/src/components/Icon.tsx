@@ -74,6 +74,13 @@ const paths = {
       <path d="M4.5 11h7" />
     </>
   ),
+  // Speech becoming text: three bars of a waveform on the left, three lines of writing on the right.
+  transcript: (
+    <>
+      <path d="M2 6.5v3M4.5 4.5v7M7 6v4" />
+      <path d="M10 5h4M10 8h4M10 11h2.5" />
+    </>
+  ),
   hangup: <g transform="rotate(135 8 8)">{phone}</g>,
   flows: (
     <>
