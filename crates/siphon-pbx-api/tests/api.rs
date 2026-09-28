@@ -2789,6 +2789,96 @@ async fn a_finished_call_is_read_back_by_its_call_id() {
 }
 
 #[tokio::test]
+async fn a_calls_legs_reach_the_console_with_the_call_each_under_its_own_call_id() {
+    // The console reads a call's legs from the call it already has, so they have to be on the call log's
+    // own response: the operator opens a call and every leg it placed is there to look at.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut app) = onboard(&test).await;
+    let at: jiff::Timestamp = "2026-09-28T09:00:00Z".parse().expect("timestamp");
+    let leg = |number: &str, outcome: siphon_pbx_core::calls::LegOutcome, code: u16| {
+        siphon_pbx_core::calls::LegRecord {
+            leg_id: format!("leg-{number}"),
+            sip_call_id: format!("b2b-{number}@example.invalid"),
+            target: format!("sip:{number}@192.0.2.10:5060"),
+            aor: Some(format!("sip:{number}@office.test")),
+            extension_number: Some(number.to_owned()),
+            started_at: at,
+            ended: Some(siphon_pbx_core::calls::LegEnd {
+                outcome,
+                code: Some(code),
+                reason: Some("Request Terminated".to_owned()),
+                at,
+            }),
+        }
+    };
+    siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::calls::CallRecord {
+            tenant: tenant_of(&test, "office.test").await,
+            sip_call_id: "e2e-legs-1@example.invalid".to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            flow_id: None,
+            flow_version: 0,
+            started_at: at,
+            ended_at: at,
+            final_code: Some(200),
+            outcome: siphon_pbx_flow::executor::Outcome::Answered {
+                by: siphon_pbx_flow::ids::ExtensionId::from("202"),
+            },
+            trace: Vec::new(),
+            legs: vec![
+                leg("201", siphon_pbx_core::calls::LegOutcome::Cancelled, 487),
+                leg("202", siphon_pbx_core::calls::LegOutcome::Answered, 200),
+            ],
+        },
+    )
+    .await
+    .expect("record");
+
+    let found = app
+        .get("/api/v1/calls?call_id=e2e-legs-1%40example.invalid")
+        .await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.body);
+    assert_eq!(
+        found.body[0]["legs"],
+        json!([
+            {
+                "leg_id": "leg-201",
+                "sip_call_id": "b2b-201@example.invalid",
+                "target": "sip:201@192.0.2.10:5060",
+                "aor": "sip:201@office.test",
+                "extension_number": "201",
+                "outcome": "cancelled",
+                "code": 487,
+                "reason": "Request Terminated",
+                "started_at": "2026-09-28T09:00:00Z",
+                "ended_at": "2026-09-28T09:00:00Z",
+            },
+            {
+                "leg_id": "leg-202",
+                "sip_call_id": "b2b-202@example.invalid",
+                "target": "sip:202@192.0.2.10:5060",
+                "aor": "sip:202@office.test",
+                "extension_number": "202",
+                "outcome": "answered",
+                "code": 200,
+                "reason": "Request Terminated",
+                "started_at": "2026-09-28T09:00:00Z",
+                "ended_at": "2026-09-28T09:00:00Z",
+            },
+        ]),
+        "{}",
+        found.body
+    );
+    // And on the list, which is where the console gets the call from in the first place.
+    let listed = app.get("/api/v1/calls?hours=24&limit=10").await;
+    assert_eq!(listed.body[0]["legs"].as_array().map(Vec::len), Some(2));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn the_call_log_lists_an_organisations_own_calls_over_a_window_of_hours() {
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;

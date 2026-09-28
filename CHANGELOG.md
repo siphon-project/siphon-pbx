@@ -75,6 +75,29 @@ All notable changes to siphon-pbx are documented here. The format follows
   says so plainly, and more than one is reported as ambiguous rather than resolved by picking the first by
   name, which would send a call's audio somewhere nobody chose.
 
+- **A call keeps every leg it placed, not just the one it arrived on.** siphon-sip is a back-to-back user
+  agent, so each phone or carrier a call rings is its own SIP dialog under a Call-ID siphon-sip generated,
+  and nothing on the wire ties it to the call that placed it. Those legs were already in the capture and
+  there was no way to find them: diagnosing a ring group meant reading them out of the capture database by
+  hand, matching on timestamps. The control plane's per-branch dial events are the join, so each leg is now
+  recorded with the call — what was rung, the phone it was rung for, and what became of it — and served
+  with it on the call log.
+
+  **Which phone did what, on a ring group.** Four phones ringing and a call that went to voicemail used to
+  read as one outcome. Each branch now carries its own: answered, refused by the far end, rang out, or
+  cancelled — and that last one matters most, because siphon-sip stopping a phone because another answered
+  is nothing like the phone declining, and both used to look the same. A member nobody has registered
+  yields no branch and so gets no row: there was nothing on the wire to show.
+
+  **Which phone answered.** An answered call is recorded against the phone that actually picked up. It used
+  to be recorded against the first extension of the group, because the control plane did not say; it does,
+  from siphon-sip 1.11.0, and that is also what makes an answered call record its outcome precisely at all.
+
+  A leg's captured traffic is claimed for the organisation as the branch is created rather than at the end
+  of the call: a claim reaches only a minute back, so claiming at the end would leave a long call's leg with
+  its own INVITE outside the window and nothing able to open it. The table it lives in arrives as an
+  expanding migration, so a release that knows nothing of it keeps running.
+
 - **An INVITE from a source nothing here knows is dropped, not refused.** A SIP port reachable from the
   internet is swept for numbers to defraud, and every probe used to get a `404` — which is the one bit
   the sweep is after, since it separates a number that does not exist from one that is filtered, and it

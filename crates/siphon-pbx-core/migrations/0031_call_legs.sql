@@ -17,6 +17,10 @@
 -- also why `call_id` is a real reference and not a loose Call-ID join: unlike the capture firehose these
 -- rows are bounded by the calls that made them.
 --
+-- What cannot wait for the end of the call is the *claim* on each leg's captured traffic, which the live
+-- adapter makes as the branch is created. A claim reaches only a minute back, so one made when the call
+-- ends would leave a long call's leg with its own INVITE outside the window it opens.
+--
 -- Expanding: one new table. A release that knows nothing of it writes no legs and reads none, which is
 -- the state every call recorded before this is in. `compatible_from` stays at 27.
 CREATE TABLE call_legs (
@@ -47,14 +51,9 @@ CREATE TABLE call_legs (
     started_at timestamptz NOT NULL,
     -- When the rail reported the leg's outcome; null for a leg that never got one.
     ended_at timestamptz,
+    -- Reading a page of calls' legs, in the order they were placed, is the only query there is, and this
+    -- key serves it: no separate index, and none on `sip_call_id` either until something reads by it.
     PRIMARY KEY (call_id, position),
     CHECK (ended_at IS NULL OR ended_at >= started_at),
     CHECK ((outcome = 'ringing') = (ended_at IS NULL))
 );
-
--- A call's legs, read in the order they were placed.
-CREATE INDEX call_legs_call ON call_legs (call_id, position);
-
--- The leg a Call-ID belongs to: what the capture list uses to say that a Call-ID nobody dialled is in
--- fact one of our own legs, rather than a call of its own.
-CREATE INDEX call_legs_sip_call_id ON call_legs (sip_call_id);

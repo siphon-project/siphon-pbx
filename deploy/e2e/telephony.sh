@@ -65,10 +65,16 @@
 #                                      when a message is left in it and another when that message is
 #                                      played back, then Expires: 0 and the terminating NOTIFY
 #                                      (RFC 3842 / RFC 6665)
+#   a ring group a phone answers     one leg per branch on the call's record, each under the Call-ID
+#                                      siphon-sip generated for it: the phone that answered (last of
+#                                      the three, so the answer cannot have been guessed from the
+#                                      group's order), the registered one cancelled because it did,
+#                                      and no leg at all for the member nobody registered. The
+#                                      answering leg's own SIP and pcap read back from the call
 #
-# The ring case proves the dial verb is wired end to end against the real stack (the extension is not
-# registered, so siphon-sip answers "no contact"). Ringing a phone that actually answers, and the media
-# between the two, is proven once a registered SIPp UAS is added to this harness.
+# The offline-ring case proves the dial verb is wired end to end against the real stack (the extension is
+# not registered, so siphon-sip answers "no contact"); the ring group above is the case where a registered
+# phone actually answers and the legs of that call are read back.
 #
 # Not covered, because siphon-sip 1.8.7 cannot do it: a call arriving while siphon-pbx is away.
 # siphon-sip means to answer it 503, but the response never leaves, its script executor stalls, and
@@ -1240,16 +1246,24 @@ grep -qE '^P-Asserted-Identity: <sip:\+15550142@' <<<"$invite" ||
   fail "the forwarded call asserted no identity: $invite"
 record="$(call_record "$call_id")"
 # The caller's own 200 is what proves the far end answered and the pair was bridged, and the scenario
-# above aborts the call without one, so this step cannot pass on a forwarding that did not connect. The
-# record's own outcome is not asserted to be the answer: the control plane does not surface a dial's
-# answer on the caller's leg, so a flow waiting on one stays where it is and the caller's hang-up is what
-# ends it — the same residual that keeps an answered ring from being recorded as answered. What is
-# asserted here is what is ours: the flow it ran, the number it came in on, and a trace naming the party
-# that forwarded the call, where it went and why.
+# above aborts the call without one, so this step cannot pass on a forwarding that did not connect.
+#
+# This assertion used to read `.outcome.node == "fwd"`, because the control plane did not surface a dial's
+# answer and a flow waiting on one stayed where it was until the caller hung up. It does surface it — the
+# branch that answered is named — so the forwarding now *completes*: the flow leaves the divert block, the
+# outcome names where the call went, and the trace says the far end answered. What is asserted is the same
+# thing it always was, at the point the flow actually reaches: the flow it ran, the number it came in on,
+# who forwarded it, where to and why — plus the leg the forwarding placed, under the Call-ID siphon-sip
+# generated for it, which is the only way back to that leg's own traffic.
 jq -e --arg flow "$divert_flow" '.flow_id == $flow and .dialled_number == "+15550166"
-  and .outcome.node == "fwd"
+  and .outcome.outcome == "dialled_out" and .outcome.number == "+15550199"
   and ([.trace[] | select(.step == "note") | .text]
-       | any(contains("+15550166") and contains("+15550199") and contains("no_answer")))' \
+       | any(contains("+15550166") and contains("+15550199") and contains("no_answer")))
+  and ([.trace[] | select(.step == "note") | .text] | any(contains("+15550199") and contains("answered")))
+  and (.legs | length) == 1
+  and .legs[0].outcome == "answered" and .legs[0].code == 200
+  and (.legs[0].target | contains("+15550199"))
+  and (.legs[0].sip_call_id | length) > 0 and .legs[0].sip_call_id != .sip_call_id' \
   <<<"$record" >/dev/null || fail "the forwarded call was kept as $record"
 
 step "a carrier that takes only one of the two diversion headers is sent only that one"
@@ -1428,6 +1442,121 @@ fi
 curl --silent --show-error --fail-with-body --resolve "office.test:$port:127.0.0.1" \
   "http://office.test:$port$fresh_path" >/dev/null ||
   fail "the link a page could not spend stopped working"
+
+step "a ring group keeps one leg per branch, each under its own Call-ID, with what that phone did"
+# The gap this closes: a call detail could show only the leg the call arrived on. Every phone a ring reaches
+# is its own SIP dialog under a Call-ID siphon-sip generated, and nothing on the wire ties it to the call
+# that placed it — so the console held every one of those legs in its capture and could not say which call
+# any of them belonged to. The rail's per-branch dial events are the join, and this is where they are proven
+# against the real stack rather than against a fake.
+#
+# The group is ordered 204, 203, 202 deliberately: 202 is the phone that answers and it is dialled LAST. A
+# call recorded against the first extension of the group — which is all the record could do before the rail
+# named the branch that answered — would say 204 here.
+#   202: registered, with a SIPp phone on its port that answers.
+#   203: registered at a port nothing listens on any more, so its branch is cancelled when 202 answers.
+#   204: never registered, so it yields no branch at all and must leave no leg behind.
+# 202 keeps the credential the step above already authenticated, and is NOT issued a fresh one: siphon-sip's
+# database auth backend caches an extension's HA1 for five minutes, so a password rotated now is refused
+# until that entry expires — the new digest is checked against the old hash and the phone gets a second 401.
+# 203 has authenticated nothing in this run, so it has no cached entry and a new credential works at once.
+password_203="$(api_call POST /extensions/203/credential | jq -r .password)"
+[ -n "$password_203" ] && [ "$password_203" != null ] || fail "no credential was issued for extension 203"
+register_phone office.test 202 "$password_202" 30s 5081 || {
+  tail -n 40 "$work/sipp-register-202-5081.log" >&2
+  fail "extension 202 did not register for the ring group"
+}
+register_phone office.test 203 "$password_203" 30s 5082 || {
+  tail -n 40 "$work/sipp-register-203-5082.log" >&2
+  fail "extension 203 did not register for the ring group"
+}
+# Both bindings have to reach siphon-pbx before the call does: the ring dials the address-of-record the
+# phone registered under, and a binding that has not arrived is dialled as the built one instead.
+registered=""
+for _ in $(seq 40); do
+  registered="$(api_call GET /extensions/registrations |
+    jq -r '[.[] | select(.number == "202" or .number == "203") |
+      select((.contacts | length) >= 1) | .number] | sort | join(",")')"
+  if [ "$registered" = "202,203" ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ "$registered" = "202,203" ] ||
+  fail "the ring group's phones did not both reach siphon-pbx as registered (got: $registered)"
+group_flow="$(publish_flow '{
+  "name": "Ring group line",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550111"]}},
+    {"id": "group", "position": {"x": 200, "y": 0}, "block": {"type": "ring_group",
+      "extensions": ["204", "203", "202"], "strategy": "all", "timeout_secs": 20}},
+    {"id": "bye", "position": {"x": 400, "y": 0}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [
+    {"from": "inbound", "port": "next", "to": "group"},
+    {"from": "group", "port": "no_answer", "to": "bye"},
+    {"from": "group", "port": "busy", "to": "bye"},
+    {"from": "group", "port": "unavailable", "to": "bye"}
+  ]
+}')"
+cp "$here/phone_answers_uas.xml" "$work/scenarios/phone_answers_uas.xml"
+cp "$here/invite_ring_answered_uac.xml" "$work/scenarios/invite_ring_answered_uac.xml"
+# The phone binds the port its own registration names, which the register run above has just freed. Not
+# --rm: its log is read if the call fails, and a container removing itself races that. Its exit code is not
+# what proves anything — the caller's 200 and the legs on the record are.
+#
+# This is the first step here with two SIPp runs up at once, so their media ports have to be kept apart by
+# FOUR and not by one: SIPp reserves audio RTP, audio RTCP, video RTP and video RTCP per call from the
+# number given to -mp, so the phone's 6081 takes 6081-6084 and a caller on 6083 cannot bind.
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_uas.xml \
+  -i 127.0.0.1 -p 5081 -mi 127.0.0.1 -mp 6081 \
+  -m 1 -timeout 120s)"
+call_id="e2e-legs-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_ring_answered_uac.xml \
+  -i 127.0.0.1 -p 5085 -mi 127.0.0.1 -mp 6085 \
+  -s +15550111 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "the call to the ring group was not answered by the phone that was listening"
+fi
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+# The answer names the phone that took it, not the first of the group.
+jq -e --arg flow "$group_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "answered" and .outcome.by == "202"' <<<"$record" >/dev/null ||
+  fail "the answered ring group was kept as $record"
+# One leg per branch: the two registered phones, and nothing for the one that was never registered.
+jq -e '(.legs | length) == 2' <<<"$record" >/dev/null ||
+  fail "a ring group of two registered phones and one unregistered kept $(jq -c .legs <<<"$record")"
+jq -e 'any(.legs[]; .extension_number == "204") | not' <<<"$record" >/dev/null ||
+  fail "an extension nobody registered yielded no branch, so it must leave no leg: $(jq -c .legs <<<"$record")"
+jq -e '.legs | map(select(.extension_number == "202"))[0]
+  | .outcome == "answered" and .code == 200 and .aor == "sip:202@office.test"' <<<"$record" >/dev/null ||
+  fail "the phone that answered is not recorded as having answered: $(jq -c .legs <<<"$record")"
+# The one that mattered and could not be seen at all: siphon-sip stopping a phone because another answered
+# reads as cancelled, which is nothing like the phone itself declining.
+jq -e '.legs | map(select(.extension_number == "203"))[0] | .outcome == "cancelled"' <<<"$record" >/dev/null ||
+  fail "the branch cancelled because another answered is not recorded as cancelled: $(jq -c .legs <<<"$record")"
+# Each leg carries its own Call-ID, which is the whole point: it is not the caller's.
+jq -e --arg call "$call_id" 'all(.legs[]; .sip_call_id != $call and (.sip_call_id | length) > 0)' \
+  <<<"$record" >/dev/null || fail "a leg did not carry a Call-ID of its own: $(jq -c .legs <<<"$record")"
+# And the leg's own traffic can be read from the call, for this organisation, under that Call-ID. This is
+# what the claim on each branch is for: without it the console gets a 404 for a leg it can name.
+answered_leg="$(jq -r '.legs | map(select(.extension_number == "202"))[0].sip_call_id' <<<"$record")"
+captured api_call /captures "$answered_leg" \
+  'any(startswith("INVITE ")) and any(startswith("SIP/2.0 200"))'
+# The pcap of that leg is served too, so an operator can open it in Wireshark. More than the 24-byte file
+# header, or it is a pcap with no packet in it.
+api_call GET "/captures/exchange.pcap?id=$(uri_encoded "$answered_leg")" >"$work/answered-leg.pcap" ||
+  fail "the answering leg's pcap could not be downloaded"
+[ "$(wc -c <"$work/answered-leg.pcap")" -gt 24 ] ||
+  fail "the answering leg's pcap holds no packets"
 
 step "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"

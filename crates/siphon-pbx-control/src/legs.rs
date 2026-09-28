@@ -50,7 +50,7 @@ pub struct Legs {
     /// `leg_id` in the order the branches were created, so the record reads in ring order.
     order: Vec<String>,
     legs: HashMap<String, LegRecord>,
-    /// Branches that arrived once the call was already holding [`MAX_LEGS`].
+    /// Branches that arrived once the call was already holding as many legs as are kept.
     dropped: usize,
 }
 
@@ -109,7 +109,7 @@ impl Legs {
         self.legs.is_empty()
     }
 
-    /// How many branches were not kept because the call was already holding [`MAX_LEGS`].
+    /// How many branches were not kept because the call was already holding as many legs as are kept.
     pub fn dropped(&self) -> usize {
         self.dropped
     }
