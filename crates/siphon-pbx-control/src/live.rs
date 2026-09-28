@@ -789,6 +789,25 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_leg_is_answered_with_the_profile_that_matches_who_is_calling() {
+        // The same split an anchored prompt leg makes, and it has to be made here too: one of our own
+        // phones signals a LAN address in `c=` and needs the source hint, while a carrier signals an
+        // address its media really leaves, so hinting that one would be a guess rather than a fix.
+        // Hardcoding the hinted profile would have silently mis-aimed every inbound carrier call.
+        assert_eq!(
+            bot_profile(CallerOrigin::RegisteredPhone),
+            PHONE_VOICE_BOT_PROFILE
+        );
+        assert_eq!(bot_profile(CallerOrigin::Elsewhere), VOICE_BOT_PROFILE);
+        // And a bot leg is never answered with a prompt anchor: those set none of the WebSocket or DSP
+        // knobs, so the bot would get a leg with no detector, no canceller and the codec's own rate.
+        for caller in [CallerOrigin::RegisteredPhone, CallerOrigin::Elsewhere] {
+            assert_ne!(bot_profile(caller), ANCHOR_PROFILE);
+            assert_ne!(bot_profile(caller), PHONE_ANCHOR_PROFILE);
+        }
+    }
+
+    #[test]
     fn the_bridge_events_the_engine_sends_are_the_sdks_typed_ones_and_not_opaque_names() {
         // The regression test for a bug a live call had to find. `pump_events` matched
         // `SipEvent::Other("WsBridgeStarted")` because that is how `DialFailed` arrives, it compiled, and
