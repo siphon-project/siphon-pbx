@@ -502,6 +502,29 @@ export interface AiModel {
   updated_at: string;
 }
 
+/** Which party said something: the channel of the tee the audio came in on, never a guess. */
+export type TranscriptSpeaker = "caller" | "callee";
+
+/** One stretch of speech by one party, on the call's own clock. */
+export interface TranscriptSegment {
+  speaker: TranscriptSpeaker;
+  /** Milliseconds from the moment the transcription started, which is when the flow's step ran. */
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+/** A call's transcript, and its summary where the flow's step asked for one. */
+export interface CallTranscript {
+  call_id: string;
+  segments: TranscriptSegment[];
+  language: string | null;
+  summary: string | null;
+  /** Whether anything was dropped for being over a ceiling. Shown, so a prefix never reads as the whole. */
+  truncated: boolean;
+  created_at: string;
+}
+
 /** Text to speak with one of the organisation's voices. */
 export interface PromptFromText {
   voice_id: string;

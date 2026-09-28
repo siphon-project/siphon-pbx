@@ -38,6 +38,39 @@ All notable changes to siphon-pbx are documented here. The format follows
   announcement, an IVR menu or a queue, which do answer — the validator refuses such a flow at publishing
   time and says why, and a divert that is refused at run time anyway ends the call as a flow error naming
   the verb and the refusal rather than reporting a destination that was never reached.
+- **A transcribed call keeps its transcript, and the call log shows what was said.** One row per call,
+  written after the call is over — the recognising happens on the copy of the audio the media engine
+  streamed out while the two parties talked, so there is a transcript only once there is a whole call to
+  transcribe. It is a table of its own rather than columns on the call record, because that record is
+  written the moment a call ends and must not wait for anything.
+
+  Each stretch of speech carries **who said it**, and that comes from which channel of the stereo tee the
+  audio arrived on — channel 0 is the caller, channel 1 the callee — rather than from a model's guess at
+  who was speaking. Attribution is therefore structural and cannot be got wrong; it is also why the tee is
+  taken as two channels instead of being mixed down to one, which would have thrown the distinction away
+  and left diarisation to recover it. The two parties arrive as two separate recognitions and are merged by
+  their timestamps, which are on one clock because both channels start at the same instant of the call.
+
+  **A transcript is treated as untrusted input, because that is what it is:** it comes from a service, which
+  got it from a provider, which got it from whatever a caller chose to say into a telephone. So there is a
+  ceiling on the number of stretches, on each one's text, on the whole transcript and on the summary; what
+  is over a ceiling is cut and the transcript **records that it was cut**, because a prefix of a call that
+  reads as the whole of it is the kind of wrong nobody notices. Whole stretches go from the end, never a
+  sentence cut in half and attributed to whoever spoke it. A stretch that claims to end before it starts is
+  widened rather than losing the transcript. And the text is only ever stored and displayed: nothing
+  branches on it, no flow port depends on it and no verb is issued because of it, which is what stops a
+  caller talking the PBX into something by talking to it.
+
+  In the call log a transcribed call gains a **What was said** panel under its path, with the summary above
+  it where one was made. It is read when a call is opened rather than with the list, since a transcript is
+  the largest thing a call has and a hundred of them would be megabytes for a column nobody looked at. A
+  call with no transcript shows nothing at all — most calls are not transcribed, and a panel saying so on
+  every one of them would be noise.
+
+  A transcript belongs to its call and to one organisation: it is keyed on the call, scoped by organisation
+  in every read and write, deleted with the call, and a second post for the same call replaces it rather
+  than doubling it, so a service that retried cannot produce two.
+
 - **A Transcribe step, so a flow can have its calls transcribed and optionally summarised.** It starts the
   transcription and the call carries straight on: it does not hold the caller while anything is
   recognised, does not answer the call to do it, and costs the conversation nothing. A copy of the audio

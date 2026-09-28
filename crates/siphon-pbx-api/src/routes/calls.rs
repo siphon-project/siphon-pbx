@@ -5,9 +5,10 @@
 //! parameter, as on the capture pages.
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use siphon_pbx_core::calls::{self, Call};
+use siphon_pbx_core::transcripts::{self, StoredTranscript};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -69,5 +70,20 @@ pub async fn list(
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
     Ok(Json(
         calls::list(&state.database, &user.tenant_id, since, limit).await?,
+    ))
+}
+
+/// The transcript of one of the organisation's calls, with its summary where one was made.
+///
+/// Its own route rather than a field on the call: a transcript is the largest thing a call has and the
+/// list shows a hundred calls at a time, so it is read when one is opened and not before. Not found is the
+/// ordinary answer — a call is transcribed only where its flow had a Transcribe step in it.
+pub async fn transcript(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<StoredTranscript>> {
+    Ok(Json(
+        transcripts::get(&state.database, &user.tenant_id, &id).await?,
     ))
 }

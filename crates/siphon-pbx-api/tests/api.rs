@@ -2729,6 +2729,116 @@ async fn tenant_of(test: &TestDatabase, hostname: &str) -> siphon_pbx_core::Tena
     siphon_pbx_core::TenantId::new(id)
 }
 
+/// A transcribed call's transcript comes back on the call's own route, ordered, with its summary; a call
+/// nobody transcribed is a plain not-found, and another organisation cannot read either.
+///
+/// Not-found is the ordinary answer here, which is why it is asserted as deliberately as the success: most
+/// calls are not transcribed, and the console shows nothing at all for them rather than an empty panel.
+#[tokio::test]
+async fn a_transcript_comes_back_on_the_calls_own_route_and_only_for_its_organisation() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut app) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+
+    let at: jiff::Timestamp = "2026-09-28T09:00:00Z".parse().expect("timestamp");
+    let sip_call_id = "transcribed@example.invalid";
+    siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::calls::CallRecord {
+            tenant: tenant.clone(),
+            sip_call_id: sip_call_id.to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            flow_id: None,
+            flow_version: 0,
+            started_at: at,
+            ended_at: at,
+            final_code: Some(200),
+            outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+                node: siphon_pbx_flow::ids::NodeId::from("bye"),
+            },
+            trace: Vec::new(),
+            // No legs: this call rang nobody, and a transcript is about the audio of the call that
+            // arrived rather than the legs it placed. The two are independent, which is why a transcript
+            // reads back the same here as it would on a call that rang half the office.
+            legs: Vec::new(),
+        },
+    )
+    .await
+    .expect("record the call");
+
+    let listed = app
+        .get(&format!("/api/v1/calls?call_id={sip_call_id}"))
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let call_id = listed.body[0]["id"].as_str().expect("a call id").to_owned();
+
+    // Before anything is transcribed, the route is a plain not-found rather than an empty transcript.
+    assert_eq!(
+        app.get(&format!("/api/v1/calls/{call_id}/transcript"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    siphon_pbx_core::transcripts::store(
+        &test.database,
+        &tenant,
+        sip_call_id,
+        siphon_pbx_core::ai::transcript::Transcript {
+            segments: vec![
+                siphon_pbx_core::ai::transcript::Segment {
+                    speaker: siphon_pbx_core::ai::transcript::Speaker::Callee,
+                    start_ms: 1_500,
+                    end_ms: 2_500,
+                    text: "Good morning.".to_owned(),
+                },
+                siphon_pbx_core::ai::transcript::Segment {
+                    speaker: siphon_pbx_core::ai::transcript::Speaker::Caller,
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    text: "Hello?".to_owned(),
+                },
+            ],
+            language: Some("en".to_owned()),
+            summary: Some("A short call.".to_owned()),
+            truncated: false,
+        },
+    )
+    .await
+    .expect("store the transcript");
+
+    let read = app
+        .get(&format!("/api/v1/calls/{call_id}/transcript"))
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    // In the call's own order, with the speaker each stretch belongs to.
+    assert_eq!(read.body["segments"][0]["speaker"], json!("caller"));
+    assert_eq!(read.body["segments"][0]["text"], json!("Hello?"));
+    assert_eq!(read.body["segments"][1]["speaker"], json!("callee"));
+    assert_eq!(read.body["summary"], json!("A short call."));
+    assert_eq!(read.body["language"], json!("en"));
+    assert_eq!(read.body["truncated"], json!(false));
+
+    // The other organisation cannot read it, even knowing the id.
+    assert_eq!(
+        other
+            .get(&format!("/api/v1/calls/{call_id}/transcript"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // A malformed id is not found rather than an error.
+    assert_eq!(
+        app.get("/api/v1/calls/not-an-id/transcript").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_finished_call_is_read_back_by_its_call_id() {
     let test = TestDatabase::migrated().await.expect("test database");

@@ -1,9 +1,9 @@
 // The organisation's call log: every call its flows took, newest first. A call opens on the path it
 // took through its flow, block by block, and on its legs, each with what the capture kept of it.
 
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { ApiError, api } from "../api/client";
-import type { CallRecord, ExchangeView } from "../api/types";
+import type { CallRecord, CallTranscript, ExchangeView } from "../api/types";
 import { type Leg, callLegs, callLength, callPath, legOutcome, outcomeSentence, outcomeView, stepLabel } from "../callLog";
 import { CallQuality, Ladder, PcapLink } from "../components/Capture";
 import { Icon } from "../components/Icon";
@@ -146,6 +146,7 @@ function CallDetail({ call }: { call: CallRecord }) {
         <dd className="mono">{call.final_code ?? "none sent"}</dd>
       </dl>
       <Path call={call} directory={directory} />
+      <Transcript call={call} />
       <div className="stack-tight">
         <span className="section-title">Legs</span>
         {callLegs(call).map((leg) => (
@@ -295,6 +296,87 @@ function LegDetail({ leg }: { leg: Leg }) {
           <Ladder packets={capture.view.packets} truncated={capture.view.truncated} />
         </>
       ) : null}
+    </div>
+  );
+}
+
+/** What was said on the call, where a Transcribe step in its flow made a transcript of it.
+ *
+ * Read when a call is opened rather than with the list: a transcript is the largest thing a call has, and
+ * a hundred of them would be megabytes for a column nobody looked at. Not found is the ordinary answer and
+ * shows nothing at all — most calls are not transcribed, and a panel saying so on every one of them would
+ * be noise. */
+function Transcript({ call }: { call: CallRecord }) {
+  const [transcript, setTranscript] = useState<CallTranscript | null>(null);
+  const [looked, setLooked] = useState(false);
+
+  useEffect(() => {
+    setTranscript(null);
+    setLooked(false);
+    let current = true;
+    api.transcripts.get(call.id).then(
+      (found) => {
+        if (current) {
+          setTranscript(found);
+          setLooked(true);
+        }
+      },
+      (error) => {
+        if (!current) return;
+        setLooked(true);
+        // A call with no transcript is the normal case, not a failure worth a toast.
+        if (!(error instanceof ApiError && error.status === 404)) toastError(error);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [call.id]);
+
+  if (!looked || transcript === null) return null;
+
+  return (
+    <div className="stack-tight">
+      <span className="section-title">
+        What was said
+        {transcript.language ? <span className="mono faint"> {transcript.language}</span> : null}
+      </span>
+      {transcript.summary ? (
+        <div className="card" style={{ padding: "12px 14px" }}>
+          <span className="label">Summary</span>
+          <p style={{ margin: "4px 0 0" }}>{transcript.summary}</p>
+        </div>
+      ) : null}
+      {transcript.truncated ? (
+        <div className="notice warn">
+          <Icon name="warning" />
+          <span>
+            This call was longer than a transcript is kept for. What is below is the start of the
+            conversation, not the whole of it.
+          </span>
+        </div>
+      ) : null}
+      {transcript.segments.length === 0 ? (
+        <span className="hint">Nothing was said on this call that could be transcribed.</span>
+      ) : (
+        <div className="card" style={{ padding: "12px 14px" }}>
+          <dl className="review" style={{ gridTemplateColumns: "96px 1fr", rowGap: 6 }}>
+            {transcript.segments.map((segment, index) => (
+              <Fragment key={`${segment.start_ms}-${segment.speaker}-${index}`}>
+                <dt className="mono" style={{ whiteSpace: "nowrap" }}>
+                  <span className={segment.speaker === "caller" ? "c-start" : "c-people"}>
+                    {segment.speaker === "caller" ? "Caller" : "Callee"}
+                  </span>
+                  <span className="faint"> {offset(segment.start_ms)}</span>
+                </dt>
+                {/* Speech, and nothing else. React escapes it, and nothing here reads it as markup or acts
+                    on it: a transcript is whatever a caller chose to say into a telephone. */}
+                <dd>{segment.text}</dd>
+              </Fragment>
+            ))}
+          </dl>
+        </div>
+      )}
     </div>
   );
 }

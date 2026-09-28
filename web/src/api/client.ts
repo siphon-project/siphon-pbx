@@ -12,6 +12,7 @@ import type {
   ApiToken,
   AssertionCredentialJSON,
   CallRecord,
+  CallTranscript,
   CreationOptionsJSON,
   CredentialState,
   DiallingPlanState,
@@ -357,6 +358,12 @@ export const api = {
     createModel: (settings: AiModelSettings) => post<AiModel>("/ai/models", settings),
     updateModel: (id: string, settings: AiModelSettings) => put<AiModel>(`/ai/models/${segment(id)}`, settings),
     removeModel: (id: string) => remove(`/ai/models/${segment(id)}`),
+  },
+
+  transcripts: {
+    /** A call's transcript. 404 is the ordinary answer: a call is transcribed only where its flow had a
+     *  Transcribe step in it. */
+    get: (callId: string) => get<CallTranscript>(`/calls/${segment(callId)}/transcript`),
   },
 
   mailboxes: {

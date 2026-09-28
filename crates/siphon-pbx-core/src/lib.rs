@@ -52,6 +52,7 @@ pub mod testing;
 pub mod time;
 pub mod toggles;
 pub mod totp;
+pub mod transcripts;
 pub mod trunk_hosts;
 pub mod trunks;
 pub mod voice_bots;

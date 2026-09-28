@@ -307,6 +307,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 27,
         sql: include_str!("../migrations/0032_voice_bots.sql"),
     },
+    // Expanding: it adds the one table a call's transcript and its summary live in. A release that knows
+    // nothing of it writes none and reads none, and a call's own record is untouched either way.
+    Migration {
+        version: 33,
+        name: "call transcripts",
+        compatible_from: 27,
+        sql: include_str!("../migrations/0033_call_transcripts.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

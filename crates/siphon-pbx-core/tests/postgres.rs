@@ -14,6 +14,7 @@ use siphon_pbx_core::ai::providers::{
     VoiceSettings,
 };
 use siphon_pbx_core::ai::speech;
+use siphon_pbx_core::ai::transcript::{Segment, Speaker, Transcript};
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
 use siphon_pbx_core::audit::{self, Actor, AuditScope};
 use siphon_pbx_core::calls::{self, CallRecord};
@@ -45,6 +46,7 @@ use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
 use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::toggles::{self, ToggleSettings};
+use siphon_pbx_core::transcripts;
 use siphon_pbx_core::trunk_hosts;
 use siphon_pbx_core::trunks::{
     self, Authentication, Direction, DiversionHeaders, Identification, Password, Transport, Trunk,
@@ -1216,11 +1218,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 32 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // to 33 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
     // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
     // headers a trunk sends, the recognisers and language models on those providers, the legs a call
-    // placed, and where its voice bot is. No mailbox reads any of them.
-    assert_eq!(report.applied, vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32]);
+    // placed, where its voice bot is, and where a call's transcript is kept. No mailbox reads any of them.
+    assert_eq!(
+        report.applied,
+        vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]
+    );
     drop(connection);
 
     let listed = extensions::list(&test.database, &tenant)
@@ -3214,8 +3219,8 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
         // 27 repartitions the captured traffic; 28 to 32 ride along and add an organisation's AI
         // providers, the diversion headers a trunk sends, the models on those providers, the legs a call
-        // placed and its voice-bot endpoint, none of which a capture reads.
-        assert_eq!(report.applied, vec![27, 28, 29, 30, 31, 32]);
+        // placed, its voice-bot endpoint and a call's transcript, none of which a capture reads.
+        assert_eq!(report.applied, vec![27, 28, 29, 30, 31, 32, 33]);
     }
 
     // Every partition is a day now, and no month is left for the sweep to wait a month on.
@@ -13262,6 +13267,198 @@ async fn a_recogniser_and_a_language_model_are_set_up_on_the_providers_that_serv
             .len(),
         2
     );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A call's transcript is stored against the call, scoped to the organisation, bounded on the way in, and
+/// replaced rather than doubled when the service that produced it posts twice.
+///
+/// The transcript arrives from a service, which got it from a provider, which got it from whatever a caller
+/// said into a telephone — so every assertion here is about what happens to input nobody here wrote.
+#[tokio::test]
+async fn a_calls_transcript_is_stored_against_it_and_is_the_organisations_alone() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+
+    let call = CallRecord {
+        tenant: tenant.clone(),
+        sip_call_id: "b2b-transcribed@invalid".to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        flow_id: None,
+        flow_version: 0,
+        started_at: jiff::Timestamp::now(),
+        ended_at: jiff::Timestamp::now(),
+        final_code: Some(200),
+        outcome: Outcome::HungUp {
+            node: NodeId::from("bye"),
+        },
+        trace: Vec::new(),
+        // No legs: this call rang nobody. A transcript is about the audio of the call that arrived, not
+        // about the legs it placed, so the two are independent — which is the point worth having a
+        // fixture for rather than a comment.
+        legs: Vec::new(),
+    };
+    calls::record(database, &call)
+        .await
+        .expect("record the call");
+
+    // Out of order and untrimmed, as two separate recognitions merged by a service would be.
+    let given = Transcript {
+        segments: vec![
+            Segment {
+                speaker: Speaker::Callee,
+                start_ms: 1_500,
+                end_ms: 2_500,
+                text: "  Good morning.  ".to_owned(),
+            },
+            Segment {
+                speaker: Speaker::Caller,
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "Hello?".to_owned(),
+            },
+        ],
+        language: Some("en".to_owned()),
+        summary: Some("A short call about an order.".to_owned()),
+        truncated: false,
+    };
+    let stored = transcripts::store(database, &tenant, &call.sip_call_id, given)
+        .await
+        .expect("store the transcript");
+    // Ordered by the call's own clock, and trimmed.
+    assert_eq!(stored.segments.len(), 2);
+    assert_eq!(stored.segments[0].speaker, Speaker::Caller);
+    assert_eq!(stored.segments[1].text, "Good morning.");
+    assert_eq!(stored.language.as_deref(), Some("en"));
+    assert_eq!(
+        stored.summary.as_deref(),
+        Some("A short call about an order.")
+    );
+    assert!(!stored.truncated);
+    assert_eq!(stored.as_text(), "Caller: Hello?\nCallee: Good morning.");
+
+    // It reads back by the call's id, which is what the call log opens it with.
+    let read = transcripts::get(database, &tenant, &stored.call_id)
+        .await
+        .expect("read it back");
+    assert_eq!(read, stored);
+    assert_eq!(
+        transcripts::which_have_one(database, &tenant, std::slice::from_ref(&stored.call_id))
+            .await
+            .expect("which have one"),
+        vec![stored.call_id.clone()]
+    );
+
+    // A service that retried its post replaces the transcript rather than adding a second one.
+    let again = Transcript {
+        segments: vec![Segment {
+            speaker: Speaker::Caller,
+            start_ms: 0,
+            end_ms: 500,
+            text: "Hello, are you there?".to_owned(),
+        }],
+        language: None,
+        summary: None,
+        truncated: false,
+    };
+    let replaced = transcripts::store(database, &tenant, &call.sip_call_id, again)
+        .await
+        .expect("store it again");
+    assert_eq!(replaced.call_id, stored.call_id);
+    assert_eq!(replaced.segments.len(), 1);
+    // The summary went with it rather than being left behind from the first post.
+    assert_eq!(replaced.summary, None);
+    assert_eq!(replaced.language, None);
+
+    // A Call-ID nothing here placed has no call to attach to.
+    assert!(matches!(
+        transcripts::store(
+            database,
+            &tenant,
+            "never-happened@invalid",
+            Transcript {
+                segments: Vec::new(),
+                language: None,
+                summary: None,
+                truncated: false,
+            },
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Another organisation cannot read it, and cannot attach one to this organisation's call either — the
+    // Call-ID is looked up within the organisation, so it simply is not found there.
+    let other = TenantId::new(
+        database
+            .get()
+            .await
+            .expect("connection")
+            .query_one(
+                "INSERT INTO tenants (name, time_zone) VALUES ('Other Office', 'Europe/Amsterdam')
+                 RETURNING id::text",
+                &[],
+            )
+            .await
+            .expect("second organisation")
+            .get::<_, String>(0),
+    );
+    assert!(matches!(
+        transcripts::get(database, &other, &stored.call_id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(
+        transcripts::which_have_one(database, &other, std::slice::from_ref(&stored.call_id))
+            .await
+            .expect("which have one")
+            .is_empty()
+    );
+    assert!(matches!(
+        transcripts::store(
+            database,
+            &other,
+            &call.sip_call_id,
+            Transcript {
+                segments: Vec::new(),
+                language: None,
+                summary: None,
+                truncated: false,
+            },
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+
+    // A malformed id is "not found" rather than a database error.
+    assert!(matches!(
+        transcripts::get(database, &tenant, "../../etc/passwd").await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(
+        transcripts::which_have_one(database, &tenant, &["../../etc/passwd".to_owned()])
+            .await
+            .expect("which have one")
+            .is_empty()
+    );
+
+    // A call taken away takes its transcript with it: a transcript of a call nobody has is nobody's.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "DELETE FROM calls WHERE id = $1::text::uuid",
+            &[&stored.call_id],
+        )
+        .await
+        .expect("delete the call");
+    assert!(matches!(
+        transcripts::get(database, &tenant, &stored.call_id).await,
+        Err(Error::NotFound(_))
+    ));
 
     test.finish().await.expect("cleanup");
 }
