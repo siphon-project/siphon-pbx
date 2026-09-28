@@ -1065,6 +1065,11 @@ jq -e --arg flow "$voice_flow" '.final_code == 200 and .flow_id == $flow
   <<<"$record" >/dev/null || fail "the spoken-menu call was kept as $record"
 # The engine says it opened the bridge, which is the line that tells a broken bot from a broken media path.
 wait_for_logged siphon-pbx "the media engine opened the voice bot's socket" 1
+printf '   (the bot heard %s frames and spoke %s, at %s Hz; the call left by %s)\n' \
+  "$(jq -r '.audio_frames_in' <<<"$seen")" \
+  "$(jq -r '.audio_frames_out' <<<"$seen")" \
+  "$(jq -r '.start.media.sampleRate' <<<"$seen")" \
+  "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
 
 step "an option the menu does not declare cannot route a live call, and takes its no-match port"
 # THE POINT OF THE BLOCK, on the wire: the bot answers with a department that exists in the world and not
@@ -1084,6 +1089,9 @@ jq -e --arg flow "$voice_flow" '.final_code == 200 and .flow_id == $flow
 jq -e '.trace | any(.step == "left" and .port == "no_match"
   and (.reason | contains("finance") and contains("does not offer")))' <<<"$record" >/dev/null ||
   fail "the trace does not say the bot's answer was not on offer: $record"
+printf '   (the bot reported an option the menu does not draw; the call left by %s, not %s)\n' \
+  "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")" \
+  "finance"
 
 step "a bot that cannot serve the call takes the block's unavailable port"
 call_id="e2e-voice-failed-$run@example.invalid"
