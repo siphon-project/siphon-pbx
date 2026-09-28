@@ -1216,11 +1216,11 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 31 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // to 32 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
     // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
-    // headers a trunk sends, the recognisers and language models on those providers, and the legs a call
-    // placed. No mailbox reads any of them.
-    assert_eq!(report.applied, vec![23, 24, 25, 26, 27, 28, 29, 30, 31]);
+    // headers a trunk sends, the recognisers and language models on those providers, the legs a call
+    // placed, and where its voice bot is. No mailbox reads any of them.
+    assert_eq!(report.applied, vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32]);
     drop(connection);
 
     let listed = extensions::list(&test.database, &tenant)
@@ -3212,10 +3212,10 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 to 31 ride along and add an organisation's AI
-        // providers, the diversion headers a trunk sends, the models on those providers and the legs a
-        // call placed, none of which a capture reads.
-        assert_eq!(report.applied, vec![27, 28, 29, 30, 31]);
+        // 27 repartitions the captured traffic; 28 to 32 ride along and add an organisation's AI
+        // providers, the diversion headers a trunk sends, the models on those providers, the legs a call
+        // placed and its voice-bot endpoint, none of which a capture reads.
+        assert_eq!(report.applied, vec![27, 28, 29, 30, 31, 32]);
     }
 
     // Every partition is a day now, and no month is left for the sweep to wait a month on.
