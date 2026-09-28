@@ -27,6 +27,17 @@ All notable changes to siphon-pbx are documented here. The format follows
   from `SIPHON_PBX_SIP_HTTP_LISTEN`. Changing it on one side only is no longer possible, and a listener
   that cannot bind stops siphon-sip at startup instead of leaving the route quietly unreachable.
 
+  **A call out presents the identity this side already asked for.** Each branch names a whole URI, and
+  until now only its user part survived: the host was rewritten to the address this machine advertises,
+  and the calling extension's display name was left beside it, so a carrier was shown
+  `"203" <sip:account@<advertised address>>` where `<sip:account@<the carrier's own host>>` was meant.
+  The host is honoured from this release, the display name is dropped unless one is named, and the
+  number asserted beside it goes out bracketed as RFC 3325 section 9.1 writes it rather than bare.
+  Nothing changed here to get that; the branch was always built this way. **The end-to-end carrier
+  answers the call and carries its audio but asserts nothing about these two headers, so what a real
+  carrier makes of them is still a live test** — the same gap that a SIPp carrier checking the `From`
+  user would close.
+
   The release refuses at load any transport it cannot register or dial over — a mistake that used to
   parse and then carry a carrier's traffic in the clear over UDP. Nothing here renders one: a trunk
   offers exactly `udp`, `tcp` and `tls`, the carriers served to siphon-sip name the same three, and the
