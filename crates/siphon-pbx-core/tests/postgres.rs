@@ -10,7 +10,8 @@
 use serde_json::{Value, json};
 use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged, ResetFor};
 use siphon_pbx_core::ai::providers::{
-    self as providers, ApiKey, Hosting, ProviderKind, ProviderSettings, VoiceSettings,
+    self as providers, ApiKey, Capability, Hosting, ModelSettings, ProviderKind, ProviderSettings,
+    VoiceSettings,
 };
 use siphon_pbx_core::ai::speech;
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
@@ -51,8 +52,8 @@ use siphon_pbx_core::trunks::{
 };
 use siphon_pbx_core::webauthn::Refusal;
 use siphon_pbx_core::{
-    AiProviderId, AiVoiceId, ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId, base64url,
-    directory, instances, password, prompts, queues, sessions, sip_credentials, totp,
+    AiModelId, AiProviderId, AiVoiceId, ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId,
+    base64url, directory, instances, password, prompts, queues, sessions, sip_credentials, totp,
 };
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
@@ -1215,10 +1216,11 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 29 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
-    // the day a captured packet is partitioned into, an organisation's AI providers, and which diversion
-    // headers a trunk sends. No mailbox reads any of them.
-    assert_eq!(report.applied, vec![23, 24, 25, 26, 27, 28, 29]);
+    // to 30 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
+    // headers a trunk sends, and the recognisers and language models on those providers. No mailbox
+    // reads any of them.
+    assert_eq!(report.applied, vec![23, 24, 25, 26, 27, 28, 29, 30]);
     drop(connection);
 
     let listed = extensions::list(&test.database, &tenant)
@@ -3210,9 +3212,10 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 and 29 ride along and add an organisation's AI
-        // providers and the diversion headers a trunk sends, neither of which a capture reads.
-        assert_eq!(report.applied, vec![27, 28, 29]);
+        // 27 repartitions the captured traffic; 28 to 30 ride along and add an organisation's AI
+        // providers, the diversion headers a trunk sends and the models on those providers, none of
+        // which a capture reads.
+        assert_eq!(report.applied, vec![27, 28, 29, 30]);
     }
 
     // Every partition is a day now, and no month is left for the sweep to wait a month on.
@@ -12242,6 +12245,22 @@ fn voice_settings(
     }
 }
 
+fn model_settings(
+    name: &str,
+    capability: Capability,
+    provider: &AiProviderId,
+    model: &str,
+    language: Option<&str>,
+) -> ModelSettings {
+    ModelSettings {
+        name: name.to_owned(),
+        capability,
+        provider_id: provider.clone(),
+        model: model.to_owned(),
+        language: language.map(str::to_owned),
+    }
+}
+
 /// A provider's key as it is stored, sealed.
 async fn stored_api_key(test: &TestDatabase, id: &AiProviderId) -> Option<Vec<u8>> {
     test.database
@@ -12734,6 +12753,316 @@ async fn providers_and_voices_are_per_organisation_and_local_is_configured_like_
             .expect("list")
             .len(),
         1
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A recogniser and a language model are set up on the organisation's own providers, checked against what
+/// each provider's kind actually serves, and reachable only by the organisation that owns them.
+///
+/// The pair (kind, capability) is the whole point of the model: one account can hold a recogniser and a
+/// language model at once, a provider that serves neither must refuse both, and a voice must refuse a
+/// provider that does not speak. Each of those is a way a feature could look configured and not work.
+#[tokio::test]
+async fn a_recogniser_and_a_language_model_are_set_up_on_the_providers_that_serve_them() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x3c; 32]);
+
+    // One provider serving all three, which is what a self-hosted endpoint looks like, and one serving
+    // only a language model.
+    let anything = providers::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &provider_settings(
+            "Our own box",
+            ProviderKind::OpenAiCompatible,
+            Hosting::Local,
+            "http://127.0.0.1:8000",
+            None,
+        ),
+    )
+    .await
+    .expect("the local provider");
+    let reasoning = providers::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &provider_settings(
+            "Reasoning",
+            ProviderKind::Anthropic,
+            Hosting::Cloud,
+            "https://api.example.com",
+            Some("sk-the-key"),
+        ),
+    )
+    .await
+    .expect("the language-model provider");
+    // The provider answer carries what its kind serves and what each of those sends off the machine, so
+    // the console never has to hold a copy of either.
+    assert_eq!(anything.capabilities.len(), 3);
+    assert_eq!(reasoning.capabilities.len(), 1);
+    assert_eq!(
+        reasoning.capabilities[0].capability,
+        Capability::LanguageModel
+    );
+    assert!(reasoning.capabilities[0].sends_call_content);
+    assert_eq!(reasoning.models, 0);
+
+    // A recogniser, with the language its provider should expect.
+    let recogniser = providers::create_model(
+        database,
+        by,
+        &tenant,
+        &model_settings(
+            "Office recogniser",
+            Capability::SpeechToText,
+            &anything.id,
+            "a-recognition-model",
+            Some("nl"),
+        ),
+    )
+    .await
+    .expect("a recogniser");
+    assert_eq!(recogniser.provider_name, "Our own box");
+    assert_eq!(recogniser.endpoint_host, "127.0.0.1");
+    assert_eq!(
+        recogniser.endpoint_url,
+        "http://127.0.0.1:8000/v1/audio/transcriptions"
+    );
+    assert_eq!(recogniser.language.as_deref(), Some("nl"));
+    // The disclosure travels with the model, and for a recogniser it has to say what it sends.
+    assert!(recogniser.sends.contains("audio"), "{}", recogniser.sends);
+
+    let summariser = providers::create_model(
+        database,
+        by,
+        &tenant,
+        &model_settings(
+            "Office summariser",
+            Capability::LanguageModel,
+            &reasoning.id,
+            "a-language-model",
+            None,
+        ),
+    )
+    .await
+    .expect("a language model");
+    assert_eq!(
+        summariser.endpoint_url,
+        "https://api.example.com/v1/messages"
+    );
+    assert!(
+        summariser.sends.contains("transcript"),
+        "{}",
+        summariser.sends
+    );
+
+    // A provider that does not serve the capability asked for is refused, and the message names both
+    // halves so an administrator can tell which one to change.
+    let refused = providers::create_model(
+        database,
+        by,
+        &tenant,
+        &model_settings(
+            "Wrong way round",
+            Capability::SpeechToText,
+            &reasoning.id,
+            "a-recognition-model",
+            None,
+        ),
+    )
+    .await;
+    match refused {
+        Err(Error::Invalid(message)) => {
+            assert!(message.contains("speech-to-text"), "{message}");
+            assert!(message.contains("language-model"), "{message}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // And a voice is refused on it too, for the same reason in the other direction.
+    assert!(matches!(
+        providers::create_voice(
+            database,
+            by,
+            &tenant,
+            &voice_settings("Not a voice", &reasoning.id, "a-model", None)
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    // Which is only meaningful because a voice on a provider that DOES speak succeeds.
+    providers::create_voice(
+        database,
+        by,
+        &tenant,
+        &voice_settings("Receptionist", &anything.id, "a-model", Some("a-voice")),
+    )
+    .await
+    .expect("a voice on a provider that speaks");
+
+    // A language belongs to a recogniser, in Rust and in the column. Both are checked, because the
+    // column is what protects a row written by anything but this code.
+    assert!(matches!(
+        providers::create_model(
+            database,
+            by,
+            &tenant,
+            &model_settings(
+                "Spoken to in Dutch",
+                Capability::LanguageModel,
+                &reasoning.id,
+                "a-language-model",
+                Some("nl"),
+            ),
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    let by_hand = database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO ai_models (tenant_id, provider_id, capability, name, model, language)
+             VALUES ($1::text::uuid, $2::text::uuid, 'language-model', 'By hand', 'a-model', 'nl')",
+            &[&tenant.as_str(), &reasoning.id.as_str()],
+        )
+        .await;
+    assert!(
+        by_hand.is_err(),
+        "the column took a language on a language model"
+    );
+
+    // The organisation's one recogniser is what a step with no model named finds.
+    let configured =
+        providers::configured_model_for(database, Some(&key), &tenant, Capability::SpeechToText)
+            .await
+            .expect("the organisation's recogniser");
+    assert_eq!(configured.model_name, "Office recogniser");
+    assert_eq!(configured.language.as_deref(), Some("nl"));
+    // Two of them is ambiguous and says so rather than picking one, which would transcribe a call
+    // somewhere nobody chose.
+    providers::create_model(
+        database,
+        by,
+        &tenant,
+        &model_settings(
+            "A second recogniser",
+            Capability::SpeechToText,
+            &anything.id,
+            "another-model",
+            None,
+        ),
+    )
+    .await
+    .expect("a second recogniser");
+    assert!(matches!(
+        providers::configured_model_for(database, Some(&key), &tenant, Capability::SpeechToText)
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    // And none configured says so rather than failing as something internal.
+    assert!(matches!(
+        providers::configured_model_for(database, Some(&key), &tenant, Capability::TextToSpeech)
+            .await,
+        Err(Error::Invalid(_))
+    ));
+
+    // A model carries its provider's key, opened, so a caller never opens one itself.
+    let configured = providers::configured_model(database, Some(&key), &tenant, &summariser.id)
+        .await
+        .expect("the summariser");
+    assert_eq!(configured.kind, ProviderKind::Anthropic);
+    assert_eq!(configured.capability, Capability::LanguageModel);
+    assert_eq!(configured.base_url, "https://api.example.com");
+    assert!(configured.api_key.is_some());
+    // A model as read back carries no key and no field for one.
+    let json = serde_json::to_string(&summariser).expect("serialize");
+    assert!(!json.contains("sk-the-key"), "the key leaks into {json}");
+    assert!(!json.contains("api_key"), "{json}");
+
+    // Another organisation sees none of it and cannot reach any of it by id.
+    let other = TenantId::new(
+        database
+            .get()
+            .await
+            .expect("connection")
+            .query_one(
+                "INSERT INTO tenants (name, time_zone) VALUES ('Other Office', 'Europe/Amsterdam')
+                 RETURNING id::text",
+                &[],
+            )
+            .await
+            .expect("second organisation")
+            .get::<_, String>(0),
+    );
+    assert!(
+        providers::list_models(database, &other)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert!(matches!(
+        providers::delete_model(database, by, &other, &recogniser.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        providers::create_model(
+            database,
+            by,
+            &other,
+            &model_settings(
+                "Borrowed",
+                Capability::SpeechToText,
+                &anything.id,
+                "a-model",
+                None
+            ),
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    // A malformed id is "not found" rather than a database error.
+    assert!(matches!(
+        providers::configured_model(
+            database,
+            Some(&key),
+            &tenant,
+            &AiModelId::new("../../etc/passwd")
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+
+    // The provider's count includes its models, which is what the console shows before deleting one.
+    assert_eq!(
+        providers::get(database, &tenant, &anything.id)
+            .await
+            .expect("read back")
+            .models,
+        2
+    );
+    // Deleting a provider takes its models with it, the same way it takes its voices.
+    providers::delete(database, by, &tenant, &reasoning.id)
+        .await
+        .expect("delete the provider");
+    assert!(matches!(
+        providers::configured_model(database, Some(&key), &tenant, &summariser.id).await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(
+        providers::list_models(database, &tenant)
+            .await
+            .expect("list")
+            .len(),
+        2
     );
 
     test.finish().await.expect("cleanup");

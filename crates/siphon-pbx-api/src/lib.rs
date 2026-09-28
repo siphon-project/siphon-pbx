@@ -442,6 +442,16 @@ pub fn router(state: AppState) -> Router {
             "/ai/voices/{id}",
             put(routes::ai::update_voice).delete(routes::ai::delete_voice),
         )
+        // The recognisers and language models on those same providers. Beside the voices rather than
+        // under them: a voice speaks and these two do not, and one provider can hold one of each.
+        .route(
+            "/ai/models",
+            get(routes::ai::list_models).post(routes::ai::create_model),
+        )
+        .route(
+            "/ai/models/{id}",
+            put(routes::ai::update_model).delete(routes::ai::delete_model),
+        )
         .route("/calls", get(routes::calls::list))
         .route("/captures", get(routes::captures::list))
         .route("/captures/exchange", get(routes::captures::exchange))

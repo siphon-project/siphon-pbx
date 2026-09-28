@@ -277,6 +277,18 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 27,
         sql: include_str!("../migrations/0029_diversion_headers.sql"),
     },
+    // Expanding: it adds the table the models for recognising speech and for asking a language model
+    // live in, beside the voices from 28, and widens one CHECK so a provider's kind may be a fourth one.
+    // A release that knows nothing of it sets none up. The one thing such a release cannot do is read a
+    // provider stored under the new kind — its own list of kinds does not have it, so it reports that row
+    // as corrupt — which affects the AI providers page and nothing a call goes through, so it does not
+    // contract. `compatible_from` stays at 27, which 27 itself raised it to.
+    Migration {
+        version: 30,
+        name: "ai models",
+        compatible_from: 27,
+        sql: include_str!("../migrations/0030_ai_models.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

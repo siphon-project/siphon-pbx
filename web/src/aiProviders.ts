@@ -3,6 +3,10 @@
 // missing, and what would be unsafe to send, before anything is sent.
 
 import type {
+  AiCapability,
+  AiCapabilityDescription,
+  AiModel,
+  AiModelSettings,
   AiProvider,
   AiProviderHosting,
   AiProviderKind,
@@ -21,7 +25,37 @@ export const PROVIDER_KINDS: { value: AiProviderKind; label: string }[] = [
   { value: "cartesia", label: "Cartesia" },
   { value: "deepgram", label: "Deepgram" },
   { value: "openai-compatible", label: "OpenAI-compatible" },
+  { value: "anthropic", label: "Anthropic" },
 ];
+
+/** What each capability is called, and what a model set up for it is *for*. The sentence about what
+ *  leaves the machine is NOT here: it comes from the server (`AiCapabilityDescription.sends`), so the
+ *  claim an administrator reads cannot drift from the code that builds the request. */
+export const CAPABILITIES: { value: AiCapability; label: string; what: string }[] = [
+  {
+    value: "text-to-speech",
+    label: "Speaking text",
+    what: "Writing a prompt instead of recording one.",
+  },
+  {
+    value: "speech-to-text",
+    label: "Recognising speech",
+    what: "Transcribing a call, where a flow has a Transcribe step in it.",
+  },
+  {
+    value: "language-model",
+    label: "A language model",
+    what: "Summarising a call's transcript, where the Transcribe step asks for a summary.",
+  },
+];
+
+export function capabilityLabel(capability: AiCapability): string {
+  return CAPABILITIES.find((candidate) => candidate.value === capability)?.label ?? capability;
+}
+
+/** The capabilities a model can be set up for. Speaking is not one: a voice carries a voice identifier
+ *  beside its model and lives in the prompt editor, so it has a list of its own. */
+export const MODEL_CAPABILITIES: AiCapability[] = ["speech-to-text", "language-model"];
 
 export const HOSTINGS: { value: AiProviderHosting; label: string; hint: string }[] = [
   {
@@ -120,13 +154,41 @@ export function mayCarryAKey(baseUrl: string): boolean {
   return endpoint.secure || isLoopbackHost(endpoint.host);
 }
 
-/** The whole URL a generation will use, so an administrator sees where the text goes rather than
- *  guessing at it; null while the base URL is not one yet. */
-export function speechUrl(form: AiProviderForm, kinds: AiProviderKindDescription[]): string | null {
-  const endpoint = endpointOf(form.baseUrl);
+/** What a kind serves, as the server describes it. Empty while the catalogue has not loaded. */
+export function capabilitiesOf(
+  kind: AiProviderKind,
+  kinds: AiProviderKindDescription[],
+): AiCapabilityDescription[] {
+  return kinds.find((candidate) => candidate.kind === kind)?.capabilities ?? [];
+}
+
+/** Whether a kind serves `capability` at all. */
+export function kindServes(
+  kind: AiProviderKind,
+  capability: AiCapability,
+  kinds: AiProviderKindDescription[],
+): boolean {
+  return capabilitiesOf(kind, kinds).some((candidate) => candidate.capability === capability);
+}
+
+/** The whole URL a call for `capability` will use, so an administrator sees where what they are agreeing
+ *  to actually goes rather than guessing at it; null while the base URL is not one yet, or where this kind
+ *  does not serve that capability. */
+export function capabilityUrl(
+  baseUrl: string,
+  kind: AiProviderKind,
+  capability: AiCapability,
+  kinds: AiProviderKindDescription[],
+): string | null {
+  const endpoint = endpointOf(baseUrl);
   if (!endpoint) return null;
-  const path = kinds.find((candidate) => candidate.kind === form.kind)?.speech_path;
-  return path ? `${form.baseUrl.trim().replace(/\/+$/, "")}${path}` : null;
+  const path = capabilitiesOf(kind, kinds).find((candidate) => candidate.capability === capability)?.path;
+  return path ? `${baseUrl.trim().replace(/\/+$/, "")}${path}` : null;
+}
+
+/** The whole URL a generation will use. Kept for the provider form, which shows where speech goes. */
+export function speechUrl(form: AiProviderForm, kinds: AiProviderKindDescription[]): string | null {
+  return capabilityUrl(form.baseUrl, form.kind, "text-to-speech", kinds);
 }
 
 /** Why a provider form cannot be sent yet, in the order to fix them; empty when it can. `stored` is the
@@ -216,6 +278,86 @@ export function voiceProblems(
   if (!form.model.trim()) problems.push("Give the provider's model identifier.");
   if (needsAVoiceIdentifier(form, providers, kinds) && !form.voice.trim()) {
     problems.push("This provider needs a voice identifier beside the model.");
+  }
+  return problems;
+}
+
+/** A model's form as typed. */
+export interface AiModelForm {
+  name: string;
+  capability: AiCapability;
+  providerId: string;
+  model: string;
+  language: string;
+}
+
+/** A blank form, opened on the first provider that can serve `capability` where there is one. Opening it
+ *  on a provider that cannot serve what is asked for would show a refusal before anything was typed. */
+export function blankModelForm(
+  providers: AiProvider[],
+  kinds: AiProviderKindDescription[],
+  capability: AiCapability = "speech-to-text",
+): AiModelForm {
+  const able = providers.filter((provider) => kindServes(provider.kind, capability, kinds));
+  return {
+    name: "",
+    capability,
+    providerId: able[0]?.id ?? providers[0]?.id ?? "",
+    model: "",
+    language: "",
+  };
+}
+
+export function modelForm(model: AiModel): AiModelForm {
+  return {
+    name: model.name,
+    capability: model.capability,
+    providerId: model.provider_id,
+    model: model.model,
+    language: model.language ?? "",
+  };
+}
+
+/** Whether a model set up for this capability takes a language, which only a recogniser does. */
+export function takesALanguage(capability: AiCapability): boolean {
+  return capability === "speech-to-text";
+}
+
+export function modelSettings(form: AiModelForm): AiModelSettings {
+  return {
+    name: form.name.trim(),
+    capability: form.capability,
+    provider_id: form.providerId,
+    model: form.model.trim(),
+    language: takesALanguage(form.capability) && form.language.trim() !== "" ? form.language.trim() : null,
+  };
+}
+
+/** Why a model form cannot be sent yet, in the order to fix them; empty when it can. The same rules the
+ *  server holds, so a refusal is rare rather than the normal way to find out. */
+export function modelProblems(
+  form: AiModelForm,
+  providers: AiProvider[],
+  kinds: AiProviderKindDescription[],
+): string[] {
+  const problems: string[] = [];
+  if (!form.name.trim()) problems.push("Give it a name.");
+  if (!form.providerId) problems.push("Choose the provider it is on.");
+  const provider = providers.find((candidate) => candidate.id === form.providerId);
+  if (provider && !kindServes(provider.kind, form.capability, kinds)) {
+    const serves = capabilitiesOf(provider.kind, kinds)
+      .map((candidate) => capabilityLabel(candidate.capability).toLowerCase())
+      .join(" and ");
+    problems.push(
+      `“${provider.name}” does not do ${capabilityLabel(form.capability).toLowerCase()}; it does ${serves}.`,
+    );
+  }
+  if (!form.model.trim()) problems.push("Give the provider's model identifier.");
+  if (form.language.trim() !== "" && !takesALanguage(form.capability)) {
+    problems.push("A language model takes the transcript in whatever language it is already in.");
+  }
+  if (form.language.trim() !== "" && !/^[A-Za-z0-9-]+$/.test(form.language.trim())) {
+    problems.push("A language is a tag such as nl or en-GB.");
   }
   return problems;
 }

@@ -38,6 +38,42 @@ All notable changes to siphon-pbx are documented here. The format follows
   announcement, an IVR menu or a queue, which do answer — the validator refuses such a flow at publishing
   time and says why, and a divert that is refused at run time anyway ends the call as a flow error naming
   the verb and the refusal rather than reporting a destination that was never reached.
+- **A provider is now a kind *and* a capability, so an organisation can configure a recogniser and a
+  language model beside its voices.** Until now every provider was a synthesiser: the kind said which
+  dialect to speak and the path was always the one that turns text into audio. It is now the pair that
+  decides where a call goes — one account, one base URL and one sealed key can speak text on one path and
+  recognise it on another — and `anthropic` joins the kinds, serving a language model and nothing else.
+  Recognisers and language models are set up as **models** beside the existing voices, on the same
+  providers, with the same credential handling: sealed under the master key, write-only through the API,
+  never in a URL, and only ever sent over HTTPS or to a loopback address written out, enforced in Rust and
+  in a database CHECK. A recogniser may carry the language it should expect; a language model may not,
+  because it takes a transcript in whatever language that already is.
+
+  **What leaves the machine is no longer one sentence, and the console no longer pretends it is.** Speaking
+  a prompt sends the text an administrator typed. Recognising speech sends **the recorded audio of a call —
+  the callers' own voices**. A language model sends what was said on the call. Those are three different
+  things to agree to, so each is stated separately, per provider, with the address it goes to, both in the
+  providers table and again on the form before anything is set up. The sentences come from the server rather
+  than the browser: a claim about what leaves the machine that lives in the UI drifts from the code that
+  builds the request, and this is the one claim in the product that must not. The page's old notice said "No
+  call audio and no caller information is sent anywhere", which was true of synthesis and is not true of a
+  recogniser, so it was removed rather than qualified — a disclosure that is nearly right is worse than
+  none — and a test now asserts that sentence cannot come back.
+
+  **Nothing here turns anything on.** A recogniser and a language model are used only by a call whose flow
+  has a Transcribe step in it; putting that step in a flow is the opt-in, for that flow and no other. There
+  is no setting here or anywhere else that transcribes calls generally, and the page says so whether or not
+  anything is configured. An organisation with no provider remains the normal state.
+
+  **A self-hosted endpoint configures exactly like a hosted one**, which is the point of reaching a provider
+  by base URL: the OpenAI-compatible kind serves all three capabilities, so one endpoint on an
+  organisation's own hardware can stand in for a hosted service, and a stock build of the usual self-hosted
+  server serves recognition and a language model but no synthesis — which is precisely why a capability is
+  configured per model rather than inferred from the kind.
+
+  A step names no model: an organisation configures one recogniser and uses it everywhere. None configured
+  says so plainly, and more than one is reported as ambiguous rather than resolved by picking the first by
+  name, which would send a call's audio somewhere nobody chose.
 
 - **An INVITE from a source nothing here knows is dropped, not refused.** A SIP port reachable from the
   internet is swept for numbers to defraud, and every probe used to get a `404` — which is the one bit

@@ -125,6 +125,12 @@ uuid_id!(
     /// A voice an organisation has set up on one of its AI providers.
     AiVoiceId
 );
+uuid_id!(
+    /// A model an organisation has set up on one of its AI providers, for recognising speech or for
+    /// asking a language model. A voice is [`AiVoiceId`]: it carries a voice identifier beside its model
+    /// and the prompt editor reads it by itself.
+    AiModelId
+);
 
 /// Whether `text` is a UUID in its canonical hyphenated form. Identifiers in URLs are checked with
 /// this before they reach a query, so a malformed one is "not found" rather than a database error.

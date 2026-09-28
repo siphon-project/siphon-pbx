@@ -18,27 +18,45 @@ describe("the AI providers page", () => {
   }
 
   it("says plainly that nothing here is required", () => {
-    // A PBX has to work air-gapped, so "no provider" must read as the normal state and not as unfinished
-    // setup.
     const page = markup();
     expect(page).toContain("Nothing here is required");
     expect(page).toContain("records and uploads prompts exactly as it always did");
   });
 
-  it("says what leaves the machine, and does not overstate what this does", () => {
+  /** This page's notice used to say "No call audio and no caller information is sent anywhere", which was
+   *  true when the only thing a provider did was speak a prompt. Recognising speech sends the callers' own
+   *  voices, so that sentence had to go rather than be qualified — a disclosure that is nearly right is
+   *  worse than none. What replaces it says the three things are different from each other, which is the
+   *  fact an administrator needs before setting any of them up. */
+  it("says the three things do not send the same thing, and no longer claims no call audio is sent", () => {
     const page = markup();
-    expect(page).toContain("the text you type");
-    expect(page).toContain("No call audio and no caller information is sent");
+    expect(page).toContain("what leaves this machine is not the same for each");
+    expect(page).toContain("speaking a prompt sends the text you type");
+    expect(page).toContain("recognising speech sends the recorded audio of a call");
+    expect(page).toContain("a language model sends what was said on it");
     expect(page).toContain("playing it needs no network at all");
-    // Scoped to writing prompts, so the later features that would send a caller's voice cannot be read
-    // as already covered by this wording.
-    expect(page).toContain("writing a prompt instead of recording one");
+    // The old claim must not survive anywhere on the page, in any casing.
+    expect(page.toLowerCase()).not.toContain("no call audio");
+    expect(page.toLowerCase()).not.toContain("no caller information");
+  });
+
+  /** The user's rule: transcripts are opt-in per flow, never global. The page must not read as though
+   *  configuring a recogniser starts anything, because it does not — a Transcribe step in a flow does. */
+  it("says a recogniser is used only by a flow with a Transcribe step in it", () => {
+    const page = markup();
+    expect(page).toContain("Transcribe");
+    // Nothing here may read as a switch that transcribes calls generally.
+    expect(page.toLowerCase()).not.toContain("all calls are transcribed");
+    expect(page.toLowerCase()).not.toContain("every call is transcribed");
   });
 
   it("offers to add a provider from the moment the page opens", () => {
-    // Only what the first render shows is asserted here: this runner has no DOM, so the tables and the
-    // empty states, which appear once the API has answered, are not reachable from it. The wording an
-    // administrator chooses between lives in `aiProviders.ts` and is tested there.
     expect(markup()).toContain("Add a provider");
+  });
+
+  it("has a place for the recognisers and language models, not only the voices", () => {
+    const page = markup();
+    expect(page).toContain("Voices");
+    expect(page).toContain("Recognisers and language models");
   });
 });

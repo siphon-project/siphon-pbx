@@ -2,6 +2,8 @@
 
 import type { Flow } from "../flow/model";
 import type {
+  AiModel,
+  AiModelSettings,
   AiProvider,
   AiProviderKindDescription,
   AiProviderSettings,
@@ -343,6 +345,10 @@ export const api = {
     createVoice: (settings: AiVoiceSettings) => post<AiVoice>("/ai/voices", settings),
     updateVoice: (id: string, settings: AiVoiceSettings) => put<AiVoice>(`/ai/voices/${segment(id)}`, settings),
     removeVoice: (id: string) => remove(`/ai/voices/${segment(id)}`),
+    models: () => get<AiModel[]>("/ai/models"),
+    createModel: (settings: AiModelSettings) => post<AiModel>("/ai/models", settings),
+    updateModel: (id: string, settings: AiModelSettings) => put<AiModel>(`/ai/models/${segment(id)}`, settings),
+    removeModel: (id: string) => remove(`/ai/models/${segment(id)}`),
   },
 
   mailboxes: {

@@ -381,7 +381,23 @@ export interface Prompt {
 
 /** Which provider interface an endpoint speaks. It is the dialect, not the company: an endpoint on your
  *  own hardware that serves the same route is reached with the same kind and a base URL of its own. */
-export type AiProviderKind = "cartesia" | "deepgram" | "openai-compatible";
+export type AiProviderKind = "cartesia" | "deepgram" | "openai-compatible" | "anthropic";
+
+/** What a provider is set up to do. A provider is a kind *and* a capability: the pair decides which
+ *  path a call goes to and, the part that matters to whoever agrees to it, what leaves the machine. */
+export type AiCapability = "text-to-speech" | "speech-to-text" | "language-model";
+
+/** One capability of one kind: where a call goes, and what it takes with it. Both come from the
+ *  server, so no claim about what is sent is written out a second time in the browser. */
+export interface AiCapabilityDescription {
+  capability: AiCapability;
+  /** The path a call for this capability appends to the base URL. */
+  path: string;
+  /** What leaves this machine, in a sentence to print as it stands. */
+  sends: string;
+  /** Whether that came off a call rather than out of the console. */
+  sends_call_content: boolean;
+}
 
 /** Where an endpoint runs, as the administrator declares it. */
 export type AiProviderHosting = "cloud" | "local";
@@ -391,8 +407,8 @@ export type AiProviderHosting = "cloud" | "local";
 export interface AiProviderKindDescription {
   kind: AiProviderKind;
   default_base_url: string;
-  /** The path a generation appends to the base URL. */
-  speech_path: string;
+  /** What this kind serves, each with its path and its disclosure. */
+  capabilities: AiCapabilityDescription[];
   /** Whether a voice on this kind carries a voice identifier beside its model. */
   needs_a_voice_identifier: boolean;
 }
@@ -420,6 +436,10 @@ export interface AiProvider {
   has_api_key: boolean;
   /** How many of the organisation's voices are set up on it. */
   voices: number;
+  /** How many of the organisation's recognisers and language models are set up on it. */
+  models: number;
+  /** What this provider's kind serves, and what a call to it sends off the machine. */
+  capabilities: AiCapabilityDescription[];
   created_at: string;
   updated_at: string;
 }
@@ -446,6 +466,38 @@ export interface AiVoice {
   endpoint_host: string;
   model: string;
   voice: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A recogniser or a language model as created or changed. */
+export interface AiModelSettings {
+  name: string;
+  capability: AiCapability;
+  provider_id: string;
+  /** The provider's own model identifier. */
+  model: string;
+  /** The language a recogniser should expect, as the provider spells it. Null lets it decide. */
+  language: string | null;
+}
+
+/** A recogniser or a language model as read back, with the provider it is on. */
+export interface AiModel {
+  id: string;
+  name: string;
+  capability: AiCapability;
+  provider_id: string;
+  provider_name: string;
+  provider_kind: AiProviderKind;
+  provider_hosting: AiProviderHosting;
+  /** Where using this model sends what `sends` describes. */
+  endpoint_host: string;
+  /** The whole URL a call with it goes to, so the console never rebuilds it. */
+  endpoint_url: string;
+  /** What leaves this machine when it is used, in a sentence to print as it stands. */
+  sends: string;
+  model: string;
+  language: string | null;
   created_at: string;
   updated_at: string;
 }

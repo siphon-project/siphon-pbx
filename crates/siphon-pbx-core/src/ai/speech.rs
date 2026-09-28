@@ -119,8 +119,15 @@ pub fn checked_text(text: &str) -> std::result::Result<&str, SpeechError> {
 }
 
 /// The whole URL a generation with this voice sends to: the provider's base URL and its kind's path.
-pub fn endpoint_url(voice: &ConfiguredVoice) -> String {
-    format!("{}{}", voice.base_url, voice.kind.speech_path())
+///
+/// None where the voice's provider does not turn text into speech at all, which a voice cannot be created
+/// on and so only happens to a row changed behind the console's back. [`synthesise`] reports that as what
+/// it is rather than sending a request somewhere there is no route.
+pub fn endpoint_url(voice: &ConfiguredVoice) -> Option<String> {
+    voice
+        .kind
+        .speech_path()
+        .map(|path| format!("{}{path}", voice.base_url))
 }
 
 /// The one request this voice's provider takes to speak `text`.
@@ -129,7 +136,14 @@ pub fn endpoint_url(voice: &ConfiguredVoice) -> String {
 /// the model and the output format go, and how a WAV container is asked for. They are not
 /// interchangeable and nothing here is copied from one to another.
 fn request(voice: &ConfiguredVoice, text: &str) -> std::result::Result<Request, HttpError> {
-    let url = endpoint_url(voice);
+    // Unreachable through `synthesise`, which refuses such a voice by name first; stated rather than
+    // unwrapped so a kind added later gets an error instead of a panic on a live generation.
+    let url = endpoint_url(voice).ok_or_else(|| {
+        HttpError::Url(format!(
+            "{} does not turn text into speech, so there is no address to send this to",
+            voice.provider_name
+        ))
+    })?;
     let body = match voice.kind {
         // Model, text, voice and the output format all in the body; a WAV container is asked for
         // explicitly, with the encoding and rate inside it.
@@ -154,13 +168,22 @@ fn request(voice: &ConfiguredVoice, text: &str) -> std::result::Result<Request, 
             "voice": voice.voice,
             "response_format": "wav",
         }),
+        // This kind serves a language model and nothing else, so `endpoint_url` returned none above and
+        // this arm is unreachable. Kept explicit rather than folded into a wildcard so that adding a kind
+        // that *does* speak is a compile error here, where its body shape has to be written.
+        ProviderKind::Anthropic => {
+            return Err(HttpError::Url(format!(
+                "{} does not turn text into speech",
+                voice.provider_name
+            )));
+        }
     };
     let url = match voice.kind {
         ProviderKind::Deepgram => format!(
             "{url}?model={}&encoding=linear16&container=wav&sample_rate={SAMPLE_RATE}",
             query_escaped(&voice.model)
         ),
-        ProviderKind::Cartesia | ProviderKind::OpenAiCompatible => url,
+        ProviderKind::Cartesia | ProviderKind::OpenAiCompatible | ProviderKind::Anthropic => url,
     };
     let body = serde_json::to_vec(&body).map_err(|error| {
         // The value above is built here from checked fields, so this cannot happen; if it ever did,
@@ -186,6 +209,9 @@ fn authorization_scheme(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Cartesia | ProviderKind::OpenAiCompatible => "Bearer",
         ProviderKind::Deepgram => "Token",
+        // It takes the bare key in a header of its own rather than an `Authorization` scheme, so no word
+        // in front of it is the right one. Unreachable for a generation, since it does not speak.
+        ProviderKind::Anthropic => "Bearer",
     }
 }
 
@@ -237,6 +263,9 @@ fn refusal_reason(kind: ProviderKind, body: &[u8], key: Option<&ApiKey>) -> Stri
             ProviderKind::Cartesia => &[&["message"], &["title"], &["error_code"]],
             ProviderKind::Deepgram => &[&["message"], &["err_msg"], &["reason"]],
             ProviderKind::OpenAiCompatible => &[&["error", "message"], &["message"], &["detail"]],
+            // Reached only through a base URL pointed at something unexpected, since this kind does not
+            // speak; its refusals nest the message under `error`.
+            ProviderKind::Anthropic => &[&["error", "message"], &["message"], &["detail"]],
         };
         paths.iter().find_map(|path| field(value, path))
     });
@@ -295,6 +324,12 @@ pub async fn synthesise(
     // Stored settings are checked when they are saved, so this can only be a row changed behind the
     // console's back. Said as what it is rather than sent as a null field the provider complains about,
     // and rather than reported as an endpoint that could not be reached, which it can.
+    if voice.kind.speech_path().is_none() {
+        return Err(SpeechError::NotConfigured {
+            voice: voice.voice_name.clone(),
+            reason: "its provider does not turn text into speech at all".to_owned(),
+        });
+    }
     if voice.kind.needs_a_voice_identifier() && voice.voice.is_none() {
         return Err(SpeechError::NotConfigured {
             voice: voice.voice_name.clone(),
@@ -384,7 +419,9 @@ mod tests {
             model: match kind {
                 ProviderKind::Cartesia => "sonic-3.6".to_owned(),
                 ProviderKind::Deepgram => "aura-2-thalia-en".to_owned(),
-                ProviderKind::OpenAiCompatible => "a-speech-model".to_owned(),
+                ProviderKind::OpenAiCompatible | ProviderKind::Anthropic => {
+                    "a-speech-model".to_owned()
+                }
             },
             voice: kind
                 .needs_a_voice_identifier()
@@ -454,7 +491,7 @@ mod tests {
                 "https://api.cartesia.ai",
                 None
             )),
-            "https://api.cartesia.ai/tts/bytes"
+            Some("https://api.cartesia.ai/tts/bytes".to_owned())
         );
         assert_eq!(
             endpoint_url(&voice(
@@ -462,7 +499,7 @@ mod tests {
                 "https://api.deepgram.com",
                 None
             )),
-            "https://api.deepgram.com/v1/speak"
+            Some("https://api.deepgram.com/v1/speak".to_owned())
         );
         // A self-hosted endpoint is the same path on a base URL of its own, which is the whole point of
         // configuring a provider by base URL.
@@ -472,7 +509,7 @@ mod tests {
                 "http://127.0.0.1:8000",
                 None
             )),
-            "http://127.0.0.1:8000/v1/audio/speech"
+            Some("http://127.0.0.1:8000/v1/audio/speech".to_owned())
         );
         // A base URL with a path prefix keeps it.
         assert_eq!(
@@ -481,7 +518,7 @@ mod tests {
                 "https://gateway.example.com/speech",
                 None
             )),
-            "https://gateway.example.com/speech/v1/audio/speech"
+            Some("https://gateway.example.com/speech/v1/audio/speech".to_owned())
         );
     }
 
@@ -537,6 +574,37 @@ mod tests {
         );
         // Not Bearer: sending the wrong word here reads to an administrator as a wrong key.
         assert_eq!(authorization_scheme(ProviderKind::Deepgram), "Token");
+    }
+
+    /// A voice can only exist on a provider that speaks, so a stored one that does not is a row changed
+    /// behind the console's back. It has to be said as that rather than sent as a request to a path the
+    /// provider does not serve, and it has to be refused before the key is opened.
+    #[tokio::test]
+    async fn a_voice_on_a_provider_that_does_not_speak_says_so_and_sends_nothing() {
+        // An address nothing listens on, so reaching it at all would be an Unreachable rather than this.
+        let mut wrong = voice(ProviderKind::Anthropic, "http://127.0.0.1:1", Some(KEY));
+        wrong.voice = None;
+        assert_eq!(endpoint_url(&wrong), None);
+        let error = synthesise(&wrong, "Thank you for calling.")
+            .await
+            .expect_err("a provider that does not speak");
+        match &error {
+            SpeechError::NotConfigured { voice, reason } => {
+                assert_eq!(voice, "Receptionist");
+                assert!(
+                    reason.contains("does not turn text into speech"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected NotConfigured, got {other:?}"),
+        }
+        // And one that does speak IS sent, so the assertion above is not passing because nothing is ever
+        // sent to anything.
+        let right = voice(ProviderKind::Cartesia, "http://127.0.0.1:1", Some(KEY));
+        assert!(matches!(
+            synthesise(&right, "Thank you for calling.").await,
+            Err(SpeechError::Unreachable { .. })
+        ));
     }
 
     #[test]

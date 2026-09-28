@@ -7732,12 +7732,32 @@ async fn a_provider_key_goes_in_through_the_api_and_never_comes_back_out_of_it()
                 .expect("a base URL")
                 .starts_with("https://")
         );
-        assert!(
-            kind["speech_path"]
-                .as_str()
-                .expect("a path")
-                .starts_with('/')
-        );
+        // Each kind says what it serves, with the path for each and the sentence about what a call to
+        // it sends off this machine. The sentence comes from here rather than from the browser so the
+        // claim an administrator reads cannot drift from the code that builds the request.
+        let capabilities = kind["capabilities"].as_array().expect("capabilities");
+        assert!(!capabilities.is_empty(), "{kind}");
+        for capability in capabilities {
+            assert!(
+                capability["path"]
+                    .as_str()
+                    .expect("a path")
+                    .starts_with('/'),
+                "{capability}"
+            );
+            let sends = capability["sends"].as_str().expect("a disclosure");
+            assert!(sends.len() > 20 && sends.ends_with('.'), "{capability}");
+            // Only speaking sends something that did not come off a call, which is the distinction the
+            // console styles the warning on.
+            let from_a_call = capability["sends_call_content"]
+                .as_bool()
+                .expect("whether it is call content");
+            assert_eq!(
+                from_a_call,
+                capability["capability"] != "text-to-speech",
+                "{capability}"
+            );
+        }
         assert!(kind["needs_a_voice_identifier"].is_boolean());
     }
 
@@ -7884,6 +7904,238 @@ async fn a_provider_key_goes_in_through_the_api_and_never_comes_back_out_of_it()
         StatusCode::NO_CONTENT
     );
     assert_eq!(office.get("/api/v1/ai/voices").await.body, json!([]));
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A recogniser and a language model go on through the API, checked against what their provider's kind
+/// actually serves, scoped to the organisation, and carrying what each one sends off this machine.
+///
+/// The pair (kind, capability) is what the API has to hold: a provider that speaks cannot recognise, and
+/// a request that got that wrong would configure a feature that looks set up and cannot work.
+#[tokio::test]
+async fn a_recogniser_and_a_language_model_go_on_through_the_api_and_say_what_they_send() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    // One provider serving all three, which is what a self-hosted endpoint looks like, and one serving
+    // only a language model.
+    let local = office
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": "Our own box",
+                "kind": "openai-compatible",
+                "hosting": "local",
+                "base_url": "http://127.0.0.1:8000",
+            }),
+        )
+        .await;
+    assert_eq!(local.status, StatusCode::CREATED, "{}", local.body);
+    let local_id = local.body["id"].as_str().expect("an id").to_owned();
+    // The provider answer carries what its kind serves, so the console never joins it to the catalogue.
+    assert_eq!(
+        local.body["capabilities"]
+            .as_array()
+            .expect("capabilities")
+            .len(),
+        3
+    );
+    assert_eq!(local.body["models"], json!(0));
+
+    let reasoning = office
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": "Reasoning",
+                "kind": "anthropic",
+                "hosting": "cloud",
+                "base_url": "https://api.example.com",
+                "api_key": "sk_the_organisations_own_key",
+            }),
+        )
+        .await;
+    assert_eq!(reasoning.status, StatusCode::CREATED, "{}", reasoning.body);
+    let reasoning_id = reasoning.body["id"].as_str().expect("an id").to_owned();
+
+    // A recogniser, with the language its provider should expect.
+    let recogniser = office
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": "Office recogniser",
+                "capability": "speech-to-text",
+                "provider_id": local_id,
+                "model": "a-recognition-model",
+                "language": "nl",
+            }),
+        )
+        .await;
+    assert_eq!(
+        recogniser.status,
+        StatusCode::CREATED,
+        "{}",
+        recogniser.body
+    );
+    assert_eq!(
+        recogniser.body["endpoint_url"],
+        json!("http://127.0.0.1:8000/v1/audio/transcriptions")
+    );
+    assert_eq!(recogniser.body["language"], json!("nl"));
+    // What it sends travels with it, and for a recogniser that is the callers' own audio.
+    let sends = recogniser.body["sends"].as_str().expect("a disclosure");
+    assert!(sends.contains("audio"), "{sends}");
+    let recogniser_id = recogniser.body["id"].as_str().expect("an id").to_owned();
+
+    let summariser = office
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": "Office summariser",
+                "capability": "language-model",
+                "provider_id": reasoning_id,
+                "model": "a-language-model",
+            }),
+        )
+        .await;
+    assert_eq!(
+        summariser.status,
+        StatusCode::CREATED,
+        "{}",
+        summariser.body
+    );
+    assert_eq!(
+        summariser.body["endpoint_url"],
+        json!("https://api.example.com/v1/messages")
+    );
+    // The provider's key never comes back out on a model either.
+    let json = summariser.body.to_string();
+    assert!(!json.contains("sk_the_organisations_own_key"), "{json}");
+    assert!(!json.contains("api_key"), "{json}");
+
+    // A provider that does not serve the capability asked for is refused, with both halves named.
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": "Wrong way round",
+                "capability": "speech-to-text",
+                "provider_id": reasoning_id,
+                "model": "a-recognition-model",
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let message = refused.body["error"]["message"]
+        .as_str()
+        .expect("a message");
+    assert!(message.contains("speech-to-text"), "{message}");
+    assert!(message.contains("language-model"), "{message}");
+
+    // A language belongs to a recogniser and is refused on a language model.
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": "Spoken to in Dutch",
+                "capability": "language-model",
+                "provider_id": reasoning_id,
+                "model": "a-language-model",
+                "language": "nl",
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+
+    // Changing one moves it and its capability together.
+    let changed = office
+        .json(
+            "PUT",
+            &format!("/api/v1/ai/models/{recogniser_id}"),
+            json!({
+                "name": "Office recogniser",
+                "capability": "speech-to-text",
+                "provider_id": local_id,
+                "model": "another-recognition-model",
+                "language": null,
+            }),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(changed.body["model"], json!("another-recognition-model"));
+    assert_eq!(changed.body["language"], json!(null));
+
+    let listed = office.get("/api/v1/ai/models").await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.body.as_array().expect("models").len(), 2);
+    // A provider's own count includes its models, which is what the console shows before deleting one.
+    assert_eq!(
+        office
+            .get(&format!("/api/v1/ai/providers/{local_id}"))
+            .await
+            .body["models"],
+        json!(1)
+    );
+
+    // The other organisation sees none of it and cannot reach any of it by id.
+    assert_eq!(other.get("/api/v1/ai/models").await.body, json!([]));
+    assert_eq!(
+        other
+            .delete(&format!("/api/v1/ai/models/{recogniser_id}"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // Nor put one on this organisation's provider, which is only meaningful because the owner can.
+    let borrowed = other
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": "Borrowed",
+                "capability": "speech-to-text",
+                "provider_id": local_id,
+                "model": "a-model",
+            }),
+        )
+        .await;
+    assert_eq!(borrowed.status, StatusCode::NOT_FOUND, "{}", borrowed.body);
+
+    // Deleting a provider takes its models with it, the same way it takes its voices.
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/ai/providers/{reasoning_id}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .get("/api/v1/ai/models")
+            .await
+            .body
+            .as_array()
+            .expect("models")
+            .len(),
+        1
+    );
 
     test.finish().await.expect("cleanup");
 }

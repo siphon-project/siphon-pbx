@@ -33,7 +33,7 @@ use crate::config::environment;
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate, is_foreign_key_violation};
 use crate::seal::{self, Context, MasterKey, SealError};
-use crate::{AiProviderId, AiVoiceId, TenantId, clean_name, is_uuid};
+use crate::{AiModelId, AiProviderId, AiVoiceId, TenantId, clean_name, is_uuid};
 
 /// The longest base URL accepted, matching the column.
 const MAX_BASE_URL: usize = 512;
@@ -41,6 +41,8 @@ const MAX_BASE_URL: usize = 512;
 const MAX_API_KEY_CHARS: usize = 512;
 /// The longest model or voice identifier accepted, matching the columns.
 const MAX_IDENTIFIER: usize = 128;
+/// The longest language tag accepted, matching the column. A BCP 47 tag is far under this.
+const MAX_LANGUAGE: usize = 32;
 /// Where a provider's key is sealed: the table and column, with the provider's id as the row.
 const SEALED_TABLE: &str = "ai_providers";
 const SEALED_COLUMN: &str = "api_key";
@@ -83,9 +85,30 @@ word_setting!(
     ProviderKind, "provider kind" {
         Cartesia = "cartesia",
         Deepgram = "deepgram",
-        /// The `audio/speech` shape, which the hosted service that defined it serves and which a
-        /// self-hosted server implementing the same route serves too.
+        /// The `v1` shape the hosted service that defined it serves, and which a self-hosted server
+        /// implementing the same routes serves too — including a local one that only implements some of
+        /// them, which is why a capability is configured rather than assumed.
         OpenAiCompatible = "openai-compatible",
+        /// The `v1/messages` shape. A language model and nothing else.
+        Anthropic = "anthropic",
+    }
+);
+
+word_setting!(
+    /// What a provider is set up to do. A provider is a kind *and* a capability: the pair decides which
+    /// path a call goes to, which dialect the body is in, and — the part that matters to whoever agrees
+    /// to it — what leaves this machine.
+    ///
+    /// One kind can serve several. The same account, one base URL and one sealed key can speak text and
+    /// recognise it on two different paths, so the capability belongs to what an organisation sets up on
+    /// a provider rather than to the provider row.
+    Capability, "capability" {
+        /// Turning a prompt an administrator wrote into audio. [`crate::ai::speech`].
+        TextToSpeech = "text-to-speech",
+        /// Turning a call's recorded audio into a transcript. [`crate::ai::transcribe`].
+        SpeechToText = "speech-to-text",
+        /// Asking a model about text we already have. [`crate::ai::summarise`].
+        LanguageModel = "language-model",
     }
 );
 
@@ -101,7 +124,12 @@ word_setting!(
 
 impl ProviderKind {
     /// Every kind, for the catalogue the console offers.
-    pub const ALL: [Self; 3] = [Self::Cartesia, Self::Deepgram, Self::OpenAiCompatible];
+    pub const ALL: [Self; 4] = [
+        Self::Cartesia,
+        Self::Deepgram,
+        Self::OpenAiCompatible,
+        Self::Anthropic,
+    ];
 
     /// Whether this kind's voice is named by a voice identifier beside the model, or by the model on its
     /// own. One provider's models each *are* a voice, so a voice identifier beside it would be a field
@@ -109,8 +137,94 @@ impl ProviderKind {
     pub fn needs_a_voice_identifier(self) -> bool {
         match self {
             Self::Cartesia | Self::OpenAiCompatible => true,
-            Self::Deepgram => false,
+            Self::Deepgram | Self::Anthropic => false,
         }
+    }
+
+    /// What this kind's published interface serves, in the order the console offers it.
+    ///
+    /// Read from each provider's own documentation rather than assumed from the others. Two are worth
+    /// stating because guessing them wrongly would be a broken feature that looked configured:
+    /// one serves speech in both directions under one key, and the `v1` shape covers all three — which
+    /// is what lets a self-hosted endpoint stand in for a hosted one. A stock build of the usual
+    /// self-hosted server serves speech-to-*text* and a language model but no synthesis, and that is
+    /// exactly why a capability is set up per model instead of being inferred from the kind.
+    pub fn capabilities(self) -> &'static [Capability] {
+        match self {
+            Self::Cartesia => &[Capability::TextToSpeech],
+            Self::Deepgram => &[Capability::TextToSpeech, Capability::SpeechToText],
+            Self::OpenAiCompatible => &[
+                Capability::TextToSpeech,
+                Capability::SpeechToText,
+                Capability::LanguageModel,
+            ],
+            Self::Anthropic => &[Capability::LanguageModel],
+        }
+    }
+
+    /// Whether this kind serves `capability` at all.
+    pub fn serves(self, capability: Capability) -> bool {
+        self.capabilities().contains(&capability)
+    }
+
+    /// The path appended to the base URL for `capability`, or none where this kind does not serve it.
+    /// Stated here so the console can show an administrator the whole URL a call will use rather than
+    /// leaving them to guess, and so no shape of a request is duplicated in the browser.
+    pub fn path_for(self, capability: Capability) -> Option<&'static str> {
+        Some(match (self, capability) {
+            (Self::Cartesia, Capability::TextToSpeech) => "/tts/bytes",
+            (Self::Deepgram, Capability::TextToSpeech) => "/v1/speak",
+            (Self::Deepgram, Capability::SpeechToText) => "/v1/listen",
+            (Self::OpenAiCompatible, Capability::TextToSpeech) => "/v1/audio/speech",
+            (Self::OpenAiCompatible, Capability::SpeechToText) => "/v1/audio/transcriptions",
+            (Self::OpenAiCompatible, Capability::LanguageModel) => "/v1/chat/completions",
+            (Self::Anthropic, Capability::LanguageModel) => "/v1/messages",
+            _ => return None,
+        })
+    }
+
+    /// The path a generation appends, where this kind speaks at all.
+    pub fn speech_path(self) -> Option<&'static str> {
+        self.path_for(Capability::TextToSpeech)
+    }
+}
+
+impl Capability {
+    /// What a call to a provider set up for this capability sends off this machine, said in a sentence
+    /// the console prints as it stands.
+    ///
+    /// This is the one thing an administrator has to be told plainly, so it is written once, here, where
+    /// the code that builds the request can be read beside it — not in the browser, where it would drift
+    /// from what is actually sent.
+    pub fn sends(self) -> &'static str {
+        match self {
+            Self::TextToSpeech => {
+                "the text you write for a prompt. No caller's audio, no call detail and no phone numbers."
+            }
+            Self::SpeechToText => {
+                "the recorded audio of every call a Transcribe step runs on \u{2014} the callers' own voices, both sides of the conversation."
+            }
+            Self::LanguageModel => {
+                "the text of a call's transcript, which is what was said on the call."
+            }
+        }
+    }
+
+    /// Whether what this sends came off a call rather than out of the console.
+    ///
+    /// Synthesis sends a sentence an administrator typed; the other two send what a caller said. That is
+    /// a materially different thing to agree to, so the console is given the distinction as a fact rather
+    /// than left to infer it from the wording above.
+    pub fn sends_call_content(self) -> bool {
+        match self {
+            Self::TextToSpeech => false,
+            Self::SpeechToText | Self::LanguageModel => true,
+        }
+    }
+
+    /// Whether a model set up for this capability takes a language, which only a recogniser does.
+    pub fn takes_a_language(self) -> bool {
+        self == Self::SpeechToText
     }
 }
 
@@ -150,6 +264,12 @@ pub struct Provider {
     pub has_api_key: bool,
     /// How many of the organisation's voices are set up on it.
     pub voices: u32,
+    /// How many of the organisation's recognisers and language models are set up on it.
+    pub models: u32,
+    /// What this provider's kind serves, each with its path and what a call to it sends off the machine.
+    /// Carried on the provider itself so the console can say what leaves for *this* provider's host
+    /// without joining the answer to the catalogue.
+    pub capabilities: Vec<CapabilityDescription>,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
@@ -184,6 +304,61 @@ pub struct Voice {
     pub voice: Option<String>,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
+}
+
+/// A model as read back, with the provider it is on.
+///
+/// The counterpart of [`Voice`] for the two capabilities a voice does not cover. It carries no voice
+/// identifier, because neither recognising speech nor asking a language model has one, and it carries a
+/// [`Capability`], because the same provider can hold one of each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Model {
+    pub id: AiModelId,
+    pub name: String,
+    pub capability: Capability,
+    pub provider_id: AiProviderId,
+    pub provider_name: String,
+    pub provider_kind: ProviderKind,
+    pub provider_hosting: Hosting,
+    /// Where using this model sends what [`Capability::sends`] describes.
+    pub endpoint_host: String,
+    /// The whole URL a call with this model goes to, so the console never rebuilds it.
+    pub endpoint_url: String,
+    /// What leaves this machine when this model is used, in a sentence the console prints as it stands.
+    pub sends: &'static str,
+    pub model: String,
+    pub language: Option<String>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+}
+
+/// A model as created or changed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSettings {
+    pub name: String,
+    pub capability: Capability,
+    pub provider_id: AiProviderId,
+    /// The provider's own model identifier.
+    pub model: String,
+    /// The language a recogniser should expect, as the provider spells it. None lets the provider decide.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// Everything one call with a model needs, with the key opened. Not serializable, and it never leaves the
+/// process except as a request to the endpoint it names.
+#[derive(Debug)]
+pub struct ConfiguredModel {
+    pub kind: ProviderKind,
+    pub capability: Capability,
+    pub base_url: String,
+    pub api_key: Option<ApiKey>,
+    pub model: String,
+    pub language: Option<String>,
+    /// For a message that names what refused, without naming the credential.
+    pub provider_name: String,
+    pub model_name: String,
 }
 
 /// A voice as created or changed.
@@ -221,28 +396,31 @@ impl ProviderKind {
             Self::Cartesia => "https://api.cartesia.ai",
             Self::Deepgram => "https://api.deepgram.com",
             Self::OpenAiCompatible => "https://api.openai.com",
-        }
-    }
-
-    /// The path appended to the base URL to turn text into speech. Stated here so the console can show
-    /// an administrator the whole URL a generation will use rather than leaving them to guess.
-    pub fn speech_path(self) -> &'static str {
-        match self {
-            Self::Cartesia => "/tts/bytes",
-            Self::Deepgram => "/v1/speak",
-            Self::OpenAiCompatible => "/v1/audio/speech",
+            Self::Anthropic => "https://api.anthropic.com",
         }
     }
 }
 
+/// One capability of one kind as the console lists it: where a call goes, and what it takes with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CapabilityDescription {
+    pub capability: Capability,
+    /// The path a call for this capability appends to the base URL.
+    pub path: &'static str,
+    /// What leaves this machine, in a sentence the console prints as it stands.
+    pub sends: &'static str,
+    /// Whether that came off a call rather than out of the console.
+    pub sends_call_content: bool,
+}
+
 /// One kind as the console lists it: everything needed to draw the form for it, with no shape of a
-/// request duplicated in the browser.
+/// request and no claim about what is sent duplicated in the browser.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct KindDescription {
     pub kind: ProviderKind,
     pub default_base_url: &'static str,
-    /// The path a generation appends to the base URL.
-    pub speech_path: &'static str,
+    /// What this kind serves, each with its path and its disclosure.
+    pub capabilities: Vec<CapabilityDescription>,
     /// Whether a voice on this kind carries a voice identifier beside its model.
     pub needs_a_voice_identifier: bool,
 }
@@ -254,7 +432,7 @@ pub fn kinds() -> Vec<KindDescription> {
         .map(|kind| KindDescription {
             kind,
             default_base_url: kind.default_base_url(),
-            speech_path: kind.speech_path(),
+            capabilities: describe_capabilities(kind),
             needs_a_voice_identifier: kind.needs_a_voice_identifier(),
         })
         .collect()
@@ -501,6 +679,9 @@ const PROVIDER_COLUMNS: &str = "ai_providers.id::text, ai_providers.name, ai_pro
     (SELECT count(*) FROM ai_voices
       WHERE ai_voices.tenant_id = ai_providers.tenant_id
         AND ai_voices.provider_id = ai_providers.id),
+    (SELECT count(*) FROM ai_models
+      WHERE ai_models.tenant_id = ai_providers.tenant_id
+        AND ai_models.provider_id = ai_providers.id),
     ai_providers.created_at, ai_providers.updated_at";
 
 fn provider_from_row(row: &Row) -> Result<Provider> {
@@ -508,18 +689,38 @@ fn provider_from_row(row: &Row) -> Result<Provider> {
     let host = BaseUrl::parse(&base_url)
         .map_or_else(|_| base_url.clone(), |parsed| parsed.host().to_owned());
     let voices: i64 = row.get(6);
+    let models: i64 = row.get(7);
+    let kind = ProviderKind::from_stored(row.get(2))?;
     Ok(Provider {
         id: AiProviderId::new(row.get::<_, String>(0)),
         name: row.get(1),
-        kind: ProviderKind::from_stored(row.get(2))?,
+        kind,
         hosting: Hosting::from_stored(row.get(3))?,
         base_url,
         endpoint_host: host,
         has_api_key: row.get(5),
         voices: u32::try_from(voices).unwrap_or(u32::MAX),
-        created_at: crate::time::timestamp(row.get::<_, SystemTime>(7))?,
-        updated_at: crate::time::timestamp(row.get::<_, SystemTime>(8))?,
+        models: u32::try_from(models).unwrap_or(u32::MAX),
+        capabilities: describe_capabilities(kind),
+        created_at: crate::time::timestamp(row.get::<_, SystemTime>(8))?,
+        updated_at: crate::time::timestamp(row.get::<_, SystemTime>(9))?,
     })
+}
+
+/// What a kind serves, as the console shows it on a provider. Shared with [`kinds`] so the catalogue and
+/// a stored provider can never disagree about what a call sends.
+fn describe_capabilities(kind: ProviderKind) -> Vec<CapabilityDescription> {
+    kind.capabilities()
+        .iter()
+        .filter_map(|&capability| {
+            Some(CapabilityDescription {
+                capability,
+                path: kind.path_for(capability)?,
+                sends: capability.sends(),
+                sends_call_content: capability.sends_call_content(),
+            })
+        })
+        .collect()
 }
 
 async fn fetch_provider(
@@ -798,6 +999,14 @@ fn checked_voice(
     settings: &VoiceSettings,
 ) -> Result<(String, String, Option<String>)> {
     let name = clean_name("voice", &settings.name)?;
+    // A provider that does not speak has no voice to set up. Checked before anything else so the message
+    // is about the provider rather than about a model identifier on a provider that could never use one.
+    if !kind.serves(Capability::TextToSpeech) {
+        return Err(Error::Invalid(
+            "this provider does not turn text into speech, so it has no voices; set it up as a recogniser or a language model instead"
+                .to_owned(),
+        ));
+    }
     let model = checked_identifier("model", Some(&settings.model))?.ok_or_else(|| {
         Error::Invalid("a voice needs the provider's model identifier".to_owned())
     })?;
@@ -940,6 +1149,373 @@ pub async fn delete_voice(
     Ok(())
 }
 
+fn check_model_id(id: &AiModelId) -> Result<()> {
+    if is_uuid(id.as_str()) {
+        Ok(())
+    } else {
+        Err(Error::NotFound("ai model"))
+    }
+}
+
+/// Every column a [`Model`] is read from.
+const MODEL_COLUMNS: &str = "ai_models.id::text, ai_models.name, ai_models.capability,
+    ai_models.provider_id::text, ai_providers.name, ai_providers.kind, ai_providers.hosting,
+    ai_providers.base_url, ai_models.model, ai_models.language,
+    ai_models.created_at, ai_models.updated_at";
+
+/// The join every model read goes through, so a model always arrives with its provider.
+const MODEL_FROM: &str = "FROM ai_models
+    JOIN ai_providers ON ai_providers.tenant_id = ai_models.tenant_id
+                     AND ai_providers.id = ai_models.provider_id";
+
+fn model_from_row(row: &Row) -> Result<Model> {
+    let base_url: String = row.get(7);
+    let host = BaseUrl::parse(&base_url)
+        .map_or_else(|_| base_url.clone(), |parsed| parsed.host().to_owned());
+    let kind = ProviderKind::from_stored(row.get(5))?;
+    let capability = Capability::from_stored(row.get(2))?;
+    Ok(Model {
+        id: AiModelId::new(row.get::<_, String>(0)),
+        name: row.get(1),
+        capability,
+        provider_id: AiProviderId::new(row.get::<_, String>(3)),
+        provider_name: row.get(4),
+        provider_kind: kind,
+        provider_hosting: Hosting::from_stored(row.get(6))?,
+        endpoint_host: host,
+        // A stored row whose kind no longer serves its capability has no path. It cannot be created that
+        // way, so this is a row changed behind the console's back; the URL is shown as empty rather than
+        // guessed, and the call itself refuses with a message that says which.
+        endpoint_url: kind
+            .path_for(capability)
+            .map(|path| format!("{base_url}{path}"))
+            .unwrap_or_default(),
+        sends: capability.sends(),
+        model: row.get(8),
+        language: row.get(9),
+        created_at: crate::time::timestamp(row.get::<_, SystemTime>(10))?,
+        updated_at: crate::time::timestamp(row.get::<_, SystemTime>(11))?,
+    })
+}
+
+fn model_name_taken(name: &str) -> impl FnOnce(tokio_postgres::Error) -> Error {
+    let name = name.to_owned();
+    move |error| {
+        if is_foreign_key_violation(&error) {
+            Error::NotFound("ai provider")
+        } else {
+            conflict_on_duplicate(move || {
+                format!("a model named \u{201c}{name}\u{201d} already exists")
+            })(error)
+        }
+    }
+}
+
+/// The organisation's models, by name. Both capabilities together: the console lists them in one place
+/// and an organisation names them however it likes.
+pub async fn list_models(database: &Database, tenant: &TenantId) -> Result<Vec<Model>> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT {MODEL_COLUMNS} {MODEL_FROM}
+                 WHERE ai_models.tenant_id = $1::text::uuid ORDER BY ai_models.name"
+            ),
+            &[&tenant.as_str()],
+        )
+        .await?;
+    rows.iter().map(model_from_row).collect()
+}
+
+async fn fetch_model(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &AiModelId,
+) -> Result<Model> {
+    let row = client
+        .query_opt(
+            &format!(
+                "SELECT {MODEL_COLUMNS} {MODEL_FROM}
+                 WHERE ai_models.tenant_id = $1::text::uuid AND ai_models.id = $2::text::uuid"
+            ),
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("ai model"))?;
+    model_from_row(&row)
+}
+
+/// A model's settings checked against its provider's kind: the kind has to serve the capability asked
+/// for, and a language belongs to a recogniser.
+fn checked_model(
+    kind: ProviderKind,
+    settings: &ModelSettings,
+) -> Result<(String, String, Option<String>)> {
+    let name = clean_name("model", &settings.name)?;
+    if !kind.serves(settings.capability) {
+        // Said with both halves named, because the fix is either to pick another provider or to pick
+        // another capability and an administrator cannot tell which from "not supported".
+        return Err(Error::Invalid(format!(
+            "this provider does not serve {}; it serves {}",
+            settings.capability.as_str(),
+            kind.capabilities()
+                .iter()
+                .map(|capability| capability.as_str())
+                .collect::<Vec<_>>()
+                .join(" and ")
+        )));
+    }
+    let model = checked_identifier("model", Some(&settings.model))?.ok_or_else(|| {
+        Error::Invalid("a model needs the provider's model identifier".to_owned())
+    })?;
+    let language = checked_language(settings.language.as_deref())?;
+    if language.is_some() && !settings.capability.takes_a_language() {
+        return Err(Error::Invalid(
+            "a language model takes the transcript in whatever language it is already in, so there is no language to set"
+                .to_owned(),
+        ));
+    }
+    Ok((name, model, language))
+}
+
+/// A language tag as the provider spells it: letters, digits and hyphens, such as `nl` or `en-GB`.
+///
+/// Checked separately from [`checked_identifier`] because the character set is narrower — a tag with a
+/// slash or a question mark in it would change the meaning of the query string one recogniser takes it in.
+fn checked_language(value: Option<&str>) -> Result<Option<String>> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if value.len() > MAX_LANGUAGE {
+        return Err(Error::Invalid(format!(
+            "a language may have at most {MAX_LANGUAGE} characters"
+        )));
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err(Error::Invalid(format!(
+            "{value:?} is not a language: use the tag the provider gives, such as \u{201c}nl\u{201d} or \u{201c}en-GB\u{201d}"
+        )));
+    }
+    Ok(Some(value.to_owned()))
+}
+
+/// Set a model up on one of the organisation's providers.
+pub async fn create_model(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    settings: &ModelSettings,
+) -> Result<Model> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let kind = provider_kind(&transaction, tenant, &settings.provider_id).await?;
+    let (name, model, language) = checked_model(kind, settings)?;
+    let id: String = transaction
+        .query_one(
+            "INSERT INTO ai_models (tenant_id, provider_id, capability, name, model, language)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6) RETURNING id::text",
+            &[
+                &tenant.as_str(),
+                &settings.provider_id.as_str(),
+                &settings.capability.as_str(),
+                &name,
+                &model,
+                &language,
+            ],
+        )
+        .await
+        .map_err(model_name_taken(&name))?
+        .get(0);
+    let created = fetch_model(&transaction, tenant, &AiModelId::new(id)).await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "ai_model.created",
+        &created.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(created)
+}
+
+/// Change a model, including moving it to another of the organisation's providers.
+pub async fn update_model(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &AiModelId,
+    settings: &ModelSettings,
+) -> Result<Model> {
+    check_model_id(id)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let kind = provider_kind(&transaction, tenant, &settings.provider_id).await?;
+    let (name, model, language) = checked_model(kind, settings)?;
+    let changed = transaction
+        .execute(
+            "UPDATE ai_models SET provider_id = $3::text::uuid, capability = $4, name = $5,
+                 model = $6, language = $7, updated_at = now()
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[
+                &tenant.as_str(),
+                &id.as_str(),
+                &settings.provider_id.as_str(),
+                &settings.capability.as_str(),
+                &name,
+                &model,
+                &language,
+            ],
+        )
+        .await
+        .map_err(model_name_taken(&name))?;
+    if changed == 0 {
+        return Err(Error::NotFound("ai model"));
+    }
+    let updated = fetch_model(&transaction, tenant, id).await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "ai_model.updated",
+        &updated.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(updated)
+}
+
+/// Delete a model. Transcripts already produced keep their text: it is stored with the call, not here.
+pub async fn delete_model(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &AiModelId,
+) -> Result<()> {
+    check_model_id(id)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let name: String = transaction
+        .query_opt(
+            "DELETE FROM ai_models WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             RETURNING name",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("ai model"))?
+        .get(0);
+    audit::record(&transaction, Some(tenant), by, "ai_model.deleted", &name).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Open the provider's key for the row `provider_id` under the master key, or say why it will not open.
+fn opened_api_key(
+    key: Option<&MasterKey>,
+    provider_id: &AiProviderId,
+    sealed: Option<Vec<u8>>,
+) -> Result<Option<ApiKey>> {
+    let Some(sealed) = sealed else {
+        return Ok(None);
+    };
+    let master = sealing_key(key)?;
+    let opened = seal::open(
+        master,
+        &Context::new(SEALED_TABLE, SEALED_COLUMN, provider_id.as_str()),
+        &sealed,
+    )
+    .map_err(|error| Error::Corrupt {
+        what: "provider key",
+        reason: format!("it will not open: {error}"),
+    })?;
+    Ok(Some(ApiKey::new(String::from_utf8(opened).map_err(
+        |_| Error::Corrupt {
+            what: "provider key",
+            reason: "it is not text".to_owned(),
+        },
+    )?)))
+}
+
+/// Everything one call with the organisation's model `id` needs, with the provider's key opened under the
+/// master key.
+pub async fn configured_model(
+    database: &Database,
+    key: Option<&MasterKey>,
+    tenant: &TenantId,
+    id: &AiModelId,
+) -> Result<ConfiguredModel> {
+    check_model_id(id)?;
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            &format!(
+                "SELECT {MODEL_COLUMNS}, ai_providers.api_key {MODEL_FROM}
+                 WHERE ai_models.tenant_id = $1::text::uuid AND ai_models.id = $2::text::uuid"
+            ),
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("ai model"))?;
+    configured_model_from_row(&row, key)
+}
+
+/// The organisation's model for `capability`, where it has exactly one set up.
+///
+/// A flow step names no model: an organisation configures its recogniser once and every Transcribe step
+/// uses it. None configured and the step says so; more than one is ambiguous and says which, rather than
+/// picking the first by name and transcribing a call somewhere nobody chose.
+pub async fn configured_model_for(
+    database: &Database,
+    key: Option<&MasterKey>,
+    tenant: &TenantId,
+    capability: Capability,
+) -> Result<ConfiguredModel> {
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT {MODEL_COLUMNS}, ai_providers.api_key {MODEL_FROM}
+                 WHERE ai_models.tenant_id = $1::text::uuid AND ai_models.capability = $2
+                 ORDER BY ai_models.name"
+            ),
+            &[&tenant.as_str(), &capability.as_str()],
+        )
+        .await?;
+    match rows.len() {
+        0 => Err(Error::Invalid(format!(
+            "this organisation has no {} set up, so there is nothing to do this with; add one under AI providers",
+            capability.as_str()
+        ))),
+        1 => configured_model_from_row(&rows[0], key),
+        more => Err(Error::Invalid(format!(
+            "this organisation has {more} {} set up, so which one to use is ambiguous; leave one",
+            capability.as_str()
+        ))),
+    }
+}
+
+/// A [`ConfiguredModel`] from a row of [`MODEL_COLUMNS`] with the sealed key appended.
+fn configured_model_from_row(row: &Row, key: Option<&MasterKey>) -> Result<ConfiguredModel> {
+    let model = model_from_row(row)?;
+    // The base URL as stored, not rebuilt from the host: rebuilding would drop a port and a path prefix.
+    let base_url: String = row.get(7);
+    let sealed: Option<Vec<u8>> = row.get(12);
+    let api_key = opened_api_key(key, &model.provider_id, sealed)?;
+    Ok(ConfiguredModel {
+        kind: model.provider_kind,
+        capability: model.capability,
+        base_url,
+        api_key,
+        model: model.model,
+        language: model.language,
+        provider_name: model.provider_name,
+        model_name: model.name,
+    })
+}
+
 /// Everything one generation with this voice needs, with the provider's key opened under the master
 /// key. The only caller is [`crate::ai::speech::generate`].
 pub async fn configured_voice(
@@ -964,27 +1540,7 @@ pub async fn configured_voice(
     // The base URL as stored, not rebuilt from the host: rebuilding would drop a port and a path prefix.
     let base_url: String = row.get(6);
     let sealed: Option<Vec<u8>> = row.get(11);
-    let api_key = match sealed {
-        None => None,
-        Some(sealed) => {
-            let master = sealing_key(key)?;
-            let opened = seal::open(
-                master,
-                &Context::new(SEALED_TABLE, SEALED_COLUMN, voice.provider_id.as_str()),
-                &sealed,
-            )
-            .map_err(|error| Error::Corrupt {
-                what: "provider key",
-                reason: format!("it will not open: {error}"),
-            })?;
-            Some(ApiKey::new(String::from_utf8(opened).map_err(|_| {
-                Error::Corrupt {
-                    what: "provider key",
-                    reason: "it is not text".to_owned(),
-                }
-            })?))
-        }
-    };
+    let api_key = opened_api_key(key, &voice.provider_id, sealed)?;
     Ok(ConfiguredVoice {
         kind: voice.provider_kind,
         base_url,
@@ -1224,7 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_is_in_the_catalogue_with_the_path_a_generation_appends() {
+    fn every_kind_is_in_the_catalogue_with_a_path_for_each_capability_it_serves() {
         let catalogue = kinds();
         assert_eq!(catalogue.len(), ProviderKind::ALL.len());
         for description in &catalogue {
@@ -1232,10 +1788,105 @@ mod tests {
             let parsed = BaseUrl::parse(description.default_base_url).expect("a base URL");
             assert_eq!(parsed.as_str(), description.default_base_url);
             assert!(parsed.may_carry_a_credential(), "{description:?}");
-            // The path is absolute and has nothing to join wrongly.
-            assert!(description.speech_path.starts_with('/'), "{description:?}");
-            assert!(!description.speech_path.ends_with('/'), "{description:?}");
+            // A kind that serves nothing could be configured and never used.
+            assert!(!description.capabilities.is_empty(), "{description:?}");
+            // Every capability the kind claims survived into the catalogue, which is what would silently
+            // not happen if `capabilities()` and `path_for()` ever disagreed: the description is built by
+            // filtering on the path, so a missing one would drop the capability rather than fail.
+            assert_eq!(
+                description.capabilities.len(),
+                description.kind.capabilities().len(),
+                "{:?} claims a capability it has no path for",
+                description.kind
+            );
+            for capability in &description.capabilities {
+                // The path is absolute and has nothing to join wrongly.
+                assert!(capability.path.starts_with('/'), "{capability:?}");
+                assert!(!capability.path.ends_with('/'), "{capability:?}");
+                // The disclosure is a sentence, not a word, and it is what an administrator reads before
+                // agreeing to it.
+                assert!(capability.sends.len() > 20, "{capability:?}");
+                assert!(capability.sends.ends_with('.'), "{capability:?}");
+            }
         }
+    }
+
+    /// The paths have to be distinct per capability on one kind: two capabilities sharing a path would
+    /// mean one of them was copied from the other, and the request would go to the wrong endpoint.
+    #[test]
+    fn one_kinds_capabilities_each_have_their_own_path() {
+        for kind in ProviderKind::ALL {
+            let mut paths: Vec<&str> = kind
+                .capabilities()
+                .iter()
+                .filter_map(|&capability| kind.path_for(capability))
+                .collect();
+            let before = paths.len();
+            paths.sort_unstable();
+            paths.dedup();
+            assert_eq!(paths.len(), before, "{kind:?} reuses a path");
+        }
+    }
+
+    /// `serves` and `path_for` are two statements of the same fact and are read in different places, so a
+    /// kind that claims a capability with no path, or has a path for one it does not claim, is a bug that
+    /// would show up as a 404 on a live call rather than as a compile error.
+    #[test]
+    fn a_kind_has_a_path_for_exactly_the_capabilities_it_serves() {
+        for kind in ProviderKind::ALL {
+            for capability in [
+                Capability::TextToSpeech,
+                Capability::SpeechToText,
+                Capability::LanguageModel,
+            ] {
+                assert_eq!(
+                    kind.serves(capability),
+                    kind.path_for(capability).is_some(),
+                    "{kind:?} and {capability:?} disagree"
+                );
+            }
+        }
+        // And the one the whole feature turns on: only speech leaves nothing of a call behind.
+        assert!(!Capability::TextToSpeech.sends_call_content());
+        assert!(Capability::SpeechToText.sends_call_content());
+        assert!(Capability::LanguageModel.sends_call_content());
+        // A language belongs to a recogniser and nothing else.
+        assert!(Capability::SpeechToText.takes_a_language());
+        assert!(!Capability::TextToSpeech.takes_a_language());
+        assert!(!Capability::LanguageModel.takes_a_language());
+    }
+
+    /// Each kind's capability set was read from that provider's published interface, and getting one wrong
+    /// is a feature that looks configured and cannot work. Pinned here so a change to the list is a
+    /// deliberate edit to a test rather than a silent one.
+    #[test]
+    fn each_kinds_capabilities_are_the_ones_its_interface_publishes() {
+        assert_eq!(
+            ProviderKind::Cartesia.capabilities(),
+            [Capability::TextToSpeech]
+        );
+        // Speech in both directions, under one account and one key.
+        assert_eq!(
+            ProviderKind::Deepgram.capabilities(),
+            [Capability::TextToSpeech, Capability::SpeechToText]
+        );
+        // All three, which is what lets one self-hosted endpoint stand in for a hosted provider.
+        assert_eq!(
+            ProviderKind::OpenAiCompatible.capabilities(),
+            [
+                Capability::TextToSpeech,
+                Capability::SpeechToText,
+                Capability::LanguageModel
+            ]
+        );
+        // A language model and nothing else. It has no voices and no recogniser, which is why it could
+        // not be configured at all before a capability existed to configure it for.
+        assert_eq!(
+            ProviderKind::Anthropic.capabilities(),
+            [Capability::LanguageModel]
+        );
+        assert!(!ProviderKind::Anthropic.serves(Capability::TextToSpeech));
+        assert!(!ProviderKind::Cartesia.serves(Capability::SpeechToText));
     }
 
     #[test]

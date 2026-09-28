@@ -11,10 +11,10 @@ use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use siphon_pbx_core::ai::providers::{
-    self, KindDescription, Provider, ProviderSettings, Voice, VoiceSettings,
+    self, KindDescription, Model, ModelSettings, Provider, ProviderSettings, Voice, VoiceSettings,
 };
 use siphon_pbx_core::audit::Actor;
-use siphon_pbx_core::{AiProviderId, AiVoiceId};
+use siphon_pbx_core::{AiModelId, AiProviderId, AiVoiceId};
 
 use crate::AppState;
 use crate::error::ApiResult;
@@ -149,6 +149,61 @@ pub async fn delete_voice(
         Actor::User(&user),
         &user.tenant_id,
         &AiVoiceId::new(id),
+    )
+    .await?;
+    Ok((StatusCode::NO_CONTENT, no_store()))
+}
+
+/// The organisation's recognisers and language models, by name, each with the provider it is on and what
+/// using it sends off this machine.
+pub async fn list_models(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<impl IntoResponse> {
+    let models = providers::list_models(&state.database, &user.tenant_id).await?;
+    Ok((no_store(), Json::<Vec<Model>>(models)))
+}
+
+/// Set a recogniser or a language model up on one of the organisation's providers. Refused where the
+/// provider's kind does not serve what is asked for.
+pub async fn create_model(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiJson(body): ApiJson<ModelSettings>,
+) -> ApiResult<impl IntoResponse> {
+    let created =
+        providers::create_model(&state.database, Actor::User(&user), &user.tenant_id, &body)
+            .await?;
+    Ok((StatusCode::CREATED, no_store(), Json(created)))
+}
+
+pub async fn update_model(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<ModelSettings>,
+) -> ApiResult<impl IntoResponse> {
+    let updated = providers::update_model(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &AiModelId::new(id),
+        &body,
+    )
+    .await?;
+    Ok((no_store(), Json(updated)))
+}
+
+pub async fn delete_model(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    providers::delete_model(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &AiModelId::new(id),
     )
     .await?;
     Ok((StatusCode::NO_CONTENT, no_store()))

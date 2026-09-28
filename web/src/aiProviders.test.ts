@@ -1,49 +1,101 @@
 import { describe, expect, it } from "vitest";
-import type { AiProvider, AiProviderKindDescription, AiVoice } from "./api/types";
+import type { AiCapabilityDescription, AiModel, AiProvider, AiProviderKindDescription, AiVoice } from "./api/types";
 import {
+  type AiModelForm,
   type AiProviderForm,
   type AiVoiceForm,
+  blankModelForm,
   blankProviderForm,
   blankVoiceForm,
+  CAPABILITIES,
+  capabilitiesOf,
+  capabilityLabel,
+  capabilityUrl,
   endpointOf,
   hostingLabel,
   HOSTINGS,
   isLoopbackHost,
   kindLabel,
+  kindServes,
   MAX_PROMPT_TEXT_CHARS,
   mayCarryAKey,
+  MODEL_CAPABILITIES,
+  modelForm,
+  modelProblems,
+  modelSettings,
   needsAVoiceIdentifier,
   PROVIDER_KINDS,
   providerForm,
   providerProblems,
   providerSettings,
   speechUrl,
+  takesALanguage,
   textProblems,
   voiceForm,
   voiceProblems,
   voiceSettings,
 } from "./aiProviders";
 
+/** The sentences the server sends for each capability, shortened here. What matters in these tests is
+ *  which capability they belong to and whether they are marked as coming off a call, not their wording:
+ *  the wording is the server's and this file must not hold a second copy of it. */
+function speaks(): AiCapabilityDescription {
+  return {
+    capability: "text-to-speech",
+    path: "/tts/bytes",
+    sends: "the text you write for a prompt.",
+    sends_call_content: false,
+  };
+}
+
+function recognises(path: string): AiCapabilityDescription {
+  return {
+    capability: "speech-to-text",
+    path,
+    sends: "the recorded audio of every call a Transcribe step runs on.",
+    sends_call_content: true,
+  };
+}
+
+function reasons(path: string): AiCapabilityDescription {
+  return {
+    capability: "language-model",
+    path,
+    sends: "the text of a call's transcript.",
+    sends_call_content: true,
+  };
+}
+
 /** The catalogue as the API answers it: one kind whose model names the voice, two that take an
- *  identifier beside it. */
+ *  identifier beside it, and the fourth that only serves a language model. */
 const KINDS: AiProviderKindDescription[] = [
   {
     kind: "cartesia",
     default_base_url: "https://api.cartesia.ai",
-    speech_path: "/tts/bytes",
+    capabilities: [speaks()],
     needs_a_voice_identifier: true,
   },
   {
     kind: "deepgram",
     default_base_url: "https://api.deepgram.com",
-    speech_path: "/v1/speak",
+    capabilities: [{ ...speaks(), path: "/v1/speak" }, recognises("/v1/listen")],
     needs_a_voice_identifier: false,
   },
   {
     kind: "openai-compatible",
     default_base_url: "https://api.openai.com",
-    speech_path: "/v1/audio/speech",
+    capabilities: [
+      { ...speaks(), path: "/v1/audio/speech" },
+      recognises("/v1/audio/transcriptions"),
+      reasons("/v1/chat/completions"),
+    ],
     needs_a_voice_identifier: true,
+  },
+  {
+    kind: "anthropic",
+    default_base_url: "https://api.anthropic.com",
+    capabilities: [reasons("/v1/messages")],
+    needs_a_voice_identifier: false,
   },
 ];
 
@@ -74,11 +126,30 @@ function stored(overrides: Partial<AiProvider> = {}): AiProvider {
     endpoint_host: "api.example.com",
     has_api_key: true,
     voices: 1,
+    models: 0,
+    capabilities: [speaks()],
     created_at: "2026-09-27T09:00:00Z",
     updated_at: "2026-09-27T09:00:00Z",
     ...overrides,
   };
 }
+
+const storedModel: AiModel = {
+  id: "9f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f",
+  name: "Office recogniser",
+  capability: "speech-to-text",
+  provider_id: "local",
+  provider_name: "Our own box",
+  provider_kind: "openai-compatible",
+  provider_hosting: "local",
+  endpoint_host: "127.0.0.1",
+  endpoint_url: "http://127.0.0.1:8000/v1/audio/transcriptions",
+  sends: "the recorded audio of every call a Transcribe step runs on.",
+  model: "a-recognition-model",
+  language: "nl",
+  created_at: "2026-09-27T09:00:00Z",
+  updated_at: "2026-09-27T09:00:00Z",
+};
 
 const storedVoice: AiVoice = {
   id: "5d0e7a3c-8b1f-4c2e-9d6a-7f8e9a0b1c2d",
@@ -168,7 +239,12 @@ describe("what an administrator is told when they choose where a provider runs",
   });
 
   it("names each interface, including the one a self-hosted endpoint uses", () => {
-    expect(PROVIDER_KINDS.map((candidate) => candidate.value)).toEqual(["cartesia", "deepgram", "openai-compatible"]);
+    expect(PROVIDER_KINDS.map((candidate) => candidate.value)).toEqual([
+      "cartesia",
+      "deepgram",
+      "openai-compatible",
+      "anthropic",
+    ]);
     // The kind is the interface, not the company: a self-hosted endpoint serving the same route uses it.
     expect(kindLabel("openai-compatible")).toBe("OpenAI-compatible");
     expect(kindLabel("cartesia")).toBe("Cartesia");
@@ -287,5 +363,155 @@ describe("the text a prompt is spoken from", () => {
     expect(textProblems("a".repeat(MAX_PROMPT_TEXT_CHARS + 1), storedVoice.id, "Greeting")).toEqual([
       `A prompt may be at most ${MAX_PROMPT_TEXT_CHARS} characters of text.`,
     ]);
+  });
+});
+
+describe("what a provider can be set up for", () => {
+  it("is read from the server, so the browser holds no second claim about what is sent", () => {
+    expect(capabilitiesOf("cartesia", KINDS).map((candidate) => candidate.capability)).toEqual(["text-to-speech"]);
+    expect(capabilitiesOf("deepgram", KINDS).map((candidate) => candidate.capability)).toEqual([
+      "text-to-speech",
+      "speech-to-text",
+    ]);
+    expect(capabilitiesOf("anthropic", KINDS).map((candidate) => candidate.capability)).toEqual(["language-model"]);
+    // A kind the catalogue has not sent yet serves nothing, rather than everything.
+    expect(capabilitiesOf("deepgram", [])).toEqual([]);
+    expect(kindServes("deepgram", "speech-to-text", KINDS)).toBe(true);
+    expect(kindServes("cartesia", "speech-to-text", KINDS)).toBe(false);
+    expect(kindServes("anthropic", "text-to-speech", KINDS)).toBe(false);
+  });
+
+  it("only speaking sends something that did not come off a call, which is the whole disclosure", () => {
+    const sending = KINDS.flatMap((kind) => kind.capabilities);
+    for (const capability of sending) {
+      expect(capability.sends_call_content, capability.capability).toBe(capability.capability !== "text-to-speech");
+    }
+  });
+
+  it("names each capability, and says what a model set up for it is for", () => {
+    expect(CAPABILITIES.map((candidate) => candidate.value)).toEqual([
+      "text-to-speech",
+      "speech-to-text",
+      "language-model",
+    ]);
+    expect(capabilityLabel("speech-to-text")).toBe("Recognising speech");
+    expect(capabilityLabel("language-model")).toBe("A language model");
+    // Every one of them says it depends on a step in a flow, or on writing a prompt — never that it is on
+    // for the organisation.
+    for (const capability of CAPABILITIES) {
+      expect(capability.what.length, capability.value).toBeGreaterThan(20);
+    }
+    const recognising = CAPABILITIES.find((candidate) => candidate.value === "speech-to-text");
+    expect(recognising?.what).toContain("Transcribe step");
+    // Speaking is not something a model is set up for: a voice covers it.
+    expect(MODEL_CAPABILITIES).toEqual(["speech-to-text", "language-model"]);
+  });
+
+  it("shows the whole URL each capability goes to, which is not the same path for each", () => {
+    expect(capabilityUrl("https://api.deepgram.com", "deepgram", "speech-to-text", KINDS)).toBe(
+      "https://api.deepgram.com/v1/listen",
+    );
+    expect(capabilityUrl("https://api.deepgram.com", "deepgram", "text-to-speech", KINDS)).toBe(
+      "https://api.deepgram.com/v1/speak",
+    );
+    // The self-hosted case, which is the whole point of configuring by base URL.
+    expect(capabilityUrl("http://127.0.0.1:8000/", "openai-compatible", "speech-to-text", KINDS)).toBe(
+      "http://127.0.0.1:8000/v1/audio/transcriptions",
+    );
+    // A capability the kind does not serve has no URL, rather than one that would 404.
+    expect(capabilityUrl("https://api.cartesia.ai", "cartesia", "language-model", KINDS)).toBeNull();
+    expect(capabilityUrl("not a url", "deepgram", "speech-to-text", KINDS)).toBeNull();
+  });
+});
+
+describe("a recogniser or language model's form", () => {
+  const providers = [
+    stored({ id: "local", name: "Our own box", kind: "openai-compatible", hosting: "local", capabilities: capabilitiesOf("openai-compatible", KINDS) }),
+    stored({ id: "reasoning", name: "Reasoning", kind: "anthropic", capabilities: capabilitiesOf("anthropic", KINDS) }),
+    stored({ id: "speaks", name: "Speech only", kind: "cartesia", capabilities: capabilitiesOf("cartesia", KINDS) }),
+  ];
+
+  it("opens on a provider that can actually serve what is being set up", () => {
+    const recogniser = blankModelForm(providers, KINDS, "speech-to-text");
+    expect(recogniser.capability).toBe("speech-to-text");
+    // Not "speaks", which is first in the list but cannot recognise anything.
+    expect(recogniser.providerId).toBe("local");
+    const summariser = blankModelForm(providers, KINDS, "language-model");
+    expect(summariser.providerId).toBe("local");
+    // With only a speech provider there is nothing that can serve it, and the form says so through its
+    // problems rather than by silently offering one.
+    const onlySpeech = blankModelForm([providers[2]!], KINDS, "speech-to-text");
+    expect(modelProblems(onlySpeech, [providers[2]!], KINDS).some((problem) => problem.includes("does not do"))).toBe(
+      true,
+    );
+    expect(blankModelForm([], KINDS).providerId).toBe("");
+  });
+
+  it("refuses a provider that does not serve the capability, and names what it does serve", () => {
+    const form: AiModelForm = {
+      name: "Wrong way round",
+      capability: "speech-to-text",
+      providerId: "reasoning",
+      model: "a-model",
+      language: "",
+    };
+    const problems = modelProblems(form, providers, KINDS);
+    expect(problems.some((problem) => problem.includes("does not do recognising speech"))).toBe(true);
+    expect(problems.some((problem) => problem.includes("a language model"))).toBe(true);
+    // The same provider for what it does serve is accepted, so the refusal is about the pairing and not
+    // about the provider.
+    expect(modelProblems({ ...form, capability: "language-model" }, providers, KINDS)).toEqual([]);
+  });
+
+  it("takes a language for a recogniser and not for a language model", () => {
+    expect(takesALanguage("speech-to-text")).toBe(true);
+    expect(takesALanguage("language-model")).toBe(false);
+    const recogniser: AiModelForm = {
+      name: "Office recogniser",
+      capability: "speech-to-text",
+      providerId: "local",
+      model: "a-recognition-model",
+      language: "  nl  ",
+    };
+    expect(modelSettings(recogniser).language).toBe("nl");
+    expect(modelProblems(recogniser, providers, KINDS)).toEqual([]);
+    // Empty means let the provider decide, which every one of them can.
+    expect(modelSettings({ ...recogniser, language: "  " }).language).toBeNull();
+    // On a language model a language is dropped rather than sent, and the form says why.
+    const summariser: AiModelForm = { ...recogniser, capability: "language-model", language: "nl" };
+    expect(modelSettings(summariser).language).toBeNull();
+    expect(modelProblems(summariser, providers, KINDS).some((problem) => problem.includes("already in"))).toBe(true);
+    // And a tag that is not one is refused before anything is sent.
+    expect(modelProblems({ ...recogniser, language: "Dutch please" }, providers, KINDS)).toContain(
+      "A language is a tag such as nl or en-GB.",
+    );
+  });
+
+  it("reads a stored one back, and trims what it sends", () => {
+    const form = modelForm(storedModel);
+    expect(form).toEqual({
+      name: "Office recogniser",
+      capability: "speech-to-text",
+      providerId: "local",
+      model: "a-recognition-model",
+      language: "nl",
+    });
+    expect(modelForm({ ...storedModel, language: null }).language).toBe("");
+    expect(modelSettings({ ...form, name: "  Office recogniser  ", model: "  a-recognition-model " })).toEqual({
+      name: "Office recogniser",
+      capability: "speech-to-text",
+      provider_id: "local",
+      model: "a-recognition-model",
+      language: "nl",
+    });
+  });
+
+  it("says what is missing before anything is sent", () => {
+    const blank = blankModelForm(providers, KINDS);
+    expect(modelProblems(blank, providers, KINDS)).toEqual([
+      "Give it a name.",
+      "Give the provider's model identifier.",
+    ]);
+    expect(modelProblems({ ...blank, providerId: "" }, providers, KINDS)).toContain("Choose the provider it is on.");
   });
 });
