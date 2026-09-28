@@ -6,6 +6,8 @@
 
 use std::net::IpAddr;
 
+use crate::diversion::Received as Diverted;
+
 /// Where a call came from, in the two shapes the lookups it feeds need.
 ///
 /// One fact in two forms, because neither serves for both questions. The binding is the string the
@@ -39,6 +41,10 @@ pub struct IncomingCall {
     /// because that string's shape cannot be parsed back into one. `None` when the handover did not
     /// say.
     pub source_address: Option<IpAddr>,
+    /// What the INVITE already said about the call having been diverted, if anything. A flow that
+    /// diverts it again appends to this rather than replacing it, so a call forwarded twice arrives at
+    /// the far end carrying both hops.
+    pub diverted: Diverted,
 }
 
 impl IncomingCall {
@@ -86,6 +92,7 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         .ok_or(IncomingError::NoFrom)?;
     let (caller_name, from_uri) = name_addr(from);
     Ok(IncomingCall {
+        diverted: Diverted::from_headers(header_pairs(invite)),
         dialled_number,
         dialled_domain: uri_host(ruri),
         caller_number: uri_user(from_uri).flatten().unwrap_or_default(),
@@ -93,6 +100,20 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         source: source_of(payload),
         source_address: source_address_of(payload),
     })
+}
+
+/// Every `[name, value]` header pair the handover carries, in the order they arrived. siphon-sip emits
+/// one pair per header field value, so a header written twice arrives twice.
+fn header_pairs(invite: &serde_json::Value) -> impl Iterator<Item = (&str, &str)> {
+    invite
+        .get("headers")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|header| {
+            let pair = header.as_array()?;
+            Some((pair.first()?.as_str()?, pair.get(1)?.as_str()?))
+        })
 }
 
 /// The address the handover says the INVITE came from. Read from the same field [`source_of`] uses

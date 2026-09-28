@@ -95,7 +95,15 @@ pub trait CallControl: Send + Sync + 'static {
     /// ([`crate::actor::CallInput::RingAnswered`] / `RingBusy` / `RingUnavailable` / `RingNoAnswer`).
     /// A reply of `Ok` only means the ring was accepted and is under way. Every ring is anchored at
     /// the relay, whatever it rings and however many targets it resolves to.
-    fn dial(&self, aors: Vec<String>, timeout_ms: u64) -> VerbFuture<'_>;
+    ///
+    /// `headers` ride on every branch. Empty for an ordinary ring; a divert to an extension puts the
+    /// diversion headers there, so the phone can show whose call it is forwarding.
+    fn dial(
+        &self,
+        aors: Vec<String>,
+        timeout_ms: u64,
+        headers: Vec<(String, String)>,
+    ) -> VerbFuture<'_>;
     /// Place the call out through the trunks in `legs`, trying them in order until one takes it. The
     /// outcome arrives as the same events a ring does; which family the flow reads them as is the
     /// caller's business.

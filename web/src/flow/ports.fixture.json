@@ -119,6 +119,47 @@
   },
   {
     "block": {
+      "reason": "no_answer",
+      "ring_secs": 25,
+      "target": {
+        "extension": "204",
+        "to": "extension"
+      },
+      "type": "divert"
+    },
+    "ports": [
+      "no_answer",
+      "busy",
+      "unavailable"
+    ]
+  },
+  {
+    "block": {
+      "reason": "unconditional",
+      "ring_secs": 30,
+      "target": {
+        "caller_id": {
+          "from": "caller"
+        },
+        "number": "+15550188",
+        "send_as": {
+          "form": "e164"
+        },
+        "to": "number",
+        "trunks": [
+          "carrier"
+        ]
+      },
+      "type": "divert"
+    },
+    "ports": [
+      "no_answer",
+      "busy",
+      "unavailable"
+    ]
+  },
+  {
+    "block": {
       "prompt": "closed",
       "type": "announcement"
     },

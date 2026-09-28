@@ -11,8 +11,8 @@ use serde::Serialize;
 use crate::directory::Directory;
 use crate::ids::{ExtensionId, NodeId, PortId};
 use crate::model::{
-    Block, BlockKind, Flow, IvrMenu, MatchVariable, Node, Ringing, ValueSource, VoicemailTarget,
-    variable,
+    Block, BlockKind, DivertTarget, Flow, IvrMenu, MatchVariable, Node, Ringing, ValueSource,
+    VoicemailTarget, variable,
 };
 
 /// The longest a ring or menu timeout may be configured to, in seconds.
@@ -68,6 +68,7 @@ pub enum IssueCode {
     UnknownTrunk,
     NoRingingExtension,
     NoExtensionMailbox,
+    DivertAfterAnswer,
 }
 
 /// One problem found in a flow.
@@ -146,7 +147,63 @@ pub fn validate(flow: &Flow, directory: &dyn Directory) -> Validation {
         check_block(&node.id, &node.block, directory, &mut validation);
     }
     check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
+    check_diverts_reach_an_unanswered_caller(flow, &nodes, &reached, &mut validation);
     validation
+}
+
+/// Refuse a flow whose divert can only be reached by a call that has already been answered.
+///
+/// A divert rings a new destination for a caller who is *still waiting*, and the signalling side
+/// refuses to ring anybody for a caller that has been answered — deliberately, because answering first
+/// starts billing before the far end picks up and robs the caller of its ringback. So a divert after a
+/// prompt, a menu or a queue cannot work at all, on any call. It is an error rather than a warning for
+/// that reason: the alternative is publishing a flow in which every call that reaches the divert fails.
+///
+/// A forward walk to a fixed point, so an answer is carried across every block between it and the
+/// divert. Only `true` spreads, and there are at most as many rounds as there are blocks.
+fn check_diverts_reach_an_unanswered_caller(
+    flow: &Flow,
+    nodes: &BTreeMap<&NodeId, &Block>,
+    reached: &BTreeSet<&NodeId>,
+    validation: &mut Validation,
+) {
+    let mut answered: BTreeMap<&NodeId, bool> = nodes.keys().map(|node| (*node, false)).collect();
+    for _ in 0..=nodes.len() {
+        let mut changed = false;
+        for edge in &flow.edges {
+            let Some(block) = nodes.get(&edge.from) else {
+                continue;
+            };
+            if !reached.contains(&edge.from) {
+                continue;
+            }
+            let leaving = answered.get(&edge.from).copied().unwrap_or(false)
+                || block.kind().answers_the_call();
+            if leaving && answered.get(&edge.to) == Some(&false) {
+                answered.insert(&edge.to, true);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for node in &flow.nodes {
+        if node.block.kind() != BlockKind::Divert || !reached.contains(&node.id) {
+            continue;
+        }
+        if answered.get(&node.id) == Some(&true) {
+            validation.error(
+                IssueCode::DivertAfterAnswer,
+                Some(&node.id),
+                None,
+                "a call that gets here has already been answered, by a prompt, a menu or a queue, and \
+                 a divert forwards a caller who is still waiting: move the divert before the block \
+                 that answers, or take the message here instead"
+                    .to_owned(),
+            );
+        }
+    }
 }
 
 fn check_nodes<'flow>(
@@ -612,6 +669,47 @@ fn check_block(
                         None,
                         format!("trunk {trunk} does not exist"),
                     );
+                }
+            }
+            check_ring_timeout(node, block.ring_secs, validation);
+        }
+        Block::Divert(block) => {
+            match &block.target {
+                DivertTarget::Extension(target) => {
+                    check_extension(node, &target.extension, directory, validation);
+                }
+                DivertTarget::Number(target) => {
+                    if !is_dialable(&target.number) {
+                        validation.error(
+                            IssueCode::InvalidNumber,
+                            here,
+                            None,
+                            format!(
+                                "{:?} is not a number to divert to: use digits, with an optional \
+                                 leading +",
+                                target.number
+                            ),
+                        );
+                    }
+                    if target.trunks.is_empty() {
+                        validation.error(
+                            IssueCode::NoTrunks,
+                            here,
+                            None,
+                            "a divert to a number outside needs at least one trunk to send it through"
+                                .to_owned(),
+                        );
+                    }
+                    for trunk in &target.trunks {
+                        if !directory.has_trunk(trunk) {
+                            validation.error(
+                                IssueCode::UnknownTrunk,
+                                here,
+                                None,
+                                format!("trunk {trunk} does not exist"),
+                            );
+                        }
+                    }
                 }
             }
             check_ring_timeout(node, block.ring_secs, validation);

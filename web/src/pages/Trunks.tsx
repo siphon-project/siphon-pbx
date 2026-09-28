@@ -13,6 +13,7 @@ import { toast, toastError } from "../components/Toasts";
 import { ago, until } from "../format";
 import {
   CARRIER_IDENTIFICATIONS,
+  DIVERSION_HEADER_SETS,
   DIRECTIONS,
   MAX_REGISTRATION_INTERVAL_SECS,
   MIN_REGISTRATION_INTERVAL_SECS,
@@ -207,6 +208,8 @@ function TrunkDetail({
             <dd className="mono">{trunkAddress(trunk)}</dd>
             <dt>Transport</dt>
             <dd className="mono">{transport}</dd>
+            <dt>Forwarded calls say so with</dt>
+            <dd>{DIVERSION_HEADER_SETS.find((entry) => entry.value === trunk.diversion_headers)?.label}</dd>
           </dl>
         </div>
 
@@ -558,6 +561,25 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
             </>
           ) : null}
         </div>
+
+        <Field
+          label="A forwarded call says so with"
+          hint={DIVERSION_HEADER_SETS.find((entry) => entry.value === form.diversionHeaders)?.hint}
+        >
+          <select
+            className="select"
+            value={form.diversionHeaders}
+            onChange={(event) =>
+              update({ diversionHeaders: event.target.value as TrunkForm["diversionHeaders"] })
+            }
+          >
+            {DIVERSION_HEADER_SETS.map((entry) => (
+              <option key={entry.value} value={entry.value}>
+                {entry.label}
+              </option>
+            ))}
+          </select>
+        </Field>
 
         <Field
           label={

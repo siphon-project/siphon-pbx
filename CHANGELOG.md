@@ -8,6 +8,37 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A Divert block: forward a call to an extension or to a number outside, and tell the far end it was
+  forwarded.** Forwarding is its own thing rather than a dial-out with a destination typed in, and what
+  makes it its own block is the signalling. A diverted leg carries `History-Info` (RFC 7044, the
+  standards-track header) and `Diversion` (RFC 5806, informational and deprecated on paper, and what most
+  carriers actually parse), naming which of our parties forwarded the call and why — unconditional, busy,
+  no answer or unavailable, each as its RFC 4458 cause code (302, 486, 408, 503) and its RFC 5806 reason
+  token. That is what lets the far end's own mailbox greet the caller as the person who did not answer,
+  and what a carrier reads before forwarding the call on again.
+
+  **The chain is appended to, never replaced.** A call that arrives already diverted goes out carrying
+  every hop it has taken with the indexes those hops had, and the new hop on the end; the reason lands on
+  the party that has just given up, where RFC 7044 section 10.2 puts it, not on the party being tried
+  next. Both headers go out as one comma-separated value each, which is the only shape the control plane
+  can carry and which both RFCs allow. A chain a peer wrote is stripped of anything that could end a
+  header line before it is passed on, and cut to twenty hops.
+
+  **Which headers a trunk sends is the trunk's own setting** (`diversion_headers`, on the trunk page):
+  both by default, either one alone, or neither. A carrier that chokes on one of them is a real failure
+  mode and working round it must not need a release. A divert to one of the organisation's own extensions
+  sends both, since no trunk is involved and a desk phone reads whichever it understands.
+
+  **The identity work is not undone.** A forwarded call presents whoever is calling, but a carrier rejects
+  a number it did not assign, so the trunk's existing "the carrier recognises us by" setting still decides
+  the `From` user and the original caller is asserted in `P-Asserted-Identity` beside it.
+
+  **A divert forwards a caller who is still waiting**, so it never answers the call: no billing before
+  anybody picks up, and the callee's own ringback reaches the caller. It therefore cannot follow an
+  announcement, an IVR menu or a queue, which do answer — the validator refuses such a flow at publishing
+  time and says why, and a divert that is refused at run time anyway ends the call as a flow error naming
+  the verb and the refusal rather than reporting a destination that was never reached.
+
 - **An INVITE from a source nothing here knows is dropped, not refused.** A SIP port reachable from the
   internet is swept for numbers to defraud, and every probe used to get a `404` — which is the one bit
   the sweep is after, since it separates a number that does not exist from one that is filtered, and it

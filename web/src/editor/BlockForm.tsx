@@ -10,9 +10,11 @@ import { OverrideState, stateName } from "../components/OverrideState";
 import { toastError } from "../components/Toasts";
 import { type Directory, refresh } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
-import type { Block, CallerId, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, RejectCause } from "../flow/model";
+import type { Block, CallerId, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, RejectCause } from "../flow/model";
 import {
   CALLER_ID_LABELS,
+  DIVERT_REASON_LABELS,
+  DIVERT_REASONS,
   freeDigits,
   freePortId,
   isOwnMailbox,
@@ -541,6 +543,200 @@ function Settings({
               Add option
             </button>
           </div>
+        </>
+      );
+    }
+
+    case "divert": {
+      const target = block.target;
+      return (
+        <>
+          <Field
+            label="Forward to"
+            hint="An extension of yours, or a number outside sent through a trunk."
+          >
+            <div className="seg">
+              <button
+                type="button"
+                className={target.to === "extension" ? "on" : ""}
+                onClick={() =>
+                  onChange({
+                    ...block,
+                    target: { to: "extension", extension: directory.extensions[0]?.number ?? "" },
+                  })
+                }
+              >
+                An extension
+              </button>
+              <button
+                type="button"
+                className={target.to === "number" ? "on" : ""}
+                onClick={() =>
+                  onChange({
+                    ...block,
+                    target: {
+                      to: "number",
+                      number: "",
+                      trunks: directory.trunks[0] ? [directory.trunks[0].id] : [],
+                      send_as: { form: "e164" },
+                      caller_id: { from: "caller" },
+                    },
+                  })
+                }
+              >
+                A number outside
+              </button>
+            </div>
+          </Field>
+          {target.to === "extension" ? (
+            <Field label="Extension">
+              {directory.extensions.length ? (
+                <select
+                  className="select"
+                  value={target.extension}
+                  onChange={(event) =>
+                    onChange({ ...block, target: { to: "extension", extension: event.target.value } })
+                  }
+                >
+                  <option value="">Choose an extension…</option>
+                  {directory.extensions.map((extension) => (
+                    <option key={extension.number} value={extension.number}>
+                      {extension.number} · {extension.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <Missing what="extensions" to="/extensions" />
+              )}
+            </Field>
+          ) : (
+            <>
+              <Field label="Number">
+                <input
+                  className="input mono"
+                  value={target.number}
+                  placeholder="+15550188"
+                  onChange={(event) =>
+                    onChange({ ...block, target: { ...target, number: event.target.value } })
+                  }
+                />
+              </Field>
+              <Field label="Trunks" hint="Tried in order. A second one is a fallback for a carrier that is down.">
+                {directory.trunks.length ? (
+                  <div className="stack-tight">
+                    {directory.trunks.map((trunk) => (
+                      <SwitchRow
+                        key={trunk.id}
+                        label={trunk.name}
+                        on={target.trunks.includes(trunk.id)}
+                        onChange={(on) =>
+                          onChange({
+                            ...block,
+                            target: {
+                              ...target,
+                              trunks: on
+                                ? [...target.trunks, trunk.id]
+                                : target.trunks.filter((id) => id !== trunk.id),
+                            },
+                          })
+                        }
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <Missing what="trunks" to="/trunks" />
+                )}
+              </Field>
+              <Field label="Send the number as" hint="What the carrier expects on the wire.">
+                <select
+                  className="select"
+                  value={target.send_as.form}
+                  onChange={(event) => {
+                    const form = event.target.value as NumberForm["form"];
+                    onChange({
+                      ...block,
+                      target: {
+                        ...target,
+                        send_as: form === "digits" ? { form, strip_prefix: "", prepend: "" } : { form },
+                      },
+                    });
+                  }}
+                >
+                  {(Object.keys(NUMBER_FORM_LABELS) as NumberForm["form"][]).map((form) => (
+                    <option key={form} value={form}>
+                      {NUMBER_FORM_LABELS[form]}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field
+                label="Show the far end"
+                hint="A forwarded call usually presents whoever is calling; the diversion headers say whose call it was. The trunk decides which of that and its own account goes in the From."
+              >
+                <select
+                  className="select"
+                  value={target.caller_id.from}
+                  onChange={(event) => {
+                    const from = event.target.value as CallerId["from"];
+                    onChange({
+                      ...block,
+                      target: {
+                        ...target,
+                        caller_id: from === "fixed" ? { from, number: "" } : { from },
+                      },
+                    });
+                  }}
+                >
+                  {(Object.keys(CALLER_ID_LABELS) as CallerId["from"][]).map((from) => (
+                    <option key={from} value={from}>
+                      {CALLER_ID_LABELS[from]}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              {target.caller_id.from === "fixed" ? (
+                <Field label="The number to show">
+                  <input
+                    className="input mono"
+                    value={target.caller_id.number}
+                    placeholder="+15550100"
+                    onChange={(event) =>
+                      onChange({
+                        ...block,
+                        target: {
+                          ...target,
+                          caller_id: { from: "fixed", number: event.target.value },
+                        },
+                      })
+                    }
+                  />
+                </Field>
+              ) : null}
+            </>
+          )}
+          <Field
+            label="Tell the far end why"
+            hint="Not decoration: a mailbox at the other end greets the caller differently for someone busy than for someone who did not answer, and a carrier reads it before forwarding the call on again."
+          >
+            <select
+              className="select"
+              value={block.reason}
+              onChange={(event) => onChange({ ...block, reason: event.target.value as DivertReason })}
+            >
+              {DIVERT_REASONS.map((reason) => (
+                <option key={reason} value={reason}>
+                  {DIVERT_REASON_LABELS[reason]}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Ring for">
+            <NumberInput value={block.ring_secs} min={1} max={600} suffix="s" onChange={(value) => onChange({ ...block, ring_secs: value ?? 25 })} />
+          </Field>
+          <p className="hint">
+            The call is forwarded while it is still ringing, so it cannot follow an announcement, a
+            menu or a queue: those answer the caller.
+          </p>
         </>
       );
     }

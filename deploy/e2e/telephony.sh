@@ -54,6 +54,13 @@
 #     NAT                              answered and anchored at the relay rather than bridged. The engine
 #                                      has to report writing real audio: an anchored leg gated on the
 #                                      address the phone signalled records a WAV header and nothing else
+#   a call forwarded out a trunk      an inbound call on one of the organisation's numbers is diverted to
+#                                      a number outside, and the INVITE the SIPp carrier itself received
+#                                      has to carry the History-Info chain with the cause the reason
+#                                      names, the Diversion header beside it, the original caller in the
+#                                      From and the same caller asserted
+#   a carrier that takes one header   the same call with the trunk narrowed to History-Info only: the
+#                                      carrier gets that one and no Diversion
 #   a SUBSCRIBE for its own mailbox  the counts of the mailbox its extension owns, then a fresh NOTIFY
 #                                      when a message is left in it and another when that message is
 #                                      played back, then Expires: 0 and the terminating NOTIFY
@@ -1149,6 +1156,140 @@ anchor_messages="$(api_call GET "/mailboxes/$anchor_mailbox/messages")"
 jq -e '.[0].duration_ms > 1000' <<<"$anchor_messages" >/dev/null ||
   fail "the message stored for the NAT'd caller holds no audio: $anchor_messages"
 api_call DELETE "/mailboxes/$anchor_mailbox/messages/$(jq -r '.[0].id' <<<"$anchor_messages")" >/dev/null
+
+step "a call forwarded out through a trunk: the carrier is told the call was diverted, by whom and why"
+# The headers are the whole point of a divert, and only the far end can say whether they arrived: the
+# assertions below read the INVITE the SIPp carrier itself received, written by `-trace_msg`, not anything
+# this PBX logged about what it meant to send. It is the same carrier scenario the call out uses, not a
+# second one — SIPp writes that log beside the scenario file rather than in its working directory, and
+# `/scenarios` is mounted read-only, so the carrier runs from a copy of it in a directory it may write to.
+mkdir -p "$work/carrier"
+chmod 777 "$work/carrier"
+cp "$here/carrier_uas.xml" "$work/carrier/carrier_uas.xml"
+cp "$here/invite_divert_uac.xml" "$work/scenarios/invite_divert_uac.xml"
+# diverted_invite <expected number of calls>: the INVITE the carrier received, once its log holds one.
+diverted_invite() {
+  local received=""
+  for _ in $(seq 40); do
+    # SIPp writes what it received with the wire's own CRLFs; stripping them is what lets an anchored
+    # pattern match the end of a header line rather than a carriage return.
+    received="$(cat "$work"/carrier/carrier_uas_*_messages.log 2>/dev/null | tr -d '\r' |
+      awk '/^INVITE sip:/ { keep = 1 } keep { print } keep && /^$/ { exit }')"
+    if [ -n "$received" ]; then
+      printf '%s' "$received"
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "the carrier never received an INVITE for the forwarded call"
+}
+# forward_through <trunk id> <divert reason>: publishes a flow on +15550166 that forwards every call to
+# +15550199 through the trunk, presenting whoever is calling.
+forward_through() {
+  publish_flow "$(jq -cn --arg trunk "$1" --arg reason "$2" '{
+    name: ("Forward the main line " + $reason),
+    nodes: [
+      {id: "in", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550166"]}},
+      {id: "fwd", position: {x: 200, y: 0}, block: {type: "divert",
+        target: {to: "number", number: "+15550199", trunks: [$trunk],
+                 send_as: {form: "e164"}, caller_id: {from: "caller"}},
+        reason: $reason, ring_secs: 20}},
+      {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+    ],
+    edges: [
+      {from: "in", port: "next", to: "fwd"},
+      {from: "fwd", port: "no_answer", to: "bye"},
+      {from: "fwd", port: "busy", to: "bye"},
+      {from: "fwd", port: "unavailable", to: "bye"}
+    ]
+  }')"
+}
+divert_flow="$(forward_through "$carrier_trunk" no_answer)"
+rm -f "$work"/carrier/carrier_uas_*_messages.log
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_uas.xml \
+  -i 127.0.0.1 -p 5090 -mi 127.0.0.1 -mp 6090 -m 10 -timeout 120s -trace_msg)"
+call_id="e2e-divert-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_divert_uac.xml \
+  -i 127.0.0.1 -p 5076 -mi 127.0.0.1 -mp 6076 \
+  -s +15550166 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$carrier_container" >"$work/sipp-carrier-divert.log" 2>&1 || true
+  tail -n 40 "$work/sipp-carrier-divert.log" >&2
+  fail "the forwarded call did not complete"
+fi
+invite="$(diverted_invite)"
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+# The chain, in the order RFC 7044 orders it: the number the call came in on, carrying the cause it moved
+# on for, then the number it was forwarded to. The cause is the one the reason names — 408 for no answer.
+grep -qE '^History-Info: <sip:\+15550166@office\.test\?Reason=SIP%3Bcause%3D408>;index=1, <sip:\+15550199@127\.0\.0\.1(:5090)?>;index=2$' \
+  <<<"$invite" || fail "the carrier's INVITE carries no History-Info chain: $invite"
+# And the deprecated header most carriers actually parse, in its own spelling of the reason.
+grep -qE '^Diversion: <sip:\+15550166@office\.test>;reason=no-answer;counter=1$' <<<"$invite" ||
+  fail "the carrier's INVITE carries no Diversion: $invite"
+# The identity trap: this trunk authenticates by address and so has no account, which leaves the From
+# carrying the number the flow presents — the original caller — with the same number asserted beside it.
+# What must never happen is the diversion taking the From the carrier keys on.
+grep -qE '^From: .*<sip:\+15550142@' <<<"$invite" ||
+  fail "the forwarded call did not present the original caller in its From: $invite"
+grep -qE '^P-Asserted-Identity: <sip:\+15550142@' <<<"$invite" ||
+  fail "the forwarded call asserted no identity: $invite"
+record="$(call_record "$call_id")"
+# The caller's own 200 is what proves the far end answered and the pair was bridged, and the scenario
+# above aborts the call without one, so this step cannot pass on a forwarding that did not connect. The
+# record's own outcome is not asserted to be the answer: the control plane does not surface a dial's
+# answer on the caller's leg, so a flow waiting on one stays where it is and the caller's hang-up is what
+# ends it — the same residual that keeps an answered ring from being recorded as answered. What is
+# asserted here is what is ours: the flow it ran, the number it came in on, and a trace naming the party
+# that forwarded the call, where it went and why.
+jq -e --arg flow "$divert_flow" '.flow_id == $flow and .dialled_number == "+15550166"
+  and .outcome.node == "fwd"
+  and ([.trace[] | select(.step == "note") | .text]
+       | any(contains("+15550166") and contains("+15550199") and contains("no_answer")))' \
+  <<<"$record" >/dev/null || fail "the forwarded call was kept as $record"
+
+step "a carrier that takes only one of the two diversion headers is sent only that one"
+# The knob, on the wire. A carrier that chokes on one of them is a real failure mode, and the way round it
+# has to be a setting rather than a release. Narrowing the trunk and placing the same call again must drop
+# Diversion and keep History-Info; the step above is the positive control that both were there before.
+api_call PUT "/trunks/$carrier_trunk" '{
+  "name": "Loopback carrier",
+  "direction": "outbound",
+  "host": "127.0.0.1",
+  "port": 5090,
+  "transport": "udp",
+  "authentication": "ip",
+  "diversion_headers": "history_info",
+  "source_networks": ["127.0.0.1"]
+}' | jq -e '.diversion_headers == "history_info"' >/dev/null ||
+  fail "the trunk would not take the narrowed set of diversion headers"
+rm -f "$work"/carrier/carrier_uas_*_messages.log
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_uas.xml \
+  -i 127.0.0.1 -p 5090 -mi 127.0.0.1 -mp 6090 -m 10 -timeout 120s -trace_msg)"
+call_id="e2e-divert-narrowed-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_divert_uac.xml \
+  -i 127.0.0.1 -p 5077 -mi 127.0.0.1 -mp 6077 \
+  -s +15550166 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "the forwarded call did not complete with the narrowed trunk"
+fi
+invite="$(diverted_invite)"
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+grep -q '^History-Info: ' <<<"$invite" ||
+  fail "the narrowed trunk dropped History-Info as well: $invite"
+if grep -q '^Diversion: ' <<<"$invite"; then
+  fail "the narrowed trunk still sent Diversion: $invite"
+fi
+printf '   (the carrier was sent History-Info alone)\n'
 
 step "the extension's own SIP trace holds its REGISTER, called a registration and not a call"
 # The capture is attributed from the message itself: the REGISTER names the organisation's SIP domain

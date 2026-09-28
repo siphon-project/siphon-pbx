@@ -113,6 +113,10 @@ pub struct TrunkRoute {
     /// number the flow presents, or [`Self::identity`]. The trunk's own setting, because it is a
     /// property of that carrier rather than a default anything could pick.
     pub carrier_identifies_us_by: trunks::Identification,
+    /// Which headers a call diverted out through this trunk carries to say that it was diverted. Also
+    /// the trunk's own setting: a carrier that refuses one of the two is a carrier-shaped problem, not
+    /// something a release should have to change.
+    pub diversion_headers: trunks::DiversionHeaders,
 }
 
 /// Finds the flow a dialled number enters, and how to reach an extension.
@@ -354,6 +358,7 @@ impl FlowResolver for DatabaseResolver {
                     ),
                     identity: trunk.username,
                     carrier_identifies_us_by: trunk.carrier_identifies_us_by,
+                    diversion_headers: trunk.diversion_headers,
                 })),
                 // A trunk deleted while a flow still names it is a route that no longer exists, not
                 // an error to end the call on: the flow takes its no-route port and says so.

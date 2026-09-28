@@ -11,9 +11,11 @@ use std::time::Duration;
 
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::calls::CallRecord;
-use siphon_pbx_core::trunks::Identification;
+use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_flow::directory::StaticDirectory;
-use siphon_pbx_flow::executor::{CallExecutor, CallInfo, Command, Event, Outcome, TimerId};
+use siphon_pbx_flow::executor::{
+    CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId,
+};
 use siphon_pbx_flow::ids::{ExtensionId, TrunkId};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -22,6 +24,7 @@ use crate::clock::Clock;
 use siphon_pbx_flow::model::CallerId;
 
 use crate::control::{CallControl, CallerOrigin, OutboundLeg, VerbError};
+use crate::diversion;
 use crate::history::CallHistory;
 use crate::incoming::IncomingCall;
 use crate::mapping::{Action, translate};
@@ -296,10 +299,11 @@ pub async fn run(
         timers: Timers::default(),
         answered: false,
         ringing: Vec::new(),
-        dialling_out: false,
+        dialling: None,
         recording: None,
         caller_number: handover.call.caller_number.clone(),
         caller_name: handover.call.caller_name.clone(),
+        diverted: handover.call.diverted.clone(),
         caller_origin,
         final_code: None,
         unsupported: Vec::new(),
@@ -411,15 +415,21 @@ struct Calling<'a> {
     /// The extensions of the ring now under way, so an answer (which the control plane does not tag
     /// with the extension) is recorded against the one that was dialled.
     ringing: Vec<siphon_pbx_flow::ids::ExtensionId>,
-    /// Whether the dial now under way is a call going out a trunk rather than a phone ringing. The
-    /// control plane reports both the same way, so this says which outcome the flow is waiting for.
-    dialling_out: bool,
+    /// What the dial now under way is for. The control plane reports every dial the same way, whether
+    /// it rang a desk phone or placed a call through a carrier, so this is what says which family of
+    /// outcome the flow is waiting for. One field rather than a flag per family: two flags can both be
+    /// set, and a call cannot be two kinds of dial at once.
+    dialling: Option<Dialling>,
     recording: Option<ActiveRecording>,
     caller_number: String,
     caller_name: String,
+    /// What the INVITE that arrived already said about the call having been diverted. A divert appends
+    /// to it rather than replacing it: a call forwarded twice has to carry both hops, and only the
+    /// request that arrived knows the first one.
+    diverted: crate::diversion::Received,
     /// Where the caller is, which decides how its own leg is gated at the relay: when the flow answers
-    /// and anchors the call (one leg under one media profile) and when it places a call out (two legs
-    /// under one). See [`CallerOrigin`].
+    /// and anchors the call (one leg under one media profile) and when it places a call out or forwards
+    /// it (two legs under one). See [`CallerOrigin`].
     caller_origin: CallerOrigin,
     final_code: Option<u16>,
     unsupported: Vec<&'static str>,
@@ -435,6 +445,17 @@ struct ActiveRecording {
     started_at: jiff::Timestamp,
     deadline: Instant,
     stopping: bool,
+}
+
+/// What a dial now under way is for, and so which family of outcome the flow is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialling {
+    /// A ring block: one of the organisation's own phones.
+    Ring,
+    /// A dial-out block: a call placed through a carrier.
+    OutThroughTrunk,
+    /// A divert block, whichever of the two it went to.
+    Divert,
 }
 
 /// What to do with the rest of a command batch after carrying one out.
@@ -667,33 +688,9 @@ impl Calling<'_> {
                 targets,
                 timeout_ms,
             } => {
-                let domain = match services.resolver.sip_domain(tenant).await {
-                    Ok(Some(domain)) => domain,
-                    Ok(None) => {
-                        tracing::error!(
-                            sip_call_id = self.sip_call_id,
-                            "the organisation has no SIP domain, so its extensions cannot be dialled"
-                        );
-                        return self.fail(
-                            "the organisation has no SIP domain, so its extensions cannot be dialled",
-                            executor,
-                            services,
-                            directory,
-                        );
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            sip_call_id = self.sip_call_id,
-                            %error,
-                            "cannot look up the organisation's SIP domain to dial an extension"
-                        );
-                        return self.fail(
-                            "the organisation's SIP domain could not be looked up",
-                            executor,
-                            services,
-                            directory,
-                        );
-                    }
+                let domain = match self.sip_domain(tenant, executor, services, directory).await {
+                    Ok(domain) => domain,
+                    Err(step) => return step,
                 };
                 // Dial each extension by the exact AoR its phone registered under when it has a live
                 // binding (so a TLS phone's ported AoR is matched), falling back to the built
@@ -722,8 +719,9 @@ impl Calling<'_> {
                     aors.push(aor);
                 }
                 self.ringing = targets;
+                self.dialling = Some(Dialling::Ring);
                 let dialled = aors.join(", ");
-                match self.control.dial(aors, timeout_ms).await {
+                match self.control.dial(aors, timeout_ms, Vec::new()).await {
                     Ok(()) => Step::Next,
                     // A dial refused up front — no registered contact for the extension, or any other
                     // refusal — means it could not be reached: take the ring's unavailable port. (A
@@ -819,7 +817,7 @@ impl Calling<'_> {
                         directory,
                     ));
                 }
-                self.dialling_out = true;
+                self.dialling = Some(Dialling::OutThroughTrunk);
                 match self
                     .control
                     .dial_out(legs, self.caller_origin, timeout_ms)
@@ -842,6 +840,154 @@ impl Calling<'_> {
                     }
                 }
             }
+            Action::Divert {
+                original_number,
+                diverting_number,
+                reason,
+                target,
+                timeout_ms,
+            } => match target {
+                DivertTo::Extension { extension } => {
+                    // The same address-of-record a ring uses: the registrar's own key for the phone,
+                    // which is the only thing that reaches a contact registered over TLS behind a proxy.
+                    let domain = match self.sip_domain(tenant, executor, services, directory).await
+                    {
+                        Ok(domain) => domain,
+                        Err(step) => return step,
+                    };
+                    let built = format!("sip:{}@{domain}", extension.as_str());
+                    let aor = match services
+                        .resolver
+                        .registered_aor(tenant, extension.as_str())
+                        .await
+                    {
+                        Ok(Some(registered)) => registered,
+                        Ok(None) => built.clone(),
+                        Err(error) => {
+                            tracing::debug!(
+                                sip_call_id = self.sip_call_id,
+                                %error,
+                                extension = extension.as_str(),
+                                "looking up an extension's registered address-of-record failed; \
+                                 diverting to the built one"
+                            );
+                            built.clone()
+                        }
+                    };
+                    // The history names the extension by its address-of-record, not by the contact the
+                    // registrar happens to hold: a phone that re-registers on another port is the same
+                    // party, and a port in a diversion header would read as a different one.
+                    let original = format!("sip:{original_number}@{domain}");
+                    let diverting = format!("sip:{diverting_number}@{domain}");
+                    let headers = diversion::headers(
+                        &self.diverted,
+                        &diversion::Hop {
+                            original: &original,
+                            diverting: &diverting,
+                            target: &built,
+                            reason,
+                        },
+                        // No trunk has an opinion about a leg that never leaves the organisation, and a
+                        // desk phone reads whichever of the two it understands.
+                        DiversionHeaders::Both,
+                    );
+                    self.ringing = vec![extension];
+                    self.dialling = Some(Dialling::Divert);
+                    match self.control.dial(vec![aor], timeout_ms, headers).await {
+                        Ok(()) => Step::Next,
+                        Err(error) => {
+                            self.divert_failed(command, error, executor, services, directory)
+                        }
+                    }
+                }
+                DivertTo::Number {
+                    number,
+                    trunks,
+                    caller_id,
+                } => {
+                    // Unknown, each branch names our parties at the carrier instead, which is what the
+                    // presented number already falls back to. Better than naming them nowhere.
+                    let local_domain = match services.resolver.sip_domain(tenant).await {
+                        Ok(domain) => domain,
+                        Err(error) => {
+                            tracing::warn!(
+                                sip_call_id = self.sip_call_id,
+                                %error,
+                                "the organisation's SIP domain could not be read; a divert will name \
+                                 its own parties at the carrier instead"
+                            );
+                            None
+                        }
+                    };
+                    let mut legs = Vec::with_capacity(trunks.len());
+                    for trunk in &trunks {
+                        match services.resolver.trunk_route(tenant, trunk.as_str()).await {
+                            Ok(Some(route)) => {
+                                let which = route.diversion_headers;
+                                let carrier = hostname_of(&route.next_hop).to_owned();
+                                let mut leg = outbound_leg(
+                                    &number,
+                                    route,
+                                    &caller_id,
+                                    &self.caller_number,
+                                    local_domain.as_deref(),
+                                );
+                                // Per branch, because the history names where the call is being sent and
+                                // a hunt down two trunks sends it to two different hosts — and because
+                                // which of the two headers a carrier takes is that carrier's own setting.
+                                let at = local_domain.as_deref().unwrap_or(&carrier);
+                                let original = format!("sip:{original_number}@{at}");
+                                let diverting = format!("sip:{diverting_number}@{at}");
+                                leg.headers.extend(diversion::headers(
+                                    &self.diverted,
+                                    &diversion::Hop {
+                                        original: &original,
+                                        diverting: &diverting,
+                                        target: &leg.uri,
+                                        reason,
+                                    },
+                                    which,
+                                ));
+                                legs.push(leg);
+                            }
+                            Ok(None) => tracing::warn!(
+                                sip_call_id = self.sip_call_id,
+                                trunk = trunk.as_str(),
+                                "a divert names a trunk that no longer exists; skipping it"
+                            ),
+                            Err(error) => tracing::error!(
+                                sip_call_id = self.sip_call_id,
+                                trunk = trunk.as_str(),
+                                %error,
+                                "a trunk could not be looked up to divert a call through it"
+                            ),
+                        }
+                    }
+                    if legs.is_empty() {
+                        tracing::info!(
+                            sip_call_id = self.sip_call_id,
+                            number,
+                            "no trunk of this divert can be reached; taking its unreachable port"
+                        );
+                        return Step::Restart(executor.handle(
+                            services.clock.now(),
+                            Event::DivertUnavailable,
+                            directory,
+                        ));
+                    }
+                    self.dialling = Some(Dialling::Divert);
+                    match self
+                        .control
+                        .dial_out(legs, self.caller_origin, timeout_ms)
+                        .await
+                    {
+                        Ok(()) => Step::Next,
+                        Err(error) => {
+                            self.divert_failed(command, error, executor, services, directory)
+                        }
+                    }
+                }
+            },
             Action::End {
                 unanswered_code,
                 unanswered_phrase,
@@ -923,6 +1069,86 @@ impl Calling<'_> {
         }
     }
 
+    /// The organisation's SIP domain, or the step that ends the call because there is none.
+    ///
+    /// Every leg toward one of our own phones needs it: an extension is reached by its
+    /// address-of-record, and there is no address-of-record without a domain. An organisation without
+    /// one is a setup nobody finished, so the call ends as a flow error saying so rather than silently
+    /// failing to ring.
+    async fn sip_domain(
+        &self,
+        tenant: &TenantId,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+    ) -> Result<String, Step> {
+        match services.resolver.sip_domain(tenant).await {
+            Ok(Some(domain)) => Ok(domain),
+            Ok(None) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    "the organisation has no SIP domain, so its extensions cannot be dialled"
+                );
+                Err(self.fail(
+                    "the organisation has no SIP domain, so its extensions cannot be dialled",
+                    executor,
+                    services,
+                    directory,
+                ))
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %error,
+                    "cannot look up the organisation's SIP domain to dial an extension"
+                );
+                Err(self.fail(
+                    "the organisation's SIP domain could not be looked up",
+                    executor,
+                    services,
+                    directory,
+                ))
+            }
+        }
+    }
+
+    /// What a refused divert means for the call.
+    ///
+    /// Only a destination that is not there takes the unreachable port. Anything else the signalling
+    /// side refuses ends the call as a flow error naming the verb and what it said, because it is not
+    /// the far end's answer — it is siphon-sip declining to place the leg at all, and reporting that as
+    /// "the destination could not be reached" would hide the cause and blame the wrong party.
+    ///
+    /// The refusal this exists for: a divert after a block that answers the caller. `dial` rings a
+    /// caller that is still waiting and answers `invalid_state` for one that has been answered, so the
+    /// call has to end saying that, loudly. The validator refuses such a flow at publishing time; this
+    /// is what happens to a flow published before it did, or one drawn some way the validator's walk
+    /// does not see.
+    fn divert_failed(
+        &self,
+        command: &Command,
+        error: VerbError,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+    ) -> Step {
+        match error {
+            VerbError::TargetNotFound(reason) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    reason,
+                    "the party a call was diverted to is not there; taking the divert's unreachable port"
+                );
+                Step::Restart(executor.handle(
+                    services.clock.now(),
+                    Event::DivertUnavailable,
+                    directory,
+                ))
+            }
+            error => self.verb_failed(command, error, executor, services, directory),
+        }
+    }
+
     /// Tell the executor the current step could not be carried out; its answer replaces the batch.
     fn fail(
         &self,
@@ -993,7 +1219,9 @@ impl Calling<'_> {
             Some(CallInput::RingAnswered) => {
                 self.answered = true;
                 self.final_code = Some(200);
-                if self.dialling_out {
+                if self.dialling == Some(Dialling::Divert) {
+                    Event::DivertAnswered
+                } else if self.dialling == Some(Dialling::OutThroughTrunk) {
                     Event::DialOutAnswered
                 } else {
                     Event::RingAnswered {
@@ -1003,11 +1231,28 @@ impl Calling<'_> {
                     }
                 }
             }
-            Some(CallInput::RingBusy) if self.dialling_out => Event::DialOutBusy,
-            Some(CallInput::RingUnavailable { code }) if self.dialling_out => {
+            Some(CallInput::RingBusy) if self.dialling == Some(Dialling::Divert) => {
+                Event::DivertBusy
+            }
+            // A carrier's refusal and an extension with no registered phone are the one outcome for a
+            // divert: the forwarding did not work, and the caller is still holding the line.
+            Some(CallInput::RingUnavailable { .. }) if self.dialling == Some(Dialling::Divert) => {
+                Event::DivertUnavailable
+            }
+            Some(CallInput::RingNoAnswer) if self.dialling == Some(Dialling::Divert) => {
+                Event::DivertNoAnswer
+            }
+            Some(CallInput::RingBusy) if self.dialling == Some(Dialling::OutThroughTrunk) => {
+                Event::DialOutBusy
+            }
+            Some(CallInput::RingUnavailable { code })
+                if self.dialling == Some(Dialling::OutThroughTrunk) =>
+            {
                 Event::DialOutRejected { code }
             }
-            Some(CallInput::RingNoAnswer) if self.dialling_out => Event::DialOutNoAnswer,
+            Some(CallInput::RingNoAnswer) if self.dialling == Some(Dialling::OutThroughTrunk) => {
+                Event::DialOutNoAnswer
+            }
             Some(CallInput::RingBusy) => Event::RingBusy,
             Some(CallInput::RingUnavailable { .. }) => Event::RingUnavailable,
             Some(CallInput::RingNoAnswer) => Event::RingNoAnswer,
@@ -1035,10 +1280,11 @@ async fn refuse(
         timers: Timers::default(),
         answered: false,
         ringing: Vec::new(),
-        dialling_out: false,
+        dialling: None,
         recording: None,
         caller_number: String::new(),
         caller_name: String::new(),
+        diverted: crate::diversion::Received::default(),
         // A call refused before it entered a flow places nothing out, so this is never read.
         caller_origin: CallerOrigin::Elsewhere,
         final_code: Some(code),
@@ -1241,6 +1487,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::StopPlayback => "stop_playback",
         Command::Ring { .. } => "ring",
         Command::DialOut { .. } => "dial_out",
+        Command::Divert { .. } => "divert",
         Command::CancelRing => "cancel_ring",
         Command::Record { .. } => "record",
         Command::StopRecording => "stop_recording",
@@ -1284,6 +1531,26 @@ fn command_arguments(command: &Command) -> String {
                 .map(TrunkId::as_str)
                 .collect::<Vec<_>>()
                 .join(",")
+        ),
+        Command::Divert {
+            diverting_number,
+            reason,
+            target,
+            timeout_ms,
+            ..
+        } => format!(
+            "diverting={diverting_number} reason={reason} to={} timeout_ms={timeout_ms}",
+            match target {
+                DivertTo::Extension { extension } => format!("extension {extension}"),
+                DivertTo::Number { number, trunks, .. } => format!(
+                    "{number} trunks=[{}]",
+                    trunks
+                        .iter()
+                        .map(TrunkId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            }
         ),
         Command::Record { mailbox, max_secs } => format!("mailbox={mailbox} max_secs={max_secs}"),
         Command::JoinQueue { queue } => format!("queue={queue}"),
@@ -1331,6 +1598,7 @@ mod tests {
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
             identity: Some("account".to_owned()),
             carrier_identifies_us_by: Identification::PresentedNumber,
+            diversion_headers: DiversionHeaders::Both,
         }
     }
 
@@ -1543,7 +1811,9 @@ mod tests {
         /// The reason siphon-sip was given for abandoning the call. Carried because the reason is what
         /// reaches siphon-sip's log and CDR, and the CDR is the only trace a dropped call leaves there.
         Drop(&'static str),
-        Dial(Vec<String>),
+        /// The addresses of record rung, and the headers every branch carried. The headers matter for a
+        /// divert: they are the whole of what tells the phone whose call it is being handed.
+        Dial(Vec<String>, Vec<(String, String)>),
         /// The branches as the adapter built them, identity fields and all, and where the caller is:
         /// what the dial verb carries is the whole point of a call out, and the caller's origin decides
         /// the media profile both its legs are anchored under.
@@ -1661,7 +1931,19 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::Dial(aors) => Some(aors),
+                    Verb::Dial(aors, _headers) => Some(aors),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The headers each ring carried. Empty for an ordinary ring; a divert to an extension puts the
+        /// diversion headers here.
+        fn dial_headers(&self) -> Vec<Vec<(String, String)>> {
+            self.verbs()
+                .into_iter()
+                .filter_map(|verb| match verb {
+                    Verb::Dial(_aors, headers) => Some(headers),
                     _ => None,
                 })
                 .collect()
@@ -1803,11 +2085,16 @@ mod tests {
         ) -> VerbFuture<'_> {
             self.record(Verb::DialOut(legs, caller));
             // The outcome arrives the same way a ring's does, so the scripted result serves both.
-            self.dial(Vec::new(), timeout_ms)
+            self.dial(Vec::new(), timeout_ms, Vec::new())
         }
 
-        fn dial(&self, aors: Vec<String>, _timeout_ms: u64) -> VerbFuture<'_> {
-            self.record(Verb::Dial(aors));
+        fn dial(
+            &self,
+            aors: Vec<String>,
+            _timeout_ms: u64,
+            headers: Vec<(String, String)>,
+        ) -> VerbFuture<'_> {
+            self.record(Verb::Dial(aors, headers));
             let result = self.dial.clone();
             // An accepted dial is followed by its scripted ring outcome; an answered ring then bridges
             // the pair, so the call runs until the caller hangs up (delivered here as its end). A dial
@@ -1924,6 +2211,8 @@ mod tests {
         trunk_identity: Option<String>,
         /// What the trunk's carrier recognises a call out by.
         carrier_identifies_us_by: Identification,
+        /// Which diversion headers the trunk's carrier takes.
+        diversion_headers: DiversionHeaders,
         /// Where the call came from, which names the media profile a call out anchors both legs under.
         caller: CallerOrigin,
     }
@@ -1937,6 +2226,7 @@ mod tests {
                 trunk_route: Some("sip:carrier.test:5060;transport=udp".to_owned()),
                 trunk_identity: Some("account".to_owned()),
                 carrier_identifies_us_by: Identification::PresentedNumber,
+                diversion_headers: DiversionHeaders::Both,
                 // A call out is only ever placed for a caller tied to a live registration, so that is
                 // the origin every dial-out test runs with unless it says otherwise.
                 caller: CallerOrigin::RegisteredPhone,
@@ -1946,6 +2236,12 @@ mod tests {
         /// The trunk's carrier recognises a call out by this.
         fn identifying_us_by(mut self, identification: Identification) -> Self {
             self.carrier_identifies_us_by = identification;
+            self
+        }
+
+        /// The trunk's carrier takes only these diversion headers.
+        fn taking_diversion_headers(mut self, headers: DiversionHeaders) -> Self {
+            self.diversion_headers = headers;
             self
         }
 
@@ -2050,11 +2346,13 @@ mod tests {
             let known = self.trunk_route.clone();
             let identity = self.trunk_identity.clone();
             let carrier_identifies_us_by = self.carrier_identifies_us_by;
+            let diversion_headers = self.diversion_headers;
             Box::pin(async move {
                 Ok(known.map(|route| crate::resolve::TrunkRoute {
                     next_hop: route.replace("{trunk}", trunk),
                     identity,
                     carrier_identifies_us_by,
+                    diversion_headers,
                 }))
             })
         }
@@ -2285,6 +2583,418 @@ mod tests {
                 edge("carrier", port::NO_ROUTE, "bye"),
             ],
         }
+    }
+
+    #[tokio::test]
+    async fn a_ring_after_a_call_out_is_read_as_a_ring_and_not_as_the_call_out_it_follows() {
+        // The control plane reports every dial the same way, so what a dial's outcome means is whatever
+        // this call last asked for — and that has to be reset on each dial, not only set. A flow that
+        // dials out, catches the failure and then rings a phone is the shape that shows it: read as the
+        // call out's outcome, the ring's own event fits no port the waiting block has and the call ends
+        // with nothing driving it.
+        let flow = flow(
+            vec![
+                node(
+                    "carrier",
+                    Block::DialOut(DialOut {
+                        trunks: vec![TrunkId::from("carrier")],
+                        number: NumberForm::AsDialled,
+                        caller_id: CallerId::Trunk,
+                        ring_secs: 20,
+                    }),
+                ),
+                node(
+                    "desk",
+                    Block::RingExtension(siphon_pbx_flow::model::RingExtension {
+                        extension: ExtensionId::from("204"),
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("after the ring", Block::HangUp),
+                node("after the call out", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "carrier"),
+                edge("carrier", port::NO_ANSWER, "desk"),
+                edge("carrier", port::BUSY, "after the call out"),
+                edge("carrier", port::REJECTED, "after the call out"),
+                edge("carrier", port::NO_ROUTE, "after the call out"),
+                edge("desk", port::NO_ANSWER, "after the ring"),
+                edge("desk", port::BUSY, "after the ring"),
+                edge("desk", port::UNAVAILABLE, "after the ring"),
+            ],
+        );
+        // Bounded, because the failure this guards is a call left with nothing driving it: read as the
+        // call out's outcome, the ring's event fits no port and the actor waits for one that never comes.
+        // Without the bound a regression hangs the suite instead of failing it.
+        let finished = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_call_with(
+                FakeResolver::new(Lookup::Live(flow)),
+                handover(Some(NUMBER)),
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            ),
+        )
+        .await
+        .expect("the call ended rather than waiting for an outcome that never arrives");
+        // The dial-out branch reports its outcome through the same reply the ring's does, so the fake
+        // records an empty dial for it too; what matters is that the extension was rung.
+        assert!(
+            finished
+                .dials
+                .iter()
+                .any(|aors| aors == &["sip:204@office.test".to_owned()]),
+            "the ring was placed: {:?}",
+            finished.verbs
+        );
+        let record = finished.records.first().expect("the call was recorded");
+        assert!(
+            matches!(&record.outcome, Outcome::HungUp { node } if node.as_str() == "after the ring"),
+            "ended as {:?}",
+            record.outcome
+        );
+    }
+
+    /// An inbound call on a number of ours, forwarded straight out through the carrier.
+    fn divert_out_flow(reason: siphon_pbx_flow::model::DivertReason) -> Flow {
+        flow(
+            vec![
+                node(
+                    "fwd",
+                    Block::Divert(siphon_pbx_flow::model::Divert {
+                        target: siphon_pbx_flow::model::DivertTarget::Number(
+                            siphon_pbx_flow::model::DivertToNumber {
+                                number: "+15550188".to_owned(),
+                                trunks: vec![TrunkId::from("carrier")],
+                                send_as: NumberForm::AsDialled,
+                                caller_id: CallerId::Caller,
+                            },
+                        ),
+                        reason,
+                        ring_secs: 25,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "fwd"),
+                edge("fwd", port::NO_ANSWER, "bye"),
+                edge("fwd", port::BUSY, "bye"),
+                edge("fwd", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    /// The same call forwarded to one of the organisation's own extensions.
+    fn divert_to_extension_flow() -> Flow {
+        flow(
+            vec![
+                node(
+                    "fwd",
+                    Block::Divert(siphon_pbx_flow::model::Divert {
+                        target: siphon_pbx_flow::model::DivertTarget::Extension(
+                            siphon_pbx_flow::model::DivertToExtension {
+                                extension: ExtensionId::from("204"),
+                            },
+                        ),
+                        reason: siphon_pbx_flow::model::DivertReason::Unconditional,
+                        ring_secs: 25,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "fwd"),
+                edge("fwd", port::NO_ANSWER, "bye"),
+                edge("fwd", port::BUSY, "bye"),
+                edge("fwd", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    /// The value of one header on the first branch of the first call out placed.
+    fn leg_header(finished: &Finished, name: &str) -> Option<String> {
+        finished
+            .dials_out
+            .first()?
+            .first()?
+            .headers
+            .iter()
+            .find(|(header, _)| header == name)
+            .map(|(_, value)| value.clone())
+    }
+
+    #[tokio::test]
+    async fn a_divert_out_carries_the_history_and_the_diversion_the_far_end_reads() {
+        // End to end: the flow's reason and the parties it names reach the headers the dial verb puts
+        // on the branch, which is the only thing the carrier ever sees. The history is chronological
+        // and names the number the call came in on; the diversion says why in the RFC's own spelling.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(divert_out_flow(
+                siphon_pbx_flow::model::DivertReason::NoAnswer,
+            ))),
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            leg_header(&finished, "History-Info").as_deref(),
+            Some(
+                "<sip:+15550100@office.test?Reason=SIP%3Bcause%3D408>;index=1, \
+                 <sip:+15550188@carrier.test:5060>;index=2"
+            ),
+            "{:?}",
+            finished.dials_out
+        );
+        assert_eq!(
+            leg_header(&finished, "Diversion").as_deref(),
+            Some("<sip:+15550100@office.test>;reason=no-answer;counter=1")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_already_diverted_once_goes_out_carrying_both_hops() {
+        // The whole point of a chain: the first hop is still there, the second is appended with the next
+        // index, and the reason lands on the party that is forwarding now. Losing the first hop is the
+        // failure this guards.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(divert_out_flow(
+                siphon_pbx_flow::model::DivertReason::UserBusy,
+            ))),
+            handover_already_diverted("+15550100"),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            leg_header(&finished, "History-Info").as_deref(),
+            Some(
+                "<sip:+15550166@upstream.example.test?Reason=SIP%3Bcause%3D302>;index=1, \
+                 <sip:+15550100@office.test?Reason=SIP%3Bcause%3D486>;index=2, \
+                 <sip:+15550188@carrier.test:5060>;index=3"
+            ),
+            "{:?}",
+            finished.dials_out
+        );
+        // Diversion runs newest first, and what arrived is passed on unchanged.
+        assert_eq!(
+            leg_header(&finished, "Diversion").as_deref(),
+            Some(
+                "<sip:+15550100@office.test>;reason=user-busy;counter=1, \
+                 <sip:+15550166@upstream.example.test>;reason=unconditional;counter=1"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trunk_sends_only_the_diversion_headers_its_carrier_takes() {
+        // A carrier that chokes on one of the two is a real failure mode, and the operator's way round
+        // it is this setting rather than a new release. Every setting is checked, including the one that
+        // sends neither — under which the call still goes out.
+        for (setting, history, diversion) in [
+            (DiversionHeaders::Both, true, true),
+            (DiversionHeaders::HistoryInfo, true, false),
+            (DiversionHeaders::Diversion, false, true),
+            (DiversionHeaders::None, false, false),
+        ] {
+            let finished = run_call_with(
+                FakeResolver::new(Lookup::Live(divert_out_flow(
+                    siphon_pbx_flow::model::DivertReason::Unconditional,
+                )))
+                .taking_diversion_headers(setting),
+                handover(Some("+15550100")),
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                finished.dials_out.first().map(Vec::len),
+                Some(1),
+                "{setting:?}: the call did not go out at all"
+            );
+            assert_eq!(
+                leg_header(&finished, "History-Info").is_some(),
+                history,
+                "{setting:?}"
+            );
+            assert_eq!(
+                leg_header(&finished, "Diversion").is_some(),
+                diversion,
+                "{setting:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_divert_out_presents_the_original_caller_without_taking_the_from_the_carrier_needs() {
+        // The identity trap. A divert presents the caller the call really came from, but a carrier
+        // rejects a number it did not assign, so the trunk's own rule still decides the `From` and the
+        // caller rides `P-Asserted-Identity` beside it.
+        for (identification, expected_from) in [
+            (Identification::PresentedNumber, "sip:+15550142@office.test"),
+            (Identification::TrunkAccount, "sip:account@carrier.test"),
+        ] {
+            let finished = run_call_with(
+                FakeResolver::new(Lookup::Live(divert_out_flow(
+                    siphon_pbx_flow::model::DivertReason::Unconditional,
+                )))
+                .identifying_us_by(identification),
+                handover(Some("+15550100")),
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            let legs = finished
+                .dials_out
+                .first()
+                .unwrap_or_else(|| panic!("{identification:?}: nothing went out"));
+            assert_eq!(legs[0].from.as_deref(), Some(expected_from));
+            assert_eq!(
+                legs[0].p_asserted_identity.as_deref(),
+                Some("sip:+15550142@office.test"),
+                "{identification:?}: the original caller is asserted whichever the From carries"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_divert_to_an_extension_rings_its_address_of_record_with_the_diversion_headers() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(divert_to_extension_flow())),
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.dials, vec![vec!["sip:204@office.test".to_owned()]]);
+        let headers = finished
+            .verbs
+            .iter()
+            .find_map(|verb| match verb {
+                Verb::Dial(_aors, headers) => Some(headers.clone()),
+                _ => None,
+            })
+            .expect("a ring was placed");
+        let history = headers
+            .iter()
+            .find(|(name, _)| name == "History-Info")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(
+            history,
+            Some(
+                "<sip:+15550100@office.test?Reason=SIP%3Bcause%3D302>;index=1, \
+                 <sip:204@office.test>;index=2"
+            ),
+            "a phone has to be told whose call it is being handed: {headers:?}"
+        );
+        assert!(headers.iter().any(|(name, _)| name == "Diversion"));
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_ring_carries_no_diversion_headers_at_all() {
+        // The positive control beside the two above: the same dial verb, on a flow that rings rather
+        // than forwards, must carry nothing — otherwise those tests would pass with the headers being
+        // put on every ring there is.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow())),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.dial_headers,
+            vec![Vec::<(String, String)>::new()],
+            "a ring is not a divert"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_divert_the_signalling_side_refuses_ends_the_call_saying_which_verb_and_why() {
+        // The refusal this exists for: a divert on a call that has already been answered. `dial` rings a
+        // caller that is still waiting and refuses one that has been answered, and reporting that as
+        // "the destination could not be reached" would blame the far end for something it never saw.
+        // The validator refuses such a flow at publishing time; this is the belt underneath it.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(divert_out_flow(
+                siphon_pbx_flow::model::DivertReason::Unconditional,
+            ))),
+            handover(Some("+15550100")),
+            Plan {
+                dial: Some(VerbError::Refused {
+                    code: "InvalidState".to_owned(),
+                    message:
+                        "the call is already answered — dial rings a caller that is still waiting"
+                            .to_owned(),
+                }),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::FlowError),
+            "a refused verb is not a destination that did not answer"
+        );
+        let record = finished.records.first().expect("the call was recorded");
+        match &record.outcome {
+            Outcome::FlowError { node, message } => {
+                assert_eq!(node.as_ref().map(|node| node.as_str()), Some("fwd"));
+                assert!(message.contains("divert"), "{message}");
+                assert!(message.contains("already answered"), "{message}");
+            }
+            other => panic!("ended as {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_divert_to_a_phone_that_is_not_registered_takes_the_unreachable_port() {
+        // The other half: a destination that is genuinely not there is the unreachable port, not an
+        // error. Without this beside the test above, "refusals end the call" would also swallow the
+        // ordinary case of a colleague whose phone is switched off.
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(divert_to_extension_flow())),
+            handover(Some("+15550100")),
+            Plan {
+                dial: Some(VerbError::TargetNotFound(
+                    "no registered contact for sip:204@office.test".to_owned(),
+                )),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+        let record = finished.records.first().expect("the call was recorded");
+        assert!(
+            matches!(&record.outcome, Outcome::HungUp { node } if node.as_str() == "bye"),
+            "ended as {:?}",
+            record.outcome
+        );
     }
 
     /// Two extensions rung at once, the shape a carrier-delivered call to a team takes.
@@ -2671,8 +3381,24 @@ mod tests {
                 caller_name: "Test Caller".to_owned(),
                 source: None,
                 source_address: None,
+                diverted: diversion::Received::default(),
             },
         }
+    }
+
+    /// A call that arrived already diverted once, carrying the first hop in both headers.
+    fn handover_already_diverted(dialled_number: &str) -> Handover {
+        let mut handover = handover(Some(dialled_number));
+        handover.call.diverted = diversion::Received {
+            history_info: vec![
+                "<sip:+15550166@upstream.example.test?Reason=SIP%3Bcause%3D302>;index=1".to_owned(),
+                format!("<sip:{dialled_number}@office.test>;index=2"),
+            ],
+            diversion: vec![
+                "<sip:+15550166@upstream.example.test>;reason=unconditional;counter=1".to_owned(),
+            ],
+        };
+        handover
     }
 
     struct Finished {
@@ -2680,6 +3406,9 @@ mod tests {
         verbs: Vec<Verb>,
         rejects: Vec<(u16, &'static str)>,
         dials: Vec<Vec<String>>,
+        /// The headers each ring carried: empty for an ordinary ring, the diversion headers for a
+        /// divert to an extension.
+        dial_headers: Vec<Vec<(String, String)>>,
         dials_out: Vec<Vec<OutboundLeg>>,
         dial_out_callers: Vec<CallerOrigin>,
         prompts_played: Vec<PromptId>,
@@ -2735,6 +3464,7 @@ mod tests {
             verbs: control.verbs(),
             rejects: control.rejects(),
             dials: control.dials(),
+            dial_headers: control.dial_headers(),
             dials_out: control.dials_out(),
             dial_out_callers: control.dial_out_callers(),
             prompts_played: prompts.requested(),

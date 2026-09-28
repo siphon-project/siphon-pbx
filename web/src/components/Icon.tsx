@@ -162,6 +162,15 @@ const paths = {
       <circle cx="8" cy="6.8" r="1.8" />
     </>
   ),
+  // A call that comes in level and is turned away somewhere else. The arrow head is the same corner
+  // the outbound icon uses, so the two read as the same family of movement.
+  divert: (
+    <>
+      <path d="M1.5 12.5h4.1c3.3 0 5.1-3.1 6.6-5.4" />
+      <path d="M13.5 3.5H10M13.5 3.5V7" />
+      <path d="M8.2 12.5h5.3" />
+    </>
+  ),
   trash: (
     <>
       <path d="M2.5 4.5h11M6 4.5V3h4v1.5" />

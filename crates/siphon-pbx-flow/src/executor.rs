@@ -19,8 +19,8 @@ use serde::Serialize;
 use crate::directory::Directory;
 use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, TrunkId};
 use crate::model::{
-    Block, CallerId, Flow, IvrMenu, MailboxOwner, OwnMailbox, RejectCause, RingStrategy, Ringing,
-    ValueSource, VoicemailTarget, port, variable,
+    Block, CallerId, DivertReason, DivertTarget, Flow, IvrMenu, MailboxOwner, OwnMailbox,
+    RejectCause, RingStrategy, Ringing, ValueSource, VoicemailTarget, port, variable,
 };
 use crate::numbers;
 use crate::queue::FailoverReason;
@@ -176,6 +176,20 @@ pub enum Command {
         caller_id: CallerId,
         timeout_ms: u64,
     },
+    /// Forward the still-unanswered caller to `target`, ringing it for at most `timeout_ms`, and tell
+    /// the far end that the call was diverted: which of our parties diverted it, why, and every hop it
+    /// has taken already. Building the headers that say so is the backend's business; what they say is
+    /// all here.
+    Divert {
+        /// The number the call was placed to, which begins the chain of hops.
+        original_number: String,
+        /// The party whose call is being forwarded: the extension that was ringing, or, where nothing
+        /// had rung yet, the number the call was placed to.
+        diverting_number: String,
+        reason: DivertReason,
+        target: DivertTo,
+        timeout_ms: u64,
+    },
     /// Record the caller into a mailbox for at most `max_secs`.
     Record { mailbox: MailboxId, max_secs: u32 },
     /// Stop the recording early; [`Event::RecordingFinished`] follows.
@@ -190,6 +204,54 @@ pub enum Command {
     CancelTimer { timer: TimerId },
     /// End the call.
     Hangup { cause: HangupCause },
+}
+
+/// Where a divert sends the call, with the destination already in the form it goes out in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "to", rename_all = "snake_case")]
+pub enum DivertTo {
+    /// One of the organisation's own extensions, rung through the registrar.
+    Extension { extension: ExtensionId },
+    /// A number outside, through the first of these trunks that takes it. The number is already in the
+    /// form the carrier asked for.
+    Number {
+        number: String,
+        trunks: Vec<TrunkId>,
+        caller_id: CallerId,
+    },
+}
+
+impl DivertTo {
+    /// What the destination is called in a trace line.
+    fn describe(&self) -> String {
+        match self {
+            Self::Extension { extension } => format!("extension {extension}"),
+            Self::Number { number, .. } => number.clone(),
+        }
+    }
+}
+
+/// What a divert's destination turned out to be, kept while it rings so the call's outcome names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DivertedTo {
+    Extension(ExtensionId),
+    Number(String),
+}
+
+impl DivertedTo {
+    fn of(target: &DivertTo) -> Self {
+        match target {
+            DivertTo::Extension { extension } => Self::Extension(extension.clone()),
+            DivertTo::Number { number, .. } => Self::Number(number.clone()),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Extension(extension) => format!("extension {extension}"),
+            Self::Number(number) => number.clone(),
+        }
+    }
 }
 
 /// Something that happened to the call.
@@ -218,6 +280,15 @@ pub enum Event {
     DialOutNoAnswer,
     /// No trunk would take the call: none is configured, or every one of them refused it up front.
     DialOutNoRoute,
+    /// The party a call was diverted to answered; the call is now connected to it.
+    DivertAnswered,
+    /// The party a call was diverted to is busy.
+    DivertBusy,
+    /// The party a call was diverted to rang out with nobody answering.
+    DivertNoAnswer,
+    /// The party a call was diverted to could not be reached at all: an extension with no registered
+    /// phone, a carrier that refused the call, or no trunk that would take it.
+    DivertUnavailable,
     /// A timer fired.
     TimerFired { timer: TimerId },
     /// The recording ended (stopped, limit reached).
@@ -329,6 +400,10 @@ enum Phase {
     DiallingOut {
         node: NodeId,
         number: String,
+    },
+    Diverting {
+        node: NodeId,
+        to: DivertedTo,
     },
     Voicemail(VoicemailState),
     Finished,
@@ -518,6 +593,9 @@ impl CallExecutor {
                     Phase::DiallingOut { node, number } => {
                         self.dial_out_event(node, number, event, now, directory, out);
                     }
+                    Phase::Diverting { node, to } => {
+                        self.divert_event(node, to, event, now, directory, out);
+                    }
                     other => self.phase = other,
                 }
             }
@@ -584,6 +662,12 @@ impl CallExecutor {
                     block: node.block.kind().as_str(),
                 },
             );
+            // Which phone was ringing when the call arrived at this block, before the block itself has
+            // any say. A divert needs that one and not the one below it: a divert to an extension rings
+            // that extension, so by the time the block has spoken the phone forwarding the call and the
+            // phone being forwarded to are the same, and the far end would be told the call was
+            // forwarded by the party it is being offered to.
+            let ringing_on_arrival = self.ringing.clone();
             match node.block.ringing() {
                 Ringing::One(extension) => self.ringing = Some(extension.clone()),
                 Ringing::Several => self.ringing = None,
@@ -795,6 +879,84 @@ impl CallExecutor {
                             out,
                         ),
                     }
+                }
+                Block::Divert(block) => {
+                    // Whose call is being forwarded. A divert that follows a ring is that phone
+                    // forwarding its own call, which is what the far end has to be told: a mailbox
+                    // greets the caller as the person who did not answer, not as the main number. With
+                    // nothing rung yet — an unconditional divert at the front of a flow — it is the
+                    // number the call was placed to.
+                    let original_number = self.variable(variable::DIALLED_NUMBER).to_owned();
+                    let (diverting_number, whose) = match &ringing_on_arrival {
+                        Some(extension) => (extension.as_str().to_owned(), "extension"),
+                        None => (original_number.clone(), "the dialled number"),
+                    };
+                    let target = match &block.target {
+                        DivertTarget::Extension(target) => DivertTo::Extension {
+                            extension: target.extension.clone(),
+                        },
+                        DivertTarget::Number(target) => {
+                            // The same reading a dial out does, against the organisation's own
+                            // dialling plan: the author types a number, the carrier is sent the form
+                            // it asked for.
+                            let read = match directory.number_plan() {
+                                Some(plan) => numbers::read(plan, &target.number),
+                                None => numbers::DialledNumber {
+                                    dialled: target.number.clone(),
+                                    e164: None,
+                                    destination: numbers::Destination::Other,
+                                },
+                            };
+                            let number = directory
+                                .number_plan()
+                                .and_then(|plan| numbers::send_as(plan, &read, &target.send_as));
+                            // Loudly, and not through a failure port: a number that cannot be written
+                            // the way the trunk asked for is a flow nobody can fix by looking at the
+                            // far end, and taking a port here would read as the destination refusing
+                            // a call that was never placed.
+                            let Some(number) = number else {
+                                self.fail(
+                                    Some(node.id.clone()),
+                                    format!(
+                                        "{:?} cannot be written the way this trunk asked for, so the \
+                                         divert was never placed",
+                                        target.number
+                                    ),
+                                    now,
+                                    out,
+                                );
+                                return;
+                            };
+                            DivertTo::Number {
+                                number,
+                                trunks: target.trunks.clone(),
+                                caller_id: target.caller_id.clone(),
+                            }
+                        }
+                    };
+                    self.record(
+                        now,
+                        Some(&node.id),
+                        Step::Note {
+                            text: format!(
+                                "diverting {whose} {diverting_number} to {} ({})",
+                                target.describe(),
+                                block.reason
+                            ),
+                        },
+                    );
+                    self.phase = Phase::Diverting {
+                        node: node.id.clone(),
+                        to: DivertedTo::of(&target),
+                    };
+                    out.push(Command::Divert {
+                        original_number,
+                        diverting_number,
+                        reason: block.reason,
+                        target,
+                        timeout_ms: u64::from(block.ring_secs) * 1000,
+                    });
+                    return;
                 }
                 Block::Queue(block) => {
                     if directory.queue(&block.queue).is_none() {
@@ -1335,6 +1497,56 @@ impl CallExecutor {
         self.exit(&node, port, reason, now, directory, out);
     }
 
+    /// What became of a diverted call. Answered ends the flow, as a ring that is answered does; the
+    /// three failures take the port that says why, so the flow can take a message or say sorry.
+    ///
+    /// A carrier's refusal and a trunk that would not take the call both read as unreachable here,
+    /// rather than each having a port of its own as a dial out's do. A divert is a decision this PBX
+    /// made on the caller's behalf, so what the flow has to decide is the same either way: the
+    /// forwarding did not work, and the caller is still holding the line.
+    fn divert_event(
+        &mut self,
+        node: NodeId,
+        to: DivertedTo,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        let (port, reason) = match event {
+            Event::DivertAnswered => {
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("{} answered the diverted call", to.describe()),
+                    },
+                );
+                self.outcome = Some(match to {
+                    // A divert to one of ours is answered by that extension, exactly as a ring is: the
+                    // call log shows who took it.
+                    DivertedTo::Extension(extension) => Outcome::Answered { by: extension },
+                    DivertedTo::Number(number) => Outcome::DialledOut { number },
+                });
+                self.phase = Phase::Connected;
+                return;
+            }
+            Event::DivertBusy => (port::BUSY, format!("{} is busy", to.describe())),
+            Event::DivertNoAnswer => (port::NO_ANSWER, format!("{} did not answer", to.describe())),
+            Event::DivertUnavailable => (
+                port::UNAVAILABLE,
+                format!("{} could not be reached", to.describe()),
+            ),
+            // Anything else is not about this divert; keep waiting for the one that is.
+            other => {
+                self.phase = Phase::Diverting { node, to };
+                let _ = other;
+                return;
+            }
+        };
+        self.exit(&node, port, reason, now, directory, out);
+    }
+
     fn ring_event(
         &mut self,
         mut state: RingState,
@@ -1611,7 +1823,8 @@ impl CallExecutor {
             Phase::Settling(SettlingState { node, .. })
             | Phase::Voicemail(VoicemailState { node, .. })
             | Phase::Announcement { node }
-            | Phase::DiallingOut { node, .. } => Outcome::CallerHungUp { node: Some(node) },
+            | Phase::DiallingOut { node, .. }
+            | Phase::Diverting { node, .. } => Outcome::CallerHungUp { node: Some(node) },
             Phase::Menu(state) => Outcome::CallerHungUp {
                 node: Some(state.node),
             },
@@ -1651,7 +1864,8 @@ impl CallExecutor {
             Phase::Settling(SettlingState { node, .. })
             | Phase::Announcement { node }
             | Phase::Voicemail(VoicemailState { node, .. })
-            | Phase::DiallingOut { node, .. } => node,
+            | Phase::DiallingOut { node, .. }
+            | Phase::Diverting { node, .. } => node,
             Phase::Menu(state) => state.node,
             Phase::Ringing(state) => {
                 out.push(Command::CancelRing);
@@ -1732,6 +1946,7 @@ impl CallExecutor {
             | Phase::Queued { .. }
             | Phase::Connected
             | Phase::DiallingOut { .. }
+            | Phase::Diverting { .. }
             | Phase::Voicemail(_)
             | Phase::Finished => None,
         }

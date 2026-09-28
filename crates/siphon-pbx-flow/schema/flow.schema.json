@@ -61,6 +61,7 @@
         { "$ref": "#/$defs/SetVariable" },
         { "$ref": "#/$defs/MatchVariable" },
         { "$ref": "#/$defs/ExtensionStatus" },
+        { "$ref": "#/$defs/Divert" },
         { "$ref": "#/$defs/Announcement" },
         { "$ref": "#/$defs/IvrMenu" },
         { "$ref": "#/$defs/RingExtension" },
@@ -331,6 +332,73 @@
             "from": { "enum": ["trunk", "fixed", "caller", "withheld"] },
             "number": { "type": "string" }
           }
+        },
+        "ring_secs": { "type": "integer", "minimum": 1, "maximum": 600 }
+      }
+    },
+    "Divert": {
+      "type": "object",
+      "description": "Forward the call to an extension or to a number outside, telling the far end that it was diverted and why (History-Info and Diversion). A call that is answered ends the flow. It must reach a caller that is still waiting, so it cannot follow an announcement, an IVR menu or a queue: those answer the caller. Output ports: no_answer, busy, unavailable.",
+      "required": ["type", "target", "reason", "ring_secs"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "divert" },
+        "target": {
+          "description": "Where the call goes.",
+          "oneOf": [
+            {
+              "type": "object",
+              "description": "An extension of the organisation, rung through the registrar.",
+              "required": ["to", "extension"],
+              "additionalProperties": false,
+              "properties": {
+                "to": { "const": "extension" },
+                "extension": { "$ref": "#/$defs/Id", "description": "An extension number." }
+              }
+            },
+            {
+              "type": "object",
+              "description": "A number outside, sent through a trunk.",
+              "required": ["to", "number", "trunks", "send_as", "caller_id"],
+              "additionalProperties": false,
+              "properties": {
+                "to": { "const": "number" },
+                "number": {
+                  "type": "string",
+                  "pattern": "^\\+?[0-9]{1,32}$",
+                  "description": "The number to divert to, digits with an optional leading +."
+                },
+                "trunks": {
+                  "type": "array",
+                  "items": { "$ref": "#/$defs/Id" },
+                  "description": "The trunks to try, in order. The first that takes the call wins."
+                },
+                "send_as": {
+                  "type": "object",
+                  "description": "The form the number goes out in.",
+                  "required": ["form"],
+                  "properties": {
+                    "form": { "enum": ["e164", "national_dialling", "as_dialled", "digits"] },
+                    "strip_prefix": { "type": "string" },
+                    "prepend": { "type": "string" }
+                  }
+                },
+                "caller_id": {
+                  "type": "object",
+                  "description": "What the far end is told the call is from. The trunk's own setting decides which of the presented number and the trunk account goes in the From user; the other is asserted beside it.",
+                  "required": ["from"],
+                  "properties": {
+                    "from": { "enum": ["trunk", "fixed", "caller", "withheld"] },
+                    "number": { "type": "string" }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "reason": {
+          "enum": ["unconditional", "user_busy", "no_answer", "unavailable"],
+          "description": "Why the call is being diverted. It becomes the RFC 4458 cause code in History-Info (302, 486, 408, 503) and the RFC 5806 reason token in Diversion."
         },
         "ring_secs": { "type": "integer", "minimum": 1, "maximum": 600 }
       }

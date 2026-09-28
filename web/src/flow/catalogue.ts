@@ -33,6 +33,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "set_variable", name: "Set variable", family: "route", icon: "braces", description: "Remember a value for later in the call." },
   { type: "match_variable", name: "Match variable", family: "route", icon: "branch", description: "Branch on a variable, such as the caller's number." },
   { type: "extension_status", name: "Extension status", family: "route", icon: "pulse", description: "Branch on how many people are free." },
+  { type: "divert", name: "Divert", family: "route", icon: "divert", description: "Forward the call to an extension or a number outside." },
   { type: "announcement", name: "Announcement", family: "prompt", icon: "speaker", description: "Play a prompt, then carry on." },
   { type: "ivr_menu", name: "IVR menu", family: "prompt", icon: "keypad", description: "Play a menu and branch on the key pressed." },
   { type: "ring_extension", name: "Ring extension", family: "people", icon: "phone", description: "Ring one person." },
@@ -85,6 +86,13 @@ export function newBlock(
       return { type, name: "caller.number", cases: [] };
     case "extension_status":
       return { type, extensions: first.extension ? [first.extension] : [], threshold_percent: 50 };
+    case "divert":
+      return {
+        type,
+        target: { to: "extension", extension: first.extension ?? "" },
+        reason: "no_answer",
+        ring_secs: 25,
+      };
     case "announcement":
       return { type, prompt: first.prompt ?? "" };
     case "ivr_menu":

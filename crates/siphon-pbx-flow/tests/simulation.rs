@@ -23,10 +23,11 @@ use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
 };
 use siphon_pbx_flow::model::{
-    Announcement, Block, CallerId, DialOut, Edge, ExtensionStatus, Flow, FlowDirection, Inbound,
-    IvrMenu, IvrOption, MatchCase, MatchVariable, Matcher, Node, Override, Position, QueueBlock,
-    Reject, RejectCause, RingExtension, RingGroup, RingStrategy, SetVariable, TimeSchedule,
-    ValueSource, Voicemail, VoicemailTarget, port, variable,
+    Announcement, Block, CallerId, DialOut, Divert, DivertReason, DivertTarget, DivertToExtension,
+    DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection, Inbound, IvrMenu, IvrOption,
+    MatchCase, MatchVariable, Matcher, Node, Override, Position, QueueBlock, Reject, RejectCause,
+    RingExtension, RingGroup, RingStrategy, SetVariable, TimeSchedule, ValueSource, Voicemail,
+    VoicemailTarget, port, variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -2894,4 +2895,516 @@ fn the_caller_giving_up_while_the_far_end_rings_ends_the_call_there() {
         "ended as {:?}",
         simulation.outcome
     );
+}
+
+// ── diverting a call ────────────────────────────────────────────────────────────────────────────────
+
+/// A divert to extension 204, for `reason`.
+fn divert_to_extension(reason: DivertReason) -> Block {
+    Block::Divert(Divert {
+        target: DivertTarget::Extension(DivertToExtension {
+            extension: ExtensionId::from("204"),
+        }),
+        reason,
+        ring_secs: 25,
+    })
+}
+
+/// A divert to a number outside, through the carrier, for `reason`.
+fn divert_to_number(reason: DivertReason) -> Block {
+    Block::Divert(Divert {
+        target: DivertTarget::Number(DivertToNumber {
+            number: "+15550188".to_owned(),
+            trunks: vec![TrunkId::from("carrier")],
+            send_as: NumberForm::E164,
+            caller_id: CallerId::Caller,
+        }),
+        reason,
+        ring_secs: 25,
+    })
+}
+
+/// An inbound call on the main number, diverted straight away by `block`.
+fn diverting(block: Block) -> Arc<Flow> {
+    let mut build = Build::new();
+    build.node("fwd", block).wire("in", port::NEXT, "fwd");
+    build.finish()
+}
+
+/// The one divert the simulation commanded.
+fn commanded_divert(simulation: &Simulation) -> Command {
+    let diverts: Vec<Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| timed.command.clone())
+        .filter(|command| matches!(command, Command::Divert { .. }))
+        .collect();
+    assert_eq!(diverts.len(), 1, "{:?}", simulation.commands);
+    diverts[0].clone()
+}
+
+#[test]
+fn a_divert_to_an_extension_that_answers_connects_the_call_and_ends_the_flow() {
+    let flow = diverting(divert_to_extension(DivertReason::Unconditional));
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("204", phone(PhoneState::Available, Some(3_000)))],
+    );
+    let simulation = run_with(flow, &with_trunk(), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("204")
+        },
+        "the extension the call was forwarded to is the one the call log names"
+    );
+}
+
+#[test]
+fn a_divert_to_a_number_outside_that_answers_records_the_number_it_reached() {
+    let flow = diverting(divert_to_number(DivertReason::Unconditional));
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 3_000 }),
+        ..scenario(WEDNESDAY_1728)
+    };
+    let simulation = run_with(flow, &with_trunk(), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::DialledOut {
+            number: "+15550188".to_owned()
+        }
+    );
+}
+
+#[test]
+fn a_divert_to_an_extension_leaves_by_the_port_that_says_what_the_phone_did() {
+    for (phone_state, expected) in [
+        (Some(phone(PhoneState::Busy, None)), port::BUSY),
+        (Some(phone(PhoneState::Available, None)), port::NO_ANSWER),
+        (
+            Some(phone(PhoneState::Unavailable, None)),
+            port::UNAVAILABLE,
+        ),
+        // Nothing registered at all is the same answer as a phone that cannot be reached.
+        (None, port::UNAVAILABLE),
+    ] {
+        let flow = diverting(divert_to_extension(DivertReason::NoAnswer));
+        let scenario = match phone_state {
+            Some(state) => with_phones(scenario(WEDNESDAY_1728), &[("204", state)]),
+            None => scenario(WEDNESDAY_1728),
+        };
+        let simulation = run_with(flow, &with_trunk(), &scenario);
+        assert_eq!(
+            ended_at_node(&simulation),
+            format!("end:fwd:{expected}"),
+            "with the phone {phone_state:?}"
+        );
+    }
+}
+
+#[test]
+fn a_divert_to_a_number_outside_leaves_by_the_port_that_says_what_the_far_end_did() {
+    for (does, expected) in [
+        (OutsideAnswer::Busy, port::BUSY),
+        (OutsideAnswer::NoAnswer, port::NO_ANSWER),
+        // A carrier's refusal and no trunk taking the call are one outcome for a divert: the forwarding
+        // did not work. A dial out separates them because there the flow chose the carrier; here it
+        // chose to forward, and either way what it has to decide next is the same.
+        (
+            OutsideAnswer::Rejects { code: Some(404) },
+            port::UNAVAILABLE,
+        ),
+        (OutsideAnswer::NoRoute, port::UNAVAILABLE),
+    ] {
+        let flow = diverting(divert_to_number(DivertReason::Unconditional));
+        let scenario = Scenario {
+            outside: Some(does),
+            ..scenario(WEDNESDAY_1728)
+        };
+        let simulation = run_with(flow, &with_trunk(), &scenario);
+        assert_eq!(
+            ended_at_node(&simulation),
+            format!("end:fwd:{expected}"),
+            "with the carrier doing {does:?}"
+        );
+    }
+}
+
+#[test]
+fn every_reason_reaches_the_backend_as_the_reason_the_block_names() {
+    // The reason is not decoration: it is what the far end's own mailbox and its own forwarding rules
+    // key on, so each one has to arrive as itself rather than as a default.
+    for reason in DivertReason::ALL {
+        let flow = diverting(divert_to_number(reason));
+        let scenario = Scenario {
+            outside: Some(OutsideAnswer::NoAnswer),
+            ..scenario(WEDNESDAY_1728)
+        };
+        let simulation = run_with(flow, &with_trunk(), &scenario);
+        match commanded_divert(&simulation) {
+            Command::Divert {
+                reason: carried,
+                timeout_ms,
+                ..
+            } => {
+                assert_eq!(carried, reason);
+                assert_eq!(timeout_ms, 25_000);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_divert_after_a_ring_says_the_extension_that_did_not_answer_is_the_one_forwarding() {
+    // Forward on no answer, the commonest shape there is. The party the far end must be told about is
+    // the phone that rang, not the number the caller dialled: a mailbox at the other end greets the
+    // caller as that person.
+    let mut build = Build::new();
+    build
+        .node(
+            "desk",
+            Block::RingExtension(RingExtension {
+                extension: ExtensionId::from("201"),
+                timeout_secs: 10,
+            }),
+        )
+        .node("fwd", divert_to_number(DivertReason::NoAnswer))
+        .wire("in", port::NEXT, "desk")
+        .wire("desk", port::NO_ANSWER, "fwd");
+    let flow = build.finish();
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::NoAnswer),
+        ..with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("201", phone(PhoneState::Available, None))],
+        )
+    };
+    let simulation = run_with(flow, &with_trunk(), &scenario);
+    match commanded_divert(&simulation) {
+        Command::Divert {
+            original_number,
+            diverting_number,
+            ..
+        } => {
+            assert_eq!(original_number, "+15550100");
+            assert_eq!(diverting_number, "201");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_divert_that_nothing_has_rung_yet_says_the_dialled_number_is_the_one_forwarding() {
+    let flow = diverting(divert_to_number(DivertReason::Unconditional));
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::NoAnswer),
+        ..scenario(WEDNESDAY_1728)
+    };
+    let simulation = run_with(flow, &with_trunk(), &scenario);
+    match commanded_divert(&simulation) {
+        Command::Divert {
+            diverting_number, ..
+        } => assert_eq!(diverting_number, "+15550100"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_divert_to_an_extension_makes_that_extension_the_one_a_later_mailbox_belongs_to() {
+    // Forward to a colleague, and take a message in the colleague's own mailbox when they do not answer
+    // either. 204 has a mailbox of its own; the flow names nobody.
+    let mut build = Build::new();
+    build
+        .node("fwd", divert_to_extension(DivertReason::Unconditional))
+        .node(
+            "message",
+            Block::Voicemail(Voicemail {
+                mailbox: VoicemailTarget::RINGING_EXTENSION,
+            }),
+        )
+        .wire("in", port::NEXT, "fwd")
+        .wire("fwd", port::NO_ANSWER, "message");
+    let flow = build.finish();
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[("204", phone(PhoneState::Available, None))],
+    );
+    let simulation = run_with(flow, &with_trunk(), &scenario);
+    assert!(
+        matches!(
+            &simulation.outcome,
+            Outcome::VoicemailLeft { mailbox, .. } if mailbox.as_str() == "vm-204"
+        ),
+        "ended as {:?}",
+        simulation.outcome
+    );
+}
+
+#[test]
+fn a_divert_to_a_number_outside_leaves_the_phone_that_rang_as_the_one_a_mailbox_belongs_to() {
+    // The other half of the same decision: forwarding to a mobile rings no extension of ours, so the
+    // desk phone that rang first is still whose mailbox a later message goes in. Without that, "try my
+    // mobile, then take a message" could not be drawn.
+    let mut build = Build::new();
+    build
+        .node(
+            "desk",
+            Block::RingExtension(RingExtension {
+                extension: ExtensionId::from("203"),
+                timeout_secs: 10,
+            }),
+        )
+        .node("fwd", divert_to_number(DivertReason::NoAnswer))
+        .node(
+            "message",
+            Block::Voicemail(Voicemail {
+                mailbox: VoicemailTarget::RINGING_EXTENSION,
+            }),
+        )
+        .wire("in", port::NEXT, "desk")
+        .wire("desk", port::NO_ANSWER, "fwd")
+        .wire("fwd", port::NO_ANSWER, "message");
+    let flow = build.finish();
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::NoAnswer),
+        ..with_phones(
+            scenario(WEDNESDAY_1728),
+            &[("203", phone(PhoneState::Available, None))],
+        )
+    };
+    let simulation = run_with(flow, &with_trunk(), &scenario);
+    assert!(
+        matches!(
+            &simulation.outcome,
+            Outcome::VoicemailLeft { mailbox, .. } if mailbox.as_str() == "vm-203"
+        ),
+        "ended as {:?}",
+        simulation.outcome
+    );
+}
+
+#[test]
+fn a_divert_never_answers_the_caller_so_the_far_end_gives_the_ringback() {
+    // The property the whole block depends on: the caller is still waiting when the new destination
+    // rings. Answering first would start billing before anybody picked up, and the signalling side
+    // refuses to ring anybody for a caller it has already answered.
+    let flow = diverting(divert_to_number(DivertReason::Unconditional));
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 2_000 }),
+        ..scenario(WEDNESDAY_1728)
+    };
+    let simulation = run_with(flow, &with_trunk(), &scenario);
+    assert!(
+        !simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::Answer)),
+        "the caller was answered: {:?}",
+        simulation.commands
+    );
+}
+
+#[test]
+fn the_caller_giving_up_while_the_diverted_destination_rings_ends_the_call_there() {
+    let flow = diverting(divert_to_number(DivertReason::Unconditional));
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 20_000 }),
+        caller_hangs_up_at_ms: Some(5_000),
+        ..scenario(WEDNESDAY_1728)
+    };
+    let simulation = run_with(flow, &with_trunk(), &scenario);
+    assert!(
+        matches!(
+            &simulation.outcome,
+            Outcome::CallerHungUp { node: Some(node) } if node.as_str() == "fwd"
+        ),
+        "ended as {:?}",
+        simulation.outcome
+    );
+}
+
+#[test]
+fn a_number_the_trunks_form_cannot_express_ends_the_call_loudly_rather_than_taking_a_port() {
+    // 112 reaches the emergency services and has no E.164 form. A divert has no port that means "the
+    // call was never placed", and taking the unreachable one would read as the destination refusing a
+    // call nobody made, so the flow errors and says which number it was.
+    let block = Block::Divert(Divert {
+        target: DivertTarget::Number(DivertToNumber {
+            number: "112".to_owned(),
+            trunks: vec![TrunkId::from("carrier")],
+            send_as: NumberForm::E164,
+            caller_id: CallerId::Trunk,
+        }),
+        reason: DivertReason::Unconditional,
+        ring_secs: 25,
+    });
+    let flow = diverting(block);
+    let simulation = run_with(flow, &with_trunk(), &scenario(WEDNESDAY_1728));
+    match &simulation.outcome {
+        Outcome::FlowError { node, message } => {
+            assert_eq!(node.as_ref().map(NodeId::as_str), Some("fwd"));
+            assert!(message.contains("112"), "{message}");
+            assert!(message.contains("never placed"), "{message}");
+        }
+        other => panic!("ended as {other:?}"),
+    }
+}
+
+#[test]
+fn a_divert_after_a_prompt_is_refused_at_publishing_time() {
+    // It cannot work: an announcement answers the caller, and a divert forwards a caller who is still
+    // waiting. An error rather than a warning, because every call that reached it would fail.
+    let mut build = Build::new();
+    build
+        .node(
+            "greeting",
+            Block::Announcement(Announcement {
+                prompt: PromptId::from("closed"),
+            }),
+        )
+        .node("fwd", divert_to_number(DivertReason::Unconditional))
+        .wire("in", port::NEXT, "greeting")
+        .wire("greeting", port::NEXT, "fwd");
+    // Deliberately built by hand rather than through `finish()`, which asserts that a flow validates.
+    let mut nodes = build.nodes.clone();
+    let mut edges = build.edges.clone();
+    for port in [port::NO_ANSWER, port::BUSY, port::UNAVAILABLE] {
+        let end = format!("end:fwd:{port}");
+        nodes.push(Node {
+            id: NodeId::from(end.as_str()),
+            position: Position::default(),
+            label: None,
+            block: Block::HangUp,
+        });
+        edges.push(Edge {
+            from: NodeId::from("fwd"),
+            port: PortId::from(port),
+            to: NodeId::from(end.as_str()),
+        });
+    }
+    let flow = Flow {
+        name: "prompt then forward".to_owned(),
+        nodes,
+        edges,
+    };
+    let validation = validate(&flow, &with_trunk());
+    let refusals: Vec<&str> = validation
+        .with_code(IssueCode::DivertAfterAnswer)
+        .map(|issue| issue.message.as_str())
+        .collect();
+    assert_eq!(refusals.len(), 1, "{:#?}", validation.issues);
+    assert!(
+        refusals[0].contains("already been answered"),
+        "{}",
+        refusals[0]
+    );
+    assert!(!validation.is_publishable());
+    // The positive control: the same divert with the announcement taken out publishes, so the refusal
+    // is about what answers the call and not about the divert block itself.
+    let publishable = diverting(divert_to_number(DivertReason::Unconditional));
+    assert!(validate(&publishable, &with_trunk()).is_publishable());
+}
+
+#[test]
+fn a_divert_after_a_ring_or_another_divert_is_publishable() {
+    // A ring does not answer the caller — the signalling side answers it when a phone picks up, and the
+    // flow is over then — so forwarding after one is exactly what the block is for. Neither does a
+    // divert, so a second one is fine too.
+    let mut build = Build::new();
+    build
+        .node(
+            "desk",
+            Block::RingExtension(RingExtension {
+                extension: ExtensionId::from("201"),
+                timeout_secs: 10,
+            }),
+        )
+        .node("first", divert_to_extension(DivertReason::NoAnswer))
+        .node("second", divert_to_number(DivertReason::Unavailable))
+        .wire("in", port::NEXT, "desk")
+        .wire("desk", port::NO_ANSWER, "first")
+        .wire("first", port::UNAVAILABLE, "second");
+    let flow = build.finish();
+    assert!(validate(&flow, &with_trunk()).is_publishable());
+}
+
+#[test]
+fn a_divert_with_nothing_to_forward_through_is_refused() {
+    let to_number = |number: &str, trunk: &str| {
+        Block::Divert(Divert {
+            target: DivertTarget::Number(DivertToNumber {
+                number: number.to_owned(),
+                trunks: if trunk.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![TrunkId::from(trunk)]
+                },
+                send_as: NumberForm::E164,
+                caller_id: CallerId::Trunk,
+            }),
+            reason: DivertReason::Unconditional,
+            ring_secs: 25,
+        })
+    };
+    for (block, code) in [
+        (to_number("+15550188", ""), IssueCode::NoTrunks),
+        (
+            to_number("not a number", "carrier"),
+            IssueCode::InvalidNumber,
+        ),
+        (to_number("+15550188", "gone"), IssueCode::UnknownTrunk),
+        (
+            Block::Divert(Divert {
+                target: DivertTarget::Extension(DivertToExtension {
+                    extension: ExtensionId::from("999"),
+                }),
+                reason: DivertReason::Unconditional,
+                ring_secs: 25,
+            }),
+            IssueCode::UnknownExtension,
+        ),
+        (
+            Block::Divert(Divert {
+                target: DivertTarget::Extension(DivertToExtension {
+                    extension: ExtensionId::from("204"),
+                }),
+                reason: DivertReason::Unconditional,
+                ring_secs: 0,
+            }),
+            IssueCode::OutOfRange,
+        ),
+    ] {
+        let flow = Flow {
+            name: "one divert".to_owned(),
+            nodes: vec![
+                Node {
+                    id: NodeId::from("in"),
+                    position: Position::default(),
+                    label: None,
+                    block: Block::Inbound(Inbound {
+                        numbers: vec!["+15550100".to_owned()],
+                    }),
+                },
+                Node {
+                    id: NodeId::from("fwd"),
+                    position: Position::default(),
+                    label: None,
+                    block,
+                },
+            ],
+            edges: vec![Edge {
+                from: NodeId::from("in"),
+                port: PortId::from(port::NEXT),
+                to: NodeId::from("fwd"),
+            }],
+        };
+        let validation = validate(&flow, &with_trunk());
+        assert_eq!(
+            validation.with_code(code).count(),
+            1,
+            "{code:?} is missing from {:#?}",
+            validation.issues
+        );
+    }
 }

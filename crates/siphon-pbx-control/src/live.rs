@@ -104,10 +104,15 @@ impl CallControl for LiveCall {
         })
     }
 
-    fn dial(&self, aors: Vec<String>, timeout_ms: u64) -> VerbFuture<'_> {
+    fn dial(
+        &self,
+        aors: Vec<String>,
+        timeout_ms: u64,
+        headers: Vec<(String, String)>,
+    ) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                .command("dial", ring_arguments(&aors, timeout_ms))
+                .command("dial", ring_arguments(&aors, timeout_ms, &headers))
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -309,7 +314,14 @@ fn anchor_profile(caller: CallerOrigin) -> &'static str {
 /// behind different NATs as often as not. Both of the reasons this used to be conditional were
 /// upstream refusals that no longer hold: siphon-rtp bridges two SDES-SRTP parties as a transcrypt
 /// (0.8.0), and a dial naming a profile can fork to more than one branch (siphon-sip 1.10.0).
-fn ring_arguments(aors: &[String], timeout_ms: u64) -> serde_json::Value {
+/// `headers` are the ones every branch carries: none for an ordinary ring, the diversion headers for a
+/// divert to an extension. They go at the dial level rather than per target, because every contact of
+/// the address-of-record is the same phone being forwarded the same call.
+fn ring_arguments(
+    aors: &[String],
+    timeout_ms: u64,
+    headers: &[(String, String)],
+) -> serde_json::Value {
     let targets: Vec<serde_json::Value> = aors
         .iter()
         .map(|aor| serde_json::json!({ "aor": aor }))
@@ -317,12 +329,31 @@ fn ring_arguments(aors: &[String], timeout_ms: u64) -> serde_json::Value {
     // siphon-sip's dial timeout is whole seconds, at least one; round up so a sub-second ring is not
     // truncated to zero.
     let timeout_secs = timeout_ms.div_ceil(1000).max(1);
-    serde_json::json!({
+    let mut arguments = serde_json::json!({
         "targets": targets,
         "strategy": "parallel",
         "timeout": timeout_secs,
         "profile": siphon_pbx_core::siphon_sip::PHONE_PROFILE,
-    })
+    });
+    if !headers.is_empty() {
+        arguments["headers"] = header_object(headers);
+    }
+    arguments
+}
+
+/// Headers as the control plane takes them: an object of strings.
+///
+/// One value per name, which is the whole shape available: siphon-sip reads the object into a string
+/// map and writes each header with `set`, which replaces rather than appends, so a header needing
+/// several values carries them comma-separated in the one string it is given. That is what
+/// [`crate::diversion`] builds, and why it builds a list rather than several headers.
+fn header_object(headers: &[(String, String)]) -> serde_json::Value {
+    serde_json::Value::Object(
+        headers
+            .iter()
+            .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+            .collect(),
+    )
 }
 
 /// The `dial` arguments for placing a call out through `legs`, trying them in order.
@@ -343,15 +374,10 @@ fn outbound_arguments(
     let targets: Vec<serde_json::Value> = legs
         .iter()
         .map(|leg| {
-            let headers: serde_json::Map<String, serde_json::Value> = leg
-                .headers
-                .iter()
-                .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
-                .collect();
             let mut target = serde_json::json!({
                 "uri": leg.uri,
                 "next_hop": leg.next_hop,
-                "headers": headers,
+                "headers": header_object(&leg.headers),
             });
             for (field, value) in [
                 ("from", leg.from.as_ref()),
@@ -491,7 +517,7 @@ mod tests {
 
     #[test]
     fn a_ring_is_anchored_at_the_relay() {
-        let arguments = ring_arguments(&["sip:201@office.test".to_owned()], 20_000);
+        let arguments = ring_arguments(&["sip:201@office.test".to_owned()], 20_000, &[]);
         assert_eq!(
             arguments["profile"],
             serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_PROFILE),
@@ -511,6 +537,7 @@ mod tests {
                 "sip:202@office.test".to_owned(),
             ],
             20_000,
+            &[],
         );
         assert_eq!(
             arguments["profile"],
@@ -524,7 +551,7 @@ mod tests {
 
     #[test]
     fn a_sub_second_ring_is_not_truncated_to_no_ring_at_all() {
-        let arguments = ring_arguments(&["sip:201@office.test".to_owned()], 400);
+        let arguments = ring_arguments(&["sip:201@office.test".to_owned()], 400, &[]);
         assert_eq!(arguments["timeout"], 1);
     }
 

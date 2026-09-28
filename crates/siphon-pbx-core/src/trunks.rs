@@ -141,6 +141,48 @@ impl Default for Identification {
     }
 }
 
+word_setting!(
+    /// Which headers a call diverted out through this trunk carries to say that it was diverted.
+    ///
+    /// `History-Info` is the standards-track one (RFC 7044) and `Diversion` the one most carriers
+    /// actually parse (RFC 5806, informational and deprecated on paper). Sending both covers either
+    /// kind of carrier, which is why it is the default — but a carrier that chokes on one of them is a
+    /// real failure mode, and working around it must not need a new release, so which are sent is the
+    /// trunk's own setting.
+    ///
+    /// It has no say over a divert to one of the organisation's own extensions: that goes through no
+    /// trunk, and carries both so a desk phone can show who forwarded the call.
+    DiversionHeaders, "set of diversion headers" {
+        /// Both, which is what a carrier reading either of them needs.
+        Both = "both",
+        /// `History-Info` alone.
+        HistoryInfo = "history_info",
+        /// `Diversion` alone.
+        Diversion = "diversion",
+        /// Neither: the call goes out looking like an ordinary one.
+        None = "none",
+    }
+);
+
+impl Default for DiversionHeaders {
+    /// Both, which is what the widest set of carriers reads.
+    fn default() -> Self {
+        Self::Both
+    }
+}
+
+impl DiversionHeaders {
+    /// Whether a call diverted out under this setting carries `History-Info`.
+    pub fn sends_history_info(self) -> bool {
+        matches!(self, Self::Both | Self::HistoryInfo)
+    }
+
+    /// Whether a call diverted out under this setting carries `Diversion`.
+    pub fn sends_diversion(self) -> bool {
+        matches!(self, Self::Both | Self::Diversion)
+    }
+}
+
 /// A trunk's password as submitted. It is never shown: its `Debug` says nothing of it, and it cannot
 /// be serialized.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -293,6 +335,8 @@ pub struct Trunk {
     pub authentication: Authentication,
     /// What the carrier recognises a call out from this trunk by.
     pub carrier_identifies_us_by: Identification,
+    /// Which headers a call diverted out through this trunk carries to say so.
+    pub diversion_headers: DiversionHeaders,
     pub username: Option<String>,
     pub has_password: bool,
     pub realm: Option<String>,
@@ -324,6 +368,10 @@ pub struct TrunkSettings {
     /// trunk did before this was a setting, if not given.
     #[serde(default)]
     pub carrier_identifies_us_by: Identification,
+    /// Which headers a call diverted out through this trunk carries to say that it was diverted. Both
+    /// of them, as every trunk did before this was a setting, if not given.
+    #[serde(default)]
+    pub diversion_headers: DiversionHeaders,
     #[serde(default)]
     pub username: Option<String>,
     /// Write-only. On an update, none (or an empty one) keeps the stored password; authentication by
@@ -502,6 +550,7 @@ struct Checked<'a> {
     transport: Transport,
     authentication: Authentication,
     carrier_identifies_us_by: Identification,
+    diversion_headers: DiversionHeaders,
     username: Option<String>,
     password: Option<&'a Password>,
     realm: Option<String>,
@@ -561,6 +610,7 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
         transport: settings.transport,
         authentication: settings.authentication,
         carrier_identifies_us_by: settings.carrier_identifies_us_by,
+        diversion_headers: settings.diversion_headers,
         username,
         password,
         realm,
@@ -613,7 +663,8 @@ fn check_id(id: &TrunkId) -> Result<()> {
 /// ordered by the stored `cidr`, IPv4 before IPv6: a bare `network` in that ORDER BY would name the
 /// text the subquery selects, and order them as strings.
 const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.host, trunks.port,
-    trunks.transport, trunks.authentication, trunks.carrier_identifies_us_by, trunks.username,
+    trunks.transport, trunks.authentication, trunks.carrier_identifies_us_by,
+    trunks.diversion_headers, trunks.username,
     trunks.password IS NOT NULL,
     trunks.realm, trunks.registers, trunks.registration_interval, trunks.contact_user,
     ARRAY(SELECT network::text FROM trunk_source_networks
@@ -637,20 +688,21 @@ fn from_row(row: &Row) -> Result<Trunk> {
         transport: Transport::from_stored(row.get(5))?,
         authentication: Authentication::from_stored(row.get(6))?,
         carrier_identifies_us_by: Identification::from_stored(row.get(7))?,
-        username: row.get(8),
-        has_password: row.get(9),
-        realm: row.get(10),
-        registers: row.get(11),
-        registration_interval_secs: u32::try_from(row.get::<_, i32>(12))
+        diversion_headers: DiversionHeaders::from_stored(row.get(8))?,
+        username: row.get(9),
+        has_password: row.get(10),
+        realm: row.get(11),
+        registers: row.get(12),
+        registration_interval_secs: u32::try_from(row.get::<_, i32>(13))
             .map_err(|_| corrupt("the registration interval is out of range".to_owned()))?,
-        contact_user: row.get(13),
+        contact_user: row.get(14),
         source_networks: row
-            .get::<_, Vec<String>>(14)
+            .get::<_, Vec<String>>(15)
             .iter()
             .map(|text| SourceNetwork::parse(text).map_err(|error| corrupt(error.to_string())))
             .collect::<Result<_>>()?,
-        created_at: time::timestamp(row.get::<_, SystemTime>(15))?,
-        updated_at: time::timestamp(row.get::<_, SystemTime>(16))?,
+        created_at: time::timestamp(row.get::<_, SystemTime>(16))?,
+        updated_at: time::timestamp(row.get::<_, SystemTime>(17))?,
     })
 }
 
@@ -1104,10 +1156,10 @@ pub async fn create(
     transaction
         .execute(
             "INSERT INTO trunks (id, tenant_id, name, direction, host, port, transport,
-                                 authentication, carrier_identifies_us_by, username, password, realm,
-                                 registers, registration_interval)
+                                 authentication, carrier_identifies_us_by, diversion_headers,
+                                 username, password, realm, registers, registration_interval)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                     $14)",
+                     $14, $15)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1118,6 +1170,7 @@ pub async fn create(
                 &checked.transport.as_str(),
                 &checked.authentication.as_str(),
                 &checked.carrier_identifies_us_by.as_str(),
+                &checked.diversion_headers.as_str(),
                 &checked.username,
                 &sealed,
                 &checked.realm,
@@ -1171,9 +1224,10 @@ pub async fn update(
     transaction
         .execute(
             "UPDATE trunks SET name = $3, direction = $4, host = $5, port = $6, transport = $7,
-                 authentication = $8, carrier_identifies_us_by = $9, username = $10,
-                 password = CASE WHEN $11::boolean THEN password ELSE $12::bytea END,
-                 realm = $13, registers = $14, registration_interval = $15, updated_at = now()
+                 authentication = $8, carrier_identifies_us_by = $9, diversion_headers = $10,
+                 username = $11,
+                 password = CASE WHEN $12::boolean THEN password ELSE $13::bytea END,
+                 realm = $14, registers = $15, registration_interval = $16, updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -1185,6 +1239,7 @@ pub async fn update(
                 &checked.transport.as_str(),
                 &checked.authentication.as_str(),
                 &checked.carrier_identifies_us_by.as_str(),
+                &checked.diversion_headers.as_str(),
                 &checked.username,
                 &keep,
                 &sealed,
@@ -1279,6 +1334,7 @@ mod tests {
             transport: Transport::Udp,
             authentication,
             carrier_identifies_us_by: Identification::default(),
+            diversion_headers: DiversionHeaders::default(),
             username: None,
             password: None,
             realm: None,

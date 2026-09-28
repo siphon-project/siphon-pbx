@@ -4177,6 +4177,61 @@ fn registering_trunk(name: &str, password: Option<&str>) -> Value {
     trunk
 }
 
+#[tokio::test]
+async fn which_diversion_headers_a_trunks_carrier_takes_is_set_over_the_api() {
+    // A carrier that chokes on one of the two is a real failure mode, and the way round it has to be a
+    // setting rather than a release. A trunk of each kind, because which headers a carrier reads has
+    // nothing to do with how it authenticates, and a trunk authenticated by address forwards calls too.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    for settings in [
+        address_trunk("Carrier", &["198.51.100.0/24"]),
+        registering_trunk("Registrar", Some(TRUNK_PASSWORD)),
+    ] {
+        let name = settings["name"].as_str().expect("name").to_owned();
+        let created = office
+            .json("POST", "/api/v1/trunks", settings.clone())
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        assert_eq!(
+            created.body["diversion_headers"], "both",
+            "{name}: settings that say nothing forward with both, which most carriers read"
+        );
+        let path = format!(
+            "/api/v1/trunks/{}",
+            created.body["id"].as_str().expect("id")
+        );
+        for chosen in ["history_info", "diversion", "none", "both"] {
+            let mut narrowed = settings.clone();
+            narrowed["diversion_headers"] = json!(chosen);
+            let updated = office.json("PUT", &path, narrowed).await;
+            assert_eq!(updated.status, StatusCode::OK, "{name}: {}", updated.body);
+            assert_eq!(updated.body["diversion_headers"], chosen, "{name}");
+            assert_eq!(
+                office.get(&path).await.body["diversion_headers"],
+                chosen,
+                "{name}: read back"
+            );
+        }
+        // A spelling nothing reads is refused rather than stored and quietly ignored.
+        let mut nonsense = settings.clone();
+        nonsense["diversion_headers"] = json!("histinfo");
+        let refused = office.json("PUT", &path, nonsense).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{name}: {}",
+            refused.body
+        );
+        assert_eq!(
+            office.get(&path).await.body["diversion_headers"],
+            "both",
+            "{name}: the refused change left the stored setting as it was"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
 /// The names of the trunks a list answer holds, in its order.
 fn trunk_names(list: &Value) -> Vec<&str> {
     list.as_array()
@@ -4214,6 +4269,10 @@ async fn an_organisation_keeps_its_trunks_and_a_trunks_password_never_comes_back
     assert_eq!(
         carrier.body["carrier_identifies_us_by"], "number",
         "settings that say nothing present the number, as every trunk did before the setting"
+    );
+    assert_eq!(
+        carrier.body["diversion_headers"], "both",
+        "settings that say nothing forward a call with both headers, which most carriers read"
     );
     assert_eq!(carrier.body["username"], Value::Null);
     assert_eq!(carrier.body["has_password"], false);

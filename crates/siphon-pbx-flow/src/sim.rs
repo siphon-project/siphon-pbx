@@ -13,7 +13,9 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::directory::{Directory, ExtensionState};
-use crate::executor::{CallExecutor, CallInfo, Command, Event, Outcome, TimerId, TraceEntry};
+use crate::executor::{
+    CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId, TraceEntry,
+};
 use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId};
 use crate::model::Flow;
 use crate::numbers::NumberPlan;
@@ -179,6 +181,10 @@ enum Pending {
         generation: u64,
         event: Event,
     },
+    DivertSettled {
+        generation: u64,
+        event: Event,
+    },
     Timer(TimerId),
     RecordingFinished {
         generation: u64,
@@ -255,6 +261,7 @@ struct World<'scenario> {
     playback: u64,
     ring: u64,
     dial_out: u64,
+    divert: u64,
     offer: u64,
     recording: u64,
     recording_started: Option<Timestamp>,
@@ -331,6 +338,55 @@ impl<'scenario> World<'scenario> {
                     self.schedule(
                         offset(now, after_ms)?,
                         Pending::DialOutSettled { generation, event },
+                    );
+                }
+                Command::Divert {
+                    target, timeout_ms, ..
+                } => {
+                    self.divert += 1;
+                    let generation = self.divert;
+                    // The same world, read through whichever door the divert went out of: an extension
+                    // is one of the scenario's phones, a number outside is whatever the carrier does.
+                    // Written this way so a test case says what it means — "204 is busy" — rather than
+                    // having to know which of two mechanisms a divert happens to use.
+                    let (after_ms, event) = match target {
+                        DivertTo::Extension { extension } => {
+                            match self.ring_outcome(std::slice::from_ref(extension)) {
+                                RingOutcome::Answered { after_ms, .. }
+                                    if after_ms <= *timeout_ms =>
+                                {
+                                    (after_ms, Event::DivertAnswered)
+                                }
+                                RingOutcome::NobodyRings { busy: true } => (0, Event::DivertBusy),
+                                RingOutcome::NobodyRings { busy: false } => {
+                                    (0, Event::DivertUnavailable)
+                                }
+                                RingOutcome::Answered { .. } | RingOutcome::Ringing => {
+                                    (*timeout_ms, Event::DivertNoAnswer)
+                                }
+                            }
+                        }
+                        DivertTo::Number { .. } => match self.scenario.outside {
+                            None => (*timeout_ms, Event::DivertNoAnswer),
+                            Some(OutsideAnswer::Answers { after_ms })
+                                if after_ms <= *timeout_ms =>
+                            {
+                                (after_ms, Event::DivertAnswered)
+                            }
+                            Some(OutsideAnswer::Answers { .. }) | Some(OutsideAnswer::NoAnswer) => {
+                                (*timeout_ms, Event::DivertNoAnswer)
+                            }
+                            Some(OutsideAnswer::Busy) => (0, Event::DivertBusy),
+                            // A carrier's refusal and a trunk that would not take it are the one
+                            // outcome for a divert: the forwarding did not work.
+                            Some(OutsideAnswer::Rejects { .. }) | Some(OutsideAnswer::NoRoute) => {
+                                (0, Event::DivertUnavailable)
+                            }
+                        },
+                    };
+                    self.schedule(
+                        offset(now, after_ms)?,
+                        Pending::DivertSettled { generation, event },
                     );
                 }
                 Command::Record { max_secs, .. } => {
@@ -551,6 +607,9 @@ impl<'scenario> World<'scenario> {
                     Pending::DialOutSettled { generation, event } => {
                         (generation == self.dial_out).then_some(Delivery::Call(event))
                     }
+                    Pending::DivertSettled { generation, event } => {
+                        (generation == self.divert).then_some(Delivery::Call(event))
+                    }
                     Pending::Timer(timer) => (!self.cancelled_timers.contains(&timer))
                         .then_some(Delivery::Call(Event::TimerFired { timer })),
                     Pending::RecordingFinished {
@@ -713,6 +772,7 @@ pub fn simulate(
         playback: 0,
         ring: 0,
         dial_out: 0,
+        divert: 0,
         offer: 0,
         recording: 0,
         recording_started: None,

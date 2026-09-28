@@ -9,6 +9,7 @@
 pub mod actor;
 pub mod clock;
 pub mod control;
+pub mod diversion;
 pub mod history;
 pub mod incoming;
 pub mod live;

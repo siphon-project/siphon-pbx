@@ -36,6 +36,7 @@ const storedRegistrar: Trunk = {
   transport: "tls",
   authentication: "digest",
   carrier_identifies_us_by: "account",
+  diversion_headers: "history_info",
   username: "office@pbx.example.com",
   has_password: true,
   realm: "registrar.example.com",
@@ -64,6 +65,7 @@ describe("a trunk form as settings", () => {
       transport: "udp",
       authentication: "ip",
       carrier_identifies_us_by: "number",
+      diversion_headers: "both",
       username: null,
       password: null,
       realm: null,
@@ -130,6 +132,7 @@ describe("a stored trunk as a form", () => {
       transport: "tls",
       authentication: "digest",
       carrierIdentifiesUsBy: "account",
+      diversionHeaders: "history_info",
       username: "office@pbx.example.com",
       password: "",
       realm: "registrar.example.com",
@@ -137,6 +140,19 @@ describe("a stored trunk as a form", () => {
       registrationInterval: "600",
       sourceNetworks: "203.0.113.0/24\n2001:db8:10::/48",
     });
+  });
+
+  it("keeps the diversion headers the carrier takes, whichever way the trunk authenticates", () => {
+    // Which of the two a carrier reads has nothing to do with how it authenticates, and a trunk
+    // authenticated by address forwards calls too: sending it back as "both" would undo the setting
+    // every time the trunk was saved.
+    for (const headers of ["both", "history_info", "diversion", "none"] as const) {
+      expect(trunkSettings({ ...digestForm, diversionHeaders: headers }).diversion_headers).toBe(headers);
+      expect(
+        trunkSettings({ ...digestForm, authentication: "ip", username: "", password: "", registers: false, diversionHeaders: headers })
+          .diversion_headers,
+      ).toBe(headers);
+    }
   });
 
   it("leaves a port blank only when it is its transport's default, so it follows the transport", () => {
@@ -154,6 +170,7 @@ describe("a stored trunk as a form", () => {
       transport: "tls",
       authentication: "digest",
       carrier_identifies_us_by: "account",
+      diversion_headers: "history_info",
       username: "office@pbx.example.com",
       password: null,
       realm: "registrar.example.com",

@@ -102,6 +102,9 @@ pub enum Block {
     MatchVariable(MatchVariable),
     /// Branch on how many of a set of extensions are available right now.
     ExtensionStatus(ExtensionStatus),
+    /// Forward the call on, to an extension or to a number outside, telling the far end that it was
+    /// diverted and why. A call that is answered ends the flow.
+    Divert(Divert),
     /// Play a prompt, then continue.
     Announcement(Announcement),
     /// Play a menu and branch on the key the caller presses.
@@ -133,6 +136,7 @@ pub enum BlockKind {
     SetVariable,
     MatchVariable,
     ExtensionStatus,
+    Divert,
     Announcement,
     IvrMenu,
     RingExtension,
@@ -146,7 +150,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 17] = [
+    pub const ALL: [BlockKind; 18] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -155,6 +159,7 @@ impl BlockKind {
         Self::SetVariable,
         Self::MatchVariable,
         Self::ExtensionStatus,
+        Self::Divert,
         Self::Announcement,
         Self::IvrMenu,
         Self::RingExtension,
@@ -177,6 +182,7 @@ impl BlockKind {
             Self::SetVariable => "set_variable",
             Self::MatchVariable => "match_variable",
             Self::ExtensionStatus => "extension_status",
+            Self::Divert => "divert",
             Self::Announcement => "announcement",
             Self::IvrMenu => "ivr_menu",
             Self::RingExtension => "ring_extension",
@@ -204,6 +210,20 @@ impl BlockKind {
                 | Self::ExtensionStatus
         )
     }
+
+    /// Whether a call that passes through the block has been answered by the time it leaves.
+    ///
+    /// The one definition of it, because two things read it: the executor answers the caller before
+    /// the first audio, and the validator refuses a flow that puts a block needing an unanswered
+    /// caller after one of these. The signalling side rings a B-leg for a caller that is *still
+    /// waiting* and refuses to ring one that has been answered, so the distinction is not cosmetic —
+    /// it decides whether a block can work at all.
+    pub fn answers_the_call(self) -> bool {
+        matches!(
+            self,
+            Self::Announcement | Self::IvrMenu | Self::Queue | Self::Voicemail
+        )
+    }
 }
 
 impl Block {
@@ -218,6 +238,7 @@ impl Block {
             Self::SetVariable(_) => BlockKind::SetVariable,
             Self::MatchVariable(_) => BlockKind::MatchVariable,
             Self::ExtensionStatus(_) => BlockKind::ExtensionStatus,
+            Self::Divert(_) => BlockKind::Divert,
             Self::Announcement(_) => BlockKind::Announcement,
             Self::IvrMenu(_) => BlockKind::IvrMenu,
             Self::RingExtension(_) => BlockKind::RingExtension,
@@ -280,7 +301,7 @@ impl Block {
                 .map(|option| option.port.clone())
                 .chain([PortId::from(port::NO_INPUT), PortId::from(port::INVALID)])
                 .collect(),
-            Self::RingExtension(_) | Self::RingGroup(_) => {
+            Self::RingExtension(_) | Self::RingGroup(_) | Self::Divert(_) => {
                 fixed(&[port::NO_ANSWER, port::BUSY, port::UNAVAILABLE])
             }
             Self::DialOut(_) => {
@@ -523,6 +544,132 @@ pub struct DialOut {
     pub ring_secs: u16,
 }
 
+/// Forward the call on, telling the far end it was diverted and why.
+///
+/// A divert is not a dial out with a destination typed in. What makes it its own block is the
+/// signalling: the far end is told which of our parties diverted the call, why, and — where the call
+/// has been diverted before — every hop it has taken. That is what lets the far end's own voicemail
+/// greet the caller as the original callee's, and what stops a forwarding loop going round for ever.
+///
+/// The call is diverted while it is still ringing, never after it has been answered: the signalling
+/// side rings a B-leg only for a caller that is still waiting. The validator refuses a flow that puts
+/// a divert after a prompt, a menu or a queue for that reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Divert {
+    /// Where the call goes.
+    pub target: DivertTarget,
+    /// Why it is being diverted, which the far end reads to decide what to do with it.
+    pub reason: DivertReason,
+    /// How long the new destination rings before the call gives up on it.
+    pub ring_secs: u16,
+}
+
+/// Where a divert sends the call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "to", rename_all = "snake_case")]
+pub enum DivertTarget {
+    /// An extension of the organisation, rung through the registrar the way any ring is.
+    Extension(DivertToExtension),
+    /// A number outside, sent through a trunk.
+    Number(DivertToNumber),
+}
+
+/// A divert to one of the organisation's own extensions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DivertToExtension {
+    pub extension: ExtensionId,
+}
+
+/// A divert to a number outside, through a trunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DivertToNumber {
+    /// The number to divert to, digits with an optional leading `+`.
+    pub number: String,
+    /// The trunks to try, in the order they are tried. The first that takes the call wins, so a
+    /// second is a fallback for a carrier that is down, not a second call.
+    pub trunks: Vec<TrunkId>,
+    /// The form the number goes out in, which is the carrier's choice rather than the author's.
+    pub send_as: NumberForm,
+    /// What the far end is told the call is from. On a divert the interesting choice is `caller`: the
+    /// original caller is presented and the diversion headers say whose call it was. Whether the
+    /// carrier accepts that number at all is its own rule, and the trunk's `From` setting decides
+    /// which of the two goes in the `From` user.
+    pub caller_id: CallerId,
+}
+
+/// Why a call is being diverted. The far end keys its own behaviour on this: a mailbox greets the
+/// caller differently for a busy party than for one who did not answer, and a carrier reads it to
+/// decide whether to divert it on again.
+///
+/// Each maps to one RFC 4458 cause code, carried in `History-Info`, and one RFC 5806 `reason` token,
+/// carried in `Diversion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DivertReason {
+    /// Every call, whatever the state of the diverting party.
+    Unconditional,
+    /// The diverting party is on another call.
+    UserBusy,
+    /// The diverting party's phone rang and nobody picked it up.
+    NoAnswer,
+    /// The diverting party cannot be reached at all: nothing registered, or do-not-disturb.
+    Unavailable,
+}
+
+impl DivertReason {
+    /// Every reason, in the order the editor lists them.
+    pub const ALL: [DivertReason; 4] = [
+        Self::Unconditional,
+        Self::UserBusy,
+        Self::NoAnswer,
+        Self::Unavailable,
+    ];
+
+    /// The name of the reason, matching its JSON value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unconditional => "unconditional",
+            Self::UserBusy => "user_busy",
+            Self::NoAnswer => "no_answer",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    /// The cause code `History-Info` carries for this reason (RFC 4458 §5, table 1). A SIP response
+    /// code, and deliberately the one a party in that state would itself have answered with, which is
+    /// what makes the code readable to a far end that has never heard of this PBX.
+    pub fn cause_code(self) -> u16 {
+        match self {
+            // 302 Moved Temporarily: the call was redirected before the party was even tried.
+            Self::Unconditional => 302,
+            Self::UserBusy => 486,
+            // 408 Request Timeout, which is what a ring that nobody answers ends as.
+            Self::NoAnswer => 408,
+            Self::Unavailable => 503,
+        }
+    }
+
+    /// The `reason` token `Diversion` carries for this reason, from RFC 5806 §4.1's own list. Its
+    /// spelling is the RFC's, which is not this block's: `user-busy`, not `user_busy`.
+    pub fn diversion_token(self) -> &'static str {
+        match self {
+            Self::Unconditional => "unconditional",
+            Self::UserBusy => "user-busy",
+            Self::NoAnswer => "no-answer",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for DivertReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// What a carrier is told an outbound call is from. A carrier will not present a number it did not
 /// assign, so anything but the trunk's own may arrive withheld instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -726,6 +873,12 @@ impl Block {
             Self::RingGroup(block) => block.extensions.iter().map(Reference::Extension).collect(),
             Self::Queue(block) => vec![Reference::Queue(&block.queue)],
             Self::DialOut(block) => block.trunks.iter().map(Reference::Trunk).collect(),
+            Self::Divert(block) => match &block.target {
+                DivertTarget::Extension(target) => vec![Reference::Extension(&target.extension)],
+                DivertTarget::Number(target) => {
+                    target.trunks.iter().map(Reference::Trunk).collect()
+                }
+            },
             // A mailbox resolved while the call runs is nobody's to keep: the extension whose
             // mailbox it is is named by the ring block, and that reference already holds it.
             Self::Voicemail(block) => block
@@ -741,6 +894,14 @@ impl Block {
     pub fn ringing(&self) -> Ringing<'_> {
         match self {
             Self::RingExtension(block) => Ringing::One(&block.extension),
+            // A divert to an extension rings exactly that one phone. A divert to a number outside
+            // rings no extension of ours at all, so whatever rang before it still stands — which is
+            // what makes "forward to my mobile, and take a message in my mailbox if that fails" a
+            // flow somebody can draw.
+            Self::Divert(block) => match &block.target {
+                DivertTarget::Extension(target) => Ringing::One(&target.extension),
+                DivertTarget::Number(_) => Ringing::Unchanged,
+            },
             // One at a time is the last member to ring: a sequential group only gives up once it has
             // tried them all, so that is the phone that was ringing when it did.
             Self::RingGroup(block) => match (block.extensions.as_slice(), block.strategy) {

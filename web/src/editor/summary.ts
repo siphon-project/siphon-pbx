@@ -3,7 +3,7 @@
 import type { Directory } from "../directory";
 import { blockInfo } from "../flow/catalogue";
 import type { Block, FlowNode } from "../flow/model";
-import { isOwnMailbox, MAILBOX_OWNER_LABELS, REJECT_CAUSE_LABELS } from "../flow/model";
+import { DIVERT_REASON_LABELS, isOwnMailbox, MAILBOX_OWNER_LABELS, REJECT_CAUSE_LABELS } from "../flow/model";
 import { duration } from "../format";
 
 function promptName(directory: Directory, id: string): string {
@@ -45,6 +45,9 @@ export function blockTitle(block: Block, directory: Directory): string {
       if (!first) return "no trunk";
       return block.trunks.length > 1 ? `${first.name} +${block.trunks.length - 1}` : first.name;
     }
+    case "divert":
+      if (block.target.to === "extension") return extensionLabel(directory, block.target.extension);
+      return block.target.number || "no number";
     case "voicemail":
       if (isOwnMailbox(block.mailbox)) return MAILBOX_OWNER_LABELS[block.mailbox.of];
       return directory.mailboxes.find((mailbox) => mailbox.id === block.mailbox)?.name ?? "no mailbox";
@@ -98,6 +101,13 @@ export function blockParams(block: Block, directory: Directory): string[] {
     }
     case "dial_out":
       return [`${block.ring_secs} s`];
+    case "divert": {
+      const why = DIVERT_REASON_LABELS[block.reason].toLowerCase();
+      const target = block.target;
+      if (target.to === "extension") return [`${why} · ${block.ring_secs} s`];
+      const trunk = directory.trunks.find((candidate) => candidate.id === target.trunks[0]);
+      return [`${why} · ${block.ring_secs} s`, trunk ? trunk.name : "no trunk"];
+    }
     case "voicemail": {
       // The title already says whose mailbox it is; a greeting is the mailbox's own, and which
       // mailbox that is is only known while the call runs.

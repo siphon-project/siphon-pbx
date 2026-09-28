@@ -7,6 +7,7 @@ import type {
   TrunkAuthentication,
   TrunkCarrierIdentification,
   TrunkDirection,
+  TrunkDiversionHeaders,
   TrunkSettings,
   TrunkTransport,
 } from "./api/types";
@@ -47,6 +48,32 @@ export const CARRIER_IDENTIFICATIONS: { value: TrunkCarrierIdentification; label
   },
 ];
 
+/** Which diversion headers a carrier takes. Both covers every carrier that reads either of them, and
+ *  the others are there because a carrier that chokes on one is a real failure mode: an operator has to
+ *  be able to work round it without waiting for a release. */
+export const DIVERSION_HEADER_SETS: { value: TrunkDiversionHeaders; label: string; hint: string }[] = [
+  {
+    value: "both",
+    label: "History-Info and Diversion",
+    hint: "Both, which is what the widest set of carriers reads. History-Info is the standards-track one; Diversion is the one most carriers actually parse.",
+  },
+  {
+    value: "history_info",
+    label: "History-Info only",
+    hint: "For a carrier that refuses or mis-parses Diversion.",
+  },
+  {
+    value: "diversion",
+    label: "Diversion only",
+    hint: "For a carrier that refuses or mis-parses History-Info.",
+  },
+  {
+    value: "none",
+    label: "Neither",
+    hint: "For a carrier that will not take a forwarded call. It still goes out; it simply arrives looking like an ordinary one.",
+  },
+];
+
 /** A trunk's form as typed. Numbers stay text, so a half-typed port stays on screen as it is. */
 export interface TrunkForm {
   name: string;
@@ -56,6 +83,7 @@ export interface TrunkForm {
   transport: TrunkTransport;
   authentication: TrunkAuthentication;
   carrierIdentifiesUsBy: TrunkCarrierIdentification;
+  diversionHeaders: TrunkDiversionHeaders;
   username: string;
   password: string;
   realm: string;
@@ -84,6 +112,7 @@ export function blankTrunkForm(): TrunkForm {
     transport: "udp",
     authentication: "ip",
     carrierIdentifiesUsBy: "number",
+    diversionHeaders: "both",
     username: "",
     password: "",
     realm: "",
@@ -104,6 +133,7 @@ export function trunkForm(trunk: Trunk): TrunkForm {
     transport: trunk.transport,
     authentication: trunk.authentication,
     carrierIdentifiesUsBy: trunk.carrier_identifies_us_by,
+    diversionHeaders: trunk.diversion_headers,
     username: trunk.username ?? "",
     password: "",
     realm: trunk.realm ?? "",
@@ -164,6 +194,7 @@ export function trunkSettings(form: TrunkForm): TrunkSettings {
     // A trunk known by its addresses has no account for a carrier to recognise it by, so it presents
     // the number whatever was chosen before switching to it. The server refuses the other pairing.
     carrier_identifies_us_by: digest ? form.carrierIdentifiesUsBy : "number",
+    diversion_headers: form.diversionHeaders,
     username: digest ? filled(form.username) : null,
     // As typed, spaces and all. Empty is none, which keeps the stored password on a change.
     password: digest && form.password !== "" ? form.password : null,

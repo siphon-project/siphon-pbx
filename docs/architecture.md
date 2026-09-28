@@ -292,9 +292,19 @@ which has no I/O, no clock and no dependency on the SIP stack or the control pla
   transition budget so a flow with no wait between steps cannot spin.
 - **Blocks.** Entry points (inbound number, internal extension, feature code); routing (time
   schedule with holiday calendar and a feature-code override, override toggle, variable set and
-  switch, extension status, language); media and people (announcement, IVR menu, ring extension,
-  ring group, queue, voicemail, park, conference, record with consent, dial external); integration
-  (webhook, sub-flow); AI (agent, intent classification); and hang up.
+  switch, extension status, divert, language); media and people (announcement, IVR menu, ring
+  extension, ring group, queue, voicemail, park, conference, record with consent, dial external);
+  integration (webhook, sub-flow); AI (agent, intent classification); and hang up.
+- **A divert carries its own signalling.** Forwarding a call to an extension or to a number outside
+  puts `History-Info` (RFC 7044) and `Diversion` (RFC 5806) on the leg it places, naming which of the
+  organisation's parties forwarded the call and why, as an RFC 4458 cause code and an RFC 5806 reason
+  token. A call that arrives already forwarded keeps every hop and gains one; which of the two headers
+  a carrier is sent is that trunk's own setting. The headers are built in the live adapter, not in the
+  flow engine: what the flow decides is who forwarded the call, to where and why.
+- **Forwarding needs a caller that is still waiting.** A divert places a leg for an unanswered caller,
+  so the far end's own ringback reaches them and nothing is billed before anybody picks up. A block
+  that answers the call (announcement, IVR menu, queue, voicemail) therefore cannot precede one, and
+  the validator refuses such a flow rather than letting every call that reaches it fail.
 - **Variables and data sources.** A flow can set variables from static values, an HTTP lookup or
   built-in lookups (extension state, contact directory). Flows never run raw SQL; an administrator
   defines named data sources instead.

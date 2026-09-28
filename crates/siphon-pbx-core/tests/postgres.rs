@@ -46,7 +46,8 @@ use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::toggles::{self, ToggleSettings};
 use siphon_pbx_core::trunk_hosts;
 use siphon_pbx_core::trunks::{
-    self, Authentication, Direction, Identification, Password, Transport, Trunk, TrunkSettings,
+    self, Authentication, Direction, DiversionHeaders, Identification, Password, Transport, Trunk,
+    TrunkSettings,
 };
 use siphon_pbx_core::webauthn::Refusal;
 use siphon_pbx_core::{
@@ -1214,10 +1215,10 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 28 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
-    // the day a captured packet is partitioned into, and an organisation's AI providers. No mailbox
-    // reads any of them.
-    assert_eq!(report.applied, vec![23, 24, 25, 26, 27, 28]);
+    // to 29 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // the day a captured packet is partitioned into, an organisation's AI providers, and which diversion
+    // headers a trunk sends. No mailbox reads any of them.
+    assert_eq!(report.applied, vec![23, 24, 25, 26, 27, 28, 29]);
     drop(connection);
 
     let listed = extensions::list(&test.database, &tenant)
@@ -3209,9 +3210,9 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 rides along and adds an organisation's AI providers,
-        // which nothing about a capture reads.
-        assert_eq!(report.applied, vec![27, 28]);
+        // 27 repartitions the captured traffic; 28 and 29 ride along and add an organisation's AI
+        // providers and the diversion headers a trunk sends, neither of which a capture reads.
+        assert_eq!(report.applied, vec![27, 28, 29]);
     }
 
     // Every partition is a day now, and no month is left for the sweep to wait a month on.
@@ -9820,6 +9821,7 @@ fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
         transport: Transport::Udp,
         authentication: Authentication::Ip,
         carrier_identifies_us_by: Identification::PresentedNumber,
+        diversion_headers: DiversionHeaders::Both,
         username: None,
         password: None,
         realm: None,
@@ -10497,7 +10499,93 @@ async fn a_trunk_stored_before_the_setting_keeps_presenting_the_number() {
         Identification::PresentedNumber,
         "a trunk that existed before the setting keeps presenting the number"
     );
+    // The same trunk, through the later migration that added the diversion headers: it gets the set
+    // that works for the most carriers, which is also what it would have been given had it been asked.
+    assert_eq!(
+        listed[0].diversion_headers,
+        DiversionHeaders::Both,
+        "a trunk that existed before the setting forwards with both headers"
+    );
     drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn which_diversion_headers_a_carrier_takes_is_stored_and_read_back_for_any_kind_of_trunk() {
+    // Which of the two a carrier reads has nothing to do with how it authenticates, so both kinds of
+    // trunk are checked: a trunk authenticated by address forwards calls too, and refusing it the
+    // setting would leave an operator with no way round a carrier that chokes on one of the headers.
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([9; 32]);
+
+    let by_address = trunks::create(database, by, &tenant, Some(&key), &ip_trunk("Carrier", &[]))
+        .await
+        .expect("create");
+    assert_eq!(
+        by_address.diversion_headers,
+        DiversionHeaders::Both,
+        "both by default, as every trunk did before the setting existed"
+    );
+    let digest = trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &digest_trunk("Registrar", Some("carrier secret")),
+    )
+    .await
+    .expect("create");
+
+    for (id, settings) in [
+        (&by_address.id, ip_trunk("Carrier", &[])),
+        (&digest.id, digest_trunk("Registrar", None)),
+    ] {
+        for expected in [
+            DiversionHeaders::HistoryInfo,
+            DiversionHeaders::Diversion,
+            DiversionHeaders::None,
+            DiversionHeaders::Both,
+        ] {
+            let updated = trunks::update(
+                database,
+                by,
+                &tenant,
+                Some(&key),
+                id,
+                &TrunkSettings {
+                    diversion_headers: expected,
+                    ..settings.clone()
+                },
+            )
+            .await
+            .expect("update");
+            assert_eq!(updated.diversion_headers, expected);
+            assert_eq!(
+                trunks::get(database, &tenant, id)
+                    .await
+                    .expect("get")
+                    .diversion_headers,
+                expected,
+                "read back from storage"
+            );
+        }
+    }
+
+    // The database holds the set of values too, so no path around the type can store another.
+    let refused = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE trunks SET diversion_headers = 'histinfo' WHERE id = $1::text::uuid",
+            &[&digest.id.as_str()],
+        )
+        .await;
+    assert!(refused.is_err(), "a spelling nothing reads was stored");
     test.finish().await.expect("cleanup");
 }
 

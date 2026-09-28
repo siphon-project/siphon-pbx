@@ -108,6 +108,20 @@
       "type": "extension_status"
     },
     {
+      "description": "Forward the call to an extension or a number outside.",
+      "family": "route",
+      "name": "Divert",
+      "ports": {
+        "ports": [
+          "no_answer",
+          "busy",
+          "unavailable"
+        ],
+        "rule": "fixed"
+      },
+      "type": "divert"
+    },
+    {
       "description": "Play a prompt, then carry on.",
       "family": "prompt",
       "name": "Announcement",

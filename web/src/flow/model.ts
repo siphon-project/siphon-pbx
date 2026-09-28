@@ -54,6 +54,25 @@ export const CALLER_ID_LABELS: Record<CallerId["from"], string> = {
   withheld: "Withheld",
 };
 
+/** Where a divert sends the call. */
+export type DivertTarget =
+  | { to: "extension"; extension: string }
+  | { to: "number"; number: string; trunks: string[]; send_as: NumberForm; caller_id: CallerId };
+
+/** Why a call is being diverted, which the far end reads to decide what to do with it. */
+export type DivertReason = "unconditional" | "user_busy" | "no_answer" | "unavailable";
+
+/** Every reason, in the order the editor lists them. */
+export const DIVERT_REASONS: DivertReason[] = ["unconditional", "user_busy", "no_answer", "unavailable"];
+
+/** What the editor calls a reason, and what the far end is told it means. */
+export const DIVERT_REASON_LABELS: Record<DivertReason, string> = {
+  unconditional: "Always",
+  user_busy: "They are on another call",
+  no_answer: "Nobody answered",
+  unavailable: "They cannot be reached",
+};
+
 /**
  * Which mailbox a voicemail block records into: a mailbox chosen here by its id, or the mailbox of
  * whoever the call was ringing, resolved while the call runs.
@@ -98,6 +117,7 @@ export type Block =
   | { type: "set_variable"; name: string; value: ValueSource }
   | { type: "match_variable"; name: string; cases: MatchCase[] }
   | { type: "extension_status"; extensions: string[]; threshold_percent: number }
+  | { type: "divert"; target: DivertTarget; reason: DivertReason; ring_secs: number }
   | { type: "announcement"; prompt: string }
   | {
       type: "ivr_menu";
@@ -159,6 +179,7 @@ export function ports(block: Block): string[] {
       return [...block.options.map((option) => option.port), "no_input", "invalid"];
     case "ring_extension":
     case "ring_group":
+    case "divert":
       return ["no_answer", "busy", "unavailable"];
     case "dial_out":
       return ["no_answer", "busy", "rejected", "no_route"];

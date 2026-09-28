@@ -268,6 +268,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 27,
         sql: include_str!("../migrations/0028_ai_providers.sql"),
     },
+    // Expanding: it only adds one column to a trunk, saying which diversion headers a call diverted out
+    // through it carries, defaulting to both. A release that knows nothing of it never reads it and its
+    // inserts take the default, which is the behaviour every trunk had before the setting existed.
+    Migration {
+        version: 29,
+        name: "diversion headers",
+        compatible_from: 27,
+        sql: include_str!("../migrations/0029_diversion_headers.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

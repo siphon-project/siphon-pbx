@@ -1,0 +1,24 @@
+-- Which diversion headers a call diverted out through this trunk carries.
+--
+-- A forwarded call has to tell the far end that it was forwarded, whose call it was and why, or the far
+-- end's own voicemail greets the caller as the wrong person and nothing stops a forwarding loop. Two
+-- headers say it, and no carrier takes both equally:
+--
+-- 'both': History-Info (RFC 7044, standards track) and Diversion (RFC 5806, informational and
+-- deprecated on paper but what most carriers actually parse). The default, because between them they
+-- cover every carrier that reads either.
+-- 'history_info' / 'diversion': one of them, for a carrier that refuses or mis-parses the other. That
+-- is a real failure mode and it must not need a new release to work around.
+-- 'none': neither, for a carrier that will not take a forwarded call at all. The call still goes out;
+-- it simply arrives looking like an ordinary one.
+--
+-- A divert to one of the organisation's own extensions is not affected: it goes through no trunk, and
+-- both headers are sent so a desk phone can show who forwarded the call.
+--
+-- NOT NULL DEFAULT 'both': every trunk stored before this gets the shape that works for the most
+-- carriers, which is also what it would have been given had the setting existed.
+--
+-- Expanding: a release that knows nothing of the column never reads or writes it, and its inserts take
+-- the default.
+ALTER TABLE trunks ADD COLUMN diversion_headers text NOT NULL DEFAULT 'both'
+    CHECK (diversion_headers IN ('both', 'history_info', 'diversion', 'none'));

@@ -28,7 +28,8 @@ use siphon_pbx_core::seal::MasterKey;
 use siphon_pbx_core::testing::TestDatabase;
 use siphon_pbx_core::trunk_hosts::{self, TrunkHosts};
 use siphon_pbx_core::trunks::{
-    self, Authentication, Direction, Identification, Password, Transport, TrunkSettings,
+    self, Authentication, Direction, DiversionHeaders, Identification, Password, Transport,
+    TrunkSettings,
 };
 use siphon_pbx_core::{TenantId, flows, tenants};
 use siphon_pbx_flow::ids::ExtensionId;
@@ -466,6 +467,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
             transport: Transport::Udp,
             authentication: Authentication::Ip,
             carrier_identifies_us_by: Identification::PresentedNumber,
+            diversion_headers: DiversionHeaders::Both,
             username: None,
             password: None,
             realm: None,
@@ -498,6 +500,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
             transport: Transport::Udp,
             authentication: Authentication::Ip,
             carrier_identifies_us_by: Identification::PresentedNumber,
+            diversion_headers: DiversionHeaders::Both,
             username: None,
             password: None,
             realm: None,
@@ -653,6 +656,7 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
             transport: Transport::Udp,
             authentication: Authentication::Digest,
             carrier_identifies_us_by: Identification::PresentedNumber,
+            diversion_headers: DiversionHeaders::Both,
             username: Some("office-pbx".to_owned()),
             password: Some(Password::new("carrier secret for the office")),
             realm: None,
@@ -804,6 +808,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
         transport: Transport::Udp,
         authentication: Authentication::Digest,
         carrier_identifies_us_by,
+        diversion_headers: DiversionHeaders::Both,
         username: Some("office-pbx".to_owned()),
         password: Some(Password::new("carrier secret for the office")),
         realm: None,

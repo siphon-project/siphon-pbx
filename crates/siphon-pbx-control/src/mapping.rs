@@ -6,9 +6,9 @@
 //! extension numbers into those, since it knows the organisation). Voicemail plays a beep and records
 //! the caller through the media engine. The queue engine still needs a live adapter.
 
-use siphon_pbx_flow::executor::{Command, HangupCause, TimerId};
+use siphon_pbx_flow::executor::{Command, DivertTo, HangupCause, TimerId};
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, TrunkId};
-use siphon_pbx_flow::model::CallerId;
+use siphon_pbx_flow::model::{CallerId, DivertReason};
 
 /// What the adapter does for one command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +38,16 @@ pub enum Action {
         trunks: Vec<TrunkId>,
         number: String,
         caller_id: CallerId,
+        timeout_ms: u64,
+    },
+    /// Forward the still-unanswered caller to `target`, carrying the headers that say the call was
+    /// diverted, by whom and why. The actor builds those headers: they name the parties as URIs in the
+    /// organisation's own SIP domain, and a leg through a trunk names its target at that carrier.
+    Divert {
+        original_number: String,
+        diverting_number: String,
+        reason: DivertReason,
+        target: DivertTo,
         timeout_ms: u64,
     },
     /// End the call: hang up if it was answered, else reject with this final response.
@@ -150,6 +160,19 @@ pub fn translate(command: &Command) -> Action {
             trunks: trunks.clone(),
             number: number.clone(),
             caller_id: caller_id.clone(),
+            timeout_ms: *timeout_ms,
+        },
+        Command::Divert {
+            original_number,
+            diverting_number,
+            reason,
+            target,
+            timeout_ms,
+        } => Action::Divert {
+            original_number: original_number.clone(),
+            diverting_number: diverting_number.clone(),
+            reason: *reason,
+            target: target.clone(),
             timeout_ms: *timeout_ms,
         },
         Command::CancelRing | Command::LeaveQueue => Action::Nothing,
@@ -290,6 +313,38 @@ mod tests {
                 other => panic!("{command:?} should be refused, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_divert_is_carried_out_and_never_refused() {
+        // Every part of it reaches the adapter: whose call it is decides the headers, and the reason
+        // decides what they say. Dropping any one of them would send a divert the far end reads as an
+        // ordinary call.
+        let command = Command::Divert {
+            original_number: "+15550100".to_owned(),
+            diverting_number: "201".to_owned(),
+            reason: DivertReason::NoAnswer,
+            target: DivertTo::Number {
+                number: "+15550188".to_owned(),
+                trunks: vec![TrunkId::from("carrier")],
+                caller_id: CallerId::Caller,
+            },
+            timeout_ms: 25_000,
+        };
+        assert_eq!(
+            translate(&command),
+            Action::Divert {
+                original_number: "+15550100".to_owned(),
+                diverting_number: "201".to_owned(),
+                reason: DivertReason::NoAnswer,
+                target: DivertTo::Number {
+                    number: "+15550188".to_owned(),
+                    trunks: vec![TrunkId::from("carrier")],
+                    caller_id: CallerId::Caller,
+                },
+                timeout_ms: 25_000,
+            }
+        );
     }
 
     #[test]

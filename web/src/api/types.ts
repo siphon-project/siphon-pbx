@@ -271,6 +271,9 @@ export type TrunkAuthentication = "ip" | "digest";
 /** What the carrier recognises a call out by, and so what the `From` user part carries: the number the
  *  flow presents, or the account the trunk authenticates as. */
 export type TrunkCarrierIdentification = "number" | "account";
+/** Which headers a call diverted out through this trunk carries to say that it was diverted:
+ *  History-Info (RFC 7044), Diversion (RFC 5806), both, or neither. */
+export type TrunkDiversionHeaders = "both" | "history_info" | "diversion" | "none";
 
 /** A trunk as created or changed. */
 export interface TrunkSettings {
@@ -285,6 +288,8 @@ export interface TrunkSettings {
   /** "number" (today's behaviour) unless the carrier recognises us by the trunk's account instead.
    *  Only a trunk with digest authentication has an account, so "account" needs one. */
   carrier_identifies_us_by: TrunkCarrierIdentification;
+  /** "both" unless the carrier refuses one of the two, or a forwarded call altogether. */
+  diversion_headers: TrunkDiversionHeaders;
   username: string | null;
   /** Write-only. On a change, null keeps the stored password; authentication by address clears it. */
   password: string | null;
@@ -306,6 +311,7 @@ export interface Trunk {
   transport: TrunkTransport;
   authentication: TrunkAuthentication;
   carrier_identifies_us_by: TrunkCarrierIdentification;
+  diversion_headers: TrunkDiversionHeaders;
   username: string | null;
   has_password: boolean;
   realm: string | null;

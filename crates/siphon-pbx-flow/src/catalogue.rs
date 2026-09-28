@@ -138,6 +138,12 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 ],
             },
         ),
+        BlockKind::Divert => (
+            "Divert",
+            Family::Route,
+            "Forward the call to an extension or a number outside.",
+            RINGING,
+        ),
         BlockKind::Announcement => (
             "Announcement",
             Family::Prompt,
