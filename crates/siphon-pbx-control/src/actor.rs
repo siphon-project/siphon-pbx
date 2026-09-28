@@ -456,6 +456,12 @@ pub async fn run(
             .await;
     }
 
+    // Belt and braces on the way out. Every path that leaves a voice block already closes its session —
+    // the executor emits `StopVoiceBot` on each of them — but a session is named by a token a bot can
+    // still present, so "every path" is not a thing to take on trust. Idempotent, and the adapter's tests
+    // assert the store is empty by the time a call is over.
+    calling.release_voice(services);
+
     let ended_at = services.clock.now();
     let Some(outcome) = executor.outcome().cloned() else {
         tracing::error!(sip_call_id, %number, "the flow finished without an outcome; the call is not recorded");

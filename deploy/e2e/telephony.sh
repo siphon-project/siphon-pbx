@@ -1098,8 +1098,15 @@ record="$(call_record "$call_id")"
 jq -e --arg flow "$voice_flow" '.final_code == 480 and .flow_id == $flow
   and .outcome.outcome == "hung_up" and .outcome.node == "no-bot"' \
   <<<"$record" >/dev/null || fail "a menu with no bot configured was kept as $record"
-# It took the port at once rather than waiting out the block's 30 seconds.
-jq -e '((.ended_at | fromdateiso8601) - (.started_at | fromdateiso8601)) < 20' <<<"$record" >/dev/null ||
+# It took the port because there is no endpoint, and said so, rather than sitting out the block's
+# 30 seconds and reporting a bot that did not answer. Both halves are asserted: the reason, and that the
+# call really was over at once. `fromdateiso8601` cannot read the fractional seconds these timestamps
+# carry, so they are truncated to the second first.
+jq -e '.trace | any(.step == "left" and .port == "unavailable"
+  and (.reason | contains("no voice bot is configured")))' <<<"$record" >/dev/null ||
+  fail "a menu with no bot configured did not say so: $record"
+seconds() { jq -r "$1 | sub(\"[.][0-9]+\"; \"\") | fromdateiso8601" <<<"$record"; }
+[ "$(( $(seconds .ended_at) - $(seconds .started_at) ))" -lt 20 ] ||
   fail "a menu with no bot configured waited for one: $record"
 
 step "a bot cannot read or report on a call without the organisation's secret"
