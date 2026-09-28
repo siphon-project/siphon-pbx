@@ -1032,11 +1032,11 @@ jq -e '.brief_status == 200 and .report_status == 204
   and (.brief.instructions | contains("Ask what the caller is calling about"))
   and (.brief | has("caller_number") | not)' <<<"$seen" >/dev/null ||
   fail "the stub bot's view of its session was $seen"
-# The description of an option reaches the bot too, and an empty one is left out rather than sent blank.
-# It is what lets a model tell two options apart, so a description that is stored and never sent would be
-# a setting connected to nothing.
+# The description of each option reaches the bot as well as its name. It is what lets a model tell two
+# options apart, so a description that was stored, validated and then dropped on the way out would be a
+# setting connected to nothing — which is what it was until this asserted it.
 jq -e '(.brief.options[0].means == "buying something new")
-  and (.brief.options[1] | has("means") | not)' <<<"$seen" >/dev/null ||
+  and (.brief.options[1].means == "a problem with something they already have")' <<<"$seen" >/dev/null ||
   fail "the options' descriptions did not reach the bot: $seen"
 # The engine really carried audio both ways: the caller's frames reached the bot, and the bot's reached
 # the engine. A socket that opens and carries nothing is the failure this asserts against.

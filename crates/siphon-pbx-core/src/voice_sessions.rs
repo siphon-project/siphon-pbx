@@ -383,6 +383,37 @@ mod tests {
     }
 
     #[test]
+    fn an_option_with_no_description_is_left_out_of_the_brief_rather_than_sent_blank() {
+        // An empty string would be a description that says nothing, and a model reading the brief would
+        // weigh it as if it meant something. Leaving the field out says "this option's name is all there
+        // is", which is what an author who typed no description meant.
+        let brief = SessionBrief {
+            call_id: "b2b-1@example.invalid".to_owned(),
+            instructions: "Ask.".to_owned(),
+            options: vec![
+                BriefOption {
+                    option: "sales".to_owned(),
+                    means: String::new(),
+                },
+                BriefOption {
+                    option: "support".to_owned(),
+                    means: "something they already have".to_owned(),
+                },
+            ],
+            deadline_secs: 30,
+        };
+        let json = serde_json::to_value(&brief).expect("serialize");
+        assert!(
+            json["options"][0].get("means").is_none(),
+            "an empty description is left out: {}",
+            json["options"][0]
+        );
+        assert_eq!(json["options"][0]["option"], "sales");
+        // The control: one that was written is carried.
+        assert_eq!(json["options"][1]["means"], "something they already have");
+    }
+
+    #[test]
     fn a_brief_carries_the_block_and_nothing_about_the_caller() {
         // What leaves the machine is worth a test of its own: adding a field here is a disclosure
         // change, and it should not be possible to make one without this failing.
