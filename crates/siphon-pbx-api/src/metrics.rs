@@ -530,17 +530,24 @@ mod tests {
         live.set_connected(true);
         live.call_started();
         live.call_ended(CallOutcome::FlowError, Some(500), &["answer"]);
+        // A dropped call, which answered nothing: the series an operator reads to see whether the SIP
+        // port is being swept, and the one that must not also show up among the responses.
+        live.call_started();
+        live.call_ended(CallOutcome::Dropped, None, &[]);
         let mut out = String::new();
         live_call_metrics(&mut out, &live.snapshot());
         for line in [
             "siphon_pbx_live_calls_configured 1",
             "siphon_pbx_control_connected 1",
-            "siphon_pbx_calls_started_total 1",
+            "siphon_pbx_calls_started_total 2",
             "siphon_pbx_calls_in_progress 0",
             "# TYPE siphon_pbx_calls_ended_total counter",
             "siphon_pbx_calls_ended_total{outcome=\"flow_error\"} 1",
+            "siphon_pbx_calls_ended_total{outcome=\"dropped\"} 1",
             "siphon_pbx_calls_ended_total{outcome=\"hung_up\"} 0",
             "siphon_pbx_call_final_responses_total{code=\"500\"} 1",
+            "siphon_pbx_call_final_responses_total{code=\"404\"} 0",
+            "siphon_pbx_call_final_responses_total{code=\"other\"} 0",
             "siphon_pbx_flow_steps_unsupported_total{command=\"answer\"} 1",
         ] {
             assert!(

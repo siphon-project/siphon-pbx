@@ -55,6 +55,34 @@ pub trait CallControl: Send + Sync + 'static {
     fn hangup(&self) -> VerbFuture<'_>;
     /// End the unanswered call with this final response.
     fn reject(&self, code: u16, phrase: &'static str) -> VerbFuture<'_>;
+    /// Abandon the unanswered call without answering it: no final response, no CANCEL. The state
+    /// siphon-sip holds for it is released all the same, so its INVITE stops being absorbed and its
+    /// reliable provisionals stop being retransmitted — answering nothing is not the same as never
+    /// replying, which would leave the caller retransmitting against state siphon-sip still held
+    /// (RFC 3261 §17.2.1).
+    ///
+    /// **One packet precedes it and is not ours to stop.** siphon-sip answers every INVITE with an
+    /// automatic `100 Trying` on its way to creating the call (RFC 3261 §8.2.6.1), before any of this
+    /// reaches a controller, so a dropped call is silent from this decision onward rather than from the
+    /// first packet. What this withholds is the **final** response, and that is the whole of the point:
+    /// a `404` is what confirms a number is not hosted here, so withholding it is what breaks
+    /// per-number enumeration in a prefix sweep. It does not hide that a SIP stack is listening — the
+    /// automatic `100` says so, and an open port says so anyway. Suppressing that provisional needs an
+    /// upstream change; see `docs/upstream/siphon-sip-change-requests.md`.
+    ///
+    /// **Nothing is pinned per dropped call.** The B2BUA takes the A-leg INVITE before a server
+    /// transaction exists (`dispatcher/state.rs`: "intercepts the A-leg INVITE before an IST exists"),
+    /// so there is no server transaction to leave timing out; the verb removes the call actor
+    /// synchronously. What remains is one entry in siphon-sip's recently-terminated Call-ID map, so a
+    /// late in-dialog request gets a `481`, and that map is bounded by both a 32-second age and a
+    /// 65,536-entry cap. The caller's own client transaction sits in Proceeding until its Timer B, but
+    /// that is its state, not ours, and the `100` it already has stops it retransmitting the INVITE
+    /// (RFC 3261 §17.1.1.2), so one probe costs us exactly one inbound packet.
+    ///
+    /// Only for a call that is owed nothing: siphon-sip refuses it on an answered call, whose dialog
+    /// is owed a BYE (RFC 3261 §15). `reason` reaches siphon-sip's log and its CDR, which records the
+    /// call as ended by the control plane with no response code.
+    fn drop_call(&self, reason: &'static str) -> VerbFuture<'_>;
     /// Ring these address-of-record targets as B-legs of the still-unanswered caller for at most
     /// `timeout_ms`; siphon-sip forks to each registered contact and, on the first answer, answers the
     /// caller and bridges the pair itself. The outcome arrives as events, not this reply: a ring event

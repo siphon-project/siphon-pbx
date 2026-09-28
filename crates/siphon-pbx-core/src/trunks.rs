@@ -883,6 +883,53 @@ pub async fn peer_networks(database: &Database) -> Result<Vec<String>> {
     Ok(networks)
 }
 
+/// The trunk whose calls come from `address`, when some organisation configured one there.
+///
+/// **The same two sources [`peer_networks`] is built from, asked the other way round**: a source
+/// network an operator declared for the trunk, or the trunk's `host` where that host is an address
+/// rather than a name — the address siphon-pbx already sends this trunk's SIP to. Networks cannot
+/// overlap system-wide (`trunk_source_networks_exclusive`), so at most one trunk claims an address by
+/// network; the first row is taken in the order trunks are listed either way, since the answer is
+/// needed to tell a configured peer from a stranger rather than to route anything.
+///
+/// **A host that is a DNS name contributes nothing, deliberately**, exactly as in [`peer_networks`]:
+/// there is no resolver here, and a call from such a carrier is therefore not recognised until its
+/// source networks are declared, which the trunk page already takes. The same gap already decides
+/// which peers siphon-sip is told to exempt from its auth-failure ban, so declaring them is an
+/// operator's existing job rather than a new one.
+///
+/// A name in the `From` is deliberately not consulted. A carrier's inbound INVITE carries the
+/// *caller's* number there, not its own account, so [`crate::capture::attribution`]'s host-naming
+/// rule does not match one anyway — and a header the sender writes is not a relationship.
+pub async fn peer_at(database: &Database, address: IpAddr) -> Result<Option<(TenantId, TrunkId)>> {
+    let host = match address {
+        IpAddr::V4(address) => address.to_string(),
+        // Stored in brackets, the one form `Hostname` keeps an IPv6 address in.
+        IpAddr::V6(address) => format!("[{address}]"),
+    };
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT trunks.tenant_id::text, trunks.id::text
+             FROM trunks
+             WHERE trunks.host = $1
+                OR EXISTS (SELECT 1 FROM trunk_source_networks
+                           WHERE trunk_source_networks.tenant_id = trunks.tenant_id
+                             AND trunk_source_networks.trunk_id = trunks.id
+                             AND trunk_source_networks.network >>= $2)
+             ORDER BY trunks.tenant_id, trunks.name
+             LIMIT 1",
+            &[&host, &address],
+        )
+        .await?;
+    Ok(row.map(|row| {
+        (
+            TenantId::new(row.get::<_, &str>(0)),
+            TrunkId::new(row.get::<_, &str>(1)),
+        )
+    }))
+}
+
 /// A trunk's host as an address, or `None` when it is a DNS name and so names no address here. IPv6 is
 /// stored in brackets, which a parser does not take.
 pub fn host_address(host: &str) -> Option<IpAddr> {

@@ -6,6 +6,39 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **An INVITE from a source nothing here knows is dropped, not refused.** A SIP port reachable from the
+  internet is swept for numbers to defraud, and every probe used to get a `404` — which is the one bit
+  the sweep is after, since it separates a number that does not exist from one that is filtered, and it
+  costs us a response for every one of theirs. Such a call is now ended without being answered at all
+  (siphon-sip 1.11.0's `drop`): no final response, no CANCEL, while the state siphon-sip held for it is
+  released all the same, so nothing is left retransmitting. **One packet still precedes it and cannot be
+  stopped from this side:** siphon-sip answers every INVITE with an automatic `100 Trying` on its way to
+  creating the call (RFC 3261 section 8.2.6.1), before a controller sees it. It says only that something
+  is listening, which the sender knew by sending, and nothing about the number dialled — which is the
+  bit a sweep is placing the call for. Suppressing it needs an upstream change and is written up as one.
+
+  **Only strangers get silence.** A trunk an organisation configured still gets its `404` when it offers
+  a number we do not host, because a carrier that gets silence retries and eventually marks us down, and
+  one of our own registered phones dialling a wrong number still gets a final response, because its user
+  otherwise hears nothing and is told nothing. The decision is made from the address the call came from
+  and nothing else: a domain in the Request-URI is the sender's to write, and a real carrier sends the
+  same bare-address Request-URI a scanner does. A trunk is recognised by the address its SIP is already
+  sent to or by a source network an operator declared for it — the same two facts the peer exemption
+  siphon-sip is given is built from. **A carrier known only by a DNS name is therefore recognised only
+  once its source networks are declared**, as it already had to be to be exempt from the auth-failure
+  ban; until then a number it offers that we do not host gets silence rather than a `404`.
+
+  **A dropped call is still visible.** It is counted on
+  `siphon_pbx_calls_ended_total{outcome="dropped"}`, its INVITE stays in the operator's capture the way
+  any call no flow took does, and siphon-sip logs and CDRs the drop with its reason. It writes no call
+  record: at the tens of thousands of probes a day a swept port takes, a row per probe would be the
+  denial of service the drop avoids.
+  The warning about a call nothing can route is now rate-limited per source — the first logs at once, and
+  the next one past a minute carries the count that went unlogged — so we no longer shout about traffic
+  we have decided to ignore.
+
 ### Changed
 
 - The telephony stack runs siphon-sip 1.11.0, and **an inbound call the caller abandons stops ringing**.

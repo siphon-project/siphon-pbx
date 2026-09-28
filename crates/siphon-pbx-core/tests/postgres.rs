@@ -9944,6 +9944,106 @@ async fn every_network_a_carrier_is_configured_at_is_collected_for_the_abuse_con
 }
 
 #[tokio::test]
+async fn a_call_is_matched_to_the_trunk_configured_at_its_address() {
+    // The other side of the exemption above, and what decides whether a call nothing can route is owed
+    // a final response: the same two sources, asked about one address. A carrier known only by name is
+    // deliberately not matched — there is no resolver here — which is the documented gap an operator
+    // closes by declaring its source networks.
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([9; 32]);
+
+    let by_network = trunks::create(
+        database,
+        by,
+        &tenant,
+        None,
+        &TrunkSettings {
+            host: "carrier.example.com".to_owned(),
+            // Narrower than the documentation ranges, so an address just outside each network is still
+            // inside one: RFC 5737 and RFC 3849 are all a test may name.
+            ..ip_trunk("By network", &["198.51.100.0/28", "2001:db8:aaaa::/48"])
+        },
+    )
+    .await
+    .expect("the address-authenticated trunk");
+    let by_address = trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            host: "203.0.113.9".to_owned(),
+            source_networks: Vec::new(),
+            ..digest_trunk("By address and digest", Some("carrier secret"))
+        },
+    )
+    .await
+    .expect("the digest trunk at an address");
+    let by_ipv6_address = trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            host: "[2001:db8:bbbb::9]".to_owned(),
+            source_networks: Vec::new(),
+            ..digest_trunk("By IPv6 address", Some("a third carrier secret"))
+        },
+    )
+    .await
+    .expect("the digest trunk at an IPv6 address");
+    trunks::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            host: "registrar.example.com".to_owned(),
+            source_networks: Vec::new(),
+            ..digest_trunk("By name", Some("another carrier secret"))
+        },
+    )
+    .await
+    .expect("the digest trunk at a name");
+
+    for (address, expected) in [
+        // Inside a declared network, at both its edges, and the whole point of storing a network.
+        ("198.51.100.7", Some(&by_network)),
+        ("198.51.100.0", Some(&by_network)),
+        ("198.51.100.15", Some(&by_network)),
+        ("2001:db8:aaaa::1", Some(&by_network)),
+        // The trunk's host as an address, with no network declared at all.
+        ("203.0.113.9", Some(&by_address)),
+        // IPv6 is stored in brackets, so a bare address has to be matched to the bracketed form.
+        ("2001:db8:bbbb::9", Some(&by_ipv6_address)),
+        // One step outside the network, which is what proves it is read as a network and not as the
+        // prefix of a string.
+        ("198.51.100.16", None),
+        ("198.51.100.200", None),
+        ("2001:db8:aaab::1", None),
+        // A carrier known only by a DNS name names no address here, deliberately.
+        ("192.0.2.77", None),
+    ] {
+        let address: std::net::IpAddr = address.parse().expect("a test address");
+        let found = trunks::peer_at(database, address).await.expect("peer");
+        match expected {
+            Some(trunk) => assert_eq!(
+                found.as_ref().map(|(tenant, id)| (tenant, id)),
+                Some((&tenant, &trunk.id)),
+                "{address} did not match the trunk configured for it"
+            ),
+            None => assert_eq!(
+                found, None,
+                "{address} matched a trunk configured for nothing"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_ip_trunk_keeps_its_settings_and_its_source_networks() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;

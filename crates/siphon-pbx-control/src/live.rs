@@ -94,6 +94,16 @@ impl CallControl for LiveCall {
         })
     }
 
+    fn drop_call(&self, reason: &'static str) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .command("drop", serde_json::json!({"reason": reason}))
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
     fn dial(&self, aors: Vec<String>, timeout_ms: u64) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call

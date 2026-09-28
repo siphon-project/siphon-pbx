@@ -4,6 +4,21 @@
 //! header, in order), so the dialled number is the user part of the Request-URI and the caller is the
 //! From header. Nothing is normalised here: a number is matched exactly as it arrived.
 
+use std::net::IpAddr;
+
+/// Where a call came from, in the two shapes the lookups it feeds need.
+///
+/// One fact in two forms, because neither serves for both questions. The binding is the string the
+/// registrar records a contact's source as, which is how a call is matched to the connection a phone
+/// registered on. The address alone is what a trunk is recognised by — the address its SIP is already
+/// sent to, or a source network an operator declared for it — and it cannot be read back out of the
+/// binding, whose `ip:port` shape an IPv6 address does not survive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallSource<'a> {
+    pub binding: Option<&'a str>,
+    pub address: Option<IpAddr>,
+}
+
 /// The parts of a handed-over call a flow needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingCall {
@@ -20,6 +35,20 @@ pub struct IncomingCall {
     /// (`sip:<ip>:<port>;transport=<proto>`), so a call can be matched to the connection a phone
     /// registered on. `None` when the handover did not say.
     pub source: Option<String>,
+    /// The address the INVITE came from, as the handover gave it, kept beside [`Self::source`]
+    /// because that string's shape cannot be parsed back into one. `None` when the handover did not
+    /// say.
+    pub source_address: Option<IpAddr>,
+}
+
+impl IncomingCall {
+    /// Where the call came from, for the lookups that settle who is calling.
+    pub fn source(&self) -> CallSource<'_> {
+        CallSource {
+            binding: self.source.as_deref(),
+            address: self.source_address,
+        }
+    }
 }
 
 /// Why a `StasisStart` payload could not be read.
@@ -62,7 +91,19 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         caller_number: uri_user(from_uri).flatten().unwrap_or_default(),
         caller_name,
         source: source_of(payload),
+        source_address: source_address_of(payload),
     })
+}
+
+/// The address the handover says the INVITE came from. Read from the same field [`source_of`] uses
+/// rather than out of the string it builds: `sip:<ip>:<port>` is ambiguous for an IPv6 address, and
+/// an address is the form every peer lookup that is not the registrar's wants.
+fn source_address_of(payload: &serde_json::Value) -> Option<IpAddr> {
+    payload
+        .get("source_ip")
+        .and_then(serde_json::Value::as_str)?
+        .parse()
+        .ok()
 }
 
 /// Where the handover says the INVITE came from, written the way the registrar records a binding's
@@ -307,6 +348,45 @@ mod tests {
             .expect("parse");
             assert_eq!(call.caller_number, "+15550142", "{name}");
         }
+    }
+
+    #[test]
+    fn the_source_is_read_as_both_a_registrar_binding_and_an_address() {
+        let call = parse(&payload("sip:+15550100@pbx.example.com", FROM)).expect("parse");
+        assert_eq!(
+            call.source.as_deref(),
+            Some("sip:192.0.2.10:5060;transport=udp")
+        );
+        assert_eq!(
+            call.source(),
+            CallSource {
+                binding: Some("sip:192.0.2.10:5060;transport=udp"),
+                address: Some("192.0.2.10".parse().expect("address")),
+            }
+        );
+    }
+
+    #[test]
+    fn an_ipv6_source_gives_an_address_the_binding_string_could_not_be_parsed_back_into() {
+        let mut payload = payload("sip:+15550100@pbx.example.com", FROM);
+        payload["source_ip"] = json!("2001:db8::10");
+        let call = parse(&payload).expect("parse");
+        assert_eq!(
+            call.source_address,
+            Some("2001:db8::10".parse::<IpAddr>().expect("address"))
+        );
+    }
+
+    #[test]
+    fn a_handover_that_says_nothing_about_its_source_gives_neither_shape() {
+        let mut payload = payload("sip:+15550100@pbx.example.com", FROM);
+        payload
+            .as_object_mut()
+            .expect("object")
+            .remove("source_ip")
+            .expect("source_ip");
+        let call = parse(&payload).expect("parse");
+        assert_eq!(call.source(), CallSource::default());
     }
 
     #[test]

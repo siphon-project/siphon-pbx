@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A caller whose INVITE never gets a final response: the scanner's side of the drop verb.
+
+    -s <number>              the dialled number, the Request-URI's user part
+    -cid_str <id>            the Call-ID, so the test can look the call up afterwards
+
+  **The 100 Trying is expected and is not ours to suppress.** siphon-sip answers every INVITE with one
+  before the call reaches the controller at all (RFC 3261 section 8.2.6.1;
+  src/dispatcher/b2bua/invite.rs in 1.11.0 sends it on the way to creating the call), so a dropped call
+  is silent from the controller's decision onward rather than from the first packet. That provisional says
+  only that something is listening, which the scanner already knew by sending to the port; it carries
+  nothing about the number dialled, which is the one bit a sweep places the call for.
+
+  **No final response may follow it, and the pause is what proves it.** A response arriving during the
+  pause is an unexpected message, which SIPp counts, aborts the call for, and fails the run on — so the
+  step's assertion is this scenario's own exit code. Verified both ways against the live stack: a dropped
+  number leaves exactly `INVITE` out and `100 Trying` back, and the same scenario aimed at a number a
+  flow does claim fails on its 480.
+
+  `retrans` is deliberately absent, so the INVITE goes out exactly once. A dropped call releases the
+  state siphon-sip held for it, so a retransmission would be taken for a second unsolicited call and
+  dropped again — correct on the wire, but it would make "one INVITE, one drop" untestable.
+
+  Passing this proves only that no final response came back, which an INVITE that reached nothing at all
+  would also do. The step pairs it with the operator's capture of this Call-ID and with the drop counter,
+  so "nothing happened" fails.
+-->
+<scenario name="INVITE with no final response">
+
+  <send>
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" />
+
+  <pause milliseconds="4000"/>
+
+</scenario>

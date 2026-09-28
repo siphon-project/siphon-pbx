@@ -127,7 +127,18 @@ flow error its trace explains. Nothing here pretends otherwise: no answering cal
 dial, and no 200 with nothing behind it.
 
 On siphon-sip 1.9.0 that means:
-- a number no flow owns gets 404;
+- a number no flow owns gets 404 where the call came from a peer this system has a relationship with —
+  one of its registered phones, or a trunk an organisation configured — and **no final response at all**
+  where it did not (siphon-sip's automatic `100 Trying` precedes the handover and is not suppressible
+  from here). A carrier offering a number we do not host needs its 404, or it retries and then marks us
+  down; a phone's user hears nothing unless the call is answered. A source neither of those is owed
+  nothing, and a `404` would tell it whether the number it probed exists, which is the one thing an
+  enumeration sweep places the call for. A dropped call is counted on
+  `siphon_pbx_calls_ended_total{outcome="dropped"}` and its INVITE stays in the operator's capture; it
+  writes no call record, because at a swept port's rate a row per probe is itself a denial of service. A
+  trunk is recognised by the address its SIP is already sent to or a source network an operator declared
+  — the same two facts siphon-sip's peer exemption is built from, so a carrier known only by a DNS name
+  is recognised only once its source networks are declared;
 - a flow that hangs up before answering gets 480, not a 6xx, so a trunk can still try elsewhere;
 - an announcement or an IVR menu answers the call (200), plays its prompt on the media anchored at the
   engine, and an IVR menu branches on the key the caller presses;

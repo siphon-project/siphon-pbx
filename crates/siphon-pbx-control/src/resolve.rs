@@ -26,6 +26,7 @@ use siphon_pbx_flow::model::{
 
 // `CallerOrigin` lives with the control plane, because that is where it is acted on.
 use crate::control::CallerOrigin;
+use crate::incoming::CallSource;
 
 /// How long a directly-dialled extension rings before the call gives up.
 const AUTO_RING_SECS: u16 = 30;
@@ -49,13 +50,35 @@ pub enum Resolution {
         /// different gate there from a carrier. See [`crate::control::CallerOrigin`].
         caller: CallerOrigin,
     },
-    /// No flow claims the number and it is not an extension to ring.
-    Unknown,
+    /// No flow claims the number and it is not an extension to ring. How the call ends depends on
+    /// who placed it.
+    Unknown { peer: Peer },
+}
+
+/// Whether a call siphon-pbx cannot route came from somewhere it has a relationship with.
+///
+/// It decides what such a call is owed. Every routable call is unaffected: this is read only where the
+/// alternative was already a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peer {
+    /// One of the system's registered phones, or a trunk an organisation configured. A phone's user
+    /// hears nothing at all unless the call gets a final response, and a carrier delivering a number
+    /// we do not host needs the `404` to stop offering it — silence makes it retry and then mark us
+    /// down.
+    Known,
+    /// A source no organisation has any relationship with. Such a call is owed nothing, and answering
+    /// it is worse than nothing: a `404` separates a number that does not exist from one that is
+    /// filtered, which is the single bit an enumeration sweep is placing the call for.
+    Stranger,
 }
 
 /// A lookup's answer, once it arrives.
 pub type ResolveFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Resolution, siphon_pbx_core::Error>> + Send + 'a>>;
+
+/// Who a call's source turned out to be, once it has been looked up.
+pub type PeerFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Peer, siphon_pbx_core::Error>> + Send + 'a>>;
 
 /// An organisation's SIP domain lookup, once it arrives.
 pub type SipDomainFuture<'a> =
@@ -96,9 +119,14 @@ pub trait FlowResolver: Send + Sync + 'static {
         &'a self,
         number: &'a str,
         domain: Option<&'a str>,
-        source: Option<&'a str>,
+        source: CallSource<'a>,
         now: Timestamp,
     ) -> ResolveFuture<'a>;
+    /// Whether a call's source is a peer the system has a relationship with, for a call that cannot
+    /// be routed at all and so never reaches [`Self::resolve`] — one that dials no number. A
+    /// resolution carries the same answer in [`Resolution::Unknown`], settled there without a second
+    /// lookup, so this is not the path a swept number takes.
+    fn peer<'a>(&'a self, source: CallSource<'a>) -> PeerFuture<'a>;
     /// The organisation's SIP domain, for building an extension's address-of-record
     /// `sip:<number>@<domain>` to dial. `None` when it has no SIP domain, so extensions cannot be
     /// dialled.
@@ -126,6 +154,25 @@ impl DatabaseResolver {
     pub fn new(database: Database) -> Self {
         Self { database }
     }
+
+    /// Who a source is, for a call nothing can route, once the registrar has already said no binding
+    /// of its own owns it. Split out so the resolver does not ask the registrar the same question
+    /// twice: a swept number reaches here having already been looked up.
+    async fn unregistered_peer(
+        &self,
+        source: CallSource<'_>,
+    ) -> Result<Peer, siphon_pbx_core::Error> {
+        let Some(address) = source.address else {
+            // The handover said nothing about where the call came from, so there is nothing to tell a
+            // carrier from a stranger by. Answering costs one response; silencing a carrier costs it
+            // retrying and then marking us down, so what cannot be told apart is answered.
+            return Ok(Peer::Known);
+        };
+        Ok(match trunks::peer_at(&self.database, address).await? {
+            Some(_) => Peer::Known,
+            None => Peer::Stranger,
+        })
+    }
 }
 
 impl FlowResolver for DatabaseResolver {
@@ -133,7 +180,7 @@ impl FlowResolver for DatabaseResolver {
         &'a self,
         number: &'a str,
         domain: Option<&'a str>,
-        source: Option<&'a str>,
+        source: CallSource<'a>,
         now: Timestamp,
     ) -> ResolveFuture<'a> {
         Box::pin(async move {
@@ -143,8 +190,10 @@ impl FlowResolver for DatabaseResolver {
             // the connection the INVITE arrived on. A phone that dials `sip:202@<the server's address>`
             // instead of the organisation's SIP domain is still calling 202, and a Request-URI host is
             // the sender's to write anyway.
-            let caller = match source {
-                Some(source) => registrations::extension_by_source(&self.database, source).await?,
+            let caller = match source.binding {
+                Some(binding) => {
+                    registrations::extension_by_source(&self.database, binding).await?
+                }
                 None => None,
             };
             // A stored flow claims the number, and anyone may have dialled it — one of our phones on an
@@ -202,7 +251,13 @@ impl FlowResolver for DatabaseResolver {
             // placed only for a caller tied to a live registration; an unidentified caller reaches
             // nothing, whatever it wrote in its From or Request-URI.
             let Some((tenant, extension)) = caller else {
-                return Ok(Resolution::Unknown);
+                // No registration owns the source and nothing here answers on the number, so the only
+                // relationship left that could make this call worth a response is a trunk configured
+                // at its address. This is the path a swept number takes, and the only extra lookup it
+                // costs — the registrar has already answered above.
+                return Ok(Resolution::Unknown {
+                    peer: self.unregistered_peer(source).await?,
+                });
             };
             let Some(flow_id) = organisation::outbound_flow(&self.database, &tenant).await? else {
                 tracing::info!(
@@ -210,7 +265,8 @@ impl FlowResolver for DatabaseResolver {
                     extension = extension.as_str(),
                     "an extension dialled out, but the organisation has no outbound flow"
                 );
-                return Ok(Resolution::Unknown);
+                // One of our own phones: its user hears nothing unless the call is answered.
+                return Ok(Resolution::Unknown { peer: Peer::Known });
             };
             let Some(live) = flows::live_by_id(&self.database, &tenant, &flow_id).await? else {
                 tracing::warn!(
@@ -218,7 +274,7 @@ impl FlowResolver for DatabaseResolver {
                     flow = flow_id.as_str(),
                     "the organisation's outbound flow has never been published"
                 );
-                return Ok(Resolution::Unknown);
+                return Ok(Resolution::Unknown { peer: Peer::Known });
             };
             let directory = directory::load(&self.database, &tenant, now).await?;
             Ok(Resolution::Live {
@@ -231,6 +287,19 @@ impl FlowResolver for DatabaseResolver {
                 // guard a few lines above: so this flow's caller is one of our own phones.
                 caller: CallerOrigin::RegisteredPhone,
             })
+        })
+    }
+
+    fn peer<'a>(&'a self, source: CallSource<'a>) -> PeerFuture<'a> {
+        Box::pin(async move {
+            if let Some(binding) = source.binding
+                && registrations::extension_by_source(&self.database, binding)
+                    .await?
+                    .is_some()
+            {
+                return Ok(Peer::Known);
+            }
+            self.unregistered_peer(source).await
         })
     }
 

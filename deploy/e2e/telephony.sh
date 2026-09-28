@@ -7,7 +7,15 @@
 # administrator and places calls with SIPp from inside siphon-sip's network namespace. It asserts what
 # siphon-sip 1.8.7 can carry:
 #
-#   a number no flow owns            404, its SIP captured for the operator and for no organisation
+#   a number no flow owns, from a    no final response at all, and no CANCEL. The only status line
+#     source nothing here knows        against it in the operator's capture is siphon-sip's automatic
+#                                      100 Trying, which precedes the handover and is not siphon-pbx's
+#                                      to suppress; the drop counter goes up by one, no response
+#                                      counter moves, and nothing is written to the call log
+#   the same number once a trunk     404, its SIP captured for the operator and for no organisation. The
+#     is configured at its source      only thing that changed is that the source is now a configured
+#                                      peer, so the pair of these two steps is what proves the rule:
+#                                      a carrier offering a number we do not host needs its 404
 #   a flow that hangs up             480, kept in the call history with its path, its SIP captured
 #   a flow that rings an offline     480: the ring dials the extension's address-of-record over the
 #     extension                        control plane's dial verb, siphon-sip finds no registered
@@ -21,7 +29,8 @@
 #                                      leaves the menu through that option's port to the branch behind it
 #   siphon-pbx restarted             it reconnects, and calls reach the flows again
 #   siphon-sip restarted on its own  it reaches siphon-rtp again, siphon-pbx reconnects, calls get through
-#   the call log                     lists every call a flow took, newest first, and not the 404
+#   the call log                     lists every call a flow took, newest first, and neither the 404
+#                                      nor the dropped call
 #   a recording with no audio        a caller who sends nothing for the whole recording ends as a flow
 #                                      error naming that the engine wrote no audio, a caller who hangs
 #                                      up on the beep completes with no message left, and neither
@@ -255,6 +264,32 @@ place_call() {
     tail -n 40 "$log" >&2
     fail "the call to $number did not end in $status"
   fi
+}
+
+# place_dropped_call <dialled number> <call id>: a call that must get no final response at all. Fails if
+# one arrives, because the scenario has no recv for it and SIPp aborts the call over an unexpected
+# message. siphon-sip's automatic 100 Trying is expected — see the scenario for why it is not ours to
+# suppress.
+place_dropped_call() {
+  local number="$1" call_id="$2" log="$work/sipp-$call_id.log"
+  cp "$here/invite_dropped_uac.xml" "$work/scenarios/invite_dropped_uac.xml"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/invite_dropped_uac.xml" -i 127.0.0.1 -p 5080 -s "$number" -cid_str "$call_id" \
+    -m 1 -timeout 30s 127.0.0.1:5060 >"$log" 2>&1; then
+    tail -n 40 "$log" >&2
+    fail "the call to $number got a final response, and it should have been dropped in silence"
+  fi
+}
+
+# metric <sample>: one Prometheus sample's value from siphon-pbx's own metrics listener. Nothing
+# publishes that port on purpose (docker-compose.yml says so), so it is read from inside the container —
+# with bash's own TCP redirection, since the runtime image carries no HTTP client.
+metric() {
+  local sample="$1"
+  compose exec -T siphon-pbx bash -c \
+    'exec 3<>/dev/tcp/127.0.0.1/9109; printf "GET /metrics HTTP/1.0\r\nHost: metrics\r\n\r\n" >&3; cat <&3' |
+    awk -v sample="$sample" '$1 == sample {print $2}'
 }
 
 # place_answered_call <dialled number> <call id>: a call that is answered, plays, and is hung up by
@@ -496,12 +531,38 @@ ring_flow="$(publish_flow '{
 }')"
 wait_until_connected
 
-step "a number no flow owns: 404, its SIP captured for the operator and for no organisation"
-call_id="e2e-404-$run@example.invalid"
-place_call +15550199 404 "$call_id"
-captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 404"))'
+step "a number no flow owns, from a source nothing here knows: no final response at all, and counted"
+# No trunk exists yet and nothing has registered, so this INVITE's source has no relationship with any
+# organisation — which is the whole of why it is dropped rather than refused. The step that creates the
+# loopback carrier trunk later makes every loopback source a configured peer, and asserts the 404 comes
+# back once it is one, so the order of these two steps is the assertion.
+dropped_before="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+[ -n "$dropped_before" ] || fail "siphon-pbx serves no drop counter to read"
+call_id="e2e-dropped-$run@example.invalid"
+place_dropped_call +15550199 "$call_id"
+# SIPp only proves no final response came back, which an INVITE that reached nothing would prove too.
+# siphon-sip's own capture is the witness that it arrived: the INVITE is there, and the only status line
+# against it is the automatic 100 Trying that precedes the handover. A second status line of any code
+# would mean the drop answered something.
+captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and ([.[] | select(startswith("SIP/2.0 "))] | length == 1) and any(startswith("SIP/2.0 100"))'
 [ "$(office_status "/captures/exchange?id=$(uri_encoded "$call_id")")" = 404 ] ||
   fail "the organisation reads the capture of a call none of its flows took"
+# And it was counted, so "nothing happened at all" cannot pass this step.
+for _ in $(seq 20); do
+  dropped_after="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+  [ "$dropped_after" != "$dropped_before" ] && break
+  sleep 0.5
+done
+[ "$dropped_after" = "$((dropped_before + 1))" ] ||
+  fail "the dropped call was not counted: the drop counter went from $dropped_before to $dropped_after"
+# A dropped call answers nothing, so it must not show up among the responses either.
+for code in 404 other; do
+  [ "$(metric "siphon_pbx_call_final_responses_total{code=\"$code\"}")" = 0 ] ||
+    fail "a dropped call was counted as a $code response"
+done
+# Counted, never written: a row per probe would be the denial of service the drop exists to avoid.
+[ "$(api_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq 'length')" = 0 ] ||
+  fail "the dropped call was written to the call log"
 
 step "a flow that hangs up: 480, kept with its path, its SIP captured"
 call_id="e2e-480-$run@example.invalid"
@@ -698,7 +759,7 @@ wait_for_logged siphon-pbx "control: handshake complete" $((handshakes + 1))
 compose run --rm --no-deps telephony-ready || fail "the stack did not answer again after siphon-sip restarted"
 place_call +15550100 480 "e2e-480-after-sip-restart-$run@example.invalid"
 
-step "the call log lists the calls flows took, newest first, and not the number no flow owns"
+step "the call log lists the calls flows took, newest first, and neither the refused nor the dropped one"
 expected="$(jq -cn --arg run "$run" '[
   ["e2e-480-after-sip-restart-\($run)@example.invalid", "Closed line"],
   ["e2e-480-again-\($run)@example.invalid", "Closed line"],
@@ -852,6 +913,17 @@ carrier_trunk="$(api_call POST /trunks '{
   "source_networks": ["127.0.0.1"]
 }' | jq -r .id)"
 [ -n "$carrier_trunk" ] && [ "$carrier_trunk" != null ] || fail "the loopback carrier trunk was not created"
+
+step "the same unclaimed number, now that a trunk is configured at its source: 404 comes back"
+# The trunk above declares 127.0.0.1 as a source network, so every call in this stack now comes from a
+# configured peer. The identical INVITE that was dropped at the top of this run must be refused properly
+# now: a carrier offering a number we do not host needs the 404, or it retries and then marks us down.
+# This is the same assertion the drop step makes, with only the relationship changed.
+call_id="e2e-404-known-peer-$run@example.invalid"
+place_call +15550199 404 "$call_id"
+captured operator_call /operator/captures "$call_id" 'any(startswith("INVITE ")) and any(startswith("SIP/2.0 404"))'
+[ "$(metric 'siphon_pbx_call_final_responses_total{code="404"}')" != 0 ] ||
+  fail "the 404 to a configured peer was not counted as a response"
 # The dial out's four ports are all optional: a carrier's answer is final, so an unconnected port relays
 # it rather than asking the flow to decide. The ring is long enough that the caller is what ends the call.
 outbound_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" '{

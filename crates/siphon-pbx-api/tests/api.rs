@@ -2613,6 +2613,12 @@ async fn metrics_report_the_size_of_the_configuration_and_what_the_api_did() {
         text.contains("siphon_pbx_calls_ended_total{outcome=\"flow_error\"} 0"),
         "{text}"
     );
+    // The counter an operator reads to answer "is anyone probing us": the only per-probe record a
+    // dropped call leaves here, so it is served whether or not anything has been dropped yet.
+    assert!(
+        text.contains("siphon_pbx_calls_ended_total{outcome=\"dropped\"} 0"),
+        "{text}"
+    );
     // Every metric carries its help and type, or Prometheus warns about it.
     let names: Vec<&str> = text
         .lines()

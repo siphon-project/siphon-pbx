@@ -27,7 +27,12 @@ use crate::incoming::IncomingCall;
 use crate::mapping::{Action, translate};
 use crate::prompts::PromptSource;
 use crate::recordings::{self, Recordings};
-use crate::resolve::{FlowResolver, Resolution};
+use crate::resolve::{FlowResolver, Peer, Resolution};
+use crate::unroutable::{self, UnroutableCalls};
+
+/// What siphon-sip is told a dropped call was dropped for. It reaches its log and its CDR, which
+/// records the call as ended by the control plane with no response code.
+const UNSOLICITED: &str = "unsolicited";
 
 /// How many inputs may wait for a call's actor before the sender has to wait too.
 pub const MAILBOX_DEPTH: usize = 64;
@@ -80,6 +85,8 @@ pub struct Services {
     pub history: Arc<dyn CallHistory>,
     pub prompts: Arc<dyn PromptSource>,
     pub clock: Arc<dyn Clock>,
+    /// Shared across every call's actor, because what it limits is a rate across all of them.
+    pub unroutable: Arc<UnroutableCalls>,
 }
 
 /// How a call ended.
@@ -87,6 +94,9 @@ pub struct Services {
 pub enum Ending {
     /// No published flow claims the dialled number, or the call dialled none.
     UnknownNumber,
+    /// Nothing claimed the number and the call came from a source no organisation has any
+    /// relationship with, so it was abandoned without being answered.
+    Dropped,
     /// The number's flow could not be looked up.
     LookupFailed,
     /// siphon-sip ended the call before its flow was looked up.
@@ -144,7 +154,29 @@ pub async fn run(
 ) -> CallSummary {
     let sip_call_id = handover.sip_call_id.as_str();
     let started_at = services.clock.now();
+    let source = handover.call.source();
     let Some(number) = handover.call.dialled_number.clone() else {
+        // A call that dials nothing reaches no flow either way, so the same question decides it: a
+        // peer is owed an answer, a stranger nothing. The resolver is asked directly because there is
+        // no number for it to resolve; a lookup that fails leaves us unable to tell, so the call is
+        // answered rather than silently abandoned.
+        let peer = match services.resolver.peer(source).await {
+            Ok(peer) => peer,
+            Err(error) => {
+                tracing::error!(sip_call_id, %error, "cannot tell who placed a call that dials no number; answering it");
+                Peer::Known
+            }
+        };
+        if peer == Peer::Stranger {
+            warn_unroutable(
+                services,
+                source,
+                sip_call_id,
+                None,
+                "a call from a source with no relationship to any organisation dials no number; dropping it without answering it",
+            );
+            return abandon(control, sip_call_id).await;
+        }
         tracing::warn!(
             sip_call_id,
             "the handed-over call dials no number; rejecting it 404"
@@ -173,7 +205,7 @@ pub async fn run(
         resolution = services.resolver.resolve(
             &number,
             handover.call.dialled_domain.as_deref(),
-            handover.call.source.as_deref(),
+            source,
             started_at,
         ) => resolution,
     };
@@ -188,8 +220,26 @@ pub async fn run(
             directory,
             caller,
         }) => (tenant, flow_id, version, flow, directory, caller),
-        Ok(Resolution::Unknown) => {
-            tracing::warn!(sip_call_id, %number, "no published flow claims the dialled number; rejecting the call 404");
+        Ok(Resolution::Unknown {
+            peer: Peer::Stranger,
+        }) => {
+            warn_unroutable(
+                services,
+                source,
+                sip_call_id,
+                Some(&number),
+                "no published flow claims the dialled number and the call comes from a source with no relationship to any organisation; dropping it without answering it",
+            );
+            return abandon(control, sip_call_id).await;
+        }
+        Ok(Resolution::Unknown { peer: Peer::Known }) => {
+            warn_unroutable(
+                services,
+                source,
+                sip_call_id,
+                Some(&number),
+                "no published flow claims the dialled number; rejecting the call 404",
+            );
             return refuse(
                 control,
                 sip_call_id,
@@ -998,6 +1048,57 @@ async fn refuse(
     }
 }
 
+/// End a call that is owed nothing without answering it — [`refuse`]'s silent counterpart.
+///
+/// No call record is written, exactly as for a refusal before a flow: the point is that the call is not
+/// answered, not that nothing is recorded, and a row per probe would itself be the denial of service the
+/// drop avoids — a swept port takes tens of thousands of these a day. What stays is bounded and enough
+/// to answer "is anyone probing us": `siphon_pbx_calls_ended_total{outcome="dropped"}` counts every one
+/// of them, the INVITE is in the operator's capture the way any call no flow took is, and siphon-sip
+/// logs and CDRs the drop with its reason.
+async fn abandon(control: &dyn CallControl, sip_call_id: &str) -> CallSummary {
+    if let Err(error) = control.drop_call(UNSOLICITED).await {
+        // Nothing else can be done for it: a call that cannot be dropped is one siphon-sip has already
+        // let go of, or a control plane that is not answering, and it is owed no response either way.
+        tracing::error!(
+            sip_call_id,
+            ?error,
+            "cannot drop an unsolicited call; leaving it to siphon-sip"
+        );
+    }
+    CallSummary {
+        ending: Ending::Dropped,
+        // No final response went out, which is the whole point, and the metric counts the codes it
+        // sees: a dropped call must not appear among them.
+        final_code: None,
+        unsupported: Vec::new(),
+    }
+}
+
+/// Warn about a call nothing could route, at most once a window per source.
+///
+/// Every such call is counted whether it is warned about or not, so the quiet ones are not lost — see
+/// [`crate::unroutable`] for why the limit is here at all.
+fn warn_unroutable(
+    services: &Services,
+    source: crate::incoming::CallSource<'_>,
+    sip_call_id: &str,
+    number: Option<&str>,
+    message: &'static str,
+) {
+    let tracked = unroutable::tracked_as(source);
+    let Some(unwarned) = services.unroutable.due(&tracked, services.clock.now()) else {
+        return;
+    };
+    tracing::warn!(
+        sip_call_id,
+        number,
+        source = %tracked,
+        unwarned,
+        "{message}"
+    );
+}
+
 /// The executor's timers, kept by the adapter.
 #[derive(Debug, Default)]
 struct Timers {
@@ -1432,6 +1533,9 @@ mod tests {
         Stop,
         Hangup,
         Reject(u16, &'static str),
+        /// The reason siphon-sip was given for abandoning the call. Carried because the reason is what
+        /// reaches siphon-sip's log and CDR, and the CDR is the only trace a dropped call leaves there.
+        Drop(&'static str),
         Dial(Vec<String>),
         /// The branches as the adapter built them, identity fields and all, and where the caller is:
         /// what the dial verb carries is the whole point of a call out, and the caller's origin decides
@@ -1475,6 +1579,7 @@ mod tests {
         answer: Option<VerbError>,
         play: Option<VerbError>,
         reject: Option<VerbError>,
+        drop_call: Option<VerbError>,
         hangup: Option<VerbError>,
         dial: Option<VerbError>,
         /// What a successful dial's ring leads to, delivered as its ring event.
@@ -1497,6 +1602,7 @@ mod tests {
         stop: Result<(), VerbError>,
         hangup: Result<(), VerbError>,
         reject: Result<(), VerbError>,
+        drop_call: Result<(), VerbError>,
         dial: Result<(), VerbError>,
         ring: Option<RingResult>,
     }
@@ -1514,6 +1620,7 @@ mod tests {
                 stop: Ok(()),
                 hangup: plan.hangup.clone().map_or(Ok(()), Err),
                 reject: plan.reject.clone().map_or(Ok(()), Err),
+                drop_call: plan.drop_call.clone().map_or(Ok(()), Err),
                 dial: plan.dial.clone().map_or(Ok(()), Err),
                 ring: plan.ring,
             }
@@ -1676,6 +1783,11 @@ mod tests {
             self.settle(self.reject.clone())
         }
 
+        fn drop_call(&self, reason: &'static str) -> VerbFuture<'_> {
+            self.record(Verb::Drop(reason));
+            self.settle(self.drop_call.clone())
+        }
+
         fn dial_out(
             &self,
             legs: Vec<OutboundLeg>,
@@ -1786,7 +1898,11 @@ mod tests {
         Live(Flow),
         /// A synthesised internal-ring flow (no stored flow, so no flow id).
         Synthesised(Flow),
+        /// Nothing claims the number, and the call came from a peer the system knows: one of its
+        /// phones, or a configured trunk.
         Unknown,
+        /// Nothing claims the number and nothing knows the source.
+        UnknownFromAStranger,
         Fails,
         NeverAnswers,
     }
@@ -1851,7 +1967,7 @@ mod tests {
             &'a self,
             number: &'a str,
             _domain: Option<&'a str>,
-            _source: Option<&'a str>,
+            _source: crate::incoming::CallSource<'a>,
             _now: jiff::Timestamp,
         ) -> ResolveFuture<'a> {
             Box::pin(async move {
@@ -1873,13 +1989,33 @@ mod tests {
                         directory: Arc::new(directory()),
                         caller: self.caller,
                     }),
-                    Lookup::Unknown => Ok(Resolution::Unknown),
+                    Lookup::Unknown => Ok(Resolution::Unknown { peer: Peer::Known }),
+                    Lookup::UnknownFromAStranger => Ok(Resolution::Unknown {
+                        peer: Peer::Stranger,
+                    }),
                     Lookup::Fails => Err(siphon_pbx_core::Error::Invalid(format!(
                         "no database to look up {number}"
                     ))),
                     Lookup::NeverAnswers => {
                         std::future::pending::<Result<Resolution, siphon_pbx_core::Error>>().await
                     }
+                }
+            })
+        }
+
+        /// The same answer the lookup carries, so a call that dials no number is classified the way one
+        /// that dials an unclaimed one is. A failing lookup fails this too.
+        fn peer<'a>(
+            &'a self,
+            _source: crate::incoming::CallSource<'a>,
+        ) -> crate::resolve::PeerFuture<'a> {
+            Box::pin(async move {
+                match &self.lookup {
+                    Lookup::UnknownFromAStranger => Ok(Peer::Stranger),
+                    Lookup::Fails => Err(siphon_pbx_core::Error::Invalid(
+                        "no database to look the source up in".to_owned(),
+                    )),
+                    _ => Ok(Peer::Known),
                 }
             })
         }
@@ -2521,6 +2657,7 @@ mod tests {
                 caller_number: "+15550142".to_owned(),
                 caller_name: "Test Caller".to_owned(),
                 source: None,
+                source_address: None,
             },
         }
     }
@@ -2576,6 +2713,7 @@ mod tests {
             history: Arc::clone(&history) as Arc<dyn CallHistory>,
             prompts: Arc::clone(&prompts) as Arc<dyn PromptSource>,
             clock: Arc::new(SteppingClock::new(plan.clock_step_ms)),
+            unroutable: Arc::new(UnroutableCalls::default()),
         };
         let summary = run(handover, &control, mailbox, &services).await;
         drop(sender);
@@ -2727,6 +2865,62 @@ mod tests {
         assert_eq!(finished.rejects, vec![(404, "Not Found")]);
         assert_eq!(finished.summary.ending, Ending::UnknownNumber);
         assert!(finished.records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_number_from_a_stranger_is_dropped_with_nothing_on_the_wire() {
+        let finished = call(Lookup::UnknownFromAStranger, handover(Some(NUMBER))).await;
+        assert_eq!(finished.verbs, vec![Verb::Drop("unsolicited")]);
+        // The point of the whole change: not one response, of any code, went out.
+        assert!(
+            finished.rejects.is_empty(),
+            "a dropped call answered the caller: {:?}",
+            finished.rejects
+        );
+        assert_eq!(finished.summary.ending, Ending::Dropped);
+        // No code was sent, so none may be counted: the response counters are what an operator reads
+        // to see what this port answers with.
+        assert_eq!(finished.summary.final_code, None);
+        // Counted, not written: nothing per probe reaches Postgres.
+        assert!(finished.records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_that_dials_no_number_from_a_stranger_is_dropped_too() {
+        let finished = call(Lookup::UnknownFromAStranger, handover(None)).await;
+        assert_eq!(finished.verbs, vec![Verb::Drop("unsolicited")]);
+        assert!(finished.rejects.is_empty());
+        assert_eq!(finished.summary.ending, Ending::Dropped);
+        assert_eq!(finished.summary.final_code, None);
+        assert!(finished.records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_siphon_sip_will_not_drop_is_still_over_and_never_answered() {
+        // A drop refused means siphon-sip has already let the call go, or the control plane is not
+        // answering. Either way the call is owed nothing, so nothing is sent in its place.
+        let finished = run_call(
+            Lookup::UnknownFromAStranger,
+            handover(Some(NUMBER)),
+            Plan {
+                drop_call: Some(VerbError::Gone),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.verbs, vec![Verb::Drop("unsolicited")]);
+        assert!(finished.rejects.is_empty());
+        assert_eq!(finished.summary.ending, Ending::Dropped);
+    }
+
+    #[tokio::test]
+    async fn a_source_that_cannot_be_looked_up_is_answered_rather_than_dropped() {
+        // A call dialling no number whose source lookup fails: we cannot tell a stranger from one of
+        // our own phones, and dropping the wrong one is the costlier mistake.
+        let finished = call(Lookup::Fails, handover(None)).await;
+        assert_eq!(finished.rejects, vec![(404, "Not Found")]);
+        assert_eq!(finished.summary.ending, Ending::UnknownNumber);
     }
 
     #[tokio::test]

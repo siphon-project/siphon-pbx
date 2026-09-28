@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub enum CallOutcome {
     /// No published flow claims the dialled number.
     UnknownNumber,
+    /// Nothing claimed the number and the call came from a source no organisation has any
+    /// relationship with, so it was abandoned without being answered. The counter an operator reads
+    /// to see whether the port is being swept, and the only per-probe record kept.
+    Dropped,
     /// The dialled number's flow could not be looked up.
     LookupFailed,
     /// siphon-sip's handover could not be read.
@@ -39,8 +43,9 @@ pub enum CallOutcome {
 
 impl CallOutcome {
     /// Every outcome, in the order the counters keep them.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::UnknownNumber,
+        Self::Dropped,
         Self::LookupFailed,
         Self::Unreadable,
         Self::LostOnRestart,
@@ -59,6 +64,7 @@ impl CallOutcome {
     pub fn label(self) -> &'static str {
         match self {
             Self::UnknownNumber => "unknown_number",
+            Self::Dropped => "dropped",
             Self::LookupFailed => "lookup_failed",
             Self::Unreadable => "unreadable",
             Self::LostOnRestart => "lost_on_restart",

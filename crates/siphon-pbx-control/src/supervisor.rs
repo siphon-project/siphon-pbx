@@ -199,6 +199,7 @@ fn count(live: &LiveCalls, summary: &CallSummary) {
 fn outcome_of(ending: Ending) -> CallOutcome {
     match ending {
         Ending::UnknownNumber => CallOutcome::UnknownNumber,
+        Ending::Dropped => CallOutcome::Dropped,
         Ending::LookupFailed => CallOutcome::LookupFailed,
         Ending::EndedBeforeFlow => CallOutcome::EndedBeforeFlow,
         Ending::Flow(FlowEnding::HungUp) => CallOutcome::HungUp,
@@ -242,6 +243,35 @@ impl Retry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_call_is_counted_under_its_own_outcome_and_answers_with_no_code() {
+        let summary = CallSummary {
+            ending: Ending::Dropped,
+            final_code: None,
+            unsupported: Vec::new(),
+        };
+        assert_eq!(outcome_of(summary.ending), CallOutcome::Dropped);
+        let live = LiveCalls::default();
+        live.call_started();
+        count(&live, &summary);
+        let snapshot = live.snapshot();
+        assert_eq!(
+            snapshot
+                .ended
+                .iter()
+                .filter(|(_, value)| *value > 0)
+                .collect::<Vec<_>>(),
+            vec![&("dropped", 1)]
+        );
+        // The response counters are how an operator sees what this port answers with, so a call that
+        // answered nothing must leave every one of them alone — "other" included.
+        assert!(
+            snapshot.responses.iter().all(|(_, value)| *value == 0),
+            "a dropped call was counted as a response: {:?}",
+            snapshot.responses
+        );
+    }
 
     #[test]
     fn retries_back_off_to_a_ceiling_and_start_over_after_a_connection() {

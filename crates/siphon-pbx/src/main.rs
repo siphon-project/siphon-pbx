@@ -457,6 +457,7 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
                 history: Arc::new(DatabaseHistory::new(database.clone())),
                 prompts: Arc::new(DatabasePrompts::new(database.clone(), prompt_directory)),
                 clock: Arc::new(SystemClock),
+                unroutable: Arc::new(siphon_pbx_control::unroutable::UnroutableCalls::default()),
             };
             Some(tokio::spawn(supervisor::supervise(
                 settings,

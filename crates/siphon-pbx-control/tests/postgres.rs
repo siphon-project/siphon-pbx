@@ -9,8 +9,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use siphon_pbx_control::control::CallerOrigin;
+use siphon_pbx_control::incoming::CallSource;
 use siphon_pbx_control::prompts::{DatabasePrompts, PromptSource};
-use siphon_pbx_control::resolve::{DatabaseResolver, FlowResolver, Resolution};
+use siphon_pbx_control::resolve::{DatabaseResolver, FlowResolver, Peer, Resolution};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::directory;
 use siphon_pbx_core::extensions::{self, NewExtension};
@@ -34,6 +35,50 @@ const PASSWORD: &str = "correct horse battery staple";
 
 fn now() -> jiff::Timestamp {
     "2026-09-17T09:00:00Z".parse().expect("timestamp")
+}
+
+/// Where a call came from, the two shapes a handover gives it in: the binding the registrar would have
+/// recorded, `sip:<address>:<port>;transport=<proto>`, and the address it names.
+fn arriving_from(binding: &str) -> CallSource<'_> {
+    let address = binding
+        .trim_start_matches("sip:")
+        .split(':')
+        .next()
+        .expect("an address")
+        .parse()
+        .expect("an IPv4 test address");
+    CallSource {
+        binding: Some(binding),
+        address: Some(address),
+    }
+}
+
+/// Panics unless nothing claims the number and the call is owed a final response.
+fn unknown_to_a_peer(resolution: &Resolution) {
+    assert!(
+        matches!(
+            resolution,
+            Resolution::Unknown {
+                peer: Peer::Known,
+                ..
+            }
+        ),
+        "expected an unknown number owed a response, got {resolution:?}"
+    );
+}
+
+/// Panics unless nothing claims the number and the call is owed nothing at all.
+fn unknown_to_a_stranger(resolution: &Resolution) {
+    assert!(
+        matches!(
+            resolution,
+            Resolution::Unknown {
+                peer: Peer::Stranger,
+                ..
+            }
+        ),
+        "expected an unknown number owed nothing, got {resolution:?}"
+    );
 }
 
 /// Panics unless `resolution` is the synthesised flow that rings `number` for `tenant`.
@@ -118,7 +163,7 @@ async fn a_directly_dialled_extension_resolves_to_a_synthesised_ring_flow() {
     // 202 is an extension of the organisation the call was placed to, and no stored flow claims it, so
     // the resolver synthesises a ring flow with no stored flow id and version 0.
     let resolution = resolver
-        .resolve("202", Some("office.test"), None, now())
+        .resolve("202", Some("office.test"), CallSource::default(), now())
         .await
         .expect("resolve");
     let Resolution::Live {
@@ -149,33 +194,47 @@ async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
     let (test, _tenant, _operator) = set_up().await;
     let resolver = DatabaseResolver::new(test.database.clone());
 
-    // 999 is no extension and no stored flow claims it.
-    assert!(matches!(
-        resolver
-            .resolve("999", Some("office.test"), None, now())
+    // 999 is no extension and no stored flow claims it. The handover says nothing about where the call
+    // came from, so nothing can be told about it and it is answered rather than dropped.
+    unknown_to_a_peer(
+        &resolver
+            .resolve("999", Some("office.test"), CallSource::default(), now())
             .await
             .expect("resolve"),
-        Resolution::Unknown
-    ));
+    );
 
     // 202 is an extension, but the call was placed to a domain no organisation owns, so it is not this
     // organisation's internal call.
-    assert!(matches!(
-        resolver
-            .resolve("202", Some("elsewhere.test"), None, now())
+    unknown_to_a_peer(
+        &resolver
+            .resolve("202", Some("elsewhere.test"), CallSource::default(), now())
             .await
             .expect("resolve"),
-        Resolution::Unknown
-    ));
+    );
 
     // With no dialled domain there is no organisation to place the extension in.
-    assert!(matches!(
-        resolver
-            .resolve("202", None, None, now())
+    unknown_to_a_peer(
+        &resolver
+            .resolve("202", None, CallSource::default(), now())
             .await
             .expect("resolve"),
-        Resolution::Unknown
-    ));
+    );
+
+    // And the same numbers from an address nothing here has any relationship with are owed nothing:
+    // no registration binding owns that source and no trunk is configured anywhere near it.
+    for number in ["999", "202"] {
+        unknown_to_a_stranger(
+            &resolver
+                .resolve(
+                    number,
+                    Some("elsewhere.test"),
+                    arriving_from("sip:203.0.113.9:5060;transport=udp"),
+                    now(),
+                )
+                .await
+                .expect("resolve"),
+        );
+    }
 
     test.finish().await.expect("cleanup");
 }
@@ -217,7 +276,7 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     .expect("record");
 
     let resolution = resolver
-        .resolve("202", Some("198.51.100.7"), Some(source), now())
+        .resolve("202", Some("198.51.100.7"), arriving_from(source), now())
         .await
         .expect("resolve");
     // The caller was matched to its own registration, which is the only reason a Request-URI host
@@ -230,7 +289,7 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
         .resolve(
             "202",
             Some("office.test"),
-            Some("sip:203.0.113.9:5060;transport=udp"),
+            arriving_from("sip:203.0.113.9:5060;transport=udp"),
             now(),
         )
         .await
@@ -274,7 +333,7 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     .await
     .expect("choose");
     let resolution = resolver
-        .resolve("202", Some("198.51.100.7"), Some(source), now())
+        .resolve("202", Some("198.51.100.7"), arriving_from(source), now())
         .await
         .expect("resolve");
     rings_the_extension(&resolution, &tenant, "202");
@@ -284,18 +343,36 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     // reaches nothing, whatever it wrote in its From or its Request-URI. The organisation's outbound flow
     // is live now, so this is a refusal rather than an unreachable flow — which the registered phone
     // below proves by reaching it.
-    for stranger in [None, Some("sip:203.0.113.9:5060;transport=udp")] {
-        let resolution = resolver
-            .resolve("0015550100", Some("office.test"), stranger, now())
+    unknown_to_a_peer(
+        &resolver
+            .resolve(
+                "0015550100",
+                Some("office.test"),
+                CallSource::default(),
+                now(),
+            )
             .await
-            .expect("resolve");
-        assert!(
-            matches!(resolution, Resolution::Unknown),
-            "{stranger:?} was allowed to place a call out: {resolution:?}"
-        );
-    }
+            .expect("resolve"),
+    );
+    // And an address nothing here knows is owed nothing at all, not even the refusal.
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(
+                "0015550100",
+                Some("office.test"),
+                arriving_from("sip:203.0.113.9:5060;transport=udp"),
+                now(),
+            )
+            .await
+            .expect("resolve"),
+    );
     let resolution = resolver
-        .resolve("0015550100", Some("office.test"), Some(source), now())
+        .resolve(
+            "0015550100",
+            Some("office.test"),
+            arriving_from(source),
+            now(),
+        )
         .await
         .expect("resolve");
     assert!(
@@ -317,6 +394,177 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
             }
         ),
         "a call out from a registered phone was not recognised as one: {resolution:?}"
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_known() {
+    // The three cases the drop rule turns on, against the real registrar and the real trunk tables.
+    // None of them is a routable call: the number is claimed by nothing in every one, and all that
+    // differs is who placed it.
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = DatabaseResolver::new(database.clone());
+    let key = MasterKey::new([7; 32]);
+
+    // A carrier configured by a declared source network, and another configured by an address for its
+    // host: the two ways a trunk is recognised, and the only two.
+    trunks::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            name: "Carrier by network".to_owned(),
+            direction: Direction::Both,
+            host: "carrier.example.com".to_owned(),
+            port: None,
+            transport: Transport::Udp,
+            authentication: Authentication::Ip,
+            carrier_identifies_us_by: Identification::PresentedNumber,
+            username: None,
+            password: None,
+            realm: None,
+            registers: false,
+            registration_interval_secs: None,
+            source_networks: vec!["198.51.100.0/24".to_owned()],
+        },
+    )
+    .await
+    .expect("trunk by network");
+    trunks::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            name: "Carrier by address".to_owned(),
+            direction: Direction::Both,
+            host: "192.0.2.50".to_owned(),
+            port: None,
+            transport: Transport::Udp,
+            authentication: Authentication::Ip,
+            carrier_identifies_us_by: Identification::PresentedNumber,
+            username: None,
+            password: None,
+            realm: None,
+            registers: false,
+            registration_interval_secs: None,
+            source_networks: Vec::new(),
+        },
+    )
+    .await
+    .expect("trunk by address");
+
+    // 203's phone is registered, so the connection it calls on is one of ours.
+    let phone = "sip:203.0.113.20:47811;transport=tls";
+    extensions::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &NewExtension {
+            number: ExtensionId::from("203"),
+            name: "Alex Morgan".to_owned(),
+            voicemail: true,
+        },
+    )
+    .await
+    .expect("extension");
+    registrations::record_extension(
+        database,
+        &tenant,
+        "203",
+        "sip:203@office.test:5061",
+        &[Binding {
+            contact: "sip:203@203.0.113.20:47811;transport=tls".to_owned(),
+            source: Some(phone.to_owned()),
+            expires_secs: 120,
+        }],
+    )
+    .await
+    .expect("record");
+
+    // A number no flow claims, which is what every one of these is.
+    let swept = "+15550199";
+
+    // A configured trunk delivering a number we do not host is owed its 404: silence makes a carrier
+    // retry and then mark us down. Both the trunk declared by network and the one named by address.
+    for carrier in [
+        "sip:198.51.100.7:5060;transport=udp",
+        "sip:192.0.2.50:5060;transport=udp",
+    ] {
+        unknown_to_a_peer(
+            &resolver
+                .resolve(swept, Some("office.test"), arriving_from(carrier), now())
+                .await
+                .expect("resolve"),
+        );
+    }
+
+    // One of our own phones dialling a wrong number is owed a final response too: its user hears
+    // nothing at all otherwise. This organisation has no outbound flow, so the number reaches nothing.
+    unknown_to_a_peer(
+        &resolver
+            .resolve(swept, Some("office.test"), arriving_from(phone), now())
+            .await
+            .expect("resolve"),
+    );
+
+    // And a stranger is owed nothing. Note the shape: the same bare-address Request-URI a real carrier
+    // sends, so what decides this is the source and nothing else.
+    for stranger in [
+        "sip:203.0.113.9:5060;transport=udp",
+        // One address outside the declared network, to prove the network is read as a network.
+        "sip:198.51.101.7:5060;transport=udp",
+    ] {
+        unknown_to_a_stranger(
+            &resolver
+                .resolve(swept, Some("192.0.2.10"), arriving_from(stranger), now())
+                .await
+                .expect("resolve"),
+        );
+        // And a call from the same stranger to a real organisation's own SIP domain is still owed
+        // nothing: a domain in the Request-URI is the sender's to write, so it decides nothing.
+        unknown_to_a_stranger(
+            &resolver
+                .resolve(swept, Some("office.test"), arriving_from(stranger), now())
+                .await
+                .expect("resolve"),
+        );
+    }
+
+    // The same question asked directly, for a call that dials no number and so never reaches `resolve`.
+    for (source, expected) in [
+        (arriving_from(phone), Peer::Known),
+        (
+            arriving_from("sip:198.51.100.7:5060;transport=udp"),
+            Peer::Known,
+        ),
+        (
+            arriving_from("sip:203.0.113.9:5060;transport=udp"),
+            Peer::Stranger,
+        ),
+        // Nothing to tell it by, so it is answered rather than silenced.
+        (CallSource::default(), Peer::Known),
+    ] {
+        assert_eq!(
+            resolver.peer(source).await.expect("peer"),
+            expected,
+            "{source:?}"
+        );
+    }
+
+    // A lapsed binding is not a relationship: the phone that stops registering stops being owed one.
+    registrations::record_extension(database, &tenant, "203", "sip:203@office.test:5061", &[])
+        .await
+        .expect("deregister");
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(swept, Some("office.test"), arriving_from(phone), now())
+            .await
+            .expect("resolve"),
     );
 
     test.finish().await.expect("cleanup");
