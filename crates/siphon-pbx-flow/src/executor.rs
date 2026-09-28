@@ -828,6 +828,24 @@ impl CallExecutor {
                     // call that has not been answered has none worth copying. Transcribe is for a
                     // conversation, so it is put after whatever connected the two parties — and
                     // answering here would silently turn a ring into an answered call.
+                    //
+                    // **Read this before wiring the adapter.** A tee needs the call's media to be
+                    // *decoded*, and for a secure call that is not automatic. siphon-rtp refuses a tee
+                    // on any crypto-bridge pipeline (`engine/tee.rs`: "the bridge relays ciphertext
+                    // without decoding"), and `engine/negotiate.rs` decides whether to decode from
+                    // `needs_decoded_audio`, which is `transcode || record_call || noise_suppression
+                    // || echo_cancellation || beep_detection` — **a tee is not one of them**, in either
+                    // its negotiated or its mid-call form. So two SRTP-capable parties are bridged
+                    // rather than decoded and the tee is refused, which on a deployment whose phones
+                    // use SRTP is every real conversation.
+                    //
+                    // The flow is unharmed either way: the refusal arrives as a failed command and
+                    // takes this block's `failed` port with the engine's own words in the trace. But
+                    // the adapter has to render the dialled call's media profile with something that
+                    // forces the decode path — `noise_suppression` is the honest one, since
+                    // `record_call` would also make a recording, which is a different thing to have
+                    // agreed to than a transcript. Written up upstream as R10, asking for a tee to
+                    // count as needing the decoded audio, which is one term in that boolean.
                     out.push(Command::StartTranscription {
                         summarise: block.summarise,
                     });
