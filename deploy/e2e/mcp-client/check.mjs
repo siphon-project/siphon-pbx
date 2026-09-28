@@ -17,11 +17,20 @@ const url = new URL(required('MCP_URL'));
 const token = required('MCP_TOKEN');
 const flowId = required('MCP_FLOW_ID');
 
-// The flow mcp.sh publishes.
+// The flow mcp.sh publishes, as the server writes it back.
+//
+// Note the asymmetry, which is deliberate: mcp.sh publishes an inbound block with `numbers` alone, the
+// way a client written before blocks of numbers existed does, and the server fills the rest in. So this
+// literal carries `ranges` and `catch_all` while the one that was sent does not, and the pair proves both
+// halves — that such a client is still accepted, and what a client reading a flow back has to expect.
 const closedLine = {
   name: 'Closed line',
   nodes: [
-    { id: 'inbound', position: { x: 0, y: 0 }, block: { type: 'inbound', numbers: ['+15550100'] } },
+    {
+      id: 'inbound',
+      position: { x: 0, y: 0 },
+      block: { type: 'inbound', numbers: ['+15550100'], ranges: [], catch_all: false },
+    },
     { id: 'bye', position: { x: 200, y: 0 }, block: { type: 'hang_up' } },
   ],
   edges: [{ from: 'inbound', port: 'next', to: 'bye' }],
