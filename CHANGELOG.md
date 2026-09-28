@@ -167,9 +167,18 @@ All notable changes to siphon-pbx are documented here. The format follows
   another bot (which re-points the takeover without renegotiating) — and the validator refuses a flow that
   sends one at an announcement, a voicemail box, a ring or a dial-out, naming what cannot be done rather
   than letting the call fail live. For the same reason a voice block has to be the block that answers the
-  call: one placed after a prompt cannot be served, and is refused on the canvas. Both limits are
-  upstream's to lift, and both are written up; when they are, one list in the validator changes and
-  nothing else does.
+  call: one placed after a prompt cannot be served, and is refused on the canvas — while a bot *after* a
+  ring nobody answered is fine and stays fine, because a ring never answers the caller. Both limits are
+  upstream's to lift, and both are written up; when they are, the two block-kind lists in the validator
+  change and nothing else does.
+
+  **A phone behind NAT is heard.** A desk phone signals its LAN address and sends from its NAT's public
+  binding, so a bot leg's ingress gate is opened rather than pinned to the address the caller advertised,
+  and the address its signalling arrived from is what the relay aims at until the phone's first packet
+  latches the path. The live test sends the caller's audio from an address its own SDP never names, which
+  is the only shape that can tell an open gate from a closed one: a test whose caller sends from the
+  address it advertised passes either way, and a closed gate hands the bot silence while the socket, the
+  bridge and the bot all report healthy.
 
 - **An INVITE from a source nothing here knows is dropped, not refused.** A SIP port reachable from the
   internet is swept for numbers to defraud, and every probe used to get a `404` — which is the one bit
