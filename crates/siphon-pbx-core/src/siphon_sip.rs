@@ -115,10 +115,12 @@ pub const PHONE_PROFILE: &str = "phone";
 /// phones. For one that is, see [`PHONE_VOICE_BOT_PROFILE`]: the split is the same one
 /// [`ANCHOR_PROFILE`] and [`PHONE_ANCHOR_PROFILE`] make, and made for the same reason.
 ///
-/// **On a bot leg the hint is also the gate**, because siphon-rtp gates a single-leg call as `Exact`
-/// whatever the profile's `flags` say and a takeover is a single leg. So an unhinted bot leg accepts the
-/// caller's media only from the address its own SDP named, which is right for a carrier and is why one of
-/// our phones must have the hint rather than merely benefit from it.
+/// **The gate on a bot leg is the profile's, which is not true of an anchored prompt leg.** A takeover is
+/// wired by `answer_local`'s takeover arm and gated by `bridge_source_filter`, so the `symmetric` these
+/// profiles carry really does open the gate; the locally answered leg goes through a different path that
+/// is gated `Exact` regardless. The hint therefore decides where the relay *aims* before the caller's
+/// first packet latches it, and the gate decides what it *accepts* — two different questions, and only
+/// one of them is a security boundary.
 pub const VOICE_BOT_PROFILE: &str = "voice_bot";
 
 /// The same bot leg as [`VOICE_BOT_PROFILE`], for a caller that **is** one of the organisation's own
@@ -1168,11 +1170,18 @@ fn anchor_profile(caller_source_hint: bool) -> MediaProfile {
 fn voice_bot_profile(caller_source_hint: bool) -> MediaProfile {
     let flags = move |received_from: bool| NgFlags {
         replace: vec!["origin"],
-        // On this leg the hint is the gate, and `symmetric` is not an option: siphon-rtp builds a
-        // single-leg call's gate as `Exact` whatever `flags` says (see [`PHONE_RECEIVED_FROM`]), and a
-        // takeover is a single-leg call. So naming `symmetric` here would be a flag that cannot take
-        // effect — and a profile carrying one reads as a protection that is not there.
         received_from,
+        // **Unlike an anchored prompt leg, a takeover's gate really is the profile's.** The note on
+        // [`PHONE_RECEIVED_FROM`] — that a single-leg call is gated `Exact` whatever `flags` says — is
+        // about the *locally* answered leg, which is gated by a different path. A `ws_uri` takeover is
+        // wired by `answer_local`'s takeover arm, which computes its gate as
+        // `bridge_source_filter(profile, ..)`, and that returns `SourceFilter::Any` for `symmetric`
+        // (siphon-rtp 0.9.x, `engine/negotiate.rs`). So this flag is load-bearing here, and taking it out
+        // narrows the gate to the hint's address — which is silence for any phone whose media leaves a
+        // different public address than its signalling. The live proof is the NAT step in the telephony
+        // e2e: the caller's media arrives from an address its own SDP never names, and the bot has to
+        // receive it.
+        flags: vec![PHONE_GATE],
         noise_suppression: true,
         echo_cancellation: true,
         ws_vad: true,
@@ -1848,13 +1857,17 @@ mod tests {
                     flags["transport_protocol"].is_null(),
                     "{name}'s {half}: a bot leg does not force a transport"
                 );
-                // No gate flag: siphon-rtp gates a single-leg call as `Exact` whatever `flags` says,
-                // so one here could not take effect and would read as a protection that is not there.
-                // The source hint is the only thing that moves this leg's gate, which is asserted below.
-                assert!(
-                    flags["flags"].is_null(),
-                    "{name}'s {half}: a single-leg gate is not changed by a flag"
-                );
+                // The gate flag, which on a takeover is load-bearing: its wiring reads the gate from
+                // the profile (`bridge_source_filter`), unlike the locally answered leg that is gated
+                // `Exact` regardless. Without it the bot hears nothing from a phone whose media leaves a
+                // different address than its signalling.
+                let gates: Vec<&str> = flags["flags"]
+                    .as_sequence()
+                    .unwrap_or_else(|| panic!("a bot leg names no gate ({name} {half})"))
+                    .iter()
+                    .map(text)
+                    .collect();
+                assert_eq!(gates, vec![PHONE_GATE], "{name} {half}");
             }
         }
 

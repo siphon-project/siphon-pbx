@@ -65,7 +65,11 @@
 #                                      engine's WebSocket, the bot reads its brief through the session
 #                                      token in the address the engine dialled, audio flows both ways,
 #                                      and the call leaves the menu by the port of the option the bot
-#                                      reported. The bot needs no model and no API key
+#                                      reported. The bot needs no model and no API key. The caller's
+#                                      media arrives from an address its own SDP never names, the way a
+#                                      phone behind NAT does, so the uplink count also proves the
+#                                      takeover's ingress gate is open rather than pinned to what the
+#                                      caller advertised
 #   a bot reporting an option the     no_match: the PBX checks the report against the ports the block
 #     menu does not declare            draws, so an option a model invented cannot route a live call.
 #                                      The trace has to name the word and say it was not on offer, or
@@ -1040,6 +1044,11 @@ jq -e '(.brief.options[0].means == "buying something new")
   fail "the options' descriptions did not reach the bot: $seen"
 # The engine really carried audio both ways: the caller's frames reached the bot, and the bot's reached
 # the engine. A socket that opens and carries nothing is the failure this asserts against.
+#
+# And it is the uplink half that proves the takeover's ingress gate is open, because this caller sends from
+# an address its own SDP never names (see the scenario). Narrow that gate to the advertised address and
+# `audio_frames_in` is zero while everything else here still passes — which is exactly what happened when
+# the gate flag was dropped on the strength of a comment about a different code path.
 jq -e '.audio_frames_in > 25 and .audio_frames_out > 25' <<<"$seen" >/dev/null ||
   fail "the bot's socket carried no audio: $seen"
 # The wire ran at the rate the rendered profile asks for, over a narrowband call.
