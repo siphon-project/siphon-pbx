@@ -77,6 +77,26 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A caller from one of the organisation's own phones is heard by the mailbox it reaches, and hears its
+  greeting.** An internal call nobody answered fell through to voicemail with no greeting, no beep, and a
+  stored message holding no audio at all. A leg the media engine answers itself — a voicemail greeting, an
+  announcement, an IVR menu — is gated on one address, and that address was the one the phone put in its
+  SDP: a desk phone behind NAT signals its LAN address and then sends its media from its NAT's public
+  binding, so the relay refused every packet it sent and played toward an address nobody was at. Such a
+  leg is now gated and aimed at the address the phone's signalling arrived from, which is the same fix a
+  call out from a phone was given, on the anchored path rather than the bridged one.
+
+  **The gate is narrowed for the party that needs it, not widened for everybody.** A carrier delivering or
+  diverting a call keeps the gate its signalled address earns, because a carrier's media really does leave
+  the address it signals, and gating it on where its signalling came from would be a guess where the
+  signalled address is a fact. Which of the two a call is comes from the registrar and nothing else: the
+  source the caller's binding was registered from.
+
+  It was invisible in everything but the audio. The call answered, the SDP was correct on the one leg, the
+  ladder was correct, the recording was created and stored, and the media engine's own per-leg counters
+  read healthy — the only figure that showed it was the engine reporting it had written zero milliseconds
+  of a recording it had held open for the whole call.
+
 - **A carrier whose host is a DNS name is recognised as the configured peer it is**, so a number it
   offers that no flow claims gets its `404` again instead of silence. Such a trunk names no address
   anywhere in the database, and with nothing else to go by it read as a source with no relationship to

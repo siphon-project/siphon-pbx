@@ -103,19 +103,32 @@ fn unknown_to_a_stranger(resolution: &Resolution) {
     );
 }
 
-/// Panics unless `resolution` is the synthesised flow that rings `number` for `tenant`.
-fn rings_the_extension(resolution: &Resolution, tenant: &TenantId, number: &str) {
+/// Panics unless `resolution` is the synthesised flow that rings `number` for `tenant`, placed by
+/// `caller`.
+///
+/// The caller is asserted here rather than only on the outbound path because this flow falls through to a
+/// mailbox, which answers the call and anchors it: the answer names the media profile that gates and aims
+/// the caller's own leg, so an internal call misread as a carrier's plays its greeting at the LAN address
+/// the phone signalled and records no audio at all.
+fn rings_the_extension(
+    resolution: &Resolution,
+    tenant: &TenantId,
+    number: &str,
+    caller: CallerOrigin,
+) {
     let Resolution::Live {
         tenant: resolved,
         flow_id,
         version,
         flow,
+        caller: resolved_caller,
         ..
     } = resolution
     else {
         panic!("expected the internal ring, got {resolution:?}");
     };
     assert_eq!(resolved, tenant);
+    assert_eq!(*resolved_caller, caller, "who placed the internal call");
     assert_eq!(*flow_id, None, "an internal call needs no stored flow");
     assert_eq!(*version, 0);
     assert_eq!(flow.name, format!("Extension {number}"));
@@ -302,8 +315,9 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
         .await
         .expect("resolve");
     // The caller was matched to its own registration, which is the only reason a Request-URI host
-    // naming no organisation still found one.
-    rings_the_extension(&resolution, &tenant, "202");
+    // naming no organisation still found one — and the same match is what says its media leaves a NAT
+    // binding rather than the address it signalled.
+    rings_the_extension(&resolution, &tenant, "202", CallerOrigin::RegisteredPhone);
 
     // The same extension reached from a connection nobody registered — a trunk delivering a call to the
     // organisation's own SIP domain — rings it too, found by the domain rather than by the caller.
@@ -316,7 +330,9 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
         )
         .await
         .expect("resolve");
-    rings_the_extension(&resolution, &tenant, "202");
+    // No registration owns that source, so it is a carrier's call — which keeps the gate its signalled
+    // address earns, because a carrier's media really does leave the address it signalled.
+    rings_the_extension(&resolution, &tenant, "202", CallerOrigin::Elsewhere);
 
     // And it must not become a call out through a trunk, whatever the organisation's outbound flow
     // says: an internal number is internal, and sending it to a carrier would be billed.
@@ -358,7 +374,7 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
         .resolve("202", Some("198.51.100.7"), arriving_from(source), now())
         .await
         .expect("resolve");
-    rings_the_extension(&resolution, &tenant, "202");
+    rings_the_extension(&resolution, &tenant, "202", CallerOrigin::RegisteredPhone);
 
     // And the gate on the one branch that spends money. A number nothing here answers on is a call going
     // out, and it is placed only for a caller tied to a live registration: a source nobody registered

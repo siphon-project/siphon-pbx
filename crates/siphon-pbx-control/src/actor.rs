@@ -417,8 +417,9 @@ struct Calling<'a> {
     recording: Option<ActiveRecording>,
     caller_number: String,
     caller_name: String,
-    /// Where the caller is, which decides how its own leg is gated when the flow places a call out: a
-    /// dial anchors both legs under one media profile. See [`CallerOrigin`].
+    /// Where the caller is, which decides how its own leg is gated at the relay: when the flow answers
+    /// and anchors the call (one leg under one media profile) and when it places a call out (two legs
+    /// under one). See [`CallerOrigin`].
     caller_origin: CallerOrigin,
     final_code: Option<u16>,
     unsupported: Vec<&'static str>,
@@ -616,7 +617,10 @@ impl Calling<'_> {
                 }
                 Step::Next
             }
-            Action::Answer => match self.control.answer_anchored().await {
+            // The caller's origin rides along: the answer names the media profile that gates and aims the
+            // caller's own leg at the relay, and a phone of ours behind NAT needs a different one from a
+            // carrier. See `CallerOrigin`.
+            Action::Answer => match self.control.answer_anchored(self.caller_origin).await {
                 Ok(()) => {
                     self.answered = true;
                     self.final_code = Some(200);
@@ -1526,7 +1530,10 @@ mod tests {
     enum Verb {
         Record,
         StopRecording,
-        Answer,
+        /// Where the caller is, which names the media profile the one anchored leg is gated and aimed
+        /// under. Carried for the same reason `DialOut` carries it: getting it wrong answers the call and
+        /// then plays the prompt at an address nobody is at.
+        Answer(CallerOrigin),
         /// The path the engine was told to open. Carried because playing a prompt by path rather than
         /// carrying its bytes is the whole of how a prompt reaches the engine.
         Play(String),
@@ -1736,8 +1743,8 @@ mod tests {
                 Ok(())
             })
         }
-        fn answer_anchored(&self) -> VerbFuture<'_> {
-            self.record(Verb::Answer);
+        fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_> {
+            self.record(Verb::Answer(caller));
             self.settle(self.answer.clone())
         }
 
@@ -2319,7 +2326,12 @@ mod tests {
         let finished = call(Lookup::Live(flow), handover(Some(NUMBER))).await;
         assert_eq!(
             finished.verbs,
-            vec![Verb::Answer, played("beep"), Verb::Record, Verb::Hangup]
+            vec![
+                Verb::Answer(CallerOrigin::RegisteredPhone),
+                played("beep"),
+                Verb::Record,
+                Verb::Hangup
+            ]
         );
         assert_eq!(
             finished.summary.ending,
@@ -2807,6 +2819,38 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_answer_that_anchors_a_prompt_leg_says_where_its_caller_is() {
+        // What gates the caller's own media on a call the flow answers rather than forwards. The same
+        // fault as the dial above, with one leg instead of two: an anchored answer names one media
+        // profile, and a phone of ours behind NAT signals a LAN address it never sends from — so an
+        // answer that cannot say where its caller is can only describe a carrier, and an internal call
+        // that fell through to a mailbox recorded silence and heard no greeting.
+        for (resolver, expected) in [
+            (
+                FakeResolver::new(Lookup::Live(announcement_flow())),
+                CallerOrigin::RegisteredPhone,
+            ),
+            (
+                FakeResolver::new(Lookup::Live(announcement_flow())).called_in_from_elsewhere(),
+                CallerOrigin::Elsewhere,
+            ),
+        ] {
+            let finished = run_call_with(
+                resolver,
+                handover(Some(NUMBER)),
+                Plan::default(),
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                finished.verbs.first(),
+                Some(&Verb::Answer(expected)),
+                "the resolution's caller has to reach the answer, not stop at the lookup"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_call_that_enters_a_flow_claims_its_capture_for_its_organisation() {
         let finished = call(Lookup::Live(hang_up_flow()), handover(Some(NUMBER))).await;
@@ -2955,7 +2999,11 @@ mod tests {
         // Answered, its one prompt played, then hung up: a BYE, not a reject.
         assert_eq!(
             finished.verbs,
-            vec![Verb::Answer, played("welcome"), Verb::Hangup]
+            vec![
+                Verb::Answer(CallerOrigin::RegisteredPhone),
+                played("welcome"),
+                Verb::Hangup
+            ]
         );
         assert_eq!(finished.prompts_played, vec![PromptId::from("welcome")]);
         assert!(finished.rejects.is_empty());
@@ -2993,7 +3041,10 @@ mod tests {
         )
         .await;
         assert_eq!(finished.prompts_played, vec![PromptId::from("menu")]);
-        assert_eq!(finished.verbs.first(), Some(&Verb::Answer));
+        assert_eq!(
+            finished.verbs.first(),
+            Some(&Verb::Answer(CallerOrigin::RegisteredPhone))
+        );
         assert!(finished.verbs.contains(&played("menu")));
         // Routing to a hang-up on the answered call ends it with a BYE.
         assert!(
@@ -3103,7 +3154,13 @@ mod tests {
             FakeHistory::default(),
         )
         .await;
-        assert_eq!(finished.verbs, vec![Verb::Answer, played("welcome")]);
+        assert_eq!(
+            finished.verbs,
+            vec![
+                Verb::Answer(CallerOrigin::RegisteredPhone),
+                played("welcome")
+            ]
+        );
         assert!(finished.rejects.is_empty());
         assert_eq!(
             finished.summary.ending,

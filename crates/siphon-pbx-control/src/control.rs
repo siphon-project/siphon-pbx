@@ -41,7 +41,13 @@ pub trait CallControl: Send + Sync + 'static {
     fn record_stop(&self, recording_id: &str) -> VerbFuture<'_>;
     /// Answer the caller with its media anchored at the engine, so prompts play to it and its
     /// keypresses are heard. The first thing a flow that plays or collects does.
-    fn answer_anchored(&self) -> VerbFuture<'_>;
+    ///
+    /// `caller` is needed for the same reason [`Self::dial_out`] needs it, one leg further in: the media
+    /// profile the answer names is what gates and aims the caller's own leg at the relay, and one of our
+    /// own phones signals a LAN address it never sends from while a carrier signals an address its media
+    /// really leaves. Getting it wrong here is a prompt nobody hears and a recording with no audio in it.
+    /// See [`siphon_pbx_core::siphon_sip::PHONE_ANCHOR_PROFILE`].
+    fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_>;
     /// Play a prompt to the answered caller: `path` is a WAV on the volume the media engine reads,
     /// which it opens itself and transcodes to the caller's codec.
     /// [`crate::actor::CallInput::PlaybackFinished`] follows when it ends unless it is stopped.
@@ -106,15 +112,16 @@ pub trait CallControl: Send + Sync + 'static {
     ) -> VerbFuture<'_>;
 }
 
-/// Where the call being placed out came from, which decides how its caller's own leg is gated at the
-/// relay. Settled by the registrar: the only thing that says who is calling is the connection the
-/// INVITE arrived on.
+/// Where the call came from, which decides how its caller's own leg is gated at the relay — whether the
+/// flow places a call out ([`CallControl::dial_out`]) or answers it and anchors it
+/// ([`CallControl::answer_anchored`]). Settled by the registrar: the only thing that says who is calling
+/// is the connection the INVITE arrived on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallerOrigin {
     /// The INVITE arrived from the source address of one of the organisation's live registrations, so
     /// the caller is one of its own phones — behind NAT as often as not.
     RegisteredPhone,
-    /// Anywhere else: a carrier delivering a call that a flow forwards on, most of all.
+    /// Anywhere else: a carrier delivering a call, or one that a flow forwards on, most of all.
     Elsewhere,
 }
 

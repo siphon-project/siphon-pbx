@@ -50,6 +50,10 @@
 #                                      does not send from, the way a phone behind NAT does, and the
 #                                      engine's per-leg summary has to show none of its media refused
 #                                      and the carrier's leg transmitting
+#   a mailbox reached from behind     the same caller, now dialling an offline extension so the call is
+#     NAT                              answered and anchored at the relay rather than bridged. The engine
+#                                      has to report writing real audio: an anchored leg gated on the
+#                                      address the phone signalled records a WAV header and nothing else
 #   a SUBSCRIBE for its own mailbox  the counts of the mailbox its extension owns, then a fresh NOTIFY
 #                                      when a message is left in it and another when that message is
 #                                      played back, then Expires: 0 and the terminating NOTIFY
@@ -1052,6 +1056,99 @@ docker rm --force "$carrier_container" >/dev/null 2>&1 || true
 record="$(call_record "$call_id")"
 jq -e --arg flow "$outbound_flow" '.flow_id == $flow and .dialled_number == "+15550188"' \
   <<<"$record" >/dev/null || fail "the call out was kept as $record"
+
+step "a phone behind NAT reaches a mailbox: the message it leaves has audio in it"
+# The same property as the call out above, on the anchored path instead of the bridged one: the caller's
+# media arrives from a source address its own SDP does not name. A leg the engine answers itself — a
+# voicemail greeting, an announcement, an IVR menu — is gated on one address, and if that is the LAN
+# address the phone signalled then the greeting is played toward nobody, every packet the caller sends is
+# refused and the stored message is a WAV header with no samples in it. The call answers, the SDP is right
+# and the ladder is right, which is why this survived every scenario in this harness: they all send from
+# the address they signal.
+grep -q 'c=IN IP4 192\.0\.2\.50' "$here/invite_anchor_nat_uac.xml" ||
+  fail "invite_anchor_nat_uac.xml no longer signals an address it does not send from, so this step proves \
+nothing"
+# The caller is recognised as one of our phones only by the source its binding was registered from, and
+# that recognition is what chooses the anchor's profile — so the phone registers from the very port it is
+# about to call from, and the binding has to reach siphon-pbx before the INVITE does.
+#
+# This is 201's THIRD live binding in this run (5071, 5075, then here), and the rendered registrar allows
+# exactly three per extension — a fourth is answered 503, not evicted. A step that registers 201 from
+# another port before this one has to retire one of them, or this REGISTER is refused and the caller
+# reaching the mailbox is a stranger rather than a phone of ours.
+register_phone office.test 201 "$password_201" 30s 5078 || {
+  tail -n 40 "$work/sipp-register-201-5078.log" >&2
+  fail "extension 201 did not register from the port it calls the mailbox from"
+}
+registered_source=""
+for _ in $(seq 40); do
+  registered_source="$(api_call GET /extensions/registrations |
+    jq -r '[.[] | select(.number == "201") | .contacts[] | .source // empty |
+      select(test(":5078;"))] | first // empty')"
+  if [ -n "$registered_source" ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ -n "$registered_source" ] ||
+  fail "extension 201's binding from port 5078 never reached siphon-pbx with a source, so the anchored \
+leg cannot be told from a carrier's"
+anchor_mailbox="$(api_call GET /extensions | jq -r '.[] | select(.number == "202") | .mailbox')"
+[ -n "$anchor_mailbox" ] && [ "$anchor_mailbox" != null ] ||
+  fail "extension 202 has no mailbox of its own to take the message"
+call_id="e2e-anchor-nat-$run@example.invalid"
+cp "$here/invite_anchor_nat_uac.xml" "$work/scenarios/invite_anchor_nat_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+engine_lines_before="$(engine_log | wc -l)"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_anchor_nat_uac.xml \
+  -i 127.0.0.1 -p 5078 -mi 127.0.0.1 -mp 6078 \
+  -s 202 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "the call from a phone behind NAT to an offline extension did not reach its mailbox"
+fi
+# What the engine wrote is the assertion this step exists for, and it is the engine's own count rather than
+# ours: a leg whose caller is refused at the gate records `duration_ms=0` with the writer loop never having
+# run, which is the live signature exactly.
+recorded_ms=""
+for _ in $(seq 30); do
+  recorded_ms="$(engine_log | tail -n +"$((engine_lines_before + 1))" |
+    grep -o 'recording closed.*' | grep -o 'duration_ms=[0-9]\+' | cut -d= -f2 | tail -n 1)"
+  [ -n "$recorded_ms" ] && break
+  sleep 1
+done
+[ -n "$recorded_ms" ] || fail "siphon-rtp reported no recording at all for the anchored call"
+[ "$recorded_ms" -gt 0 ] ||
+  fail "siphon-rtp recorded ${recorded_ms}ms of audio: an anchored leg gates its one party on a single \
+address, and a phone behind NAT sends from an address its SDP does not name"
+# The caller's media reaching the engine at all, so the figure above is about admission and not about a
+# caller that never spoke. Read off the LAST near leg in the window: a dial that found no contact releases
+# its own allocation before the mailbox answers, so the anchor's summary is the later one.
+#
+# `packets_dropped` is deliberately NOT the discriminator here, and cannot be: an anchored leg is delivered
+# to the media pipeline through a redirected endpoint, and the pipeline logs its own gate refusals at debug
+# without counting them, so the CDR reads zero whether the audio was admitted or refused. On the bridged
+# leg above the same refusal does count, which is why that step can assert it and this one cannot.
+call_legs="$(engine_log | tail -n +"$((engine_lines_before + 1))" | grep 'leg="near"' || true)"
+anchor_in="$(printf '%s\n' "$call_legs" | grep -o 'packets_in=[0-9]\+' | cut -d= -f2 | tail -n 1)"
+[ -n "$anchor_in" ] || fail "siphon-rtp reported no near leg for the anchored call: $call_legs"
+[ "$anchor_in" -gt 0 ] ||
+  fail "no media from the caller reached the relay at all, so this step proves nothing: $call_legs"
+printf '   (caller sent %s packets, the engine wrote %s ms of them)\n' "$anchor_in" "$recorded_ms"
+record="$(call_record "$call_id")"
+jq -e --arg mailbox "$anchor_mailbox" '.final_code == 200 and .flow_id == null and .flow_version == 0
+  and .dialled_number == "202" and .outcome.outcome == "voicemail_left"
+  and .outcome.mailbox == $mailbox and .outcome.duration_ms > 1000' \
+  <<<"$record" >/dev/null ||
+  fail "the call from a phone behind NAT left no playable message: $record"
+anchor_messages="$(api_call GET "/mailboxes/$anchor_mailbox/messages")"
+[ "$(jq length <<<"$anchor_messages")" = 1 ] ||
+  fail "202's mailbox holds $anchor_messages"
+jq -e '.[0].duration_ms > 1000' <<<"$anchor_messages" >/dev/null ||
+  fail "the message stored for the NAT'd caller holds no audio: $anchor_messages"
+api_call DELETE "/mailboxes/$anchor_mailbox/messages/$(jq -r '.[0].id' <<<"$anchor_messages")" >/dev/null
 
 step "the extension's own SIP trace holds its REGISTER, called a registration and not a call"
 # The capture is attributed from the message itself: the REGISTER names the organisation's SIP domain

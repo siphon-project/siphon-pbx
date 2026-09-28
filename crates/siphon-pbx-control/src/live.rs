@@ -2,7 +2,7 @@
 
 use siphon_control_client::proto::sip::SipEvent;
 use siphon_control_client::{Call, ControlError, ControlErrorCode, PlayOptions, PlaySource};
-use siphon_pbx_core::siphon_sip::ANCHOR_PROFILE;
+use siphon_pbx_core::siphon_sip::{ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE};
 use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
@@ -59,10 +59,10 @@ impl CallControl for LiveCall {
                 .map_err(verb_error)
         })
     }
-    fn answer_anchored(&self) -> VerbFuture<'_> {
+    fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                .answer_anchored(Some(ANCHOR_PROFILE), None)
+                .answer_anchored(Some(anchor_profile(caller)), None)
                 .await
                 .map_err(verb_error)
         })
@@ -283,6 +283,23 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
     }
 }
 
+/// The media profile an anchored answer names, which is what gates and aims the caller's own leg at the
+/// relay.
+///
+/// An anchored answer is one leg — the caller, with the engine as the far side — so unlike a dial there is
+/// no second party whose gate could be loosened by getting this wrong in the other direction. What is at
+/// stake is only whether the caller is heard at all: a phone of ours puts its LAN address in `c=` and
+/// sends from its NAT's public binding, so the gate has to be built on the address its signalling came
+/// from or the relay refuses everything it sends and plays the prompt at an address nobody is at. A
+/// carrier signals an address its media really leaves, and gating that one on its signalling address
+/// would be a guess where the signalled address is a fact, so it keeps the plain anchor.
+fn anchor_profile(caller: CallerOrigin) -> &'static str {
+    match caller {
+        CallerOrigin::RegisteredPhone => PHONE_ANCHOR_PROFILE,
+        CallerOrigin::Elsewhere => ANCHOR_PROFILE,
+    }
+}
+
 /// The `dial` arguments for ringing `aors` as B-legs, for at most `timeout_ms`.
 ///
 /// Always anchored at siphon-rtp: the phone is offered the relay's address and the transport a desk
@@ -456,6 +473,22 @@ mod tests {
         assert!(target.get("from").is_none(), "no from: {target}");
         assert!(target.get("p_asserted_identity").is_none());
     }
+
+    #[test]
+    fn a_prompt_leg_for_one_of_our_phones_is_anchored_on_where_its_signalling_came_from() {
+        // The silent-mailbox fault: an internal call that nobody answered reached voicemail, the greeting
+        // and the beep went to the LAN address the phone signalled, and the stored message held no audio.
+        // The same defect as the call out, one leg in instead of two.
+        assert_eq!(
+            anchor_profile(CallerOrigin::RegisteredPhone),
+            PHONE_ANCHOR_PROFILE,
+            "a phone of ours sends its media from its NAT's binding, not from the address it signalled"
+        );
+        // A carrier's call, delivered to an announcement, an IVR menu or a mailbox: its media really
+        // leaves the address it signalled, so it keeps the gate that address earns.
+        assert_eq!(anchor_profile(CallerOrigin::Elsewhere), ANCHOR_PROFILE);
+    }
+
     #[test]
     fn a_ring_is_anchored_at_the_relay() {
         let arguments = ring_arguments(&["sip:201@office.test".to_owned()], 20_000);

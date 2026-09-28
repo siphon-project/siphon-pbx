@@ -29,7 +29,30 @@ pub const CREDENTIAL_QUERY: &str =
 /// single leg's audio at siphon-rtp so the app can play prompts, collect DTMF and record; it is the
 /// plain (no WebSocket, no AI DSP) counterpart of the built-in `voice_ai` bridge. Without this rendered
 /// entry the app would fall back to `voice_ai`, whose bridge and DSP flags do not belong on a prompt leg.
+///
+/// For a caller that **is** one of the organisation's own phones, see [`PHONE_ANCHOR_PROFILE`]: this one
+/// keeps the gate a signalled address earns, which is right for a carrier and wrong for a phone behind
+/// NAT.
 pub const ANCHOR_PROFILE: &str = "ivr_anchor";
+
+/// The same anchor as [`ANCHOR_PROFILE`], for a prompt leg whose caller is one of the organisation's own
+/// phones: an internal call that reached a mailbox, an IVR menu dialled from a desk phone.
+///
+/// It exists for the reason [`PHONE_TO_TRUNK_PROFILE`] does, one leg further in. A phone behind NAT puts
+/// its LAN address in `c=` and then sends its media from its NAT's public binding, so a gate built on the
+/// signalled address matches nothing it will ever send: the greeting goes to an address nobody is at, the
+/// caller's audio is refused, and the recording is a WAV header with no samples in it. Every counter, the
+/// SDP and the SIP ladder read healthy throughout, which is the whole difficulty of the fault.
+///
+/// **Why a carrier is left on [`ANCHOR_PROFILE`]:** a carrier delivering or diverting a call signals an
+/// address its media really leaves, so gating it on the address its signalling came from would be a guess
+/// where the signalled address is a fact. The gate is narrowed for the party that needs it, never widened
+/// for everybody.
+///
+/// The one field is on the **`answer`** half here, not the `offer` half a dial uses — an anchored answer
+/// has one party and siphon-sip reads that half for it. [`MediaProfile`] has the mapping and why it
+/// differs.
+pub const PHONE_ANCHOR_PROFILE: &str = "phone_anchor";
 
 /// The profile a call out is dialled with when the caller is **not** one of the organisation's own
 /// phones — a carrier delivering a call that a flow forwards on. A trunk takes plain RTP, while a desk
@@ -902,6 +925,20 @@ struct Engine<'a> {
 /// half alone and applies it to both legs, so it cannot be set for one party only. Writing the two
 /// halves as copies of each other therefore describes one party twice and the other never, which is
 /// exactly how a call out from a NAT'd phone came to carry no audio at all.
+///
+/// **An anchored answer maps the other way round, and there is no second party to describe.** A dial is
+/// two legs and an anchored answer is one — the caller, with the engine itself as the far side — and
+/// siphon-sip reads the **`answer`** half for it: `answer_first_prepare` (siphon-sip v1.11.0,
+/// `src/dispatcher/b2bua/handover.rs`) takes `entry.answer.clone()` and fills its `received_from` from
+/// the A-leg's own source address, which the verb read off that leg's transport. The `offer` half is not
+/// read at all on that path. So the same field means "the caller" on the `offer` half of a dial and on
+/// the `answer` half of an anchor, and writing it into the half whose *name* matches the verb would put
+/// it on the party that is not there.
+///
+/// `flags` needs no such care on an anchored leg, and could not help it anyway: siphon-rtp builds a
+/// single-leg call's ingress gate as `SourceFilter::Exact` unconditionally (0.9.x,
+/// `crates/siphon-rtp-engine/src/engine/promote.rs`), so `symmetric` is not consulted there. The source
+/// hint is the only thing that moves that gate, which is why it is the only thing set.
 #[derive(Serialize)]
 struct MediaProfile {
     offer: NgFlags,
@@ -930,8 +967,9 @@ struct NgFlags {
     /// rtpengine's `received-from`, to gate and aim that party's leg.
     ///
     /// **Which party depends on the half this sits in**, and it is not the half's own party: on the
-    /// `offer` half it is the caller's address, on the `answer` half the dialled party's. See
-    /// [`MediaProfile`] and [`PHONE_RECEIVED_FROM`].
+    /// `offer` half it is the caller's address, on the `answer` half the dialled party's — on a dial. On
+    /// an anchored answer there is only the caller, and the `answer` half is the half that carries it.
+    /// See [`MediaProfile`] and [`PHONE_RECEIVED_FROM`].
     #[serde(skip_serializing_if = "is_false")]
     received_from: bool,
 }
@@ -962,7 +1000,8 @@ const PHONE_GATE: &str = "symmetric";
 /// Whether a phone's own leg carries `received-from`: the address siphon-sip saw that phone's
 /// signalling arrive from. Set on the half of the profile that faces the phone, whichever that is —
 /// the `answer` half when the phone is the party being dialled, the `offer` half when the phone is the
-/// caller and a carrier is being dialled ([`PHONE_TO_TRUNK_PROFILE`]).
+/// caller and a carrier is being dialled ([`PHONE_TO_TRUNK_PROFILE`]), and the `answer` half again when
+/// the phone is the caller and nobody is being dialled at all ([`PHONE_ANCHOR_PROFILE`]).
 ///
 /// Worth carrying now that the hop prepends the phone's real address (see [`TlsListener`]); before that
 /// the hint was the proxy's own, which is no phone's media source and a worse guess than the private one.
@@ -989,22 +1028,34 @@ const PHONE_GATE: &str = "symmetric";
 /// audio at all: the caller's leg is gated on the private address the phone signalled, which matches
 /// nothing it will ever send. A phone whose media leaves a different public address than its signalling
 /// is no worse off than it already is, and every other phone starts being heard.
+///
+/// **On [`PHONE_ANCHOR_PROFILE`] the hint is the gate too, and there it is not even a choice:** siphon-rtp
+/// builds a single-leg call's gate as `Exact` whatever `flags` says, so the hint is the only thing that can
+/// move it off the address the phone signalled.
 const PHONE_RECEIVED_FROM: bool = true;
 
 /// The plain single-leg anchor: strip ICE and DTLS (a SIP desk phone offers neither) and let siphon-rtp
-/// own the o= line, on both directions. See [`ANCHOR_PROFILE`].
-fn anchor_profile() -> MediaProfile {
-    let flags = || NgFlags {
+/// own the o= line, on both directions.
+///
+/// `caller_source_hint` names the party it governs rather than the half it is written into, as
+/// [`bridged_profile`]'s two do — but here there is only one party, and for an anchored answer the half
+/// siphon-sip reads for it is the `answer` half ([`MediaProfile`]). The `offer` half is deliberately left
+/// without it: nothing on the anchored path reads that half, and a call that grows a second party later
+/// (a bridge onto the anchor) would have it face that party instead of this one, so writing it there would
+/// be a hint aimed at whoever turns up. See [`ANCHOR_PROFILE`], [`PHONE_ANCHOR_PROFILE`],
+/// [`PHONE_RECEIVED_FROM`].
+fn anchor_profile(caller_source_hint: bool) -> MediaProfile {
+    let flags = move |received_from: bool| NgFlags {
         ice: "remove",
         dtls: "off",
         replace: vec!["origin"],
         transport_protocol: None,
         flags: Vec::new(),
-        received_from: false,
+        received_from,
     };
     MediaProfile {
-        offer: flags(),
-        answer: flags(),
+        offer: flags(false),
+        answer: flags(caller_source_hint),
     }
 }
 
@@ -1242,7 +1293,11 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             },
             reap_orphans_at_startup: true,
             profiles: BTreeMap::from([
-                (ANCHOR_PROFILE, anchor_profile()),
+                (ANCHOR_PROFILE, anchor_profile(false)),
+                // The same anchor for a caller that is one of our own phones: it takes the hint, because
+                // its `c=` is a LAN address and the single-leg gate is built on that address unless a
+                // hint replaces it.
+                (PHONE_ANCHOR_PROFILE, anchor_profile(PHONE_RECEIVED_FROM)),
                 // Neither party takes a hint: a carrier's media often leaves a different address than
                 // its signalling, so the hint would aim the relay at the wrong host for the whole
                 // pre-latch window — and gate it there, which is worse.
@@ -1597,10 +1652,14 @@ mod tests {
             );
         }
         // The single anchored leg names no transport: it keeps whatever the one side asked for.
-        assert!(
-            profiles[ANCHOR_PROFILE]["offer"]["transport_protocol"].is_null(),
-            "the prompt anchor does not force a transport"
-        );
+        for anchor in [ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE] {
+            for direction in ["offer", "answer"] {
+                assert!(
+                    profiles[anchor][direction]["transport_protocol"].is_null(),
+                    "the prompt anchor does not force a transport ({anchor}, {direction})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1628,10 +1687,14 @@ mod tests {
                      ({carrier}, {direction})"
                 );
             }
-            assert!(
-                profiles[ANCHOR_PROFILE][direction]["flags"].is_null(),
-                "the prompt anchor keeps the strict gate ({direction})"
-            );
+            // Both anchors keep the strict gate. On a single-leg call siphon-rtp does not consult the
+            // gate policy at all, so `symmetric` here would read as a loosening that never happens.
+            for anchor in [ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE] {
+                assert!(
+                    profiles[anchor][direction]["flags"].is_null(),
+                    "the prompt anchor keeps the strict gate ({anchor}, {direction})"
+                );
+            }
         }
     }
 
@@ -1646,15 +1709,17 @@ mod tests {
                 "the relay aims at the phone's real address, not the LAN address it signalled \
                  ({direction})"
             );
-            // A carrier's media often leaves a different address than its signalling, and a prompt leg
-            // is answered locally, so neither takes the hint.
+            // A carrier's media often leaves a different address than its signalling, so it takes no
+            // hint — on a bridged leg here, and on the prompt anchor it is answered with (the anchor a
+            // phone's own call takes is [`PHONE_ANCHOR_PROFILE`], asserted on its own below).
             assert!(
                 profiles[TRUNK_PROFILE][direction]["received_from"].is_null(),
                 "a carrier leg carries no source hint ({direction})"
             );
             assert!(
                 profiles[ANCHOR_PROFILE][direction]["received_from"].is_null(),
-                "the prompt anchor carries no source hint ({direction})"
+                "the anchor a caller that is not one of our phones is answered with carries no source \
+                 hint ({direction})"
             );
         }
         // The hint tightens where the relay aims; it does not tighten the gate, which stays open until a
@@ -1697,6 +1762,39 @@ mod tests {
                 profiles[TRUNK_PROFILE][direction]["received_from"].is_null(),
                 "a call out from anywhere but our own phones takes no hint ({direction})"
             );
+        }
+    }
+
+    #[test]
+    fn a_prompt_leg_answered_for_one_of_our_phones_is_gated_on_where_its_signalling_came_from() {
+        // The silent-mailbox fault, and the same shape as the call-out one above with one leg instead of
+        // two: an anchored leg was answered under a profile that gated it on the private address the
+        // phone put in `c=`, so the greeting went to an address nobody was at, every packet the caller
+        // sent was refused, and the stored message was a WAV header with no samples in it. The call
+        // answered, the SDP was right and the SIP ladder was right the whole way through.
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        let phone_anchor = &profiles[PHONE_ANCHOR_PROFILE];
+        assert_eq!(
+            phone_anchor["answer"]["received_from"].as_bool(),
+            Some(true),
+            "an anchored answer has one party and siphon-sip reads the answer half for it, so that is \
+             the half that gates and aims the caller's own leg"
+        );
+        assert!(
+            phone_anchor["offer"]["received_from"].is_null(),
+            "nothing reads the offer half of an anchor, and a second party bridged onto it later would \
+             be the one it faced"
+        );
+        // Otherwise it is the plain anchor, field for field: one party's leg, kept on whatever transport
+        // it asked for, with the relay owning the o= line.
+        for direction in ["offer", "answer"] {
+            for field in ["ice", "dtls", "replace", "transport_protocol", "flags"] {
+                assert_eq!(
+                    phone_anchor[direction][field], profiles[ANCHOR_PROFILE][direction][field],
+                    "the two anchors differ only in the source hint ({direction}, {field})"
+                );
+            }
         }
     }
 

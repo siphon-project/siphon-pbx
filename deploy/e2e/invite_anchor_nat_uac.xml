@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  One of the organisation's own phones, behind NAT, dials an extension nobody answers: the call falls
+  through to that extension's mailbox, which answers it and anchors its audio at the relay.
+
+  **The `c=` line is the point of this scenario, exactly as it is in `invite_out_nat_uac.xml`.** It names
+  192.0.2.50 (RFC 5737 documentation space) while the media leaves SIPp's own address, the way a desk phone
+  signals its LAN address and then sends from its NAT's public binding. Every other scenario that reaches a
+  prompt or a mailbox signals the address it sends from, which is why none of them could catch an anchored
+  leg gated on the signalled address: the greeting and the beep are played toward an address nobody is at,
+  every packet the caller sends is refused, and the stored message is a WAV header with no samples in it —
+  while the SIP ladder, the codecs and the call record all read healthy.
+
+  The port is left as the real `[media_port]`: siphon-rtp never gates the port, so the address is the whole
+  of the fault and keeping one variable makes the failure unambiguous.
+
+  This runs from the same local port a REGISTER ran from just before it, and that is load-bearing: the
+  caller is recognised as one of our phones only through the source its binding was registered from
+  (`sip:<ip>:<port>;transport=<proto>`), and that recognition is what chooses the anchor's media profile.
+  From any other port the caller is a carrier as far as the resolver is concerned, and the anchored leg
+  keeps the gate a carrier's signalled address earns — which is the bug, not the fix.
+
+    -s <number>              the dialled extension, the Request-URI's user part
+    -cid_str <id>            the Call-ID, so the test can look the call up afterwards
+    -mi/-mp                  where the caller's RTP really comes from, for the pcap it plays
+-->
+<scenario name="A phone behind NAT reaches an extension's mailbox">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@office.test SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: <sip:201@office.test>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@office.test>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:201@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP4 192.0.2.50
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="183" optional="true" />
+  <recv response="180" optional="true" />
+
+  <recv response="200" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@office.test SIP/2.0
+[last_Via:]
+From: <sip:201@office.test>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@office.test>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The PBX holds the first audio back for a settling pause after answering, so the beep does not land
+       in a media path that is not up yet. Wait that out and the beep with it, or the audio below starts
+       before the recording is open. -->
+  <pause milliseconds="2500" />
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <!-- Long enough that a recording carrying audio is unmistakable from one that is not. -->
+  <pause milliseconds="2500" />
+  <send retrans="500"><![CDATA[
+BYE sip:[service]@office.test SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: <sip:201@office.test>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@office.test>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <recv response="200" />
+
+</scenario>
