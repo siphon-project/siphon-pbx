@@ -42,7 +42,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   language model beside its voices.** Until now every provider was a synthesiser: the kind said which
   dialect to speak and the path was always the one that turns text into audio. It is now the pair that
   decides where a call goes — one account, one base URL and one sealed key can speak text on one path and
-  recognise it on another — and `anthropic` joins the kinds, serving a language model and nothing else.
+  recognise it on another — and a fourth kind joins them, the `v1/messages` dialect, serving a language
+  model and nothing else.
   Recognisers and language models are set up as **models** beside the existing voices, on the same
   providers, with the same credential handling: sealed under the master key, write-only through the API,
   never in a URL, and only ever sent over HTTPS or to a loopback address written out, enforced in Rust and

@@ -14,15 +14,17 @@
 --
 -- Expanding: it adds one table and widens one CHECK, so a release that knows nothing of either keeps
 -- running. The one thing an older release cannot do is READ a provider whose kind is the newly allowed
--- 'anthropic' — its ProviderKind::from_stored reports a corrupt row — which affects the AI providers
+-- 'messages-api' — its ProviderKind::from_stored reports a corrupt row — which affects the AI providers
 -- page of an organisation that configured one and nothing else. Calls, flows and registration are
 -- untouched, so this is not worth gating a rollback on.
 
--- 'anthropic' joins the kinds. It serves a language model and nothing else, which is why it could not
+-- 'messages-api' joins the kinds: the `v1/messages` dialect, named for its interface rather than for the
+-- company that publishes it, as every kind here is. It serves a language model and nothing else, which is
+-- why it could not
 -- be configured at all until there was a capability to configure it for.
 ALTER TABLE ai_providers DROP CONSTRAINT ai_providers_kind_check;
 ALTER TABLE ai_providers ADD CONSTRAINT ai_providers_kind_check
-    CHECK (kind IN ('cartesia', 'deepgram', 'openai-compatible', 'anthropic'));
+    CHECK (kind IN ('cartesia', 'deepgram', 'openai-compatible', 'messages-api'));
 
 CREATE TABLE ai_models (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

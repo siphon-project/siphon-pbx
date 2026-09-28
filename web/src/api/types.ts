@@ -381,7 +381,7 @@ export interface Prompt {
 
 /** Which provider interface an endpoint speaks. It is the dialect, not the company: an endpoint on your
  *  own hardware that serves the same route is reached with the same kind and a base URL of its own. */
-export type AiProviderKind = "cartesia" | "deepgram" | "openai-compatible" | "anthropic";
+export type AiProviderKind = "cartesia" | "deepgram" | "openai-compatible" | "messages-api";
 
 /** What a provider is set up to do. A provider is a kind *and* a capability: the pair decides which
  *  path a call goes to and, the part that matters to whoever agrees to it, what leaves the machine. */
