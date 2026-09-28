@@ -31,6 +31,29 @@ pub enum VerbError {
     Connection(String),
 }
 
+/// Where the caller already is when a dial is placed, and so what the phone that answers is joined to.
+///
+/// A caller **still waiting** is *connected*: siphon-sip answers it with the winning branch's own answer
+/// and the pair becomes an ordinary two-leg call. That is the better telephony wherever it is available —
+/// nothing is answered before the far end picks up, and the caller hears the callee's own ringback — so a
+/// flow that rings before it plays anything keeps it.
+///
+/// A caller the flow has **already answered and anchored** at the media engine, to play it a greeting or
+/// a menu, cannot be connected: siphon-sip refuses a connecting dial on an answered call, deliberately,
+/// because answering first is what that refusal exists to prevent. That refusal is also why a flow whose
+/// ring came after a prompt rang nobody at all — the commonest shape a PBX flow has. Such a caller is
+/// *bridged* instead: each phone is siphon-sip's own outbound leg, the caller hears a ringback on its
+/// anchor from the first `180` on, and the phone that answers is joined to the caller's existing dialog.
+/// `dial {on_answer: "bridge"}`, siphon-sip 1.11.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenAnswered {
+    /// The caller is still waiting: its answer is the answer of whichever branch picks up.
+    ConnectTheWaitingCaller,
+    /// The caller has been answered and its media is anchored at the engine: the branch that picks up is
+    /// bridged onto that anchor, and the caller hears a ringback until it does.
+    BridgeOntoTheCallersAnchor,
+}
+
 /// A verb's reply, once it arrives.
 pub type VerbFuture<'a> = Pin<Box<dyn Future<Output = Result<(), VerbError>> + Send + 'a>>;
 pub type RecordingFuture<'a> = Pin<Box<dyn Future<Output = Result<String, VerbError>> + Send + 'a>>;
@@ -89,12 +112,16 @@ pub trait CallControl: Send + Sync + 'static {
     /// is owed a BYE (RFC 3261 §15). `reason` reaches siphon-sip's log and its CDR, which records the
     /// call as ended by the control plane with no response code.
     fn drop_call(&self, reason: &'static str) -> VerbFuture<'_>;
-    /// Ring these address-of-record targets as B-legs of the still-unanswered caller for at most
-    /// `timeout_ms`; siphon-sip forks to each registered contact and, on the first answer, answers the
-    /// caller and bridges the pair itself. The outcome arrives as events, not this reply: a ring event
+    /// Ring these address-of-record targets as B-legs of the caller for at most `timeout_ms`;
+    /// siphon-sip forks to each registered contact and, on the first answer, joins that phone to the
+    /// caller itself. The outcome arrives as events, not this reply: a ring event
     /// ([`crate::actor::CallInput::RingAnswered`] / `RingBusy` / `RingUnavailable` / `RingNoAnswer`).
     /// A reply of `Ok` only means the ring was accepted and is under way. Every ring is anchored at
     /// the relay, whatever it rings and however many targets it resolves to.
+    ///
+    /// `when_answered` is not a preference: a caller that has been answered and one that is still
+    /// waiting are joined to the phone in two different ways, and asking for the wrong one is refused
+    /// outright. See [`WhenAnswered`].
     ///
     /// `headers` ride on every branch. Empty for an ordinary ring; a divert to an extension puts the
     /// diversion headers there, so the phone can show whose call it is forwarding.
@@ -103,6 +130,7 @@ pub trait CallControl: Send + Sync + 'static {
         aors: Vec<String>,
         timeout_ms: u64,
         headers: Vec<(String, String)>,
+        when_answered: WhenAnswered,
     ) -> VerbFuture<'_>;
     /// Place the call out through the trunks in `legs`, trying them in order until one takes it. The
     /// outcome arrives as the same events a ring does; which family the flow reads them as is the
@@ -117,6 +145,7 @@ pub trait CallControl: Send + Sync + 'static {
         legs: Vec<OutboundLeg>,
         caller: CallerOrigin,
         timeout_ms: u64,
+        when_answered: WhenAnswered,
     ) -> VerbFuture<'_>;
     /// Answer the caller with a voice bot as its media far side: the media engine dials `ws_uri`, decodes
     /// the leg's audio into linear PCM for the bot and encodes the bot's audio back into RTP toward the

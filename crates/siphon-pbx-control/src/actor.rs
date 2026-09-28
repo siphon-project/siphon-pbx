@@ -26,7 +26,7 @@ use tokio::time::Instant;
 use crate::clock::Clock;
 use siphon_pbx_flow::model::CallerId;
 
-use crate::control::{CallControl, CallerOrigin, OutboundLeg, VerbError};
+use crate::control::{CallControl, CallerOrigin, OutboundLeg, VerbError, WhenAnswered};
 use crate::diversion;
 use crate::history::CallHistory;
 use crate::incoming::IncomingCall;
@@ -362,6 +362,8 @@ pub async fn run(
         sip_call_id,
         timers: Timers::default(),
         answered: false,
+        anchored: false,
+        dial_answer_reported: false,
         ringing: Vec::new(),
         dialled_at: Vec::new(),
         legs: crate::legs::Legs::default(),
@@ -523,6 +525,12 @@ struct Calling<'a> {
     timers: Timers,
     /// Whether the caller has been answered: once it has, ending the call is a hang-up, not a reject.
     answered: bool,
+    /// Whether the caller is answered **and** its media is anchored at the engine, which is what a ring
+    /// has to bridge a phone onto rather than connect it to. Not the same fact as [`Self::answered`],
+    /// and reading one for the other is how a ring after a prompt came to be refused: the flow's own
+    /// answer anchors the caller, while a dial that answered leaves it bridged to the phone that took
+    /// the call, which is not an anchor anything else can be joined to.
+    anchored: bool,
     /// The extensions of the ring now under way, in the order they were dialled.
     ringing: Vec<siphon_pbx_flow::ids::ExtensionId>,
     /// The address-of-record each of those extensions was dialled at, so the branch that answers — which
@@ -535,6 +543,9 @@ struct Calling<'a> {
     /// outcome the flow is waiting for. One field rather than a flag per family: two flags can both be
     /// set, and a call cannot be two kinds of dial at once.
     dialling: Option<Dialling>,
+    /// Whether the dial now under way has already had its answer given to the flow. Reset with every
+    /// dial by [`Calling::placing_a_dial`], so the two always move together.
+    dial_answer_reported: bool,
     recording: Option<ActiveRecording>,
     /// The voice session open for the block now running, while one is. Closed as soon as the flow leaves
     /// that block, so a late report names nothing.
@@ -595,6 +606,29 @@ enum Step {
 }
 
 impl Calling<'_> {
+    /// How a dial placed now has to hand its answer to the caller.
+    ///
+    /// The one question every dial on this call asks, and the answer is a property of the caller rather
+    /// than of what is being dialled: a phone, a carrier and a diverted-to destination are all joined to
+    /// an answered caller the same way. See [`WhenAnswered`].
+    /// Note that a dial of `kind` is going out, which is both what says which family of outcome the flow
+    /// is waiting for and what makes the next answer this call's to report.
+    ///
+    /// One function rather than two assignments at each of the four dial sites: they have to move
+    /// together, and the one that was easy to forget is the one whose absence swallows an answer.
+    fn placing_a_dial(&mut self, kind: Dialling) {
+        self.dialling = Some(kind);
+        self.dial_answer_reported = false;
+    }
+
+    fn when_answered(&self) -> WhenAnswered {
+        if self.anchored {
+            WhenAnswered::BridgeOntoTheCallersAnchor
+        } else {
+            WhenAnswered::ConnectTheWaitingCaller
+        }
+    }
+
     /// Keep one branch of the dial as a leg of this call, and say whether the flow needs to hear about
     /// it.
     ///
@@ -663,10 +697,17 @@ impl Calling<'_> {
         if !answered {
             return None;
         }
-        if self.answered {
-            // The caller is answered already, so this is the second time it has been said (a
-            // `ChannelStateChange` beside the answer, or a re-INVITE). Recorded, not repeated to the
-            // flow, which would take the ring's answered port twice.
+        if self.dial_answer_reported {
+            // This dial's answer has already been given to the flow, so this is the second time it has
+            // been said (a `ChannelStateChange` beside the answer, or a re-INVITE). Recorded, not
+            // repeated, which would take the ring's answered port twice.
+            //
+            // Keyed on the **dial** having been answered and not on the caller being answered. The two
+            // came to the same thing while every dial rang a caller that was still waiting; once a ring
+            // can serve a caller a prompt has already answered, reading the caller's state here swallowed
+            // the ring's answer entirely — the phone rang, somebody picked up, and the flow was never
+            // told, so the call sat at the ring block until one of them gave up. Caught by the live
+            // prompt-then-ring scenario, which is the only thing that exercises the two together.
             return None;
         }
         Some(self.answer_event())
@@ -711,6 +752,12 @@ impl Calling<'_> {
     /// answered by its third phone used to be recorded against its first.
     fn answer_event(&mut self) -> Event {
         self.answered = true;
+        self.dial_answer_reported = true;
+        // Whichever way the dial was placed, its answer leaves the caller joined to the phone that took
+        // the call: a connecting dial answered it with that phone's own answer, and a bridging dial
+        // re-pointed its media off the anchor onto the pair. Either way there is no anchor left for a
+        // further ring to bridge onto.
+        self.anchored = false;
         self.final_code = Some(200);
         match self.dialling {
             Some(Dialling::Divert) => Event::DivertAnswered,
@@ -905,6 +952,9 @@ impl Calling<'_> {
             Action::Answer => match self.control.answer_anchored(self.caller_origin).await {
                 Ok(()) => {
                     self.answered = true;
+                    // The answer is anchored, so a ring from here on bridges a phone onto that anchor
+                    // instead of connecting it. See `WhenAnswered`.
+                    self.anchored = true;
                     self.final_code = Some(200);
                     Step::Next
                 }
@@ -983,9 +1033,14 @@ impl Calling<'_> {
                 // named by the phone that took it rather than by the first extension of the group.
                 self.dialled_at = aors.iter().cloned().zip(targets.iter().cloned()).collect();
                 self.ringing = targets;
-                self.dialling = Some(Dialling::Ring);
+                self.placing_a_dial(Dialling::Ring);
                 let dialled = aors.join(", ");
-                match self.control.dial(aors, timeout_ms, Vec::new()).await {
+                let when_answered = self.when_answered();
+                match self
+                    .control
+                    .dial(aors, timeout_ms, Vec::new(), when_answered)
+                    .await
+                {
                     Ok(()) => Step::Next,
                     // A dial refused up front — no registered contact for the extension, or any other
                     // refusal — means it could not be reached: take the ring's unavailable port. (A
@@ -1008,6 +1063,7 @@ impl Calling<'_> {
                             tracing::info!(
                                 sip_call_id = self.sip_call_id,
                                 dialled,
+                                ?when_answered,
                                 %error,
                                 "no phone could be rung for the dialled extension; taking the ring's \
                                  unreachable port"
@@ -1081,10 +1137,11 @@ impl Calling<'_> {
                         directory,
                     ));
                 }
-                self.dialling = Some(Dialling::OutThroughTrunk);
+                self.placing_a_dial(Dialling::OutThroughTrunk);
+                let when_answered = self.when_answered();
                 match self
                     .control
-                    .dial_out(legs, self.caller_origin, timeout_ms)
+                    .dial_out(legs, self.caller_origin, timeout_ms, when_answered)
                     .await
                 {
                     Ok(()) => Step::Next,
@@ -1156,8 +1213,13 @@ impl Calling<'_> {
                         DiversionHeaders::Both,
                     );
                     self.ringing = vec![extension];
-                    self.dialling = Some(Dialling::Divert);
-                    match self.control.dial(vec![aor], timeout_ms, headers).await {
+                    self.placing_a_dial(Dialling::Divert);
+                    let when_answered = self.when_answered();
+                    match self
+                        .control
+                        .dial(vec![aor], timeout_ms, headers, when_answered)
+                        .await
+                    {
                         Ok(()) => Step::Next,
                         Err(error) => {
                             self.divert_failed(command, error, executor, services, directory)
@@ -1239,10 +1301,11 @@ impl Calling<'_> {
                             directory,
                         ));
                     }
-                    self.dialling = Some(Dialling::Divert);
+                    self.placing_a_dial(Dialling::Divert);
+                    let when_answered = self.when_answered();
                     match self
                         .control
-                        .dial_out(legs, self.caller_origin, timeout_ms)
+                        .dial_out(legs, self.caller_origin, timeout_ms, when_answered)
                         .await
                     {
                         Ok(()) => Step::Next,
@@ -2321,13 +2384,16 @@ mod tests {
         /// The reason siphon-sip was given for abandoning the call. Carried because the reason is what
         /// reaches siphon-sip's log and CDR, and the CDR is the only trace a dropped call leaves there.
         Drop(&'static str),
-        /// The addresses of record rung, and the headers every branch carried. The headers matter for a
-        /// divert: they are the whole of what tells the phone whose call it is being handed.
-        Dial(Vec<String>, Vec<(String, String)>),
-        /// The branches as the adapter built them, identity fields and all, and where the caller is:
-        /// what the dial verb carries is the whole point of a call out, and the caller's origin decides
-        /// the media profile both its legs are anchored under.
-        DialOut(Vec<OutboundLeg>, CallerOrigin),
+        /// The addresses of record rung, the headers every branch carried, and how the answer is to
+        /// reach the caller. The headers matter for a divert: they are the whole of what tells the phone
+        /// whose call it is being handed. The last is what decides whether the phone is rung at all: a
+        /// connecting dial on a caller a prompt has answered is refused outright.
+        Dial(Vec<String>, Vec<(String, String)>, WhenAnswered),
+        /// The branches as the adapter built them, identity fields and all, where the caller is, and how
+        /// the answer reaches it: what the dial verb carries is the whole point of a call out, the
+        /// caller's origin decides the media profile both its legs are anchored under, and a call out
+        /// placed after a prompt has to bridge exactly as a ring does.
+        DialOut(Vec<OutboundLeg>, CallerOrigin, WhenAnswered),
         /// Answered with a bot as the caller's far side: where the caller was (which names the media
         /// profile), and the address the engine was told to dial.
         AnswerWithBot(CallerOrigin, String),
@@ -2465,7 +2531,7 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::Dial(aors, _headers) => Some(aors),
+                    Verb::Dial(aors, _headers, _when_answered) => Some(aors),
                     _ => None,
                 })
                 .collect()
@@ -2477,7 +2543,23 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::Dial(_aors, headers) => Some(headers),
+                    Verb::Dial(_aors, headers, _when_answered) => Some(headers),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// How each dial — a ring, a divert or a call out — said its answer should reach the caller.
+        ///
+        /// The whole of the ring-after-a-prompt fix comes down to this argument, so it is asserted
+        /// rather than inferred from the fact that the call went on to work.
+        fn dial_answer_handling(&self) -> Vec<WhenAnswered> {
+            self.verbs()
+                .into_iter()
+                .filter_map(|verb| match verb {
+                    Verb::Dial(.., when_answered) | Verb::DialOut(.., when_answered) => {
+                        Some(when_answered)
+                    }
                     _ => None,
                 })
                 .collect()
@@ -2488,7 +2570,7 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::DialOut(legs, _caller) => Some(legs),
+                    Verb::DialOut(legs, _caller, _when_answered) => Some(legs),
                     _ => None,
                 })
                 .collect()
@@ -2500,7 +2582,7 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::DialOut(_legs, caller) => Some(caller),
+                    Verb::DialOut(_legs, caller, _when_answered) => Some(caller),
                     _ => None,
                 })
                 .collect()
@@ -2615,11 +2697,13 @@ mod tests {
             &self,
             legs: Vec<OutboundLeg>,
             caller: CallerOrigin,
-            timeout_ms: u64,
+            _timeout_ms: u64,
+            when_answered: WhenAnswered,
         ) -> VerbFuture<'_> {
-            self.record(Verb::DialOut(legs, caller));
-            // The outcome arrives the same way a ring's does, so the scripted result serves both.
-            self.dial(Vec::new(), timeout_ms, Vec::new())
+            self.record(Verb::DialOut(legs, caller, when_answered));
+            // The outcome arrives the same way a ring's does, so the scripted result serves both. The
+            // ring it delegates to must not record a second verb, so it is the future that is reused.
+            self.dial_result()
         }
 
         fn answer_with_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_> {
@@ -2676,8 +2760,19 @@ mod tests {
             aors: Vec<String>,
             _timeout_ms: u64,
             headers: Vec<(String, String)>,
+            when_answered: WhenAnswered,
         ) -> VerbFuture<'_> {
-            self.record(Verb::Dial(aors, headers));
+            self.record(Verb::Dial(aors, headers, when_answered));
+            self.dial_result()
+        }
+    }
+
+    impl FakeControl {
+        /// What every dial — a ring, a divert or a call out — settles to, and the events that follow it.
+        ///
+        /// Shared so a call out records the one verb it placed: it used to reach this through `dial`,
+        /// which recorded a second, empty ring beside it.
+        fn dial_result(&self) -> VerbFuture<'_> {
             let result = self.dial.clone();
             // An accepted dial is followed by its scripted ring outcome; an answered ring then bridges
             // the pair, so the call runs until the caller hangs up (delivered here as its end). A dial
@@ -3514,7 +3609,7 @@ mod tests {
             .verbs
             .iter()
             .find_map(|verb| match verb {
-                Verb::Dial(_aors, headers) => Some(headers.clone()),
+                Verb::Dial(_aors, headers, _) => Some(headers.clone()),
                 _ => None,
             })
             .expect("a ring was placed");
@@ -3808,6 +3903,172 @@ mod tests {
                 leg.sip_call_id
             );
         }
+    }
+
+    /// A greeting, then the department, then the mailbox: the shape that could not ring anybody.
+    fn greeting_then_ring_group(extensions: &[&str]) -> Flow {
+        flow(
+            vec![
+                node(
+                    "welcome",
+                    Block::Announcement(Announcement {
+                        prompt: PromptId::from("welcome"),
+                    }),
+                ),
+                node(
+                    "desk",
+                    Block::RingGroup(siphon_pbx_flow::model::RingGroup {
+                        extensions: extensions.iter().map(|at| ExtensionId::from(*at)).collect(),
+                        strategy: siphon_pbx_flow::model::RingStrategy::All,
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "welcome"),
+                edge("welcome", port::NEXT, "desk"),
+                edge("desk", port::NO_ANSWER, "bye"),
+                edge("desk", port::BUSY, "bye"),
+                edge("desk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ring_after_a_prompt_bridges_the_caller_the_prompt_answered() {
+        // The live fault, in the one argument that caused it. The greeting answers and anchors the
+        // caller; a connecting dial is refused on an answered call, so every such call took the ring's
+        // unreachable port with the phone sitting idle and reached voicemail instantly. The dial has to
+        // ask for the answer to be bridged onto that anchor instead.
+        let finished = run_call(
+            Lookup::Live(greeting_then_ring_group(&["201", "202"])),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![branch_ended(
+                    "leg-1",
+                    "sip:201@office.test",
+                    LegOutcome::Answered,
+                    200,
+                )],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.dial_answer_handling,
+            vec![WhenAnswered::BridgeOntoTheCallersAnchor],
+            "a ring for a caller a prompt has answered must bridge, not connect"
+        );
+        // And it has to actually ring and connect, not merely carry the right argument.
+        assert_eq!(
+            finished.dials,
+            vec![vec![
+                "sip:201@office.test".to_owned(),
+                "sip:202@office.test".to_owned()
+            ]]
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bridged_phone_answering_reaches_the_flow_even_though_the_caller_was_answered_already()
+     {
+        // The second fault the live scenario found, and the one a fake hid. A bridging dial's answer
+        // arrives as `DialAnswered` and nothing else: the caller's own leg went to answered when the
+        // greeting answered it, so there is no channel state change beside it the way a connecting dial
+        // has. The dedupe that stops the flow being told twice was keyed on the caller being answered,
+        // which is now true *before* the dial — so the one report there was got swallowed, the phone rang,
+        // somebody picked up, and the flow sat at the ring block until one of them gave up.
+        //
+        // Hence no `ring:` here: `RingResult::Answered` would deliver a `RingAnswered` input as well,
+        // which is exactly the event the real rail does not send on this path, and the test would pass
+        // with the fault in place.
+        let finished = run_call(
+            Lookup::Live(greeting_then_ring_group(&["201"])),
+            handover(Some(NUMBER)),
+            Plan {
+                branches: vec![
+                    branch_created("leg-1", "sip:201@office.test"),
+                    branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
+                    CallInput::Ended {
+                        reason: "bye".to_owned(),
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(&record.outcome, Outcome::Answered { by } if by.as_str() == "201"),
+            "the phone that was bridged onto the answered caller must reach the flow as its answer: {:?}",
+            record.outcome
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ring_with_nothing_played_before_it_still_connects_the_waiting_caller() {
+        // The positive control, and the behaviour that must not be lost: a caller nobody has answered is
+        // connected to the phone that picks up, so nothing is answered before the far end does and the
+        // caller hears the callee's own ringback. Without this beside the test above, making every dial
+        // bridge would pass just as well.
+        let finished = run_call(
+            Lookup::Live(ring_group(&["201"])),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![branch_ended(
+                    "leg-1",
+                    "sip:201@office.test",
+                    LegOutcome::Answered,
+                    200,
+                )],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.dial_answer_handling,
+            vec![WhenAnswered::ConnectTheWaitingCaller]
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ring_after_a_prompt_that_nobody_answers_still_takes_the_no_answer_port() {
+        // The other half: a bridging dial that fails leaves the caller answered and owned, so the flow
+        // carries on from the ring's own port. Reported as the unreachable port with the phone idle
+        // before, which is how a working ring group came to look like a broken one.
+        let finished = run_call(
+            Lookup::Live(greeting_then_ring_group(&["201"])),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.dial_answer_handling,
+            vec![WhenAnswered::BridgeOntoTheCallersAnchor]
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(&record.outcome, Outcome::HungUp { node } if node.as_str() == "bye"),
+            "the ring's no-answer port is what the call left by: {:?}",
+            record.outcome
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -4300,6 +4561,9 @@ mod tests {
         dial_headers: Vec<Vec<(String, String)>>,
         dials_out: Vec<Vec<OutboundLeg>>,
         dial_out_callers: Vec<CallerOrigin>,
+        /// How each dial asked for its answer to reach the caller. The whole of the ring-after-a-prompt
+        /// fix is this one argument, so it is asserted rather than inferred from the call working.
+        dial_answer_handling: Vec<WhenAnswered>,
         prompts_played: Vec<PromptId>,
         records: Vec<CallRecord>,
         claims: Vec<(TenantId, String, jiff::Timestamp)>,
@@ -4367,6 +4631,7 @@ mod tests {
             dial_headers: control.dial_headers(),
             dials_out: control.dials_out(),
             dial_out_callers: control.dial_out_callers(),
+            dial_answer_handling: control.dial_answer_handling(),
             prompts_played: prompts.requested(),
             records: history.records(),
             claims: history.claims(),

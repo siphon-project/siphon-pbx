@@ -231,11 +231,12 @@ impl BlockKind {
 
     /// Whether a call that passes through the block has been answered by the time it leaves.
     ///
-    /// The one definition of it, because two things read it: the executor answers the caller before
-    /// the first audio, and the validator refuses a flow that puts a block needing an unanswered
-    /// caller after one of these. The signalling side rings a B-leg for a caller that is *still
-    /// waiting* and refuses to ring one that has been answered, so the distinction is not cosmetic —
-    /// it decides whether a block can work at all.
+    /// The one definition of it. What it decides is no longer whether a later block can work — a ring,
+    /// a ring group, a divert and a call out all serve an answered caller now, by bridging the leg that
+    /// answers onto the caller's anchor instead of connecting it (siphon-sip 1.11.1's
+    /// `dial {on_answer: "bridge"}`). What still turns on it is *how*: an answered caller is billed from
+    /// the answer and hears a ringback the PBX plays rather than the callee's own, so a flow that rings
+    /// before it plays anything is still the better shape where the author has the choice.
     pub fn answers_the_call(self) -> bool {
         matches!(
             self,

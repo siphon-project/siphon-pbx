@@ -301,10 +301,14 @@ which has no I/O, no clock and no dependency on the SIP stack or the control pla
   token. A call that arrives already forwarded keeps every hop and gains one; which of the two headers
   a carrier is sent is that trunk's own setting. The headers are built in the live adapter, not in the
   flow engine: what the flow decides is who forwarded the call, to where and why.
-- **Forwarding needs a caller that is still waiting.** A divert places a leg for an unanswered caller,
-  so the far end's own ringback reaches them and nothing is billed before anybody picks up. A block
-  that answers the call (announcement, IVR menu, queue, voicemail) therefore cannot precede one, and
-  the validator refuses such a flow rather than letting every call that reaches it fail.
+- **A caller that has been answered is bridged, not connected.** Every block that places a leg — ring,
+  ring group, divert, dial out — reaches the far end the same way, and how the answer gets back to the
+  caller depends on where the caller already is. One that is still waiting is *connected*: the far end's
+  own answer answers it, so its own ringback reaches the caller and nothing is billed before anybody picks
+  up. One that a prompt, a menu or a queue has already answered and anchored at the relay is *bridged*:
+  the leg is placed as a call of its own, the caller hears a ringback while it alerts, and the two are
+  joined when it answers. The adapter chooses from the caller's own state, so no block carries the
+  decision and no flow shape is refused for it.
 - **Variables and data sources.** A flow can set variables from static values, an HTTP lookup or
   built-in lookups (extension state, contact directory). Flows never run raw SQL; an administrator
   defines named data sources instead.

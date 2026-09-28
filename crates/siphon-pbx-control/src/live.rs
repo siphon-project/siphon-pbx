@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
 use crate::control::{
-    CallControl, CallerOrigin, OutboundLeg, RecordingFuture, VerbError, VerbFuture,
+    CallControl, CallerOrigin, OutboundLeg, RecordingFuture, VerbError, VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
@@ -113,10 +113,14 @@ impl CallControl for LiveCall {
         aors: Vec<String>,
         timeout_ms: u64,
         headers: Vec<(String, String)>,
+        when_answered: WhenAnswered,
     ) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                .command("dial", ring_arguments(&aors, timeout_ms, &headers))
+                .command(
+                    "dial",
+                    ring_arguments(&aors, timeout_ms, &headers, when_answered),
+                )
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -128,10 +132,14 @@ impl CallControl for LiveCall {
         legs: Vec<OutboundLeg>,
         caller: CallerOrigin,
         timeout_ms: u64,
+        when_answered: WhenAnswered,
     ) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                .command("dial", outbound_arguments(&legs, caller, timeout_ms))
+                .command(
+                    "dial",
+                    outbound_arguments(&legs, caller, timeout_ms, when_answered),
+                )
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -172,6 +180,32 @@ const DIAL_BRANCH: &str = "DialBranch";
 const DIAL_ANSWERED: &str = "DialAnswered";
 const DIAL_BRANCH_FAILED: &str = "DialBranchFailed";
 
+/// The `cause` a `DialBranchFailed` carries for a phone that answered a bridging dial and then could not
+/// be joined to the caller — it rejected the bridge's re-INVITE, or the bridge could not start at all.
+/// siphon-sip hangs that phone up and bridges the next phone to answer instead, so the dial carries on:
+/// this is one branch's outcome and never the ring's.
+///
+/// Recognised here but still stored as [`LegOutcome::Unrecognised`]. Naming it would widen the
+/// `call_legs.outcome` CHECK, which is a migration, and it would be the only thing in one. What it buys
+/// as it stands is that a perfectly ordinary ring group stops reporting a cause this release has never
+/// heard of.
+const BRIDGE_FAILED: &str = "bridge_failed";
+
+/// What a playback event's `origin` says when siphon-sip started the playback rather than the flow: the
+/// ringback a bridging dial plays to the answered caller while the phones alert (siphon-sip 1.11.1).
+///
+/// Reading it is not a nicety. The ringback's own `PlayFinished` is otherwise indistinguishable from a
+/// prompt's, so the flow would take a greeting it is still in the middle of as finished and step on while
+/// the ring it started is still running. And it is not a one-off: over a single ring the ringback is held
+/// back while a prompt plays, stopped before a bridge re-points the caller, and started again when a
+/// bridge fails and phones are still ringing.
+const RINGBACK: &str = "ringback";
+
+/// Whether a playback event is siphon-sip's own ringback rather than something the flow asked for.
+fn is_the_ringback(payload: &serde_json::Value) -> bool {
+    payload.get("origin").and_then(serde_json::Value::as_str) == Some(RINGBACK)
+}
+
 /// The branch a `DialBranch`, `DialAnswered` or `DialBranchFailed` payload names.
 ///
 /// A leg is its `leg_id` and the Call-ID its INVITE carries: without the Call-ID there is no way back to
@@ -209,13 +243,22 @@ fn branch(event: &str, payload: &serde_json::Value) -> Option<Branch> {
         _ => {
             let cause = text("cause").unwrap_or_default();
             let outcome = LegOutcome::parse(&cause).unwrap_or_else(|| {
-                tracing::warn!(
-                    event,
-                    cause,
-                    leg = leg_id,
-                    "a dial branch ended for a reason this release does not know; keeping the leg \
-                     without naming what happened to it"
-                );
+                if cause == BRIDGE_FAILED {
+                    tracing::debug!(
+                        leg = leg_id,
+                        "a phone answered and could not be bridged onto the caller, so it was hung up \
+                         and the next phone to answer is tried; this release keeps the leg without an \
+                         outcome of its own for that"
+                    );
+                } else {
+                    tracing::warn!(
+                        event,
+                        cause,
+                        leg = leg_id,
+                        "a dial branch ended for a reason this release does not know; keeping the leg \
+                         without naming what happened to it"
+                    );
+                }
                 LegOutcome::Unrecognised
             });
             Some(BranchEnd {
@@ -350,6 +393,17 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
                         None
                     }
                 }
+            }
+            // siphon-sip's own ringback, not the flow's prompt: the flow never asked for it and must not
+            // read its end as its greeting's. See [`RINGBACK`].
+            SipEvent::PlayFinished | SipEvent::PlayStarted if is_the_ringback(&event.payload) => {
+                tracing::debug!(
+                    channel = call.channel_id(),
+                    event = %event.kind,
+                    "the ringback the caller hears while the phones alert; the flow's own prompts are \
+                     the only playbacks it hears about"
+                );
+                None
             }
             SipEvent::PlayFinished => match event.play_finished() {
                 // The prompt was heard in full: the flow can move on.
@@ -494,6 +548,7 @@ fn ring_arguments(
     aors: &[String],
     timeout_ms: u64,
     headers: &[(String, String)],
+    when_answered: WhenAnswered,
 ) -> serde_json::Value {
     let targets: Vec<serde_json::Value> = aors
         .iter()
@@ -511,7 +566,26 @@ fn ring_arguments(
     if !headers.is_empty() {
         arguments["headers"] = header_object(headers);
     }
+    apply_when_answered(&mut arguments, when_answered);
     arguments
+}
+
+/// Say how the answer reaches the caller, on a dial of either kind.
+///
+/// A connecting dial names neither field. `connect` is the verb's own default, and `ringback` on a
+/// connecting dial is refused `bad_request` — rightly, because the caller is not answered and what it
+/// hears is the callee's own ringback, relayed.
+///
+/// A bridging dial asks for the ringback by `true` rather than by naming a preset. The caller **has** been
+/// answered, so from the end of the prompt until a phone picks up it would otherwise hear nothing at all,
+/// which reads as a dead call and gets hung up on. Which cadence a country expects is not a decision to
+/// make here with nothing to read it from, so `true` takes whichever preset siphon-sip ships as its
+/// default.
+fn apply_when_answered(arguments: &mut serde_json::Value, when_answered: WhenAnswered) {
+    if when_answered == WhenAnswered::BridgeOntoTheCallersAnchor {
+        arguments["on_answer"] = serde_json::json!("bridge");
+        arguments["ringback"] = serde_json::json!(true);
+    }
 }
 
 /// Headers as the control plane takes them: an object of strings.
@@ -543,6 +617,7 @@ fn outbound_arguments(
     legs: &[OutboundLeg],
     caller: CallerOrigin,
     timeout_ms: u64,
+    when_answered: WhenAnswered,
 ) -> serde_json::Value {
     let targets: Vec<serde_json::Value> = legs
         .iter()
@@ -563,7 +638,7 @@ fn outbound_arguments(
             target
         })
         .collect();
-    serde_json::json!({
+    let mut arguments = serde_json::json!({
         "targets": targets,
         "strategy": "sequential",
         "timeout": timeout_ms.div_ceil(1000).max(1),
@@ -580,7 +655,9 @@ fn outbound_arguments(
             CallerOrigin::RegisteredPhone => siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_PROFILE,
             CallerOrigin::Elsewhere => siphon_pbx_core::siphon_sip::TRUNK_PROFILE,
         },
-    })
+    });
+    apply_when_answered(&mut arguments, when_answered);
+    arguments
 }
 
 #[cfg(test)]
@@ -601,6 +678,7 @@ mod tests {
             }],
             CallerOrigin::RegisteredPhone,
             30_000,
+            WhenAnswered::ConnectTheWaitingCaller,
         );
         let target = &arguments["targets"][0];
         assert_eq!(target["from"], "sip:account@carrier.test");
@@ -623,14 +701,24 @@ mod tests {
         };
         let legs = [leg];
         assert_eq!(
-            outbound_arguments(&legs, CallerOrigin::RegisteredPhone, 30_000)["profile"],
+            outbound_arguments(
+                &legs,
+                CallerOrigin::RegisteredPhone,
+                30_000,
+                WhenAnswered::ConnectTheWaitingCaller,
+            )["profile"],
             serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_PROFILE),
             "a phone of ours is behind NAT, so its own leg is gated on where its signalling came from"
         );
         // A carrier's call that a flow forwards back out is the other shape: it signals an address its
         // media really leaves, so it keeps the gate that address earns.
         assert_eq!(
-            outbound_arguments(&legs, CallerOrigin::Elsewhere, 30_000)["profile"],
+            outbound_arguments(
+                &legs,
+                CallerOrigin::Elsewhere,
+                30_000,
+                WhenAnswered::ConnectTheWaitingCaller,
+            )["profile"],
             serde_json::json!(siphon_pbx_core::siphon_sip::TRUNK_PROFILE)
         );
     }
@@ -648,6 +736,7 @@ mod tests {
             &[leg("first.test", "one"), leg("second.test", "two")],
             CallerOrigin::RegisteredPhone,
             30_000,
+            WhenAnswered::ConnectTheWaitingCaller,
         );
         assert_eq!(arguments["targets"][0]["from"], "sip:one@first.test");
         assert_eq!(arguments["targets"][1]["from"], "sip:two@second.test");
@@ -667,6 +756,7 @@ mod tests {
             }],
             CallerOrigin::RegisteredPhone,
             30_000,
+            WhenAnswered::ConnectTheWaitingCaller,
         );
         let target = &arguments["targets"][0];
         assert!(target.get("from").is_none(), "no from: {target}");
@@ -690,7 +780,12 @@ mod tests {
 
     #[test]
     fn a_ring_is_anchored_at_the_relay() {
-        let arguments = ring_arguments(&["sip:201@office.test".to_owned()], 20_000, &[]);
+        let arguments = ring_arguments(
+            &["sip:201@office.test".to_owned()],
+            20_000,
+            &[],
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
         assert_eq!(
             arguments["profile"],
             serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_PROFILE),
@@ -711,6 +806,7 @@ mod tests {
             ],
             20_000,
             &[],
+            WhenAnswered::ConnectTheWaitingCaller,
         );
         assert_eq!(
             arguments["profile"],
@@ -723,8 +819,93 @@ mod tests {
     }
 
     #[test]
+    fn a_ring_for_a_caller_a_prompt_answered_bridges_it_and_gives_it_a_ringback() {
+        let arguments = ring_arguments(
+            &["sip:201@office.test".to_owned()],
+            20_000,
+            &[],
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+        );
+        assert_eq!(
+            arguments["on_answer"], "bridge",
+            "the answer is bridged onto the caller's anchor; connecting is refused on an answered call"
+        );
+        assert_eq!(
+            arguments["ringback"],
+            serde_json::json!(true),
+            "an answered caller hears nothing at all between the prompt and the pickup otherwise"
+        );
+        // Everything else about the ring is unchanged: still anchored, still forked to every target.
+        assert_eq!(
+            arguments["profile"],
+            serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_PROFILE)
+        );
+        assert_eq!(arguments["strategy"], "parallel");
+    }
+
+    #[test]
+    fn a_ring_for_a_caller_still_waiting_names_neither_of_those() {
+        // Not merely unnecessary: `ringback` on a connecting dial is refused `bad_request`, because the
+        // caller is not answered and what it hears is the callee's own ringback, relayed.
+        let arguments = ring_arguments(
+            &["sip:201@office.test".to_owned()],
+            20_000,
+            &[],
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
+        assert!(arguments.get("on_answer").is_none(), "{arguments}");
+        assert!(arguments.get("ringback").is_none(), "{arguments}");
+    }
+
+    #[test]
+    fn a_call_out_after_a_prompt_bridges_the_answered_caller_too() {
+        // A divert to a number outside, and a call out, reach an answered caller by the same route a ring
+        // does: one leg placed, bridged onto the anchor when it answers.
+        let legs = [OutboundLeg {
+            uri: "sip:+15550100@carrier.test".to_owned(),
+            next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
+            from: Some("sip:account@carrier.test".to_owned()),
+            p_asserted_identity: None,
+            headers: Vec::new(),
+        }];
+        let bridged = outbound_arguments(
+            &legs,
+            CallerOrigin::Elsewhere,
+            30_000,
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+        );
+        assert_eq!(bridged["on_answer"], "bridge");
+        assert_eq!(bridged["ringback"], serde_json::json!(true));
+        let connecting = outbound_arguments(
+            &legs,
+            CallerOrigin::Elsewhere,
+            30_000,
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
+        assert!(connecting.get("on_answer").is_none(), "{connecting}");
+    }
+
+    #[test]
+    fn the_ringback_a_bridging_dial_plays_is_never_read_as_the_flows_own_prompt() {
+        // It would otherwise be indistinguishable from a greeting finishing, and the flow would step on
+        // to whatever follows while the ring it started is still running.
+        assert!(is_the_ringback(&serde_json::json!({
+            "source": "tone", "origin": "ringback", "completed": false, "reason": "stopped"
+        })));
+        // A prompt the flow asked for carries no origin at all, and must still be heard.
+        assert!(!is_the_ringback(&serde_json::json!({
+            "source": "file", "completed": true, "reason": "completed"
+        })));
+    }
+
+    #[test]
     fn a_sub_second_ring_is_not_truncated_to_no_ring_at_all() {
-        let arguments = ring_arguments(&["sip:201@office.test".to_owned()], 400, &[]);
+        let arguments = ring_arguments(
+            &["sip:201@office.test".to_owned()],
+            400,
+            &[],
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
         assert_eq!(arguments["timeout"], 1);
     }
 

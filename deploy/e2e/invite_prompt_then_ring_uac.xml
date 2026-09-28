@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A caller the flow answers for a prompt and only then rings a phone for: INVITE, the flow's own 200 with
+  the engine's SDP, then the bridge's re-INVITE when a phone picks up, then the caller hangs up.
+
+    INVITE -> (100/180) -> 200 (the engine's answer, so the caller is anchored)
+           -> ACK -> [the prompt plays, then the phone rings and the caller hears ringback]
+           -> re-INVITE (the bridge, handing this leg the phone) -> 200 -> ACK
+           -> BYE -> 200
+
+  **The re-INVITE is the whole assertion, and it is why this scenario cannot pass vacuously.** Until
+  siphon-sip 1.11.1 a dial was refused outright on an answered caller: the flow took the ring's
+  unreachable port with the phone sitting idle, and this leg saw a 200 followed by nothing at all. There
+  is no `optional="true"` on that recv, so a run in which no phone was ever rung fails here rather than
+  reporting a connected call.
+
+  The 200 to the bridge answers with the same codec the call was set up on: the re-offer is the engine's
+  description of this leg, not the phone's, so nothing about the phone's own negotiation reaches here.
+
+    -s <number>    the dialled number, the Request-URI's user part
+    -cid_str <id>  the Call-ID, so the test can look the call and its legs up afterwards
+-->
+<scenario name="A caller answered for a prompt, then bridged to the phone that was rung">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+
+  <!-- The flow's own answer, so the caller is answered and anchored on the engine. That is the state
+       `dial {on_answer: "bridge"}` requires, and the state a connecting dial is refused in. -->
+  <recv response="200" rtd="true" rrs="true">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="anchored_answer" />
+      <log message="answered and anchored for the prompt: [$anchored_answer]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The prompt plays, the phone is rung, the caller hears the ringback, and the phone picks up. The
+       bridge then re-points this leg's media. Long enough for a 20-second ring to be won. -->
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="bridged" />
+      <log message="the bridge re-offered this leg: [$bridged]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687638 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- The call is up between the caller and the phone. Neither sends audio: the phone answers SRTP and
+       SIPp cannot encrypt, so what this proves is the ladder and the legs. The pause is long enough for
+       every branch to have been reported before the call is torn down. -->
+  <pause milliseconds="1500" />
+
+  <send retrans="500">
+    <![CDATA[
+
+BYE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>

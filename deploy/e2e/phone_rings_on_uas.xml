@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  The other phone of a ring group: it alerts and never picks up, so it is still ringing when its colleague
+  is bridged to the caller and is stopped because of that.
+
+    recv INVITE (offerless) -> 180 -> recv CANCEL -> 200 (to the CANCEL) -> 487 -> recv ACK
+
+  Why it earns its own file rather than reusing the answering phone: a bridging dial keeps an answer only
+  once its phone is bridged, so the phones that are still ringing ring *on* through the bridge and are
+  CANCELled when it forms. With one phone in the group that ordering cannot be observed at all.
+
+  The 487 names `CSeq: 1 INVITE` outright. `[last_CSeq:]` would reflect the CANCEL's method, and the
+  INVITE it terminates is one siphon-sip placed, whose CSeq is 1 (a call it originates sends its INVITE on
+  CSeq 1 and starts in-dialog requests at 2). Everything else is reflected: a CANCEL carries the INVITE's
+  own Via branch, From, To and Call-ID (RFC 3261 §9.1).
+-->
+<scenario name="A ring group's other phone, still ringing when the bridge forms">
+
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <ereg regexp="m=audio" search_in="msg" check_it_inverse="true" assign_to="offerless" />
+      <log message="rung as a call of its own, offerless: [$offerless]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=other[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="CANCEL" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=other[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 487 Request Terminated
+[last_Via:]
+[last_From:]
+[last_To:];tag=other[call_number]
+[last_Call-ID:]
+CSeq: 1 INVITE
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+</scenario>

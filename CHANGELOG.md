@@ -6,6 +6,29 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A flow that plays something before it rings can ring somebody.** A greeting, then a menu, then the
+  department is the commonest shape a PBX flow has, and until now no call that took it ever reached a
+  phone: the announcement answers the caller, the signalling side refuses to ring a B-leg for a caller
+  that has been answered, and the ring took its unreachable port without an INVITE going out. Every such
+  call landed in voicemail with the phone sitting idle and nothing in the log to say a phone had not been
+  tried.
+
+  **The ring now bridges rather than connects when the caller has already been answered.** Each phone is
+  placed as a call of its own, the caller hears a ringback while they alert, and the phone that picks up
+  first is joined to the caller's existing call; the others ring on until that join succeeds, so a join
+  that fails falls back to the next phone to answer rather than dropping the call. A caller that is
+  *still waiting* is connected exactly as before, which stays the better path where a flow has the
+  choice: nothing is answered before the far end picks up, and the caller hears the callee's own
+  ringback. Ring, ring group, Divert and the dial-out block all take it, so forwarding and calling out
+  after a prompt work for the same reason ringing does.
+
+  **A flow with a Divert after a prompt is publishable again.** It was refused at publishing time, because
+  every call that reached it would have failed; it no longer would, so the refusal is gone.
+
+  Needs siphon-sip 1.11.1, which the telephony stack now pins.
+
 ### Added
 
 - **A Divert block: forward a call to an extension or to a number outside, and tell the far end it was
@@ -33,11 +56,11 @@ All notable changes to siphon-pbx are documented here. The format follows
   a number it did not assign, so the trunk's existing "the carrier recognises us by" setting still decides
   the `From` user and the original caller is asserted in `P-Asserted-Identity` beside it.
 
-  **A divert forwards a caller who is still waiting**, so it never answers the call: no billing before
-  anybody picks up, and the callee's own ringback reaches the caller. It therefore cannot follow an
-  announcement, an IVR menu or a queue, which do answer — the validator refuses such a flow at publishing
-  time and says why, and a divert that is refused at run time anyway ends the call as a flow error naming
-  the verb and the refusal rather than reporting a destination that was never reached.
+  **A divert reached before anything answers forwards a caller who is still waiting**, which is the better
+  shape: no billing before anybody picks up, and the callee's own ringback reaches the caller. A divert
+  *after* an announcement, an IVR menu or a queue is served too — see the ring-after-a-prompt entry above —
+  and a divert that is refused at run time anyway ends the call as a flow error naming the verb and the
+  refusal rather than reporting a destination that was never reached.
 - **A transcribed call keeps its transcript, and the call log shows what was said.** One row per call,
   written after the call is over — the recognising happens on the copy of the audio the media engine
   streamed out while the two parties talked, so there is a transcript only once there is a whole call to

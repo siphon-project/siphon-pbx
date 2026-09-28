@@ -92,6 +92,14 @@
 #                                      group's order), the registered one cancelled because it did,
 #                                      and no leg at all for the member nobody registered. The
 #                                      answering leg's own SIP and pcap read back from the call
+#   a prompt and then a ring          the caller is answered for the greeting and the phone is rung for it
+#                                      anyway: the phone's INVITE carries no SDP (siphon-sip places it as
+#                                      a call of its own and anchors it), and the caller gets the bridge's
+#                                      re-INVITE handing it that phone. Neither message existed before —
+#                                      a ring after a prompt reached nobody at all
+#   the same with a ring group        both phones ring, the one that answers is bridged and named on the
+#                                      record, and the one still ringing when the bridge formed is
+#                                      recorded as cancelled because of it
 #
 # The offline-ring case proves the dial verb is wired end to end against the real stack (the extension is
 # not registered, so siphon-sip answers "no contact"); the ring group above is the case where a registered
@@ -1794,6 +1802,138 @@ api_call GET "/captures/exchange.pcap?id=$(uri_encoded "$answered_leg")" >"$work
   fail "the answering leg's pcap could not be downloaded"
 [ "$(wc -c <"$work/answered-leg.pcap")" -gt 24 ] ||
   fail "the answering leg's pcap holds no packets"
+
+step "a flow that plays a prompt and then rings: the caller is answered, and the phone it rings is bridged onto it"
+# The gap that let the fault ship. This script had an announcement flow (answers, plays, hangs up) and a
+# ring flow (rings a caller that is still waiting) and never combined them — and prompt-then-ring is the
+# commonest shape a PBX flow has. Live, every such call reached voicemail instantly with the phone idle:
+# the announcement answers the caller, and a dial was refused on an answered call, so the ring took its
+# unreachable port without a single INVITE going out.
+#
+# Both SIPp halves here assert a message that did not exist before the fix, so neither can pass vacuously:
+# the phone waits for an INVITE it never used to receive, and the caller waits for the bridge's re-INVITE
+# where it used to see a 200 and then nothing.
+#
+# It reuses the bindings the ring-group step above has already made — 202 on 5081 and 203 on 5082, both
+# free again now that those runs have ended. No phone registers again: 201 already sits on the registrar's
+# `max_contacts: 3`, and a registration is the expensive part of a step like this.
+cp "$here/phone_answers_bridged_uas.xml" "$work/scenarios/phone_answers_bridged_uas.xml"
+cp "$here/phone_rings_on_uas.xml" "$work/scenarios/phone_rings_on_uas.xml"
+cp "$here/invite_prompt_then_ring_uac.xml" "$work/scenarios/invite_prompt_then_ring_uac.xml"
+prompt_ring_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
+  name: "Greeting then reception",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550112"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "reception", position: {x: 400, y: 0}, block: {type: "ring_extension", extension: "202", timeout_secs: 20}},
+    {id: "bye", position: {x: 600, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "reception"},
+    {from: "reception", port: "no_answer", to: "bye"},
+    {from: "reception", port: "busy", to: "bye"},
+    {from: "reception", port: "unavailable", to: "bye"}
+  ]
+}')")"
+# Media ports four apart, not one: SIPp reserves audio RTP, audio RTCP, video RTP and video RTCP per call
+# from the number given to -mp. They sit clear of every other step's rather than merely clear of the ones
+# running at the same moment, so reordering a step cannot make two of them collide.
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i 127.0.0.1 -p 5081 -mi 127.0.0.1 -mp 6110 \
+  -m 1 -timeout 120s)"
+call_id="e2e-prompt-ring-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_prompt_then_ring_uac.xml \
+  -i 127.0.0.1 -p 5086 -mi 127.0.0.1 -mp 6114 \
+  -s +15550112 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a prompt followed by a ring did not reach the phone and bridge it to the caller"
+fi
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+# The greeting was reached and so was the ring, and the ring is what answered the call. A flow that
+# answered and then failed to ring would show the greeting and an outcome of hung_up at "bye" instead.
+jq -e --arg flow "$prompt_ring_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "answered" and .outcome.by == "202"
+  and (.trace | any(.node == "greeting"))
+  and (.trace | any(.node == "reception"))' <<<"$record" >/dev/null ||
+  fail "the prompt-then-ring call was kept as $record"
+# One leg, for the phone that was bridged, under a Call-ID of its own.
+jq -e --arg call "$call_id" '(.legs | length) == 1
+  and .legs[0].extension_number == "202" and .legs[0].outcome == "answered"
+  and .legs[0].code == 200 and .legs[0].aor == "sip:202@office.test"
+  and .legs[0].sip_call_id != $call' <<<"$record" >/dev/null ||
+  fail "the bridged phone's leg was kept as $(jq -c .legs <<<"$record")"
+
+step "a ring group after a prompt: both phones ring, the one that answers is bridged and the other is stopped"
+# The user's own flow shape, and the only shape in which the ordering a bridging dial introduces can be
+# seen at all: an answer is kept only once its phone is bridged, so the phones still ringing ring on
+# through the bridge and are CANCELled when it forms. With one phone in the group there is nothing to
+# cancel.
+#
+# 203 is listed first and never picks up, so the answer cannot have been guessed from the group's order.
+group_prompt_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
+  name: "Greeting then the group",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550113"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "group", position: {x: 400, y: 0}, block: {type: "ring_group",
+      "extensions": ["203", "202"], strategy: "all", timeout_secs: 20}},
+    {id: "bye", position: {x: 600, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "group"},
+    {from: "group", port: "no_answer", to: "bye"},
+    {from: "group", port: "busy", to: "bye"},
+    {from: "group", port: "unavailable", to: "bye"}
+  ]
+}')")"
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i 127.0.0.1 -p 5081 -mi 127.0.0.1 -mp 6110 \
+  -m 1 -timeout 120s)"
+other_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_rings_on_uas.xml \
+  -i 127.0.0.1 -p 5082 -mi 127.0.0.1 -mp 6118 \
+  -m 1 -timeout 120s)"
+call_id="e2e-prompt-group-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_prompt_then_ring_uac.xml \
+  -i 127.0.0.1 -p 5086 -mi 127.0.0.1 -mp 6122 \
+  -s +15550113 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$other_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$phone_container" "$other_container" >/dev/null 2>&1 || true
+  fail "a prompt followed by a ring group did not bridge the phone that answered"
+fi
+docker rm --force "$phone_container" "$other_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+jq -e --arg flow "$group_prompt_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "answered" and .outcome.by == "202"
+  and (.trace | any(.node == "greeting"))' <<<"$record" >/dev/null ||
+  fail "the prompt-then-group call was kept as $record"
+# Both phones were really rung: two branches, each its own dialog, and only one of them answered.
+jq -e '(.legs | length) == 2
+  and ([.legs[] | select(.outcome == "answered") | .extension_number] == ["202"])
+  and ([.legs[] | select(.extension_number == "203")] | length) == 1' <<<"$record" >/dev/null ||
+  fail "the group did not ring both phones with one answer: $(jq -c .legs <<<"$record")"
+# The phone that was still ringing when the bridge formed was stopped because of it, which reads nothing
+# like the phone itself declining.
+jq -e '.legs | map(select(.extension_number == "203"))[0] | .outcome == "cancelled"' <<<"$record" >/dev/null ||
+  fail "the phone stopped because another was bridged is not recorded as cancelled: $(jq -c .legs <<<"$record")"
 
 step "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"

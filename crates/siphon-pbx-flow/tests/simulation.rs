@@ -15,7 +15,7 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
-    CallExecutor, CallInfo, Command, Event, HangupCause, MEDIA_SETTLE_MS, Outcome, Step,
+    CallExecutor, CallInfo, Command, DivertTo, Event, HangupCause, MEDIA_SETTLE_MS, Outcome, Step,
     TRANSCRIPTION_START_MS, TimerId, VOICEMAIL_BEEP_GAP_MS, VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
@@ -1056,6 +1056,128 @@ fn a_phone_answering_after_the_timeout_is_too_late() {
     assert_eq!(
         ended_at_node(&run(ring_flow(), &scenario)),
         "end:reception:no_answer"
+    );
+}
+
+// ── ringing a caller a prompt has already answered ───────────────────────────────────────────────────
+
+/// The commonest real flow shape, and the one that could not ring anybody at all: a greeting, then the
+/// department, then the mailbox when nobody picks up.
+///
+/// Its own section because the ring here serves an *answered* caller. Ringing and answering were each
+/// covered on their own and never together, which is exactly how "a flow that plays a prompt before
+/// ringing can never ring anybody" shipped.
+fn greeting_then_group_flow() -> Arc<Flow> {
+    Build::new()
+        .node("greeting", announcement_block("closed"))
+        .node("sales", group_block(&["203", "204"], RingStrategy::All, 15))
+        .node("mailbox", voicemail_block("general"))
+        .wire("in", port::NEXT, "greeting")
+        .wire("greeting", port::NEXT, "sales")
+        .wire("sales", port::NO_ANSWER, "mailbox")
+        .wire("sales", port::BUSY, "mailbox")
+        .wire("sales", port::UNAVAILABLE, "mailbox")
+        .finish()
+}
+
+#[test]
+fn a_greeting_before_a_ring_group_still_rings_it_and_connects_the_phone_that_answers() {
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("203", phone(PhoneState::Available, Some(6_000))),
+            ("204", phone(PhoneState::Available, None)),
+        ],
+    );
+    let simulation = run(greeting_then_group_flow(), &scenario);
+    // The caller is answered before the ring — that is the whole state the ring has to serve, and the
+    // order matters: an answer arriving after the ring would be a different bug with the same outcome.
+    //
+    // Both indexes are unwrapped rather than compared as options, because `None < Some(_)` holds: a flow
+    // that never answered at all would have satisfied the comparison and proved nothing.
+    let answered_at = simulation
+        .commands
+        .iter()
+        .position(|timed| timed.command == Command::Answer)
+        .expect("the greeting answers the caller");
+    let rang_at = simulation
+        .commands
+        .iter()
+        .position(|timed| matches!(timed.command, Command::Ring { .. }))
+        .expect("the group is rung");
+    assert!(
+        answered_at < rang_at,
+        "the greeting answers the caller before the group is rung: {:?}",
+        simulation.commands
+    );
+    assert!(
+        simulation.commands.iter().any(|timed| matches!(
+            &timed.command,
+            Command::Ring { targets, timeout_ms }
+                if *timeout_ms == 15_000
+                    && targets
+                        == &[ExtensionId::from("203"), ExtensionId::from("204")]
+        )),
+        "the group was not rung for both its members: {:?}",
+        simulation.commands
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("203")
+        },
+        "the phone that picked up is the one the call is recorded against"
+    );
+}
+
+#[test]
+fn a_greeting_before_a_ring_group_nobody_answers_reaches_the_mailbox() {
+    // The failure half, and the shape the live fault produced by mistake: every call reached voicemail
+    // instantly. Here it reaches voicemail only after the group has really rung for its full timeout.
+    let scenario = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("203", phone(PhoneState::Available, None)),
+            ("204", phone(PhoneState::Available, None)),
+        ],
+    );
+    let simulation = run(greeting_then_group_flow(), &scenario);
+    assert!(
+        matches!(
+            &simulation.outcome,
+            Outcome::VoicemailLeft { mailbox, .. } if mailbox.as_str() == "general"
+        ),
+        "ended as {:?}",
+        simulation.outcome
+    );
+    // The ring ran its whole timeout before anything else was commanded. Asserted on the very next
+    // command rather than on the recording, which the mailbox's own greeting and beep push several
+    // seconds further out: measured against `Record`, the gap held even with the ring returning
+    // instantly, which is precisely the fault this is here to catch.
+    let rang_at = simulation
+        .commands
+        .iter()
+        .position(|timed| matches!(timed.command, Command::Ring { .. }))
+        .expect("the group was rung");
+    assert!(
+        simulation.commands[..rang_at]
+            .iter()
+            .any(|timed| timed.command == Command::Answer),
+        "the caller is answered before the ring here too, which is the state under test: {:?}",
+        simulation.commands
+    );
+    let after_the_ring = simulation
+        .commands
+        .get(rang_at + 1)
+        .expect("the flow went on after the ring");
+    assert_eq!(
+        after_the_ring
+            .at
+            .duration_since(simulation.commands[rang_at].at)
+            .as_millis(),
+        15_000,
+        "the mailbox was reached without the group having rung its full timeout: {:?}",
+        simulation.commands
     );
 }
 
@@ -3518,9 +3640,10 @@ fn a_divert_to_a_number_outside_leaves_the_phone_that_rang_as_the_one_a_mailbox_
 
 #[test]
 fn a_divert_never_answers_the_caller_so_the_far_end_gives_the_ringback() {
-    // The property the whole block depends on: the caller is still waiting when the new destination
-    // rings. Answering first would start billing before anybody picked up, and the signalling side
-    // refuses to ring anybody for a caller it has already answered.
+    // The property a divert reached on its own keeps: the caller is still waiting when the new
+    // destination rings, so nothing is billed before anybody picks up and the caller hears the far end's
+    // own ringback. A divert after a prompt is served too now, by bridging an answered caller, but it
+    // gives up both of those — which is why this stays asserted for the shape that has the choice.
     let flow = diverting(divert_to_number(DivertReason::Unconditional));
     let scenario = Scenario {
         outside: Some(OutsideAnswer::Answers { after_ms: 2_000 }),
@@ -3584,9 +3707,12 @@ fn a_number_the_trunks_form_cannot_express_ends_the_call_loudly_rather_than_taki
 }
 
 #[test]
-fn a_divert_after_a_prompt_is_refused_at_publishing_time() {
-    // It cannot work: an announcement answers the caller, and a divert forwards a caller who is still
-    // waiting. An error rather than a warning, because every call that reached it would fail.
+fn a_divert_after_a_prompt_publishes_and_forwards_the_call() {
+    // This was refused at publishing time until siphon-sip 1.11.1: an announcement answers the caller,
+    // and a connecting dial is refused on an answered call, so every call that reached the divert failed.
+    // A dial that bridges the answered caller instead serves it, so the flow is publishable — and the
+    // assertion is not merely that it validates but that a call run through it reaches the divert and is
+    // forwarded.
     let mut build = Build::new();
     build
         .node(
@@ -3621,21 +3747,39 @@ fn a_divert_after_a_prompt_is_refused_at_publishing_time() {
         edges,
     };
     let validation = validate(&flow, &with_trunk());
-    let refusals: Vec<&str> = validation
-        .with_code(IssueCode::DivertAfterAnswer)
-        .map(|issue| issue.message.as_str())
-        .collect();
-    assert_eq!(refusals.len(), 1, "{:#?}", validation.issues);
     assert!(
-        refusals[0].contains("already been answered"),
-        "{}",
-        refusals[0]
+        validation.is_publishable(),
+        "a divert after a prompt is publishable now: {:#?}",
+        validation.issues
     );
-    assert!(!validation.is_publishable());
-    // The positive control: the same divert with the announcement taken out publishes, so the refusal
-    // is about what answers the call and not about the divert block itself.
-    let publishable = diverting(divert_to_number(DivertReason::Unconditional));
-    assert!(validate(&publishable, &with_trunk()).is_publishable());
+    // And it runs: the prompt is played to an answered caller, and the divert that follows is commanded
+    // for the number it names. Validating alone would pass with the divert never reached at all.
+    let scenario = Scenario {
+        outside: Some(OutsideAnswer::Answers { after_ms: 3_000 }),
+        ..scenario(WEDNESDAY_1728)
+    };
+    let simulation = run_with(Arc::new(flow), &with_trunk(), &scenario);
+    assert!(
+        simulation
+            .commands
+            .iter()
+            .any(|timed| matches!(timed.command, Command::Answer)),
+        "the announcement answers the caller, which is the state the divert now has to serve: {:?}",
+        simulation.commands
+    );
+    assert!(
+        matches!(
+            commanded_divert(&simulation),
+            Command::Divert { target: DivertTo::Number { ref number, .. }, .. } if number == "+15550188"
+        ),
+        "the divert was not commanded for the number it names: {:?}",
+        simulation.commands
+    );
+    assert!(
+        matches!(&simulation.outcome, Outcome::DialledOut { number } if number == "+15550188"),
+        "ended as {:?}",
+        simulation.outcome
+    );
 }
 
 #[test]
@@ -3760,13 +3904,17 @@ fn spoken_menu(options: &[&str], max_secs: u16) -> Block {
 
 #[test]
 fn a_divert_after_a_voice_block_is_refused_for_the_reason_that_is_actually_true() {
-    // Handing the caller to a bot IS the answer, so a divert cannot follow one either — and it has to be
-    // refused for THAT reason. `answers_the_call` is the single definition of what answers, and the voice
-    // blocks are in it, so the divert rule picks them up without knowing anything about bots.
+    // A divert cannot follow a voice block, and which reason it is refused for has changed.
     //
-    // It also pins the division of labour: the voice rule stays quiet here rather than adding a second,
-    // misleading complaint about the media engine not handing audio back. A divert does not want the
-    // audio; it wants a caller who is still waiting.
+    // It was refused for being after an answer, which was accurate while a dial could not serve an
+    // answered caller at all. siphon-sip 1.11.1 serves one by bridging the leg that answers onto the
+    // caller's anchor, so being answered is no longer the fault and that check is gone. What is left is
+    // the bot: it holds the caller's audio, the media engine will not hand it back, and there is no anchor
+    // to bridge onto — so the refusal now comes from the voice rule and says that.
+    //
+    // The name of this test is the point of it. Reporting the old reason here would be a true-sounding
+    // sentence about the wrong fault, and the author would move the divert earlier to fix something that
+    // was never the problem.
     let mut build = Build::new();
     build
         .node("bot", voice_bot(120))
@@ -3800,34 +3948,61 @@ fn a_divert_after_a_voice_block_is_refused_for_the_reason_that_is_actually_true(
         edges,
     };
     let validation = validate(&flow, &with_trunk());
-    let answered: Vec<&str> = validation
-        .with_code(IssueCode::DivertAfterAnswer)
+    let refusals: Vec<&str> = validation
+        .with_code(IssueCode::NeedsTheAudioBack)
+        .filter(|issue| {
+            issue
+                .node
+                .as_ref()
+                .is_some_and(|node| node.as_str() == "fwd")
+        })
         .map(|issue| issue.message.as_str())
         .collect();
     assert_eq!(
-        answered.len(),
+        refusals.len(),
         1,
-        "the divert is refused once, for being after an answer: {:#?}",
+        "the divert is refused once, by the voice rule: {:#?}",
         validation.issues
+    );
+    // The message has to name the audio the bot is holding, not an answer.
+    assert!(
+        refusals[0].contains("will not hand it back"),
+        "{}",
+        refusals[0]
     );
     assert!(
-        answered[0].contains("already been answered"),
-        "{}",
-        answered[0]
-    );
-    // And NOT a second time by the voice rule, with a reason about audio that would send the author
-    // looking for the wrong fault.
-    assert_eq!(
-        validation.with_code(IssueCode::NeedsTheAudioBack).count(),
-        0,
-        "the voice rule should stay quiet about a divert: {:#?}",
-        validation.issues
+        !refusals[0].contains("already been answered"),
+        "the refusal must not blame the answer, which is no longer the fault: {}",
+        refusals[0]
     );
     assert!(!validation.is_publishable());
     // The positive control, and the reason this is not just "diverts never publish": the same divert with
-    // the bot taken out publishes, so the refusal is about the answer and not about the divert.
+    // the bot taken out publishes, so the refusal is about the bot and not about the divert.
     let publishable = diverting(divert_to_number(DivertReason::Unconditional));
     assert!(validate(&publishable, &with_trunk()).is_publishable());
+    // The second control, and the one the old wording would have hidden: a divert after a *prompt* — an
+    // answer with no bot in it — publishes now, so this refusal really is about the bot holding the audio.
+    let mut after_a_prompt = Build::new();
+    after_a_prompt
+        .node("greeting", announcement_block("closed"))
+        .node("fwd", divert_to_number(DivertReason::Unconditional))
+        .wire("in", port::NEXT, "greeting")
+        .wire("greeting", port::NEXT, "fwd");
+    let after_a_prompt = end_every_port(
+        &after_a_prompt,
+        &[
+            ("fwd", port::NO_ANSWER),
+            ("fwd", port::BUSY),
+            ("fwd", port::UNAVAILABLE),
+        ],
+        "prompt then forward",
+    );
+    let validation = validate(&after_a_prompt, &with_trunk());
+    assert!(
+        validation.is_publishable(),
+        "a divert after a prompt is served by bridging the answered caller: {:#?}",
+        validation.issues
+    );
 }
 
 /// Wire a block's remaining ports to their own hang-ups, so a flow can be validated without the

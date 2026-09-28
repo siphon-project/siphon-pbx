@@ -143,7 +143,7 @@ services:
     restart: unless-stopped
 
   siphon-sip:
-    image: ghcr.io/siphon-project/siphon-sip:1.11.0@sha256:48901cc6bd7d4e19120ca476214f7f16ce91872310ad012fbf3d9f151157c1a2
+    image: ghcr.io/siphon-project/siphon-sip:1.11.1@sha256:c3ef2819f1264913062a6bf2f592b61eecf8af29e5f36e00daa5e74c151d621a
     network_mode: "service:telephony-net"
     command: ["--config", "/etc/siphon/pbx/siphon.yaml"]
     environment:

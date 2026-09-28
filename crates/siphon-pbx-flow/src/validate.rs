@@ -78,7 +78,6 @@ pub enum IssueCode {
     UnknownTrunk,
     NoRingingExtension,
     NoExtensionMailbox,
-    DivertAfterAnswer,
     NoInstructions,
     NoOptions,
     NoVoiceBot,
@@ -163,66 +162,10 @@ pub fn validate(flow: &Flow, directory: &dyn Directory) -> Validation {
         check_block(&node.id, &node.block, directory, &mut validation);
     }
     check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
-    check_diverts_reach_an_unanswered_caller(flow, &nodes, &reached, &mut validation);
     check_after_a_voice_block(flow, &nodes, &reached, &mut validation);
     check_before_a_voice_block(flow, &nodes, &reached, &mut validation);
     check_no_voice_block_under_a_transcript(flow, &nodes, &reached, &mut validation);
     validation
-}
-
-/// Refuse a flow whose divert can only be reached by a call that has already been answered.
-///
-/// A divert rings a new destination for a caller who is *still waiting*, and the signalling side
-/// refuses to ring anybody for a caller that has been answered — deliberately, because answering first
-/// starts billing before the far end picks up and robs the caller of its ringback. So a divert after a
-/// prompt, a menu or a queue cannot work at all, on any call. It is an error rather than a warning for
-/// that reason: the alternative is publishing a flow in which every call that reaches the divert fails.
-///
-/// A forward walk to a fixed point, so an answer is carried across every block between it and the
-/// divert. Only `true` spreads, and there are at most as many rounds as there are blocks.
-fn check_diverts_reach_an_unanswered_caller(
-    flow: &Flow,
-    nodes: &BTreeMap<&NodeId, &Block>,
-    reached: &BTreeSet<&NodeId>,
-    validation: &mut Validation,
-) {
-    let mut answered: BTreeMap<&NodeId, bool> = nodes.keys().map(|node| (*node, false)).collect();
-    for _ in 0..=nodes.len() {
-        let mut changed = false;
-        for edge in &flow.edges {
-            let Some(block) = nodes.get(&edge.from) else {
-                continue;
-            };
-            if !reached.contains(&edge.from) {
-                continue;
-            }
-            let leaving = answered.get(&edge.from).copied().unwrap_or(false)
-                || block.kind().answers_the_call();
-            if leaving && answered.get(&edge.to) == Some(&false) {
-                answered.insert(&edge.to, true);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    for node in &flow.nodes {
-        if node.block.kind() != BlockKind::Divert || !reached.contains(&node.id) {
-            continue;
-        }
-        if answered.get(&node.id) == Some(&true) {
-            validation.error(
-                IssueCode::DivertAfterAnswer,
-                Some(&node.id),
-                None,
-                "a call that gets here has already been answered, by a prompt, a menu or a queue, and \
-                 a divert forwards a caller who is still waiting: move the divert before the block \
-                 that answers, or take the message here instead"
-                    .to_owned(),
-            );
-        }
-    }
 }
 
 fn check_nodes<'flow>(
@@ -520,8 +463,14 @@ fn check_own_mailboxes(
 /// relay to return it to (siphon-rtp 0.9.x, `detach_ws_bridge`: `ws-bridge-negotiated`). While it is in
 /// place the engine refuses every verb that needs the audio itself — playing a prompt, collecting
 /// keypresses, recording — because a takeover call has no media actor and no forward rule for them to
-/// work on (`takeover.rs`, observed in source). Ringing a phone is refused a second way as well: the
-/// call is answered, and a dial is only legal on a caller still waiting.
+/// work on (`takeover.rs`, observed in source).
+///
+/// **Ringing a phone used to be refused a second way, and is not any more.** The call is answered, and a
+/// dial was only legal on a caller still waiting — so a ring after a voice block had two faults and either
+/// would do. siphon-sip 1.11.1 serves an answered caller by bridging the leg that answers onto its anchor,
+/// which leaves exactly one fault here: a bot holds the audio, the engine will not hand it back, and there
+/// is no anchor to bridge onto. That is why every block that places a leg is listed below under the audio
+/// reason and none of them under the answer.
 ///
 /// So the blocks a call can reach from a voice block are the ones that need none of that: ending the
 /// call, refusing it, or handing it to another bot — which the engine does support, by re-pointing the
@@ -554,13 +503,18 @@ fn with_a_bot_attached(kind: BlockKind) -> WithABotAttached {
             WithABotAttached::NeedsTheAudioBack("ring a phone")
         }
         BlockKind::DialOut => WithABotAttached::NeedsTheAudioBack("place the call out"),
-        // A divert cannot follow a voice block either, but not for this reason: it wants the caller
-        // still *waiting*, and a voice block has answered. Saying "the engine will not hand the audio
-        // back" here would be a true sentence about the wrong problem, and the author would move the
-        // divert to fix something that was never the fault. `answers_the_call` puts voice blocks in
-        // the set that answers, so `check_diverts_reach_an_unanswered_caller` refuses this and says
-        // exactly that. This arm exists so the silence is deliberate and not an oversight.
-        BlockKind::Divert => WithABotAttached::RefusedByTheAnsweredCallerCheck,
+        // A divert places a leg like a ring does, so it needs the audio back for the same reason and is
+        // refused with the same sentence.
+        //
+        // **It used to be refused elsewhere, and the reason it gave has stopped being true.** A divert
+        // wanted a caller that was still *waiting*, a voice block has answered, and the answered-caller
+        // check said so — which was the accurate complaint while a dial could not serve an answered
+        // caller at all. siphon-sip 1.11.1 serves one by bridging the leg that answers onto the caller's
+        // anchor, so that check is gone and being answered is no longer the fault. What remains is this
+        // one: a bot holds the audio, the engine will not hand it back, and there is no anchor to bridge
+        // onto. Reporting the old reason now would be a true-sounding sentence about the wrong fault, and
+        // the author would move the divert earlier to fix something that was never the problem.
+        BlockKind::Divert => WithABotAttached::NeedsTheAudioBack("ring the call's new destination"),
         // A transcript is a tee, and a tee and a takeover are mutually exclusive in the engine, in both
         // directions and by name. Observed in siphon-rtp source, not inferred:
         // `engine/tee.rs:99` refuses a tee on a takeover call —
@@ -581,9 +535,6 @@ enum WithABotAttached {
     Servable,
     /// Cannot work, because it needs the caller's audio back: what it wanted, for the refusal.
     NeedsTheAudioBack(&'static str),
-    /// Cannot work either, but another check refuses it with the accurate reason, so this one is
-    /// quiet rather than reporting the same node twice and disagreeing with itself about why.
-    RefusedByTheAnsweredCallerCheck,
     /// Wants a copy of the call's audio, which a takeover leaves nothing to copy from.
     NoRelayToTee,
 }
@@ -639,7 +590,6 @@ fn check_after_a_voice_block(
                 );
                 continue;
             }
-            WithABotAttached::RefusedByTheAnsweredCallerCheck => continue,
             WithABotAttached::NoRelayToTee => {
                 validation.error(
                     IssueCode::NoRelayToTee,
