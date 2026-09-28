@@ -35,7 +35,7 @@ import { type Account, AccountMenu } from "../components/SignedIn";
 import { toast, toastError } from "../components/Toasts";
 import { useDirectory } from "../directory";
 import { newBlock } from "../flow/catalogue";
-import { type BlockType, type Flow, type Position, ports } from "../flow/model";
+import { type BlockType, claimed, type Flow, type Position, ports } from "../flow/model";
 import { ago } from "../format";
 import { makeOverride } from "../overrides";
 import { Link, navigate } from "../router";
@@ -447,7 +447,7 @@ function Editor({ id, account }: { id: string; account: Account }) {
             onChange={(event) => change({ ...flow, name: event.target.value })}
           />
           <span className="faint" style={{ fontSize: 12 }}>
-            {record.numbers.length ? <span className="mono">{record.numbers.join(", ")}</span> : "no number live"}
+            {claimed(record).length ? <span className="mono">{claimed(record).join(", ")}</span> : "no number live"}
           </span>
         </div>
         {record.live_version === null ? (
@@ -654,7 +654,7 @@ function Editor({ id, account }: { id: string; account: Account }) {
                   <dt>Live version</dt>
                   <dd>{record.live_version === null ? "none yet" : `v${record.live_version}`}</dd>
                   <dt>Numbers</dt>
-                  <dd className="mono">{record.numbers.length ? record.numbers.join(", ") : "none live"}</dd>
+                  <dd className="mono">{claimed(record).length ? claimed(record).join(", ") : "none live"}</dd>
                 </dl>
               </div>
               <div className="panel-foot">
@@ -685,7 +685,7 @@ function Editor({ id, account }: { id: string; account: Account }) {
                       {version.published_by ? ` · ${version.published_by}` : ""}
                     </span>
                     <span className="mono faint" style={{ fontSize: 11.5 }}>
-                      {version.numbers.join(", ")}
+                      {claimed(version).join(", ")}
                     </span>
                     {version.live ? null : (
                       <button className="btn small" type="button" onClick={() => void makeLive(version.version)}>

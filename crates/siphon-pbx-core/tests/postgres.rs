@@ -64,8 +64,8 @@ use siphon_pbx_flow::ids::{
 };
 use siphon_pbx_flow::model::FlowDirection;
 use siphon_pbx_flow::model::{
-    Announcement, Block, Edge, Flow, Inbound, Node, Override, Position, Reference, RingExtension,
-    Voicemail, VoicemailTarget, port,
+    Announcement, Block, Edge, Flow, Inbound, Node, NumberRange, Override, Position, Reference,
+    RingExtension, Voicemail, VoicemailTarget, port,
 };
 use siphon_pbx_flow::numbers::NumberPlan;
 use siphon_pbx_flow::queue::{QueueMember, QueueSettings, QueueStrategy};
@@ -206,6 +206,7 @@ fn ring_flow(name: &str, number: &str, extension: &str) -> Flow {
                 label: None,
                 block: Block::Inbound(Inbound {
                     numbers: vec![number.to_owned()],
+                    ..Inbound::default()
                 }),
             },
             Node {
@@ -251,6 +252,7 @@ fn override_flow(name: &str, number: &str, toggle: &ToggleId) -> Flow {
                 label: None,
                 block: Block::Inbound(Inbound {
                     numbers: vec![number.to_owned()],
+                    ..Inbound::default()
                 }),
             },
             Node {
@@ -294,6 +296,7 @@ fn announcement_flow(name: &str, number: &str, prompt: &PromptId) -> Flow {
                 label: None,
                 block: Block::Inbound(Inbound {
                     numbers: vec![number.to_owned()],
+                    ..Inbound::default()
                 }),
             },
             Node {
@@ -934,6 +937,7 @@ fn named_mailbox_flow(name: &str, number: &str, mailbox: &MailboxId) -> Flow {
                 label: None,
                 block: Block::Inbound(Inbound {
                     numbers: vec![number.to_owned()],
+                    ..Inbound::default()
                 }),
             },
             Node {
@@ -1218,13 +1222,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 33 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // to 34 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
     // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
     // headers a trunk sends, the recognisers and language models on those providers, the legs a call
-    // placed, where its voice bot is, and where a call's transcript is kept. No mailbox reads any of them.
+    // placed, where its voice bot is, where a call's transcript is kept, and the blocks of numbers a
+    // flow claims. No mailbox reads any of them.
     assert_eq!(
         report.applied,
-        vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]
+        vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
     );
     drop(connection);
 
@@ -3217,10 +3222,11 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 to 32 ride along and add an organisation's AI
+        // 27 repartitions the captured traffic; 28 to 34 ride along and add an organisation's AI
         // providers, the diversion headers a trunk sends, the models on those providers, the legs a call
-        // placed, its voice-bot endpoint and a call's transcript, none of which a capture reads.
-        assert_eq!(report.applied, vec![27, 28, 29, 30, 31, 32, 33]);
+        // placed, its voice-bot endpoint, a call's transcript and the blocks of numbers a flow claims,
+        // none of which a capture reads.
+        assert_eq!(report.applied, vec![27, 28, 29, 30, 31, 32, 33, 34]);
     }
 
     // Every partition is a day now, and no month is left for the sweep to wait a month on.
@@ -3644,6 +3650,625 @@ async fn a_did_resolves_to_its_flow_whether_the_call_carries_the_plus_or_not() {
             .is_none()
     );
     test.finish().await.expect("cleanup");
+}
+
+/// A flow that hangs up, claiming exactly what `claim` says.
+fn claiming_flow(name: &str, claim: Inbound) -> Flow {
+    Flow {
+        name: name.to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("inbound"),
+                position: Position::default(),
+                label: None,
+                block: Block::Inbound(claim),
+            },
+            Node {
+                id: NodeId::from("bye"),
+                position: Position::default(),
+                label: None,
+                block: Block::HangUp,
+            },
+        ],
+        edges: vec![Edge {
+            from: NodeId::from("inbound"),
+            port: port::NEXT.into(),
+            to: NodeId::from("bye"),
+        }],
+    }
+}
+
+fn block_of(from: &str, to: &str) -> NumberRange {
+    NumberRange {
+        from: from.to_owned(),
+        to: to.to_owned(),
+    }
+}
+
+/// Create, draft and publish a flow of `tenant` claiming `claim`; the flow's id, or why publishing was
+/// refused.
+async fn publish_claiming(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    by: Actor<'_>,
+    name: &str,
+    claim: Inbound,
+) -> Result<FlowId, siphon_pbx_core::Error> {
+    let database = &test.database;
+    let seen = directory::load(database, tenant, now())
+        .await
+        .expect("directory");
+    let created = flows::create(database, by, tenant, name, FlowDirection::Inbound)
+        .await
+        .expect("flow");
+    let id = created.summary.id.clone();
+    flows::save_draft(database, tenant, &id, 1, &claiming_flow(name, claim))
+        .await
+        .expect("save");
+    match flows::publish(database, by, tenant, &id, 2, &seen).await? {
+        PublishOutcome::Published { .. } => Ok(id),
+        PublishOutcome::Refused { validation } => {
+            panic!("the flow {name} does not validate: {:?}", validation.issues)
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_number_in_a_claimed_block_reaches_its_flow_and_one_outside_the_block_reaches_nothing() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    // A block of ten consecutive numbers, claimed with the leading + an operator naturally types.
+    let block = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Sales block",
+        Inbound {
+            ranges: vec![block_of("+15550140", "+15550149")],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish the block");
+
+    // Every number of the block reaches it, in both spellings, though no row names any of them.
+    for dialled in [
+        "15550140",
+        "+15550140",
+        "15550143",
+        "+15550143",
+        "15550149",
+        "+15550149",
+    ] {
+        assert_eq!(
+            flows::live_for_number(database, dialled)
+                .await
+                .expect("lookup")
+                .expect("a number of the block leads to its flow")
+                .flow_id,
+            block,
+            "{dialled}"
+        );
+    }
+    // And the numbers either side of it reach nothing, which is what stops this passing for a block that
+    // claims everything. So do a longer number sharing the block's digits, since a block spans numbers of
+    // one length only.
+    for outside in ["15550139", "15550150", "+15550139", "155501430", "1555014"] {
+        assert!(
+            flows::live_for_number(database, outside)
+                .await
+                .expect("lookup")
+                .is_none(),
+            "{outside} is outside the block and nothing else claims it"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_number_named_outright_beats_a_block_that_holds_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    let block = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Sales block",
+        Inbound {
+            ranges: vec![block_of("+15550140", "+15550149")],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish the block");
+    // A direct line inside the block, claimed by name. Publishing it is allowed on purpose: a number a
+    // person named is the more specific claim, and refusing it would make "the block goes to reception
+    // except this one desk" impossible to express.
+    let direct = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Direct line",
+        Inbound {
+            numbers: vec!["+15550145".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish the direct line");
+
+    for dialled in ["15550145", "+15550145"] {
+        assert_eq!(
+            flows::live_for_number(database, dialled)
+                .await
+                .expect("lookup")
+                .expect("the named number leads somewhere")
+                .flow_id,
+            direct,
+            "{dialled}: the number named outright wins"
+        );
+    }
+    // Its neighbours in the same block are untouched, so the named number took one number and not the
+    // block: without that, a test asserting the direct line wins would also pass if it had swallowed
+    // everything.
+    for dialled in ["15550144", "15550146"] {
+        assert_eq!(
+            flows::live_for_number(database, dialled)
+                .await
+                .expect("lookup")
+                .expect("its neighbours still lead to the block")
+                .flow_id,
+            block,
+            "{dialled}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn two_flows_may_not_claim_blocks_that_hold_the_same_number() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    // The second organisation was created outright rather than invited, so it has no administrator of its
+    // own; the operator acts for it.
+    let for_them = Actor::Operator(&operator);
+
+    publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Sales block",
+        Inbound {
+            ranges: vec![block_of("+15550140", "+15550149")],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish the first block");
+
+    // An overlapping block of the same organisation is refused, and the message names the flow holding it
+    // so the person can go and change the right one.
+    let refused = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Support block",
+        Inbound {
+            ranges: vec![block_of("+15550145", "+15550159")],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect_err("an overlapping block is refused");
+    match &refused {
+        siphon_pbx_core::Error::Conflict(message) => {
+            assert!(
+                message.contains("15550140-15550149") && message.contains("Sales block"),
+                "{message}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // And across organisations, where the other flow's name is not theirs to see: a number leads to one
+    // flow on the whole system, blocks included.
+    let refused = publish_claiming(
+        &test,
+        &other,
+        for_them,
+        "Their block",
+        Inbound {
+            ranges: vec![block_of("+15550100", "+15550145")],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect_err("another organisation's overlapping block is refused");
+    match &refused {
+        siphon_pbx_core::Error::Conflict(message) => {
+            assert!(
+                message.contains("in use elsewhere on this system")
+                    && !message.contains("Sales block"),
+                "{message}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The positive control: a block that touches the first without overlapping it publishes, so what was
+    // refused above was the overlap and not any second block.
+    publish_claiming(
+        &test,
+        &other,
+        for_them,
+        "Their other block",
+        Inbound {
+            ranges: vec![block_of("+15550150", "+15550159")],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("an adjacent block is allowed");
+    assert_eq!(
+        flows::live_for_number(database, "15550150")
+            .await
+            .expect("lookup")
+            .expect("the adjacent block leads somewhere")
+            .tenant,
+        other
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_database_refuses_an_overlapping_block_even_when_nothing_checked_first() {
+    // The publish path looks for an overlap before it writes, so it can name the other flow. That check
+    // reads the table and the insert follows it, so two publishes racing could both pass it. This is the
+    // constraint that holds then, and the reason the resolution query may order blocks without having to
+    // separate two that match.
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let held = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Sales block",
+        Inbound {
+            ranges: vec![block_of("+15550140", "+15550149")],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish the block");
+
+    let connection = database.get().await.expect("connection");
+    let inserted = connection
+        .execute(
+            "INSERT INTO flow_number_ranges (tenant_id, flow_id, span)
+             VALUES ($1::text::uuid, $2::text::uuid, int8range(15550145, 15550160, '[)'))",
+            &[&tenant.as_str(), &held.as_str()],
+        )
+        .await;
+    let error = inserted.expect_err("the exclusion constraint refuses an overlapping block");
+    assert_eq!(error.code().map(SqlState::code), Some("23P01"), "{error}");
+
+    // A block written the wrong way round, or over an end nothing bounds, is refused too: the resolution
+    // query reads both ends of every stored block and a half-written one would read as NULL.
+    for span in [
+        "int8range(15550160, 15550150, '[)')",
+        "int8range(15550150, NULL, '[)')",
+        "int8range(NULL, 15550160, '[)')",
+        // Shorter than any number a block may span, so it could otherwise claim extensions.
+        "int8range(200, 299, '[)')",
+        // Longer than E.164 allows.
+        "int8range(1000000000000000, 1000000000000009, '[)')",
+    ] {
+        let refused = connection
+            .execute(
+                &format!(
+                    "INSERT INTO flow_number_ranges (tenant_id, flow_id, span)
+                     VALUES ($1::text::uuid, $2::text::uuid, {span})"
+                ),
+                &[&tenant.as_str(), &held.as_str()],
+            )
+            .await;
+        assert!(refused.is_err(), "{span} was stored");
+    }
+
+    // Why the constraint says nothing about which ends are inclusive: int8range is discrete, so Postgres
+    // canonicalises every bound to [) before a check or a comparison sees it. A block written with an
+    // inclusive upper bound is stored as the half-open span one higher, and the lookup reads it the same
+    // way — worth pinning, because a constraint on lower_inc/upper_inc would look like a protection and
+    // could never fail.
+    let canonical: String = connection
+        .query_one("SELECT int8range(15550150, 15550159, '(]')::text", &[])
+        .await
+        .expect("query")
+        .get(0);
+    assert_eq!(canonical, "[15550151,15550160)");
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_other_number_of_an_organisation_reaches_its_catch_all_flow_and_nothing_claimed_does()
+{
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    let for_them = Actor::Operator(&operator);
+
+    let named = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish the named number");
+    let block = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Sales block",
+        Inbound {
+            ranges: vec![block_of("+15550140", "+15550149")],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish the block");
+
+    // Before a catch-all exists, a number of the organisation that nothing claims leads nowhere: the
+    // control for everything below.
+    assert!(
+        flows::live_for_number(database, "15550199")
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    assert!(
+        flows::live_catch_all(database, &tenant)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+
+    let catch_all = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Everything else",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("publish the catch-all");
+    assert_eq!(
+        flows::live_catch_all(database, &tenant)
+            .await
+            .expect("lookup")
+            .expect("the organisation has a catch-all")
+            .flow_id,
+        catch_all
+    );
+
+    // It is the least specific claim there is: the named number and the block still win, and they are
+    // resolved without the organisation being known at all, which is what keeps the catch-all last.
+    assert_eq!(
+        flows::live_for_number(database, "15550100")
+            .await
+            .expect("lookup")
+            .expect("the named number still leads to its own flow")
+            .flow_id,
+        named
+    );
+    assert_eq!(
+        flows::live_for_number(database, "15550143")
+            .await
+            .expect("lookup")
+            .expect("the block still leads to its own flow")
+            .flow_id,
+        block
+    );
+
+    // And it is the organisation's own: another organisation's unclaimed number is not swallowed by it.
+    assert!(
+        flows::live_catch_all(database, &other)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+
+    // One per organisation, and the second is refused by name.
+    let refused = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Everything else again",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect_err("a second catch-all is refused");
+    match &refused {
+        siphon_pbx_core::Error::Conflict(message) => assert!(
+            message.contains("every other number") && message.contains("Everything else"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // But the other organisation may have one of its own, so what was refused was the second for one
+    // organisation rather than the second on the system.
+    publish_claiming(
+        &test,
+        &other,
+        for_them,
+        "Their everything else",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("another organisation's catch-all is allowed");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_flow_lists_the_blocks_and_the_catch_all_it_claims_and_gives_them_up_when_it_stops() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+
+    let id = publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Everything",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ranges: vec![block_of("+15550140", "+15550149")],
+            catch_all: true,
+        },
+    )
+    .await
+    .expect("publish");
+    let listed = flows::list(database, &tenant).await.expect("list");
+    let summary = listed.first().expect("the flow is listed");
+    assert_eq!(summary.numbers, vec!["+15550100".to_owned()]);
+    assert_eq!(
+        summary.ranges,
+        vec![flows::RangeClaim {
+            from: "15550140".to_owned(),
+            to: "15550149".to_owned(),
+        }]
+    );
+    assert!(summary.catch_all);
+    // And the version history says the same, read from the document that version was published from
+    // rather than from the claim tables, which only ever hold what the live version claims.
+    let versions = flows::versions(database, &tenant, &id)
+        .await
+        .expect("versions");
+    let first = versions.first().expect("one published version");
+    assert_eq!(first.numbers, vec!["+15550100".to_owned()]);
+    assert_eq!(
+        first.ranges,
+        vec![flows::RangeClaim {
+            from: "15550140".to_owned(),
+            to: "15550149".to_owned(),
+        }]
+    );
+    assert!(first.catch_all);
+
+    // Publishing a version that claims less gives the rest up, so another flow can take it: a claim
+    // belongs to the live version, not to the flow.
+    flows::save_draft(
+        database,
+        &tenant,
+        &id,
+        2,
+        &claiming_flow(
+            "Everything",
+            Inbound {
+                numbers: vec!["+15550100".to_owned()],
+                ..Inbound::default()
+            },
+        ),
+    )
+    .await
+    .expect("save");
+    assert!(matches!(
+        flows::publish(database, by, &tenant, &id, 3, &seen)
+            .await
+            .expect("publish"),
+        PublishOutcome::Published { version: 2, .. }
+    ));
+    let listed = flows::list(database, &tenant).await.expect("list");
+    let summary = listed.first().expect("the flow is listed");
+    assert_eq!(summary.ranges, vec![]);
+    assert!(!summary.catch_all);
+    // The version that DID claim them still says so: history is not rewritten by what is live now, which
+    // is what makes rolling back to it mean something.
+    let versions = flows::versions(database, &tenant, &id)
+        .await
+        .expect("versions");
+    let earlier = versions
+        .iter()
+        .find(|version| version.version == 1)
+        .expect("the first version");
+    assert_eq!(earlier.ranges.len(), 1);
+    assert!(earlier.catch_all);
+    assert!(
+        flows::live_for_number(database, "15550143")
+            .await
+            .expect("lookup")
+            .is_none(),
+        "the block it gave up leads nowhere"
+    );
+    assert!(
+        flows::live_catch_all(database, &tenant)
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+
+    // And the same block is free for another flow now.
+    publish_claiming(
+        &test,
+        &tenant,
+        by,
+        "Sales block",
+        Inbound {
+            ranges: vec![block_of("+15550140", "+15550149")],
+            ..Inbound::default()
+        },
+    )
+    .await
+    .expect("the released block can be claimed again");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_block_can_never_claim_an_extension() {
+    // The floor on a block's digits is what keeps a block from claiming every extension of an
+    // organisation and shadowing the internal ring each of them resolves to. It is declared in the flow
+    // crate, which cannot see the extension crate's own bound, so the two are held together here.
+    assert!(
+        *siphon_pbx_flow::model::RANGE_DIGITS.start() > *extensions::NUMBER_DIGITS.end(),
+        "a block's shortest number must be longer than the longest extension"
+    );
 }
 
 #[tokio::test]

@@ -26,7 +26,9 @@ use siphon_pbx_flow::schema::FLOW_SCHEMA;
 /// One of every kind of block, as a client would write it.
 fn samples() -> Vec<Value> {
     vec![
-        json!({ "type": "inbound", "numbers": ["+15550100", "15550101"] }),
+        json!({ "type": "inbound", "numbers": ["+15550100", "15550101"], "ranges": [], "catch_all": false }),
+        json!({ "type": "inbound", "numbers": [],
+                "ranges": [ { "from": "+15550140", "to": "+15550149" } ], "catch_all": true }),
         json!({ "type": "outbound" }),
         json!({ "type": "destination" }),
         json!({ "type": "time_schedule", "schedule": "office" }),
@@ -332,6 +334,11 @@ fn a_shape_the_model_refuses_the_schema_refuses_too() {
                 "reason": "always", "ring_secs": 25 }),
         json!({ "type": "voicemail", "mailbox": { "of": "the_caller" } }),
         json!({ "type": "voicemail", "mailbox": { "of": "ringing_extension", "mailbox": "general" } }),
+        // A block of numbers has both ends and nothing else. Half a block is the shape a client writing
+        // one by hand gets wrong, and it must not read as a block from one number to itself.
+        json!({ "type": "inbound", "numbers": [], "ranges": [ { "from": "+15550140" } ] }),
+        json!({ "type": "inbound", "numbers": [],
+                "ranges": [ { "from": "+15550140", "to": "+15550149", "step": 2 } ] }),
     ] {
         assert!(
             serde_json::from_value::<Block>(refused.clone()).is_err(),
@@ -363,7 +370,9 @@ fn a_shape_the_model_refuses_the_schema_refuses_too() {
 fn the_schema_holds_the_limits_the_validator_holds() {
     let root = schema();
     for refused in [
-        json!({ "type": "inbound", "numbers": ["+1555abc"] }),
+        json!({ "type": "inbound", "numbers": ["+1555abc"], "ranges": [], "catch_all": false }),
+        json!({ "type": "inbound", "numbers": [], "catch_all": false,
+                "ranges": [ { "from": "+1555abc0", "to": "+15550149" } ] }),
         json!({ "type": "extension_status", "extensions": ["201"], "threshold_percent": 100 }),
         json!({ "type": "ivr_menu", "prompt": "menu", "attempts": 0, "response_timeout_ms": 5000,
                 "digit_timeout_ms": 3000, "invalid_prompt": null, "options": [] }),

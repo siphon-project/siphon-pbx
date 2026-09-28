@@ -10,7 +10,7 @@ import { OverrideState, stateName } from "../components/OverrideState";
 import { toastError } from "../components/Toasts";
 import { type Directory, refresh } from "../directory";
 import { blockInfo, CALL_VARIABLES } from "../flow/catalogue";
-import type { Block, CallerId, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, RejectCause, SpokenOption } from "../flow/model";
+import type { Block, CallerId, DivertReason, Flow, FlowNode, IvrOption, MatchCase, Matcher, NumberForm, NumberRange, RejectCause, SpokenOption } from "../flow/model";
 import {
   CALLER_ID_LABELS,
   DIVERT_REASON_LABELS,
@@ -119,6 +119,109 @@ function Missing({ what, to }: { what: string; to: string }) {
     <span className="hint">
       No {what} yet. <Link to={to}>Make one</Link> and it appears here.
     </span>
+  );
+}
+
+/**
+ * What an inbound flow claims: numbers one by one, blocks of consecutive numbers, and every other number
+ * of the organisation. A call takes the most specific of the three that matches it, which is the order
+ * they are shown in — a number named here beats a block that holds it, and both beat every other number.
+ */
+function InboundSettings({
+  block,
+  onChange,
+}: {
+  block: Extract<Block, { type: "inbound" }>;
+  onChange: (block: Block) => void;
+}) {
+  const setRange = (index: number, range: NumberRange) =>
+    onChange({
+      ...block,
+      ranges: block.ranges.map((candidate, other) => (other === index ? range : candidate)),
+    });
+  // Only digits and a leading +, the same as the numbers field: a block's ends are numbers.
+  const digits = (text: string) => text.replace(/[^0-9+]/g, "");
+  return (
+    <>
+      <Field label="Numbers" hint="One per line, as callers dial them. A number leads to one flow.">
+        <textarea
+          className="textarea mono"
+          rows={3}
+          value={block.numbers.join("\n")}
+          placeholder="+15550100"
+          onChange={(event) =>
+            onChange({
+              ...block,
+              numbers: event.target.value
+                .split("\n")
+                .map((number) => number.trim())
+                .filter(Boolean),
+            })
+          }
+        />
+      </Field>
+
+      <div className="stack-tight">
+        <span className="section-title">Blocks of numbers</span>
+        <span className="hint">
+          A range you were given as a block, claimed without a row per number. Both ends are included, and
+          both need the same number of digits. A number listed above wins over a block holding it.
+        </span>
+        {block.ranges.map((range, index) => (
+          <div key={index} className="case-row">
+            <input
+              className="input mono"
+              value={range.from}
+              aria-label="First number of the block"
+              placeholder="+15550140"
+              onChange={(event) => setRange(index, { ...range, from: digits(event.target.value) })}
+            />
+            <span className="faint">to</span>
+            <input
+              className="input mono"
+              value={range.to}
+              aria-label="Last number of the block"
+              placeholder="+15550149"
+              onChange={(event) => setRange(index, { ...range, to: digits(event.target.value) })}
+            />
+            <button
+              className="ghost"
+              type="button"
+              aria-label="Remove block"
+              onClick={() =>
+                onChange({ ...block, ranges: block.ranges.filter((_, other) => other !== index) })
+              }
+            >
+              <Icon name="trash" size={14} />
+            </button>
+          </div>
+        ))}
+        <button
+          className="btn small"
+          type="button"
+          onClick={() => onChange({ ...block, ranges: [...block.ranges, { from: "", to: "" }] })}
+        >
+          <Icon name="plus" size={13} strokeWidth={1.8} />
+          Add a block
+        </button>
+      </div>
+
+      <div className="field">
+        <label className="picker-row" style={{ paddingLeft: 0 }}>
+          <input
+            type="checkbox"
+            checked={block.catch_all}
+            onChange={(event) => onChange({ ...block, catch_all: event.target.checked })}
+          />
+          <span>Take every other number of this organisation</span>
+        </label>
+        <span className="hint">
+          Any number your carrier offers that no flow of yours claims comes here, instead of being refused.
+          One flow per organisation. It only ever applies to calls arriving over your own trunks, so it
+          opens nothing up to anybody else.
+        </span>
+      </div>
+    </>
   );
 }
 
@@ -269,25 +372,7 @@ function Settings({
 }) {
   switch (block.type) {
     case "inbound":
-      return (
-        <Field label="Numbers" hint="One per line, as callers dial them. A number leads to one flow.">
-          <textarea
-            className="textarea mono"
-            rows={3}
-            value={block.numbers.join("\n")}
-            placeholder="+15550100"
-            onChange={(event) =>
-              onChange({
-                ...block,
-                numbers: event.target.value
-                  .split("\n")
-                  .map((number) => number.trim())
-                  .filter(Boolean),
-              })
-            }
-          />
-        </Field>
-      );
+      return <InboundSettings block={block} onChange={onChange} />;
 
     case "time_schedule":
       return (

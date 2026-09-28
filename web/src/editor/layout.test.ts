@@ -6,7 +6,7 @@ function flow(): Flow {
   return {
     name: "Main line",
     nodes: [
-      { id: "inbound", position: { x: 900, y: 900 }, block: { type: "inbound", numbers: ["+15550100"] } },
+      { id: "inbound", position: { x: 900, y: 900 }, block: { type: "inbound", numbers: ["+15550100"], ranges: [], catch_all: false } },
       { id: "hours", position: { x: 0, y: 0 }, block: { type: "time_schedule", schedule: "office" } },
       { id: "menu", position: { x: 0, y: 0 }, block: { type: "announcement", prompt: "closed" } },
       { id: "bye", position: { x: 0, y: 0 }, block: { type: "hang_up" } },

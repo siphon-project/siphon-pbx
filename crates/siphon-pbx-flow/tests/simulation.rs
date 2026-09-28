@@ -181,6 +181,7 @@ impl Build {
             "in",
             Block::Inbound(Inbound {
                 numbers: vec!["+15550100".to_owned()],
+                ..Inbound::default()
             }),
         );
         build
@@ -1743,6 +1744,7 @@ fn a_call_that_rang_nothing_cannot_leave_a_message_in_the_ringing_extensions_mai
                 "in",
                 Block::Inbound(Inbound {
                     numbers: vec!["+15550100".to_owned()],
+                    ..Inbound::default()
                 }),
             ),
             node_of("vm", own_mailbox_block()),
@@ -1774,6 +1776,7 @@ fn a_queue_between_the_ring_and_the_mailbox_leaves_no_extension_ringing() {
                 "in",
                 Block::Inbound(Inbound {
                     numbers: vec!["+15550100".to_owned()],
+                    ..Inbound::default()
                 }),
             ),
             node_of("desk", ring_block("204", 20)),
@@ -1873,6 +1876,7 @@ fn an_unconnected_port_at_runtime_is_a_flow_error_and_a_hang_up() {
                 label: None,
                 block: Block::Inbound(Inbound {
                     numbers: vec!["+15550100".to_owned()],
+                    ..Inbound::default()
                 }),
             },
             Node {
@@ -2699,6 +2703,7 @@ fn a_transcribe_block_with_its_failed_port_unwired_cannot_be_published() {
                 label: None,
                 block: Block::Inbound(Inbound {
                     numbers: vec!["+15550100".to_owned()],
+                    ..Inbound::default()
                 }),
             },
             Node {
@@ -3860,6 +3865,7 @@ fn a_divert_with_nothing_to_forward_through_is_refused() {
                     label: None,
                     block: Block::Inbound(Inbound {
                         numbers: vec!["+15550100".to_owned()],
+                        ..Inbound::default()
                     }),
                 },
                 Node {
@@ -4499,6 +4505,7 @@ fn menu_leading_to(next: Block) -> Flow {
             label: None,
             block: Block::Inbound(Inbound {
                 numbers: vec!["+15550100".to_owned()],
+                ..Inbound::default()
             }),
         },
         Node {

@@ -388,6 +388,7 @@ impl FlowDirection {
         match self {
             Self::Inbound => Block::Inbound(Inbound {
                 numbers: Vec::new(),
+                ..Inbound::default()
             }),
             Self::Outbound => Block::Outbound,
         }
@@ -401,11 +402,142 @@ impl std::fmt::Display for FlowDirection {
 }
 
 /// Entry point for calls to one or more numbers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// A flow claims numbers three ways, and a call takes the most specific claim that matches it: a
+/// number named outright, then a block of consecutive numbers, then the organisation's catch-all. An
+/// organisation acquiring a block of numbers would otherwise need a row per number, and every number
+/// it has not got round to claiming answers its carrier `404` in the meantime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inbound {
     /// Dialled numbers that start this flow, digits with an optional leading `+`.
     pub numbers: Vec<String>,
+    /// Blocks of consecutive numbers this flow claims, each a number a call may be dialled to even
+    /// though nothing names it. A number one of [`Self::numbers`] names wins over any block holding it,
+    /// so a direct line inside a department's block stays a direct line.
+    ///
+    /// Read from a document written before blocks existed as none, which is what such a flow claimed.
+    #[serde(default)]
+    pub ranges: Vec<NumberRange>,
+    /// Whether every other number of the organisation reaches this flow: one a carrier offers that
+    /// neither a number nor a block of any of its flows claims. One flow per organisation, and the
+    /// least specific claim there is, so nothing that is claimed is affected by it.
+    ///
+    /// It never widens who may reach the organisation: the call still has to arrive over one of its own
+    /// trunks, so a stranger placing a call gets exactly what it got before.
+    #[serde(default)]
+    pub catch_all: bool,
+}
+
+/// A block of consecutive numbers, both ends included.
+///
+/// Both ends are written as a dialled number would be — digits, optionally with a leading `+` — and
+/// read as [`NumericNumber`], so a carrier delivering `15550140` and an operator who wrote
+/// `+15550149` describe the same block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NumberRange {
+    /// The first number of the block.
+    pub from: String,
+    /// The last number of the block, which the block includes.
+    pub to: String,
+}
+
+/// How many digits a number in a block may have.
+///
+/// The floor is deliberately above the longest extension number (6 digits, `extensions::NUMBER_DIGITS`
+/// in the core crate, which a test there holds this to): a block over extension-length numbers would
+/// claim every extension of the organisation and shadow the internal ring each of them resolves to,
+/// which is precisely the silent mis-routing blocks must not introduce. The ceiling is E.164's own
+/// maximum, and keeps a block's ends inside an `int8range` in Postgres.
+pub const RANGE_DIGITS: std::ops::RangeInclusive<usize> = 7..=15;
+
+/// A dialled number read as a number: what a block of consecutive numbers is compared against.
+///
+/// Both the value and the count of digits are carried, because the value alone does not say which
+/// number it is: `015550140` and `15550140` are different numbers of different lengths that share a
+/// value. A block only ever spans numbers of one length, so the count is part of every comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NumericNumber {
+    /// The digits as a number, the leading `+` and nothing else removed.
+    pub value: i64,
+    /// How many digits it was written with.
+    pub digit_count: u8,
+}
+
+impl NumericNumber {
+    /// `number` as a number, or `None` when it cannot be one end of a block or inside one: anything
+    /// that is not digits with at most one leading `+`, anything outside [`RANGE_DIGITS`], and anything
+    /// starting with `0`.
+    ///
+    /// A leading zero is refused because it would make the pair ambiguous in the other direction: with
+    /// one allowed, two numbers of the same length could share a value, and a block's ends would no
+    /// longer say which numbers they are.
+    pub fn parse(number: &str) -> Option<Self> {
+        let digits = number.strip_prefix('+').unwrap_or(number);
+        if !RANGE_DIGITS.contains(&digits.len())
+            || digits.starts_with('0')
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(Self {
+            value: digits.parse().ok()?,
+            // `RANGE_DIGITS` bounds the length well inside a u8.
+            digit_count: u8::try_from(digits.len()).ok()?,
+        })
+    }
+}
+
+impl NumberRange {
+    /// The block's ends as numbers, or why it is not a block: both ends must be numbers of the same
+    /// length, and the first no higher than the last.
+    pub fn bounds(&self) -> Result<(NumericNumber, NumericNumber), RangeFault> {
+        let first = NumericNumber::parse(&self.from).ok_or(RangeFault::FirstNotANumber)?;
+        let last = NumericNumber::parse(&self.to).ok_or(RangeFault::LastNotANumber)?;
+        if first.digit_count != last.digit_count {
+            return Err(RangeFault::DifferentLengths);
+        }
+        if first.value > last.value {
+            return Err(RangeFault::Descending);
+        }
+        Ok((first, last))
+    }
+}
+
+/// Why a written block of numbers is not one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeFault {
+    FirstNotANumber,
+    LastNotANumber,
+    DifferentLengths,
+    Descending,
+}
+
+impl std::fmt::Display for RangeFault {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let digits = format!(
+            "{} to {} digits, not starting with 0",
+            RANGE_DIGITS.start(),
+            RANGE_DIGITS.end()
+        );
+        match self {
+            Self::FirstNotANumber => {
+                write!(formatter, "the first number of the block needs {digits}")
+            }
+            Self::LastNotANumber => {
+                write!(formatter, "the last number of the block needs {digits}")
+            }
+            Self::DifferentLengths => write!(
+                formatter,
+                "a block spans numbers of one length, so both ends need the same number of digits"
+            ),
+            Self::Descending => write!(
+                formatter,
+                "the block's first number is higher than its last"
+            ),
+        }
+    }
 }
 
 /// Branch on a shared time schedule.
@@ -1106,7 +1238,7 @@ mod tests {
     #[test]
     fn every_kind_names_itself_like_its_json_tag() {
         let blocks = [
-            Block::Inbound(Inbound { numbers: vec![] }),
+            Block::Inbound(Inbound::default()),
             Block::TimeSchedule(TimeSchedule {
                 schedule: ScheduleId::from("s"),
             }),

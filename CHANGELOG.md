@@ -6,6 +6,36 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A flow can claim a block of numbers, and one flow can take every other number an organisation has.**
+  Getting a block of numbers from a carrier meant a row per number, and until each one was claimed by hand
+  the carrier was answered `404` for numbers the organisation genuinely owned. An inbound block now takes
+  ranges of consecutive numbers as well as numbers one by one, and one flow per organisation can be marked
+  as taking every other number.
+
+  **A call takes the most specific claim that matches it**: a number named outright, then a block holding
+  it, then the catch-all. A number named outright inside somebody's block is allowed and wins, because
+  "the block goes to sales except this one desk" is the ordinary thing to want. The first two are ordered
+  in the query itself rather than left to whichever row is found first, since a call that quietly reaches
+  the wrong department is the failure nobody notices.
+
+  **Two blocks may not hold the same number anywhere on the system**, the same rule a single number has
+  always kept. The overlap is refused when the second one is published, naming the flow that already holds
+  it, rather than resolved when a call arrives: which of two plausible claims should win is a question only
+  the person writing the second can answer. An exclusion constraint holds where two publishes race.
+
+  A block is over E.164 numbers: both ends the same length, at least seven digits and not starting with
+  `0`. The length floor is above the longest extension number, so a block can never shadow the internal
+  ring an extension resolves to, and refusing a leading zero is what makes a number's value name exactly
+  one number — which is why both spellings of a number, with the `+` and without it, land in the same
+  block.
+
+  **The catch-all widens nothing.** It has no number to be keyed on, so the organisation is settled first,
+  and only the trunk the call arrived over settles it. A call from a source no trunk names is still owed
+  nothing and is still dropped in silence; a carrier address two organisations share settles nothing and
+  the call is refused as before, rather than being handed to whichever of them sorts first.
+
 ### Fixed
 
 - **A flow that plays something before it rings can ring somebody.** A greeting, then a menu, then the

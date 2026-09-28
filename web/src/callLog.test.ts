@@ -37,7 +37,7 @@ const answered: RecordedTraceEntry[] = [
 const flow: Flow = {
   name: "Main line",
   nodes: [
-    { id: "inbound", position: { x: 0, y: 0 }, block: { type: "inbound", numbers: ["+15550100"] } },
+    { id: "inbound", position: { x: 0, y: 0 }, block: { type: "inbound", numbers: ["+15550100"], ranges: [], catch_all: false } },
     {
       id: "menu",
       position: { x: 200, y: 0 },

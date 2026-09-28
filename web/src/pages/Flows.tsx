@@ -6,6 +6,7 @@ import { Icon } from "../components/Icon";
 import { Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
+import { claimed } from "../flow/model";
 import { ago } from "../format";
 import { navigate } from "../router";
 
@@ -73,7 +74,9 @@ export function Flows() {
                       {flow.name}
                       {flow.direction === "outbound" ? <span className="pill idle" style={{ marginLeft: 8 }}>going out</span> : null}
                     </td>
-                    <td className="mono muted">{flow.numbers.length ? flow.numbers.join(", ") : <span className="faint">none live</span>}</td>
+                    <td className="mono muted">
+                      {claimed(flow).length ? claimed(flow).join(", ") : <span className="faint">none live</span>}
+                    </td>
                     <td onClick={(event) => event.stopPropagation()}>
                       {flow.direction === "outbound" ? (
                         <Switch

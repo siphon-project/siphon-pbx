@@ -19,7 +19,12 @@ function extensionLabel(directory: Directory, number: string): string {
 export function blockTitle(block: Block, directory: Directory): string {
   switch (block.type) {
     case "inbound":
-      return block.numbers[0] ?? "no number yet";
+      // What the block leads with, in the order a call is matched: a number, then a block of numbers, then
+      // every other number. An operator scanning a canvas wants to see which of the three this flow is.
+      if (block.numbers[0]) return block.numbers[0];
+      const first = block.ranges[0];
+      if (first) return `${first.from}-${first.to}`;
+      return block.catch_all ? "any other number" : "no number yet";
     case "time_schedule":
       return directory.schedules.find((schedule) => schedule.id === block.schedule)?.name ?? "no schedule";
     case "override":
@@ -73,8 +78,14 @@ export function blockTitle(block: Block, directory: Directory): string {
 /** The mono lines under the title. */
 export function blockParams(block: Block, directory: Directory): string[] {
   switch (block.type) {
-    case "inbound":
-      return block.numbers.length > 1 ? [`${block.numbers.length} numbers`] : [];
+    case "inbound": {
+      const lines: string[] = [];
+      if (block.numbers.length > 1) lines.push(`${block.numbers.length} numbers`);
+      const blocks = block.ranges.length - (block.numbers.length ? 0 : 1);
+      if (blocks > 0) lines.push(blocks === 1 ? "1 more block" : `${blocks} more blocks`);
+      if (block.catch_all && (block.numbers.length || block.ranges.length)) lines.push("any other number");
+      return lines;
+    }
     case "time_schedule": {
       const schedule = directory.schedules.find((candidate) => candidate.id === block.schedule);
       if (!schedule) return [];

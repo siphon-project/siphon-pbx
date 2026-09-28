@@ -6,7 +6,7 @@ function flow(): Flow {
   return {
     name: "Main line",
     nodes: [
-      { id: "inbound", position: { x: 40, y: 40 }, block: { type: "inbound", numbers: ["+15550100"] } },
+      { id: "inbound", position: { x: 40, y: 40 }, block: { type: "inbound", numbers: ["+15550100"], ranges: [], catch_all: false } },
       { id: "hours", position: { x: 248, y: 40 }, block: { type: "time_schedule", schedule: "office" } },
       { id: "hang-up", position: { x: 456, y: 40 }, block: { type: "hang_up" } },
     ],
@@ -109,7 +109,7 @@ function branching(branch: Block, branchPorts: [string, string, ...string[]]): F
   return {
     name: "Main line",
     nodes: [
-      { id: "inbound", position: { x: 0, y: 0 }, block: { type: "inbound", numbers: ["+15550100"] } },
+      { id: "inbound", position: { x: 0, y: 0 }, block: { type: "inbound", numbers: ["+15550100"], ranges: [], catch_all: false } },
       { id: "branch", position: { x: 200, y: 0 }, block: branch },
       { id: "sales", position: { x: 400, y: 0 }, block: { type: "announcement", prompt: "sales" } },
       { id: "support", position: { x: 400, y: 120 }, block: { type: "announcement", prompt: "support" } },

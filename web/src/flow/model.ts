@@ -119,8 +119,14 @@ export const REJECT_CAUSE_LABELS: Record<RejectCause, string> = {
   unknown_number: "Unknown number",
 };
 
+/** A block of consecutive numbers a flow claims, both ends included. */
+export interface NumberRange {
+  from: string;
+  to: string;
+}
+
 export type Block =
-  | { type: "inbound"; numbers: string[] }
+  | { type: "inbound"; numbers: string[]; ranges: NumberRange[]; catch_all: boolean }
   | { type: "outbound" }
   | { type: "destination" }
   | { type: "time_schedule"; schedule: string }
@@ -213,6 +219,29 @@ export function ports(block: Block): string[] {
     case "hang_up":
       return [];
   }
+}
+
+/**
+ * What a flow or one of its published versions claims, in the order a call is matched against it: the
+ * numbers it names, the blocks of consecutive numbers it takes, and every other number of the
+ * organisation. Written out for reading, so a flow that claims only a block or only the rest does not read
+ * as claiming nothing.
+ */
+export function claimed(claims: { numbers: string[]; ranges: NumberRange[]; catch_all: boolean }): string[] {
+  return [
+    ...claims.numbers,
+    ...claims.ranges.map((range) => `${range.from}-${range.to}`),
+    ...(claims.catch_all ? ["any other number"] : []),
+  ];
+}
+
+/**
+ * The numbers a call could have been dialled to and reached this entry block: the ones it names, and the
+ * first number of each block it claims. A flow that only takes every other number of the organisation
+ * names none of them, so a simulation against that one has to say what was dialled.
+ */
+export function dialledNumbers(block: Extract<Block, { type: "inbound" }>): string[] {
+  return [...block.numbers, ...block.ranges.map((range) => range.from).filter(Boolean)];
 }
 
 /** Whether cables may plug into the block. The entry block is where calls start; nothing leads to it. */

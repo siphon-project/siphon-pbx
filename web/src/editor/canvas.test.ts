@@ -27,7 +27,7 @@ function flow(): Flow {
   return {
     name: "Main line",
     nodes: [
-      { id: "inbound", position: { x: 40, y: 40 }, block: { type: "inbound", numbers: ["+15550100"] } },
+      { id: "inbound", position: { x: 40, y: 40 }, block: { type: "inbound", numbers: ["+15550100"], ranges: [], catch_all: false } },
       hoursNode,
       { id: "bye", position: { x: 456, y: 40 }, block: { type: "hang_up" } },
     ],

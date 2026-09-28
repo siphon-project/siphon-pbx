@@ -1,8 +1,26 @@
 [
   {
     "block": {
+      "catch_all": false,
       "numbers": [
         "+15550100"
+      ],
+      "ranges": [],
+      "type": "inbound"
+    },
+    "ports": [
+      "next"
+    ]
+  },
+  {
+    "block": {
+      "catch_all": true,
+      "numbers": [],
+      "ranges": [
+        {
+          "from": "+15550140",
+          "to": "+15550149"
+        }
       ],
       "type": "inbound"
     },

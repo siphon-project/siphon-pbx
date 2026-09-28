@@ -11,8 +11,8 @@ use serde::Serialize;
 use crate::directory::Directory;
 use crate::ids::{ExtensionId, NodeId, PortId};
 use crate::model::{
-    Block, BlockKind, DivertTarget, Flow, IvrMenu, MatchVariable, Node, Ringing, ValueSource,
-    VoicemailTarget, port, variable,
+    Block, BlockKind, DivertTarget, Flow, Inbound, IvrMenu, MatchVariable, Node, NumberRange,
+    NumericNumber, Ringing, ValueSource, VoicemailTarget, port, variable,
 };
 
 /// The longest a ring or menu timeout may be configured to, in seconds.
@@ -59,6 +59,8 @@ pub enum IssueCode {
     InstantCycle,
     NoNumbers,
     InvalidNumber,
+    InvalidRange,
+    OverlappingRanges,
     UnknownSchedule,
     UnknownToggle,
     UnknownExtension,
@@ -836,28 +838,7 @@ fn check_block(
 ) {
     let here = Some(node);
     match block {
-        Block::Inbound(inbound) => {
-            if inbound.numbers.is_empty() {
-                validation.error(
-                    IssueCode::NoNumbers,
-                    here,
-                    None,
-                    "the inbound block needs at least one number".to_owned(),
-                );
-            }
-            for number in &inbound.numbers {
-                if !is_dialable(number) {
-                    validation.error(
-                        IssueCode::InvalidNumber,
-                        here,
-                        None,
-                        format!(
-                            "{number:?} is not a number: use digits, optionally starting with +"
-                        ),
-                    );
-                }
-            }
-        }
+        Block::Inbound(inbound) => check_inbound(node, inbound, validation),
         Block::TimeSchedule(block) => {
             if directory.schedule(&block.schedule).is_none() {
                 validation.error(
@@ -1111,6 +1092,68 @@ fn check_block(
         // An entry block carries no settings, and a refusal names one of a fixed set of causes, so
         // there is nothing left to check on either.
         Block::Outbound | Block::Reject(_) | Block::HangUp => {}
+    }
+}
+
+/// What the entry block claims: at least one claim of some kind, every number dialable, and every block
+/// of numbers a real block that no other block of the same flow also holds.
+///
+/// Two blocks of one flow overlapping is refused here rather than left to the database, because the
+/// author is looking at both of them: the database refuses an overlap with *another* flow's block, which
+/// is the collision only it can see.
+fn check_inbound(node: &NodeId, inbound: &Inbound, validation: &mut Validation) {
+    let here = Some(node);
+    if inbound.numbers.is_empty() && inbound.ranges.is_empty() && !inbound.catch_all {
+        validation.error(
+            IssueCode::NoNumbers,
+            here,
+            None,
+            "the inbound block needs a number, a block of numbers, or every other number"
+                .to_owned(),
+        );
+    }
+    for number in &inbound.numbers {
+        if !is_dialable(number) {
+            validation.error(
+                IssueCode::InvalidNumber,
+                here,
+                None,
+                format!("{number:?} is not a number: use digits, optionally starting with +"),
+            );
+        }
+    }
+    let mut spans: Vec<(NumericNumber, NumericNumber, &NumberRange)> = Vec::new();
+    for range in &inbound.ranges {
+        match range.bounds() {
+            Ok((first, last)) => {
+                // Values, not digits: an end may not start with `0`, so a value says which number it
+                // is and two numbers of different lengths cannot share one.
+                if let Some((_, _, other)) = spans
+                    .iter()
+                    .find(|(start, end, _)| start.value <= last.value && first.value <= end.value)
+                {
+                    validation.error(
+                        IssueCode::OverlappingRanges,
+                        here,
+                        None,
+                        format!(
+                            "the block {}-{} overlaps the block {}-{}; a number leads to one flow",
+                            range.from, range.to, other.from, other.to
+                        ),
+                    );
+                }
+                spans.push((first, last, range));
+            }
+            Err(fault) => validation.error(
+                IssueCode::InvalidRange,
+                here,
+                None,
+                format!(
+                    "{}-{} is not a block of numbers: {fault}",
+                    range.from, range.to
+                ),
+            ),
+        }
     }
 }
 
@@ -1373,6 +1416,7 @@ mod tests {
     fn inbound() -> Block {
         Block::Inbound(Inbound {
             numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
         })
     }
 
@@ -1624,6 +1668,7 @@ mod tests {
                     "in",
                     Block::Inbound(Inbound {
                         numbers: vec!["+15550100".to_owned(), "call-me".to_owned(), "+".to_owned()],
+                        ..Inbound::default()
                     }),
                 ),
                 node("bye", Block::HangUp),
@@ -1636,7 +1681,7 @@ mod tests {
         let empty = Flow {
             name: "No numbers".to_owned(),
             nodes: vec![
-                node("in", Block::Inbound(Inbound { numbers: vec![] })),
+                node("in", Block::Inbound(Inbound::default())),
                 node("bye", Block::HangUp),
             ],
             edges: vec![edge("in", port::NEXT, "bye")],
@@ -1645,6 +1690,120 @@ mod tests {
             codes(&validate(&empty, &directory())),
             vec![IssueCode::NoNumbers]
         );
+    }
+
+    /// The entry block with only `inbound`'s claim replaced, so each test below differs from a
+    /// publishable flow in exactly the claim it is about.
+    fn claiming(inbound: Inbound) -> Flow {
+        Flow {
+            name: "Claims".to_owned(),
+            nodes: vec![
+                node("in", Block::Inbound(inbound)),
+                node("bye", Block::HangUp),
+            ],
+            edges: vec![edge("in", port::NEXT, "bye")],
+        }
+    }
+
+    fn block_of(from: &str, to: &str) -> NumberRange {
+        NumberRange {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_block_of_numbers_or_every_other_number_is_a_claim_of_its_own() {
+        // Each of the three ways of claiming publishes on its own: the positive control for the
+        // NoNumbers test above, which would otherwise pass with the new claims ignored entirely.
+        for inbound in [
+            Inbound {
+                numbers: vec!["+15550100".to_owned()],
+                ..Inbound::default()
+            },
+            Inbound {
+                ranges: vec![block_of("+15550140", "+15550149")],
+                ..Inbound::default()
+            },
+            Inbound {
+                catch_all: true,
+                ..Inbound::default()
+            },
+        ] {
+            let flow = claiming(inbound);
+            assert_eq!(
+                codes(&validate(&flow, &directory())),
+                vec![],
+                "{:?}",
+                flow.nodes[0].block
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_of_numbers_needs_two_numbers_of_one_length_that_count_upwards() {
+        for (range, reason) in [
+            (block_of("+1555014", "+15550149"), "the first is too short"),
+            (block_of("+15550140", "+1555014"), "the last is too short"),
+            (
+                block_of("+15550140", "+155501490"),
+                "the ends are different lengths",
+            ),
+            (block_of("+15550149", "+15550140"), "it counts downwards"),
+            (
+                block_of("+1555abc0", "+15550149"),
+                "the first is not digits",
+            ),
+            (
+                block_of("+05550140", "+05550149"),
+                "a leading zero makes the value ambiguous",
+            ),
+            (block_of("201", "299"), "an extension is not in a block"),
+        ] {
+            let flow = claiming(Inbound {
+                ranges: vec![range],
+                ..Inbound::default()
+            });
+            assert_eq!(
+                codes(&validate(&flow, &directory())),
+                vec![IssueCode::InvalidRange],
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_blocks_of_one_flow_may_not_claim_the_same_number() {
+        let flow = claiming(Inbound {
+            ranges: vec![
+                block_of("+15550140", "+15550149"),
+                block_of("+15550145", "+15550159"),
+            ],
+            ..Inbound::default()
+        });
+        assert_eq!(
+            codes(&validate(&flow, &directory())),
+            vec![IssueCode::OverlappingRanges]
+        );
+
+        // Adjacent blocks touch without overlapping, and blocks of different lengths never meet: both
+        // publish, so the check above is refusing an overlap rather than any second block.
+        for ranges in [
+            vec![
+                block_of("+15550140", "+15550149"),
+                block_of("+15550150", "+15550159"),
+            ],
+            vec![
+                block_of("+15550140", "+15550149"),
+                block_of("+155501400", "+155501499"),
+            ],
+        ] {
+            let flow = claiming(Inbound {
+                ranges,
+                ..Inbound::default()
+            });
+            assert_eq!(codes(&validate(&flow, &directory())), vec![]);
+        }
     }
 
     #[test]

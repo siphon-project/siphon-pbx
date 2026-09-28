@@ -165,14 +165,11 @@ pub(crate) async fn run(
     })?;
     let dialled_number = match request.dialled_number {
         Some(number) => number,
-        None => flows::inbound_numbers(&request.flow)
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                SimulationFailure::Refused(
-                    "the flow has no inbound number; give the scenario a dialled number".to_owned(),
-                )
-            })?,
+        None => flows::first_claimed_number(&request.flow).ok_or_else(|| {
+            SimulationFailure::Refused(
+                "the flow has no inbound number; give the scenario a dialled number".to_owned(),
+            )
+        })?,
     };
     // The directory as it stands now, not at the scenario's time: a read clears only an override that
     // has really lapsed, and one that lapses by the scenario's time is ended there by the executor.

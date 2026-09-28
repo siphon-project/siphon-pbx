@@ -406,7 +406,22 @@ and its own hostnames.
   first administrator. The invite works once, for seven days, on the organisation's own hostname; only
   a hash of it is stored, and issuing another voids it.
 - **Numbers.** An inbound number leads to one flow on the whole system, so the number decides which
-  organisation a call from a trunk belongs to, whatever hostnames the organisation has.
+  organisation a call from a trunk belongs to, whatever hostnames the organisation has. A flow claims
+  numbers three ways and a call takes the most specific claim that matches it: a number named outright,
+  then a block of consecutive numbers, then the organisation's catch-all. The first two are keyed on the
+  number alone and ordered in one query. The catch-all has no number to be keyed on, so the organisation
+  is settled first, and only the trunk the call arrived over settles it: it is read for a call that came
+  in over a trunk exactly one organisation has configured at that source, and for nothing else. A
+  Request-URI host decides nothing, a shared or unresolved carrier address settles nothing, and a source
+  with no relationship to any organisation is refused exactly as it was before — so a catch-all never
+  widens who can reach an organisation, only which of its own numbers reach a flow.
+- **Blocks of numbers.** Stored as the span of the numbers' own values, so both E.164 spellings of one
+  number land in the same block. An end may not start with `0`, which is what makes a value name one
+  number, and must be longer than any extension, so a block can never shadow the internal ring an
+  extension resolves to. Two blocks may not hold the same number anywhere on the system: the overlap is
+  refused when it is written, by a check that names the other flow and by an exclusion constraint behind
+  it. A number named outright inside somebody's block is allowed and wins, because that is how a direct
+  line inside a department's block is expressed.
 - **Capture.** A call's captured traffic belongs to the organisation whose flow took it (see capture
   above).
 

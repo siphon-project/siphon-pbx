@@ -78,7 +78,7 @@
     },
     "Inbound": {
       "type": "object",
-      "description": "Where calls to these numbers start. Output port: next.",
+      "description": "Where calls to these numbers start. A call takes the most specific claim that matches it: a number named in numbers, then a block in ranges, then catch_all. Output port: next.",
       "required": ["type", "numbers"],
       "additionalProperties": false,
       "properties": {
@@ -86,8 +86,29 @@
         "numbers": {
           "type": "array",
           "items": { "type": "string", "pattern": "^\\+?[0-9]{1,32}$" },
-          "description": "Dialled numbers, digits with an optional leading +. A number leads to one flow on the whole system."
+          "description": "Dialled numbers, digits with an optional leading +. A number leads to one flow on the whole system, and beats any block that holds it."
+        },
+        "ranges": {
+          "type": "array",
+          "default": [],
+          "items": { "$ref": "#/$defs/NumberRange" },
+          "description": "Blocks of consecutive numbers, so a block of numbers needs no row per number. No two blocks anywhere on the system may hold the same number. Left out, the flow claims no block, which is what a flow written before blocks existed claimed."
+        },
+        "catch_all": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether every other number of the organisation reaches this flow: one its carrier offers that no number and no block of any of its flows claims. One flow per organisation. It widens nothing: the call still has to arrive over one of the organisation's own trunks."
         }
+      }
+    },
+    "NumberRange": {
+      "type": "object",
+      "description": "A block of consecutive numbers, both ends included. Both ends are digits with an optional leading + (the two spellings of one number match the same block), of the same length, 7 to 15 digits, not starting with 0, and the first no higher than the last.",
+      "required": ["from", "to"],
+      "additionalProperties": false,
+      "properties": {
+        "from": { "type": "string", "pattern": "^\\+?[0-9]{1,32}$", "description": "The block's first number." },
+        "to": { "type": "string", "pattern": "^\\+?[0-9]{1,32}$", "description": "The block's last number, which the block includes." }
       }
     },
     "Outbound": {

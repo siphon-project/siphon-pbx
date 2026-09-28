@@ -11,6 +11,7 @@
 //! Trunks are stored here only: siphon-sip does not use them until its configuration is rendered
 //! from them.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
@@ -1024,6 +1025,64 @@ pub async fn peer_at(
         trunk_hosts::HostPeer::Unsettled(why) => PeerAt::Unsettled(why),
         // Answered above, and the compiler is right to make us say so.
         trunk_hosts::HostPeer::Trunk { tenant, trunk } => PeerAt::Trunk { tenant, trunk },
+    })
+}
+
+/// The organisation a call from `address` belongs to, when exactly one of them has a trunk there.
+///
+/// [`peer_at`] answers a different question — whether there is any relationship at all — and takes the
+/// first trunk it finds, which is enough to tell a configured peer from a stranger and deliberately not
+/// enough to route anything: two organisations may buy from one carrier, and then the address alone does
+/// not say whose call it is. This answers the routing-grade question, and answers it only when there is
+/// one answer.
+///
+/// `None` is every other case, and every one of them is the safe direction: no trunk there, more than one
+/// organisation's trunk there, or a DNS-named host that is not currently resolved so another organisation
+/// cannot be ruled out. A call whose organisation cannot be settled is refused exactly as it was before
+/// any of this existed, which costs one response; guessing an organisation would hand one organisation's
+/// call to another's flow.
+pub async fn owner_at(
+    database: &Database,
+    hosts: &trunk_hosts::TrunkHosts,
+    address: IpAddr,
+    now: Timestamp,
+) -> Result<Option<TenantId>> {
+    let mut owners: BTreeSet<TenantId> = BTreeSet::new();
+    match hosts.peer_at(address, now) {
+        trunk_hosts::HostPeer::Trunk { tenant, .. } => {
+            owners.insert(tenant);
+        }
+        trunk_hosts::HostPeer::NoTrunk => {}
+        // Nothing can be said about the named hosts, so nothing can be said about who is alone here.
+        trunk_hosts::HostPeer::Unsettled(_) => return Ok(None),
+    }
+    let host = match address {
+        IpAddr::V4(address) => address.to_string(),
+        IpAddr::V6(address) => format!("[{address}]"),
+    };
+    let connection = database.get().await?;
+    // Two is all this has to know: one organisation is an answer, two is no answer, and a third would
+    // change nothing.
+    let rows = connection
+        .query(
+            "SELECT DISTINCT trunks.tenant_id::text
+             FROM trunks
+             WHERE trunks.host = $1
+                OR EXISTS (SELECT 1 FROM trunk_source_networks
+                           WHERE trunk_source_networks.tenant_id = trunks.tenant_id
+                             AND trunk_source_networks.trunk_id = trunks.id
+                             AND trunk_source_networks.network >>= $2)
+             LIMIT 2",
+            &[&host, &address],
+        )
+        .await?;
+    for row in &rows {
+        owners.insert(TenantId::new(row.get::<_, &str>(0)));
+    }
+    let mut owners = owners.into_iter();
+    Ok(match (owners.next(), owners.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
     })
 }
 

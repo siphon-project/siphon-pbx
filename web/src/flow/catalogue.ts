@@ -82,7 +82,9 @@ export function newBlock(
 ): Block {
   switch (type) {
     case "inbound":
-      return { type, numbers: [] };
+      // No claim at all to start with, the same as before blocks existed: the validator then asks for one,
+      // and a catch-all is never switched on for somebody.
+      return { type, numbers: [], ranges: [], catch_all: false };
     case "outbound":
     case "destination":
       return { type };

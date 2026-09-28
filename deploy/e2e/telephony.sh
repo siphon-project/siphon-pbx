@@ -61,6 +61,19 @@
 #                                      From and the same caller asserted
 #   a carrier that takes one header   the same call with the trunk narrowed to History-Info only: the
 #                                      carrier gets that one and no Diversion
+#   a block of consecutive numbers    480 from the flow that claims the block, for a number inside it that
+#                                      no row names, delivered with the + and without it. The numbers
+#                                      either side of the block get 404, which is what stops a block from
+#                                      passing this for a claim on every number
+#   a number named outright inside    480 from the flow that names it, not from the block — and its
+#     someone else's block             neighbour still reaches the block, so the direct line took one
+#                                      number and not the block with it
+#   every other number of the         480 from the catch-all, for the same number that was refused 404
+#     organisation                     from the same source a few steps earlier and is refused again once
+#                                      the catch-all is deleted. Everything claimed above still reaches
+#                                      its own flow, and a call from a loopback address the carrier trunk
+#                                      does not name is still dropped in silence: a catch-all must not
+#                                      make this stack answer an enumeration sweep again
 #   a spoken menu and a voice bot    200: the caller's audio is handed to a stub bot over the media
 #                                      engine's WebSocket, the bot reads its brief through the session
 #                                      token in the address the engine dialled, audio flows both ways,
@@ -328,16 +341,20 @@ place_call() {
   fi
 }
 
-# place_dropped_call <dialled number> <call id>: a call that must get no final response at all. Fails if
-# one arrives, because the scenario has no recv for it and SIPp aborts the call over an unexpected
-# message. siphon-sip's automatic 100 Trying is expected — see the scenario for why it is not ours to
-# suppress.
+# place_dropped_call <dialled number> <call id> [source address]: a call that must get no final response at
+# all. Fails if one arrives, because the scenario has no recv for it and SIPp aborts the call over an
+# unexpected message. siphon-sip's automatic 100 Trying is expected — see the scenario for why it is not
+# ours to suppress.
+#
+# The source address is a parameter because whether a call is dropped turns on its source and nothing else.
+# Once the loopback carrier trunk exists, 127.0.0.1 is a configured peer and no longer a stranger — but
+# 127.0.0.0/8 is all local, so another address in it is a source that trunk does not name.
 place_dropped_call() {
-  local number="$1" call_id="$2" log="$work/sipp-$call_id.log"
+  local number="$1" call_id="$2" from="${3:-127.0.0.1}" log="$work/sipp-$call_id.log"
   cp "$here/invite_dropped_uac.xml" "$work/scenarios/invite_dropped_uac.xml"
   if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-    -sf "/scenarios/invite_dropped_uac.xml" -i 127.0.0.1 -p 5080 -s "$number" -cid_str "$call_id" \
+    -sf "/scenarios/invite_dropped_uac.xml" -i "$from" -p 5080 -s "$number" -cid_str "$call_id" \
     -m 1 -timeout 30s 127.0.0.1:5060 >"$log" 2>&1; then
     tail -n 40 "$log" >&2
     fail "the call to $number got a final response, and it should have been dropped in silence"
@@ -1314,6 +1331,117 @@ docker rm --force "$carrier_container" >/dev/null 2>&1 || true
 record="$(call_record "$call_id")"
 jq -e --arg flow "$outbound_flow" '.flow_id == $flow and .dialled_number == "+15550188"' \
   <<<"$record" >/dev/null || fail "the call out was kept as $record"
+
+step "a block of numbers, claimed without a row per number: a number inside it reaches the flow, one outside it does not"
+# What an organisation acquiring a block of numbers needs. The flow names no number at all: it claims the
+# ten consecutive numbers +15550140 to +15550149, and every call below is the same shape as a real inbound
+# one — from the configured carrier, to a number no row names.
+block_flow="$(publish_flow '{
+  "name": "Sales block",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": [],
+      "ranges": [{"from": "+15550140", "to": "+15550149"}], "catch_all": false}},
+    {"id": "bye", "position": {"x": 200, "y": 0}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [{"from": "inbound", "port": "next", "to": "bye"}]
+}')"
+# A number inside the block, delivered without the + as this carrier delivers a DID, and again with it: one
+# number either way.
+for dialled in 15550143 +15550147; do
+  call_id="e2e-block-$dialled-$run@example.invalid"
+  place_call "$dialled" 480 "$call_id"
+  record="$(call_record "$call_id")"
+  jq -e --arg flow "$block_flow" --arg number "$dialled" \
+    '.final_code == 480 and .flow_id == $flow and .dialled_number == $number' \
+    <<<"$record" >/dev/null || fail "the number $dialled inside the claimed block was kept as $record"
+done
+# And the numbers either side of the block are still nobody's, which is what stops a block from reading as a
+# claim on everything: without this pair, "it reached the flow" would pass for a block that matched any
+# number at all.
+for outside in 15550139 15550150; do
+  call_id="e2e-outside-block-$outside-$run@example.invalid"
+  place_call "$outside" 404 "$call_id"
+done
+
+step "a number named outright beats the block that holds it, live"
+# The reason exact and block are ordered rather than left to whichever row is found first: "the block goes
+# to sales except this one desk" is the ordinary thing to want, and getting it wrong connects the call to
+# the wrong department without anybody noticing.
+direct_flow="$(publish_flow '{
+  "name": "Direct line",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550145"]}},
+    {"id": "bye", "position": {"x": 200, "y": 0}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [{"from": "inbound", "port": "next", "to": "bye"}]
+}')"
+call_id="e2e-direct-in-block-$run@example.invalid"
+place_call 15550145 480 "$call_id"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$direct_flow" '.flow_id == $flow' <<<"$record" >/dev/null ||
+  fail "the number named outright did not win over the block holding it: $record"
+# Its neighbour in the same block still reaches the block, so the direct line took one number rather than
+# the whole block with it.
+call_id="e2e-block-neighbour-$run@example.invalid"
+place_call 15550146 480 "$call_id"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$block_flow" '.flow_id == $flow' <<<"$record" >/dev/null ||
+  fail "the neighbour of the direct line stopped reaching the block: $record"
+
+step "every other number of the organisation: the 404 above becomes the catch-all, and a stranger is still dropped"
+# +15550199 was refused 404 from this very source a few steps ago, and is refused again at the end of this
+# step once the catch-all is taken away. That pair is the assertion: on its own, "it reached the flow" would
+# read the same with the whole lookup taken out.
+catch_all_flow="$(publish_flow '{
+  "name": "Everything else",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": [],
+      "ranges": [], "catch_all": true}},
+    {"id": "bye", "position": {"x": 200, "y": 0}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [{"from": "inbound", "port": "next", "to": "bye"}]
+}')"
+call_id="e2e-catch-all-$run@example.invalid"
+place_call +15550199 480 "$call_id"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$catch_all_flow" '.final_code == 480 and .flow_id == $flow' <<<"$record" >/dev/null ||
+  fail "a number of the organisation that no flow claims did not reach its catch-all: $record"
+# It is the least specific claim there is: everything claimed above still reaches its own flow, so the
+# catch-all has not swallowed the flows it sits behind.
+for claimed in "+15550100:$hang_up_flow" "15550146:$block_flow" "15550145:$direct_flow"; do
+  number="${claimed%%:*}"
+  claimant="${claimed##*:}"
+  call_id="e2e-still-claimed-$number-$run@example.invalid"
+  place_call "$number" 480 "$call_id"
+  record="$(call_record "$call_id")"
+  jq -e --arg flow "$claimant" '.flow_id == $flow' <<<"$record" >/dev/null ||
+    fail "$number stopped reaching the flow that claims it once a catch-all existed: $record"
+done
+# AND THE ONE THAT MATTERS: a catch-all must not make this stack answer an enumeration sweep again. The
+# loopback carrier declares 127.0.0.1 only, so 127.0.0.2 is a source no trunk names — a stranger, which is
+# owed nothing whatever the organisation's catch-all says. A stranger has no organisation here for a
+# catch-all to belong to, and that is why.
+dropped_before="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+call_id="e2e-stranger-vs-catch-all-$run@example.invalid"
+place_dropped_call +15550199 "$call_id" 127.0.0.2
+for _ in $(seq 20); do
+  dropped_after="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
+  [ "$dropped_after" != "$dropped_before" ] && break
+  sleep 0.5
+done
+[ "$dropped_after" = "$((dropped_before + 1))" ] ||
+  fail "a stranger's call was not dropped while a catch-all was published: the drop counter went from \
+$dropped_before to $dropped_after"
+
+# The other half of both claims: with the catch-all gone the identical INVITE is refused 404 again, and with
+# the block gone so is a number inside it. So what changed the answers really was the claims.
+api_call DELETE "/flows/$catch_all_flow" >/dev/null
+call_id="e2e-404-without-catch-all-$run@example.invalid"
+place_call +15550199 404 "$call_id"
+api_call DELETE "/flows/$block_flow" >/dev/null
+api_call DELETE "/flows/$direct_flow" >/dev/null
+call_id="e2e-404-without-block-$run@example.invalid"
+place_call 15550143 404 "$call_id"
 
 step "a phone behind NAT reaches a mailbox: the message it leaves has audio in it"
 # The same property as the call out above, on the anchored path instead of the bridged one: the caller's

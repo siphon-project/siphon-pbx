@@ -9,16 +9,21 @@
 use std::collections::BTreeSet;
 use std::time::SystemTime;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::ids::NodeId;
-use siphon_pbx_flow::model::{Block, Edge, Flow, FlowDirection, Node, Position, port};
+use siphon_pbx_flow::model::{
+    Block, Edge, Flow, FlowDirection, Node, NumericNumber, Position, port,
+};
 use siphon_pbx_flow::validate::{Validation, validate};
 use tokio_postgres::GenericClient;
 
 use crate::audit::{self, Actor};
 use crate::db::Database;
-use crate::error::{Error, Result, conflict_on_duplicate, parse_stored, to_stored};
+use crate::error::{
+    Error, Result, conflict_on_duplicate, is_exclusion_violation, is_unique_violation,
+    parse_stored, to_stored,
+};
 use crate::{FlowId, TenantId, clean_name, is_uuid, time};
 
 /// The most blocks a flow may hold.
@@ -38,6 +43,10 @@ pub struct FlowSummary {
     pub latest_version: Option<i32>,
     /// The inbound numbers of the live version.
     pub numbers: Vec<String>,
+    /// The blocks of consecutive numbers the live version claims, both ends written out.
+    pub ranges: Vec<RangeClaim>,
+    /// Whether the live version takes every other number of the organisation.
+    pub catch_all: bool,
     /// Whether the draft differs from the newest published version (always true before the first).
     pub draft_changed: bool,
     /// Which way its calls go, from the draft's entry block. Read in the query rather than by parsing
@@ -62,6 +71,10 @@ pub struct FlowVersion {
     /// The name of whoever published it, if their account still exists.
     pub published_by: Option<String>,
     pub numbers: Vec<String>,
+    /// The blocks of consecutive numbers this version claims, both ends written out.
+    pub ranges: Vec<RangeClaim>,
+    /// Whether this version takes every other number of the organisation.
+    pub catch_all: bool,
     pub live: bool,
 }
 
@@ -143,6 +156,96 @@ pub fn inbound_numbers(flow: &Flow) -> Vec<String> {
         .collect()
 }
 
+/// A number a call could have been dialled to reach this flow: the first number it names, or failing
+/// that the first number of its first block.
+///
+/// What a simulation dials when the scenario names no number. A flow that claims only every other number
+/// of its organisation names nothing at all, so a scenario against that one has to say what was dialled —
+/// there is no number it could pick that would be more right than any other.
+pub fn first_claimed_number(flow: &Flow) -> Option<String> {
+    if let Some(number) = inbound_numbers(flow).into_iter().next() {
+        return Some(number);
+    }
+    inbound_claims(flow)
+        .ok()?
+        .ranges
+        .first()
+        .map(|range| range.first.to_string())
+}
+
+/// A block of consecutive numbers a flow claims, both ends included.
+///
+/// Held as the numbers' own values, which is the form the lookup compares a dialled number against and
+/// the form the database stores. The written form's leading `+` is not kept: both spellings of a number
+/// read as one value, so a block claimed as `+15550140` to `+15550149` is also the block a carrier
+/// delivering `15550143` lands in. Nothing records how many digits those numbers have, because a value
+/// with no leading zero already says which number it is — see [`NumericNumber`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ClaimedRange {
+    pub first: i64,
+    pub last: i64,
+}
+
+/// A block of consecutive numbers as the API reports it: both ends written out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RangeClaim {
+    pub from: String,
+    pub to: String,
+}
+
+impl From<&ClaimedRange> for RangeClaim {
+    fn from(range: &ClaimedRange) -> Self {
+        Self {
+            from: range.first.to_string(),
+            to: range.last.to_string(),
+        }
+    }
+}
+
+/// Everything a flow's entry block claims. What `claim_numbers` writes and what a call is matched
+/// against, in one place so the two cannot drift.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Claims {
+    /// Numbers named outright, each once.
+    pub numbers: Vec<String>,
+    /// Blocks of consecutive numbers, each once, in order.
+    pub ranges: Vec<ClaimedRange>,
+    /// Whether the flow takes every other number of its organisation.
+    pub catch_all: bool,
+}
+
+/// What a flow claims, refusing a block the validator would have refused.
+///
+/// A published document has been through the validator, so a bad block cannot reach here from a
+/// publish — but `make_live` re-reads a document stored by an older release, and a claim that cannot be
+/// read must not silently become no claim at all. It is refused instead, naming the block.
+pub fn inbound_claims(flow: &Flow) -> Result<Claims> {
+    let mut claims = Claims::default();
+    let mut numbers = BTreeSet::new();
+    let mut ranges = BTreeSet::new();
+    for node in &flow.nodes {
+        if let Block::Inbound(inbound) = &node.block {
+            numbers.extend(inbound.numbers.iter().cloned());
+            claims.catch_all |= inbound.catch_all;
+            for range in &inbound.ranges {
+                let (first, last) = range.bounds().map_err(|fault| {
+                    Error::Invalid(format!(
+                        "{}-{} is not a block of numbers: {fault}",
+                        range.from, range.to
+                    ))
+                })?;
+                ranges.insert(ClaimedRange {
+                    first: first.value,
+                    last: last.value,
+                });
+            }
+        }
+    }
+    claims.numbers = numbers.into_iter().collect();
+    claims.ranges = ranges.into_iter().collect();
+    Ok(claims)
+}
+
 const SUMMARY: &str = "
     flows.id::text,
     flows.name,
@@ -156,7 +259,12 @@ const SUMMARY: &str = "
     CASE WHEN EXISTS (
         SELECT 1 FROM jsonb_array_elements(flows.draft -> 'nodes') node
         WHERE node -> 'block' ->> 'type' = 'outbound'
-    ) THEN 'outbound' ELSE 'inbound' END";
+    ) THEN 'outbound' ELSE 'inbound' END,
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('from', lower(span)::text,
+                                                 'to', (upper(span) - 1)::text)
+                               ORDER BY lower(span))
+              FROM flow_number_ranges WHERE flow_id = flows.id), '[]'::jsonb)::text,
+    EXISTS (SELECT 1 FROM flow_catch_all WHERE flow_id = flows.id)";
 
 const FROM: &str = "
     FROM flows
@@ -173,6 +281,8 @@ fn summary_from_row(row: &tokio_postgres::Row) -> Result<FlowSummary> {
         live_version: row.get(3),
         latest_version: row.get(4),
         numbers: row.get(5),
+        ranges: parse_stored("flow number blocks", row.get(10))?,
+        catch_all: row.get(11),
         draft_changed: row.get(6),
         direction: match row.get::<_, String>(9).as_str() {
             "outbound" => FlowDirection::Outbound,
@@ -282,35 +392,90 @@ pub async fn save_draft(
     fetch(&*connection, tenant, id).await
 }
 
-/// Make `flow` the live document of flow `id`: point its numbers at it. Refused if another flow's
-/// live version already claims one of them.
+/// What another flow already claims, when it collides with what this one is claiming: the claim in
+/// words, that flow's name, and whether it belongs to the same organisation.
+fn collision(row: &tokio_postgres::Row, claim: String) -> Error {
+    let same_tenant: bool = row.get(1);
+    Error::Conflict(if same_tenant {
+        format!(
+            "{claim} already leads to flow \u{201c}{}\u{201d}; remove it there first",
+            row.get::<_, String>(0)
+        )
+    } else {
+        format!("{claim} is in use elsewhere on this system")
+    })
+}
+
+/// Make `flow` the live document of flow `id`: point everything it claims at it — the numbers it names,
+/// the blocks of consecutive numbers it takes, and its organisation's catch-all.
+///
+/// Refused if another flow's live version already claims any of it. The three claims are checked before
+/// anything is written, so the message names the other flow; the database's own constraints then hold
+/// where two publishes race between a check and its insert.
 async fn claim_numbers(
     client: &impl GenericClient,
     tenant: &TenantId,
     id: &FlowId,
     flow: &Flow,
 ) -> Result<()> {
-    let numbers = inbound_numbers(flow);
+    let claims = inbound_claims(flow)?;
     let taken = client
-        .query(
-            "SELECT flow_numbers.number, flows.name, flow_numbers.tenant_id = $1::text::uuid
+        .query_opt(
+            "SELECT flows.name, flow_numbers.tenant_id = $1::text::uuid, flow_numbers.number
              FROM flow_numbers JOIN flows ON flows.id = flow_numbers.flow_id
              WHERE flow_numbers.number = ANY($3) AND flow_numbers.flow_id <> $2::text::uuid
-             ORDER BY flow_numbers.number",
-            &[&tenant.as_str(), &id.as_str(), &numbers],
+             ORDER BY flow_numbers.number
+             LIMIT 1",
+            &[&tenant.as_str(), &id.as_str(), &claims.numbers],
         )
         .await?;
-    if let Some(row) = taken.first() {
-        let number: String = row.get(0);
-        let same_tenant: bool = row.get(2);
-        return Err(Error::Conflict(if same_tenant {
-            format!(
-                "{number} already leads to flow \u{201c}{}\u{201d}; remove it there first",
-                row.get::<_, String>(1)
+    if let Some(row) = taken {
+        return Err(collision(&row, row.get::<_, String>(2)));
+    }
+    // A block of ours overlapping a block of another flow's. The overlap is asked of the database rather
+    // than computed here, because the stored blocks are the ones that must not be overlapped and there
+    // may be any number of them; `&&` on the stored span is the same test its exclusion constraint makes.
+    let firsts: Vec<i64> = claims.ranges.iter().map(|range| range.first).collect();
+    let lasts: Vec<i64> = claims.ranges.iter().map(|range| range.last).collect();
+    let overlapping = client
+        .query_opt(
+            "SELECT flows.name, flow_number_ranges.tenant_id = $1::text::uuid,
+                    lower(flow_number_ranges.span)::text,
+                    (upper(flow_number_ranges.span) - 1)::text
+             FROM flow_number_ranges JOIN flows ON flows.id = flow_number_ranges.flow_id
+             WHERE flow_number_ranges.flow_id <> $2::text::uuid
+               AND EXISTS (
+                   SELECT 1 FROM unnest($3::bigint[], $4::bigint[]) AS wanted (first, last)
+                   WHERE flow_number_ranges.span && int8range(wanted.first, wanted.last + 1, '[)'))
+             ORDER BY lower(flow_number_ranges.span)
+             LIMIT 1",
+            &[&tenant.as_str(), &id.as_str(), &firsts, &lasts],
+        )
+        .await?;
+    if let Some(row) = overlapping {
+        let claim = format!(
+            "the block {}-{}",
+            row.get::<_, String>(2),
+            row.get::<_, String>(3)
+        );
+        return Err(collision(&row, claim));
+    }
+    if claims.catch_all {
+        let held = client
+            .query_opt(
+                "SELECT flows.name, true
+                 FROM flow_catch_all JOIN flows ON flows.id = flow_catch_all.flow_id
+                 WHERE flow_catch_all.tenant_id = $1::text::uuid
+                   AND flow_catch_all.flow_id <> $2::text::uuid",
+                &[&tenant.as_str(), &id.as_str()],
             )
-        } else {
-            format!("{number} is in use elsewhere on this system")
-        }));
+            .await?;
+        if let Some(row) = held {
+            return Err(collision(
+                &row,
+                "every other number of this organisation".to_owned(),
+            ));
+        }
     }
     client
         .execute(
@@ -318,15 +483,70 @@ async fn claim_numbers(
             &[&id.as_str()],
         )
         .await?;
-    for number in &numbers {
+    client
+        .execute(
+            "DELETE FROM flow_number_ranges WHERE flow_id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?;
+    client
+        .execute(
+            "DELETE FROM flow_catch_all WHERE flow_id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?;
+    for number in &claims.numbers {
         client
             .execute(
                 "INSERT INTO flow_numbers (number, tenant_id, flow_id) VALUES ($1, $2::text::uuid, $3::text::uuid)",
                 &[number, &tenant.as_str(), &id.as_str()],
             )
-            .await?;
+            .await
+            .map_err(exclusive_claim(number.clone()))?;
+    }
+    for range in &claims.ranges {
+        client
+            .execute(
+                "INSERT INTO flow_number_ranges (tenant_id, flow_id, span)
+                 VALUES ($1::text::uuid, $2::text::uuid,
+                         int8range($3::bigint, $4::bigint + 1, '[)'))",
+                &[&tenant.as_str(), &id.as_str(), &range.first, &range.last],
+            )
+            .await
+            .map_err(exclusive_claim(format!(
+                "the block {}-{}",
+                range.first, range.last
+            )))?;
+    }
+    if claims.catch_all {
+        client
+            .execute(
+                "INSERT INTO flow_catch_all (tenant_id, flow_id) VALUES ($1::text::uuid, $2::text::uuid)",
+                &[&tenant.as_str(), &id.as_str()],
+            )
+            .await
+            .map_err(exclusive_claim(
+                "every other number of this organisation".to_owned(),
+            ))?;
     }
     Ok(())
+}
+
+/// A claim the database refused because something else already holds it, reported as the conflict it is
+/// rather than as a server error.
+///
+/// This is the path a publish takes when a second publish claimed the same numbers after the check above
+/// read the table and before this insert ran. Both a duplicate number and an overlapping block land here:
+/// a number's claim is a primary key, a block's is an exclusion constraint, and the two raise different
+/// SQLSTATEs for the same thing happening.
+fn exclusive_claim(claim: String) -> impl FnOnce(tokio_postgres::Error) -> Error {
+    move |error| {
+        if is_unique_violation(&error) || is_exclusion_violation(&error) {
+            Error::Conflict(format!("{claim} was claimed elsewhere just now; try again"))
+        } else {
+            Error::Database(error)
+        }
+    }
 }
 
 /// Publish the draft, if it is still at `revision` and valid against `directory`.
@@ -437,11 +657,18 @@ pub async fn versions(
         .map(|row| {
             let version: i32 = row.get(0);
             let document: Flow = parse_stored("flow version", row.get(3))?;
+            // Read from the document rather than from the claim tables, because those hold what the LIVE
+            // version claims: an older version's own claim is only in the document it was published from.
+            // A block that cannot be read is reported as no block rather than failing the list, since this
+            // is a read of history and the publish path is what refuses one.
+            let claims = inbound_claims(&document).unwrap_or_default();
             Ok(FlowVersion {
                 version,
                 published_at: time::timestamp(row.get::<_, SystemTime>(1))?,
                 published_by: row.get(2),
                 numbers: inbound_numbers(&document),
+                ranges: claims.ranges.iter().map(RangeClaim::from).collect(),
+                catch_all: claims.catch_all,
                 live: live == Some(version),
             })
         })
@@ -610,21 +837,70 @@ pub async fn live_by_id(
 
 pub async fn live_for_number(database: &Database, number: &str) -> Result<Option<LiveFlow>> {
     let forms = dialled_number_forms(number);
+    // A number the block claims is read as a number so both its spellings land in the same block. A
+    // dialled number that is not one of those — an extension, a name, anything with a leading zero —
+    // reads as nothing, and the block half of the query then matches nothing rather than being skipped,
+    // which keeps one query for both.
+    let value = NumericNumber::parse(number).map(|number| number.value);
     let connection = database.get().await?;
     let row = connection
         .query_opt(
-            "SELECT flow_numbers.tenant_id::text, flows.id::text, flows.live_version,
+            // The two claims a number can match are gathered and then ORDERED, so which one wins is
+            // stated here rather than left to whichever row the planner reaches first: a number named
+            // outright beats a block that holds it, which is what makes a direct line inside a
+            // department's block work. Within the named numbers the exact spelling comes first, for the
+            // same reason it always has. At most one block can match — no two may overlap — so the
+            // ordering needs nothing to separate them.
+            "WITH claim AS (
+                 SELECT flow_numbers.tenant_id, flow_numbers.flow_id, 0 AS tier,
+                        array_position($1, flow_numbers.number) AS within_tier
+                 FROM flow_numbers
+                 WHERE flow_numbers.number = ANY($1)
+                 UNION ALL
+                 SELECT flow_number_ranges.tenant_id, flow_number_ranges.flow_id, 1 AS tier,
+                        1 AS within_tier
+                 FROM flow_number_ranges
+                 WHERE flow_number_ranges.span @> $2::bigint
+             )
+             SELECT claim.tenant_id::text, flows.id::text, flows.live_version,
                     flow_versions.document::text
-             FROM flow_numbers
-             JOIN flows ON flows.id = flow_numbers.flow_id
+             FROM claim
+             JOIN flows ON flows.id = claim.flow_id
              JOIN flow_versions ON flow_versions.flow_id = flows.id
                                AND flow_versions.version = flows.live_version
-             WHERE flow_numbers.number = ANY($1)
-             ORDER BY array_position($1, flow_numbers.number)
+             ORDER BY claim.tier, claim.within_tier
              LIMIT 1",
-            &[&forms],
+            &[&forms, &value],
         )
         .await?;
+    live_flow(row)
+}
+
+/// The flow every other number of `tenant` enters, if one of its flows claims them: the least specific
+/// claim there is, taken only once nothing else has claimed the dialled number.
+///
+/// Keyed on the organisation alone, because there is no number to key on. Which organisation that is has
+/// to be settled before this is called, and only the trunk the call arrived over settles it — never the
+/// Request-URI's host, which the sender writes.
+pub async fn live_catch_all(database: &Database, tenant: &TenantId) -> Result<Option<LiveFlow>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT flow_catch_all.tenant_id::text, flows.id::text, flows.live_version,
+                    flow_versions.document::text
+             FROM flow_catch_all
+             JOIN flows ON flows.id = flow_catch_all.flow_id
+             JOIN flow_versions ON flow_versions.flow_id = flows.id
+                               AND flow_versions.version = flows.live_version
+             WHERE flow_catch_all.tenant_id = $1::text::uuid",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    live_flow(row)
+}
+
+/// A resolved claim's row as the flow version a call enters.
+fn live_flow(row: Option<tokio_postgres::Row>) -> Result<Option<LiveFlow>> {
     row.map(|row| {
         Ok(LiveFlow {
             tenant: TenantId::new(row.get::<_, String>(0)),
@@ -670,6 +946,7 @@ mod tests {
                 "+15550100".to_owned(),
                 "+15550101".to_owned(),
             ],
+            ..Inbound::default()
         });
         assert_eq!(inbound_numbers(&flow), vec!["+15550100", "+15550101"]);
     }

@@ -3219,6 +3219,7 @@ mod tests {
             "inbound",
             Block::Inbound(Inbound {
                 numbers: vec![NUMBER.to_owned()],
+                ..Inbound::default()
             }),
         )];
         all.extend(nodes);
@@ -5430,6 +5431,7 @@ mod tests {
                 label: None,
                 block: Block::Inbound(Inbound {
                     numbers: vec![NUMBER.to_owned()],
+                    ..Inbound::default()
                 }),
             },
             Node {

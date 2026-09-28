@@ -15,7 +15,11 @@ use siphon_pbx_flow::model::Block;
 
 fn samples() -> Vec<Value> {
     vec![
-        json!({ "type": "inbound", "numbers": ["+15550100"] }),
+        json!({ "type": "inbound", "numbers": ["+15550100"], "ranges": [], "catch_all": false }),
+        // A flow that claims only a block of numbers and every other number: the editor draws the same
+        // one port for it, and the web's copy of the model has to take the payload either way.
+        json!({ "type": "inbound", "numbers": [],
+                "ranges": [ { "from": "+15550140", "to": "+15550149" } ], "catch_all": true }),
         json!({ "type": "outbound" }),
         json!({ "type": "destination" }),
         json!({ "type": "time_schedule", "schedule": "office" }),

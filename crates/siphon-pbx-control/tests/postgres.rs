@@ -32,8 +32,8 @@ use siphon_pbx_core::trunks::{
     TrunkSettings,
 };
 use siphon_pbx_core::{TenantId, flows, tenants};
-use siphon_pbx_flow::ids::ExtensionId;
-use siphon_pbx_flow::model::{Block, FlowDirection};
+use siphon_pbx_flow::ids::{ExtensionId, NodeId};
+use siphon_pbx_flow::model::{Block, Edge, Flow, FlowDirection, Inbound, Node, Position, port};
 use siphon_pbx_flow::schedule::ZoneName;
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -433,6 +433,298 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
             }
         ),
         "a call out from a registered phone was not recognised as one: {resolution:?}"
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A trunk of `tenant` recognised at `host` (an address, or a DNS name with `networks` declared).
+///
+/// Both ways are needed here: a declared source network cannot be shared, since
+/// `trunk_source_networks_exclusive` refuses one that overlaps another anywhere on the system, while
+/// nothing stops two organisations naming the same carrier address as their trunk's host — which is the
+/// one way an address really can belong to two of them.
+async fn carrier_on(
+    database: &Database,
+    operator: &SessionOperator,
+    tenant: &TenantId,
+    name: &str,
+    host: &str,
+    networks: &[&str],
+) {
+    trunks::create(
+        database,
+        Actor::Operator(operator),
+        tenant,
+        Some(&MasterKey::new([7; 32])),
+        &TrunkSettings {
+            name: name.to_owned(),
+            direction: Direction::Both,
+            host: host.to_owned(),
+            port: None,
+            transport: Transport::Udp,
+            authentication: Authentication::Ip,
+            carrier_identifies_us_by: Identification::PresentedNumber,
+            diversion_headers: DiversionHeaders::Both,
+            username: None,
+            password: None,
+            realm: None,
+            registers: false,
+            registration_interval_secs: None,
+            source_networks: networks
+                .iter()
+                .map(|network| (*network).to_owned())
+                .collect(),
+        },
+    )
+    .await
+    .expect("trunk");
+}
+
+/// Publish a flow of `tenant` that hangs up and claims `claim`; its id.
+async fn publish_claiming(
+    database: &Database,
+    operator: &SessionOperator,
+    tenant: &TenantId,
+    name: &str,
+    claim: Inbound,
+) -> siphon_pbx_core::FlowId {
+    let by = Actor::Operator(operator);
+    let created = flows::create(database, by, tenant, name, FlowDirection::Inbound)
+        .await
+        .expect("flow");
+    let id = created.summary.id.clone();
+    let flow = Flow {
+        name: name.to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("inbound"),
+                position: Position::default(),
+                label: None,
+                block: Block::Inbound(claim),
+            },
+            Node {
+                id: NodeId::from("bye"),
+                position: Position::default(),
+                label: None,
+                block: Block::HangUp,
+            },
+        ],
+        edges: vec![Edge {
+            from: NodeId::from("inbound"),
+            port: port::NEXT.into(),
+            to: NodeId::from("bye"),
+        }],
+    };
+    flows::save_draft(database, tenant, &id, 1, &flow)
+        .await
+        .expect("save");
+    let seen = directory::load(database, tenant, now())
+        .await
+        .expect("directory");
+    assert!(
+        matches!(
+            flows::publish(database, by, tenant, &id, 2, &seen)
+                .await
+                .expect("publish"),
+            PublishOutcome::Published { .. }
+        ),
+        "the flow {name} was not published"
+    );
+    id
+}
+
+#[tokio::test]
+async fn a_number_of_an_organisations_own_that_no_flow_claims_reaches_its_catch_all() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let hosts = Arc::new(TrunkHosts::default());
+    // Every DNS-named host is accounted for, so a source can be ruled a stranger and the organisation
+    // behind an address can be settled. Without this nothing here could be concluded at all.
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 0));
+    let resolver = resolver_with(database, &hosts);
+    carrier_on(
+        database,
+        &operator,
+        &tenant,
+        "Their carrier",
+        "carrier.example.com",
+        &["198.51.100.0/24"],
+    )
+    .await;
+    let carrier = arriving_from("sip:198.51.100.7:5060;transport=udp");
+    let stranger = arriving_from("sip:203.0.113.9:5060;transport=udp");
+    let unclaimed = "+15550199";
+
+    // Before a catch-all exists the carrier gets its 404 and the stranger gets nothing. This pair is the
+    // control: without it, the assertions below would read the same with the whole lookup taken out.
+    unknown_to_a_peer(
+        &resolver
+            .resolve(unclaimed, Some("office.test"), carrier, now())
+            .await
+            .expect("resolve"),
+    );
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(unclaimed, Some("office.test"), stranger, now())
+            .await
+            .expect("resolve"),
+    );
+
+    let named = publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let catch_all = publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Everything else",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await;
+
+    // The carrier's call for an unclaimed number now reaches the catch-all instead of a 404.
+    let resolution = resolver
+        .resolve(unclaimed, Some("office.test"), carrier, now())
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(
+            &resolution,
+            Resolution::Live { tenant: resolved, flow_id: Some(id), caller: CallerOrigin::Elsewhere, .. }
+                if id == &catch_all && resolved == &tenant
+        ),
+        "the carrier's unclaimed number did not reach the catch-all: {resolution:?}"
+    );
+
+    // AND THE ONE THAT MATTERS: a stranger is still owed nothing. A catch-all must not make the system
+    // answer an enumeration sweep again — the drop turns on the source, and a stranger has no
+    // organisation here for a catch-all to belong to.
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(unclaimed, Some("office.test"), stranger, now())
+            .await
+            .expect("resolve"),
+    );
+    // Not even when it writes the organisation's own SIP domain in the Request-URI, which is the sender's
+    // to write and so decides nothing.
+    unknown_to_a_stranger(
+        &resolver
+            .resolve(unclaimed, Some("office.test"), stranger, now())
+            .await
+            .expect("resolve"),
+    );
+
+    // A number the organisation does claim still reaches its own flow: the catch-all is last.
+    let resolution = resolver
+        .resolve("15550100", Some("office.test"), carrier, now())
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(
+            &resolution,
+            Resolution::Live { flow_id: Some(id), .. } if id == &named
+        ),
+        "the named number stopped reaching its own flow: {resolution:?}"
+    );
+
+    // And an extension is still an extension: the catch-all does not swallow the internal ring, because a
+    // number no flow claims that is an extension of the organisation is resolved before it.
+    let resolution = resolver
+        .resolve("202", Some("office.test"), carrier, now())
+        .await
+        .expect("resolve");
+    rings_the_extension(&resolution, &tenant, "202", CallerOrigin::Elsewhere);
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_carrier_two_organisations_share_reaches_neither_catch_all() {
+    // Two organisations buying from one carrier: the source address says a configured peer is calling and
+    // says nothing about whose call it is. Handing it to either organisation's catch-all would give one
+    // organisation's numbers to another's flow, so neither gets it and the call is owed its 404 — the same
+    // answer it got before any catch-all existed.
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let hosts = Arc::new(TrunkHosts::default());
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 0));
+    let resolver = resolver_with(database, &hosts);
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+    )
+    .await
+    .expect("second organisation");
+
+    // Named by the carrier's own address, which is the shape two organisations can share.
+    carrier_on(database, &operator, &tenant, "Ours", "198.51.100.7", &[]).await;
+    let carrier = arriving_from("sip:198.51.100.7:5060;transport=udp");
+    let catch_all = publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Everything else",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await;
+
+    // While the address is one organisation's alone, the catch-all takes the call. That is the positive
+    // control for the refusal below: it is the second trunk that changes the answer, nothing else.
+    let resolution = resolver
+        .resolve("+15550199", Some("office.test"), carrier, now())
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(
+            &resolution,
+            Resolution::Live { flow_id: Some(id), .. } if id == &catch_all
+        ),
+        "one organisation's own carrier did not reach its catch-all: {resolution:?}"
+    );
+
+    // The other organisation names the same carrier address for its own trunk, which nothing refuses:
+    // two customers of one carrier is ordinary. Now the address names two organisations and settles
+    // nothing.
+    carrier_on(database, &operator, &other, "Theirs", "198.51.100.7", &[]).await;
+    // And it has a catch-all of its own. Both organisations having one is what makes this test say what
+    // its name says: with only one of them holding a catch-all, a resolver that simply picked an
+    // organisation would pass whenever it happened to pick the other, and which one that is comes down to
+    // the order two generated ids sort in.
+    publish_claiming(
+        database,
+        &operator,
+        &other,
+        "Their everything else",
+        Inbound {
+            catch_all: true,
+            ..Inbound::default()
+        },
+    )
+    .await;
+    unknown_to_a_peer(
+        &resolver
+            .resolve("+15550199", Some("office.test"), carrier, now())
+            .await
+            .expect("resolve"),
     );
 
     test.finish().await.expect("cleanup");

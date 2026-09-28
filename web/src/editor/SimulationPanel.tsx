@@ -11,7 +11,7 @@ import { toastError } from "../components/Toasts";
 import type { Directory } from "../directory";
 import { blockInfo } from "../flow/catalogue";
 import type { Flow } from "../flow/model";
-import { REJECT_CAUSE_LABELS } from "../flow/model";
+import { dialledNumbers, REJECT_CAUSE_LABELS } from "../flow/model";
 import { duration, offset } from "../format";
 import { blockTitle } from "./summary";
 
@@ -38,7 +38,7 @@ function nowLocal(): string {
 
 export function blankScenario(flow: Flow): Scenario {
   const inbound = flow.nodes.find((node) => node.block.type === "inbound");
-  const number = inbound?.block.type === "inbound" ? (inbound.block.numbers[0] ?? "") : "";
+  const number = inbound?.block.type === "inbound" ? (dialledNumbers(inbound.block)[0] ?? "") : "";
   return {
     caller_number: "+15550142",
     local_time: nowLocal(),
@@ -107,7 +107,7 @@ export function SimulationPanel({
 
   const extensions = useMemo(() => extensionsInFlow(flow, directory), [flow, directory]);
   const numbers = useMemo(
-    () => flow.nodes.flatMap((node) => (node.block.type === "inbound" ? node.block.numbers : [])),
+    () => flow.nodes.flatMap((node) => (node.block.type === "inbound" ? dialledNumbers(node.block) : [])),
     [flow],
   );
 

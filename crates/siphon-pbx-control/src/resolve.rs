@@ -190,23 +190,32 @@ impl DatabaseResolver {
     }
 
     /// Who a source is, for a call nothing can route, once the registrar has already said no binding
-    /// of its own owns it. Split out so the resolver does not ask the registrar the same question
-    /// twice: a swept number reaches here having already been looked up.
+    /// of its own owns it, and the organisation whose own numbers such a call may be one of. Split out so
+    /// the resolver does not ask the registrar the same question twice: a swept number reaches here
+    /// having already been looked up.
+    ///
+    /// The organisation is `None` unless the call arrived over a trunk exactly one organisation has
+    /// configured at that address; see [`trunks::owner_at`] for why a shared or unsettled address settles
+    /// nothing. It is asked for only once the source is known to be a configured peer, so the sweep —
+    /// which is a stranger — never pays for the second lookup.
     async fn unregistered_peer(
         &self,
         source: CallSource<'_>,
         now: Timestamp,
-    ) -> Result<Peer, siphon_pbx_core::Error> {
+    ) -> Result<(Peer, Option<TenantId>), siphon_pbx_core::Error> {
         let Some(address) = source.address else {
             // The handover said nothing about where the call came from, so there is nothing to tell a
             // carrier from a stranger by. Answering costs one response; silencing a carrier costs it
             // retrying and then marking us down, so what cannot be told apart is answered.
-            return Ok(Peer::Known);
+            return Ok((Peer::Known, None));
         };
         Ok(
             match trunks::peer_at(&self.database, &self.trunk_hosts, address, now).await? {
-                trunks::PeerAt::Trunk { .. } => Peer::Known,
-                trunks::PeerAt::Stranger => Peer::Stranger,
+                trunks::PeerAt::Trunk { .. } => (
+                    Peer::Known,
+                    trunks::owner_at(&self.database, &self.trunk_hosts, address, now).await?,
+                ),
+                trunks::PeerAt::Stranger => (Peer::Stranger, None),
                 trunks::PeerAt::Unsettled(why) => {
                     // Fail open: a carrier whose name is not currently resolved must not be silenced. At
                     // debug because this is the swept path — the task that resolves the hosts warns about
@@ -216,7 +225,7 @@ impl DatabaseResolver {
                         %why,
                         "a call from a source nothing else recognises is refused rather than dropped"
                     );
-                    Peer::Known
+                    (Peer::Known, None)
                 }
             },
         )
@@ -303,9 +312,27 @@ impl FlowResolver for DatabaseResolver {
                 // relationship left that could make this call worth a response is a trunk configured
                 // at its address. This is the path a swept number takes, and the only extra lookup it
                 // costs — the registrar has already answered above.
-                return Ok(Resolution::Unknown {
-                    peer: self.unregistered_peer(source, now).await?,
-                });
+                let (peer, owner) = self.unregistered_peer(source, now).await?;
+                // A number of the organisation's own that none of its flows claims: the last and least
+                // specific claim, and the one that stops a carrier being told `404` for a number the
+                // organisation really has. Reached only for a call that came in over that one
+                // organisation's trunk, so a stranger's call ends exactly as it did before — the drop
+                // above still wins, because a stranger never has an organisation here.
+                if let Some(owner) = owner
+                    && let Some(live) = flows::live_catch_all(&self.database, &owner).await?
+                {
+                    let directory = directory::load(&self.database, &live.tenant, now).await?;
+                    return Ok(Resolution::Live {
+                        tenant: live.tenant,
+                        flow_id: Some(live.flow_id),
+                        version: live.version,
+                        flow: Arc::new(live.document),
+                        directory: Arc::new(directory),
+                        // This branch is reached only because no registration owns the source.
+                        caller: CallerOrigin::Elsewhere,
+                    });
+                }
+                return Ok(Resolution::Unknown { peer });
             };
             let Some(flow_id) = organisation::outbound_flow(&self.database, &tenant).await? else {
                 tracing::info!(
@@ -347,7 +374,9 @@ impl FlowResolver for DatabaseResolver {
             {
                 return Ok(Peer::Known);
             }
-            self.unregistered_peer(source, now).await
+            // A call that dials no number cannot reach a flow at all, so which organisation its source
+            // belongs to decides nothing here.
+            Ok(self.unregistered_peer(source, now).await?.0)
         })
     }
 
@@ -416,6 +445,7 @@ pub fn auto_ring_flow(number: &str, directory: &dyn Directory) -> Flow {
             "inbound",
             Block::Inbound(Inbound {
                 numbers: vec![number.to_owned()],
+                ..Inbound::default()
             }),
         ),
         node(

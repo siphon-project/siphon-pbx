@@ -1,6 +1,6 @@
 // Response and request shapes of /api/v1, as the Rust handlers serialize them.
 
-import type { Flow, RejectCause } from "../flow/model";
+import type { Flow, NumberRange, RejectCause } from "../flow/model";
 
 /** Which site this host is: the operator address, an organisation's hostname, or neither. */
 export type Status =
@@ -710,6 +710,10 @@ export interface FlowSummary {
   live_version: number | null;
   latest_version: number | null;
   numbers: string[];
+  /** The blocks of consecutive numbers the live version claims, both ends written out. */
+  ranges: NumberRange[];
+  /** Whether the live version takes every other number of the organisation. */
+  catch_all: boolean;
   draft_changed: boolean;
   updated_at: string;
   /** Which way its calls go, from its entry block. */
@@ -726,6 +730,8 @@ export interface FlowVersion {
   published_at: string;
   published_by: string | null;
   numbers: string[];
+  ranges: NumberRange[];
+  catch_all: boolean;
   live: boolean;
 }
 

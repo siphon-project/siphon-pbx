@@ -315,6 +315,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 27,
         sql: include_str!("../migrations/0033_call_transcripts.sql"),
     },
+    // Expanding: it only adds the two tables a flow's block claims and an organisation's catch-all live
+    // in. A release that knows nothing of them claims neither, which is the state every flow is in until
+    // somebody claims one, and it keeps routing every number named outright exactly as before.
+    Migration {
+        version: 34,
+        name: "number blocks",
+        compatible_from: 27,
+        sql: include_str!("../migrations/0034_number_blocks.sql"),
+    },
 ];
 
 /// The schema version this release is written against.
