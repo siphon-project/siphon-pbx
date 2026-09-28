@@ -173,6 +173,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   and nothing else does — what counts as answering the caller is not restated there, it is read off the
   block kind, the same one definition a divert is checked against.
 
+  **A transcript and a bot cannot share a call, in either order.** A transcript is a copy taken off the
+  relay; a bot takeover replaces the relay with the bot. The media engine refuses each in the presence of
+  the other, by name and both ways round, so the designer refuses it too rather than letting an operator
+  find out live. The rule reads the *port*, not the block: a bot on the transcribe step's `failed` port is
+  allowed and stays allowed, because a transcript that could not start attached nothing — that is the
+  arrangement worth having, and a rule written at block level would have taken it away while looking right.
+
   **A phone behind NAT is heard.** A desk phone signals its LAN address and sends from its NAT's public
   binding, so a bot leg's ingress gate is opened rather than pinned to the address the caller advertised,
   and the address its signalling arrived from is what the relay aims at until the phone's first packet

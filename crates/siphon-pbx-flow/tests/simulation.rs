@@ -3830,6 +3830,140 @@ fn a_divert_after_a_voice_block_is_refused_for_the_reason_that_is_actually_true(
     assert!(validate(&publishable, &with_trunk()).is_publishable());
 }
 
+/// Wire a block's remaining ports to their own hang-ups, so a flow can be validated without the
+/// unconnected-port errors drowning the one being tested.
+fn end_every_port(build: &Build, spare: &[(&str, &str)], name: &str) -> Flow {
+    let mut nodes = build.nodes.clone();
+    let mut edges = build.edges.clone();
+    for (from, port) in spare {
+        let end = format!("end:{from}:{port}");
+        nodes.push(Node {
+            id: NodeId::from(end.as_str()),
+            position: Position::default(),
+            label: None,
+            block: Block::HangUp,
+        });
+        edges.push(Edge {
+            from: NodeId::from(*from),
+            port: PortId::from(*port),
+            to: NodeId::from(end.as_str()),
+        });
+    }
+    Flow {
+        name: name.to_owned(),
+        nodes,
+        edges,
+    }
+}
+
+#[test]
+fn a_transcript_and_a_bot_cannot_share_a_call_whichever_order_they_are_drawn_in() {
+    // The engine refuses this in BOTH directions and says so by name, which is why both are refused here
+    // rather than only the one I happened to write first:
+    //   siphon-rtp `engine/tee.rs`     — "a WebSocket-takeover call (ws_uri) has no relay path to tee;
+    //                                     use one or the other"
+    //   siphon-rtp `engine/takeover.rs` — "ws-takeover-call-is-held: a recording, SIPREC subscription,
+    //                                     WebSocket tee, DTMF ..."
+    // A takeover makes the socket the caller's far side and leaves the two legs unwired, so the call's
+    // media never reaches the pipeline a tee taps. There is nothing to copy from, in either order.
+
+    // Bot first, then transcribe.
+    let mut build = Build::new();
+    build
+        .node("bot", voice_bot(120))
+        .node("notes", Block::Transcribe(Transcribe { summarise: false }))
+        .wire("in", port::NEXT, "bot")
+        .wire("bot", port::COMPLETED, "notes");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("bot", port::UNAVAILABLE),
+            ("notes", port::NEXT),
+            ("notes", port::FAILED),
+        ],
+        "bot then transcribe",
+    );
+    let validation = validate(&flow, &with_trunk());
+    let refusals: Vec<&str> = validation
+        .with_code(IssueCode::NoRelayToTee)
+        .map(|issue| issue.message.as_str())
+        .collect();
+    assert_eq!(
+        refusals.len(),
+        1,
+        "a transcript after a bot is refused once: {:#?}",
+        validation.issues
+    );
+    assert!(
+        refusals[0].contains("no relay left"),
+        "it says what is missing rather than repeating the other rule's sentence: {}",
+        refusals[0]
+    );
+    assert!(!validation.is_publishable());
+
+    // Transcribe first, then the bot, on the port where the transcript IS running.
+    let mut build = Build::new();
+    build
+        .node("notes", Block::Transcribe(Transcribe { summarise: false }))
+        .node("bot", voice_bot(120))
+        .wire("in", port::NEXT, "notes")
+        .wire("notes", port::NEXT, "bot");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("notes", port::FAILED),
+            ("bot", port::COMPLETED),
+            ("bot", port::UNAVAILABLE),
+        ],
+        "transcribe then bot",
+    );
+    let validation = validate(&flow, &with_trunk());
+    let refusals: Vec<&str> = validation
+        .with_code(IssueCode::NoRelayToTee)
+        .map(|issue| issue.message.as_str())
+        .collect();
+    assert_eq!(
+        refusals.len(),
+        1,
+        "a bot under a running transcript is refused once: {:#?}",
+        validation.issues
+    );
+    assert!(refusals[0].contains("already running"), "{}", refusals[0]);
+    assert!(!validation.is_publishable());
+}
+
+#[test]
+fn a_bot_on_the_transcribe_steps_failed_port_is_allowed_because_no_transcript_is_running() {
+    // THE POSITIVE CONTROL, and the reason the rule reads the port rather than the block. A Transcribe
+    // step that could not start attached no tee, so the call is an ordinary one and the bot can have it —
+    // which is the arrangement worth keeping: the caller still reaches the assistant when transcription
+    // is unavailable. A rule that refused everything downstream of the block would have looked correct
+    // and silently taken this away, and both tests here would still have passed.
+    let mut build = Build::new();
+    build
+        .node("notes", Block::Transcribe(Transcribe { summarise: false }))
+        .node("bot", voice_bot(120))
+        .wire("in", port::NEXT, "notes")
+        .wire("notes", port::FAILED, "bot");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("notes", port::NEXT),
+            ("bot", port::COMPLETED),
+            ("bot", port::UNAVAILABLE),
+        ],
+        "transcribe, and a bot if it could not start",
+    );
+    let validation = validate(&flow, &with_trunk());
+    assert_eq!(
+        validation.with_code(IssueCode::NoRelayToTee).count(),
+        0,
+        "nothing is teeing this call: {:#?}",
+        validation.issues
+    );
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+}
+
 fn voice_bot(max_secs: u16) -> Block {
     Block::VoiceBot(VoiceBot {
         instructions: "Answer questions about opening hours.".to_owned(),

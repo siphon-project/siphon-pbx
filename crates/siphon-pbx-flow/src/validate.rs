@@ -12,7 +12,7 @@ use crate::directory::Directory;
 use crate::ids::{ExtensionId, NodeId, PortId};
 use crate::model::{
     Block, BlockKind, DivertTarget, Flow, IvrMenu, MatchVariable, Node, Ringing, ValueSource,
-    VoicemailTarget, variable,
+    VoicemailTarget, port, variable,
 };
 
 /// The longest a ring or menu timeout may be configured to, in seconds.
@@ -166,6 +166,7 @@ pub fn validate(flow: &Flow, directory: &dyn Directory) -> Validation {
     check_diverts_reach_an_unanswered_caller(flow, &nodes, &reached, &mut validation);
     check_after_a_voice_block(flow, &nodes, &reached, &mut validation);
     check_before_a_voice_block(flow, &nodes, &reached, &mut validation);
+    check_no_voice_block_under_a_transcript(flow, &nodes, &reached, &mut validation);
     validation
 }
 
@@ -662,6 +663,69 @@ fn check_after_a_voice_block(
                     .iter()
                     .filter(|edge| &edge.from == node)
                     .map(|edge| &edge.to),
+            );
+        }
+    }
+}
+
+/// Refuse a flow that hands a caller to a bot while a transcript of the call is running.
+///
+/// The other half of the tee/takeover exclusion, and it needs its own walk because the first one only
+/// looks forward from a voice block. Here the transcript comes first and the bot second, which is the
+/// order anybody would actually draw: transcribe the call, then let the assistant take it.
+///
+/// **Port-sensitive, and that is the whole point.** A Transcribe step leaves by `next` with a tee running
+/// or by `failed` with nothing attached, and only the first conflicts. Refusing everything downstream of
+/// the block would forbid the one arrangement that works and is worth having: the voice block on the
+/// `failed` port, so a caller still reaches the assistant when transcription could not be started. A
+/// blanket rule would have looked right and quietly taken that away.
+///
+/// The tee runs from the step to the end of the call, and nothing stops it, so the property spreads along
+/// every edge rather than only through instant blocks.
+fn check_no_voice_block_under_a_transcript(
+    flow: &Flow,
+    nodes: &BTreeMap<&NodeId, &Block>,
+    reached: &BTreeSet<&NodeId>,
+    validation: &mut Validation,
+) {
+    let mut teed: BTreeMap<&NodeId, bool> =
+        flow.nodes.iter().map(|node| (&node.id, false)).collect();
+    for _ in 0..=flow.nodes.len() {
+        let mut changed = false;
+        for edge in &flow.edges {
+            if !reached.contains(&edge.from) {
+                continue;
+            }
+            let Some(block) = nodes.get(&edge.from) else {
+                continue;
+            };
+            // A transcript starts on the step's own success port; its `failed` port attaches nothing.
+            let starts_here =
+                block.kind() == BlockKind::Transcribe && edge.port.as_str() == port::NEXT;
+            let carried = teed.get(&edge.from).copied().unwrap_or(false);
+            if (starts_here || carried) && teed.get(&edge.to) == Some(&false) {
+                teed.insert(&edge.to, true);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for node in &flow.nodes {
+        if !is_a_voice_block(node.block.kind()) || !reached.contains(&node.id) {
+            continue;
+        }
+        if teed.get(&node.id).copied().unwrap_or(false) {
+            validation.error(
+                IssueCode::NoRelayToTee,
+                Some(&node.id),
+                None,
+                "a call can reach this block with a transcript of it already running, and the two cannot \
+                 share a call: handing the caller to a bot makes the bot the call's whole media path, and \
+                 the media engine refuses to take over a call whose audio it is already copying. Put the \
+                 voice block on the transcribe step's failed port, or transcribe a different path"
+                    .to_owned(),
             );
         }
     }
