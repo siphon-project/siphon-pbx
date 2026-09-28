@@ -10,7 +10,7 @@ use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::{TenantId, organisation, queues, schedules, trunks};
+use crate::{TenantId, organisation, queues, schedules, trunks, voice_bots};
 
 /// Everything a flow can name, as it stands at `now`.
 pub async fn load(
@@ -97,6 +97,11 @@ pub async fn load(
     }
     if let Some(plan) = organisation::dialling_plan(database, tenant).await? {
         directory = directory.with_number_plan(plan);
+    }
+    // Only whether there is one, never where it is: a flow names no endpoint, so all the validator has
+    // to say is whether a voice block has somewhere to send the call.
+    if voice_bots::configured(database, tenant).await? {
+        directory = directory.with_voice_bot();
     }
     Ok(directory)
 }

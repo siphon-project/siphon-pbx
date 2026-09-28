@@ -17,6 +17,16 @@ use crate::model::{
 
 /// The longest a ring or menu timeout may be configured to, in seconds.
 pub const MAX_RING_SECS: u16 = 600;
+/// The longest a voice block may wait for its bot to report, in seconds. The same ceiling a ring has:
+/// both are "how long a caller is left with one thing happening", and a conversation that has run for
+/// ten minutes without the bot reporting anything is not going to.
+pub const MAX_VOICE_SECS: u16 = 600;
+/// The most characters a voice block's instructions may carry. Generous — it is a system prompt, and a
+/// good one for a spoken menu describes the options and how to handle a caller who is unclear — but
+/// bounded, because it is stored in every published version of the flow and sent on every call.
+pub const MAX_VOICE_INSTRUCTIONS: usize = 4_000;
+/// The most characters one spoken option's description may carry.
+pub const MAX_OPTION_DESCRIPTION: usize = 400;
 /// The most times a menu may repeat.
 pub const MAX_MENU_ATTEMPTS: u8 = 10;
 /// The longest a menu may wait for a key, in milliseconds.
@@ -69,6 +79,11 @@ pub enum IssueCode {
     NoRingingExtension,
     NoExtensionMailbox,
     DivertAfterAnswer,
+    NoInstructions,
+    NoOptions,
+    NoVoiceBot,
+    NeedsTheAudioBack,
+    NoRelayToTee,
 }
 
 /// One problem found in a flow.
@@ -148,6 +163,7 @@ pub fn validate(flow: &Flow, directory: &dyn Directory) -> Validation {
     }
     check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
     check_diverts_reach_an_unanswered_caller(flow, &nodes, &reached, &mut validation);
+    check_after_a_voice_block(flow, &nodes, &reached, &mut validation);
     validation
 }
 
@@ -494,6 +510,161 @@ fn check_own_mailboxes(
     }
 }
 
+/// Whether a call whose audio a voice bot holds can be served by this kind of block.
+///
+/// Handing the caller to a bot makes the bot the caller's media far side, and the media engine will not
+/// take that back: a takeover negotiated on the answer is the call's whole media path, so there is no
+/// relay to return it to (siphon-rtp 0.9.x, `detach_ws_bridge`: `ws-bridge-negotiated`). While it is in
+/// place the engine refuses every verb that needs the audio itself — playing a prompt, collecting
+/// keypresses, recording — because a takeover call has no media actor and no forward rule for them to
+/// work on (`takeover.rs`, observed in source). Ringing a phone is refused a second way as well: the
+/// call is answered, and a dial is only legal on a caller still waiting.
+///
+/// So the blocks a call can reach from a voice block are the ones that need none of that: ending the
+/// call, refusing it, or handing it to another bot — which the engine does support, by re-pointing the
+/// takeover at a different server without renegotiating anything.
+///
+/// **This list is the whole of the limitation, and it is upstream's to lift.** When the engine can hand
+/// an anchored leg back, this function changes and nothing else does.
+fn with_a_bot_attached(kind: BlockKind) -> WithABotAttached {
+    match kind {
+        // Ends the call: a BYE, which is legal whatever holds the media.
+        BlockKind::HangUp | BlockKind::Reject => WithABotAttached::Servable,
+        // Re-points the takeover at another server; nothing is handed back.
+        BlockKind::VoiceBot | BlockKind::VoiceMenu => WithABotAttached::Servable,
+        // Decides and moves on without touching the caller at all.
+        BlockKind::Inbound
+        | BlockKind::Outbound
+        | BlockKind::Destination
+        | BlockKind::TimeSchedule
+        | BlockKind::Override
+        | BlockKind::SetVariable
+        | BlockKind::MatchVariable
+        | BlockKind::ExtensionStatus => WithABotAttached::Servable,
+        // Needs the audio back, and cannot have it. The reason travels with the verdict so the
+        // refusal can name what the block wanted, and so one match decides both.
+        BlockKind::Announcement | BlockKind::IvrMenu => {
+            WithABotAttached::NeedsTheAudioBack("play a prompt to the caller")
+        }
+        BlockKind::Voicemail => WithABotAttached::NeedsTheAudioBack("record the caller"),
+        BlockKind::RingExtension | BlockKind::RingGroup | BlockKind::Queue => {
+            WithABotAttached::NeedsTheAudioBack("ring a phone")
+        }
+        BlockKind::DialOut => WithABotAttached::NeedsTheAudioBack("place the call out"),
+        // A divert cannot follow a voice block either, but not for this reason: it wants the caller
+        // still *waiting*, and a voice block has answered. Saying "the engine will not hand the audio
+        // back" here would be a true sentence about the wrong problem, and the author would move the
+        // divert to fix something that was never the fault. `answers_the_call` puts voice blocks in
+        // the set that answers, so `check_diverts_reach_an_unanswered_caller` refuses this and says
+        // exactly that. This arm exists so the silence is deliberate and not an oversight.
+        BlockKind::Divert => WithABotAttached::RefusedByTheAnsweredCallerCheck,
+        // A transcript is a tee, and a tee and a takeover are mutually exclusive in the engine, in both
+        // directions and by name. Observed in siphon-rtp source, not inferred:
+        // `engine/tee.rs:99` refuses a tee on a takeover call —
+        //   "a WebSocket-takeover call (ws_uri) has no relay path to tee; use one or the other"
+        // and `engine/takeover.rs:667` refuses a takeover on a call that already holds one —
+        //   "ws-takeover-call-is-held: a recording, SIPREC subscription, WebSocket tee, DTMF ...".
+        // Its own doc says why: a takeover makes the socket leg A's far side and leaves A and B unwired,
+        // so the call's media never reaches the pipeline the tee taps. Not "the audio is not handed
+        // back" — there is no relay for a copy to be taken from at all, which is a different fault and
+        // gets its own sentence.
+        BlockKind::Transcribe => WithABotAttached::NoRelayToTee,
+    }
+}
+
+/// What becomes of a block a call reaches with a bot on the line.
+enum WithABotAttached {
+    /// Works with the bot where it is.
+    Servable,
+    /// Cannot work, because it needs the caller's audio back: what it wanted, for the refusal.
+    NeedsTheAudioBack(&'static str),
+    /// Cannot work either, but another check refuses it with the accurate reason, so this one is
+    /// quiet rather than reporting the same node twice and disagreeing with itself about why.
+    RefusedByTheAnsweredCallerCheck,
+    /// Wants a copy of the call's audio, which a takeover leaves nothing to copy from.
+    NoRelayToTee,
+}
+
+/// Refuse a flow that sends a call from a voice block to a block that cannot be reached with a bot on
+/// the line.
+///
+/// Drawn rather than run: the ports exist, they are wired like any others, and an author who sends a
+/// spoken menu's `sales` port at a ring group finds out here, on the canvas, instead of on a live call.
+/// Silently doing nothing is the alternative this exists to rule out — and so is letting the call end as
+/// a flow error at the block, which is what the executor does as a backstop.
+fn check_after_a_voice_block(
+    flow: &Flow,
+    nodes: &BTreeMap<&NodeId, &Block>,
+    reached: &BTreeSet<&NodeId>,
+    validation: &mut Validation,
+) {
+    let is_voice = |id: &NodeId| {
+        nodes
+            .get(id)
+            .is_some_and(|block| matches!(block.kind(), BlockKind::VoiceBot | BlockKind::VoiceMenu))
+    };
+    // Every node a call can arrive at while a bot holds the media: straight off a voice block's port,
+    // or through any number of blocks that decide without touching the caller.
+    let mut frontier: Vec<&NodeId> = flow
+        .edges
+        .iter()
+        .filter(|edge| reached.contains(&edge.from) && is_voice(&edge.from))
+        .map(|edge| &edge.to)
+        .collect();
+    let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
+    while let Some(node) = frontier.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        let Some(block) = nodes.get(node) else {
+            continue;
+        };
+        let kind = block.kind();
+        match with_a_bot_attached(kind) {
+            WithABotAttached::Servable => {}
+            WithABotAttached::NeedsTheAudioBack(wanted) => {
+                validation.error(
+                    IssueCode::NeedsTheAudioBack,
+                    Some(node),
+                    None,
+                    format!(
+                        "a call reaches this block from a voice block, and the bot is the caller's far \
+                         side from then on: the media engine cannot {wanted} once a bot has the audio, \
+                         and will not hand it back. Send that port to an announcement the bot speaks \
+                         itself, to another voice block, or end the call"
+                    ),
+                );
+                continue;
+            }
+            WithABotAttached::RefusedByTheAnsweredCallerCheck => continue,
+            WithABotAttached::NoRelayToTee => {
+                validation.error(
+                    IssueCode::NoRelayToTee,
+                    Some(node),
+                    None,
+                    "a call reaches this block from a voice block, and handing the caller to a bot makes \
+                     the bot the call's whole media path: there is no relay left for a copy of the audio \
+                     to be taken from, and the media engine refuses a tee on such a call outright. \
+                     Transcribe the call on a path where no bot has it, or have the bot report what was \
+                     said"
+                        .to_owned(),
+                );
+                continue;
+            }
+        }
+        // A block that decides and moves on leaves the bot exactly where it was, so whatever it leads
+        // to is reached with the bot still attached.
+        if kind.is_instant() {
+            frontier.extend(
+                flow.edges
+                    .iter()
+                    .filter(|edge| &edge.from == node)
+                    .map(|edge| &edge.to),
+            );
+        }
+    }
+}
+
 /// A cycle made only of instant blocks would loop without ever waiting for the caller. Find one with
 /// a depth-first search over the instant-only subgraph.
 fn check_instant_cycles(
@@ -648,6 +819,63 @@ fn check_block(
         }
         Block::Announcement(block) => check_prompt(node, &block.prompt, directory, validation),
         Block::IvrMenu(menu) => check_menu(node, menu, directory, validation),
+        Block::VoiceBot(block) => {
+            check_voice_endpoint(node, directory, validation);
+            check_instructions(node, &block.instructions, validation);
+            check_voice_timeout(node, block.max_secs, validation);
+        }
+        Block::VoiceMenu(block) => {
+            check_voice_endpoint(node, directory, validation);
+            check_instructions(node, &block.instructions, validation);
+            check_voice_timeout(node, block.max_secs, validation);
+            if block.options.is_empty() {
+                validation.error(
+                    IssueCode::NoOptions,
+                    here,
+                    None,
+                    "a spoken menu needs at least one option: the options are what a caller may be \
+                     routed to, so a menu with none can only ever take no match"
+                        .to_owned(),
+                );
+            }
+            // The two ports every spoken menu has of its own. An option allowed to take one of these
+            // names would put the flow's own outcome under the bot's control: a model that answered
+            // "unavailable" would route the call down the path drawn for a bot that had failed.
+            let reserved = [
+                crate::model::port::NO_MATCH,
+                crate::model::port::UNAVAILABLE,
+            ];
+            let mut ports = BTreeSet::new();
+            for option in &block.options {
+                if reserved.contains(&option.port.as_str()) || !ports.insert(&option.port) {
+                    validation.error(
+                        IssueCode::DuplicatePort,
+                        here,
+                        Some(&option.port),
+                        format!("two outputs are both called {}", option.port),
+                    );
+                }
+                if option.port.as_str().trim().is_empty() {
+                    validation.error(
+                        IssueCode::DuplicatePort,
+                        here,
+                        Some(&option.port),
+                        "an option needs a name: it is what the bot reports to choose it"
+                            .to_owned(),
+                    );
+                }
+                if option.description.chars().count() > MAX_OPTION_DESCRIPTION {
+                    validation.error(
+                        IssueCode::OutOfRange,
+                        here,
+                        Some(&option.port),
+                        format!(
+                            "an option's description may have at most {MAX_OPTION_DESCRIPTION} characters"
+                        ),
+                    );
+                }
+            }
+        }
         Block::RingExtension(block) => {
             check_extension(node, &block.extension, directory, validation);
             check_ring_timeout(node, block.timeout_secs, validation);
@@ -789,6 +1017,54 @@ fn check_block(
 fn is_dialable(number: &str) -> bool {
     let digits = number.strip_prefix('+').unwrap_or(number);
     !digits.is_empty() && digits.len() <= 32 && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// A voice block needs somewhere to send the audio, and only the organisation's settings say whether
+/// there is one. A warning rather than an error: the flow itself is right, and the endpoint can be
+/// configured after it is drawn — but nothing about the canvas would otherwise say why every such call
+/// takes the unavailable port.
+fn check_voice_endpoint(node: &NodeId, directory: &dyn Directory, validation: &mut Validation) {
+    if !directory.voice_bot_configured() {
+        validation.warning(
+            IssueCode::NoVoiceBot,
+            Some(node),
+            "this organisation has no voice-bot endpoint configured, so a call reaching this block \
+             takes its unavailable port; set one in Settings"
+                .to_owned(),
+        );
+    }
+}
+
+fn check_instructions(node: &NodeId, instructions: &str, validation: &mut Validation) {
+    if instructions.trim().is_empty() {
+        validation.error(
+            IssueCode::NoInstructions,
+            Some(node),
+            None,
+            "say what the bot is for: these instructions are the whole of what it knows about this \
+             call"
+                .to_owned(),
+        );
+    }
+    if instructions.chars().count() > MAX_VOICE_INSTRUCTIONS {
+        validation.error(
+            IssueCode::OutOfRange,
+            Some(node),
+            None,
+            format!("instructions may have at most {MAX_VOICE_INSTRUCTIONS} characters"),
+        );
+    }
+}
+
+fn check_voice_timeout(node: &NodeId, max_secs: u16, validation: &mut Validation) {
+    if !(1..=MAX_VOICE_SECS).contains(&max_secs) {
+        validation.error(
+            IssueCode::OutOfRange,
+            Some(node),
+            None,
+            format!("a voice block waits between 1 and {MAX_VOICE_SECS} seconds"),
+        );
+    }
 }
 
 fn check_variable_name(node: &NodeId, name: &str, validation: &mut Validation) {

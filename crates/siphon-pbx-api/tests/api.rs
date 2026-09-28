@@ -93,6 +93,7 @@ impl App {
             registration_token: None,
             sip_notifier: None,
             trunk_hosts: Arc::default(),
+            voice_sessions: Arc::default(),
         };
         Self {
             router: router(state.clone()),

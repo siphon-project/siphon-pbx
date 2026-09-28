@@ -298,6 +298,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 27,
         sql: include_str!("../migrations/0031_call_legs.sql"),
     },
+    // Expanding: it only adds the one table an organisation's voice-bot endpoint lives in. A release
+    // that knows nothing of it configures none, which is the state every organisation is in until
+    // somebody configures one.
+    Migration {
+        version: 32,
+        name: "voice bots",
+        compatible_from: 27,
+        sql: include_str!("../migrations/0032_voice_bots.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

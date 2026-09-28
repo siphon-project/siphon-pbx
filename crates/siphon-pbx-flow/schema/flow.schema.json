@@ -64,6 +64,8 @@
         { "$ref": "#/$defs/Divert" },
         { "$ref": "#/$defs/Announcement" },
         { "$ref": "#/$defs/IvrMenu" },
+        { "$ref": "#/$defs/VoiceBot" },
+        { "$ref": "#/$defs/VoiceMenu" },
         { "$ref": "#/$defs/RingExtension" },
         { "$ref": "#/$defs/RingGroup" },
         { "$ref": "#/$defs/Queue" },
@@ -257,6 +259,61 @@
               "digits": { "type": "string", "pattern": "^[0-9*#]+$" }
             }
           }
+        }
+      }
+    },
+    "VoiceBot": {
+      "type": "object",
+      "description": "Hand the caller's audio to the organisation's voice bot and let them talk to it. The bot is a media peer: it hears the caller and speaks back, and reports when it is done. Output ports: completed, unavailable.",
+      "required": ["type", "instructions", "max_secs"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "voice_bot" },
+        "instructions": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "What the bot is told to do, in words. It reaches the bot as the conversation's system prompt, and is the only thing about this call that leaves the machine besides the caller's audio."
+        },
+        "max_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "How long the conversation may run before the flow stops waiting and takes unavailable."
+        }
+      }
+    },
+    "VoiceMenu": {
+      "type": "object",
+      "description": "Ask the caller what they want in words, and branch on which of the declared options they asked for. Output ports: one per option, named by its port, then no_match and unavailable. The option set is the flow's: what the bot reports is checked against the options declared here, and anything else takes no_match, so an option a model invents cannot route a call.",
+      "required": ["type", "instructions", "options", "max_secs"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "voice_menu" },
+        "instructions": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "What the bot is told to ask, and how to behave while asking. The options are passed to it separately, so instructions that forget to list them still work."
+        },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["port"],
+            "additionalProperties": false,
+            "properties": {
+              "port": { "$ref": "#/$defs/Id", "description": "The port this option leaves by, and the word the bot reports to choose it." },
+              "description": { "type": "string", "maxLength": 400, "description": "What the option covers, for telling the options apart." }
+            }
+          }
+        },
+        "max_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "How long to wait for the caller to be understood before taking unavailable."
         }
       }
     },

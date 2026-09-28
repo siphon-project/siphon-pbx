@@ -24,7 +24,7 @@ use siphon_pbx_flow::model::Flow;
 use siphon_pbx_flow::queue::QueueAction;
 use siphon_pbx_flow::schedule::ZoneName;
 use siphon_pbx_flow::sim::{
-    DEFAULT_MAX_CALL_MS, KeyPress, OutsideAnswer, Phone, Scenario, SimulationError,
+    BotAnswer, DEFAULT_MAX_CALL_MS, KeyPress, OutsideAnswer, Phone, Scenario, SimulationError,
     TranscriptionAnswer, simulate as simulate_call,
 };
 use siphon_pbx_flow::validate::{Validation, validate};
@@ -73,6 +73,12 @@ pub struct SimulateRequest {
     /// What the carrier does with a call placed out through a trunk.
     #[serde(default)]
     outside: Option<OutsideAnswer>,
+    /// What the voice bot does when a voice block hands it the caller: which option it reports, that it
+    /// finished without one, that it could not be reached, or nothing at all. Left out, no bot answers —
+    /// the shape of an organisation with no endpoint configured, and so what the designer shows by
+    /// default rather than a happy path nobody asked for.
+    #[serde(default)]
+    bot: Option<BotAnswer>,
 }
 
 /// Something that happened, and how long after the call arrived.
@@ -186,6 +192,7 @@ pub(crate) async fn run(
         transcription: request.transcription,
         queue_logins: request.queue_logins,
         outside: request.outside,
+        bot: request.bot,
         max_call_ms: DEFAULT_MAX_CALL_MS,
     };
     let flow = Arc::new(request.flow);

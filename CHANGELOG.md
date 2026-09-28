@@ -133,6 +133,44 @@ All notable changes to siphon-pbx are documented here. The format follows
   its own INVITE outside the window and nothing able to open it. The table it lives in arrives as an
   expanding migration, so a release that knows nothing of it keeps running.
 
+- **Two voice-AI blocks: a voice bot, and a spoken menu the PBX polices.** A flow can hand the caller's
+  audio to a bot the organisation runs beside the PBX. The media engine dials the bot's WebSocket,
+  decodes the leg to linear PCM on the way up and encodes the bot's speech back into RTP on the way down,
+  so the bot never touches RTP, a codec or a jitter buffer — and never touches the call. siphon-pbx owns
+  the call from the first packet to the last; what the bot sends back is a fact for the flow to act on,
+  not an instruction it carries out.
+
+  **The option set belongs to the flow, and that is the whole of the feature.** A spoken menu declares
+  its options, one output port each. The bot is told what they are as a courtesy; when it answers, the
+  answer is checked against the ports the block draws and anything else takes `no_match`. So a model that
+  invents an option, mishears the question, or is talked by a caller into naming a department it was never
+  offered cannot send a call anywhere the flow was not drawn to send it. The check is in the executor
+  rather than in the prompt, because a prompt is advice and a port list is not. Matching ignores
+  surrounding space and ASCII case — a model asked for `sales` answers `Sales` often enough that treating
+  that as a hallucination would protect nothing — and nothing beyond that.
+
+  **What leaves the machine, precisely:** the caller's audio, the block's instructions, and the option
+  names and descriptions. No caller number, no name, no organisation detail, and no credentials — the bot
+  runs recognition, the model and synthesis itself and holds its own keys for them, so none of ours are
+  copied out per call. A bot is configured as one endpoint per organisation, `wss://` or a written-out
+  loopback `ws://` and nothing else, because a caller's voice crossing a network in clear text would be
+  worse than no feature at all. Its secret is sealed under the master key, write-only through the API, and
+  travels in an `Authorization` header — never in a URL. What does travel in the address the engine dials
+  is the call's own session token, which is not a credential: it names one live call, grants nothing
+  beyond it, and dies when the call leaves the block.
+
+  **What a bot-held call can be routed to today is short, and the designer says so.** Handing the caller
+  to a bot makes the bot the caller's media far side, and the media engine will not hand it back — a
+  takeover negotiated on the answer *is* the call's media path, so there is no relay to return it to. While
+  it is in place the engine refuses every verb that needs the audio itself: playing a prompt, collecting
+  keypresses, recording. So a voice block's port may lead to a hang-up, a refusal, a decision block, or
+  another bot (which re-points the takeover without renegotiating) — and the validator refuses a flow that
+  sends one at an announcement, a voicemail box, a ring or a dial-out, naming what cannot be done rather
+  than letting the call fail live. For the same reason a voice block has to be the block that answers the
+  call: one placed after a prompt cannot be served, and is refused on the canvas. Both limits are
+  upstream's to lift, and both are written up; when they are, one list in the validator changes and
+  nothing else does.
+
 - **An INVITE from a source nothing here knows is dropped, not refused.** A SIP port reachable from the
   internet is swept for numbers to defraud, and every probe used to get a `404` — which is the one bit
   the sweep is after, since it separates a number that does not exist from one that is filtered, and it

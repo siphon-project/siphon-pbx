@@ -54,6 +54,8 @@ pub mod toggles;
 pub mod totp;
 pub mod trunk_hosts;
 pub mod trunks;
+pub mod voice_bots;
+pub mod voice_sessions;
 pub mod voicemail;
 pub mod wav;
 pub mod webauthn;

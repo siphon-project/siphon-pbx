@@ -27,6 +27,7 @@ pub mod port {
     pub const NO_ANSWER: &str = "no_answer";
     pub const BUSY: &str = "busy";
     pub const UNAVAILABLE: &str = "unavailable";
+    pub const COMPLETED: &str = "completed";
     pub const FAILOVER: &str = "failover";
     pub const BREAKOUT: &str = "breakout";
     pub const EMERGENCY: &str = "emergency";
@@ -110,6 +111,11 @@ pub enum Block {
     Announcement(Announcement),
     /// Play a menu and branch on the key the caller presses.
     IvrMenu(IvrMenu),
+    /// Hand the caller's audio to a voice bot and let them talk to it.
+    VoiceBot(VoiceBot),
+    /// Ask the caller what they want in their own words, and branch on which of a declared set of
+    /// options they asked for.
+    VoiceMenu(VoiceMenu),
     /// Ring one extension. A call that is answered ends the flow.
     RingExtension(RingExtension),
     /// Ring several extensions, together or one after another.
@@ -142,6 +148,8 @@ pub enum BlockKind {
     Divert,
     Announcement,
     IvrMenu,
+    VoiceBot,
+    VoiceMenu,
     RingExtension,
     RingGroup,
     Queue,
@@ -154,7 +162,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 19] = [
+    pub const ALL: [BlockKind; 21] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -166,6 +174,8 @@ impl BlockKind {
         Self::Divert,
         Self::Announcement,
         Self::IvrMenu,
+        Self::VoiceBot,
+        Self::VoiceMenu,
         Self::RingExtension,
         Self::RingGroup,
         Self::Queue,
@@ -190,6 +200,8 @@ impl BlockKind {
             Self::Divert => "divert",
             Self::Announcement => "announcement",
             Self::IvrMenu => "ivr_menu",
+            Self::VoiceBot => "voice_bot",
+            Self::VoiceMenu => "voice_menu",
             Self::RingExtension => "ring_extension",
             Self::RingGroup => "ring_group",
             Self::Queue => "queue",
@@ -227,7 +239,14 @@ impl BlockKind {
     pub fn answers_the_call(self) -> bool {
         matches!(
             self,
-            Self::Announcement | Self::IvrMenu | Self::Queue | Self::Voicemail
+            Self::Announcement
+                | Self::IvrMenu
+                | Self::Queue
+                | Self::Voicemail
+                // Handing the caller to a bot IS the answer: the takeover is negotiated in the 200,
+                // so there is no moment where the bot has the audio and the caller is still waiting.
+                | Self::VoiceBot
+                | Self::VoiceMenu
         )
     }
 }
@@ -247,6 +266,8 @@ impl Block {
             Self::Divert(_) => BlockKind::Divert,
             Self::Announcement(_) => BlockKind::Announcement,
             Self::IvrMenu(_) => BlockKind::IvrMenu,
+            Self::VoiceBot(_) => BlockKind::VoiceBot,
+            Self::VoiceMenu(_) => BlockKind::VoiceMenu,
             Self::RingExtension(_) => BlockKind::RingExtension,
             Self::RingGroup(_) => BlockKind::RingGroup,
             Self::Queue(_) => BlockKind::Queue,
@@ -307,6 +328,20 @@ impl Block {
                 .iter()
                 .map(|option| option.port.clone())
                 .chain([PortId::from(port::NO_INPUT), PortId::from(port::INVALID)])
+                .collect(),
+            Self::VoiceBot(_) => fixed(&[port::COMPLETED, port::UNAVAILABLE]),
+            // The declared options and nothing else. What makes this a menu rather than a bot is
+            // that a call can only leave it by a port drawn here: the executor matches what the bot
+            // reports against this list and sends anything else out of `no_match`, so an option the
+            // model invented has no port to take.
+            Self::VoiceMenu(block) => block
+                .options
+                .iter()
+                .map(|option| option.port.clone())
+                .chain([
+                    PortId::from(port::NO_MATCH),
+                    PortId::from(port::UNAVAILABLE),
+                ])
                 .collect(),
             Self::RingExtension(_) | Self::RingGroup(_) | Self::Divert(_) => {
                 fixed(&[port::NO_ANSWER, port::BUSY, port::UNAVAILABLE])
@@ -501,6 +536,54 @@ pub struct IvrMenu {
     #[serde(default)]
     pub invalid_prompt: Option<PromptId>,
     pub options: Vec<IvrOption>,
+}
+
+/// Hand the caller's audio to a voice bot and let them talk to it.
+///
+/// The bot is a media peer and nothing more: it hears the caller and speaks back, and when it is done
+/// it says so. It never touches the call itself — siphon-pbx owns the call from the first packet to
+/// the last, and the bot's report is a fact for the flow to act on rather than an instruction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceBot {
+    /// What the bot is told to do, in words. It reaches the bot as the conversation's system prompt,
+    /// and it is the only thing about this call that leaves the machine besides the caller's audio.
+    pub instructions: String,
+    /// How long the conversation may run before the flow stops waiting and takes `unavailable`.
+    pub max_secs: u16,
+}
+
+/// One thing a caller may ask for, with an output port of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpokenOption {
+    /// The port this option leaves by, and the word the bot reports to choose it. Named by whoever
+    /// drew the flow, as an IVR menu's ports are.
+    pub port: PortId,
+    /// What the option covers, for telling the options apart: "a problem with something they already
+    /// have". Empty where the port's own name says it.
+    #[serde(default)]
+    pub description: String,
+}
+
+/// A menu the caller answers in words instead of keypresses.
+///
+/// **The option set is the flow's, not the bot's.** The bot is told which options exist and reports
+/// one of them; the executor then checks that report against `options` and routes anything else out of
+/// `no_match`. So a model that invents an option, misreads the question or is talked into naming
+/// something else cannot send a call anywhere the flow was not drawn to send it. That check is the
+/// difference between a menu and a conversation, and it lives in the executor rather than in the
+/// prompt because a prompt is advice and a port list is not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceMenu {
+    /// What the bot is told: what to ask the caller, and how to behave while asking. The options are
+    /// passed separately, so an instruction that forgets to list them still works.
+    pub instructions: String,
+    /// What the caller may ask for. One port each, and `no_match` for everything else.
+    pub options: Vec<SpokenOption>,
+    /// How long to wait for the caller to be understood before taking `unavailable`.
+    pub max_secs: u16,
 }
 
 /// Ring one extension.
@@ -891,13 +974,16 @@ impl Block {
             // A Transcribe step names nothing: which recogniser and which language model to use are the
             // organisation's own settings rather than the flow's, so there is no id here to go stale when
             // one is changed. That is deliberate — a published flow version is immutable, and pinning a
-            // provider into one would outlive the key it was configured with.
+            // provider into one would outlive the key it was configured with. A voice block is the same
+            // shape for the same reason: what it needs is the organisation's own bot endpoint.
             Self::Inbound(_)
             | Self::Outbound
             | Self::Destination
             | Self::SetVariable(_)
             | Self::MatchVariable(_)
             | Self::Transcribe(_)
+            | Self::VoiceBot(_)
+            | Self::VoiceMenu(_)
             | Self::Reject(_)
             | Self::HangUp => Vec::new(),
             Self::TimeSchedule(block) => vec![Reference::Schedule(&block.schedule)],

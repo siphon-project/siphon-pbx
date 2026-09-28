@@ -1,0 +1,246 @@
+//! `/voice-bot`: where an organisation's voice bot is, and what it needs to serve one call.
+//!
+//! Two kinds of route live here and they are authenticated differently on purpose.
+//!
+//! **The settings** (`/api/v1/voice-bot`) are an administrator's, behind the organisation's session like
+//! every other setting. The bot's secret is write-only: it goes in a body and never comes back out, so
+//! nothing here may be cached.
+//!
+//! **The session routes** (`/voice/sessions/...`) are the bot's, and the bot is not a user: it is a
+//! service the organisation runs, reached from outside the session cookie and outside the
+//! `X-Requested-With` gate, the way the provisioning link a phone fetches is. It authenticates with two
+//! things, each answering a different question:
+//!
+//!   * the **session token**, in the path, which says *which call*. It is minted per call, names one live
+//!     call and grants nothing beyond it, and dies when the call leaves the block. It is not a credential
+//!     — which is what makes it safe to travel in the address the media engine dials;
+//!   * the organisation's **bot secret**, in an `Authorization: Bearer` header, which says *whose bot*.
+//!     That is the credential, it is sealed under the master key, and it never appears in a URL.
+//!
+//! A request that fails either is answered `404` with nothing in it. Not `401` and not `403`: a bot that
+//! could tell "no such session" from "wrong secret" from "that session belongs to somebody else" could
+//! enumerate the live calls of every organisation on the instance by guessing tokens.
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::voice_bots::{self, VoiceBot, VoiceBotSettings};
+use siphon_pbx_core::voice_sessions::{SessionToken, VoiceReport};
+
+use crate::AppState;
+use crate::error::ApiResult;
+use crate::session::{ApiJson, CurrentUser};
+
+/// The longest option a bot may report, in characters.
+///
+/// A report comes off a network connection and, on a spoken menu, out of a language model: its length is
+/// not ours to assume. The executor bounds what reaches a trace as well, but refusing a megabyte at the
+/// door is cheaper than carrying it through the call's actor first. Generous against every option name
+/// anyone would draw, and far under anything that would matter.
+const MAX_REPORTED_OPTION: usize = 200;
+
+/// The longest reason a bot may give for failing, in characters.
+const MAX_REPORTED_REASON: usize = 400;
+
+/// The largest body a session route accepts. A report is a few fields; anything larger is not one.
+pub const MAX_REPORT_BYTES: usize = 8 * 1024;
+
+fn no_store() -> [(HeaderName, HeaderValue); 1] {
+    [(CACHE_CONTROL, HeaderValue::from_static("no-store"))]
+}
+
+// ── the organisation's settings ──────────────────────────────────────────────────────────────────────
+
+/// Where the organisation's bot is, or `null` while it has none.
+pub async fn get(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<impl IntoResponse> {
+    let bot = voice_bots::get(&state.database, &user.tenant_id).await?;
+    Ok((no_store(), Json::<Option<VoiceBot>>(bot)))
+}
+
+/// Configure the organisation's bot, or change it. Sent without a secret, or with an empty one, it keeps
+/// the secret it has.
+pub async fn set(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    ApiJson(body): ApiJson<VoiceBotSettings>,
+) -> ApiResult<impl IntoResponse> {
+    let bot = voice_bots::set(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        state.master_key.as_deref(),
+        &body,
+    )
+    .await?;
+    Ok((no_store(), Json(bot)))
+}
+
+/// Remove the organisation's bot. Flows that name a voice block keep it and take its unavailable port,
+/// which is what an endpoint that is not there means.
+pub async fn delete(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<StatusCode> {
+    voice_bots::delete(&state.database, Actor::User(&user), &user.tenant_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── the bot's own routes ─────────────────────────────────────────────────────────────────────────────
+
+/// What a bot says it made of the conversation.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+enum Report {
+    /// The caller asked for this. Whatever the bot sends: the flow checks it against the block's own
+    /// declared options and routes anything else out of `no_match`.
+    Chose { option: String },
+    /// The conversation is over and there is nothing to choose.
+    Finished,
+    /// The bot cannot serve this call.
+    Failed {
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+/// Nothing, said the only way a session route says anything went wrong.
+///
+/// One answer for every failure: an unknown token, a token of another organisation, a missing secret, a
+/// wrong secret, a malformed body and a call that has moved on. Distinguishing them would hand a bot a
+/// way to find out which tokens exist and which organisations are on this instance.
+fn nothing() -> Response {
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// Whether a request came from a page in a browser, which a bot's never does.
+///
+/// Refused for the same reason `/mcp` and the internal routes refuse it: these routes sit outside the
+/// `X-Requested-With` gate because the thing calling them is a service rather than our own page, so the
+/// gate that normally stops another site's page reaching an endpoint is not there to stop it.
+fn from_a_browser(headers: &HeaderMap) -> bool {
+    headers.contains_key(axum::http::header::ORIGIN)
+}
+
+/// The bearer credential a request presents, if it presents one.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// Which organisation a session belongs to, once its bot's secret has been presented for it.
+///
+/// The order matters and is the whole of the authentication: the token says which organisation to ask
+/// about, that organisation's own secret is opened, and the presented credential is compared against it
+/// in constant time. A token whose organisation has no secret stored authenticates nothing, so it is
+/// refused — the alternative would be an endpoint anybody can report to as soon as a token leaks.
+async fn authorised(
+    state: &AppState,
+    headers: &HeaderMap,
+    token: &SessionToken,
+) -> Option<siphon_pbx_core::TenantId> {
+    if from_a_browser(headers) {
+        return None;
+    }
+    let presented = bearer(headers)?;
+    let tenant = state.voice_sessions.tenant(token)?;
+    let secret = match voice_bots::secret(&state.database, state.master_key.as_deref(), &tenant)
+        .await
+    {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            tracing::warn!(
+                organisation = %tenant,
+                "a voice bot reported on a call, but this organisation's bot has no secret stored, so \
+                 nothing can tell its reports from a stranger's; refusing it"
+            );
+            return None;
+        }
+        Err(error) => {
+            tracing::error!(organisation = %tenant, %error, "a voice bot's secret could not be read");
+            return None;
+        }
+    };
+    secret.matches(presented).then_some(tenant)
+}
+
+/// What the bot holding this session is for: the block's instructions, the options it may report, and the
+/// call's own identifier. Nothing about the caller.
+pub async fn brief(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Response {
+    let token = SessionToken::new(token);
+    let Some(tenant) = authorised(&state, &headers, &token).await else {
+        return nothing();
+    };
+    match state.voice_sessions.brief(&token, &tenant) {
+        Ok(brief) => (no_store(), Json(brief)).into_response(),
+        Err(_) => nothing(),
+    }
+}
+
+/// Take a bot's report and hand it to the call it names.
+///
+/// The answer says only whether the report reached a call that was waiting for one. What the flow then
+/// does with it is the flow's business, and deliberately not told to the bot: a bot that learnt which
+/// port a call took would be learning the organisation's routing from the outside.
+pub async fn report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+    body: Bytes,
+) -> Response {
+    let token = SessionToken::new(token);
+    let Some(tenant) = authorised(&state, &headers, &token).await else {
+        return nothing();
+    };
+    let Ok(report) = serde_json::from_slice::<Report>(&body) else {
+        return nothing();
+    };
+    let report = match report {
+        Report::Chose { option } if option.chars().count() > MAX_REPORTED_OPTION => {
+            tracing::info!(
+                organisation = %tenant,
+                characters = option.chars().count(),
+                "a voice bot reported an option longer than any option name, so it is not one; the \
+                 call takes its no-match port"
+            );
+            // Truncated rather than refused: it is still a report, and still one no menu offers, so the
+            // call leaves by `no_match` with a reason an operator can read instead of waiting out the
+            // block's whole deadline for a bot that has already answered.
+            VoiceReport::Chose {
+                option: option.chars().take(MAX_REPORTED_OPTION).collect(),
+            }
+        }
+        Report::Chose { option } => VoiceReport::Chose { option },
+        Report::Finished => VoiceReport::Finished,
+        Report::Failed { reason } => VoiceReport::Failed {
+            reason: if reason.trim().is_empty() {
+                "the bot reported that it could not serve the call".to_owned()
+            } else {
+                reason.chars().take(MAX_REPORTED_REASON).collect()
+            },
+        },
+    };
+    match state.voice_sessions.report(&token, &tenant, report) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            tracing::debug!(organisation = %tenant, %error, "a voice bot's report was not delivered");
+            nothing()
+        }
+    }
+}

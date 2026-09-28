@@ -118,6 +118,32 @@ pub trait CallControl: Send + Sync + 'static {
         caller: CallerOrigin,
         timeout_ms: u64,
     ) -> VerbFuture<'_>;
+    /// Answer the caller with a voice bot as its media far side: the media engine dials `ws_uri`, decodes
+    /// the leg's audio into linear PCM for the bot and encodes the bot's audio back into RTP toward the
+    /// caller. The bot never sees RTP, a codec or a jitter buffer, and never touches the call.
+    ///
+    /// **Answering and attaching are one act, and they have to be.** siphon-rtp will not take over a leg
+    /// it has already answered locally — a takeover displaces a two-party relay and hands it back on
+    /// detach, and a single-leg anchor has no relay to displace and no second party to hand it back to
+    /// (`ws-takeover-not-answered`, siphon-rtp 0.9.x). The engine's own advice is to negotiate the
+    /// takeover instead, which is what this does: `answer {profile, ws_uri}`. The consequence for a flow
+    /// is that a voice block has to be the block that answers the call, and one placed after a prompt
+    /// cannot be served at all — which is why the validator refuses to draw one there.
+    ///
+    /// `received_from`, echo cancellation and the detector are all properties of the answer rather than
+    /// of a bridge bolted on afterwards, so they come from the profile named here.
+    ///
+    /// `caller` picks the media profile, the same way an anchored prompt's does: one of the
+    /// organisation's own phones takes the source hint, a carrier does not.
+    fn answer_with_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_>;
+    /// Move the bot that already has this call's audio to a different server, without renegotiating.
+    ///
+    /// The codec, the wire rate, the uplink processing, the source gate, the SRTP keying and any ICE
+    /// selection all carry across, so there is no re-INVITE and nothing reverts to a default. It is the
+    /// one thing a call whose audio a bot holds can be routed to: the engine refuses to hand a
+    /// negotiated takeover back (`ws-bridge-negotiated`), so a second voice block re-points rather than
+    /// detaching and answering again.
+    fn repoint_bot(&self, ws_uri: String) -> VerbFuture<'_>;
 }
 
 /// Where the call came from, which decides how its caller's own leg is gated at the relay — whether the

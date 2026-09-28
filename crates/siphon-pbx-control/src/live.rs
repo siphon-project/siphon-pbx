@@ -2,7 +2,9 @@
 
 use siphon_control_client::proto::sip::SipEvent;
 use siphon_control_client::{Call, ControlError, ControlErrorCode, PlayOptions, PlaySource};
-use siphon_pbx_core::siphon_sip::{ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE};
+use siphon_pbx_core::siphon_sip::{
+    ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, PHONE_VOICE_BOT_PROFILE, VOICE_BOT_PROFILE,
+};
 use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
@@ -135,6 +137,28 @@ impl CallControl for LiveCall {
                 .map_err(verb_error)
         })
     }
+
+    fn answer_with_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .answer_anchored(Some(bot_profile(caller)), Some(&ws_uri))
+                .await
+                .map_err(verb_error)
+        })
+    }
+
+    fn repoint_bot(&self, ws_uri: String) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .command(
+                    "stream_start",
+                    serde_json::json!({ "ws_uri": ws_uri, "mode": "bridge" }),
+                )
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
 }
 
 /// The three events that name a branch of a dial, and which of them carries an outcome.
@@ -248,6 +272,47 @@ fn dial_failed(payload: &serde_json::Value) -> CallInput {
 /// would turn a gone call into a live one on every verb, not just `dial`.
 const NO_REGISTERED_CONTACT: &str = "no registered contact";
 
+/// A string field of an event payload, or empty.
+fn string_field(payload: &serde_json::Value, name: &str) -> String {
+    payload
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// What the end of a bot's bridge means for the flow.
+///
+/// Branching on the reason rather than on the event's own `unexpected` flag, which is
+/// `reason != detached` and so covers two cases the flow must not act on:
+///
+///   * **`call_ended`** — the bridge went with the call. The call's own end is already on its way and is
+///     what the flow acts on; taking the bot's unavailable port here would race it and record a call the
+///     caller hung up on as one whose bot failed.
+///   * **`detached`** — this side asked for it.
+///
+/// What is left is the bot going away on a call that is still up, which is the case worth acting on: a
+/// takeover bridge is the caller's **only** far side, so a bot that has gone leaves a live call with
+/// nobody on it. It reaches the flow as the block's unavailable port rather than as a hang-up, so a flow
+/// that drew somewhere to go when the bot fails goes there.
+///
+/// A bot that reports its decision and then closes its socket arrives here too, a moment after the
+/// report — by which time the flow has left the block, and this is ignored. That ordering is the bot's
+/// to keep: report first, then close.
+fn bridge_ended(reason: &str) -> Option<CallInput> {
+    match reason {
+        "detached" | "call_ended" => None,
+        other => Some(CallInput::VoiceBotGone {
+            reason: match other {
+                "server_closed" => "the bot closed its connection".to_owned(),
+                "server_stopped" => "the bot stopped the stream".to_owned(),
+                "transport_error" => "the connection to the bot failed".to_owned(),
+                unknown => format!("the bot's connection ended ({unknown})"),
+            },
+        }),
+    }
+}
+
 /// What a control-plane error means for the call.
 fn verb_error(error: ControlError) -> VerbError {
     match error {
@@ -321,6 +386,22 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
             // A dial's failure or timeout: the caller stays parked, so the flow takes the ring's
             // busy / unreachable / no-answer port.
             SipEvent::Other(name) if name == "DialFailed" => Some(dial_failed(&event.payload)),
+            // The bot's socket is open and the engine is streaming the caller's audio to it. Worth a
+            // line of its own because everything that can go wrong above the media path looks identical
+            // from outside — a socket that connects, a bot that reports healthy, and silence — so this
+            // is the one line that says which side of that boundary to look at.
+            SipEvent::Other(name) if name == "WsBridgeStarted" => {
+                Some(CallInput::VoiceBotAttached {
+                    stream_id: string_field(&event.payload, "stream_id"),
+                    sample_rate: event
+                        .payload
+                        .get("sample_rate")
+                        .and_then(serde_json::Value::as_u64),
+                })
+            }
+            SipEvent::Other(name) if name == "WsBridgeEnded" => {
+                bridge_ended(&string_field(&event.payload, "reason"))
+            }
             SipEvent::Other(name) if name == "RecordingFinished" => {
                 Some(CallInput::RecordingFinished {
                     recording_id: event
@@ -390,6 +471,16 @@ fn anchor_profile(caller: CallerOrigin) -> &'static str {
     match caller {
         CallerOrigin::RegisteredPhone => PHONE_ANCHOR_PROFILE,
         CallerOrigin::Elsewhere => ANCHOR_PROFILE,
+    }
+}
+
+/// Which bot profile a leg handed to a voice bot is answered with — the same split, for the same reason:
+/// one of our phones signals a LAN address and needs the hint, a carrier signals one its media really
+/// leaves and hinting it would be a guess.
+fn bot_profile(caller: CallerOrigin) -> &'static str {
+    match caller {
+        CallerOrigin::RegisteredPhone => PHONE_VOICE_BOT_PROFILE,
+        CallerOrigin::Elsewhere => VOICE_BOT_PROFILE,
     }
 }
 

@@ -1,0 +1,398 @@
+//! The live voice-bot sessions: one per call a voice block is serving, and the way a bot's report
+//! reaches that call.
+//!
+//! A voice block hands the caller's audio to a bot the media engine dials. The bot then has to say what
+//! it made of the conversation, and it says it to **siphon-pbx** — not to siphon-sip. That is deliberate
+//! and not a detail: control-plane calls are owned per application, one application cannot touch
+//! another's call, and a bot that could would be a media peer holding the authority to hang up or
+//! divert anything on the node. So the bot is a media peer and nothing else, and its report is a fact
+//! for the flow to act on rather than an instruction it carries out.
+//!
+//! **What names the call.** The engine dials the bot at an address carrying two things: the SIP Call-ID,
+//! which siphon-sip expands into it, and a [`SessionToken`] this registry minted. The token is what the
+//! bot presents when it reads the call's brief and when it reports, and it is:
+//!
+//!   * **not a credential.** It names one live call and grants nothing beyond it — read this call's
+//!     brief, report this call's outcome — which is why it may travel in a URL at all while the
+//!     organisation's bot secret may not. The secret goes in an `Authorization` header over HTTPS, and
+//!     is what tells this organisation's bot from anyone else who has seen a token;
+//!   * **as long as the call, and no longer.** It is registered when the block hands the audio over and
+//!     removed when the call leaves the block, so a token from a finished call names nothing. That is
+//!     also the leak test: a store that does not drain to its baseline after a run is a bug.
+//!
+//! The registry is shared between the HTTP API, where a bot's report arrives, and each call's actor,
+//! which is waiting for it — the same shape [`crate::live_calls`] has, and the reason both live in this
+//! crate rather than in either of the two that use them.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use serde::Serialize;
+
+use crate::TenantId;
+
+/// How many reports may wait for one call's actor. One is the honest number — a block waits for one
+/// report and then leaves — but a bot that says something twice must not block on the second, so the
+/// channel takes a couple and drops the rest.
+const REPORTS: usize = 4;
+
+/// The opaque name of one live voice session, minted per call.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionToken(String);
+
+impl SessionToken {
+    /// Wrap a minted token. Callers use [`crate::password::random_hex`] to make one; this takes it so a
+    /// test can name a session outright.
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SessionToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// One option a bot may report, as the brief states it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BriefOption {
+    /// The word to report to choose this option. Exactly what the executor matches against.
+    pub option: String,
+    /// What the option covers, for telling the options apart. Empty where the name says it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub means: String,
+}
+
+/// What a bot is told about the call it has been handed.
+///
+/// This is the whole of what leaves the machine about a call besides the caller's audio: the block's
+/// instructions, the options it declares, and the call's own identifiers. No caller number, no name, no
+/// organisation detail — a bot that needs none of it is not given it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionBrief {
+    /// The SIP Call-ID, so a bot's own logs can be lined up with the PBX's.
+    pub call_id: String,
+    /// What the bot is for, in words: the block's instructions.
+    pub instructions: String,
+    /// What the bot may report. Empty for an open conversation, where there is nothing to choose.
+    ///
+    /// **Advisory, not authoritative.** The PBX checks a report against the block's own list before it
+    /// routes anything, so this is here to help the bot answer well rather than to decide where the
+    /// call goes. A bot that reports something not on it takes the block's `no_match` port.
+    pub options: Vec<BriefOption>,
+    /// How long the flow will wait for a report before giving up on the bot.
+    pub deadline_secs: u16,
+}
+
+/// What a bot reported for one call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceReport {
+    /// The bot says the caller asked for this. Untrusted: the executor checks it against the block's
+    /// declared options and routes anything else out of `no_match`.
+    Chose { option: String },
+    /// The conversation is over and there is nothing to choose.
+    Finished,
+    /// The bot cannot serve the call.
+    Failed { reason: String },
+}
+
+/// One live session: which organisation's call it is, what the bot is told, and where a report goes.
+struct Session {
+    tenant: TenantId,
+    brief: SessionBrief,
+    reports: tokio::sync::mpsc::Sender<VoiceReport>,
+}
+
+/// Why a report was not delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ReportError {
+    /// No live call answers to that token: it was never minted, or its call has moved on.
+    #[error("no live call is waiting on that session")]
+    NoSuchSession,
+    /// The token names a call of another organisation. Answered exactly as an unknown one is, so a bot
+    /// cannot learn that a token exists by being told it belongs to somebody else.
+    #[error("no live call is waiting on that session")]
+    WrongOrganisation,
+    /// The call's actor is not taking reports: it has already left the block, or said everything it
+    /// had to say.
+    #[error("that call is no longer waiting for a report")]
+    NotWaiting,
+}
+
+/// Every voice session live on this instance.
+#[derive(Default)]
+pub struct VoiceSessions {
+    sessions: Mutex<HashMap<SessionToken, Session>>,
+}
+
+impl std::fmt::Debug for VoiceSessions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VoiceSessions")
+            .field("live", &self.live())
+            .finish()
+    }
+}
+
+impl VoiceSessions {
+    /// Open a session for one call, and the receiver its reports arrive on.
+    ///
+    /// The caller mints the token; this takes it so the whole of "what the bot is told" is decided in
+    /// one place — the adapter — rather than half here.
+    pub fn open(
+        &self,
+        token: SessionToken,
+        tenant: &TenantId,
+        brief: SessionBrief,
+    ) -> tokio::sync::mpsc::Receiver<VoiceReport> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(REPORTS);
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.insert(
+            token,
+            Session {
+                tenant: tenant.clone(),
+                brief,
+                reports: sender,
+            },
+        );
+        receiver
+    }
+
+    /// Close a session. Called when the call leaves the block, whichever way it left, so a token never
+    /// outlives the thing it names.
+    pub fn close(&self, token: &SessionToken) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(token);
+    }
+
+    /// What the bot holding `token` is to be told, if that session is live and belongs to `tenant`.
+    pub fn brief(
+        &self,
+        token: &SessionToken,
+        tenant: &TenantId,
+    ) -> Result<SessionBrief, ReportError> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = sessions.get(token).ok_or(ReportError::NoSuchSession)?;
+        if &session.tenant != tenant {
+            return Err(ReportError::WrongOrganisation);
+        }
+        Ok(session.brief.clone())
+    }
+
+    /// Which organisation's call a token names, so the request can be authenticated against that
+    /// organisation's own bot secret before anything else is read.
+    pub fn tenant(&self, token: &SessionToken) -> Option<TenantId> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(token)
+            .map(|session| session.tenant.clone())
+    }
+
+    /// Deliver a bot's report to the call it names.
+    ///
+    /// `tenant` is checked rather than trusted: a token is a name, and the organisation it belongs to
+    /// decides whose secret authorises a report about it. A token of another organisation is answered
+    /// exactly as an unknown one, so nothing can be learnt by guessing.
+    pub fn report(
+        &self,
+        token: &SessionToken,
+        tenant: &TenantId,
+        report: VoiceReport,
+    ) -> Result<(), ReportError> {
+        let reports = {
+            let sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session = sessions.get(token).ok_or(ReportError::NoSuchSession)?;
+            if &session.tenant != tenant {
+                return Err(ReportError::WrongOrganisation);
+            }
+            session.reports.clone()
+        };
+        // Never blocking while the lock is held, and never blocking at all: a bot that reports twice
+        // must not be able to hold an API request open, and the second report has nowhere to go anyway.
+        reports
+            .try_send(report)
+            .map_err(|_| ReportError::NotWaiting)
+    }
+
+    /// How many sessions are live. The leak test's measure: it returns to its baseline once every call
+    /// that opened one has left its block.
+    pub fn live(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brief() -> SessionBrief {
+        SessionBrief {
+            call_id: "b2b-1@example.invalid".to_owned(),
+            instructions: "Ask what they want.".to_owned(),
+            options: vec![BriefOption {
+                option: "sales".to_owned(),
+                means: "buying something".to_owned(),
+            }],
+            deadline_secs: 60,
+        }
+    }
+
+    fn tenants() -> (TenantId, TenantId) {
+        (
+            TenantId::new("11111111-1111-1111-1111-111111111111"),
+            TenantId::new("22222222-2222-2222-2222-222222222222"),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_report_reaches_the_call_that_opened_the_session() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let token = SessionToken::new("abc123");
+        let mut reports = sessions.open(token.clone(), &office, brief());
+        sessions
+            .report(
+                &token,
+                &office,
+                VoiceReport::Chose {
+                    option: "sales".to_owned(),
+                },
+            )
+            .expect("delivered");
+        assert_eq!(
+            reports.recv().await,
+            Some(VoiceReport::Chose {
+                option: "sales".to_owned()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_of_another_organisation_is_refused_exactly_as_an_unknown_one() {
+        // Answered the same way on purpose: a bot that could tell "wrong organisation" from "no such
+        // session" could enumerate live calls across the whole instance by guessing.
+        let sessions = VoiceSessions::default();
+        let (office, elsewhere) = tenants();
+        let token = SessionToken::new("abc123");
+        let _reports = sessions.open(token.clone(), &office, brief());
+        let wrong = sessions.report(&token, &elsewhere, VoiceReport::Finished);
+        let unknown = sessions.report(
+            &SessionToken::new("nothing"),
+            &elsewhere,
+            VoiceReport::Finished,
+        );
+        assert_eq!(
+            wrong.expect_err("refused").to_string(),
+            unknown.expect_err("refused").to_string()
+        );
+        assert!(sessions.brief(&token, &elsewhere).is_err());
+        // The control: the organisation it belongs to reads it.
+        assert_eq!(sessions.brief(&token, &office).expect("the brief"), brief());
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_names_nothing() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let token = SessionToken::new("abc123");
+        let _reports = sessions.open(token.clone(), &office, brief());
+        assert_eq!(sessions.live(), 1);
+        sessions.close(&token);
+        assert_eq!(sessions.live(), 0);
+        assert_eq!(
+            sessions.report(&token, &office, VoiceReport::Finished),
+            Err(ReportError::NoSuchSession)
+        );
+        assert!(sessions.brief(&token, &office).is_err());
+        assert_eq!(sessions.tenant(&token), None);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_is_no_longer_listening_is_told_so_rather_than_holding_the_request_open() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let token = SessionToken::new("abc123");
+        let reports = sessions.open(token.clone(), &office, brief());
+        drop(reports);
+        assert_eq!(
+            sessions.report(&token, &office, VoiceReport::Finished),
+            Err(ReportError::NotWaiting)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bot_that_reports_over_and_over_cannot_hold_a_request_open() {
+        // The channel is small on purpose; past it, a report is refused at once rather than waiting for
+        // a call that has already made up its mind.
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let token = SessionToken::new("abc123");
+        let _reports = sessions.open(token.clone(), &office, brief());
+        for _ in 0..REPORTS {
+            assert!(
+                sessions
+                    .report(&token, &office, VoiceReport::Finished)
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            sessions.report(&token, &office, VoiceReport::Finished),
+            Err(ReportError::NotWaiting)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_store_drains_to_its_baseline_once_every_call_has_left_its_block() {
+        // The steady-state leak test every per-call store here ships with.
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        assert_eq!(sessions.live(), 0);
+        let tokens: Vec<SessionToken> = (0..64)
+            .map(|index| SessionToken::new(format!("token-{index}")))
+            .collect();
+        let held: Vec<_> = tokens
+            .iter()
+            .map(|token| sessions.open(token.clone(), &office, brief()))
+            .collect();
+        assert_eq!(sessions.live(), 64);
+        drop(held);
+        for token in &tokens {
+            sessions.close(token);
+        }
+        assert_eq!(sessions.live(), 0);
+    }
+
+    #[test]
+    fn a_brief_carries_the_block_and_nothing_about_the_caller() {
+        // What leaves the machine is worth a test of its own: adding a field here is a disclosure
+        // change, and it should not be possible to make one without this failing.
+        let json = serde_json::to_value(brief()).expect("serialize");
+        let fields: Vec<&String> = json.as_object().expect("an object").keys().collect();
+        assert_eq!(
+            fields,
+            vec!["call_id", "deadline_secs", "instructions", "options"]
+        );
+        assert_eq!(json["options"][0]["option"], "sales");
+        assert_eq!(json["options"][0]["means"], "buying something");
+    }
+}

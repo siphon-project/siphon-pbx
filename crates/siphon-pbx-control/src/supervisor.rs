@@ -169,12 +169,15 @@ async fn handle(call: Call, services: Services, live: Arc<LiveCalls>) {
         }
     };
     let (sender, mailbox) = mpsc::channel(MAILBOX_DEPTH);
-    let pump = tokio::spawn(pump_events(call, sender));
+    // The actor keeps a sender of its own: a voice bot's report arrives over siphon-pbx's own HTTP API
+    // rather than the control plane, and is carried into this same mailbox so everything that happens to
+    // a call reaches it in one place and in order.
+    let pump = tokio::spawn(pump_events(call, sender.clone()));
     let handover = Handover {
         sip_call_id,
         call: incoming,
     };
-    let summary = actor::run(handover, &control, mailbox, &services).await;
+    let summary = actor::run(handover, &control, mailbox, sender, &services).await;
     pump.abort();
     count(&live, &summary);
 }

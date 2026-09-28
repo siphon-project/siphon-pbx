@@ -85,6 +85,47 @@ pub const PHONE_TO_TRUNK_PROFILE: &str = "phone_to_trunk";
 /// same reason, and left on SRTP because that is what a phone that asked for it expects back.
 pub const PHONE_PROFILE: &str = "phone";
 
+/// The profile a call is answered with when a voice block hands the caller to a bot:
+/// `answer_anchored(profile = VOICE_BOT_PROFILE, ws_uri = <the bot>)`.
+///
+/// Not [`ANCHOR_PROFILE`] and not siphon-sip's built-in `voice_ai`, for reasons that each decide whether
+/// a bot works at all rather than how well:
+///
+///   * **`received_from`.** A desk phone behind NAT signals its LAN address in `c=` and then sends from
+///     its NAT's public binding. The default gate is an exact match on the signalled address, so every
+///     packet the phone sends is refused: the bot hears silence on a call whose signalling is clean end
+///     to end, and nothing anywhere reports an error. `voice_ai` does not set it, and `ivr_anchor` does
+///     not either.
+///   * **A neural detector, and echo cancellation beside it.** With barge-in on, the bot's own voice
+///     coming back up the caller's handset reads as the caller interrupting, and cuts the bot off
+///     mid-sentence. Echo of speech is speech to any detector, so the canceller and the classifier are
+///     one feature rather than two: neither is useful here without the other.
+///   * **A 16 kHz wire on an 8 kHz leg.** The engine resamples at the RTP boundary, frame by frame, with
+///     nothing held back; a bot's own resampler works in bursts. Same audio, steadier timing, and one
+///     less stage between the caller and the model. 16 kHz and not more: the canceller and the noise
+///     suppressor exist at 8 and 16 kHz only, and a rate outside that pair would silently leave the
+///     uplink uncancelled with barge-in then holding nothing back.
+///
+/// `transport_protocol` is deliberately left unset, as [`ANCHOR_PROFILE`] leaves it: the leg mirrors
+/// what the caller offered, so an SRTP phone keeps SRTP. A takeover terminates it at the engine, which
+/// mints its own keying and decrypts the caller's ingress before it becomes the audio the bot hears — so
+/// nothing reaches the bot encrypted and nothing leaves in the clear toward a peer that asked for SRTP.
+///
+/// This one takes **no** caller source hint, for a caller that is not one of the organisation's own
+/// phones. For one that is, see [`PHONE_VOICE_BOT_PROFILE`]: the split is the same one
+/// [`ANCHOR_PROFILE`] and [`PHONE_ANCHOR_PROFILE`] make, and made for the same reason.
+pub const VOICE_BOT_PROFILE: &str = "voice_bot";
+
+/// The same bot leg as [`VOICE_BOT_PROFILE`], for a caller that **is** one of the organisation's own
+/// phones.
+///
+/// A desk phone behind NAT signals its LAN address in `c=` and sends from its NAT's public binding, so the
+/// hint is what aims the bot's own voice at somewhere the phone can receive it before the phone's first
+/// packet latches the path. A carrier is deliberately left on the unhinted profile: it signals an address
+/// its media really leaves, so hinting it would be a guess — the same judgement
+/// [`PHONE_ANCHOR_PROFILE`] and [`PHONE_TO_TRUNK_PROFILE`] already make.
+pub const PHONE_VOICE_BOT_PROFILE: &str = "phone_voice_bot";
+
 /// What siphon-pbx sets in siphon-sip's configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Telephony {
@@ -972,11 +1013,45 @@ struct NgFlags {
     /// See [`MediaProfile`] and [`PHONE_RECEIVED_FROM`].
     #[serde(skip_serializing_if = "is_false")]
     received_from: bool,
+    /// Suppress steady background noise on the leg's uplink before anything else reads it.
+    #[serde(skip_serializing_if = "is_false")]
+    noise_suppression: bool,
+    /// Cancel this side's own audio coming back through the caller's handset. Not optional under
+    /// `ws_barge_in`: echo of speech is speech to any detector, so without it a loudspeaker endpoint
+    /// interrupts the bot with the bot.
+    #[serde(skip_serializing_if = "is_false")]
+    echo_cancellation: bool,
+    /// Report the caller's speech edges to the WebSocket peer, so the bot's turn taking is the engine's
+    /// and the bot needs no detector of its own.
+    #[serde(skip_serializing_if = "is_false")]
+    ws_vad: bool,
+    /// Flush what is queued for playout the instant the caller talks over it, with no round trip to the
+    /// bot. Implies `ws_vad`.
+    #[serde(skip_serializing_if = "is_false")]
+    ws_barge_in: bool,
+    /// Which detector decides: `energy` answers "is something loud here", `neural` answers "is what is
+    /// here speech". On a telephone leg the first fires on hum, breathing and a door.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ws_vad_engine: Option<&'static str>,
+    /// How long the uplink must read as speech before the start edge fires, so one transient does not
+    /// cut the bot off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ws_vad_min_speech_ms: Option<u32>,
+    /// The rate the WebSocket wire runs at, in both directions, whatever the leg's codec is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ws_sample_rate: Option<u32>,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
 }
+
+/// What the WebSocket wire runs at when a bot has the leg. See [`VOICE_BOT_PROFILE`].
+const BOT_WIRE_RATE: u32 = 16_000;
+
+/// The leading run of speech that fires the start edge, in milliseconds. Long enough to swallow a
+/// cough, a door or one burst of echo; short enough that a caller interrupting is still heard at once.
+const BOT_MIN_SPEECH_MS: u32 = 100;
 
 /// The source gate a leg toward one of the organisation's own phones is dialled with.
 ///
@@ -1034,6 +1109,29 @@ const PHONE_GATE: &str = "symmetric";
 /// move it off the address the phone signalled.
 const PHONE_RECEIVED_FROM: bool = true;
 
+impl NgFlags {
+    /// ICE and DTLS stripped, and every WebSocket-bridge and DSP knob off.
+    ///
+    /// A profile that wants one of those knobs writes it out and the rest take this, so a knob added to
+    /// the type cannot arrive switched on where nobody asked for it — which for a canceller or a
+    /// detector would change what every existing leg sounds like.
+    const QUIET: Self = Self {
+        ice: "remove",
+        dtls: "off",
+        replace: Vec::new(),
+        transport_protocol: None,
+        flags: Vec::new(),
+        received_from: false,
+        noise_suppression: false,
+        echo_cancellation: false,
+        ws_vad: false,
+        ws_barge_in: false,
+        ws_vad_engine: None,
+        ws_vad_min_speech_ms: None,
+        ws_sample_rate: None,
+    };
+}
+
 /// The plain single-leg anchor: strip ICE and DTLS (a SIP desk phone offers neither) and let siphon-rtp
 /// own the o= line, on both directions.
 ///
@@ -1046,12 +1144,39 @@ const PHONE_RECEIVED_FROM: bool = true;
 /// [`PHONE_RECEIVED_FROM`].
 fn anchor_profile(caller_source_hint: bool) -> MediaProfile {
     let flags = move |received_from: bool| NgFlags {
-        ice: "remove",
-        dtls: "off",
         replace: vec!["origin"],
-        transport_protocol: None,
-        flags: Vec::new(),
         received_from,
+        ..NgFlags::QUIET
+    };
+    MediaProfile {
+        offer: flags(false),
+        answer: flags(caller_source_hint),
+    }
+}
+
+/// The single leg a voice bot has taken over. See [`VOICE_BOT_PROFILE`] for why each knob is here.
+///
+/// Built like [`anchor_profile`] and for the same reasons, because it *is* an anchored single leg — the
+/// difference is only that the engine's far side is a WebSocket rather than the engine itself. So the
+/// caller source hint goes on the `answer` half alone, and whether it is taken is decided per call by who
+/// the caller is: see [`VOICE_BOT_PROFILE`] and [`PHONE_VOICE_BOT_PROFILE`].
+fn voice_bot_profile(caller_source_hint: bool) -> MediaProfile {
+    let flags = move |received_from: bool| NgFlags {
+        replace: vec!["origin"],
+        received_from,
+        // The gate stays open on both halves. `symmetric` is read from the `answer` half and applied to
+        // both legs, and on a takeover there is only one leg anyway — so a phone whose media leaves a
+        // different public address than its signalling is still heard, and the hint above only decides
+        // where the relay aims before the first packet latches it.
+        flags: vec![PHONE_GATE],
+        noise_suppression: true,
+        echo_cancellation: true,
+        ws_vad: true,
+        ws_barge_in: true,
+        ws_vad_engine: Some("neural"),
+        ws_vad_min_speech_ms: Some(BOT_MIN_SPEECH_MS),
+        ws_sample_rate: Some(BOT_WIRE_RATE),
+        ..NgFlags::QUIET
     };
     MediaProfile {
         offer: flags(false),
@@ -1074,12 +1199,11 @@ fn bridged_profile(
     dialled_source_hint: bool,
 ) -> MediaProfile {
     let flags = move |received_from: bool| NgFlags {
-        ice: "remove",
-        dtls: "off",
         replace: vec!["origin", "session-connection"],
         transport_protocol: Some(transport),
         flags: gate.into_iter().collect(),
         received_from,
+        ..NgFlags::QUIET
     };
     MediaProfile {
         offer: flags(caller_source_hint),
@@ -1298,6 +1422,14 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 // its `c=` is a LAN address and the single-leg gate is built on that address unless a
                 // hint replaces it.
                 (PHONE_ANCHOR_PROFILE, anchor_profile(PHONE_RECEIVED_FROM)),
+                // The same pair again for a leg a voice bot has taken over, and split for the same reason:
+                // one of our phones needs the hint, and a carrier signals an address its media really
+                // leaves, so hinting that one would be a guess.
+                (VOICE_BOT_PROFILE, voice_bot_profile(false)),
+                (
+                    PHONE_VOICE_BOT_PROFILE,
+                    voice_bot_profile(PHONE_RECEIVED_FROM),
+                ),
                 // Neither party takes a hint: a carrier's media often leaves a different address than
                 // its signalling, so the hint would aim the relay at the wrong host for the whole
                 // pre-latch window — and gate it there, which is worse.
@@ -1662,6 +1794,114 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_voice_bot_profiles_carry_the_knobs_a_bot_cannot_work_without() {
+        // Each of these decides whether a bot works at all rather than how well, and none is on by
+        // default: siphon-sip's own built-in profile sets neither the source hint nor the wire rate, and a
+        // leg missing the hint hands the bot silence from every phone behind NAT while every counter on
+        // the call reads healthy.
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for name in [VOICE_BOT_PROFILE, PHONE_VOICE_BOT_PROFILE] {
+            for half in ["offer", "answer"] {
+                let flags = &profiles[name][half];
+                assert_eq!(
+                    flags["ws_vad"].as_bool(),
+                    Some(true),
+                    "{name}'s {half}: the engine's detector is what drives the bot's turn taking"
+                );
+                assert_eq!(flags["ws_barge_in"].as_bool(), Some(true), "{name} {half}");
+                assert_eq!(
+                    flags["echo_cancellation"].as_bool(),
+                    Some(true),
+                    "{name}'s {half}: under barge-in the bot's own echo reads as the caller interrupting"
+                );
+                assert_eq!(
+                    flags["noise_suppression"].as_bool(),
+                    Some(true),
+                    "{name} {half}"
+                );
+                assert_eq!(
+                    flags["ws_vad_engine"].as_str(),
+                    Some("neural"),
+                    "{name}'s {half}: the energy detector cannot tell the bot's echo from speech"
+                );
+                assert_eq!(
+                    flags["ws_vad_min_speech_ms"].as_u64(),
+                    Some(100),
+                    "{name} {half}"
+                );
+                // 8 or 16 kHz and nothing else: the canceller and the suppressor exist at those two rates
+                // only, so a third would silently leave the uplink uncancelled.
+                assert_eq!(
+                    flags["ws_sample_rate"].as_u64(),
+                    Some(16_000),
+                    "{name}'s {half}: the wire rate the bot's pipeline runs at"
+                );
+                // The leg keeps whatever the caller asked for, so an SRTP desk phone stays on SRTP: the
+                // engine terminates it and decrypts before the bot hears anything.
+                assert!(
+                    flags["transport_protocol"].is_null(),
+                    "{name}'s {half}: a bot leg does not force a transport"
+                );
+                let gates: Vec<&str> = flags["flags"]
+                    .as_sequence()
+                    .unwrap_or_else(|| panic!("a bot leg names no flags ({name} {half})"))
+                    .iter()
+                    .map(text)
+                    .collect();
+                assert_eq!(gates, vec![PHONE_GATE], "{name} {half}");
+            }
+        }
+
+        // The source hint is the one thing the two differ on, and it sits on the `answer` half alone:
+        // that is the half siphon-sip reads for an anchored answer, and the `offer` half would face a
+        // second party if the call ever grew one. The same rule the prompt anchors follow.
+        assert_eq!(
+            profiles[PHONE_VOICE_BOT_PROFILE]["answer"]["received_from"].as_bool(),
+            Some(true),
+            "one of our own phones signals a LAN address, so its leg needs the hint"
+        );
+        assert!(
+            profiles[PHONE_VOICE_BOT_PROFILE]["offer"]["received_from"].is_null(),
+            "the offer half would aim the hint at whoever turns up later"
+        );
+        // A carrier is deliberately left without it: it signals an address its media really leaves, so
+        // hinting that would be a guess rather than a fix.
+        for half in ["offer", "answer"] {
+            assert!(
+                profiles[VOICE_BOT_PROFILE][half]["received_from"].is_null(),
+                "a caller that is not one of our phones takes no hint ({half})"
+            );
+        }
+
+        // And the knobs stay off everywhere else: turning a canceller or a detector on for a prompt leg or
+        // a carrier bridge would change what every existing call sounds like.
+        for other in [
+            ANCHOR_PROFILE,
+            PHONE_ANCHOR_PROFILE,
+            TRUNK_PROFILE,
+            PHONE_PROFILE,
+            PHONE_TO_TRUNK_PROFILE,
+        ] {
+            for half in ["offer", "answer"] {
+                for knob in [
+                    "ws_vad",
+                    "ws_barge_in",
+                    "echo_cancellation",
+                    "noise_suppression",
+                    "ws_vad_engine",
+                    "ws_vad_min_speech_ms",
+                    "ws_sample_rate",
+                ] {
+                    assert!(
+                        profiles[other][half][knob].is_null(),
+                        "{other}'s {half} half should not set {knob}"
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn a_phone_leg_latches_onto_where_its_media_really_comes_from() {
         let config = rendered();

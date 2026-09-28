@@ -17,7 +17,7 @@ use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::trunk_hosts::TrunkHosts;
 use siphon_pbx_core::{
     FlowId, TenantId, TrunkId, directory, extensions, flows, organisation, registrations, tenants,
-    trunks,
+    trunks, voice_bots,
 };
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId};
@@ -93,6 +93,15 @@ pub type SipDomainFuture<'a> =
 pub type RegisteredAorFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<String>, siphon_pbx_core::Error>> + Send + 'a>>;
 
+/// Where an organisation's voice bot is, once it has been looked up.
+pub type VoiceBotFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<Option<voice_bots::Endpoint>, siphon_pbx_core::Error>>
+            + Send
+            + 'a,
+    >,
+>;
+
 /// Where a trunk's calls are sent, once it has been looked up.
 pub type TrunkRouteFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<TrunkRoute>, siphon_pbx_core::Error>> + Send + 'a>>;
@@ -152,6 +161,14 @@ pub trait FlowResolver: Send + Sync + 'static {
     /// Where a call placed through this trunk is sent, and the identity it presents. The request
     /// URI keeps the dialled number's shape. `None` when the trunk no longer exists.
     fn trunk_route<'a>(&'a self, tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a>;
+    /// Where the organisation's voice bot is, for a voice block to hand the caller's audio to. `None`
+    /// when it has none, which is the ordinary state of an organisation that does not use one and makes
+    /// every voice block take its unavailable port.
+    ///
+    /// The endpoint only — never the bot's secret. That is read on the route a bot's own report arrives
+    /// on, which is the one place a credential is being checked; nothing on the path that answers a call
+    /// needs it, so nothing on that path opens it.
+    fn voice_bot<'a>(&'a self, tenant: &'a TenantId) -> VoiceBotFuture<'a>;
 }
 
 /// Resolves against the database.
@@ -344,6 +361,10 @@ impl FlowResolver for DatabaseResolver {
         number: &'a str,
     ) -> RegisteredAorFuture<'a> {
         Box::pin(async move { registrations::dial_aor(&self.database, tenant, number).await })
+    }
+
+    fn voice_bot<'a>(&'a self, tenant: &'a TenantId) -> VoiceBotFuture<'a> {
+        Box::pin(async move { voice_bots::endpoint(&self.database, tenant).await })
     }
 
     fn trunk_route<'a>(&'a self, tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a> {

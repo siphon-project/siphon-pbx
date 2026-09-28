@@ -79,6 +79,14 @@ pub trait Directory {
     /// Required rather than defaulted: a wrapper that forwards the other methods and forgets this one
     /// would quietly answer `None`, and every call would leave by the same port.
     fn number_plan(&self) -> Option<&NumberPlan>;
+    /// Whether the organisation has somewhere to send a caller's audio: a voice-bot endpoint. Without
+    /// one a voice block has nothing to hand the call to, so the editor says so while the flow is
+    /// being drawn rather than leaving every such call to take `unavailable` live.
+    ///
+    /// Required rather than defaulted for the same reason as [`Directory::number_plan`]: defaulted to
+    /// `true` it would claim an endpoint nobody configured, and defaulted to `false` it would warn
+    /// about every flow on a deployment that has one.
+    fn voice_bot_configured(&self) -> bool;
 }
 
 /// A mailbox as the flow sees it.
@@ -102,6 +110,7 @@ pub struct StaticDirectory {
     queue_logins: BTreeSet<(QueueId, ExtensionId)>,
     trunks: BTreeSet<TrunkId>,
     number_plan: Option<NumberPlan>,
+    voice_bot: bool,
 }
 
 impl StaticDirectory {
@@ -207,6 +216,12 @@ impl StaticDirectory {
         self.number_plan = Some(plan);
         self
     }
+
+    /// Say that the organisation has a voice-bot endpoint configured.
+    pub fn with_voice_bot(mut self) -> Self {
+        self.voice_bot = true;
+        self
+    }
 }
 
 impl Directory for StaticDirectory {
@@ -277,6 +292,10 @@ impl Directory for StaticDirectory {
 
     fn number_plan(&self) -> Option<&NumberPlan> {
         self.number_plan.as_ref()
+    }
+
+    fn voice_bot_configured(&self) -> bool {
+        self.voice_bot
     }
 }
 

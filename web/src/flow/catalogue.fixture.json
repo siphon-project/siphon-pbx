@@ -148,6 +148,33 @@
       "type": "ivr_menu"
     },
     {
+      "description": "Let the caller talk to a voice bot.",
+      "family": "voice",
+      "name": "Voice bot",
+      "ports": {
+        "ports": [
+          "completed",
+          "unavailable"
+        ],
+        "rule": "fixed"
+      },
+      "type": "voice_bot"
+    },
+    {
+      "description": "Ask what the caller wants in words, and route on one of the options you list.",
+      "family": "voice",
+      "name": "Spoken menu",
+      "ports": {
+        "field": "options",
+        "rule": "per_entry",
+        "then": [
+          "no_match",
+          "unavailable"
+        ]
+      },
+      "type": "voice_menu"
+    },
+    {
       "description": "Ring one person.",
       "family": "people",
       "name": "Ring extension",

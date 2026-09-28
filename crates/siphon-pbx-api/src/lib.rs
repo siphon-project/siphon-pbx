@@ -134,6 +134,10 @@ pub struct AppState {
     /// read when a call nothing can route has to be told from a carrier's. Held here only so a trunk
     /// that changed is resolved again at once instead of at the end of the interval.
     pub trunk_hosts: Arc<siphon_pbx_core::trunk_hosts::TrunkHosts>,
+    /// The voice sessions live on this instance, shared with the live adapter. A bot reads its call's
+    /// brief and reports its outcome here, naming the call by the session token the adapter minted, so
+    /// this is the seam between a media peer and the call it is serving.
+    pub voice_sessions: Arc<siphon_pbx_core::voice_sessions::VoiceSessions>,
 }
 
 /// The whole application: API, UI and the middleware around them.
@@ -452,6 +456,13 @@ pub fn router(state: AppState) -> Router {
             "/ai/models/{id}",
             put(routes::ai::update_model).delete(routes::ai::delete_model),
         )
+        // Where the organisation's voice bot is. Its secret goes in and never comes back out.
+        .route(
+            "/voice-bot",
+            get(routes::voice::get)
+                .put(routes::voice::set)
+                .delete(routes::voice::delete),
+        )
         .route("/calls", get(routes::calls::list))
         .route("/captures", get(routes::captures::list))
         .route("/captures/exchange", get(routes::captures::exchange))
@@ -511,8 +522,21 @@ pub fn router(state: AppState) -> Router {
         )
         .layer(middleware::from_fn_with_state(state.clone(), site::resolve));
 
+    // What a voice bot fetches and reports to. Outside `/api/v1` and outside the X-Requested-With gate,
+    // like the provisioning link a phone fetches: the thing calling these is a service the organisation
+    // runs, not our own page. Not site-resolved either — the session token says which organisation the
+    // call belongs to, and a bot reaching us by any of its hostnames is still that organisation's bot.
+    let voice = Router::new()
+        .route("/voice/sessions/{token}", get(routes::voice::brief))
+        .route(
+            "/voice/sessions/{token}/report",
+            post(routes::voice::report),
+        )
+        .layer(DefaultBodyLimit::max(routes::voice::MAX_REPORT_BYTES));
+
     let mut top = Router::new()
         .nest("/api/v1", api)
+        .merge(voice)
         .merge(mcp)
         .merge(well_known)
         .merge(provisioning);

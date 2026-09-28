@@ -18,3 +18,4 @@ pub mod system;
 pub mod toggles;
 pub mod tokens;
 pub mod trunks;
+pub mod voice;

@@ -212,6 +212,23 @@ pub enum Command {
     Record { mailbox: MailboxId, max_secs: u32 },
     /// Stop the recording early; [`Event::RecordingFinished`] follows.
     StopRecording,
+    /// Hand the caller's audio to the organisation's voice bot and wait for it to report.
+    ///
+    /// The adapter does three things with this: mint the opaque session the bot names this call by,
+    /// make the bot the caller's media far side, and tell the bot what it is for. `instructions` is
+    /// what the bot is told to do; `options` is what it may report, empty for an open conversation.
+    ///
+    /// **`options` is carried here, and again checked here.** The adapter passes it to the bot so the
+    /// bot knows what to choose from, and [`CallExecutor`] checks the report against the block's own
+    /// list before routing. The bot is told the list as a courtesy; it is refused the list as a rule.
+    StartVoiceBot {
+        instructions: String,
+        options: Vec<PortId>,
+        timeout_ms: u64,
+    },
+    /// Stop a voice bot: the flow has left the block it was serving. Best effort — the socket also
+    /// closes on its own when the call ends.
+    StopVoiceBot,
     /// Put the caller in a queue; [`Event::QueueConnected`] or [`Event::QueueFailover`] follows.
     JoinQueue { queue: QueueId },
     /// Take the caller out of the queue they are waiting in.
@@ -329,6 +346,17 @@ pub enum Event {
     /// back — which has nothing to do with how long the caller had, and is enough on its own to push an
     /// ordinary caller over the line.
     RecordingEmpty { open_ms: u64 },
+    /// The voice bot reported that the caller asked for this, in the bot's own words.
+    ///
+    /// The word is **untrusted**: it is whatever came back over the bot's own connection, which on a
+    /// spoken menu means whatever a language model produced from what a stranger said. It is matched
+    /// against the block's declared options and nothing else.
+    VoiceChose { option: String },
+    /// The voice bot finished the conversation without naming an option.
+    VoiceFinished,
+    /// The voice bot could not serve the call: no endpoint configured, the socket would not open, it
+    /// died mid-call, or the bot itself reported a failure.
+    VoiceUnavailable { reason: String },
     /// A queue agent answered; the call is now connected to them.
     QueueConnected { by: ExtensionId },
     /// The queue sent the caller to its failover route.
@@ -420,6 +448,8 @@ enum Phase {
         node: NodeId,
         breakout: Option<char>,
     },
+    /// A voice bot has the caller's audio, and the flow is waiting for it to report.
+    Voice(VoiceState),
     Connected,
     DiallingOut {
         node: NodeId,
@@ -479,6 +509,46 @@ struct RingState {
     index: usize,
     any_rang: bool,
     any_busy: bool,
+}
+
+/// A voice bot serving one block, and the deadline it has to report by.
+#[derive(Debug)]
+struct VoiceState {
+    node: NodeId,
+    timer: TimerId,
+    /// Kept for the message a timeout writes into the trace, so the number an operator reads is the
+    /// one the block was set to rather than a constant.
+    timeout_ms: u64,
+}
+
+/// What a voice block wants of its bot, read off the block as the report arrives.
+#[derive(Debug, PartialEq, Eq)]
+enum VoiceKind {
+    /// An open conversation: there is nothing to choose, so the bot finishing is the outcome.
+    Conversation,
+    /// A menu: exactly these ports, and nothing else, may be taken.
+    Menu(Vec<PortId>),
+}
+
+/// How much of a bot's reported option is repeated in a trace line.
+///
+/// The word comes off a network connection and, on a spoken menu, out of a language model, so its
+/// length is not ours to assume: a model that answers with a paragraph, or a peer that answers with a
+/// megabyte, would otherwise put all of it in a path trace and a call record. Forty characters is more
+/// than any option name and enough to recognise what was said.
+const MAX_REPORTED_OPTION: usize = 40;
+
+/// `option` as a trace line may repeat it: bounded, and with nothing in it that is not printable.
+fn said(option: &str) -> String {
+    let mut shown: String = option
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_REPORTED_OPTION)
+        .collect();
+    if option.chars().filter(|c| !c.is_control()).count() > MAX_REPORTED_OPTION {
+        shown.push('…');
+    }
+    shown
 }
 
 #[derive(Debug)]
@@ -622,6 +692,7 @@ impl CallExecutor {
                     Phase::Queued { node, breakout } => {
                         self.queue_event(node, breakout, event, now, directory, out);
                     }
+                    Phase::Voice(state) => self.voice_event(state, event, now, directory, out),
                     Phase::DiallingOut { node, number } => {
                         self.dial_out_event(node, number, event, now, directory, out);
                     }
@@ -886,6 +957,31 @@ impl CallExecutor {
                             timer: None,
                         }),
                         now,
+                        out,
+                    );
+                    return;
+                }
+                Block::VoiceBot(block) => {
+                    self.start_voice(
+                        node.id.clone(),
+                        block.instructions.clone(),
+                        Vec::new(),
+                        block.max_secs,
+                        out,
+                    );
+                    return;
+                }
+                Block::VoiceMenu(block) => {
+                    let options = block
+                        .options
+                        .iter()
+                        .map(|option| option.port.clone())
+                        .collect();
+                    self.start_voice(
+                        node.id.clone(),
+                        block.instructions.clone(),
+                        options,
+                        block.max_secs,
                         out,
                     );
                     return;
@@ -1754,6 +1850,159 @@ impl CallExecutor {
         self.exit(&state.node, port, reason.to_owned(), now, directory, out);
     }
 
+    // ── voice bots ──────────────────────────────────────────────────────────────────────────────
+
+    /// Hand the caller's audio to the bot and start the deadline it has to report by.
+    ///
+    /// No settling pause in front of this, unlike a prompt ([`MEDIA_SETTLE_MS`]). There is nothing to
+    /// hold back: the bot decides when it speaks, and by the time it has recognised silence, asked a
+    /// model and synthesised a greeting, the media path has been up for far longer than the pause
+    /// would have been. A pause here would only delay the point at which the bot starts listening.
+    ///
+    /// The call is marked answered because the adapter answers it in the act of attaching the bot —
+    /// making the bot the caller's far side *is* the answer, which is why there is no `Command::Answer`
+    /// beside this one.
+    fn start_voice(
+        &mut self,
+        node: NodeId,
+        instructions: String,
+        options: Vec<PortId>,
+        max_secs: u16,
+        out: &mut Vec<Command>,
+    ) {
+        let timeout_ms = u64::from(max_secs) * 1000;
+        out.push(Command::StartVoiceBot {
+            instructions,
+            options,
+            timeout_ms,
+        });
+        self.answered = true;
+        let timer = self.start_timer(timeout_ms, out);
+        self.phase = Phase::Voice(VoiceState {
+            node,
+            timer,
+            timeout_ms,
+        });
+    }
+
+    /// What the block a bot is serving wants of it, read off the flow as its report arrives rather
+    /// than remembered: the same reason the menu block is re-read, and it keeps the option list in one
+    /// place — the flow — instead of in a copy the bot could have been told about.
+    fn voice_kind(&self, node: &NodeId) -> Option<VoiceKind> {
+        match self.flow.node(node).map(|node| &node.block) {
+            Some(Block::VoiceBot(_)) => Some(VoiceKind::Conversation),
+            Some(Block::VoiceMenu(menu)) => Some(VoiceKind::Menu(
+                menu.options
+                    .iter()
+                    .map(|option| option.port.clone())
+                    .collect(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// What a bot reported, turned into the one port the flow allows for it.
+    ///
+    /// **This is the whole of what makes a spoken menu a menu.** `option` arrived over the bot's own
+    /// connection, so on a spoken menu it is whatever a language model made of what a stranger said
+    /// into a telephone. It is compared against the block's declared ports and nothing else: an option
+    /// that is not on that list — invented, misheard, or talked out of the model by a caller trying to
+    /// get somewhere they were not offered — takes `no_match`. There is no path by which a report can
+    /// name a port the flow does not draw, because the only ports considered are the ones it draws.
+    ///
+    /// The comparison ignores surrounding space and ASCII case, because a model asked for `sales` will
+    /// sometimes answer `Sales` or ` sales`, and treating that as a hallucination would make the
+    /// feature unusable while protecting nothing. Anything beyond that is a different word.
+    fn voice_event(
+        &mut self,
+        state: VoiceState,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        let Some(kind) = self.voice_kind(&state.node) else {
+            self.fail(
+                Some(state.node.clone()),
+                "the voice block disappeared".to_owned(),
+                now,
+                out,
+            );
+            return;
+        };
+        let (port, reason) = match event {
+            Event::VoiceChose { option } => match &kind {
+                VoiceKind::Menu(declared) => {
+                    let asked = option.trim();
+                    match declared
+                        .iter()
+                        .find(|port| port.as_str().eq_ignore_ascii_case(asked))
+                    {
+                        Some(port) => (
+                            port.as_str().to_owned(),
+                            format!("asked for {}", said(asked)),
+                        ),
+                        None => (
+                            port::NO_MATCH.to_owned(),
+                            format!(
+                                "the bot reported {}, which this menu does not offer",
+                                said(asked)
+                            ),
+                        ),
+                    }
+                }
+                // An open conversation has nothing to choose, so a report that names something is
+                // still the conversation ending. Noted rather than ignored: a bot reporting options to
+                // a block that declares none is a bot pointed at the wrong block.
+                VoiceKind::Conversation => {
+                    self.record(
+                        now,
+                        Some(&state.node),
+                        Step::Note {
+                            text: format!(
+                                "the bot reported {}, and this block declares no options",
+                                said(option.trim())
+                            ),
+                        },
+                    );
+                    (
+                        port::COMPLETED.to_owned(),
+                        "the conversation ended".to_owned(),
+                    )
+                }
+            },
+            Event::VoiceFinished => match &kind {
+                VoiceKind::Conversation => (
+                    port::COMPLETED.to_owned(),
+                    "the conversation ended".to_owned(),
+                ),
+                // The bot had its turn and named nothing, so the caller was not understood. The same
+                // port an unoffered option takes, for the same reason: this menu has no answer for it.
+                VoiceKind::Menu(_) => (
+                    port::NO_MATCH.to_owned(),
+                    "the bot finished without naming an option".to_owned(),
+                ),
+            },
+            Event::VoiceUnavailable { reason } => (port::UNAVAILABLE.to_owned(), reason),
+            Event::TimerFired { timer } if timer == state.timer => (
+                port::UNAVAILABLE.to_owned(),
+                format!(
+                    "the bot did not report within {} s",
+                    state.timeout_ms / 1000
+                ),
+            ),
+            // Keypresses reach the bot rather than the flow on a leg the bot has taken over, and
+            // nothing else that happens to the call is this block's business.
+            _ => {
+                self.phase = Phase::Voice(state);
+                return;
+            }
+        };
+        out.push(Command::StopVoiceBot);
+        out.push(Command::CancelTimer { timer: state.timer });
+        self.exit(&state.node, &port, reason, now, directory, out);
+    }
+
     // ── queues ──────────────────────────────────────────────────────────────────────────────────
 
     fn queue_event(
@@ -1970,6 +2219,15 @@ impl CallExecutor {
                 out.push(Command::LeaveQueue);
                 Outcome::CallerHungUp { node: Some(node) }
             }
+            // The bot's socket closes on its own when the call ends, but say so anyway: the bot is a
+            // separate process and a caller who hung up mid-sentence is worth its knowing at once
+            // rather than on a read that fails.
+            Phase::Voice(state) => {
+                out.push(Command::StopVoiceBot);
+                Outcome::CallerHungUp {
+                    node: Some(state.node),
+                }
+            }
             Phase::Finished => return,
         };
         self.finish(outcome, now);
@@ -2028,6 +2286,10 @@ impl CallExecutor {
             Phase::Queued { node, .. } => {
                 out.push(Command::LeaveQueue);
                 node
+            }
+            Phase::Voice(state) => {
+                out.push(Command::StopVoiceBot);
+                state.node
             }
             Phase::Finished => return,
         };
@@ -2096,6 +2358,7 @@ impl CallExecutor {
                 ..
             }) => Some(*timer),
             Phase::Transcribing { timer, .. } => Some(*timer),
+            Phase::Voice(state) => Some(state.timer),
             Phase::Announcement { .. }
             | Phase::Ringing(_)
             | Phase::Queued { .. }

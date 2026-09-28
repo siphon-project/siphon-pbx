@@ -7,7 +7,7 @@
 //! the caller through the media engine. The queue engine still needs a live adapter.
 
 use siphon_pbx_flow::executor::{Command, DivertTo, HangupCause, TimerId};
-use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, TrunkId};
+use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PortId, PromptId, TrunkId};
 use siphon_pbx_flow::model::{CallerId, DivertReason};
 
 /// What the adapter does for one command.
@@ -50,6 +50,18 @@ pub enum Action {
         target: DivertTo,
         timeout_ms: u64,
     },
+    /// Hand the caller's audio to the organisation's voice bot, and tell the bot what it is for.
+    ///
+    /// `options` travels twice, and that is the design rather than a duplication: the adapter passes it
+    /// to the bot so the bot knows what it may report, and the executor checks a report against the
+    /// block's own list before routing. One copy is advice to a stranger; the other is the rule.
+    StartVoiceBot {
+        instructions: String,
+        options: Vec<PortId>,
+        timeout_ms: u64,
+    },
+    /// Let go of the bot: the flow has left the block it was serving.
+    StopVoiceBot,
     /// End the call: hang up if it was answered, else reject with this final response.
     End {
         unanswered_code: u16,
@@ -169,6 +181,16 @@ pub fn translate(command: &Command) -> Action {
         Command::StartTranscription { .. } => Action::Unsupported {
             reason: NO_TRANSCRIPTION,
         },
+        Command::StartVoiceBot {
+            instructions,
+            options,
+            timeout_ms,
+        } => Action::StartVoiceBot {
+            instructions: instructions.clone(),
+            options: options.clone(),
+            timeout_ms: *timeout_ms,
+        },
+        Command::StopVoiceBot => Action::StopVoiceBot,
         Command::DialOut {
             trunks,
             number,

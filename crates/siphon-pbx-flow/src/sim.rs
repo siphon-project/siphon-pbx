@@ -115,6 +115,11 @@ pub struct Scenario {
     /// never picks up, the way an extension not in `phones` cannot be reached.
     #[serde(default)]
     pub outside: Option<OutsideAnswer>,
+    /// What the voice bot does when a voice block hands it the caller. Nothing said means no bot
+    /// answers at all, the way an extension not in `phones` cannot be reached — which is the shape of
+    /// an organisation with no endpoint configured, so it is the right default.
+    #[serde(default)]
+    pub bot: Option<BotAnswer>,
     #[serde(default = "default_max_call_ms")]
     pub max_call_ms: u64,
 }
@@ -205,6 +210,10 @@ enum Pending {
         generation: u64,
         event: Event,
     },
+    BotReported {
+        generation: u64,
+        event: Event,
+    },
     Timer(TimerId),
     RecordingFinished {
         generation: u64,
@@ -278,6 +287,28 @@ pub enum OutsideAnswer {
     NoRoute,
 }
 
+/// What the voice bot does with a call a voice block hands it.
+///
+/// `Reports` deliberately takes any string rather than a port: what a bot sends back is a word off a
+/// network connection, so a scenario has to be able to say "it answered `finance`, which this menu does
+/// not offer" and "it answered `SALES`" as easily as it says the happy path. Refusing anything but a
+/// declared port here would make the one behaviour worth testing untestable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "does", rename_all = "snake_case")]
+pub enum BotAnswer {
+    /// Reports this option after this long.
+    Reports { after_ms: u64, option: String },
+    /// Talks to the caller and finishes without naming an option.
+    Finishes { after_ms: u64 },
+    /// Cannot serve the call: no endpoint, the socket would not open, or it reported a failure.
+    Unavailable {
+        #[serde(default)]
+        reason: String,
+    },
+    /// Takes the call and never reports, so the block's own deadline decides.
+    Silent,
+}
+
 struct World<'scenario> {
     scenario: &'scenario Scenario,
     pending: BTreeMap<(Timestamp, u64), Pending>,
@@ -286,6 +317,7 @@ struct World<'scenario> {
     ring: u64,
     dial_out: u64,
     divert: u64,
+    bot: u64,
     offer: u64,
     recording: u64,
     recording_started: Option<Timestamp>,
@@ -413,6 +445,62 @@ impl<'scenario> World<'scenario> {
                         Pending::DivertSettled { generation, event },
                     );
                 }
+                Command::StartVoiceBot { timeout_ms, .. } => {
+                    self.bot += 1;
+                    let generation = self.bot;
+                    // Nothing said about a bot is an organisation with no endpoint: the block takes
+                    // its unavailable port at once rather than waiting out its whole deadline, which
+                    // is what the live adapter does when there is nowhere to send the audio.
+                    let (after_ms, event) = match &self.scenario.bot {
+                        None => (
+                            0,
+                            Event::VoiceUnavailable {
+                                reason: "no voice bot is configured for this organisation"
+                                    .to_owned(),
+                            },
+                        ),
+                        Some(BotAnswer::Unavailable { reason }) => (
+                            0,
+                            Event::VoiceUnavailable {
+                                reason: if reason.is_empty() {
+                                    "the voice bot could not be reached".to_owned()
+                                } else {
+                                    reason.clone()
+                                },
+                            },
+                        ),
+                        // A report later than the block's deadline never lands: the executor's own
+                        // timer has already taken the unavailable port, and its CancelTimer bumped
+                        // nothing here, so the generation check is what drops it.
+                        Some(BotAnswer::Reports { after_ms, option })
+                            if *after_ms <= *timeout_ms =>
+                        {
+                            (
+                                *after_ms,
+                                Event::VoiceChose {
+                                    option: option.clone(),
+                                },
+                            )
+                        }
+                        Some(BotAnswer::Finishes { after_ms }) if *after_ms <= *timeout_ms => {
+                            (*after_ms, Event::VoiceFinished)
+                        }
+                        // Silent, or a report that would land past the deadline: let the block's own
+                        // timer decide, exactly as a ring that nobody answers does.
+                        Some(
+                            BotAnswer::Silent
+                            | BotAnswer::Reports { .. }
+                            | BotAnswer::Finishes { .. },
+                        ) => continue,
+                    };
+                    self.schedule(
+                        offset(now, after_ms)?,
+                        Pending::BotReported { generation, event },
+                    );
+                }
+                // The bot is told to stop; nothing in the simulated world waits on it, and a report
+                // already scheduled is dropped by the generation bump.
+                Command::StopVoiceBot => self.bot += 1,
                 Command::Record { max_secs, .. } => {
                     self.recording += 1;
                     let generation = self.recording;
@@ -656,6 +744,9 @@ impl<'scenario> World<'scenario> {
                     Pending::DivertSettled { generation, event } => {
                         (generation == self.divert).then_some(Delivery::Call(event))
                     }
+                    Pending::BotReported { generation, event } => {
+                        (generation == self.bot).then_some(Delivery::Call(event))
+                    }
                     Pending::Timer(timer) => (!self.cancelled_timers.contains(&timer))
                         .then_some(Delivery::Call(Event::TimerFired { timer })),
                     Pending::TranscriptionSettled { event } => Some(Delivery::Call(event)),
@@ -791,6 +882,10 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.number_plan()
     }
 
+    fn voice_bot_configured(&self) -> bool {
+        self.inner.voice_bot_configured()
+    }
+
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
         match self.queue_logins {
             Some(logins) => logins
@@ -820,6 +915,7 @@ pub fn simulate(
         ring: 0,
         dial_out: 0,
         divert: 0,
+        bot: 0,
         offer: 0,
         recording: 0,
         recording_started: None,
