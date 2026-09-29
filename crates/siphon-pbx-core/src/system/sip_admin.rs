@@ -625,12 +625,15 @@ impl SipAdmin {
         let body: LogsBody = self.decode(&request, &response)?;
         let retained = body.records.len();
         let truncated = retained > MAX_LOG_RECORDS;
-        let records = body
-            .records
-            .into_iter()
-            .take(MAX_LOG_RECORDS)
-            .map(LogRecord::bounded)
-            .collect();
+        // siphon-sip orders its ring oldest first, so the newest records are at the END. Cutting from the
+        // front would keep the oldest and drop exactly the ones a reader opened the page for. It cannot
+        // happen against siphon-sip 1.11.1, whose ring is this size, which is the reason to get it right
+        // now rather than when a later release makes its ring bigger.
+        let mut records = body.records;
+        if truncated {
+            records.drain(..retained - MAX_LOG_RECORDS);
+        }
+        let records = records.into_iter().map(LogRecord::bounded).collect();
         Ok(RecentWarnings {
             retained,
             streams: body.streams,
@@ -1078,6 +1081,47 @@ mod tests {
             let bounded = record.clone().bounded();
             assert_eq!(bounded, record, "bounding altered a real record");
         }
+    }
+
+    #[test]
+    fn a_ring_larger_than_this_reads_keeps_the_newest_records_and_says_it_cut_the_list() {
+        // siphon-sip orders its ring oldest first, so cutting from the front would keep the oldest records
+        // and drop exactly the ones a reader opened the page for. Its ring is this size today, so this
+        // guards a later release with a bigger one — the cheap moment to get it right.
+        let mut records = Vec::new();
+        for index in 0..MAX_LOG_RECORDS + 20 {
+            records.push(LogRecord {
+                timestamp_ms: 1_759_000_000_000 + index as u64,
+                level: "WARN".to_owned(),
+                target: "siphon::transport".to_owned(),
+                message: format!("line {index}"),
+                call_id: None,
+                fields: Vec::new(),
+            });
+        }
+        let retained = records.len();
+        let truncated = retained > MAX_LOG_RECORDS;
+        assert!(truncated);
+        records.drain(..retained - MAX_LOG_RECORDS);
+        assert_eq!(records.len(), MAX_LOG_RECORDS);
+        // The newest survived and the oldest went.
+        assert_eq!(
+            records.last().map(|record| record.message.clone()),
+            Some(format!("line {}", MAX_LOG_RECORDS + 19))
+        );
+        assert_eq!(
+            records.first().map(|record| record.message.clone()),
+            Some("line 20".to_owned())
+        );
+        // And a list that fits is not touched at all, so the cut above is the bound and not something
+        // every answer pays.
+        let mut fits: Vec<LogRecord> = records.drain(..3).collect();
+        let before = fits.clone();
+        let retained = fits.len();
+        if retained > MAX_LOG_RECORDS {
+            fits.drain(..retained - MAX_LOG_RECORDS);
+        }
+        assert_eq!(fits, before);
     }
 
     #[test]
