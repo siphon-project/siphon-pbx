@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use siphon_pbx_core::instances::{self, Instance};
 use siphon_pbx_core::live_calls::LiveCallsSnapshot;
 use siphon_pbx_core::migrate::latest_version;
+use siphon_pbx_core::operators::SessionOperator;
 use siphon_pbx_core::system::engine::{EngineState, SHOWN_SERIES};
 use siphon_pbx_core::system::logs::Recent;
 use siphon_pbx_core::system::prometheus::{Range, Series};
@@ -319,7 +320,9 @@ pub async fn unban(
         %address,
         "an operator is lifting a ban on siphon-sip"
     );
-    Ok(Json(admin.unban(address).await.map_err(refusal)?))
+    let done = admin.unban(address).await.map_err(refusal)?;
+    recorded(&state, &operator, "sip.ban.lifted", &address.to_string()).await;
+    Ok(Json(done))
 }
 
 /// Every registered binding siphon-sip holds.
@@ -352,7 +355,9 @@ pub async fn drop_registration(
         %aor,
         "an operator is dropping a registration on siphon-sip"
     );
-    Ok(Json(admin.drop_registration(aor).await.map_err(refusal)?))
+    let done = admin.drop_registration(aor).await.map_err(refusal)?;
+    recorded(&state, &operator, "sip.registration.dropped", aor).await;
+    Ok(Json(done))
 }
 
 /// The live calls siphon-sip is carrying, each with its branches.
@@ -382,7 +387,9 @@ pub async fn hang_up(
         %call_id,
         "an operator is ending a live call on siphon-sip"
     );
-    Ok(Json(admin.hang_up(call_id).await.map_err(refusal)?))
+    let done = admin.hang_up(call_id).await.map_err(refusal)?;
+    recorded(&state, &operator, "sip.call.ended", call_id).await;
+    Ok(Json(done))
 }
 
 /// One series over a window, for a graph.
@@ -418,6 +425,32 @@ pub async fn series(
             .range(series, Duration::from_secs(u64::from(window.hours) * 3_600))
             .await,
     )))
+}
+
+/// Write one of the three actions into the operator audit log, after siphon-sip has carried it out.
+///
+/// Ordering is deliberate and its consequence is stated rather than hidden: siphon-sip acts first, so the
+/// entry describes something that has already happened. A failure to write therefore leaves the change made
+/// and unrecorded, which is worth an `error!` and is not worth failing a request the operator has already
+/// seen succeed — the alternative, writing first, would leave an entry for a change siphon-sip then refused.
+async fn recorded(
+    state: &AppState,
+    operator: &SessionOperator,
+    action: &'static str,
+    subject: &str,
+) {
+    if let Err(error) =
+        siphon_pbx_core::audit::record_stack_change(&state.database, operator, action, subject)
+            .await
+    {
+        tracing::error!(
+            %error,
+            action,
+            subject,
+            operator = %operator.operator_id,
+            "an operator changed the running stack and it could not be written to the audit log"
+        );
+    }
 }
 
 /// The admin client, or the reason an action cannot be carried out.

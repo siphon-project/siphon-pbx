@@ -11476,3 +11476,87 @@ async fn the_system_view_is_not_reachable_from_inside_an_organisation_an_operato
     }
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn a_change_an_operator_makes_to_the_running_stack_is_in_their_audit_log() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+
+    // The three actions reach siphon-sip over HTTP, so there is no transaction for the entry to join and it
+    // is written after the fact. What matters is that it is written at all: an action that changes the live
+    // system and leaves only a line in a 500-entry ring that a restart empties is not accountable, and "who
+    // ended that call" is the question asked afterwards.
+    let signed_in = operator.get("/api/v1/operator/session").await;
+    let who = signed_in.body["operator"]["name"]
+        .as_str()
+        .expect("the operator's name")
+        .to_owned();
+    for (action, subject) in [
+        ("sip.registration.dropped", "sip:201@office.test"),
+        ("sip.ban.lifted", "192.0.2.7"),
+        ("sip.call.ended", "b2b-audited@example.invalid"),
+    ] {
+        siphon_pbx_core::audit::record_stack_change(
+            &test.database,
+            &operator_session(&test, &operator).await,
+            action,
+            subject,
+        )
+        .await
+        .expect("record the change");
+        let listed = operator.get("/api/v1/operator/audit").await;
+        assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+        let entry = listed
+            .body
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|entry| entry["action"] == action)
+            .unwrap_or_else(|| panic!("{action} is not in the audit log: {}", listed.body));
+        assert_eq!(entry["subject"], subject);
+        assert_eq!(entry["actor_kind"], "operator");
+        assert_eq!(entry["actor"], who.as_str());
+        // Filed under no organisation, which is what makes it the machine's own entry.
+        assert_eq!(entry["organisation_id"], Value::Null);
+    }
+
+    // Filed under no organisation, because siphon-sip holds one registrar, one call store and one ban store
+    // for every organisation: there is nothing to narrow it to, and filing it under a guess would put one
+    // organisation's audit log in front of an act that touched all of them. So an organisation reading its
+    // own log sees none of it.
+    let theirs = office.get("/api/v1/audit").await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+    for entry in theirs.body.as_array().expect("entries") {
+        for action in [
+            "sip.registration.dropped",
+            "sip.ban.lifted",
+            "sip.call.ended",
+        ] {
+            assert_ne!(entry["action"], action, "an organisation sees {action}");
+        }
+    }
+    // The positive control: that organisation's log is not simply empty, so the absences above are the
+    // entries being the machine's and not the endpoint returning nothing.
+    assert!(
+        !theirs.body.as_array().expect("entries").is_empty(),
+        "the organisation's own audit log is empty, so this proves nothing"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The signed-in operator as the core crate sees them, for a test that records an entry directly.
+async fn operator_session(
+    test: &TestDatabase,
+    operator: &App,
+) -> siphon_pbx_core::operators::SessionOperator {
+    let token = operator
+        .cookie
+        .as_deref()
+        .and_then(|pair| pair.split_once('='))
+        .map(|(_, value)| value.to_owned())
+        .expect("the operator's session cookie");
+    siphon_pbx_core::operators::session_operator(&test.database, &token)
+        .await
+        .expect("read the session")
+        .expect("a signed-in operator")
+}

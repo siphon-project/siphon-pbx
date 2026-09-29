@@ -154,6 +154,35 @@ pub(crate) async fn record(
     Ok(())
 }
 
+/// Record a change an operator made to the running stack rather than to an organisation's configuration.
+///
+/// `tenant` is `None`, which is what makes it the machine's own entry: dropping a registration, lifting a
+/// blocked source or ending a live call reaches siphon-sip, which holds one registrar, one call store and
+/// one ban store for every organisation. There is no organisation to file it under, and filing it under a
+/// guess would put one organisation's audit log in front of an act that touched all of them.
+///
+/// It is a separate entry point because the recorder above is crate-private on purpose: an entry belongs in
+/// the transaction that makes the change, and these changes are made by another process over HTTP, so there
+/// is no transaction to join. The consequence is stated rather than hidden — siphon-sip has already acted
+/// by the time this is written, so a failure to write leaves the change made and unrecorded, which is why
+/// the caller logs it loudly rather than failing the request the operator already saw succeed.
+pub async fn record_stack_change(
+    database: &Database,
+    operator: &SessionOperator,
+    action: &str,
+    subject: &str,
+) -> Result<()> {
+    let connection = database.get().await?;
+    record(
+        &*connection,
+        None,
+        Actor::Operator(operator),
+        action,
+        subject,
+    )
+    .await
+}
+
 /// The changes a scope may see, newest first; with `before`, only those written before that entry.
 pub async fn list(
     database: &Database,

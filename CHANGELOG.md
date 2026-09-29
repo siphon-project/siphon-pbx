@@ -124,7 +124,11 @@ All notable changes to siphon-pbx are documented here. The format follows
 
   **Three actions, and only three:** drop a registration, lift a blocked source, end a live call. siphon-sip's
   admin API also drains the node, reloads its script and marks a carrier up or down; none of those is
-  reachable from the console, and a test walks the client's whole route list to keep it that way.
+  reachable from the console, and a test walks the client's whole route list to keep it that way. **Each of
+  the three is written into the operator audit log** under the operator's own name, filed against no
+  organisation: siphon-sip holds one registrar, one call store and one ban store for every organisation, so
+  there is nothing to narrow it to and filing it under a guess would put one organisation's log in front of
+  an act that touched all of them.
 
   **Rates come from the Prometheus the stack already scrapes**, because every number the three components
   expose is a gauge or a counter and a counter is not a rate. The graphs ask for one of six named series, and
