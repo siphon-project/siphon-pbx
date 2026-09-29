@@ -119,7 +119,10 @@
 #     through the API                   no restart of siphon-sip, one binding and not two, and a digest a
 #                                      fake registrar verifies against the password only the database
 #                                      held. Deleted, the binding is cleared with Expires: 0. And the
-#                                      route it is all served over is refused without siphon-sip's token
+#                                      route it is all served over is refused without siphon-sip's token.
+#                                      Saving it also pushes: siphon-sip logs a refresh of both sources,
+#                                      which its own poll never writes, so the binding exists seconds
+#                                      after the save rather than up to a minute later
 #   a greeting and then a bot        one 200 — the announcement's — and the bot is then given that
 #                                      answered leg rather than answering again, with the caller's audio
 #                                      crossing both ways on it. Refused outright before siphon-rtp
@@ -2596,12 +2599,19 @@ jq -e '(.legs | length) == 2
 jq -e '.legs | map(select(.extension_number == "203"))[0] | .outcome == "cancelled"' <<<"$record" >/dev/null ||
   fail "the phone stopped because another was bridged is not recorded as cancelled: $(jq -c .legs <<<"$record")"
 
-step "a trunk that registers, created through the API: it registers with no restart and no re-render, and stops when it is deleted"
+step "a trunk that registers, created through the API: it registers at once, with no restart and no re-render, and stops when it is deleted"
 cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
 # The whole claim of this step is "no restart", so what siphon-sip was doing before the trunk existed is
 # recorded first: the same process has to still be running at the end for any of this to mean anything.
 sip_before="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")"
 registrations="$(logged siphon-sip "registered successfully")"
+# siphon-sip logs these two only when something calls its refresh endpoints. Its own poll reconciles
+# without writing either, so they are what says the change was pushed rather than found — a causal
+# assertion, where "it happened quickly" would only ever be a likely one: a poll's phase is arbitrary, so
+# even a long interval can happen to fire a second after a trunk is saved.
+asked_registrants="$(logged siphon-sip "admin: registrant source refreshed")"
+asked_gateways="$(logged siphon-sip "admin: gateway source refreshed")"
+saved_at="$(date +%s)"
 registrar_password="a shared secret only the database holds"
 registrar_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$python_image" \
@@ -2641,6 +2651,35 @@ registering_trunk="$(api_call POST /trunks "$(jq -cn \
 }')" | jq -r .id)"
 [ -n "$registering_trunk" ] && [ "$registering_trunk" != null ] ||
   fail "the registering trunk was not created"
+
+# Saving the trunk asked siphon-sip to re-read both answers, and it did. Both, because one trunk write
+# changes both: the trunks to register to and the carriers a call goes out through.
+wait_for_logged siphon-sip "admin: registrant source refreshed" $((asked_registrants + 1))
+wait_for_logged siphon-sip "admin: gateway source refreshed" $((asked_gateways + 1))
+# The token really was accepted. siphon-sip answers 401 and scores the source toward a ban when it is
+# not, and siphon-pbx then latches and stops asking, so this says the admin credential travelled the
+# whole way rather than that the request was merely attempted.
+[ "$(logged siphon-pbx "refused siphon-pbx's admin token")" -eq 0 ] ||
+  fail "siphon-sip refused siphon-pbx's admin token, so nothing is being refreshed"
+
+# And the benefit, which is what an administrator notices: the binding exists long before the poll would
+# have come round. The interval is a minute, so a handful of seconds cannot be a poll doing the work in
+# any run — and if the push ever stops working this is still held by the two log assertions above rather
+# than by this clock.
+registered_within=""
+for _ in $(seq 20); do
+  if [ "$(said "$registrar_container" "accepted aor=")" -ge 1 ]; then
+    registered_within=$(($(date +%s) - saved_at))
+    break
+  fi
+  sleep 1
+done
+[ -n "$registered_within" ] || {
+  docker logs "$registrar_container" 2>&1 | tail -n 30 >&2
+  compose logs --no-color siphon-sip | tail -n 30 >&2
+  fail "the trunk did not register within 20s, so saving it is not applying it"
+}
+printf '   (registered %ss after the trunk was saved; the poll interval is 60s)\n' "$registered_within"
 
 # The registrar granted a binding, which took a correct digest over a password it was told separately.
 accepted=0

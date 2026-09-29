@@ -142,6 +142,10 @@ pub struct AppState {
     /// System view reads siphon-sip's registrations, live calls, bans and recent warnings. `None` means
     /// the System view says siphon-sip is not configured for it rather than that siphon-sip is down.
     pub sip_admin: Option<Arc<siphon_pbx_core::system::sip_admin::SipAdmin>>,
+    /// Raised whenever a trunk changes, so siphon-sip re-reads what siphon-pbx serves it now instead of
+    /// on its next poll. Always present: raising a nudge with nothing listening is what a deployment
+    /// without the admin API does, and it costs an atomic increment.
+    pub provisioning_refresh: Arc<siphon_pbx_core::system::refresh::ProvisioningRefresh>,
     /// siphon-rtp's metrics listener, which is the whole of the media engine's HTTP surface.
     pub media_engine: Option<Arc<siphon_pbx_core::system::engine::Engine>>,
     /// The stack's Prometheus, which is where every rate in the System view comes from: the three

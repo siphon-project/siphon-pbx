@@ -2,7 +2,10 @@
 //! never goes out in one, and no answer here may be cached.
 //!
 //! Creating, changing and deleting one all ask for the trunk hosts to be resolved again
-//! ([`siphon_pbx_core::trunk_hosts`]). A trunk whose host is a DNS name is recognised as a configured
+//! ([`siphon_pbx_core::trunk_hosts`]), and asks siphon-sip to re-read the trunks and carriers siphon-pbx
+//! serves it ([`siphon_pbx_core::system::refresh`]), so a saved trunk is live at once rather than on the
+//! next poll. Neither can fail the write.
+//! A trunk whose host is a DNS name is recognised as a configured
 //! peer only once that name's addresses are known, and editing the trunk is the first thing an operator
 //! reaches for, so making them wait out the interval is the one delay they would notice. It is a nudge,
 //! not a lookup: nothing resolves in a request's path either.
@@ -74,6 +77,9 @@ pub async fn create(
     )
     .await?;
     state.trunk_hosts.resolve_soon();
+    // And siphon-sip re-reads the trunks and carriers siphon-pbx serves it, rather than waiting out its
+    // poll. A nudge, so this cannot block the save or fail it: see `system::refresh`.
+    state.provisioning_refresh.refresh_soon();
     Ok((StatusCode::CREATED, no_store(), Json(created)))
 }
 
@@ -103,6 +109,9 @@ pub async fn update(
     )
     .await?;
     state.trunk_hosts.resolve_soon();
+    // And siphon-sip re-reads the trunks and carriers siphon-pbx serves it, rather than waiting out its
+    // poll. A nudge, so this cannot block the save or fail it: see `system::refresh`.
+    state.provisioning_refresh.refresh_soon();
     Ok((no_store(), Json(updated)))
 }
 
@@ -120,5 +129,8 @@ pub async fn delete(
     )
     .await?;
     state.trunk_hosts.resolve_soon();
+    // And siphon-sip re-reads the trunks and carriers siphon-pbx serves it, rather than waiting out its
+    // poll. A nudge, so this cannot block the save or fail it: see `system::refresh`.
+    state.provisioning_refresh.refresh_soon();
     Ok((StatusCode::NO_CONTENT, no_store()))
 }

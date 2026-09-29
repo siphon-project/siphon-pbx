@@ -332,9 +332,15 @@ fn advertised_address_fault(value: &str) -> Option<&'static str> {
 const PRODUCT: &str = "SIPhon PBX";
 
 /// How often siphon-sip re-reads what siphon-pbx provisions it with: the carriers a call may go out
-/// through, and the trunks it registers to. Short, because a trunk added in the UI should work within
-/// a poll, and the answer is a handful of rows from the same host over loopback.
-const PROVISIONING_REFRESH_SECS: u64 = 15;
+/// through, and the trunks it registers to.
+///
+/// **A backstop, not the mechanism.** siphon-pbx asks siphon-sip to re-read both the moment a trunk
+/// changes (`system::refresh`), so what this interval bounds is a refresh that did not arrive: the admin
+/// API unconfigured, a token siphon-sip refused, or siphon-sip restarting in the second somebody pressed
+/// save. It was 15 seconds while the poll *was* the mechanism and an administrator waited it out. A
+/// minute is long enough to stop asking for an answer nothing has changed, and short enough that a
+/// deployment whose refresh is broken still applies a trunk change while its administrator is watching.
+const PROVISIONING_REFRESH_SECS: u64 = 60;
 /// How long siphon-sip waits for either answer.
 const PROVISIONING_TIMEOUT_MS: u64 = 2_000;
 
@@ -1920,7 +1926,8 @@ mod tests {
             "http://127.0.0.1:8080/internal/registrants"
         );
         assert_eq!(text(&source["auth_header"]), "Bearer test-token");
-        assert_eq!(source["refresh_secs"].as_u64(), Some(15));
+        // A backstop rather than the mechanism: siphon-pbx asks for a re-read on every trunk write.
+        assert_eq!(source["refresh_secs"].as_u64(), Some(60));
         assert_eq!(source["timeout_ms"].as_u64(), Some(2_000));
     }
 
@@ -2068,12 +2075,17 @@ mod tests {
             "http://127.0.0.1:8080/internal/gateways"
         );
         assert_eq!(text(&gateway["http"]["auth_header"]), "Bearer test-token");
-        // Short enough that a trunk added in the UI works without anyone restarting anything.
+        // What makes a trunk added in the UI work promptly is no longer this interval: siphon-pbx asks
+        // siphon-sip to re-read both sources on every trunk write (`system::refresh`), and this is the
+        // backstop for a refresh that did not arrive. So the assertion is that the backstop is still a
+        // backstop — a trunk change lands inside a few minutes even with the refresh broken — rather
+        // than that it is quick, which is now somebody else's job.
         assert!(
             gateway["http"]["refresh_secs"]
                 .as_u64()
-                .is_some_and(|seconds| seconds <= 30),
-            "the carriers are re-read often enough to matter"
+                .is_some_and(|seconds| (15..=300).contains(&seconds)),
+            "the carriers are re-read on a sane backstop: {:?}",
+            gateway["http"]["refresh_secs"]
         );
     }
 

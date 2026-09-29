@@ -21,4 +21,5 @@
 pub mod engine;
 pub mod logs;
 pub mod prometheus;
+pub mod refresh;
 pub mod sip_admin;

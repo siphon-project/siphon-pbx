@@ -87,6 +87,19 @@ pub enum SipAdminError {
     /// Nothing answered, the connection failed, or the answer was over the ceiling.
     #[error("siphon-sip's admin API could not be reached: {0}")]
     Unreachable(#[from] HttpError),
+    /// siphon-sip has no source to re-read, so there was nothing to refresh. Not a failure of the
+    /// refresh: it means this siphon-sip is statically configured, which for a stack siphon-pbx renders
+    /// is a disagreement about the configuration rather than a fault on the wire.
+    #[error(
+        "siphon-sip reads its {what} from its own configuration file, not from siphon-pbx, so there is nothing to refresh: {detail}"
+    )]
+    NothingToRefresh { what: &'static str, detail: String },
+    /// siphon-sip could not read what siphon-pbx serves it. Its live set is unchanged, so the estate is
+    /// intact and the next poll will try again.
+    #[error(
+        "siphon-sip could not read the {what} siphon-pbx serves it, and kept what it already had: {detail}"
+    )]
+    SourceUnreadable { what: &'static str, detail: String },
     /// siphon-sip refused the token. Latched: see the module documentation.
     #[error(
         "siphon-sip refused siphon-pbx's admin token, so nothing can be read from siphon-sip. The two are configured with different tokens: siphon-pbx presents the one in its admin token file, and siphon-sip reads the one init-telephony rendered into its configuration. siphon-pbx has stopped presenting it, because siphon-sip scores every refusal toward an auto-ban of this address"
@@ -146,11 +159,16 @@ pub enum AdminRoute {
     Calls,
     /// Tear one live call down.
     HangUpCall,
+    /// Re-read the registrant source siphon-pbx serves and reconcile now, instead of waiting out
+    /// `refresh_secs`.
+    RefreshRegistrants,
+    /// The same for the gateway source. One trunk write changes both answers, so both are refreshed.
+    RefreshGateways,
 }
 
 impl AdminRoute {
     /// Every route, which is what a test walks to check nothing drain-shaped is among them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Health,
         Self::Ready,
         Self::MetricsJson,
@@ -161,6 +179,8 @@ impl AdminRoute {
         Self::Unban,
         Self::Calls,
         Self::HangUpCall,
+        Self::RefreshRegistrants,
+        Self::RefreshGateways,
     ];
 
     /// The HTTP method, as siphon-sip's router registers it. Anything else on the same path is a 405.
@@ -174,7 +194,7 @@ impl AdminRoute {
             | Self::Bans
             | Self::Calls => "GET",
             Self::DropRegistration | Self::Unban => "DELETE",
-            Self::HangUpCall => "POST",
+            Self::HangUpCall | Self::RefreshRegistrants | Self::RefreshGateways => "POST",
         }
     }
 
@@ -192,6 +212,8 @@ impl AdminRoute {
             Self::Unban => "/admin/bans/{ip}",
             Self::Calls => "/admin/calls",
             Self::HangUpCall => "/admin/calls/{call_id}/hangup",
+            Self::RefreshRegistrants => "/admin/registrants/refresh",
+            Self::RefreshGateways => "/admin/gateways/refresh",
         }
     }
 
@@ -199,7 +221,11 @@ impl AdminRoute {
     /// System view offers, and nothing else in [`AdminRoute::ALL`] may be one.
     pub const fn changes_something(self) -> bool {
         match self {
-            Self::DropRegistration | Self::Unban | Self::HangUpCall => true,
+            Self::DropRegistration
+            | Self::Unban
+            | Self::HangUpCall
+            | Self::RefreshRegistrants
+            | Self::RefreshGateways => true,
             Self::Health
             | Self::Ready
             | Self::MetricsJson
@@ -226,6 +252,8 @@ enum AdminRequest {
     Calls,
     /// The SIP Call-ID, not siphon-sip's internal call id: that is what the route matches on.
     HangUpCall(String),
+    RefreshRegistrants,
+    RefreshGateways,
 }
 
 impl AdminRequest {
@@ -241,6 +269,8 @@ impl AdminRequest {
             Self::Unban(_) => AdminRoute::Unban,
             Self::Calls => AdminRoute::Calls,
             Self::HangUpCall(_) => AdminRoute::HangUpCall,
+            Self::RefreshRegistrants => AdminRoute::RefreshRegistrants,
+            Self::RefreshGateways => AdminRoute::RefreshGateways,
         }
     }
 
@@ -267,6 +297,9 @@ impl AdminRequest {
             Self::HangUpCall(call_id) => {
                 format!("/admin/calls/{}/hangup", path_segment(call_id))
             }
+            // No parameter, so nothing to encode.
+            Self::RefreshRegistrants => "/admin/registrants/refresh".to_owned(),
+            Self::RefreshGateways => "/admin/gateways/refresh".to_owned(),
         }
     }
 }
@@ -500,6 +533,23 @@ pub enum Done {
     CallEnded { call_id: String },
 }
 
+/// What one reconcile pass did, as siphon-sip reports it.
+///
+/// Worth carrying rather than discarding: `rejected` is how a trunk siphon-sip would not take shows up,
+/// and it is the only place that is visible. A row whose address of record a static entry already holds
+/// is counted there, which is the failure this whole provisioning path is arranged to avoid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct RefreshReport {
+    #[serde(default)]
+    pub added: usize,
+    #[serde(default)]
+    pub updated: usize,
+    #[serde(default)]
+    pub removed: usize,
+    #[serde(default)]
+    pub rejected: usize,
+}
+
 /// A client for one siphon-sip's admin API.
 #[derive(Debug, Clone)]
 pub struct SipAdmin {
@@ -601,6 +651,56 @@ impl SipAdmin {
         Ok(Done::CallEnded {
             call_id: call_id.to_owned(),
         })
+    }
+
+    /// Make siphon-sip re-read the trunks siphon-pbx serves it and reconcile now.
+    ///
+    /// What turns the poll interval into a backstop: a trunk saved in the UI is live in about the time
+    /// the request takes, instead of landing up to `refresh_secs` later.
+    ///
+    /// **Asking for this cannot introduce anything siphon-pbx did not author.** It makes siphon-sip
+    /// re-read siphon-pbx's own answer, so the worst it can do is converge sooner on the state
+    /// siphon-pbx already wanted. That is what separates it from the admin routes this client
+    /// deliberately cannot reach, which change siphon-sip behind the configuration siphon-pbx renders.
+    pub async fn refresh_registrants(&self) -> Result<RefreshReport, SipAdminError> {
+        self.refresh(AdminRequest::RefreshRegistrants, "registrant source")
+            .await
+    }
+
+    /// The same for the carriers a call goes out through. One trunk write changes both answers, so a
+    /// refresh of one without the other would leave egress on the slow path.
+    pub async fn refresh_gateways(&self) -> Result<RefreshReport, SipAdminError> {
+        self.refresh(AdminRequest::RefreshGateways, "carriers")
+            .await
+    }
+
+    /// One provisioning refresh, reading the two answers that are not simply success or failure.
+    async fn refresh(
+        &self,
+        request: AdminRequest,
+        what: &'static str,
+    ) -> Result<RefreshReport, SipAdminError> {
+        let response = self.send(request.clone()).await?;
+        match response.status {
+            200 => self.decode(&request, &response),
+            // Upstream answers 501 when the node reads that source from its own file. Said as itself,
+            // because "not implemented" would read as a siphon-sip too old to have the endpoint.
+            501 => Err(SipAdminError::NothingToRefresh {
+                what,
+                detail: message_in(&response.body).unwrap_or_else(|| {
+                    "siphon-pbx renders backend: http for it, so this disagreement is between the                      rendered file and the running process"
+                        .to_owned()
+                }),
+            }),
+            // 502 is siphon-sip failing to read siphon-pbx, with its live set left alone. The estate is
+            // intact, so this is a warning and the poll is the retry.
+            502 => Err(SipAdminError::SourceUnreadable {
+                what,
+                detail: message_in(&response.body)
+                    .unwrap_or_else(|| "siphon-sip gave no reason".to_owned()),
+            }),
+            _ => Err(self.refusal(&request, &response)),
+        }
     }
 
     /// siphon-sip's retained warnings, bounded by this client rather than by what siphon-sip sends.
@@ -771,6 +871,174 @@ mod tests {
     /// then fails `all_holds_every_route` until it is in [`AdminRoute::ALL`] as well, and it is only then
     /// that `nothing_this_client_can_ask_for_reaches_drain` sees it. That chain is what keeps `ALL` the
     /// whole surface rather than a hand-written list that drifted away from the enum.
+    /// A stand-in for siphon-sip's admin API on a real socket, answering `answers` in order.
+    ///
+    /// A real listener rather than a mock, because what is under test is the request that leaves: the
+    /// method, the path and the bearer header are the three things a wrong guess about siphon-sip's
+    /// router would get wrong, and a mock of this client would assert them against itself. Each
+    /// `https::send` opens its own connection, so one accept is one request.
+    fn serving(answers: Vec<(u16, &'static str)>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let base_url = format!("http://{}", listener.local_addr().expect("its address"));
+        let heads: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let recorded = Arc::clone(&heads);
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for (status, body) in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                // The head is all that is asserted on, and a refresh sends no body.
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                recorded
+                    .lock()
+                    .expect("the recorded heads")
+                    .push(String::from_utf8_lossy(&head).into_owned());
+                let reason = if status == 200 { "OK" } else { "Refused" };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.flush();
+            }
+        });
+        (base_url, heads)
+    }
+
+    const A_PASS: &str = r#"{"refreshed":true,"added":1,"updated":2,"removed":3,"rejected":4}"#;
+
+    #[tokio::test]
+    async fn a_refresh_asks_for_the_route_and_method_siphon_sip_registered_with_the_token() {
+        let (base_url, heads) = serving(vec![(200, A_PASS), (200, A_PASS)]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+
+        let report = admin.refresh_registrants().await.expect("the pass");
+        // The counts are carried through rather than discarded: `rejected` is the only place a trunk
+        // siphon-sip would not take is visible at all.
+        assert_eq!(
+            report,
+            RefreshReport {
+                added: 1,
+                updated: 2,
+                removed: 3,
+                rejected: 4
+            }
+        );
+        admin.refresh_gateways().await.expect("the pass");
+
+        let heads = heads.lock().expect("the recorded heads").clone();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(
+            heads[0].starts_with("POST /admin/registrants/refresh HTTP/1.1\r\n"),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            heads[1].starts_with("POST /admin/gateways/refresh HTTP/1.1\r\n"),
+            "{}",
+            heads[1]
+        );
+        // Exactly the bearer form siphon-sip's middleware reads, on both.
+        for head in &heads {
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("authorization: bearer s3cret\r\n"),
+                "{head}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_said_once_and_then_nothing_is_sent_again() {
+        // The hazard this latch exists for: siphon-sip calls `record_handshake_failure` on every refused
+        // admin request, feeding the same store `failed_auth_ban` uses. A trunk saved repeatedly with a
+        // stale token would score siphon-pbx toward a ban of its own address.
+        //
+        // Two answers are queued but only one may ever be taken.
+        let (base_url, heads) = serving(vec![(401, "{}"), (200, A_PASS)]);
+        let admin = SipAdmin::new(&base_url, "stale").expect("a client");
+
+        assert!(matches!(
+            admin.refresh_registrants().await,
+            Err(SipAdminError::Unauthorized)
+        ));
+        // Latched: refused without going near the socket, and the same for the other source and for
+        // every read, since the latch is the client's and not one route's.
+        assert!(matches!(
+            admin.refresh_registrants().await,
+            Err(SipAdminError::Unauthorized)
+        ));
+        assert!(matches!(
+            admin.refresh_gateways().await,
+            Err(SipAdminError::Unauthorized)
+        ));
+        assert!(matches!(
+            admin.registrations().await,
+            Err(SipAdminError::Unauthorized)
+        ));
+        assert_eq!(
+            heads.lock().expect("the recorded heads").len(),
+            1,
+            "a refused token must be presented once and never again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_reading_its_own_file_and_a_source_it_cannot_read_are_told_apart() {
+        // Both are non-200 and neither is a wrong token, and they call for different things: 501 is this
+        // deployment disagreeing with itself about where siphon-sip reads its trunks, which will not fix
+        // itself; 502 is siphon-sip failing to read siphon-pbx with its live set untouched, which the
+        // next poll retries. Flattening them into one error would hide the first behind the second.
+        let (base_url, _) = serving(vec![(501, r#"{"error":"registrant.backend is static"}"#)]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        let error = admin.refresh_registrants().await.expect_err("501");
+        assert!(
+            matches!(error, SipAdminError::NothingToRefresh { .. }),
+            "{error:?}"
+        );
+        // And it says which source, because the message is what an operator acts on.
+        assert!(error.to_string().contains("registrant source"), "{error}");
+
+        let (base_url, _) = serving(vec![(502, r#"{"error":"connection refused"}"#)]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        let error = admin.refresh_gateways().await.expect_err("502");
+        assert!(
+            matches!(error, SipAdminError::SourceUnreadable { .. }),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("kept what it already had"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_nobody_is_listening_for_is_an_error_and_not_a_panic() {
+        // What a trunk saved while siphon-sip is restarting reaches. It must be an ordinary error: the
+        // poll applies the change a little later, and the save has already happened either way.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let address = listener.local_addr().expect("its address");
+        drop(listener);
+        let admin = SipAdmin::new(&format!("http://{address}"), "s3cret").expect("a client");
+        assert!(matches!(
+            admin.refresh_registrants().await,
+            Err(SipAdminError::Unreachable(_))
+        ));
+        // And the whole pass swallows it, because nothing upstream of it can do anything about it.
+        super::super::refresh::refresh_once(&admin).await;
+    }
+
     fn number(route: AdminRoute) -> u8 {
         match route {
             AdminRoute::Health => 0,
@@ -783,6 +1051,8 @@ mod tests {
             AdminRoute::Unban => 7,
             AdminRoute::Calls => 8,
             AdminRoute::HangUpCall => 9,
+            AdminRoute::RefreshRegistrants => 10,
+            AdminRoute::RefreshGateways => 11,
         }
     }
 
@@ -790,7 +1060,7 @@ mod tests {
     fn all_holds_every_route_exactly_once() {
         let mut numbers: Vec<u8> = AdminRoute::ALL.iter().copied().map(number).collect();
         numbers.sort_unstable();
-        assert_eq!(numbers, (0..=9).collect::<Vec<u8>>());
+        assert_eq!(numbers, (0..=11).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -800,9 +1070,24 @@ mod tests {
         // serves a script reload and a gateway up/down, both of which would change behaviour behind the
         // configuration siphon-pbx renders. None of them is reachable from here, and that is a decision
         // this test holds rather than an accident of the API being small.
+        //
+        // **`gateways` is banned by its dangerous path rather than by its name**, and `refresh` is not
+        // banned at all any more. Both were blunt: siphon-sip serves two unrelated things under
+        // `gateways`, and the one that matters is `/admin/gateways/{group}/{destination}/{action}`, which
+        // marks a carrier up or down underneath the configuration siphon-pbx renders. A provisioning
+        // refresh is the opposite of that — it makes siphon-sip re-read siphon-pbx's *own* answer, so the
+        // most it can do is converge sooner on the state siphon-pbx already wanted, and it cannot
+        // introduce anything siphon-pbx did not author. The exact-set assertion below is what replaces
+        // the two substrings, and it is stricter: a mutating route added later fails this test by name
+        // instead of slipping through for want of a banned word.
         for route in AdminRoute::ALL {
             for forbidden in [
-                "drain", "script", "reload", "gateways", "refresh", "capture", "search",
+                "drain",
+                "script",
+                "reload",
+                "capture",
+                "search",
+                "gateways/{",
             ] {
                 assert!(
                     !route.template().contains(forbidden),
@@ -825,21 +1110,39 @@ mod tests {
         ] {
             assert!(templates.contains(&expected), "{expected} is not reachable");
         }
-        // And exactly those three change anything: a fourth mutating route would have to be justified
-        // here, which is the point at which somebody reads this comment.
-        let changing: Vec<&str> = AdminRoute::ALL
+
+        // Every route that changes anything on siphon-sip, named exactly. Add a mutating route and this
+        // fails until somebody writes it down here, which is the point: the substring bans above can only
+        // catch a word that was thought of in advance, and this catches whatever was not.
+        //
+        // Five, not three. The two provisioning refreshes were added deliberately: each one makes
+        // siphon-sip re-read an answer siphon-pbx itself serves, so neither can put siphon-sip into a
+        // state siphon-pbx did not ask for, which is the line the other three sit on the far side of.
+        let mut changing: Vec<&str> = AdminRoute::ALL
             .iter()
             .filter(|route| route.changes_something())
             .map(|route| route.template())
             .collect();
+        changing.sort_unstable();
         assert_eq!(
             changing,
-            vec![
-                "/admin/registrations/{aor}",
+            [
                 "/admin/bans/{ip}",
-                "/admin/calls/{call_id}/hangup"
+                "/admin/calls/{call_id}/hangup",
+                "/admin/gateways/refresh",
+                "/admin/registrants/refresh",
+                "/admin/registrations/{aor}",
             ]
         );
+        // And nothing else claims to be harmless while reaching a POST or a DELETE.
+        for route in AdminRoute::ALL {
+            if route.method() != "GET" {
+                assert!(
+                    route.changes_something(),
+                    "{route:?} is not a GET but says it changes nothing"
+                );
+            }
+        }
     }
 
     #[test]
@@ -858,6 +1161,8 @@ mod tests {
             (AdminRoute::MetricsJson, "GET"),
             (AdminRoute::Health, "GET"),
             (AdminRoute::Ready, "GET"),
+            (AdminRoute::RefreshRegistrants, "POST"),
+            (AdminRoute::RefreshGateways, "POST"),
         ] {
             assert_eq!(route.method(), method, "{route:?}");
         }

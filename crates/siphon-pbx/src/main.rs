@@ -42,8 +42,8 @@ use siphon_pbx_core::db::Database;
 use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
 use siphon_pbx_core::{
-    hostnames, instances, message_waiting, operators, password, sip_credentials, trunk_hosts,
-    trunks, voicemail_email,
+    hostnames, instances, message_waiting, operators, password, sip_credentials, system,
+    trunk_hosts, trunks, voicemail_email,
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -540,6 +540,24 @@ async fn serve(
             None
         }
     };
+    // Asked for by every trunk write, answered by a task of its own. Without the admin API there is
+    // nothing to ask, so no task is started and the nudges are simply counted: siphon-sip's own poll
+    // still applies the change, a little later.
+    let provisioning_refresh = Arc::new(system::refresh::ProvisioningRefresh::default());
+    let refreshing = sip_admin.clone().map(|admin| {
+        tracing::info!(
+            "a trunk change will be applied at once, by asking siphon-sip to re-read what siphon-pbx serves it"
+        );
+        tokio::spawn(system::refresh::keep_fresh(
+            admin,
+            Arc::clone(&provisioning_refresh),
+        ))
+    });
+    if refreshing.is_none() {
+        tracing::info!(
+            "siphon-sip's admin API is not configured, so a trunk change applies on siphon-sip's next poll"
+        );
+    }
     let media_engine = match &config.media_metrics_url {
         Some(url) => {
             let engine = siphon_pbx_core::system::engine::Engine::new(url)
@@ -579,6 +597,7 @@ async fn serve(
         trunk_hosts,
         voice_sessions,
         sip_admin,
+        provisioning_refresh,
         media_engine,
         prometheus,
         log_ring,

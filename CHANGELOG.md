@@ -8,6 +8,25 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A trunk change applies the moment it is saved.** siphon-sip re-read the trunks it registers to and the
+  carriers a call goes out through on a poll, so saving a trunk meant watching the Trunks page say nothing
+  for most of an interval before the change took. siphon-pbx now asks siphon-sip to re-read both the moment
+  a trunk is created, changed or deleted, and the change is live in about the time one request takes.
+
+  **The poll has become the backstop rather than the mechanism**, so its interval is a minute where it was
+  fifteen seconds. That is what it is now for: a refresh that did not arrive because the admin API is not
+  configured, because siphon-sip refused the token, or because it happened to be restarting. A deployment
+  in any of those states still applies a trunk change on its own, a little later, with nothing to restart.
+
+  **A trunk write never waits on siphon-sip and never fails because of it.** Saving raises a nudge, which
+  cannot block and cannot fail; a task of its own does the asking and the handler never learns the outcome,
+  so there is no path by which an unreachable siphon-sip becomes a refused save. Several changes saved
+  together collapse into one re-read, because the answer is the whole desired state rather than a delta.
+
+  A refused admin token is said once, loudly, and then not presented again until siphon-pbx restarts:
+  siphon-sip scores every refusal toward an auto-ban of the address it came from, so retrying a stale token
+  on every save would work siphon-pbx steadily toward banning itself.
+
 - **`deploy/deploy-remote.sh`: build here, deploy there.** A Rust release build is more than a small
   server usually has, so the image is built locally from a clean checkout of a committed ref and shipped
   as a tarball. It backs the database up first and verifies the dump, compares the loaded image's

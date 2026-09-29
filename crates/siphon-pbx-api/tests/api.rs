@@ -94,6 +94,7 @@ impl App {
             registration_token: None,
             sip_notifier: None,
             trunk_hosts: Arc::default(),
+            provisioning_refresh: Arc::default(),
             voice_sessions: Arc::default(),
             // The System view reads siphon-sip, siphon-rtp and Prometheus over the network, so a test
             // server configures none of them: every panel then reports "not configured", which is one of
@@ -7690,6 +7691,134 @@ async fn trunks_that_cannot_be_opened_are_refused_rather_than_served_as_none() {
         "{}",
         refused.body
     );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// Saving a trunk asks siphon-sip to re-read what siphon-pbx serves it, instead of leaving the change to
+/// be found on the next poll.
+///
+/// **Delete the `refresh_soon()` call from any of the three handlers and this fails**, which is what it is
+/// for: the effect is otherwise invisible from outside the process, and a test that only watched the poll
+/// would pass with the whole thing removed.
+#[tokio::test]
+async fn saving_or_deleting_a_trunk_asks_siphon_sip_to_read_it_now() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    // Held as its own handle, so reading the count does not borrow the app the requests go through.
+    let refresh = Arc::clone(&office.state.provisioning_refresh);
+    let asked = || refresh.raised();
+    assert_eq!(asked(), 0);
+
+    let settings = json!({
+        "name": "Carrier",
+        "direction": "both",
+        "host": "carrier.example",
+        "transport": "udp",
+        "authentication": "digest",
+        "username": "office-pbx",
+        "password": "the carrier's shared secret",
+        "registers": true,
+        "source_networks": ["198.51.100.0/24"]
+    });
+    let created = office
+        .json("POST", "/api/v1/trunks", settings.clone())
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(asked(), 1, "creating a trunk asked for nothing");
+    let id = created.body["id"].as_str().expect("id").to_owned();
+
+    let mut changed = settings.clone();
+    changed["registers"] = json!(false);
+    let updated = office
+        .json("PUT", &format!("/api/v1/trunks/{id}"), changed)
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(asked(), 2, "changing a trunk asked for nothing");
+
+    let removed = office.delete(&format!("/api/v1/trunks/{id}")).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    assert_eq!(asked(), 3, "deleting a trunk asked for nothing");
+
+    // The control that makes the three counts mean something: a write that is not a trunk does not ask.
+    // Without this the assertions above would hold just as well for a nudge raised on every request.
+    let extension = office
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "204", "name": "Reception" }),
+        )
+        .await;
+    assert!(
+        extension.status.is_success(),
+        "{} {}",
+        extension.status,
+        extension.body
+    );
+    assert_eq!(
+        asked(),
+        3,
+        "something that is not a trunk asked for a re-read"
+    );
+
+    // And a trunk the server refused is not a change to apply either.
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            json!({ "name": "", "direction": "both", "host": "carrier.example",
+                    "transport": "udp", "authentication": "ip", "source_networks": [] }),
+        )
+        .await;
+    assert!(
+        refused.status.is_client_error(),
+        "{} {}",
+        refused.status,
+        refused.body
+    );
+    assert_eq!(asked(), 3, "a refused trunk asked for a re-read");
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A trunk is saved whether or not siphon-sip can be told about it.
+///
+/// The refresh is an optimisation over the poll and never a condition of the write. These servers have no
+/// admin API configured at all, which is the same position as one whose siphon-sip is restarting: the
+/// write must not wait on it, must not fail because of it, and the change must still be on its way.
+#[tokio::test]
+async fn a_trunk_is_saved_even_though_siphon_sip_cannot_be_asked_to_read_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    assert!(
+        office.state.sip_admin.is_none(),
+        "this test is about there being nothing to ask"
+    );
+
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            json!({
+                "name": "Carrier",
+                "direction": "both",
+                "host": "carrier.example",
+                "transport": "udp",
+                "authentication": "ip",
+                "source_networks": ["198.51.100.0/24"]
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    // Saved, and readable back: the write completed rather than half-completing around a failed refresh.
+    let listed = office.get("/api/v1/trunks").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body[0]["name"], "Carrier");
+    // The ask was still raised, so the change is waiting for whoever reads it rather than being dropped.
+    assert_eq!(office.state.provisioning_refresh.raised(), 1);
+    // And nothing was sent: raising an ask is not making a request, which is why the handler cannot block
+    // on siphon-sip or fail because of it.
+    assert_eq!(office.state.provisioning_refresh.attempted(), 0);
 
     test.finish().await.expect("cleanup");
 }

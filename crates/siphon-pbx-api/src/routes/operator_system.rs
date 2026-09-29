@@ -492,6 +492,13 @@ fn refusal(error: SipAdminError) -> ApiError {
         SipAdminError::LogTailOff { .. } | SipAdminError::Malformed { .. } => {
             axum::http::StatusCode::BAD_GATEWAY
         }
+        // Neither can reach this function today: the System view reads siphon-sip and ends live calls,
+        // and nothing it offers refreshes a provisioning source. Mapped rather than left to a catch-all
+        // so that exposing a refresh here later cannot answer something misleading by default. Both are
+        // this deployment's own disagreement with siphon-sip, which is what 502 says.
+        SipAdminError::NothingToRefresh { .. } | SipAdminError::SourceUnreadable { .. } => {
+            axum::http::StatusCode::BAD_GATEWAY
+        }
     };
     let code = match &error {
         SipAdminError::Refused { status: 404, .. } => "not_found",
