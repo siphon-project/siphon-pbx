@@ -242,6 +242,12 @@ const paths = {
       <path d="M12 10.8v3.7M12 12.8h1.4" />
     </>
   ),
+  mail: (
+    <>
+      <rect x="1.5" y="3.5" width="13" height="9" rx="1.5" />
+      <path d="M2 4.5 8 9l6-4.5" />
+    </>
+  ),
   server: (
     <>
       <rect x="2" y="2.5" width="12" height="4.5" rx="1.2" />

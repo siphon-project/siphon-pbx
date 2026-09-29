@@ -28,6 +28,7 @@ pub mod instances;
 pub mod invites;
 pub mod linphone;
 pub mod live_calls;
+pub mod mail;
 pub mod mailboxes;
 pub mod message_waiting;
 pub mod migrate;
@@ -47,6 +48,8 @@ pub mod sessions;
 pub mod setup;
 pub mod sip_credentials;
 pub mod siphon_sip;
+#[cfg(any(test, feature = "postgres-tests"))]
+pub mod smtp_sink;
 pub mod tenants;
 #[cfg(feature = "postgres-tests")]
 pub mod testing;

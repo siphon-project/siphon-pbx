@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Me, Organisation, OrganisationSystem, VoiceBot } from "../api/types";
+import type { Me, Organisation, OrganisationMail, OrganisationSystem, VoiceBot } from "../api/types";
 import { ChangePassword } from "../components/ChangePassword";
 import { DiallingPlan } from "../components/DiallingPlan";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
+import { MailServer } from "../components/MailServer";
 import { Confirm } from "../components/Modal";
 import { Topbar } from "../components/Page";
 import { Passkeys } from "../components/Passkeys";
 import { toast, toastError } from "../components/Toasts";
 import { TwoStepSignIn } from "../components/TwoStepSignIn";
 import { avatarTint, initials } from "../format";
+import { describeInstanceDefault } from "../mail";
 import { timeZones } from "../timezones";
 import { useViewing, whyReadOnly } from "../view";
 import {
@@ -83,6 +85,8 @@ export function Settings({ me }: { me: Me }) {
             <DiallingPlan />
 
             <VoiceBotCard />
+
+            <MailCard />
 
             <div className="card panel stack">
               <div className="panel-head">
@@ -298,6 +302,88 @@ function VoiceBotCard() {
           onClose={() => setRemoving(false)}
         />
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * The organisation's own mail server, which overrides the instance default, and which of the two its mail
+ * leaves through, said plainly. To an operator acting as the organisation it follows the rule for every
+ * record holding a secret: read-only while it holds a password, no password of theirs, no removing it and
+ * no test, which would sign in and send as the organisation.
+ */
+function MailCard() {
+  const [settings, setSettings] = useState<OrganisationMail | null>(null);
+  const viewing = useViewing();
+
+  const load = useCallback(async () => {
+    try {
+      setSettings(await api.mail.get());
+    } catch (error) {
+      toastError(error);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const fallback = settings?.instance_default ?? null;
+  return (
+    <div className="card panel stack">
+      <div className="panel-head">
+        <h2>Email</h2>
+      </div>
+      {!settings ? (
+        <div className="loading">Loading…</div>
+      ) : (
+        <>
+          <div className={`notice ${settings.leaves_through ? "" : "warn"}`}>
+            <Icon name={settings.leaves_through ? "mail" : "warning"} />
+            <span>
+              {settings.leaves_through === "organisation" && settings.own ? (
+                <>
+                  Mail from this organisation leaves through its own server,{" "}
+                  <span className="mono">
+                    {settings.own.host}:{settings.own.port}
+                  </span>
+                  , from <span className="mono">{settings.own.from_address}</span>.
+                  {fallback ? " Remove it to use the instance default instead." : null}
+                </>
+              ) : settings.leaves_through === "instance" && fallback ? (
+                <>
+                  No server of its own: mail leaves through the instance default,{" "}
+                  {describeInstanceDefault(fallback)}. Set one here to send from your own domain, so its
+                  SPF and DKIM hold.
+                </>
+              ) : (
+                <>No mail server is set up here or for the instance, so nothing can be emailed.</>
+              )}
+            </span>
+          </div>
+          <MailServer
+            stored={settings.own}
+            readOnly={whyReadOnly(viewing, settings.own?.has_password ?? false)}
+            canSetPassword={viewing === null}
+            canRemove={viewing === null}
+            save={async (changed) => {
+              await api.mail.set(changed);
+              await load();
+            }}
+            remove={async () => {
+              await api.mail.remove();
+              await load();
+            }}
+            sendTest={api.mail.test}
+            removeMessage={
+              fallback
+                ? "Mail from this organisation will leave through the instance default instead."
+                : "Nothing will be emailed until a server is set up again."
+            }
+            testable={settings.leaves_through !== null && viewing === null}
+          />
+        </>
+      )}
     </div>
   );
 }

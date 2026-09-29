@@ -28,11 +28,20 @@ members = [
 # `ring` resolves to the ring above, so the one cryptography implementation in this binary seals
 # secrets and speaks TLS. There is no connection pool and no second HTTP implementation: a
 # generation is one request on one connection, bounded by a deadline and a response ceiling.
+# lettre is approved for outbound email: SMTP, its MIME builder, tokio, and TLS over the rustls and ring
+# already here (never native-tls, openssl or aws-lc-rs), with the webpki-roots 1.x already in the tree as
+# its roots. No connection pool and no `hostname` feature: one connection per message, and EHLO names the
+# sender's domain.
+# idna_adapter is pinned only to choose the backend of lettre's non-optional idna dependency: 1.1.0 is
+# the small unicode-rs one, where 1.2 switches to ICU4X and some twenty crates with five proc-macros.
+# Nothing here calls it; the exact pin is the whole of its purpose.
 axum ={ version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.11.1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 jiff = { version = "0.2.35", default-features = false, features = ["std", "serde", "tzdb-bundle-always"] }
+idna_adapter = "=1.1.0"
+lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
 md-5 = "0.11.0"
 mime_guess = "2.0.5"
 ring = "0.17.14"

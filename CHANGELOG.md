@@ -8,6 +8,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Outbound email through a configured SMTP server.** The operator console has a Mail page for the
+  instance's default server, and an organisation's Settings has an Email card for its own, which overrides
+  the default for that organisation and says plainly which server its mail leaves through. Each takes a
+  host, port, protection (STARTTLS, required, or TLS from the start; none only to a loopback relay), an
+  optional user name and password, and the sender address and name, and each has a "send a test" action
+  that reports the server's own reply when it refuses. The password is sealed under the master key and
+  never returned. To an operator acting as an organisation a server holding a password is read-only, like
+  every other record holding a secret, and sending a test is refused.
+  Nothing else sends mail yet; voicemail to email and invites by email build on this. Adds the `lettre`
+  crate. Migration 38 adds the table and is expanding.
+
 - **Several users per organisation, as administrators or members.** An organisation had exactly one
   account, which could do everything. A new Users page lets an administrator invite somebody as an
   administrator or a member by a one-time link to the organisation's own hostname (shown once, working

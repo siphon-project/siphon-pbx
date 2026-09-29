@@ -288,6 +288,14 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/view",
             post(routes::operator::view),
         )
+        // The instance's default mail server. Its password goes in and never comes back out.
+        .route(
+            "/operator/mail",
+            get(routes::mail::operator_get)
+                .put(routes::mail::operator_set)
+                .delete(routes::mail::operator_delete),
+        )
+        .route("/operator/mail/test", post(routes::mail::operator_test))
         .route("/operator/system", get(routes::system::operator_system))
         .route("/operator/audit", get(routes::audit::operator_list))
         .route("/operator/captures", get(routes::captures::operator_list))
@@ -494,6 +502,15 @@ pub fn router(state: AppState) -> Router {
             "/ai/models/{id}",
             put(routes::ai::update_model).delete(routes::ai::delete_model),
         )
+        // The organisation's own mail server, overriding the instance default. Its password goes in and
+        // never comes back out.
+        .route(
+            "/mail",
+            get(routes::mail::get)
+                .put(routes::mail::set)
+                .delete(routes::mail::delete),
+        )
+        .route("/mail/test", post(routes::mail::test))
         // Where the organisation's voice bot is. Its secret goes in and never comes back out.
         .route(
             "/voice-bot",

@@ -134,6 +134,29 @@ every other rule above keeps, so it is built to be bounded, attributable and vis
   captured traffic from the console. The carve-outs above are about what a session inside an organisation
   can reach, not a new claim about what an operator can see.
 
+## Outbound email
+
+- **Where mail leaves is configured, never guessed.** The operator may set an instance default at the
+  operator address, and an organisation may set its own server, which applies to that organisation alone.
+  With neither, nothing is sent and the sender is told so; mail is never dropped in silence.
+- **The SMTP password is sealed and write-only**, like a trunk's: sealed under the master key and bound to
+  its row, it goes in a request body and never comes back out in one. A server as read back says only
+  whether it has one. An organisation sees the instance default's address and sender so it knows where its
+  mail goes, never the operator's user name or password.
+- **Protection is enforced.** STARTTLS is required, never opportunistic, so a server or a network in between
+  that does not offer it gets neither the password nor the message. Implicit TLS is the other choice. A
+  connection without protection is refused to anything but a loopback address written out (a relay on the
+  same host), in the server's code and again by a database constraint. Certificates are always checked
+  against the bundled Mozilla roots; there is no setting to skip that.
+- **An operator acting as an organisation follows the rule for every record holding a secret.** They may
+  not set a password, and a server that holds one cannot be changed by them at all (`secret_in_a_view`):
+  moving the host while the stored password is kept would send that password to whichever server the
+  operator named. A server holding no password stays theirs to change. Sending a test is always refused to
+  them, since it signs in and sends as the organisation, and removing the server is `destructive_in_a_view`.
+- **A test message is fixed text.** "Send a test" chooses only the recipient, so it cannot be used to put
+  arbitrary content into someone's inbox. Changes to the settings are in the audit log, named by host and
+  port; the test itself is logged on the server, not audited.
+
 ## Forgotten passwords
 
 - **Reset only where siphon-pbx runs.** There is no reset link and no reset by e-mail.
@@ -150,7 +173,7 @@ every other rule above keeps, so it is built to be bounded, attributable and vis
 
 - **Hashed where they only have to be checked.** Sign-in passwords are PBKDF2 hashes, phone passwords
   are kept as their digest HA1 values, and session, invite and API tokens as SHA-256.
-- **Sealed where they have to be read back.** A trunk's password or an authenticator app's secret is
+- **Sealed where they have to be read back.** A trunk's password, an SMTP password or an authenticator app's secret is
   sealed with AES-256-GCM under the master key, with the table, the column and the row it is stored in
   bound to it as additional data. An altered value does not open, and neither does one copied into
   another row or column.

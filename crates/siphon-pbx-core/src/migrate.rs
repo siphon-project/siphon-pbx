@@ -351,6 +351,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 37,
         sql: include_str!("../migrations/0037_organisation_roles.sql"),
     },
+    // Expanding: it only adds the table the SMTP server mail leaves through is kept in. A release that
+    // knows nothing of it sends no mail, which is what every release before it did. `compatible_from`
+    // stays at 37, which 37 raised it to and which it may not go below.
+    Migration {
+        version: 38,
+        name: "mail transports",
+        compatible_from: 37,
+        sql: include_str!("../migrations/0038_mail_transports.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

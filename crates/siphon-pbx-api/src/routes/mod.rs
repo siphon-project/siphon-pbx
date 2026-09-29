@@ -6,6 +6,7 @@ pub mod calls;
 pub mod captures;
 pub mod extensions;
 pub mod flows;
+pub mod mail;
 pub mod mailboxes;
 pub mod operator;
 pub mod passkeys;

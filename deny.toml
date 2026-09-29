@@ -43,6 +43,9 @@ allow = [
     "Unicode-DFS-2016",
     "Zlib",
     "MPL-2.0",
+    # quoted_printable, which lettre's MIME builder needs for outbound email. BSD Zero Clause: no
+    # conditions at all, more permissive than MIT.
+    "0BSD",
 ]
 confidence-threshold = 0.9
 unused-allowed-license = "allow"

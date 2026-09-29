@@ -277,6 +277,29 @@ Outbound HTTP goes over one request on one connection with a deadline and a resp
 image can verify one. It follows no redirects: a redirect would send the organisation's key to a host it
 did not configure.
 
+## Email
+
+Mail leaves through an SMTP server, configured in two places: an **instance default** the operator sets,
+so mail works before any organisation has configured anything, and an optional **organisation override**,
+typically the organisation's own sender domain so its SPF and DKIM hold. `mail::resolve` takes the
+organisation's row if it has one and the instance default otherwise; neither is `MailError::NotConfigured`,
+which the caller reports rather than dropping the message. One table (`mail_transports`) holds both, one
+row per scope, enforced by two partial unique indexes.
+
+The password is sealed under the master key like a trunk's, write-only through the API, and bound to its
+row. Protection is enforced, not advised: STARTTLS is *required* (a server or a network in between that
+does not offer it gets no password and no message), implicit TLS is TLS from the first byte, and a
+connection with no protection is refused to anything but a loopback address written out, in Rust and
+again by a `CHECK`. Certificates are checked against the bundled Mozilla roots over the same rustls and
+ring the rest of the binary uses, with no setting to skip it.
+
+Sending uses `lettre` (SMTP transport, tokio, rustls on ring, MIME builder; no connection pool): one
+connection per message, each SMTP step bounded at 20 s and the whole send at 60 s. A message is one
+recipient, a subject, a plain-text body and at most one attachment. A failure is logged with where it was
+going and why, never the password, and the server's own reply is carried back so a "send a test" action
+tells an administrator which setting to fix. Nothing sends mail yet except that test; voicemail to email
+and invites by email build on this.
+
 ## Call flows
 
 A call flow is a graph: nodes are blocks, each block has typed output ports, and an edge connects a
@@ -492,6 +515,8 @@ and its own hostnames.
 - A session works only for the organisation it was started for, or only at the operator address; over
   HTTPS its cookie carries the `__Host-` prefix. `SECURITY.md` says what the Host header decides and
   what it does not.
+- Outbound mail requires STARTTLS or TLS with verified certificates; clear text is refused to anything but a
+  loopback relay, and the SMTP password is sealed and write-only.
 - An operator acting as an organisation is bounded, attributed and visible: a five-minute one-time link, a
   30-minute session tied to the operator session it was made in, every change in the organisation's own
   audit log under the operator's name, a banner with the way out on every screen, and three carve-outs

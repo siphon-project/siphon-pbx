@@ -23,6 +23,7 @@ use siphon_pbx_core::base64url;
 use siphon_pbx_core::cose::Algorithm;
 use siphon_pbx_core::hostnames::PublicAddress;
 use siphon_pbx_core::seal::MasterKey;
+use siphon_pbx_core::smtp_sink::{SinkBehaviour, SmtpSink};
 use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::totp;
 use tower::ServiceExt;
@@ -10549,6 +10550,375 @@ async fn a_members_session_is_the_shape_the_web_app_reads() {
     assert!(
         actual == expected,
         "web/src/api/member-session.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+// ── mail ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// A mail server setting for the sink on this machine's loopback, signing in as `user` when given.
+fn sink_mail(sink: &SmtpSink, from: &str, user: Option<(&str, &str)>) -> Value {
+    let mut body = json!({
+        "host": "127.0.0.1",
+        "port": sink.port(),
+        "security": "plain",
+        "from_address": from,
+        "from_name": "Example Office",
+    });
+    if let Some((username, password)) = user {
+        body["username"] = json!(username);
+        body["password"] = json!(password);
+    }
+    body
+}
+
+#[tokio::test]
+async fn an_organisations_mail_leaves_through_its_own_server_or_the_instance_default_and_never_anothers()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let instance_sink = SmtpSink::start(SinkBehaviour::default()).await;
+    let office_sink = SmtpSink::start(SinkBehaviour::default()).await;
+    let office_password = "the-offices-own-mail-password";
+    let operator_password = "the-operators-mail-password";
+
+    // Nothing is set up: said as it is, and nothing is sent.
+    let nothing = office.get("/api/v1/mail").await;
+    assert_eq!(nothing.status, StatusCode::OK, "{}", nothing.body);
+    assert_eq!(nothing.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        nothing.body,
+        json!({ "own": null, "instance_default": null, "leaves_through": null })
+    );
+    let unsent = office
+        .json(
+            "POST",
+            "/api/v1/mail/test",
+            json!({ "to": "someone@example.com" }),
+        )
+        .await;
+    assert_eq!(unsent.status, StatusCode::CONFLICT, "{}", unsent.body);
+    assert_eq!(error_code(&unsent), "mail_not_configured");
+    assert!(
+        unsent.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no mail server is set up")
+    );
+
+    // The operator sets the instance default, and every organisation's mail leaves through it.
+    let default = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/mail",
+            sink_mail(
+                &instance_sink,
+                "pbx@example.com",
+                Some(("operator-user", operator_password)),
+            ),
+        )
+        .await;
+    assert_eq!(default.status, StatusCode::OK, "{}", default.body);
+    assert_eq!(default.body["has_password"], true);
+    assert_eq!(default.body["username"], "operator-user");
+    assert!(!default.body.to_string().contains(operator_password));
+    let read = operator.get("/api/v1/operator/mail").await;
+    assert_eq!(read.body["host"], "127.0.0.1");
+    assert!(!read.body.to_string().contains(operator_password));
+    let seen = office.get("/api/v1/mail").await;
+    assert_eq!(seen.body["leaves_through"], "instance");
+    assert_eq!(seen.body["instance_default"]["host"], "127.0.0.1");
+    assert_eq!(
+        seen.body["instance_default"]["from_address"],
+        "pbx@example.com"
+    );
+    // Who the operator signs in as, and whether it has a password, is not an organisation's business.
+    assert!(seen.body["instance_default"].get("username").is_none());
+    assert!(!seen.body.to_string().contains("operator-user"));
+    let sent = office
+        .json(
+            "POST",
+            "/api/v1/mail/test",
+            json!({ "to": "admin@example.com" }),
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+    assert_eq!(sent.body["leaves_through"], "instance");
+    assert_eq!(sent.body["from_address"], "pbx@example.com");
+    let delivered = instance_sink.deliveries();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(
+        delivered[0].recipients,
+        vec!["admin@example.com".to_owned()]
+    );
+    assert_eq!(
+        delivered[0].authenticated,
+        Some(("operator-user".to_owned(), operator_password.to_owned()))
+    );
+
+    // The office sets its own server, which overrides the default for the office alone.
+    let own = office
+        .json(
+            "PUT",
+            "/api/v1/mail",
+            sink_mail(
+                &office_sink,
+                "office@office.example.com",
+                Some(("office-user", office_password)),
+            ),
+        )
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(own.body["has_password"], true);
+    assert!(own.body.get("password").is_none());
+    assert!(!own.body.to_string().contains(office_password));
+    let seen = office.get("/api/v1/mail").await;
+    assert_eq!(seen.body["leaves_through"], "organisation");
+    assert_eq!(
+        seen.body["own"]["from_address"],
+        "office@office.example.com"
+    );
+    assert!(!seen.body.to_string().contains(office_password));
+    let sent = office
+        .json(
+            "POST",
+            "/api/v1/mail/test",
+            json!({ "to": "admin@example.com" }),
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+    assert_eq!(sent.body["leaves_through"], "organisation");
+    assert_eq!(
+        office_sink.deliveries()[0].authenticated,
+        Some(("office-user".to_owned(), office_password.to_owned()))
+    );
+    assert_eq!(instance_sink.deliveries().len(), 1, "the default was used");
+
+    // The other organisation reads nothing of the office's, and its mail still leaves through the
+    // default, on the very path where the office reads its own.
+    let theirs = other.get("/api/v1/mail").await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+    assert_eq!(theirs.body["own"], Value::Null);
+    assert_eq!(theirs.body["leaves_through"], "instance");
+    assert!(!theirs.body.to_string().contains("office"));
+    let sent = other
+        .json(
+            "POST",
+            "/api/v1/mail/test",
+            json!({ "to": "other@example.com" }),
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+    assert_eq!(sent.body["leaves_through"], "instance");
+    assert_eq!(
+        office_sink.deliveries().len(),
+        1,
+        "the office's server was used"
+    );
+    assert_eq!(instance_sink.deliveries().len(), 2);
+
+    // The instance default is the operator's alone: not reachable on an organisation's hostname, beside
+    // the operator reading it at the operator address above.
+    assert_eq!(
+        office.get("/api/v1/operator/mail").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/operator/mail",
+                sink_mail(&office_sink, "office@office.example.com", None)
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        operator.get("/api/v1/mail").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // The office removes its own and falls back to the default.
+    assert_eq!(
+        office.delete("/api/v1/mail").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office.get("/api/v1/mail").await.body["leaves_through"],
+        "instance"
+    );
+    assert_eq!(
+        operator.delete("/api/v1/operator/mail").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        operator.get("/api/v1/operator/mail").await.body,
+        Value::Null
+    );
+
+    // The audit log names each change by where mail goes, and carries neither password.
+    let audit = operator.get("/api/v1/operator/audit").await;
+    let text = audit.body.to_string();
+    assert!(text.contains("mail_server.set"), "{text}");
+    assert!(!text.contains(office_password) && !text.contains(operator_password));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_mail_server_that_refuses_is_reported_in_its_own_words_and_clear_text_is_refused() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let refusing = SmtpSink::start(SinkBehaviour {
+        refuse_authentication: true,
+        ..SinkBehaviour::default()
+    })
+    .await;
+
+    // Plain SMTP to anything but loopback is refused, beside the same settings to loopback accepted.
+    let mut exposed = sink_mail(&refusing, "pbx@example.com", Some(("pbx", "wrong")));
+    exposed["host"] = json!("192.0.2.10");
+    let refused = operator.json("PUT", "/api/v1/operator/mail", exposed).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body.to_string().contains("clear text"),
+        "{}",
+        refused.body
+    );
+    let accepted = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/mail",
+            sink_mail(&refusing, "pbx@example.com", Some(("pbx", "wrong"))),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+
+    // A test through a server that refuses says what the server said.
+    for app in [&mut operator, &mut office] {
+        let path = if app.host == "pbx.test" {
+            "/api/v1/operator/mail/test"
+        } else {
+            "/api/v1/mail/test"
+        };
+        let failed = app
+            .json("POST", path, json!({ "to": "someone@example.com" }))
+            .await;
+        assert_eq!(failed.status, StatusCode::BAD_GATEWAY, "{}", failed.body);
+        assert_eq!(error_code(&failed), "mail_delivery_failed");
+        let message = failed.body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("535"), "{message}");
+        assert!(
+            message.contains("Authentication credentials invalid"),
+            "{message}"
+        );
+        assert!(!message.contains("wrong"), "{message}");
+    }
+    // A recipient that is not an address is the request's fault.
+    let invalid = office
+        .json("POST", "/api/v1/mail/test", json!({ "to": "nobody" }))
+        .await;
+    assert_eq!(
+        invalid.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        invalid.body
+    );
+    assert!(refusing.deliveries().is_empty());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_acting_as_an_organisation_reads_its_mail_server_and_changes_nothing_of_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let sink = SmtpSink::start(SinkBehaviour::default()).await;
+    let theirs = SmtpSink::start(SinkBehaviour::default()).await;
+    let password = "the-offices-own-mail-password";
+    let set = office
+        .json(
+            "PUT",
+            "/api/v1/mail",
+            sink_mail(
+                &sink,
+                "office@office.example.com",
+                Some(("office-user", password)),
+            ),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    // Reading is allowed, and the password is not in it.
+    let read = inside.get("/api/v1/mail").await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["own"]["has_password"], true);
+    assert!(!read.body.to_string().contains(password));
+
+    // Moving the server is refused, with the password or without it: kept, it would go to the new host.
+    for body in [
+        sink_mail(&theirs, "office@office.example.com", None),
+        sink_mail(
+            &theirs,
+            "office@office.example.com",
+            Some(("office-user", "")),
+        ),
+    ] {
+        let moved = inside.json("PUT", "/api/v1/mail", body).await;
+        assert_eq!(moved.status, StatusCode::FORBIDDEN, "{}", moved.body);
+        assert_eq!(error_code(&moved), "secret_in_a_view");
+    }
+    let tested = inside
+        .json(
+            "POST",
+            "/api/v1/mail/test",
+            json!({ "to": "operator@example.com" }),
+        )
+        .await;
+    assert_eq!(tested.status, StatusCode::FORBIDDEN, "{}", tested.body);
+    assert_eq!(error_code(&tested), "secret_in_a_view");
+    let removed = inside.delete("/api/v1/mail").await;
+    assert_eq!(removed.status, StatusCode::FORBIDDEN, "{}", removed.body);
+    assert_eq!(error_code(&removed), "destructive_in_a_view");
+    assert!(sink.deliveries().is_empty() && theirs.sessions().is_empty());
+    assert_eq!(
+        office.get("/api/v1/mail").await.body["own"]["port"],
+        sink.port()
+    );
+
+    // The organisation's own administrator does each of them on the same paths.
+    let moved = office
+        .json(
+            "PUT",
+            "/api/v1/mail",
+            sink_mail(
+                &theirs,
+                "office@office.example.com",
+                Some(("office-user", "")),
+            ),
+        )
+        .await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+    let tested = office
+        .json(
+            "POST",
+            "/api/v1/mail/test",
+            json!({ "to": "admin@example.com" }),
+        )
+        .await;
+    assert_eq!(tested.status, StatusCode::OK, "{}", tested.body);
+    assert_eq!(theirs.deliveries().len(), 1);
+    assert_eq!(
+        office.delete("/api/v1/mail").await.status,
+        StatusCode::NO_CONTENT
     );
     test.finish().await.expect("cleanup");
 }

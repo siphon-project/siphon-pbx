@@ -637,6 +637,58 @@ export interface VoiceBotSettings {
   secret: string | null;
 }
 
+/** How the connection to a mail server is protected. `plain` is refused to anything but loopback. */
+export type MailSecurity = "starttls" | "tls" | "plain";
+
+/** A mail server as read back: whether it has a password, never the password. */
+export interface MailTransport {
+  host: string;
+  port: number;
+  security: MailSecurity;
+  username: string | null;
+  has_password: boolean;
+  from_address: string;
+  from_name: string | null;
+  updated_at: string;
+}
+
+/** A mail server as configured. A null password keeps the stored one for the same user name. */
+export interface MailTransportSettings {
+  host: string;
+  port: number;
+  security: MailSecurity;
+  username: string | null;
+  password: string | null;
+  from_address: string;
+  from_name: string | null;
+}
+
+/** The instance default as an organisation sees it: who the operator signs in as is not included. */
+export interface MailInstanceDefault {
+  host: string;
+  port: number;
+  security: MailSecurity;
+  from_address: string;
+  from_name: string | null;
+}
+
+/** Which server a message leaves through. */
+export type MailSource = "organisation" | "instance";
+
+/** An organisation's own server, the instance default beside it, and which applies; null when neither. */
+export interface OrganisationMail {
+  own: MailTransport | null;
+  instance_default: MailInstanceDefault | null;
+  leaves_through: MailSource | null;
+}
+
+/** A test message the server took. */
+export interface MailTestSent {
+  server: string;
+  leaves_through: MailSource;
+  from_address: string;
+}
+
 export interface VoicemailMessage {
   id: string;
   caller_number: string | null;

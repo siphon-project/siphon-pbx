@@ -3,6 +3,10 @@
 import type { Flow } from "../flow/model";
 import type {
   AiModel,
+  MailTestSent,
+  MailTransport,
+  MailTransportSettings,
+  OrganisationMail,
   AiModelSettings,
   AiProvider,
   AiProviderKindDescription,
@@ -306,6 +310,14 @@ export const api = {
       invite: (email: string) => post<Invitation>("/operator/operators/invite", { email }),
       remove: (id: string) => remove(`/operator/operators/${segment(id)}`),
     },
+    /** The instance's default mail server. Its password goes in and never comes back out. */
+    mail: {
+      get: () => get<MailTransport | null>("/operator/mail"),
+      set: (settings: MailTransportSettings) => put<MailTransport>("/operator/mail", settings),
+      remove: () => remove("/operator/mail"),
+      /** Sends a fixed test message; a server that refuses comes back as a 502 carrying its own words. */
+      test: (to: string) => post<MailTestSent>("/operator/mail/test", { to }),
+    },
     /** What an invite to become an operator says; needs no session, and the token travels in a body. */
     joinInvite: (invite: string) => post<OperatorInviteDetails>("/operator/join/invite", { invite }),
     /** Accept an invite to become an operator and be signed in as them. */
@@ -378,6 +390,14 @@ export const api = {
   /** The AI providers an organisation configures for itself, and the voices on them. A provider's key
    *  goes in and never comes back out. */
   /** Where the organisation's voice bot is. Its secret goes in and never comes back out. */
+  /** The organisation's own mail server, and the instance default it overrides. */
+  mail: {
+    get: () => get<OrganisationMail>("/mail"),
+    set: (settings: MailTransportSettings) => put<MailTransport>("/mail", settings),
+    remove: () => remove("/mail"),
+    /** Sends a fixed test message through whichever server applies. */
+    test: (to: string) => post<MailTestSent>("/mail/test", { to }),
+  },
   voiceBot: {
     get: () => get<VoiceBot | null>("/voice-bot"),
     set: (settings: VoiceBotSettings) => put<VoiceBot>("/voice-bot", settings),

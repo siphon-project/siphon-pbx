@@ -27,6 +27,7 @@ use siphon_pbx_core::extensions::{self, ExtensionUpdate, NewExtension};
 use siphon_pbx_core::flows::{self, PublishOutcome};
 use siphon_pbx_core::hostnames::{self, Hostname, PublicAddress};
 use siphon_pbx_core::invites;
+use siphon_pbx_core::mail;
 use siphon_pbx_core::mailboxes::{self, MailboxSettings};
 use siphon_pbx_core::migrate::{
     MIGRATIONS, Migration, MigrationError, latest_version, migrate, schema_version,
@@ -44,6 +45,7 @@ use siphon_pbx_core::second_factor::{
 };
 use siphon_pbx_core::sessions::NewSession;
 use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
+use siphon_pbx_core::smtp_sink::{SinkBehaviour, SmtpSink};
 use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::toggles::{self, ToggleSettings};
@@ -1229,15 +1231,18 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 37 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // to 38 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
     // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
     // headers a trunk sends, the recognisers and language models on those providers, the legs a call
     // placed, where its voice bot is, where a call's transcript is kept, the blocks of numbers a flow
-    // claims, an operator's way into an organisation, the invites that bring in another operator, and
-    // an organisation's roles with the extensions its users hold. No mailbox reads any of them.
+    // claims, an operator's way into an organisation, the invites that bring in another operator, an
+    // organisation's roles with the extensions its users hold, and the SMTP server mail leaves through.
+    // No mailbox reads any of them.
     assert_eq!(
         report.applied,
-        vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37]
+        vec![
+            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38
+        ]
     );
     drop(connection);
 
@@ -3268,14 +3273,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 to 37 ride along and add an organisation's AI
+        // 27 repartitions the captured traffic; 28 to 38 ride along and add an organisation's AI
         // providers, the diversion headers a trunk sends, the models on those providers, the legs a call
         // placed, its voice-bot endpoint, a call's transcript, the blocks of numbers a flow claims, an
-        // operator's way into an organisation, the invites that bring in another operator and an
-        // organisation's roles, none of which a capture reads.
+        // operator's way into an organisation, the invites that bring in another operator, an
+        // organisation's roles and the SMTP server mail leaves through, none of which a capture reads.
         assert_eq!(
             report.applied,
-            vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37]
+            vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38]
         );
     }
 
@@ -15976,5 +15981,485 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
     .await
     .expect("an operator moves a provider with no key");
     assert_eq!(moved.base_url, "https://moved.example.com");
+    test.finish().await.expect("cleanup");
+}
+
+// ── mail ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// A mail server on this machine's loopback with no protection, which is the only address that may have
+/// none: `port` is a test sink's.
+fn loopback_mail(port: u16, user: Option<(&str, &str)>) -> mail::TransportSettings {
+    mail::TransportSettings {
+        host: "127.0.0.1".to_owned(),
+        port,
+        security: mail::Security::Plain,
+        username: user.map(|(name, _)| name.to_owned()),
+        password: user.map(|(_, secret)| mail::Password::new(secret)),
+        from_address: "pbx@example.com".to_owned(),
+        from_name: Some("Example Office".to_owned()),
+    }
+}
+
+/// A mail server reached over the internet with STARTTLS.
+fn submission_mail(host: &str, from: &str) -> mail::TransportSettings {
+    mail::TransportSettings {
+        host: host.to_owned(),
+        port: 587,
+        security: mail::Security::Starttls,
+        username: Some("pbx".to_owned()),
+        password: Some(mail::Password::new("a submission password")),
+        from_address: from.to_owned(),
+        from_name: None,
+    }
+}
+
+async fn stored_mail_password(test: &TestDatabase, tenant: Option<&TenantId>) -> Option<Vec<u8>> {
+    let connection = test.database.get().await.expect("connection");
+    connection
+        .query_one(
+            "SELECT password FROM mail_transports WHERE tenant_id IS NOT DISTINCT FROM $1::text::uuid",
+            &[&tenant.map(TenantId::as_str)],
+        )
+        .await
+        .expect("a row")
+        .get(0)
+}
+
+#[tokio::test]
+async fn mail_leaves_through_the_organisations_own_server_before_the_instance_default_and_never_anothers()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = other_organisation(&test, &operator).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let key = MasterKey::new([0x3c; 32]);
+
+    // Neither is set: an error the sender is told about, for an organisation and for the instance alike.
+    for scope in [Some(&tenant), Some(&other), None] {
+        assert!(matches!(
+            mail::resolve(database, Some(&key), scope).await,
+            Err(mail::MailError::NotConfigured)
+        ));
+    }
+    let seen = mail::for_organisation(database, &tenant)
+        .await
+        .expect("read");
+    assert_eq!(seen.leaves_through, None);
+
+    // The operator's default serves everybody.
+    mail::set(
+        database,
+        Actor::Operator(&operator),
+        mail::Scope::Instance,
+        Some(&key),
+        &submission_mail("smtp.example.com", "pbx@example.com"),
+    )
+    .await
+    .expect("instance default");
+    for scope in [Some(&tenant), Some(&other), None] {
+        let resolved = mail::resolve(database, Some(&key), scope)
+            .await
+            .expect("resolved");
+        assert_eq!(resolved.source(), mail::Source::Instance);
+        assert_eq!(resolved.server(), "smtp.example.com:587");
+    }
+
+    // An organisation's own server overrides it for that organisation and nobody else.
+    mail::set(
+        database,
+        Actor::User(&administrator),
+        mail::Scope::Organisation(&tenant),
+        Some(&key),
+        &submission_mail("mail.office.example.com", "office@office.example.com"),
+    )
+    .await
+    .expect("override");
+    let own = mail::resolve(database, Some(&key), Some(&tenant))
+        .await
+        .expect("own");
+    assert_eq!(own.source(), mail::Source::Organisation);
+    assert_eq!(own.server(), "mail.office.example.com:587");
+    assert_eq!(own.from_address(), "office@office.example.com");
+    let theirs = mail::resolve(database, Some(&key), Some(&other))
+        .await
+        .expect("theirs");
+    assert_eq!(theirs.source(), mail::Source::Instance);
+    assert_eq!(theirs.server(), "smtp.example.com:587");
+    let instance = mail::resolve(database, Some(&key), None)
+        .await
+        .expect("instance");
+    assert_eq!(instance.source(), mail::Source::Instance);
+
+    // What the organisation reads: its own, the default beside it, and which applies.
+    let seen = mail::for_organisation(database, &tenant)
+        .await
+        .expect("read");
+    assert_eq!(seen.leaves_through, Some(mail::Source::Organisation));
+    assert_eq!(
+        seen.own.as_ref().map(|own| own.host.as_str()),
+        Some("mail.office.example.com")
+    );
+    assert_eq!(
+        seen.instance_default
+            .as_ref()
+            .map(|default| default.host.as_str()),
+        Some("smtp.example.com")
+    );
+    let seen_by_other = mail::for_organisation(database, &other)
+        .await
+        .expect("read");
+    assert_eq!(seen_by_other.own, None);
+    assert_eq!(seen_by_other.leaves_through, Some(mail::Source::Instance));
+    // Who the operator signs in to its server as is not an organisation's business.
+    let seen_json = serde_json::to_string(&seen_by_other).unwrap();
+    assert!(!seen_json.contains("username"), "{seen_json}");
+
+    // Without the default, the organisation with its own keeps it and the other has nothing.
+    mail::delete(database, Actor::Operator(&operator), mail::Scope::Instance)
+        .await
+        .expect("removed");
+    assert_eq!(
+        mail::resolve(database, Some(&key), Some(&tenant))
+            .await
+            .expect("own")
+            .source(),
+        mail::Source::Organisation
+    );
+    assert!(matches!(
+        mail::resolve(database, Some(&key), Some(&other)).await,
+        Err(mail::MailError::NotConfigured)
+    ));
+    assert!(matches!(
+        mail::delete(database, Actor::Operator(&operator), mail::Scope::Instance).await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Each change is in the audit log of the scope it was made in, named by where mail goes.
+    let entries = audit::list(database, AuditScope::Everything, None, 20)
+        .await
+        .expect("audit");
+    let mail_entries: Vec<(Option<TenantId>, &str, &str)> = entries
+        .iter()
+        .filter(|entry| entry.action.starts_with("mail_server."))
+        .map(|entry| {
+            (
+                entry.organisation_id.clone(),
+                entry.action.as_str(),
+                entry.subject.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        mail_entries,
+        vec![
+            (None, "mail_server.removed", "smtp.example.com:587"),
+            (
+                Some(tenant.clone()),
+                "mail_server.set",
+                "mail.office.example.com:587"
+            ),
+            (None, "mail_server.set", "smtp.example.com:587"),
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_mail_server_password_is_sealed_to_its_row_and_reaches_only_the_server() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x3c; 32]);
+    let sink = SmtpSink::start(SinkBehaviour::default()).await;
+    let secret = "correct-horse-mail-password";
+    let scope = mail::Scope::Organisation(&tenant);
+
+    // Without the master key a password is refused rather than stored in the clear.
+    let refused = mail::set(
+        database,
+        by,
+        scope,
+        None,
+        &loopback_mail(sink.port(), Some(("pbx-user", secret))),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+
+    let stored = mail::set(
+        database,
+        by,
+        scope,
+        Some(&key),
+        &loopback_mail(sink.port(), Some(("pbx-user", secret))),
+    )
+    .await
+    .expect("stored");
+    assert!(stored.has_password);
+    let json = serde_json::to_string(&stored).expect("json");
+    assert!(!json.contains(secret), "{json}");
+    assert!(!format!("{stored:?}").contains(secret));
+    let sealed = stored_mail_password(&test, Some(&tenant))
+        .await
+        .expect("sealed");
+    assert!(
+        !sealed
+            .windows(secret.len())
+            .any(|window| window == secret.as_bytes())
+    );
+
+    // It opens only to go to the server, where the sink reads it out of AUTH PLAIN.
+    let transport = mail::resolve(database, Some(&key), Some(&tenant))
+        .await
+        .expect("resolved");
+    assert!(!format!("{transport:?}").contains(secret));
+    mail::send(
+        &transport,
+        &mail::test_message("someone@example.com", &transport),
+    )
+    .await
+    .expect("sent");
+    assert_eq!(
+        sink.deliveries()[0].authenticated,
+        Some(("pbx-user".to_owned(), secret.to_owned()))
+    );
+    // Under another key it does not open at all.
+    assert!(matches!(
+        mail::resolve(database, Some(&MasterKey::new([0x3d; 32])), Some(&tenant)).await,
+        Err(mail::MailError::Store(Error::Corrupt { .. }))
+    ));
+
+    // A change without a password keeps it; clearing the user name clears the password with it; a user
+    // name without any password is refused.
+    let mut unchanged = loopback_mail(sink.port(), Some(("pbx-user", secret)));
+    unchanged.password = None;
+    unchanged.from_name = Some("Renamed".to_owned());
+    assert!(
+        mail::set(database, by, scope, Some(&key), &unchanged)
+            .await
+            .expect("kept")
+            .has_password
+    );
+    assert_eq!(
+        stored_mail_password(&test, Some(&tenant)).await.as_deref(),
+        Some(&sealed[..])
+    );
+    let signed_out = mail::set(
+        database,
+        by,
+        scope,
+        Some(&key),
+        &loopback_mail(sink.port(), None),
+    )
+    .await
+    .expect("no sign-in");
+    assert!(!signed_out.has_password);
+    assert_eq!(signed_out.username, None);
+    assert_eq!(stored_mail_password(&test, Some(&tenant)).await, None);
+    let mut orphaned = loopback_mail(sink.port(), Some(("pbx-user", secret)));
+    orphaned.password = None;
+    assert!(matches!(
+        mail::set(database, by, scope, Some(&key), &orphaned).await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Nothing in the audit log carries it.
+    assert!(none_is_logged(&test, &[secret]).await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_mail_table_refuses_what_the_code_refuses() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let key = MasterKey::new([0x3c; 32]);
+    let connection = database.get().await.expect("connection");
+    let insert =
+        async |host: &str, security: &str, username: Option<&str>, password: Option<&[u8]>| {
+            connection
+                .execute(
+                    "INSERT INTO mail_transports
+                     (host, port, security, username, password, from_address)
+                 VALUES ($1, 25, $2, $3, $4, 'pbx@example.com')",
+                    &[&host, &security, &username, &password],
+                )
+                .await
+        };
+    let clear = async || {
+        connection
+            .execute("DELETE FROM mail_transports", &[])
+            .await
+            .expect("cleared");
+    };
+
+    // The code refuses a connection without protection to anything but loopback...
+    let mut exposed = loopback_mail(25, None);
+    exposed.host = "192.0.2.10".to_owned();
+    assert!(matches!(
+        mail::set(
+            database,
+            Actor::User(&administrator),
+            mail::Scope::Organisation(&tenant),
+            Some(&key),
+            &exposed
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    // ...and so does the column, for a row written by anything else, beside the same row to loopback and
+    // the same address protected.
+    assert!(insert("192.0.2.10", "plain", None, None).await.is_err());
+    assert!(
+        insert("smtp.example.com", "plain", None, None)
+            .await
+            .is_err()
+    );
+    assert!(insert("127.0.0.1", "plain", None, None).await.is_ok());
+    clear().await;
+    assert!(insert("192.0.2.10", "starttls", None, None).await.is_ok());
+    clear().await;
+
+    // A user name and a password come together or not at all.
+    assert!(
+        insert("smtp.example.com", "tls", Some("pbx"), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        insert("smtp.example.com", "tls", None, Some(b"sealed"))
+            .await
+            .is_err()
+    );
+    assert!(
+        insert("smtp.example.com", "tls", Some("pbx"), Some(b"sealed"))
+            .await
+            .is_ok()
+    );
+
+    // One instance default, and one server per organisation.
+    assert!(insert("smtp.example.com", "tls", None, None).await.is_err());
+    let per_organisation = "INSERT INTO mail_transports (tenant_id, host, port, security, from_address)
+                            VALUES ($1::text::uuid, 'smtp.example.com', 587, 'starttls', 'pbx@example.com')";
+    assert!(
+        connection
+            .execute(per_organisation, &[&tenant.as_str()])
+            .await
+            .is_ok()
+    );
+    assert!(
+        connection
+            .execute(per_organisation, &[&tenant.as_str()])
+            .await
+            .is_err()
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_cannot_change_an_organisations_mail_server_while_it_holds_a_password() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x3c; 32]);
+    let scope = mail::Scope::Organisation(&tenant);
+    mail::set(
+        database,
+        Actor::User(&administrator),
+        scope,
+        Some(&key),
+        &submission_mail("mail.office.example.com", "office@office.example.com"),
+    )
+    .await
+    .expect("stored with a password");
+
+    // Moved without touching the password, which would keep it and send it to the new host.
+    let mut moved = submission_mail("smtp.operator.example.net", "office@office.example.com");
+    moved.password = None;
+    assert!(matches!(
+        mail::set(
+            database,
+            Actor::Operator(&operator),
+            scope,
+            Some(&key),
+            &moved
+        )
+        .await,
+        Err(Error::HoldsASecret(_))
+    ));
+    let unchanged = mail::get(database, scope)
+        .await
+        .expect("read")
+        .expect("a server");
+    assert_eq!(unchanged.host, "mail.office.example.com");
+    // The organisation's own administrator makes the very same change.
+    assert_eq!(
+        mail::set(
+            database,
+            Actor::User(&administrator),
+            scope,
+            Some(&key),
+            &moved
+        )
+        .await
+        .expect("moved by the organisation")
+        .host,
+        "smtp.operator.example.net"
+    );
+
+    // With no password stored there is nothing to send anywhere, and it is the operator's to change too.
+    let mut signed_out = submission_mail("mail.office.example.com", "office@office.example.com");
+    signed_out.username = None;
+    signed_out.password = None;
+    mail::set(
+        database,
+        Actor::User(&administrator),
+        scope,
+        Some(&key),
+        &signed_out,
+    )
+    .await
+    .expect("no password");
+    let mut fixed = signed_out.clone();
+    fixed.port = 465;
+    fixed.security = mail::Security::Tls;
+    assert_eq!(
+        mail::set(
+            database,
+            Actor::Operator(&operator),
+            scope,
+            Some(&key),
+            &fixed
+        )
+        .await
+        .expect("changed by the operator")
+        .port,
+        465
+    );
+
+    // The instance default is the operator's own, password and all.
+    mail::set(
+        database,
+        Actor::Operator(&operator),
+        mail::Scope::Instance,
+        Some(&key),
+        &submission_mail("smtp.example.com", "pbx@example.com"),
+    )
+    .await
+    .expect("instance default");
+    let mut moved_default = submission_mail("smtp2.example.com", "pbx@example.com");
+    moved_default.password = None;
+    mail::set(
+        database,
+        Actor::Operator(&operator),
+        mail::Scope::Instance,
+        Some(&key),
+        &moved_default,
+    )
+    .await
+    .expect("the operator moves their own default");
     test.finish().await.expect("cleanup");
 }

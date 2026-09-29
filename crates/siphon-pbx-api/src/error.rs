@@ -7,6 +7,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use siphon_pbx_core::Error;
+use siphon_pbx_core::mail::MailError;
 use siphon_pbx_core::passkeys::PasskeyRefusal;
 
 use crate::session::Refused;
@@ -181,6 +182,27 @@ impl From<Error> for ApiError {
                     error.to_string(),
                 )
             }
+        }
+    }
+}
+
+impl From<MailError> for ApiError {
+    /// A message that did not leave. What the server said comes back in the message, since that is what an
+    /// administrator fixes their settings from; none of these is 401 or 403, so nobody is signed out.
+    fn from(error: MailError) -> Self {
+        let message = error.to_string();
+        match error {
+            MailError::NotConfigured => {
+                Self::new(StatusCode::CONFLICT, "mail_not_configured", message)
+            }
+            MailError::Message(_) => Self::invalid(message),
+            MailError::Delivery { .. } => {
+                Self::new(StatusCode::BAD_GATEWAY, "mail_delivery_failed", message)
+            }
+            MailError::TimedOut { .. } => {
+                Self::new(StatusCode::GATEWAY_TIMEOUT, "mail_timed_out", message)
+            }
+            MailError::Store(error) => error.into(),
         }
     }
 }
