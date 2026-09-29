@@ -450,8 +450,15 @@ fn is_quotable(text: &str, spaces: bool) -> bool {
     })
 }
 
-/// Refuse text holding [`EXPANSION`], which siphon-sip would expand once the trunk is rendered into
-/// its configuration. The message never repeats the text, so it serves for a password too.
+/// Refuse text holding [`EXPANSION`]. The message never repeats the text, so it serves for a password
+/// too.
+///
+/// **The reason is now weaker than it reads.** A trunk's credentials are no longer rendered into
+/// siphon-sip's configuration, where every `${NAME}` is expanded with no escape; they travel as JSON
+/// over the provisioning routes, and siphon-sip expands nothing in a source's answer (`expand_env_vars`
+/// is applied to the configuration file alone, read at v1.11.1). The refusal stays because migration
+/// 0015's CHECK constraints refuse it for the username and the realm as well, so relaxing it is a
+/// migration and its own decision, not a line removed here.
 fn refuse_expansion(field: &str, text: &str) -> Result<()> {
     if text.contains(EXPANSION) {
         return Err(Error::Invalid(format!(
@@ -1738,8 +1745,8 @@ mod tests {
 
     #[test]
     fn nothing_siphon_sips_configuration_would_expand_is_accepted() {
-        // siphon-sip expands every ${NAME} in its configuration and has no escape, and a trunk's
-        // credentials are rendered into it.
+        // siphon-sip expands every ${NAME} in its configuration and has no escape. A trunk's
+        // credentials no longer reach that file, so see `refuse_expansion` for why this still holds.
         for expanding in ["${HOME}", "office${", "a$${b}"] {
             let message = invalid_message(checked_username(Some(expanding)));
             assert!(message.contains("${"), "{message}");

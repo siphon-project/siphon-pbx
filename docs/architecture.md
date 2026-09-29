@@ -84,9 +84,22 @@ extension is busy, and a lamp it guessed at would be worse than none.
 - siphon-pbx **renders siphon-sip's configuration** from its own database onto a volume the siphon-sip
   container mounts, so an operator never edits a siphon YAML file. Settings that need siphon-sip to
   restart (listeners, TLS) are applied as an explicit, announced restart; everything else is applied at
-  runtime. For now `siphon-pbx init-telephony` writes it once as the stack starts, from the stack's
-  secrets and the address phones reach the machine at; it moves into the database with trunks and
-  the SIP domain.
+  runtime. `siphon-pbx init-telephony` writes it once as the stack starts, from the stack's secrets and
+  the address phones reach the machine at.
+- **What an administrator changes is not in that file.** siphon-sip polls siphon-pbx over the loopback
+  hop the two share for the carriers a call may be placed out through and for the trunks it registers
+  to, and reconciles what it holds against each answer, so a trunk added, edited, disabled or deleted in
+  the UI is followed without re-rendering anything and without restarting siphon-sip, which would drop
+  every phone's registration. The answer is the complete desired state and never a delta, and a
+  siphon-pbx that cannot read its trunks refuses the request rather than answering with none: an empty
+  answer means "de-register everything". Nothing of a trunk is written into the rendered file, and that
+  is load-bearing rather than tidy, because siphon-sip's reconcile owns only the entries it created and
+  would leave an address of record named in the file alone.
+- Both of those routes are internal: outside the tenant API, authenticated by the shared token the
+  REGISTER script already uses, and refusing any request that carries a browser `Origin`. The trunk one
+  hands over a password in the clear, which is what an outbound registration needs and what keeps the
+  sealing in siphon-pbx, so it is served only on the address siphon-sip reaches siphon-pbx on, its
+  answer is never cached, and neither the answer nor a password in it is ever logged.
 - siphon-sip reads secrets only literally or from its environment, so the **control token and the
   engine secret are in that file**. It is readable by root alone, on a volume only siphon-sip mounts.
 - **SIP credentials** live in siphon-pbx's Postgres. siphon-sip reads them for REGISTER through a
