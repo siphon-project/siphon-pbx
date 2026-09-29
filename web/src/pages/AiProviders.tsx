@@ -24,6 +24,7 @@ import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
+import { useViewing, whyReadOnly } from "../view";
 import {
   type AiModelForm,
   type AiProviderForm,
@@ -472,6 +473,7 @@ function ProviderEditor({
   const [error, setError] = useState<string | null>(null);
   const update = (changes: Partial<AiProviderForm>) => setForm((current) => ({ ...current, ...changes }));
   const problems = providerProblems(form, stored);
+  const readOnly = whyReadOnly(useViewing(), stored?.has_api_key ?? false);
   const url = speechUrl(form, kinds);
   const hosting = HOSTINGS.find((candidate) => candidate.value === form.hosting);
   // The rule the server also holds: a key only travels over TLS, or to a loopback address.
@@ -498,6 +500,12 @@ function ProviderEditor({
   return (
     <Modal title={stored ? `Change “${stored.name}”` : "Add a provider"} onClose={onClose} width={560}>
       <form className="stack" onSubmit={submit}>
+        {readOnly ? (
+          <div className="notice warn">
+            <Icon name="warning" />
+            <span>{readOnly}</span>
+          </div>
+        ) : null}
         <Field label="Name" hint="Yours, to tell it apart from another provider.">
           <input
             className="input"
@@ -593,7 +601,12 @@ function ProviderEditor({
           <button className="btn" type="button" onClick={onClose}>
             Cancel
           </button>
-          <button className="btn primary" type="submit" disabled={busy || problems.length > 0}>
+          <button
+            className="btn primary"
+            type="submit"
+            disabled={busy || problems.length > 0 || readOnly !== null}
+            title={readOnly ?? undefined}
+          >
             {busy ? "Saving…" : stored ? "Save" : "Add provider"}
           </button>
         </div>

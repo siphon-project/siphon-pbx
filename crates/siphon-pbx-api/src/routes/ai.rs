@@ -81,8 +81,9 @@ pub async fn update(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<ProviderSettings>,
 ) -> ApiResult<impl IntoResponse> {
-    // A provider's key is the carve-out; its name, kind and base URL are not. A stored key can only be
-    // replaced, never cleared, so a body carrying one is the whole of it.
+    // Sending a key is refused to an operator here, from the body alone. A provider that already holds one
+    // is refused to an operator as a whole by the core write: its base URL and kind are where the key is
+    // sent next. A provider holding no key stays an operator's to change.
     if body.api_key.is_some() {
         acting.may_set_a_secret()?;
     }

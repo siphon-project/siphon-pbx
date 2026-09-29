@@ -351,6 +351,11 @@ pub async fn set(
         )
         .await?
         .map(|row| row.get(0));
+    // The secret travels the other way, from the bot to us, so moving the endpoint hands it to nobody.
+    // But the endpoint is where the audio of every call the bot serves is streamed, and one rule for every
+    // record holding a secret is one rule nobody has to reason about per record: a bot holding one is the
+    // organisation's alone to change.
+    by.may_change_what_holds_a_secret("the voice bot", stored == Some(true))?;
     // Whether the stored secret stays, and what replaces it otherwise.
     let (keep, sealed) = match (secret.as_ref(), stored) {
         (Some(secret), _) => (false, Some(seal_secret(sealing_key(key)?, tenant, secret)?)),

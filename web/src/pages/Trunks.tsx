@@ -27,6 +27,7 @@ import {
   trunkProblems,
   trunkSettings,
 } from "../trunks";
+import { useViewing, whyReadOnly } from "../view";
 
 export function Trunks() {
   const [trunks, setTrunks] = useState<Trunk[] | null>(null);
@@ -380,6 +381,7 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const problems = trunkProblems(form, stored);
+  const readOnly = whyReadOnly(useViewing(), stored?.has_password ?? false);
   const digest = form.authentication === "digest";
   const update = (patch: Partial<TrunkForm>) => setForm({ ...form, ...patch });
 
@@ -404,6 +406,12 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
   return (
     <Modal title={stored ? `Trunk “${stored.name}”` : "Add trunk"} onClose={onClose} width={580}>
       <form className="stack" onSubmit={submit}>
+        {readOnly ? (
+          <div className="notice warn">
+            <Icon name="warning" />
+            <span>{readOnly}</span>
+          </div>
+        ) : null}
         <div className="grid-2">
           <Field label="Name">
             <input className="input" value={form.name} onChange={(event) => update({ name: event.target.value })} autoFocus />
@@ -612,7 +620,12 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
           <button className="btn" type="button" onClick={onClose}>
             Cancel
           </button>
-          <button className="btn primary" type="submit" disabled={busy || problems.length > 0}>
+          <button
+            className="btn primary"
+            type="submit"
+            disabled={busy || problems.length > 0 || readOnly !== null}
+            title={readOnly ?? undefined}
+          >
             {busy ? "Saving…" : stored ? "Save" : "Add trunk"}
           </button>
         </div>

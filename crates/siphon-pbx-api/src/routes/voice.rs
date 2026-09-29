@@ -69,7 +69,8 @@ pub async fn set(
     acting: Acting,
     ApiJson(body): ApiJson<VoiceBotSettings>,
 ) -> ApiResult<impl IntoResponse> {
-    // As for a provider's key: the bot's endpoint may be moved, its secret may not be set.
+    // As for a provider's key: an operator may not set the secret, and a bot that already holds one is
+    // refused to them as a whole by the core write. A bot holding no secret may still be moved.
     if body.secret.is_some() {
         acting.may_set_a_secret()?;
     }

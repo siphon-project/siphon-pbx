@@ -7,7 +7,7 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "./api/client";
 import type { ViewInfo } from "./api/types";
-import { CARVE_OUT_CODES, carveOutOf, minutesLeft, unavailable, whyUnavailable } from "./view";
+import { CARVE_OUT_CODES, carveOutOf, minutesLeft, unavailable, whyReadOnly, whyUnavailable } from "./view";
 
 const viewing: ViewInfo = { operator: "Robin Hale", expires_at: "2026-09-29T12:30:00Z" };
 const refusal = (code: string) => new ApiError(403, code, "refused", null);
@@ -69,5 +69,22 @@ describe("how long is left of a session", () => {
 
   it("is zero for an expiry that cannot be read, rather than NaN in the banner", () => {
     expect(minutesLeft("not a time", now("2026-09-29T12:00:00Z"))).toBe(0);
+  });
+});
+
+describe("a record holding a stored secret", () => {
+  it("is read-only to an operator acting as the organisation, and says why", () => {
+    const why = whyReadOnly(viewing, true);
+    expect(why).toMatch(/stored secret/);
+    expect(why).toMatch(/\.$/);
+  });
+
+  it("stays editable to an operator when it holds no secret, which is the control for the refusal", () => {
+    expect(whyReadOnly(viewing, false)).toBeNull();
+  });
+
+  it("stays editable to the organisation's own user, secret or not", () => {
+    expect(whyReadOnly(null, true)).toBeNull();
+    expect(whyReadOnly(null, false)).toBeNull();
   });
 });

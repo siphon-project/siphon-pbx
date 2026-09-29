@@ -25,13 +25,15 @@ use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::prompts;
 use siphon_pbx_core::registrations::{self, Binding};
 use siphon_pbx_core::seal::MasterKey;
+use siphon_pbx_core::sessions::SessionUser;
 use siphon_pbx_core::testing::TestDatabase;
 use siphon_pbx_core::trunk_hosts::{self, TrunkHosts};
 use siphon_pbx_core::trunks::{
     self, Authentication, Direction, DiversionHeaders, Identification, Password, Transport,
     TrunkSettings,
 };
-use siphon_pbx_core::{TenantId, flows, tenants};
+use siphon_pbx_core::users::Role;
+use siphon_pbx_core::{TenantId, UserId, flows, tenants};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId};
 use siphon_pbx_flow::model::{Block, Edge, Flow, FlowDirection, Inbound, Node, Position, port};
 use siphon_pbx_flow::schedule::ZoneName;
@@ -1088,10 +1090,20 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     // The last link of the outbound identity: what an administrator stored on the trunk is what the
     // route a call out is built from carries. The builder's two modes are covered by the actor's own
     // tests; this proves the setting reaches it from storage rather than being defaulted on the way.
-    let (test, tenant, operator) = set_up().await;
+    let (test, tenant, _operator) = set_up().await;
     let database = &test.database;
     let resolver = resolver_for(database);
     let key = MasterKey::new([7; 32]);
+    // The organisation's own administrator stores it: a trunk holding a password is closed to an operator
+    // acting as the organisation, since it decides where the password is sent.
+    let administrator = SessionUser {
+        user_id: UserId::new("00000000-0000-4000-8000-000000000201"),
+        tenant_id: tenant.clone(),
+        name: "Office Administrator".to_owned(),
+        email: "admin@example.com".to_owned(),
+        role: Role::Admin,
+    };
+    let by = Actor::User(&administrator);
     let settings = |carrier_identifies_us_by| TrunkSettings {
         name: "Registrar".to_owned(),
         direction: Direction::Outbound,
@@ -1110,7 +1122,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     };
     let trunk = trunks::create(
         database,
-        Actor::Operator(&operator),
+        by,
         &tenant,
         Some(&key),
         &settings(Identification::PresentedNumber),
@@ -1124,7 +1136,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     ] {
         trunks::update(
             database,
-            Actor::Operator(&operator),
+            by,
             &tenant,
             Some(&key),
             &trunk.id,

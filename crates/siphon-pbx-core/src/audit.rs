@@ -51,6 +51,29 @@ impl Actor<'_> {
             Self::Operator(operator) => &operator.name,
         }
     }
+
+    /// Refuse an operator's change to a `what` that holds a sealed secret, whatever the change is.
+    ///
+    /// A record holding a secret decides where that secret goes: a trunk's host, port and transport are
+    /// where its password is sent, a provider's base URL and kind are where its key is sent. Carving out only
+    /// the secret itself, as setting or clearing one is, would leave an operator acting as the organisation
+    /// free to keep the secret and move it to a host of their choosing, so the next registration or
+    /// generation hands it over. The whole record is closed rather than a list of the fields that move it,
+    /// so no field added later can reopen the path by being left off such a list.
+    ///
+    /// It is decided here, against the row the write has already locked, rather than in the API before the
+    /// write, so an administrator storing a secret while an operator's change is in flight cannot slip it
+    /// through between a check and the write. A record with no secret stays an operator's to change.
+    pub(crate) fn may_change_what_holds_a_secret(
+        self,
+        what: &'static str,
+        holds_one: bool,
+    ) -> Result<()> {
+        match (self, holds_one) {
+            (Self::Operator(_), true) => Err(Error::HoldsASecret(what)),
+            (Self::User(_) | Self::Operator(_), _) => Ok(()),
+        }
+    }
 }
 
 impl<'a> Actor<'a> {

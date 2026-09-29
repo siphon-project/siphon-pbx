@@ -9319,28 +9319,6 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
             format!("/api/v1/mailboxes/{mailbox_id}"),
             json!({ "name": "Renamed by the operator" }),
         ),
-        (
-            "PUT",
-            format!("/api/v1/trunks/{trunk_id}"),
-            json!({
-                "name": "Carrier", "direction": "both", "host": "other.registrar.example.com",
-                "transport": "tls", "authentication": "digest",
-                "username": "office", "registers": true
-            }),
-        ),
-        (
-            "PUT",
-            format!("/api/v1/ai/providers/{provider_id}"),
-            json!({
-                "name": "Speech", "kind": "cartesia", "hosting": "cloud",
-                "base_url": "https://other.example.com",
-            }),
-        ),
-        (
-            "PUT",
-            "/api/v1/voice-bot".to_owned(),
-            json!({ "endpoint": "wss://bot.example.com/other-calls" }),
-        ),
     ] {
         let allowed = inside.json(method, &path, body).await;
         assert!(
@@ -9414,7 +9392,40 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
         token_revoked.body
     );
     assert_eq!(error_code(&token_revoked), "secret_in_a_view");
-    // The trunk's host moved above; its password may not, on the very same endpoint.
+    // A record holding a secret is closed to the operator as a whole: moving it would send the stored
+    // secret somewhere of the operator's choosing. Each has its own test, with the operator moving the same
+    // record while it holds no secret beside it; here it is one more refusal of the family.
+    for (path, body) in [
+        (
+            format!("/api/v1/trunks/{trunk_id}"),
+            json!({
+                "name": "Carrier", "direction": "both", "host": "other.registrar.example.com",
+                "transport": "tls", "authentication": "digest",
+                "username": "office", "registers": true
+            }),
+        ),
+        (
+            format!("/api/v1/ai/providers/{provider_id}"),
+            json!({
+                "name": "Speech", "kind": "cartesia", "hosting": "cloud",
+                "base_url": "https://other.example.com",
+            }),
+        ),
+        (
+            "/api/v1/voice-bot".to_owned(),
+            json!({ "endpoint": "wss://bot.example.com/other-calls" }),
+        ),
+    ] {
+        let moved = inside.json("PUT", &path, body).await;
+        assert_eq!(
+            moved.status,
+            StatusCode::FORBIDDEN,
+            "{path}: {}",
+            moved.body
+        );
+        assert_eq!(error_code(&moved), "secret_in_a_view", "{path}");
+    }
+    // Nor may the password be replaced, on the very same endpoint.
     let password = inside
         .json(
             "PUT",
@@ -9673,6 +9684,240 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
             .status,
         StatusCode::OK
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// Send `body` to `path` as `app` and insist it succeeded.
+async fn put_succeeds(app: &mut App, path: &str, body: Value) -> Value {
+    let reply = app.json("PUT", path, body).await;
+    assert_eq!(reply.status, StatusCode::OK, "PUT {path}: {}", reply.body);
+    reply.body
+}
+
+/// Send `body` to `path` as `app` and insist it was refused as touching a secret inside a view.
+async fn put_is_refused_as_a_secret(app: &mut App, path: &str, body: Value) {
+    let reply = app.json("PUT", path, body).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::FORBIDDEN,
+        "PUT {path}: {}",
+        reply.body
+    );
+    assert_eq!(error_code(&reply), "secret_in_a_view", "PUT {path}");
+}
+
+#[tokio::test]
+async fn an_operator_acting_as_the_organisation_cannot_move_a_trunk_that_holds_a_password() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let settings = |host: &str, port: u16, transport: &str, name: &str| {
+        json!({
+            "name": name, "direction": "both", "host": host, "port": port,
+            "transport": transport, "authentication": "digest",
+            "username": "office", "registers": true
+        })
+    };
+
+    // A trunk recognised by its source network holds no secret, so everything about it stays an operator's
+    // to change: the control that shows the refusals below are about the password and nothing else.
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            json!({
+                "name": "Carrier", "direction": "both", "host": "registrar.example.com",
+                "transport": "udp", "authentication": "ip",
+                "source_networks": ["198.51.100.0/24"], "registers": false
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let path = format!(
+        "/api/v1/trunks/{}",
+        created.body["id"].as_str().expect("id")
+    );
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let moved = put_succeeds(
+        &mut inside,
+        &path,
+        json!({
+            "name": "Carrier", "direction": "both", "host": "moved.example.com",
+            "transport": "udp", "authentication": "ip",
+            "source_networks": ["198.51.100.0/24"], "registers": false
+        }),
+    )
+    .await;
+    assert_eq!(moved["host"], "moved.example.com");
+
+    // The organisation gives the trunk a password. From here on the trunk decides where that password is
+    // sent, so an operator may change none of it.
+    let mut with_password = settings("registrar.example.com", 5061, "tls", "Carrier");
+    with_password["password"] = json!("the carrier's secret");
+    let with_password = put_succeeds(&mut office, &path, with_password).await;
+    assert_eq!(with_password["has_password"], true);
+
+    for attempt in [
+        // The host, which is the whole of the exfiltration.
+        settings("collector.example.net", 5061, "tls", "Carrier"),
+        // The port and the transport, which move it too: a plain transport would carry it in clear.
+        settings("registrar.example.com", 5099, "tls", "Carrier"),
+        settings("registrar.example.com", 5061, "udp", "Carrier"),
+        // And nothing else either: the record is read-only as a whole, so no field can have been missed
+        // from a list of the ones that move it.
+        settings(
+            "registrar.example.com",
+            5061,
+            "tls",
+            "Renamed by the operator",
+        ),
+    ] {
+        put_is_refused_as_a_secret(&mut inside, &path, attempt).await;
+    }
+    let stored = office.get(&path).await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.body["host"], "registrar.example.com");
+    assert_eq!(stored.body["port"], 5061);
+    assert_eq!(stored.body["transport"], "tls");
+    assert_eq!(stored.body["name"], "Carrier");
+    assert_eq!(stored.body["has_password"], true);
+
+    // THE POSITIVE CONTROL, on the same trunk and the same path: the organisation's own administrator moves
+    // it, keeping the password.
+    let theirs = put_succeeds(
+        &mut office,
+        &path,
+        settings("collector.example.net", 5061, "tls", "Carrier"),
+    )
+    .await;
+    assert_eq!(theirs["host"], "collector.example.net");
+    assert_eq!(theirs["has_password"], true);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_acting_as_the_organisation_cannot_move_an_ai_provider_that_holds_a_key() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let settings = |kind: &str, base_url: &str, name: &str| json!({ "name": name, "kind": kind, "hosting": "local", "base_url": base_url });
+
+    // A provider with no key holds nothing to send anywhere, so an operator may still move it: the control
+    // that shows the refusals below are about the key.
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            settings("deepgram", "https://speech.example.com", "Speech"),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["has_api_key"], false);
+    let path = format!(
+        "/api/v1/ai/providers/{}",
+        created.body["id"].as_str().expect("id")
+    );
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let moved = put_succeeds(
+        &mut inside,
+        &path,
+        settings("deepgram", "https://moved.example.com", "Speech"),
+    )
+    .await;
+    assert_eq!(moved["base_url"], "https://moved.example.com");
+
+    // The organisation gives it a key. The next generation sends that key to the base URL, so an operator
+    // may change nothing about the provider from here on.
+    let mut keyed = settings("deepgram", "https://speech.example.com", "Speech");
+    keyed["api_key"] = json!("the-organisations-key");
+    let with_key = put_succeeds(&mut office, &path, keyed).await;
+    assert_eq!(with_key["has_api_key"], true);
+
+    for attempt in [
+        // The base URL, which is the whole of the exfiltration.
+        settings("deepgram", "https://collector.example.net", "Speech"),
+        // The kind, which decides the path and the header the key goes out in.
+        settings("cartesia", "https://speech.example.com", "Speech"),
+        // And nothing else either: the record is read-only as a whole.
+        settings(
+            "deepgram",
+            "https://speech.example.com",
+            "Renamed by the operator",
+        ),
+    ] {
+        put_is_refused_as_a_secret(&mut inside, &path, attempt).await;
+    }
+    let stored = office.get(&path).await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.body["base_url"], "https://speech.example.com");
+    assert_eq!(stored.body["kind"], "deepgram");
+    assert_eq!(stored.body["name"], "Speech");
+    assert_eq!(stored.body["has_api_key"], true);
+
+    // THE POSITIVE CONTROL, on the same provider and the same path: the organisation moves it, keeping the
+    // key.
+    let theirs = put_succeeds(
+        &mut office,
+        &path,
+        settings("deepgram", "https://collector.example.net", "Speech"),
+    )
+    .await;
+    assert_eq!(theirs["base_url"], "https://collector.example.net");
+    assert_eq!(theirs["has_api_key"], true);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_acting_as_the_organisation_cannot_move_a_voice_bot_that_holds_a_secret() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let path = "/api/v1/voice-bot";
+
+    // A bot with no secret: an operator may still move it, which is the control for the refusal below.
+    put_succeeds(
+        &mut office,
+        path,
+        json!({ "endpoint": "wss://bot.example.com/calls" }),
+    )
+    .await;
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let moved = put_succeeds(
+        &mut inside,
+        path,
+        json!({ "endpoint": "wss://moved.example.com/calls" }),
+    )
+    .await;
+    assert_eq!(moved["endpoint"], "wss://moved.example.com/calls");
+
+    // The organisation gives it a secret, and from then on the bot is read-only to an operator.
+    let with_secret = put_succeeds(
+        &mut office,
+        path,
+        json!({ "endpoint": "wss://bot.example.com/calls", "secret": "the-organisations-bot-secret" }),
+    )
+    .await;
+    assert_eq!(with_secret["has_secret"], true);
+    put_is_refused_as_a_secret(
+        &mut inside,
+        path,
+        json!({ "endpoint": "wss://collector.example.net/calls" }),
+    )
+    .await;
+    let stored = office.get(path).await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.body["endpoint"], "wss://bot.example.com/calls");
+    assert_eq!(stored.body["has_secret"], true);
+
+    // THE POSITIVE CONTROL, on the same path: the organisation moves its own bot and keeps the secret.
+    let theirs = put_succeeds(
+        &mut office,
+        path,
+        json!({ "endpoint": "wss://collector.example.net/calls" }),
+    )
+    .await;
+    assert_eq!(theirs["endpoint"], "wss://collector.example.net/calls");
+    assert_eq!(theirs["has_secret"], true);
     test.finish().await.expect("cleanup");
 }
 

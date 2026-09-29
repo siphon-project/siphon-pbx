@@ -6,7 +6,7 @@
 //!
 //! A third cookie holds an operator acting as an organisation ([`siphon_pbx_core::views`]), on that
 //! organisation's own hostname. **Who can reach which handler is decided here, by which extractor each
-//! handler takes**, and that is the whole enforcement:
+//! handler takes**, and that is the enforcement, with the one exception set out below:
 //!
 //! - [`Acting`] resolves one of the organisation's administrators *or* an operator acting as it, and says
 //!   which, so the change is recorded in the organisation's audit log against whoever really made it.
@@ -24,6 +24,11 @@
 //! extractor in [`MembersToo`], and a handler added later is an administrator's unless somebody decides
 //! otherwise. A handler opted in reads through the extractor's [`Viewer`], and the core query it calls
 //! shows a member only what is theirs.
+//!
+//! One rule is not decided here, because it needs the stored row rather than the request: a trunk, an AI
+//! provider or the voice bot that holds a secret cannot be changed at all by an operator acting as the
+//! organisation, since the record decides where the secret is sent. The core write refuses it against the
+//! row it has locked, and it is answered as [`Refused::ASecret`].
 //!
 //! **Adding a handler is choosing one of these.** A handler that deletes, that touches a credential or a
 //! secret, or that opens what a caller said must not take [`Acting`].
@@ -140,8 +145,9 @@ pub enum Refused {
     /// It destroys something. An operator may change an organisation's configuration and not throw any
     /// of it away: a deletion is what nobody can undo for them afterwards.
     Destroying,
-    /// It issues, rotates or revokes a credential or a secret. These are the ones that would let an
-    /// operator act as the organisation *after* the session ends, outside all of this.
+    /// It issues, rotates or revokes a credential or a secret, or changes a record that holds one. The
+    /// first are the ones that would let an operator act as the organisation *after* the session ends,
+    /// outside all of this; the second would let them keep the secret and send it somewhere of their own.
     ASecret,
     /// It opens what a caller said: a voicemail recording, a transcript or a summary. Recorded human
     /// speech is a different category from configuration, and the metadata beside it is not carved out:
@@ -171,7 +177,7 @@ impl Refused {
                 "nothing can be deleted while acting as the organisation from the operator console. Ask the organisation to delete it."
             }
             Self::ASecret => {
-                "credentials and secrets cannot be issued, rotated or revoked while acting as the organisation from the operator console: they would still work after the session ends. Ask the organisation to change them."
+                "credentials and secrets cannot be issued, rotated or revoked while acting as the organisation from the operator console, and a trunk, provider or voice bot holding one cannot be changed: a secret would still work after the session ends, and a moved record would send the stored one elsewhere. Ask the organisation to change them."
             }
             Self::CallContent => {
                 "recorded audio, transcripts and summaries cannot be opened while acting as the organisation from the operator console. Which messages and calls there are is here; what was said in them is not."
@@ -339,7 +345,8 @@ refusing_members!(Destroying);
 /// operator acting as the organisation is refused with [`Refused::ASecret`].
 ///
 /// A write that only *may* carry a secret (a trunk, an AI provider, the voice bot) takes [`Acting`]
-/// instead and calls [`Acting::may_set_a_secret`] when the request it was sent actually carries one.
+/// instead and calls [`Acting::may_set_a_secret`] when the request it was sent actually carries one. Such
+/// a record that already holds a secret is closed to an operator as a whole, by the core write itself.
 pub struct HandlingASecret(pub SessionUser);
 
 impl OfTheOrganisation for HandlingASecret {
@@ -411,11 +418,13 @@ impl Acting {
     /// Refuse the request when an operator is making it and it sets or clears one of the organisation's
     /// stored secrets: a trunk's password, an AI provider's key, the voice bot's secret.
     ///
-    /// These records are not carved out as a whole, because everything else about them is what anybody
-    /// diagnosing an organisation actually needs to change: the carrier host, the endpoint, the base URL.
-    /// Only the secret is, and for the reason the whole family is: it would go on working long after the
-    /// session ended. The handler calls this when the body it was sent really carries one, so it stays a
-    /// decision about this request rather than about the endpoint.
+    /// This is the half of the rule the request alone decides: a body carrying a new secret. The other
+    /// half is about what is stored: **a record that already holds a secret may not be changed at all by
+    /// an operator**, because its host, port, transport, base URL or kind decide where that secret is sent
+    /// next, and keeping the secret while moving the record would hand it to a host the operator chose.
+    /// That half is enforced in the core write, against the row it has locked (see `Error::HoldsASecret`),
+    /// and answered with the same code. A record holding no secret stays an operator's to change, which
+    /// keeps a carrier host or an endpoint fixable where there is nothing to send anywhere.
     pub fn may_set_a_secret(&self) -> Result<(), ApiError> {
         match self {
             Self::TheOrganisationsUser(_) => Ok(()),

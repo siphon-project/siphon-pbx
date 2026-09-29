@@ -27,6 +27,14 @@ pub enum Error {
         "the master key is missing: without it an authenticator app's secret can be neither stored nor checked; configure master_key_file (init-secrets creates the key)"
     )]
     MasterKeyMissing,
+    /// An operator tried to change a record while it holds a sealed secret: a trunk's password, an AI
+    /// provider's key, the voice bot's secret. Only the organisation's own user may change such a record,
+    /// because everything about it (the host, the port, the transport, the base URL, the kind) decides
+    /// where the secret is sent next.
+    #[error(
+        "{0} holds a stored secret, so only the organisation can change it: it decides where the secret is sent"
+    )]
+    HoldsASecret(&'static str),
 }
 
 /// A core result.

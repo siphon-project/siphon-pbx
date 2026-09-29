@@ -12,6 +12,7 @@ import { toast, toastError } from "../components/Toasts";
 import { TwoStepSignIn } from "../components/TwoStepSignIn";
 import { avatarTint, initials } from "../format";
 import { timeZones } from "../timezones";
+import { useViewing, whyReadOnly } from "../view";
 import {
   blankVoiceBotForm,
   endpointHost,
@@ -177,6 +178,7 @@ function VoiceBotCard() {
   }, [load]);
 
   const problems = voiceBotProblems(form, stored?.has_secret ?? false);
+  const readOnly = whyReadOnly(useViewing(), stored?.has_secret ?? false);
   const host = endpointHost(form.endpoint);
 
   const save = async () => {
@@ -260,7 +262,12 @@ function VoiceBotCard() {
           onChange={(event) => setForm({ ...form, secret: event.target.value })}
         />
       </Field>
-      {problems.length ? (
+      {readOnly ? (
+        <div className="notice warn">
+          <Icon name="warning" />
+          <span>{readOnly}</span>
+        </div>
+      ) : problems.length ? (
         <div className="notice warn">
           <Icon name="warning" />
           <span>{problems[0]}</span>
@@ -270,7 +277,8 @@ function VoiceBotCard() {
         <button
           className="btn primary"
           type="button"
-          disabled={busy || problems.length > 0}
+          disabled={busy || problems.length > 0 || readOnly !== null}
+          title={readOnly ?? undefined}
           onClick={() => void save()}
         >
           {busy ? "Saving…" : "Save"}

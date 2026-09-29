@@ -855,6 +855,9 @@ pub async fn update(
         .await?
         .ok_or(Error::NotFound("ai provider"))?
         .get(0);
+    // Its base URL and kind are where, and how, the key goes, so a provider holding one is the
+    // organisation's alone to change.
+    by.may_change_what_holds_a_secret("the provider", has_api_key)?;
     // Whether the stored key stays, and what replaces it otherwise.
     let (keep, sealed) = match (checked.api_key.as_ref(), has_api_key, checked.hosting) {
         (Some(api_key), _, _) => (false, Some(seal_api_key(sealing_key(key)?, id, api_key)?)),

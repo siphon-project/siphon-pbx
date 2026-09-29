@@ -104,16 +104,24 @@ every other rule above keeps, so it is built to be bounded, attributable and vis
   id and name (`actor_kind = 'operator'`), never against one of the organisation's users. An organisation
   reading its own log can tell a change it did not make from one it did.
 - **Three things are refused even so**, server-side: by which extractor each handler takes, and for the
-  three records whose secret is only part of them, by a check in the handler on the change being asked for.
+  three records whose secret is only part of them, by a check on the change being asked for and on what
+  the record already holds.
   Each answers 403 with its own code, so the console can show the control as unavailable rather than let it
   fail:
   - `destructive_in_a_view` — deleting anything. A deletion is what nobody can undo afterwards.
   - `secret_in_a_view` — issuing, rotating or revoking a credential or a secret: a phone's SIP password, a
     provisioning link, an API token, a trunk's password, an AI provider's key, the voice bot's secret.
     These are the ones that would let an operator act as the organisation **after** the session ended,
-    outside all of this. Whatever else those records hold may still be changed, which is what leaves a
-    carrier host or a provider's endpoint fixable. For a trunk that means both ways its stored password
-    changes are refused: sending a new one, and moving the trunk to authentication by IP, which clears it.
+    outside all of this.
+
+    **A trunk, an AI provider or the voice bot that holds a stored secret cannot be changed at all**, and
+    answers the same code. Its host, port, transport, base URL or kind decide where that secret is sent
+    next, so keeping the secret while moving the record would hand it to a host the operator chose at the
+    next registration or generation. The whole record is closed rather than a list of the fields that move
+    it, so a field added later cannot reopen the path by being left off such a list. The check runs inside
+    the write, against the row it has locked, so it cannot be raced by the organisation storing a secret at
+    the same moment. The same record holding **no** secret stays an operator's to change, which is what
+    leaves a carrier known by its network, or a provider without a key, fixable from inside.
   - `call_content_in_a_view` — opening a voicemail recording, a transcript or a summary. The metadata beside
     them is read: which messages there are, who left them and when, and which calls there were.
 - **Visible while it lasts.** A banner on every screen names the organisation and the operator, counts the

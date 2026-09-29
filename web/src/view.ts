@@ -48,6 +48,18 @@ export function whyUnavailable(carveOut: CarveOut): string {
   }
 }
 
+/**
+ * Why a record holding a stored secret (a trunk's password, a provider's key, the voice bot's secret) cannot
+ * be saved, or null when it can. To an operator acting as the organisation such a record is read-only as a
+ * whole: its host, base URL or endpoint decide where the secret goes, so moving it while keeping the secret
+ * would send the secret somewhere else. A record holding no secret stays theirs to change.
+ */
+export function whyReadOnly(viewing: ViewInfo | null, holdsASecret: boolean): string | null {
+  return viewing && holdsASecret
+    ? "Read-only while acting as this organisation: it holds a stored secret, and changing it could send that secret somewhere else. Ask the organisation to change it."
+    : null;
+}
+
 /** The props that make a control unavailable and say why, or nothing at all outside a session. */
 export function unavailable(
   viewing: ViewInfo | null,

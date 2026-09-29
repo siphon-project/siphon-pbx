@@ -9,6 +9,8 @@ use serde::Serialize;
 use siphon_pbx_core::Error;
 use siphon_pbx_core::passkeys::PasskeyRefusal;
 
+use crate::session::Refused;
+
 /// An error on its way to the client.
 #[derive(Debug)]
 pub struct ApiError {
@@ -166,6 +168,9 @@ impl From<Error> for ApiError {
                     "the server could not complete the request",
                 )
             }
+            // The same refusal, and the same code, as every other secret an operator acting as the
+            // organisation is kept from: the console shows it the same way.
+            Error::HoldsASecret(_) => Refused::ASecret.into(),
             // How this siphon-pbx is set up, not the request: said as it is, since only whoever runs it
             // can fix it.
             error @ Error::MasterKeyMissing => {

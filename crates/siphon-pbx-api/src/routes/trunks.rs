@@ -85,16 +85,12 @@ pub async fn update(
     ApiJson(body): ApiJson<TrunkSettings>,
 ) -> ApiResult<impl IntoResponse> {
     let id = TrunkId::new(id);
-    // The two ways a trunk write changes the stored password: sending one replaces it, and moving the trunk
-    // to authentication by IP clears it. Everything else about the trunk is an ordinary change, which is
-    // what leaves the carrier host fixable from inside the organisation.
-    let replaces_it = body.password.is_some();
-    let clears_it = !replaces_it
-        && body.authentication == Authentication::Ip
-        && trunks::get(&state.database, acting.organisation(), &id)
-            .await?
-            .has_password;
-    if replaces_it || clears_it {
+    // Sending a password is refused to an operator here, from the body alone. A trunk that already holds
+    // one is refused to an operator as a whole by the core write, against the row it locks: its host, port
+    // and transport are where that password is sent, and clearing it by moving to authentication by IP is
+    // a change to it like any other. A trunk holding no password stays fixable from inside the
+    // organisation.
+    if body.password.is_some() {
         acting.may_set_a_secret()?;
     }
     let updated = trunks::update(

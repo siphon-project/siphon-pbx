@@ -1273,6 +1273,9 @@ pub async fn update(
         .await?
         .ok_or(Error::NotFound("trunk"))?
         .get(0);
+    // Its host, port and transport are where the password goes, so a trunk holding one is the
+    // organisation's alone to change. This covers clearing it by moving to authentication by IP as well.
+    by.may_change_what_holds_a_secret("the trunk", has_password)?;
     // Whether the stored password stays, and what replaces it otherwise: a new one sealed, or none.
     let (keep, sealed) = match (key, checked.password) {
         (Some(key), Some(password)) => (false, Some(seal_password(key, id, password)?)),

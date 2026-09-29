@@ -15794,3 +15794,187 @@ async fn a_member_reads_only_the_voicemail_of_the_extensions_they_hold() {
     );
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
+    use siphon_pbx_core::voice_bots::{self, BotSecret, VoiceBotSettings};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let organisation = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let acting_as_it = Actor::Operator(&operator);
+    let key = MasterKey::new([0x5a; 32]);
+    let refused_as_holding_a_secret = |result: Result<(), Error>, what: &str| match result {
+        Err(Error::HoldsASecret(_)) => {}
+        other => panic!("{what}: expected a refusal, got {other:?}"),
+    };
+
+    // A trunk: its host is where its password is sent.
+    let trunk = trunks::create(
+        database,
+        organisation,
+        &tenant,
+        Some(&key),
+        &digest_trunk("Carrier", Some("the carrier's secret")),
+    )
+    .await
+    .expect("trunk");
+    let moved_trunk = TrunkSettings {
+        host: "collector.example.net".to_owned(),
+        ..digest_trunk("Carrier", None)
+    };
+    refused_as_holding_a_secret(
+        trunks::update(
+            database,
+            acting_as_it,
+            &tenant,
+            Some(&key),
+            &trunk.id,
+            &moved_trunk,
+        )
+        .await
+        .map(drop),
+        "trunk",
+    );
+    let stored = trunks::get(database, &tenant, &trunk.id)
+        .await
+        .expect("trunk");
+    assert_eq!(stored.host.as_str(), "registrar.example.com");
+    // The same write by the organisation goes through, and keeps the password.
+    let theirs = trunks::update(
+        database,
+        organisation,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &moved_trunk,
+    )
+    .await
+    .expect("the organisation moves its trunk");
+    assert_eq!(theirs.host.as_str(), "collector.example.net");
+    assert!(theirs.has_password);
+
+    // A provider: its base URL is where its key is sent.
+    let provider = providers::create(
+        database,
+        organisation,
+        &tenant,
+        Some(&key),
+        &provider_settings(
+            "Speech",
+            ProviderKind::Cartesia,
+            Hosting::Cloud,
+            "https://api.example.com",
+            Some("sk_the_organisations_own_key"),
+        ),
+    )
+    .await
+    .expect("provider");
+    let moved_provider = provider_settings(
+        "Speech",
+        ProviderKind::Cartesia,
+        Hosting::Cloud,
+        "https://collector.example.net",
+        None,
+    );
+    refused_as_holding_a_secret(
+        providers::update(
+            database,
+            acting_as_it,
+            &tenant,
+            Some(&key),
+            &provider.id,
+            &moved_provider,
+        )
+        .await
+        .map(drop),
+        "provider",
+    );
+    let stored = providers::get(database, &tenant, &provider.id)
+        .await
+        .expect("provider");
+    assert_eq!(stored.base_url, "https://api.example.com");
+    let theirs = providers::update(
+        database,
+        organisation,
+        &tenant,
+        Some(&key),
+        &provider.id,
+        &moved_provider,
+    )
+    .await
+    .expect("the organisation moves its provider");
+    assert_eq!(theirs.base_url, "https://collector.example.net");
+    assert!(theirs.has_api_key);
+
+    // The voice bot: one rule for every record holding a secret.
+    voice_bots::set(
+        database,
+        organisation,
+        &tenant,
+        Some(&key),
+        &VoiceBotSettings {
+            endpoint: "wss://bot.example.com/calls".to_owned(),
+            secret: Some(BotSecret::new("the-organisations-bot-secret")),
+        },
+    )
+    .await
+    .expect("bot");
+    let moved_bot = VoiceBotSettings {
+        endpoint: "wss://collector.example.net/calls".to_owned(),
+        secret: None,
+    };
+    refused_as_holding_a_secret(
+        voice_bots::set(database, acting_as_it, &tenant, Some(&key), &moved_bot)
+            .await
+            .map(drop),
+        "voice bot",
+    );
+    let stored = voice_bots::get(database, &tenant)
+        .await
+        .expect("bot")
+        .expect("a bot");
+    assert_eq!(stored.endpoint, "wss://bot.example.com/calls");
+    let theirs = voice_bots::set(database, organisation, &tenant, Some(&key), &moved_bot)
+        .await
+        .expect("the organisation moves its bot");
+    assert_eq!(theirs.endpoint, "wss://collector.example.net/calls");
+    assert!(theirs.has_secret);
+
+    // A record holding no secret stays an operator's to change: the refusals above are about the secret.
+    let bare = providers::create(
+        database,
+        organisation,
+        &tenant,
+        Some(&key),
+        &provider_settings(
+            "Our own box",
+            ProviderKind::Deepgram,
+            Hosting::Local,
+            "https://speech.example.com",
+            None,
+        ),
+    )
+    .await
+    .expect("keyless provider");
+    let moved = providers::update(
+        database,
+        acting_as_it,
+        &tenant,
+        Some(&key),
+        &bare.id,
+        &provider_settings(
+            "Our own box",
+            ProviderKind::Deepgram,
+            Hosting::Local,
+            "https://moved.example.com",
+            None,
+        ),
+    )
+    .await
+    .expect("an operator moves a provider with no key");
+    assert_eq!(moved.base_url, "https://moved.example.com");
+    test.finish().await.expect("cleanup");
+}
