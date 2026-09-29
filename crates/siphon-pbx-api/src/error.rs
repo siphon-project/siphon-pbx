@@ -125,6 +125,11 @@ impl ApiError {
     pub fn status(&self) -> StatusCode {
         self.status
     }
+
+    /// The code the answer carries, which is what a client keys its handling on.
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
 }
 
 impl From<Error> for ApiError {

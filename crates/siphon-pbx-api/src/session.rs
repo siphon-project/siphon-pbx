@@ -431,6 +431,51 @@ mod tests {
     }
 
     #[test]
+    fn a_view_of_an_organisation_is_its_own_cookie_and_never_read_as_a_users() {
+        // Both live on the same hostname, so a browser can hold one of each: an administrator's own session
+        // and, in another window, an operator acting as the organisation. Reading either for the other would
+        // hand one of them the other's rights.
+        let both = cookies(&["siphon_pbx_session=00ff; siphon_pbx_view=abcd"]);
+        assert_eq!(token(&both, SESSION_COOKIE), Some("00ff".to_owned()));
+        assert_eq!(token(&both, VIEW_COOKIE), Some("abcd".to_owned()));
+        assert_eq!(
+            token(&cookies(&["siphon_pbx_view=abcd"]), SESSION_COOKIE),
+            None
+        );
+        assert_eq!(
+            token(&cookies(&["siphon_pbx_session=00ff"]), VIEW_COOKIE),
+            None
+        );
+        assert_eq!(view_cookie(false), VIEW_COOKIE);
+        assert_eq!(view_cookie(true), "__Host-siphon_pbx_view");
+    }
+
+    #[test]
+    fn each_refusal_has_a_code_of_its_own_and_says_what_to_do() {
+        // The console shows a different control as unavailable for each, so two of them sharing a code
+        // would make one of them unactionable.
+        let all = [
+            Refused::Destroying,
+            Refused::ASecret,
+            Refused::CallContent,
+            Refused::OwnAccount,
+        ];
+        let mut codes: Vec<&str> = all.iter().map(|refused| refused.code()).collect();
+        codes.sort_unstable();
+        let mut distinct = codes.clone();
+        distinct.dedup();
+        assert_eq!(codes, distinct, "two refusals share a code");
+        for refused in all {
+            let error = ApiError::from(refused);
+            // 403, not 401: the session is good, and the page signs nobody out on a 403.
+            assert_eq!(error.status(), StatusCode::FORBIDDEN, "{refused:?}");
+            assert_eq!(error.code(), refused.code(), "{refused:?}");
+            assert!(refused.message().ends_with('.'), "{refused:?}");
+            assert!(refused.message().len() > 40, "{refused:?}");
+        }
+    }
+
+    #[test]
     fn a_secure_cookie_is_bound_to_the_host_that_set_it() {
         assert_eq!(session_cookie(false), SESSION_COOKIE);
         assert_eq!(operator_cookie(false), OPERATOR_COOKIE);
