@@ -70,6 +70,17 @@ pub trait CallControl: Send + Sync + 'static {
     /// own phones signals a LAN address it never sends from while a carrier signals an address its media
     /// really leaves. Getting it wrong here is a prompt nobody hears and a recording with no audio in it.
     /// See [`siphon_pbx_core::siphon_sip::PHONE_ANCHOR_PROFILE`].
+    ///
+    /// **Issued once per call and never on a call that already has an answer, which siphon-rtp 0.10.0
+    /// made load-bearing.** `answer_local` used to register its single-leg call on top of whatever was
+    /// there, so one sent on what was really a two-party relay cut the far party's audio and orphaned the
+    /// relay's ports; it now refuses with `call-has-a-far-leg` and leaves the call untouched, and
+    /// re-answering the client's own single-leg call goes through the `delete` path. Two things in this
+    /// crate can send it — this verb and [`Self::answer_with_bot`] — and both are reached only while the
+    /// call is unanswered: the executor asks for an answer once and remembers it, and a voice block on an
+    /// answered call takes [`Self::attach_bot`] instead. The live proof that a *failed* dial leaves no far
+    /// leg behind is the ring-then-voicemail scenario in the telephony e2e, where the ring builds one,
+    /// nobody answers, and the mailbox then answers the caller anchored.
     fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_>;
     /// Play a prompt to the answered caller: `path` is a WAV on the volume the media engine reads,
     /// which it opens itself and transcodes to the caller's codec.
@@ -151,28 +162,54 @@ pub trait CallControl: Send + Sync + 'static {
     /// the leg's audio into linear PCM for the bot and encodes the bot's audio back into RTP toward the
     /// caller. The bot never sees RTP, a codec or a jitter buffer, and never touches the call.
     ///
-    /// **Answering and attaching are one act, and they have to be.** siphon-rtp will not take over a leg
-    /// it has already answered locally — a takeover displaces a two-party relay and hands it back on
-    /// detach, and a single-leg anchor has no relay to displace and no second party to hand it back to
-    /// (`ws-takeover-not-answered`, siphon-rtp 0.9.x). The engine's own advice is to negotiate the
-    /// takeover instead, which is what this does: `answer {profile, ws_uri}`. The consequence for a flow
-    /// is that a voice block has to be the block that answers the call, and one placed after a prompt
-    /// cannot be served at all — which is why the validator refuses to draw one there.
-    ///
-    /// `received_from`, echo cancellation and the detector are all properties of the answer rather than
-    /// of a bridge bolted on afterwards, so they come from the profile named here.
+    /// **Answering and attaching are one act here, and only on a call nobody has answered yet.** A
+    /// takeover negotiated in the `200` is the whole of the caller's media path from the first packet, so
+    /// `received_from`, the canceller, the detector and the wire rate are all properties of the answer
+    /// and come from the profile named here. A call the flow has already answered and anchored takes
+    /// [`Self::attach_bot`] instead; see there for what that costs.
     ///
     /// `caller` picks the media profile, the same way an anchored prompt's does: one of the
     /// organisation's own phones takes the source hint, a carrier does not.
     fn answer_with_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_>;
-    /// Move the bot that already has this call's audio to a different server, without renegotiating.
+    /// Give the bot at `ws_uri` the audio of a call the flow has **already** answered and anchored at the
+    /// media engine, or move a bot already on the line to a different server.
     ///
-    /// The codec, the wire rate, the uplink processing, the source gate, the SRTP keying and any ICE
-    /// selection all carry across, so there is no re-INVITE and nothing reverts to a default. It is the
-    /// one thing a call whose audio a bot holds can be routed to: the engine refuses to hand a
-    /// negotiated takeover back (`ws-bridge-negotiated`), so a second voice block re-points rather than
-    /// detaching and answering again.
-    fn repoint_bot(&self, ws_uri: String) -> VerbFuture<'_>;
+    /// One verb for both, because the engine decides which it is from what the call already holds and
+    /// there is nothing for a controller to say about it (`attach_ws_bridge`, siphon-rtp 0.10.0): a call
+    /// with a bridge has that bridge re-pointed, carrying its codec, wire rate, uplink processing, source
+    /// gate, SRTP keying and any ICE selection across with no renegotiation; a single-leg call on the
+    /// engine's own pipeline has its leg taken off that pipeline, keeping its transport and its keys, and
+    /// [`Self::detach_bot`] gives it back.
+    ///
+    /// **A bot attached this way runs on the engine's defaults, not on our voice-bot profile, and that is
+    /// a real difference rather than a detail.** A runtime attach carries no profile — neither
+    /// `stream_start {mode: "bridge"}` nor the engine's `attach_ws_bridge` takes one
+    /// (`engine/takeover/anchor.rs`, "a runtime attach carries no profile; the uplink processing stays
+    /// off") — so the wire falls back to the leg's own PCM rate and noise suppression, echo cancellation,
+    /// voice activity detection and barge-in are all off. Barge-in and the detector are how a bot knows
+    /// when the caller stopped and how it stops when the caller starts, so a bot behind a greeting holds
+    /// a measurably worse conversation than one that answered. The validator warns where a flow can
+    /// reach one; the fix is upstream, and until it lands the way to avoid it is to let the bot speak the
+    /// greeting itself.
+    ///
+    /// Refused while a recording, a WebSocket tee, a SIPREC subscription, a DTMF block, echo or an
+    /// interception runs on the pipeline (`ws-takeover-anchor-busy`), because handing the leg away would
+    /// stop it silently.
+    fn attach_bot(&self, ws_uri: String) -> VerbFuture<'_>;
+    /// Take the bot off the call and put the caller back on the media engine's own pipeline, so prompts,
+    /// keypresses, recording and a dial work on it again.
+    ///
+    /// The anchor the caller lands on is the one `answer_local` builds without a bot, so nothing about it
+    /// is a special case downstream: an SDES-SRTP leg's key material moves with the leg and its SRTP
+    /// context carries on, a DTLS leg keeps its association and an ICE leg its agent and selected pair,
+    /// so the phone sees neither a new handshake nor a new path (`detach_ws_bridge` →
+    /// `return_takeover_to_anchor`, siphon-rtp 0.10.0).
+    ///
+    /// **Its failure is the call's problem and is never smoothed over.** A detach that did not happen
+    /// leaves the bot holding the audio, so whatever the flow does next is played to nobody; siphon-sip
+    /// surfaces the engine's refusal rather than answering `ok` for the same reason. Only issued on a
+    /// call that has a bot, so the engine's idempotent no-bridge case is not something a flow relies on.
+    fn detach_bot(&self) -> VerbFuture<'_>;
 }
 
 /// Where the call came from, which decides how its caller's own leg is gated at the relay — whether the

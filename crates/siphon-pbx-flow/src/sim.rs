@@ -501,6 +501,11 @@ impl<'scenario> World<'scenario> {
                 // The bot is told to stop; nothing in the simulated world waits on it, and a report
                 // already scheduled is dropped by the generation bump.
                 Command::StopVoiceBot => self.bot += 1,
+                // Nothing in the simulated world holds the caller's audio, so there is nothing to take
+                // back. It is in the command log all the same, which is where a test reads it: a
+                // hand-back the flow should have asked for and did not is invisible on a live call until
+                // the prompt after it plays to nobody.
+                Command::DetachVoiceBot => {}
                 Command::Record { max_secs, .. } => {
                     self.recording += 1;
                     let generation = self.recording;

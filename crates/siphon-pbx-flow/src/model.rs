@@ -250,6 +250,54 @@ impl BlockKind {
                 | Self::VoiceMenu
         )
     }
+
+    /// Whether the block needs the media engine itself to be holding the caller's audio.
+    ///
+    /// The one definition of it, exhaustive by construction so a block added to this enum is classified
+    /// here or does not compile. It answers one question: if a voice bot has the caller's leg, must it be
+    /// given back before this block can do its work?
+    ///
+    /// Everything that plays, collects, records or places a leg must, because the engine holds a bot's
+    /// leg until it is told otherwise — a prompt would be played to a leg the engine no longer drives, a
+    /// recording would read from one, and a dial has no anchor to bridge the answering phone onto. A
+    /// transcript must too: a tee is a copy taken off the engine's own pipeline, and a taken-over call's
+    /// media never reaches it (`a WebSocket-takeover call (ws_uri) has no relay path to tee`,
+    /// siphon-rtp's `engine/tee.rs`).
+    ///
+    /// **The three that must answer `false` are the point of the distinction.** A voice block does not,
+    /// because the engine re-points a bridge in place and carries its wire shape across, where a
+    /// hand-back first would throw that away. Ending or refusing the call does not, because a BYE and a
+    /// final response are legal whatever holds the media. Nor does a block that decides and moves on
+    /// without touching the caller.
+    ///
+    /// This list was until siphon-rtp 0.10.0 the list of blocks a flow was *refused* for putting after a
+    /// voice block, because the engine would not hand a negotiated takeover back at all. It now says
+    /// what to ask for rather than what to forbid, which is the same knowledge pointed the other way.
+    pub fn needs_the_engines_audio(self) -> bool {
+        match self {
+            Self::Announcement
+            | Self::IvrMenu
+            | Self::Voicemail
+            | Self::RingExtension
+            | Self::RingGroup
+            | Self::Queue
+            | Self::DialOut
+            | Self::Divert
+            | Self::Transcribe => true,
+            Self::VoiceBot
+            | Self::VoiceMenu
+            | Self::HangUp
+            | Self::Reject
+            | Self::Inbound
+            | Self::Outbound
+            | Self::Destination
+            | Self::TimeSchedule
+            | Self::Override
+            | Self::SetVariable
+            | Self::MatchVariable
+            | Self::ExtensionStatus => false,
+        }
+    }
 }
 
 impl Block {

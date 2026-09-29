@@ -155,13 +155,26 @@ impl CallControl for LiveCall {
         })
     }
 
-    fn repoint_bot(&self, ws_uri: String) -> VerbFuture<'_> {
+    fn attach_bot(&self, ws_uri: String) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
                 .command(
                     "stream_start",
                     serde_json::json!({ "ws_uri": ws_uri, "mode": "bridge" }),
                 )
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
+    fn detach_bot(&self) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                // `mode` is the whole of it: a tee detach and a bridge detach are the same verb and
+                // siphon-sip refuses one that names neither, so leaving it out would take the tee off a
+                // call that has one and answer `ok` on a call that does not.
+                .command("stream_stop", serde_json::json!({ "mode": "bridge" }))
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)

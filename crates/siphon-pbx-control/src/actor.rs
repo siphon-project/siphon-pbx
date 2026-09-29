@@ -1345,14 +1345,36 @@ impl Calling<'_> {
             // The session closes and the forwarding stops, so a report that arrives after the flow has
             // moved on names nothing and routes nothing.
             //
-            // The socket itself is deliberately left alone. The engine refuses to detach a takeover it
-            // negotiated — it *is* the call's media path, and there is nothing to hand it back to
-            // (`ws-bridge-negotiated`) — so asking would be a verb we know is refused, issued on every
-            // voice call, logged every time. It closes when the call does.
+            // The socket itself is deliberately left alone here: whether the bot keeps the audio is the
+            // next block's business, not this one's, and a bot handing the caller to another bot wants the
+            // bridge left in place so the engine can re-point it. See `Action::DetachVoiceBot`.
             Action::StopVoiceBot => {
                 self.release_voice(services);
                 Step::Next
             }
+            // Nothing to take back if nothing took it. A bot that could not be reached, or one that
+            // refused the call, leaves the flow asking all the same — it cannot know — and asking the
+            // engine to detach a bridge that was never attached would be a verb refused on every such
+            // call. Whether a socket was opened is this side's knowledge, so the decision is here.
+            Action::DetachVoiceBot if !self.bot_attached => Step::Next,
+            Action::DetachVoiceBot => match self.control.detach_bot().await {
+                Ok(()) => {
+                    self.bot_attached = false;
+                    // Back on the engine's own anchor, which is the same state an anchored answer leaves
+                    // the call in — so a dial from here bridges onto it rather than connecting.
+                    self.anchored = true;
+                    tracing::info!(
+                        sip_call_id = self.sip_call_id,
+                        "the voice bot let go of the caller's audio, which is back on the media engine"
+                    );
+                    Step::Next
+                }
+                // Not smoothed over: the bot still has the audio, so whatever the flow does next would be
+                // played to nobody or recorded from nothing. The flow ends as an error at this block with
+                // the engine's own words in the trace, which is the honest outcome and the one an
+                // operator can act on.
+                Err(error) => self.verb_failed(command, error, executor, services, directory),
+            },
             Action::End {
                 unanswered_code,
                 unanswered_phrase,
@@ -1392,13 +1414,20 @@ impl Calling<'_> {
     /// Three shapes, decided by what the call already has rather than by the flow:
     ///
     ///   * **not answered yet** — answer it with the bot as its far side. Answering and attaching are one
-    ///     act because the engine will not take over a leg it has already answered locally, and because
-    ///     the source hint, the canceller and the detector are properties of the answer;
-    ///   * **a bot already on the line** — re-point that takeover at the new bot. Nothing renegotiates;
-    ///   * **answered, with no bot** — refused, loudly. The engine cannot hand an anchored leg to a bot
-    ///     after the fact, so there is nothing to do but say so and let the flow take its unavailable
-    ///     port. The validator refuses to draw this, so reaching it means a flow published before that
-    ///     check existed, or one built through the API against an older release.
+    ///     act on this path because the takeover is the caller's whole media path from the first packet,
+    ///     and because the source hint, the wire rate, the canceller and the detector are properties of
+    ///     the answer;
+    ///   * **a bot already on the line** — re-point that takeover at the new bot. Nothing renegotiates and
+    ///     the bridge's whole wire shape carries across;
+    ///   * **answered with no bot** — hand the engine's own leg to the bot at runtime. This was refused by
+    ///     the engine until siphon-rtp 0.10.0 (`ws-takeover-not-answered` on every `answer_local` call),
+    ///     which is why a voice block used to have to be the block that answered, and why a flow that
+    ///     greeted the caller first could not be drawn at all.
+    ///
+    /// **The third shape is not as good as the first, and the difference is not cosmetic.** A runtime
+    /// attach carries no profile, so the bot's wire falls back to the leg's own PCM rate and noise
+    /// suppression, echo cancellation, voice-activity detection and barge-in are all off. The validator
+    /// warns where a flow can reach one; see [`CallControl::attach_bot`].
     ///
     /// Every failure here takes the block's `unavailable` port rather than ending the call as a flow
     /// error: a bot that cannot be reached is a thing flows are drawn to cope with, and an organisation
@@ -1413,20 +1442,6 @@ impl Calling<'_> {
         directory: &StaticDirectory,
         tenant: &TenantId,
     ) -> Step {
-        if self.answered && !self.bot_attached {
-            tracing::error!(
-                sip_call_id = self.sip_call_id,
-                "this call was already answered with its audio anchored at the media engine, and the \
-                 engine cannot hand an anchored leg to a bot afterwards: a voice block has to be the \
-                 block that answers the call. Taking its unavailable port"
-            );
-            return self.bot_unavailable(
-                "the call was already answered, and a bot cannot be attached to it afterwards",
-                executor,
-                services,
-                directory,
-            );
-        }
         let endpoint = match services.resolver.voice_bot(tenant).await {
             Ok(Some(endpoint)) => endpoint,
             Ok(None) => {
@@ -1492,6 +1507,9 @@ impl Calling<'_> {
         // outgoing bot cannot be read as the incoming one's. Whether it is a re-point is a property of the
         // leg, not of the session: the previous block's session was closed when the flow left it.
         let repointing = self.bot_attached;
+        // The three shapes, in one place. `attach_bot` serves the last two and the engine tells them
+        // apart itself, from whether the call already holds a bridge.
+        let attaching_to_the_engines_own_leg = self.answered && !self.bot_attached;
         self.release_voice(services);
         let reports = services
             .voice_sessions
@@ -1501,8 +1519,8 @@ impl Calling<'_> {
             token: token.clone(),
             forwarding,
         });
-        let outcome = if repointing {
-            self.control.repoint_bot(ws_uri).await
+        let outcome = if repointing || attaching_to_the_engines_own_leg {
+            self.control.attach_bot(ws_uri).await
         } else {
             self.control
                 .answer_with_bot(self.caller_origin, ws_uri)
@@ -1510,16 +1528,23 @@ impl Calling<'_> {
         };
         match outcome {
             Ok(()) => {
-                // Attaching the bot is the answer, so the call is answered from here and ending it is a
-                // BYE rather than a final response.
+                // On the answering path attaching the bot *is* the answer, so the call is answered from
+                // here and ending it is a BYE rather than a final response.
                 self.answered = true;
                 self.bot_attached = true;
+                // The bot is the caller's far side now, so the engine is no longer holding an anchor for
+                // it. Kept accurate rather than left at whatever it was, because a dial reads it to decide
+                // how it joins the phone that answers: with this wrong, a ring after a bot would ask
+                // siphon-sip to connect a caller it has already answered, and be refused. That refusal is
+                // the loud failure a missing hand-back deserves.
+                self.anchored = false;
                 self.final_code = Some(200);
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
                     endpoint = endpoint.host(),
                     options = brief.options.len(),
                     repointed = repointing,
+                    attached_to_the_anchor = attaching_to_the_engines_own_leg,
                     "the caller's audio is on its way to the voice bot"
                 );
                 Step::Next
@@ -2059,6 +2084,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::JoinQueue { .. } => "join_queue",
         Command::StartVoiceBot { .. } => "start_voice_bot",
         Command::StopVoiceBot => "stop_voice_bot",
+        Command::DetachVoiceBot => "detach_voice_bot",
         Command::LeaveQueue => "leave_queue",
         Command::StartTimer { .. } => "start_timer",
         Command::CancelTimer { .. } => "cancel_timer",
@@ -2145,6 +2171,7 @@ fn command_arguments(command: &Command) -> String {
         | Command::CancelRing
         | Command::StopRecording
         | Command::StopVoiceBot
+        | Command::DetachVoiceBot
         | Command::LeaveQueue => String::new(),
     }
 }
@@ -2409,7 +2436,8 @@ mod tests {
         /// profile), and the address the engine was told to dial.
         AnswerWithBot(CallerOrigin, String),
         /// The takeover moved to another bot, without renegotiating.
-        RepointBot(String),
+        AttachBot(String),
+        DetachBot,
     }
 
     /// What a scripted ring leads to, delivered as the ring event after a successful dial.
@@ -2465,7 +2493,8 @@ mod tests {
         /// Where the organisation's voice bot is. `None` is an organisation with none configured.
         voice_bot: Option<&'static str>,
         answer_with_bot: Option<VerbError>,
-        repoint_bot: Option<VerbError>,
+        attach_bot: Option<VerbError>,
+        detach_bot: Option<VerbError>,
         /// What the bot does once the engine has its socket, delivered as this call's inputs. Nothing
         /// said means a bot that takes the call and never reports.
         after_bot: Vec<CallInput>,
@@ -2487,7 +2516,8 @@ mod tests {
         ring: Option<RingResult>,
         branches: Vec<CallInput>,
         answer_with_bot: Result<(), VerbError>,
-        repoint_bot: Result<(), VerbError>,
+        attach_bot: Result<(), VerbError>,
+        detach_bot: Result<(), VerbError>,
         after_bot: Mutex<Vec<CallInput>>,
     }
 
@@ -2509,7 +2539,8 @@ mod tests {
                 ring: plan.ring,
                 branches: plan.branches.clone(),
                 answer_with_bot: plan.answer_with_bot.clone().map_or(Ok(()), Err),
-                repoint_bot: plan.repoint_bot.clone().map_or(Ok(()), Err),
+                attach_bot: plan.attach_bot.clone().map_or(Ok(()), Err),
+                detach_bot: plan.detach_bot.clone().map_or(Ok(()), Err),
                 after_bot: Mutex::new(plan.after_bot.clone()),
             }
         }
@@ -2744,13 +2775,17 @@ mod tests {
             })
         }
 
-        fn repoint_bot(&self, ws_uri: String) -> VerbFuture<'_> {
-            self.record(Verb::RepointBot(ws_uri));
-            let result = self.repoint_bot.clone();
+        fn attach_bot(&self, ws_uri: String) -> VerbFuture<'_> {
+            self.record(Verb::AttachBot(ws_uri));
+            let result = self.attach_bot.clone();
+            // **The rate is 8000 here and 16000 on the answering path, deliberately.** A runtime attach
+            // carries no profile, so the engine falls back to the leg's own PCM rate rather than the
+            // 16 kHz wire the voice-bot profile asks for. A fake that reported 16000 on both would be
+            // more generous than the wire and would hide the one thing that distinguishes the two paths.
             let follow = if result.is_ok() {
                 let mut events = vec![CallInput::VoiceBotAttached {
                     stream_id: "ws-test-2".to_owned(),
-                    sample_rate: 16_000,
+                    sample_rate: 8_000,
                 }];
                 events.extend(self.bot_events());
                 events
@@ -2764,6 +2799,12 @@ mod tests {
                 }
                 result
             })
+        }
+
+        fn detach_bot(&self) -> VerbFuture<'_> {
+            self.record(Verb::DetachBot);
+            let result = self.detach_bot.clone();
+            Box::pin(async move { result })
         }
 
         fn dial(
@@ -2986,7 +3027,7 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::AnswerWithBot(_, uri) | Verb::RepointBot(uri) => Some(uri),
+                    Verb::AnswerWithBot(_, uri) | Verb::AttachBot(uri) => Some(uri),
                     _ => None,
                 })
                 .collect()
@@ -5553,6 +5594,210 @@ mod tests {
         }
     }
 
+    /// A greeting, then the spoken menu: the flow shape that could not be drawn at all before
+    /// siphon-rtp 0.10.0, and the one the user's own first flow had.
+    fn greeting_then_menu_flow() -> Flow {
+        let mut flow = spoken_menu_flow();
+        flow.nodes.push(Node {
+            id: NodeId::from("greeting"),
+            position: Position::default(),
+            label: None,
+            block: Block::Announcement(Announcement {
+                prompt: PromptId::from("welcome"),
+            }),
+        });
+        flow.edges
+            .retain(|edge| edge.from != NodeId::from("inbound"));
+        flow.edges.push(Edge {
+            from: NodeId::from("inbound"),
+            port: PortId::from(port::NEXT),
+            to: NodeId::from("greeting"),
+        });
+        flow.edges.push(Edge {
+            from: NodeId::from("greeting"),
+            port: PortId::from(port::NEXT),
+            to: NodeId::from("ask"),
+        });
+        flow
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bot_behind_a_greeting_is_given_the_engines_own_leg_instead_of_answering_again() {
+        // R11, end to end through the adapter. The call is answered and anchored for the greeting, so the
+        // bot cannot be the block that answers it: the leg is taken off the engine's own pipeline with
+        // `stream_start {mode: "bridge"}` instead. Answering twice is not a milder version of getting this
+        // wrong — siphon-rtp 0.10.0 refuses a second `answer_local` on a call with a far leg outright, and
+        // on a single-leg call it replaces the call through the `delete` path.
+        let finished = run_call(
+            Lookup::Live(greeting_then_menu_flow()),
+            handover(Some(NUMBER)),
+            bot_reporting("sales"),
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::AnswerWithBot(..))),
+            "the call is already answered, so nothing may answer it again: {:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            finished
+                .verbs
+                .iter()
+                .filter(|verb| matches!(verb, Verb::AttachBot(_)))
+                .count(),
+            1,
+            "the bot is given the engine's own leg, once: {:?}",
+            finished.verbs
+        );
+        // And the greeting really played first, so this is the shape it claims to be rather than a flow
+        // that skipped the prompt.
+        let played = finished
+            .verbs
+            .iter()
+            .position(|verb| matches!(verb, Verb::Play(_)))
+            .expect("the greeting plays");
+        let attached = finished
+            .verbs
+            .iter()
+            .position(|verb| matches!(verb, Verb::AttachBot(_)))
+            .expect("the bot is attached");
+        assert!(played < attached, "{:?}", finished.verbs);
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "greeting", "ask", "end-sales"]
+        );
+        assert_eq!(finished.summary.final_code, Some(200));
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_audio_is_taken_back_from_the_bot_before_the_prompt_that_follows_it() {
+        // R12, end to end. The bot reports, the flow goes on to an announcement, and the leg has to be
+        // back on the engine before the prompt is played — otherwise the prompt is played to a leg the
+        // bot still holds, the socket, the bridge and the bot all read healthy, and the caller hears
+        // nothing. That is the failure this ordering exists to prevent, and it is invisible from outside.
+        let mut flow = spoken_menu_flow();
+        flow.nodes.push(Node {
+            id: NodeId::from("thanks"),
+            position: Position::default(),
+            label: None,
+            block: Block::Announcement(Announcement {
+                prompt: PromptId::from("welcome"),
+            }),
+        });
+        flow.edges.retain(|edge| {
+            !(edge.from == NodeId::from("ask") && edge.port == PortId::from("sales"))
+        });
+        flow.edges.push(Edge {
+            from: NodeId::from("ask"),
+            port: PortId::from("sales"),
+            to: NodeId::from("thanks"),
+        });
+        flow.edges.push(Edge {
+            from: NodeId::from("thanks"),
+            port: PortId::from(port::NEXT),
+            to: NodeId::from("end-sales"),
+        });
+        let finished = run_call(
+            Lookup::Live(flow),
+            handover(Some(NUMBER)),
+            bot_reporting("sales"),
+            FakeHistory::default(),
+        )
+        .await;
+        let detached = finished
+            .verbs
+            .iter()
+            .position(|verb| *verb == Verb::DetachBot)
+            .unwrap_or_else(|| panic!("the audio is never taken back: {:?}", finished.verbs));
+        let played = finished
+            .verbs
+            .iter()
+            .position(|verb| matches!(verb, Verb::Play(_)))
+            .unwrap_or_else(|| panic!("the prompt is never played: {:?}", finished.verbs));
+        assert!(
+            detached < played,
+            "the leg has to be back before the prompt: {:?}",
+            finished.verbs
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(
+            visited(record),
+            vec!["inbound", "ask", "thanks", "end-sales"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_back_the_engine_refuses_ends_the_call_as_a_flow_error_naming_the_verb() {
+        // The one outcome worse than refusing is carrying on: with the detach refused the bot still has
+        // the audio, so the prompt after it would play to nobody while every reply so far said `ok`. The
+        // call ends at the block with the engine's own words, which is what reaches the call log.
+        let mut flow = spoken_menu_flow();
+        flow.nodes.push(Node {
+            id: NodeId::from("thanks"),
+            position: Position::default(),
+            label: None,
+            block: Block::Announcement(Announcement {
+                prompt: PromptId::from("welcome"),
+            }),
+        });
+        flow.edges.retain(|edge| {
+            !(edge.from == NodeId::from("ask") && edge.port == PortId::from("sales"))
+        });
+        flow.edges.push(Edge {
+            from: NodeId::from("ask"),
+            port: PortId::from("sales"),
+            to: NodeId::from("thanks"),
+        });
+        flow.edges.push(Edge {
+            from: NodeId::from("thanks"),
+            port: PortId::from(port::NEXT),
+            to: NodeId::from("end-sales"),
+        });
+        let mut plan = bot_reporting("sales");
+        plan.detach_bot = Some(VerbError::Refused {
+            code: "Unavailable".to_owned(),
+            message: "ws-bridge-negotiated-two-leg: this bridge was negotiated on a two-leg call"
+                .to_owned(),
+        });
+        let finished = run_call(
+            Lookup::Live(flow),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Play(_))),
+            "nothing may be played to a leg the bot still holds: {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::FlowError));
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            record
+                .trace
+                .iter()
+                .any(|entry| format!("{entry:?}").contains("detach_voice_bot")),
+            "the trace has to name the verb that failed: {:?}",
+            record.trace
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_spoken_menu_answers_with_the_bot_as_the_callers_far_side_and_routes_on_its_report() {
         let finished = run_call(
@@ -5800,10 +6045,18 @@ mod tests {
         let repoints = finished
             .verbs
             .iter()
-            .filter(|verb| matches!(verb, Verb::RepointBot(_)))
+            .filter(|verb| matches!(verb, Verb::AttachBot(_)))
             .count();
         assert_eq!(answers, 1, "answered once: {:?}", finished.verbs);
         assert_eq!(repoints, 1, "and re-pointed once: {:?}", finished.verbs);
+        // And never handed back in between: a re-point moves the bridge in place, keeping the wire rate,
+        // the gate and the keying it was carrying. A detach here would throw all of that away and come
+        // back on the engine's defaults, which is the whole reason the two are separate commands.
+        assert!(
+            !finished.verbs.contains(&Verb::DetachBot),
+            "bot to bot re-points rather than rebuilding: {:?}",
+            finished.verbs
+        );
         // Each bot is dialled at an address of its own, so a report for one cannot be read as the
         // other's.
         let [first, second] = finished.bot_addresses.as_slice() else {

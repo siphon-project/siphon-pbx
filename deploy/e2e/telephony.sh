@@ -120,6 +120,16 @@
 #                                      fake registrar verifies against the password only the database
 #                                      held. Deleted, the binding is cleared with Expires: 0. And the
 #                                      route it is all served over is refused without siphon-sip's token
+#   a greeting and then a bot        one 200 — the announcement's — and the bot is then given that
+#                                      answered leg rather than answering again, with the caller's audio
+#                                      crossing both ways on it. Refused outright before siphon-rtp
+#                                      0.10.0, and the wire rate it comes up at (the line's own, not the
+#                                      profile's 16 kHz) is asserted, because a runtime attach carries no
+#                                      media profile and that is what it costs
+#   a bot that hands the call back   the flow leaves the bot by an option's port, takes the audio back and
+#                                      then plays a prompt to the caller and records a message from it.
+#                                      A stored message with real audio in it can only come from the
+#                                      engine reading the caller's media off a leg it holds again
 #
 # The offline-ring case proves the dial verb is wired end to end against the real stack (the extension is
 # not registered, so siphon-sip answers "no contact"); the ring group above is the case where a registered
@@ -285,11 +295,23 @@ uri_encoded() { jq -rn --arg value "$1" '$value | @uri'; }
 
 # publish_flow <flow document>: creates, saves and publishes a flow; prints its id.
 publish_flow() {
-  local document="$1" name id
+  local document="$1" expect_warning="${2:-}" name id validation
   name="$(jq -r .name <<<"$document")"
   id="$(api_call POST /flows "$(jq -cn --arg name "$name" '{name: $name}')" | jq -r .id)"
-  api_call PUT "/flows/$id/draft" "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')" |
-    jq -e '.validation.issues == []' >/dev/null || fail "the flow \"$name\" does not validate"
+  validation="$(api_call PUT "/flows/$id/draft" \
+    "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')" | jq -c .validation)"
+  if [ -z "$expect_warning" ]; then
+    jq -e '.issues == []' <<<"$validation" >/dev/null ||
+      fail "the flow \"$name\" does not validate: $validation"
+  else
+    # The warning has to be there, has to be a warning rather than an error, and has to be the only thing
+    # said about the flow. "Warnings are allowed" on its own would let a new one through unnoticed.
+    jq -e --arg code "$expect_warning" '[.issues[] | select(.code == $code and .severity == "warning")]
+      | length == 1' <<<"$validation" >/dev/null ||
+      fail "the flow \"$name\" should warn $expect_warning: $validation"
+    jq -e --arg code "$expect_warning" 'all(.issues[]; .code == $code)' <<<"$validation" >/dev/null ||
+      fail "the flow \"$name\" says more than $expect_warning: $validation"
+  fi
   api_call POST "/flows/$id/publish" '{"revision": 2}' |
     jq -e '.result == "published"' >/dev/null || fail "the flow \"$name\" was not published"
   printf '%s' "$id"
@@ -1040,8 +1062,26 @@ cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 # Serve one call with the stub bot reporting `$1`, place a call to the menu, and print the bot's own
 # summary of what it saw. The bot container is detached and outside the compose project, so `finish`
 # removes it; it is not `--rm`, because its log is read after it exits.
+# Point the organisation's voice bot at the stub, and check siphon-pbx took it. Idempotent, and called by
+# every step that needs a bot rather than once: one step deletes the bot on purpose, so a step that assumed
+# an earlier one had configured it would fail for a reason that has nothing to do with what it tests.
+configure_stub_bot() {
+  api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://127.0.0.1:$BOT_PORT/stream" \
+    --arg secret "$bot_secret" '{endpoint: $endpoint, secret: $secret}')" |
+    jq -e '.endpoint_host == "127.0.0.1" and .has_secret == true' >/dev/null ||
+    fail "the organisation's voice bot was not configured"
+}
+
 serve_one_bot_call() {
-  local reported="$1" call_id="$2" flags="$3"
+  local reported="$1" call_id="$2" flags="$3" scenario="${4:-invite_voice_bot_uac.xml}"
+  # Each of the three bot flows claims a number of its own, and the scenario names which one the call is
+  # for: the scenarios differ in what the caller signals and how long it waits, so the two travel together.
+  local number
+  case "$scenario" in
+    invite_greeting_then_bot_uac.xml) number="+15550107" ;;
+    invite_bot_then_mailbox_uac.xml) number="+15550108" ;;
+    *) number="+15550106" ;;
+  esac
   bot_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$python_image" \
     python /scenarios/stub_bot.py --host 127.0.0.1 --port "$BOT_PORT" \
@@ -1061,15 +1101,19 @@ serve_one_bot_call() {
   }
   if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-    -sf "/scenarios/invite_voice_bot_uac.xml" -i 127.0.0.1 -p 5083 -mi 127.0.0.1 -mp 6083 \
-    -s +15550106 -cid_str "$call_id" \
+    -sf "/scenarios/$scenario" -i 127.0.0.1 -p 5083 -mi 127.0.0.1 -mp 6083 \
+    -s "$number" -cid_str "$call_id" \
     -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
     tail -n 40 "$work/sipp-$call_id.log" >&2
     docker logs "$bot_container" 2>&1 | tail -n 20 >&2
     fail "the call to the spoken menu did not complete"
   fi
-  # The bot exits after one call; wait for it so its whole log is there to read.
-  docker wait "$bot_container" >/dev/null 2>&1 || true
+  # The bot exits after one call; wait for it so its whole log is there to read. **Bounded**, because a
+  # bot the engine never dialled is still blocked in `accept()` and would never exit: unbounded, a step
+  # whose attach the engine refused hangs here instead of failing, and a hang in CI is a timeout somebody
+  # has to go and read rather than a named assertion. Found by running these steps against an engine that
+  # refuses the attach, which is exactly the regression this has to report.
+  timeout 30 docker wait "$bot_container" >/dev/null 2>&1 || true
   docker logs "$bot_container" >"$work/bot-$call_id.log" 2>&1 || true
   docker rm --force "$bot_container" >/dev/null 2>&1 || true
   bot_container=""
@@ -1179,6 +1223,118 @@ jq -e '.trace | any(.step == "left" and .port == "unavailable"
 seconds() { jq -r "$1 | sub(\"[.][0-9]+\"; \"\") | fromdateiso8601" <<<"$record"; }
 [ "$(( $(seconds .ended_at) - $(seconds .started_at) ))" -lt 20 ] ||
   fail "a menu with no bot configured waited for one: $record"
+
+step "a greeting plays and then the bot is given the leg the media engine already holds"
+# siphon-rtp 0.10.0's `attach_ws_bridge`, live. Before it, the engine refused a takeover of any leg it had
+# answered itself (`ws-takeover-not-answered`), so a voice block had to be the block that answered the
+# call and the commonest flow anybody draws — greet the caller, then let the assistant take over — could
+# not be served at all. There is one `200` on the wire, the announcement's, and the bot gets that leg.
+cp "$here/invite_greeting_then_bot_uac.xml" "$work/scenarios/invite_greeting_then_bot_uac.xml"
+configure_stub_bot
+greeting_bot_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
+  name: "Greeted, then the assistant",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550107"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "ask", position: {x: 400, y: 0}, block: {type: "voice_menu",
+      instructions: "Ask what the caller is calling about, and report which option fits.",
+      max_secs: 30,
+      options: [{port: "sales", description: "buying something new"}]}},
+    {id: "chose-sales", position: {x: 600, y: 0}, block: {type: "hang_up"}},
+    {id: "not-offered", position: {x: 600, y: 100}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 600, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "ask"},
+    {from: "ask", port: "sales", to: "chose-sales"},
+    {from: "ask", port: "no_match", to: "not-offered"},
+    {from: "ask", port: "unavailable", to: "no-bot"}
+  ]
+}')" bot_behind_an_answer)"
+call_id="e2e-greeting-then-bot-$run@example.invalid"
+seen="$(serve_one_bot_call sales "$call_id" "" invite_greeting_then_bot_uac.xml)"
+[ -n "$seen" ] || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "the stub bot said nothing about the call it served behind a greeting"
+}
+# The bot was reached and answered through a leg the engine handed it, and the caller's audio really
+# crossed. A socket that opens and carries nothing is what this asserts against — with the attach refused
+# the block takes its unavailable port instead and the call ends at `no-bot`.
+jq -e '.brief_status == 200 and .report_status == 204
+  and .audio_frames_in > 25 and .audio_frames_out > 25' <<<"$seen" >/dev/null ||
+  fail "the bot behind a greeting did not serve the call: $seen"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$greeting_bot_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "chose-sales"
+  and (.trace | any(.node == "greeting" and .step == "left"))
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "sales"))' \
+  <<<"$record" >/dev/null || fail "the greeted call to the bot was kept as $record"
+# The greeting is not decoration here: it is what makes this an attach rather than an answer, so the trace
+# has to show the prompt was entered and left before the bot was given anything.
+jq -e '[.trace[] | select(.step == "entered") | .node] | index("greeting") < index("ask")' \
+  <<<"$record" >/dev/null || fail "the bot was not behind the greeting: $record"
+# THE MEASURED COST OF THE ATTACH, asserted rather than described. A runtime attach carries no profile, so
+# the bot's wire falls back to the leg's own PCM rate instead of the 16 kHz the voice-bot profile asks for,
+# and noise suppression, echo cancellation, VAD and barge-in come up off. The step above this one asserts
+# 16000 on the answering path, so the pair is what says the difference is real and where it comes from.
+jq -e '.start.media.sampleRate == 8000' <<<"$seen" >/dev/null ||
+  fail "a bot given the engine's own leg should run at the line's own rate, not the profile's: $seen"
+printf '   (greeted, then attached: the bot heard %s frames at %s Hz, where the answering path gets 16000)\n' \
+  "$(jq -r '.audio_frames_in' <<<"$seen")" "$(jq -r '.start.media.sampleRate' <<<"$seen")"
+
+step "the bot hands the caller back, and the flow plays and then records on the leg it gets"
+# siphon-rtp 0.10.0's `detach_ws_bridge`, live. Until it, a negotiated takeover could not be handed back at
+# all, so nothing could follow a voice block but another one or the end of the call. Both blocks after the
+# bot here are chosen because they cannot pass without the hand-back: a prompt has to play to something,
+# and a recording has to have audio in it. The stored message is the assertion that cannot be faked.
+cp "$here/invite_bot_then_mailbox_uac.xml" "$work/scenarios/invite_bot_then_mailbox_uac.xml"
+configure_stub_bot
+# Ten seconds is the shortest a message may be (`mailboxes::MESSAGE_SECS`), and the caller's audio runs
+# well past the point the recording opens, so the limit is what ends the call.
+handback_mailbox="$(api_call POST /mailboxes '{"name":"After the assistant","max_message_secs":10}' |
+  jq -r .id)"
+handback_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg mailbox "$handback_mailbox" '{
+  name: "The assistant, then a message",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550108"]}},
+    {id: "ask", position: {x: 200, y: 0}, block: {type: "voice_menu",
+      instructions: "Ask what the caller is calling about, and report which option fits.",
+      max_secs: 30,
+      options: [{port: "sales", description: "buying something new"}]}},
+    {id: "thanks", position: {x: 400, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "box", position: {x: 600, y: 0}, block: {type: "voicemail", mailbox: $mailbox}},
+    {id: "not-offered", position: {x: 400, y: 100}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "ask"},
+    {from: "ask", port: "sales", to: "thanks"},
+    {from: "thanks", port: "next", to: "box"},
+    {from: "ask", port: "no_match", to: "not-offered"},
+    {from: "ask", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+call_id="e2e-bot-handback-$run@example.invalid"
+seen="$(serve_one_bot_call sales "$call_id" "" invite_bot_then_mailbox_uac.xml)"
+jq -e '.report_status == 204' <<<"$seen" >/dev/null ||
+  fail "the bot did not report on the call it was to hand back: $seen"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$handback_flow" --arg mailbox "$handback_mailbox" '.final_code == 200
+  and .flow_id == $flow and .outcome.outcome == "voicemail_left" and .outcome.mailbox == $mailbox
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "sales"))' \
+  <<<"$record" >/dev/null || fail "the call the bot handed back was kept as $record"
+# The announcement really played on the leg the bot gave back: it left by `next`, which happens only when
+# the engine reports the playback finished. With the leg still the bot's there is no media actor to play on.
+jq -e '.trace | any(.node == "thanks" and .step == "left" and .port == "next")' <<<"$record" >/dev/null ||
+  fail "the prompt after the bot did not finish playing: $record"
+# And the message has audio in it. This is the whole step: the engine read the caller's own media off a leg
+# it holds again, which nothing but a hand-back can produce.
+messages="$(api_call GET "/mailboxes/$handback_mailbox/messages")"
+jq -e 'length == 1 and (.[0].duration_ms > 500)' <<<"$messages" >/dev/null ||
+  fail "the bot handed the call back but nothing was recorded: $messages"
+printf '   (the bot let go; the prompt played and %s ms of the caller was recorded)\n' \
+  "$(jq -r '.[0].duration_ms' <<<"$messages")"
 
 step "a bot cannot read or report on a call without the organisation's secret"
 # The session token in the address names a call and grants nothing; the secret is the credential. Both

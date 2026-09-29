@@ -8,6 +8,25 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A voice bot can sit anywhere in a flow.** A bot had to be the block that answered the call: the media
+  engine refused to hand a leg it had already answered to a bot, and refused to hand a bot's leg back at
+  all. So a greeting in front of an assistant could not be drawn, and nothing but another bot or the end of
+  the call could follow one. On siphon-rtp 0.10.0 both are lifted, and the flow now gives the bot a leg the
+  engine already holds and takes it back on the way into the next block that needs it. A prompt, a menu, a
+  mailbox, a ring, a ring group, a call out, a divert and a transcript all work after a bot; a bot handing
+  the caller to another bot still re-points the bridge in place, which keeps its wire rate, source gate and
+  keying rather than rebuilding it.
+
+  **A bot behind a greeting is warned about, because it is not as good.** That hand-over carries no media
+  profile, so the bot hears the call at the line's own sample rate with no noise suppression, echo
+  cancellation, voice-activity detection or barge-in — and barge-in is how a bot stops when the caller
+  starts. The editor says so on the block, and says the one thing to do about it: let the bot speak the
+  greeting itself. Letting a flow publish with a warning is the change here; it used to be refused outright.
+
+  **A transcript already running still refuses the bot**, for a reason that is now a live state rather than
+  a pipeline choice: the engine will not take a leg away from its own pipeline while it is copying that
+  leg's audio. The other order works, since the flow takes the audio back before the tee is asked for.
+
 - **Members see their own calls and the shared mailboxes they are given.** A member's app gains a Calls
   page: the calls an extension they hold placed, the calls that rang one of their extensions, and the calls
   that ended in a mailbox they read. A call that rang them while a colleague answered is marked missed, and
@@ -191,6 +210,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   docker socket to be the same decision.
 
 ### Changed
+
+- **The media engine is siphon-rtp 0.10.0** (was 0.9.1). Beyond the takeover work above it fixes an
+  anchored leg ignoring the source gate the profile asked for, counts dropped datagrams on every userspace
+  path instead of only the SDES bridge, writes a recording under a temporary name and renames it into place
+  so a half-written file can never be picked up, and refuses a second local answer on a call that already
+  has a far leg instead of quietly replacing it.
 
 - **Every container's log is bounded.** Nothing bounded them before: a `json-file` log grows without limit,
   on a disk that also holds Postgres and the capture. Each service is now held to 10 MiB across 3 files.

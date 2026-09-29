@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!-- A caller who hears a greeting and is then handed to a voice bot: the flow shape that could not be
+     served at all before siphon-rtp 0.10.0.
+
+     The engine used to refuse a takeover of a leg it had answered itself (`ws-takeover-not-answered`), so
+     the bot had to be the block that answered the call and a greeting in front of one made the call
+     unservable. `attach_ws_bridge` now takes the leg off the engine's own pipeline, and this is the live
+     proof: one `200` (the announcement's), the greeting, and then the caller's audio reaching the bot.
+
+     **The `c=` line names the address the media really leaves, unlike `invite_voice_bot_uac.xml`, and that
+     is not laziness.** A bot given the engine's own leg inherits the *anchor's* source gate, not the
+     voice-bot profile's — `attach_to_anchor` draws the gate from the call's stored posture, and the
+     anchored profile for a carrier caller has no `symmetric` in it. So a caller signalling an address it
+     does not send from would be refused before the greeting, and the test would be about the gate instead
+     of about the attach. The NAT case on this path is covered where it belongs: by the anchored-NAT
+     mailbox step, whose caller is one of the organisation's own phones and therefore takes the profile
+     with the source hint in it.
+
+     The flow hangs up once the bot has reported, so the BYE comes from the PBX and this answers it. -->
+<scenario name="A caller hears a greeting and is then handed to a bot">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+
+  <!-- One `200`, and it is the announcement's: the greeting answers the call, and the bot is given that
+       answered leg rather than answering again. A second `200` here would be the fault this proves
+       against — siphon-rtp 0.10.0 refuses a second `answer_local` on a call that has a far leg and
+       replaces a single-leg one through the `delete` path. -->
+  <recv response="200" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The audio runs for the whole call, greeting and conversation alike: it has to still be arriving
+       when the bot's socket opens, which is after the greeting has played, so there is nothing to time
+       here beyond starting early and lasting long enough. -->
+  <pause milliseconds="1000" />
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <recv request="BYE" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

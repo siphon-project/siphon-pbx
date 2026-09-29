@@ -60,8 +60,11 @@ pub enum Action {
         options: Vec<VoiceOption>,
         timeout_ms: u64,
     },
-    /// Let go of the bot: the flow has left the block it was serving.
+    /// Let go of the bot's session: the flow has left the block it was serving. The socket stays where it
+    /// is; [`Action::DetachVoiceBot`] is the separate decision.
     StopVoiceBot,
+    /// Take the caller back from the bot and put it on the media engine's own pipeline.
+    DetachVoiceBot,
     /// End the call: hang up if it was answered, else reject with this final response.
     End {
         unanswered_code: u16,
@@ -191,6 +194,7 @@ pub fn translate(command: &Command) -> Action {
             timeout_ms: *timeout_ms,
         },
         Command::StopVoiceBot => Action::StopVoiceBot,
+        Command::DetachVoiceBot => Action::DetachVoiceBot,
         Command::DialOut {
             trunks,
             number,

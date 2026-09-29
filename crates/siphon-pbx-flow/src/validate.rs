@@ -83,9 +83,8 @@ pub enum IssueCode {
     NoInstructions,
     NoOptions,
     NoVoiceBot,
-    NeedsTheAudioBack,
-    NoRelayToTee,
-    AlreadyAnswered,
+    BotUnderATranscript,
+    BotBehindAnAnswer,
 }
 
 /// One problem found in a flow.
@@ -164,8 +163,7 @@ pub fn validate(flow: &Flow, directory: &dyn Directory) -> Validation {
         check_block(&node.id, &node.block, directory, &mut validation);
     }
     check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
-    check_after_a_voice_block(flow, &nodes, &reached, &mut validation);
-    check_before_a_voice_block(flow, &nodes, &reached, &mut validation);
+    warn_about_a_bot_behind_an_answer(flow, &nodes, &reached, &mut validation);
     check_no_voice_block_under_a_transcript(flow, &nodes, &reached, &mut validation);
     validation
 }
@@ -458,173 +456,22 @@ fn check_own_mailboxes(
     }
 }
 
-/// Whether a call whose audio a voice bot holds can be served by this kind of block.
-///
-/// Handing the caller to a bot makes the bot the caller's media far side, and the media engine will not
-/// take that back: a takeover negotiated on the answer is the call's whole media path, so there is no
-/// relay to return it to (siphon-rtp 0.9.x, `detach_ws_bridge`: `ws-bridge-negotiated`). While it is in
-/// place the engine refuses every verb that needs the audio itself — playing a prompt, collecting
-/// keypresses, recording — because a takeover call has no media actor and no forward rule for them to
-/// work on (`takeover.rs`, observed in source).
-///
-/// **Ringing a phone used to be refused a second way, and is not any more.** The call is answered, and a
-/// dial was only legal on a caller still waiting — so a ring after a voice block had two faults and either
-/// would do. siphon-sip 1.11.1 serves an answered caller by bridging the leg that answers onto its anchor,
-/// which leaves exactly one fault here: a bot holds the audio, the engine will not hand it back, and there
-/// is no anchor to bridge onto. That is why every block that places a leg is listed below under the audio
-/// reason and none of them under the answer.
-///
-/// So the blocks a call can reach from a voice block are the ones that need none of that: ending the
-/// call, refusing it, or handing it to another bot — which the engine does support, by re-pointing the
-/// takeover at a different server without renegotiating anything.
-///
-/// **This list is the whole of the limitation, and it is upstream's to lift.** When the engine can hand
-/// an anchored leg back, this function changes and nothing else does.
-fn with_a_bot_attached(kind: BlockKind) -> WithABotAttached {
-    match kind {
-        // Ends the call: a BYE, which is legal whatever holds the media.
-        BlockKind::HangUp | BlockKind::Reject => WithABotAttached::Servable,
-        // Re-points the takeover at another server; nothing is handed back.
-        BlockKind::VoiceBot | BlockKind::VoiceMenu => WithABotAttached::Servable,
-        // Decides and moves on without touching the caller at all.
-        BlockKind::Inbound
-        | BlockKind::Outbound
-        | BlockKind::Destination
-        | BlockKind::TimeSchedule
-        | BlockKind::Override
-        | BlockKind::SetVariable
-        | BlockKind::MatchVariable
-        | BlockKind::ExtensionStatus => WithABotAttached::Servable,
-        // Needs the audio back, and cannot have it. The reason travels with the verdict so the
-        // refusal can name what the block wanted, and so one match decides both.
-        BlockKind::Announcement | BlockKind::IvrMenu => {
-            WithABotAttached::NeedsTheAudioBack("play a prompt to the caller")
-        }
-        BlockKind::Voicemail => WithABotAttached::NeedsTheAudioBack("record the caller"),
-        BlockKind::RingExtension | BlockKind::RingGroup | BlockKind::Queue => {
-            WithABotAttached::NeedsTheAudioBack("ring a phone")
-        }
-        BlockKind::DialOut => WithABotAttached::NeedsTheAudioBack("place the call out"),
-        // A divert places a leg like a ring does, so it needs the audio back for the same reason and is
-        // refused with the same sentence.
-        //
-        // **It used to be refused elsewhere, and the reason it gave has stopped being true.** A divert
-        // wanted a caller that was still *waiting*, a voice block has answered, and the answered-caller
-        // check said so — which was the accurate complaint while a dial could not serve an answered
-        // caller at all. siphon-sip 1.11.1 serves one by bridging the leg that answers onto the caller's
-        // anchor, so that check is gone and being answered is no longer the fault. What remains is this
-        // one: a bot holds the audio, the engine will not hand it back, and there is no anchor to bridge
-        // onto. Reporting the old reason now would be a true-sounding sentence about the wrong fault, and
-        // the author would move the divert earlier to fix something that was never the problem.
-        BlockKind::Divert => WithABotAttached::NeedsTheAudioBack("ring the call's new destination"),
-        // A transcript is a tee, and a tee and a takeover are mutually exclusive in the engine, in both
-        // directions and by name. Observed in siphon-rtp source, not inferred:
-        // `engine/tee.rs:99` refuses a tee on a takeover call —
-        //   "a WebSocket-takeover call (ws_uri) has no relay path to tee; use one or the other"
-        // and `engine/takeover.rs:667` refuses a takeover on a call that already holds one —
-        //   "ws-takeover-call-is-held: a recording, SIPREC subscription, WebSocket tee, DTMF ...".
-        // Its own doc says why: a takeover makes the socket leg A's far side and leaves A and B unwired,
-        // so the call's media never reaches the pipeline the tee taps. Not "the audio is not handed
-        // back" — there is no relay for a copy to be taken from at all, which is a different fault and
-        // gets its own sentence.
-        BlockKind::Transcribe => WithABotAttached::NoRelayToTee,
-    }
-}
-
-/// What becomes of a block a call reaches with a bot on the line.
-enum WithABotAttached {
-    /// Works with the bot where it is.
-    Servable,
-    /// Cannot work, because it needs the caller's audio back: what it wanted, for the refusal.
-    NeedsTheAudioBack(&'static str),
-    /// Wants a copy of the call's audio, which a takeover leaves nothing to copy from.
-    NoRelayToTee,
-}
-
-/// Refuse a flow that sends a call from a voice block to a block that cannot be reached with a bot on
-/// the line.
-///
-/// Drawn rather than run: the ports exist, they are wired like any others, and an author who sends a
-/// spoken menu's `sales` port at a ring group finds out here, on the canvas, instead of on a live call.
-/// Silently doing nothing is the alternative this exists to rule out — and so is letting the call end as
-/// a flow error at the block, which is what the executor does as a backstop.
-fn check_after_a_voice_block(
-    flow: &Flow,
-    nodes: &BTreeMap<&NodeId, &Block>,
-    reached: &BTreeSet<&NodeId>,
-    validation: &mut Validation,
-) {
-    let is_voice = |id: &NodeId| {
-        nodes
-            .get(id)
-            .is_some_and(|block| is_a_voice_block(block.kind()))
-    };
-    // Every node a call can arrive at while a bot holds the media: straight off a voice block's port,
-    // or through any number of blocks that decide without touching the caller.
-    let mut frontier: Vec<&NodeId> = flow
-        .edges
-        .iter()
-        .filter(|edge| reached.contains(&edge.from) && is_voice(&edge.from))
-        .map(|edge| &edge.to)
-        .collect();
-    let mut seen: BTreeSet<&NodeId> = BTreeSet::new();
-    while let Some(node) = frontier.pop() {
-        if !seen.insert(node) {
-            continue;
-        }
-        let Some(block) = nodes.get(node) else {
-            continue;
-        };
-        let kind = block.kind();
-        match with_a_bot_attached(kind) {
-            WithABotAttached::Servable => {}
-            WithABotAttached::NeedsTheAudioBack(wanted) => {
-                validation.error(
-                    IssueCode::NeedsTheAudioBack,
-                    Some(node),
-                    None,
-                    format!(
-                        "a call reaches this block from a voice block, and the bot is the caller's far \
-                         side from then on: the media engine cannot {wanted} once a bot has the audio, \
-                         and will not hand it back. Send that port to an announcement the bot speaks \
-                         itself, to another voice block, or end the call"
-                    ),
-                );
-                continue;
-            }
-            WithABotAttached::NoRelayToTee => {
-                validation.error(
-                    IssueCode::NoRelayToTee,
-                    Some(node),
-                    None,
-                    "a call reaches this block from a voice block, and handing the caller to a bot makes \
-                     the bot the call's whole media path: there is no relay left for a copy of the audio \
-                     to be taken from, and the media engine refuses a tee on such a call outright. \
-                     Transcribe the call on a path where no bot has it, or have the bot report what was \
-                     said"
-                        .to_owned(),
-                );
-                continue;
-            }
-        }
-        // A block that decides and moves on leaves the bot exactly where it was, so whatever it leads
-        // to is reached with the bot still attached.
-        if kind.is_instant() {
-            frontier.extend(
-                flow.edges
-                    .iter()
-                    .filter(|edge| &edge.from == node)
-                    .map(|edge| &edge.to),
-            );
-        }
-    }
-}
-
 /// Refuse a flow that hands a caller to a bot while a transcript of the call is running.
 ///
-/// The other half of the tee/takeover exclusion, and it needs its own walk because the first one only
-/// looks forward from a voice block. Here the transcript comes first and the bot second, which is the
-/// order anybody would actually draw: transcribe the call, then let the assistant take it.
+/// **This is the one refusal of this family siphon-rtp 0.10.0 did not lift, and its reason changed.** It
+/// used to be that a takeover had no relay to hand back and a tee had no relay to copy from, so the two
+/// were exclusive whichever came first. The engine now hands a single-leg takeover back, so a bot
+/// *followed* by a transcript is fine: the flow asks for the audio back on the way into the Transcribe
+/// step and the tee taps the engine's own pipeline. What is still refused is the other order — a tee
+/// already running when the bot arrives — and it is refused as a *state* rather than as a pipeline
+/// choice. The engine's own words, read at 0.10.0 in `engine/takeover/anchor.rs`:
+///
+/// > `ws-takeover-anchor-busy`: a recording, WebSocket tee, SIPREC subscription, DTMF block, echo or
+/// > lawful-interception delivery runs on the engine's pipeline for this call, and handing the leg to a
+/// > bot would stop it; stop it first
+///
+/// So the two cannot be on one call *at the same time*, which is a narrower claim than before and the
+/// reason this walk survived while its mirror image did not.
 ///
 /// **Port-sensitive, and that is the whole point.** A Transcribe step leaves by `next` with a tee running
 /// or by `failed` with nothing attached, and only the first conflicts. Refusing everything downstream of
@@ -670,27 +517,28 @@ fn check_no_voice_block_under_a_transcript(
         }
         if teed.get(&node.id).copied().unwrap_or(false) {
             validation.error(
-                IssueCode::NoRelayToTee,
+                IssueCode::BotUnderATranscript,
                 Some(&node.id),
                 None,
-                "a call can reach this block with a transcript of it already running, and the two cannot \
-                 share a call: handing the caller to a bot makes the bot the call's whole media path, and \
-                 the media engine refuses to take over a call whose audio it is already copying. Put the \
-                 voice block on the transcribe step's failed port, or transcribe a different path"
+                "a call can reach this block with a transcript of it already running, and a bot and a \
+                 transcript cannot be on one call at the same time: the media engine refuses to hand a \
+                 leg to a bot while it is copying that leg's audio, because doing so would stop the copy \
+                 without saying so. Put the voice block on the transcribe step's failed port, transcribe \
+                 a different path, or transcribe after the bot has finished"
                     .to_owned(),
             );
         }
     }
 }
 
-/// Whether a call is a voice block's to answer, or somebody else already answered it.
+/// Whether a call arriving from this block reaches a voice block on the engine's own leg rather than
+/// unanswered, which is what makes the bot behind it a runtime attach.
 ///
-/// Derived from [`BlockKind::answers_the_call`] rather than listed again beside it. A voice block answers
-/// too, but it is the one answered state another voice block can follow: the engine re-points a takeover
-/// at a different server without renegotiating, so bot-to-bot is legal where prompt-to-bot is not. Keeping
-/// this as a derivation means a new block that answers is classified once, in the model, and both rules
-/// pick it up.
-fn answered_beyond_a_bots_reach(kind: BlockKind) -> bool {
+/// Derived from [`BlockKind::answers_the_call`] rather than listed again beside it, and a voice block is
+/// excluded deliberately: bot-to-bot is a *re-point*, which carries the bridge's whole wire shape across,
+/// so it costs nothing and is not what this warns about. Keeping it as a derivation means a new block that
+/// answers is classified once, in the model.
+fn answered_by_something_that_is_not_a_bot(kind: BlockKind) -> bool {
     kind.answers_the_call() && !is_a_voice_block(kind)
 }
 
@@ -699,23 +547,30 @@ fn is_a_voice_block(kind: BlockKind) -> bool {
     matches!(kind, BlockKind::VoiceBot | BlockKind::VoiceMenu)
 }
 
-/// Refuse a flow where a call can reach a voice block with the caller already answered by something that
-/// is not a bot.
+/// Warn where a call can reach a voice block with the caller already answered by something that is not a
+/// bot, because the bot there runs on the media engine's bare defaults.
 ///
-/// **Handing the caller to a bot is the answer.** The media engine will not take over a leg it has already
-/// answered locally — a takeover displaces a two-party relay and an anchored single leg has none
-/// (`ws-takeover-not-answered`, siphon-rtp 0.9.x) — so the takeover has to be negotiated on the answer
-/// itself, and a voice block therefore has to be the block that answers the call. A prompt, a menu or a
-/// queue before it makes it unservable.
+/// **This was an error until siphon-rtp 0.10.0, and it is a warning now rather than nothing at all.** The
+/// engine used to refuse a takeover of a leg it had answered itself (`ws-takeover-not-answered`), so a
+/// voice block had to be the block that answered the call and the commonest flow anybody would draw —
+/// greet the caller, then let the assistant take over — could not be drawn. `attach_ws_bridge` now takes
+/// the leg off the engine's own pipeline, so it works.
 ///
-/// This is the upstream half of [`check_after_a_voice_block`], and the commonest flow anybody will draw:
-/// greet the caller, then let the assistant take over. It is refused here rather than at run time because
-/// the alternative is every such call ending on the block's unavailable port with the operator reading a
-/// message about an engine they have never heard of.
+/// What it does not do is carry a profile. A takeover negotiated on the answer is configured by the media
+/// profile the answer names; a runtime attach takes none, and the engine says so where it builds one:
+///
+/// > a runtime attach carries no profile; the uplink processing stays off, as on a relay takeover
+///
+/// So a bot behind a greeting gets the leg's own PCM rate instead of the wire rate the voice-bot profile
+/// asks for, and no noise suppression, echo cancellation, voice-activity detection or barge-in. Barge-in
+/// and the detector are how a bot knows the caller has stopped talking and how it stops when the caller
+/// starts, so this is a worse conversation and not a cosmetic difference — but it is a working call, and
+/// refusing to publish a flow that works would be the wrong answer. The author is told, on the canvas,
+/// with the one thing they can do about it.
 ///
 /// A forward walk to a fixed point over the reachable graph, the same shape as [`ringing_extensions`]: each
 /// node starts at "not answered" and only ever gains the possibility, so a loop settles.
-fn check_before_a_voice_block(
+fn warn_about_a_bot_behind_an_answer(
     flow: &Flow,
     nodes: &BTreeMap<&NodeId, &Block>,
     reached: &BTreeSet<&NodeId>,
@@ -735,7 +590,7 @@ fn check_before_a_voice_block(
                 edge.to == node.id
                     && reached.contains(&edge.from)
                     && nodes.get(&edge.from).is_some_and(|block| {
-                        answered_beyond_a_bots_reach(block.kind())
+                        answered_by_something_that_is_not_a_bot(block.kind())
                             || answered.get(&edge.from).copied().unwrap_or(false)
                     })
             });
@@ -753,14 +608,14 @@ fn check_before_a_voice_block(
             continue;
         }
         if answered.get(&node.id).copied().unwrap_or(false) {
-            validation.error(
-                IssueCode::AlreadyAnswered,
+            validation.warning(
+                IssueCode::BotBehindAnAnswer,
                 Some(&node.id),
-                None,
-                "a call can reach this block with the caller already answered, and handing the caller to \
-                 a bot is itself the answer: the media engine cannot give a leg it has already answered to \
-                 a bot afterwards. Put the voice block before anything that answers — a prompt, a menu or \
-                 a queue — or let the bot say the greeting itself"
+                "a call can reach this block with the caller already answered, so the bot is given a leg \
+                 the media engine is already holding. That works, but such a hand-over carries no media \
+                 settings: the bot hears the call at the line's own sample rate, with no noise \
+                 suppression, no echo cancellation and no barge-in, so it cannot tell when the caller has \
+                 stopped talking or stop when they start. Let the bot say the greeting itself to avoid it"
                     .to_owned(),
             );
         }

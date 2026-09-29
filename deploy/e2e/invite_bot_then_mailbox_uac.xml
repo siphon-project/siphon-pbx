@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!-- A caller the bot hands back: it talks to a bot, then hears an announcement, then leaves a message.
+     The live proof of the other half of siphon-rtp 0.10.0's takeover work.
+
+     Until 0.10.0 the engine refused to detach a takeover it had negotiated, so once a bot held a leg it
+     held it to the end of the call and nothing could be played, collected or recorded afterwards.
+     `detach_ws_bridge` now returns a single-leg takeover to the engine's own pipeline — the same anchor
+     `answer_local` builds — and the two things after the bot here are chosen because they cannot pass
+     without it: a prompt has to play to something, and a recording has to have audio in it.
+
+     **The recording is the assertion that cannot be faked.** A prompt that "played" to a leg the bot still
+     held would report `play_finished` from a refused verb at worst and nothing at best, but a stored
+     message with real audio in it can only come from the engine reading the caller's own media off a leg
+     it holds again. That is why this ends at a mailbox rather than at a hang-up.
+
+     One continuous stream of audio covers the whole call: the bot's listening window, the announcement,
+     and the recording. Nothing here depends on aligning a second burst with a stage. -->
+<scenario name="A bot hands the caller back and the flow records a message">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+
+  <!-- The bot answers this one: it is the first block after the inbound, so attaching it *is* the answer
+       and the takeover is negotiated in this `200`. What follows the bot is the part under test. -->
+  <recv response="200" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <pause milliseconds="1000" />
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <!-- The mailbox's own limit ends the call, so the BYE is the PBX's. -->
+  <recv request="BYE" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

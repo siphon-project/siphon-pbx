@@ -39,7 +39,7 @@ use siphon_pbx_flow::sim::TranscriptionAnswer;
 use siphon_pbx_flow::sim::{
     BEEP_MS, BotAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, Scenario, Simulation, simulate,
 };
-use siphon_pbx_flow::validate::{IssueCode, MAX_VOICE_SECS, Severity, validate};
+use siphon_pbx_flow::validate::{Issue, IssueCode, MAX_VOICE_SECS, Severity, validate};
 
 // ── fixtures ────────────────────────────────────────────────────────────────────────────────────────
 
@@ -3909,105 +3909,59 @@ fn spoken_menu(options: &[&str], max_secs: u16) -> Block {
 }
 
 #[test]
-fn a_divert_after_a_voice_block_is_refused_for_the_reason_that_is_actually_true() {
-    // A divert cannot follow a voice block, and which reason it is refused for has changed.
+fn a_divert_after_a_voice_block_publishes_and_asks_for_the_audio_back() {
+    // A divert used to be refused after a voice block, and it is not any more.
     //
-    // It was refused for being after an answer, which was accurate while a dial could not serve an
-    // answered caller at all. siphon-sip 1.11.1 serves one by bridging the leg that answers onto the
-    // caller's anchor, so being answered is no longer the fault and that check is gone. What is left is
-    // the bot: it holds the caller's audio, the media engine will not hand it back, and there is no anchor
-    // to bridge onto — so the refusal now comes from the voice rule and says that.
-    //
-    // The name of this test is the point of it. Reporting the old reason here would be a true-sounding
-    // sentence about the wrong fault, and the author would move the divert earlier to fix something that
-    // was never the problem.
+    // It was refused twice over, for two reasons that each stopped being true in turn. First for being
+    // after an answer, which siphon-sip 1.11.1 lifted by bridging the leg that answers onto the caller's
+    // anchor. Then for the bot holding the audio with no way to get it back, which siphon-rtp 0.10.0
+    // lifted: `detach_ws_bridge` hands a single-leg takeover to the engine's own pipeline, which is the
+    // anchor a bridging dial needs. So the flow publishes, and what has to be true instead is that the
+    // flow actually asks for the audio back on the way into the divert — a publish with no hand-back
+    // would be a flow that rings a phone nobody can hear.
     let mut build = Build::new();
     build
         .node("bot", voice_bot(120))
         .node("fwd", divert_to_number(DivertReason::Unconditional))
         .wire("in", port::NEXT, "bot")
         .wire("bot", port::COMPLETED, "fwd");
-    let mut nodes = build.nodes.clone();
-    let mut edges = build.edges.clone();
-    for (from, port) in [
-        ("bot", port::UNAVAILABLE),
-        ("fwd", port::NO_ANSWER),
-        ("fwd", port::BUSY),
-        ("fwd", port::UNAVAILABLE),
-    ] {
-        let end = format!("end:{from}:{port}");
-        nodes.push(Node {
-            id: NodeId::from(end.as_str()),
-            position: Position::default(),
-            label: None,
-            block: Block::HangUp,
-        });
-        edges.push(Edge {
-            from: NodeId::from(from),
-            port: PortId::from(port),
-            to: NodeId::from(end.as_str()),
-        });
-    }
-    let flow = Flow {
-        name: "bot then forward".to_owned(),
-        nodes,
-        edges,
-    };
-    let validation = validate(&flow, &with_trunk());
-    let refusals: Vec<&str> = validation
-        .with_code(IssueCode::NeedsTheAudioBack)
-        .filter(|issue| {
-            issue
-                .node
-                .as_ref()
-                .is_some_and(|node| node.as_str() == "fwd")
-        })
-        .map(|issue| issue.message.as_str())
-        .collect();
-    assert_eq!(
-        refusals.len(),
-        1,
-        "the divert is refused once, by the voice rule: {:#?}",
-        validation.issues
-    );
-    // The message has to name the audio the bot is holding, not an answer.
-    assert!(
-        refusals[0].contains("will not hand it back"),
-        "{}",
-        refusals[0]
-    );
-    assert!(
-        !refusals[0].contains("already been answered"),
-        "the refusal must not blame the answer, which is no longer the fault: {}",
-        refusals[0]
-    );
-    assert!(!validation.is_publishable());
-    // The positive control, and the reason this is not just "diverts never publish": the same divert with
-    // the bot taken out publishes, so the refusal is about the bot and not about the divert.
-    let publishable = diverting(divert_to_number(DivertReason::Unconditional));
-    assert!(validate(&publishable, &with_trunk()).is_publishable());
-    // The second control, and the one the old wording would have hidden: a divert after a *prompt* — an
-    // answer with no bot in it — publishes now, so this refusal really is about the bot holding the audio.
-    let mut after_a_prompt = Build::new();
-    after_a_prompt
-        .node("greeting", announcement_block("closed"))
-        .node("fwd", divert_to_number(DivertReason::Unconditional))
-        .wire("in", port::NEXT, "greeting")
-        .wire("greeting", port::NEXT, "fwd");
-    let after_a_prompt = end_every_port(
-        &after_a_prompt,
+    let flow = end_every_port(
+        &build,
         &[
+            ("bot", port::UNAVAILABLE),
             ("fwd", port::NO_ANSWER),
             ("fwd", port::BUSY),
             ("fwd", port::UNAVAILABLE),
         ],
-        "prompt then forward",
+        "bot then forward",
     );
-    let validation = validate(&after_a_prompt, &with_trunk());
+    let validation = validate(&flow, &with_trunk());
     assert!(
         validation.is_publishable(),
-        "a divert after a prompt is served by bridging the answered caller: {:#?}",
+        "a divert after a voice block is served now: {:#?}",
         validation.issues
+    );
+    // And it runs: the bot reports, the flow leaves by `completed`, and the audio is asked back before the
+    // divert places its leg. Without the hand-back the divert's dial reaches a leg the bot still holds.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 2_000 });
+    let run = run_with(Arc::new(flow), &with_trunk(), &scenario);
+    let commands: Vec<&Command> = run.commands.iter().map(|timed| &timed.command).collect();
+    let stopped = commands
+        .iter()
+        .position(|command| **command == Command::StopVoiceBot)
+        .expect("the bot's session is closed on the way out");
+    let handed_back = commands
+        .iter()
+        .position(|command| **command == Command::DetachVoiceBot)
+        .expect("the audio is asked back before the divert");
+    let diverted = commands
+        .iter()
+        .position(|command| matches!(command, Command::Divert { .. }))
+        .expect("the divert is placed");
+    assert!(
+        stopped < handed_back && handed_back < diverted,
+        "the session closes, then the audio comes back, then the leg is placed: {commands:#?}"
     );
 }
 
@@ -4038,17 +3992,18 @@ fn end_every_port(build: &Build, spare: &[(&str, &str)], name: &str) -> Flow {
 }
 
 #[test]
-fn a_transcript_and_a_bot_cannot_share_a_call_whichever_order_they_are_drawn_in() {
-    // The engine refuses this in BOTH directions and says so by name, which is why both are refused here
-    // rather than only the one I happened to write first:
-    //   siphon-rtp `engine/tee.rs`     — "a WebSocket-takeover call (ws_uri) has no relay path to tee;
-    //                                     use one or the other"
-    //   siphon-rtp `engine/takeover.rs` — "ws-takeover-call-is-held: a recording, SIPREC subscription,
-    //                                     WebSocket tee, DTMF ..."
-    // A takeover makes the socket the caller's far side and leaves the two legs unwired, so the call's
-    // media never reaches the pipeline a tee taps. There is nothing to copy from, in either order.
+fn a_transcript_already_running_still_refuses_the_bot_while_the_other_order_now_works() {
+    // The exclusion used to run in both directions and now runs in one, and which one is the whole point.
+    //
+    // It was symmetric because a takeover had no relay to hand back and a tee had no relay to copy from.
+    // siphon-rtp 0.10.0 hands a single-leg takeover back, so a bot *followed* by a transcript is an
+    // ordinary anchored call by the time the tee is asked for. What is left is the other order, and the
+    // engine states it as a live state rather than as a pipeline choice, in `engine/takeover/anchor.rs`:
+    //   "ws-takeover-anchor-busy: a recording, WebSocket tee, SIPREC subscription, DTMF block, echo or
+    //    lawful-interception delivery runs on the engine's pipeline for this call, and handing the leg to
+    //    a bot would stop it; stop it first"
 
-    // Bot first, then transcribe.
+    // Bot first, then transcribe: allowed now, because the flow takes the audio back on the way in.
     let mut build = Build::new();
     build
         .node("bot", voice_bot(120))
@@ -4065,24 +4020,30 @@ fn a_transcript_and_a_bot_cannot_share_a_call_whichever_order_they_are_drawn_in(
         "bot then transcribe",
     );
     let validation = validate(&flow, &with_trunk());
-    let refusals: Vec<&str> = validation
-        .with_code(IssueCode::NoRelayToTee)
-        .map(|issue| issue.message.as_str())
-        .collect();
-    assert_eq!(
-        refusals.len(),
-        1,
-        "a transcript after a bot is refused once: {:#?}",
+    assert!(
+        validation.is_publishable(),
+        "a transcript after a bot is served now: {:#?}",
         validation.issues
     );
+    // And it is served the only way it can be: the tee is asked for on a call the engine holds again.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 2_000 });
+    let run = run_with(Arc::new(flow), &with_trunk(), &scenario);
+    let commands: Vec<&Command> = run.commands.iter().map(|timed| &timed.command).collect();
+    let handed_back = commands
+        .iter()
+        .position(|command| **command == Command::DetachVoiceBot)
+        .expect("the audio is asked back before the tee");
+    let teed = commands
+        .iter()
+        .position(|command| matches!(command, Command::StartTranscription { .. }))
+        .expect("the transcript is started");
     assert!(
-        refusals[0].contains("no relay left"),
-        "it says what is missing rather than repeating the other rule's sentence: {}",
-        refusals[0]
+        handed_back < teed,
+        "the tee is asked for after the bot has let go, never while it holds the leg: {commands:#?}"
     );
-    assert!(!validation.is_publishable());
 
-    // Transcribe first, then the bot, on the port where the transcript IS running.
+    // Transcribe first, then the bot, on the port where the transcript IS running. Still refused.
     let mut build = Build::new();
     build
         .node("notes", Block::Transcribe(Transcribe { summarise: false }))
@@ -4100,7 +4061,7 @@ fn a_transcript_and_a_bot_cannot_share_a_call_whichever_order_they_are_drawn_in(
     );
     let validation = validate(&flow, &with_trunk());
     let refusals: Vec<&str> = validation
-        .with_code(IssueCode::NoRelayToTee)
+        .with_code(IssueCode::BotUnderATranscript)
         .map(|issue| issue.message.as_str())
         .collect();
     assert_eq!(
@@ -4110,6 +4071,14 @@ fn a_transcript_and_a_bot_cannot_share_a_call_whichever_order_they_are_drawn_in(
         validation.issues
     );
     assert!(refusals[0].contains("already running"), "{}", refusals[0]);
+    // The reason it gives is the one that is still true. The old sentence blamed a takeover for leaving
+    // nothing to copy from, which stopped being the fault when the engine learned to hand the leg back —
+    // and an author reading it would move the transcript later to fix something that is not the problem.
+    assert!(
+        !refusals[0].contains("no relay"),
+        "it must not repeat the reason 0.10.0 lifted: {}",
+        refusals[0]
+    );
     assert!(!validation.is_publishable());
 }
 
@@ -4137,7 +4106,7 @@ fn a_bot_on_the_transcribe_steps_failed_port_is_allowed_because_no_transcript_is
     );
     let validation = validate(&flow, &with_trunk());
     assert_eq!(
-        validation.with_code(IssueCode::NoRelayToTee).count(),
+        validation.with_code(IssueCode::BotUnderATranscript).count(),
         0,
         "nothing is teeing this call: {:#?}",
         validation.issues
@@ -4561,54 +4530,55 @@ fn menu_leading_to(next: Block) -> Flow {
 }
 
 #[test]
-fn a_flow_may_not_send_a_call_from_a_voice_block_to_a_block_that_needs_the_audio_back() {
-    // Handing the caller to a bot makes the bot the caller's media far side, and the engine will not
-    // hand it back: a takeover negotiated on the answer is the call's whole media path. So a prompt, a
-    // recording and a ring are all impossible from there, and this is where an author finds that out —
-    // on the canvas, rather than on a live call that ends as a flow error.
+fn a_block_that_needs_the_engines_audio_takes_it_back_from_the_bot_first() {
+    // These four were each refused outright until siphon-rtp 0.10.0: a takeover was the caller's whole
+    // media path and the engine would not hand it back, so a prompt, a recording, a ring and a call out
+    // were all impossible after a bot. `detach_ws_bridge` now returns a single-leg takeover to the
+    // engine's own pipeline, so they publish — and the thing that has to be true instead is that the flow
+    // asks for the leg back on the way in. A publish with no hand-back is strictly worse than the old
+    // refusal: the prompt plays to a leg the bot still holds and every counter reads healthy.
     let cases = [
-        (
-            Block::Announcement(Announcement {
-                prompt: PromptId::from("closed"),
-            }),
-            "play a prompt",
-        ),
-        (
-            Block::Voicemail(Voicemail {
-                mailbox: VoicemailTarget::Mailbox(MailboxId::from("general")),
-            }),
-            "record the caller",
-        ),
-        (
-            Block::RingExtension(RingExtension {
-                extension: ExtensionId::from("201"),
-                timeout_secs: 20,
-            }),
-            "ring a phone",
-        ),
-        (
-            Block::DialOut(DialOut {
-                trunks: vec![TrunkId::from("carrier")],
-                number: NumberForm::E164,
-                caller_id: CallerId::Trunk,
-                ring_secs: 30,
-            }),
-            "place the call out",
-        ),
+        Block::Announcement(Announcement {
+            prompt: PromptId::from("closed"),
+        }),
+        Block::Voicemail(Voicemail {
+            mailbox: VoicemailTarget::Mailbox(MailboxId::from("general")),
+        }),
+        Block::RingExtension(RingExtension {
+            extension: ExtensionId::from("201"),
+            timeout_secs: 20,
+        }),
+        Block::DialOut(DialOut {
+            trunks: vec![TrunkId::from("carrier")],
+            number: NumberForm::E164,
+            caller_id: CallerId::Trunk,
+            ring_secs: 30,
+        }),
     ];
-    for (block, mentions) in cases {
+    for block in cases {
+        let kind = block.kind();
         let flow = menu_leading_to(block);
         let validation = validate(&flow, &directory());
-        let refused: Vec<&str> = validation
-            .with_code(IssueCode::NeedsTheAudioBack)
-            .map(|issue| issue.message.as_str())
-            .collect();
-        assert_eq!(refused.len(), 1, "{:#?}", validation.issues);
-        assert!(refused[0].contains(mentions), "{}", refused[0]);
-        assert!(!validation.is_publishable());
+        assert!(
+            validation.is_publishable(),
+            "{kind:?} after a bot is served now: {:#?}",
+            validation.issues
+        );
+        let mut scenario = scenario(WEDNESDAY_1728);
+        scenario.bot = bot_says("sales", 3_000);
+        let run = run_with(Arc::new(flow), &with_trunk(), &scenario);
+        assert!(
+            run.commands
+                .iter()
+                .any(|timed| timed.command == Command::DetachVoiceBot),
+            "{kind:?} needs the engine's audio, so the flow must ask for it back: {:#?}",
+            run.commands
+        );
     }
-    // The control: the same shape, leading somewhere a bot-held call can go. Without it the test above
-    // would pass against a validator that refused every flow with a voice block in it.
+    // THE CONTROL, and the half that fails if `needs_the_engines_audio` simply answered true. A call that
+    // is ending, and a call handed to a second bot, must NOT take the leg back: a BYE is legal whatever
+    // holds the media, and a hand-back before a second bot would make the engine rebuild a bridge it can
+    // re-point in place — throwing away the wire rate, the gate and the keying it was carrying.
     for allowed in [
         Block::HangUp,
         Block::Reject(Reject {
@@ -4616,22 +4586,28 @@ fn a_flow_may_not_send_a_call_from_a_voice_block_to_a_block_that_needs_the_audio
         }),
         voice_bot(120),
     ] {
+        let kind = allowed.kind();
         let flow = menu_leading_to(allowed);
         let validation = validate(&flow, &directory());
-        assert_eq!(
-            validation.with_code(IssueCode::NeedsTheAudioBack).count(),
-            0,
-            "{:#?}",
-            validation.issues
-        );
         assert!(validation.is_publishable(), "{:#?}", validation.issues);
+        let mut scenario = scenario(WEDNESDAY_1728);
+        scenario.bot = bot_says("sales", 3_000);
+        let run = run_with(Arc::new(flow), &with_trunk(), &scenario);
+        assert!(
+            !run.commands
+                .iter()
+                .any(|timed| timed.command == Command::DetachVoiceBot),
+            "{kind:?} does not need the engine's audio, so nothing should be taken back: {:#?}",
+            run.commands
+        );
     }
 }
 
 #[test]
-fn a_block_that_needs_the_audio_is_refused_even_several_decisions_after_the_bot() {
-    // A decision block leaves the bot exactly where it was, so the refusal has to follow the call
-    // through one: matching on what the bot reported is the shape an author reaches for first.
+fn the_audio_comes_back_even_several_decisions_after_the_bot() {
+    // A decision block leaves the bot exactly where it was, so the hand-back has to follow the call
+    // through one: matching on what the bot reported is the shape an author reaches for first. Before
+    // 0.10.0 this was the same walk carrying a refusal instead.
     let mut flow = menu_leading_to(Block::MatchVariable(MatchVariable {
         name: "language".to_owned(),
         cases: vec![MatchCase {
@@ -4649,11 +4625,15 @@ fn a_block_that_needs_the_audio_is_refused_even_several_decisions_after_the_bot(
             prompt: PromptId::from("closed"),
         }),
     });
-    flow.edges
-        .retain(|edge| !(edge.from == NodeId::from("then") && edge.port == PortId::from("dutch")));
+    // `no_match` rather than `dutch`, because the call has to really go this way: nothing sets
+    // `language`, so a flow wired on `dutch` would validate and then walk straight past the prompt, and
+    // the assertion below would be about a block the call never entered.
+    flow.edges.retain(|edge| {
+        !(edge.from == NodeId::from("then") && edge.port == PortId::from(port::NO_MATCH))
+    });
     flow.edges.push(Edge {
         from: NodeId::from("then"),
-        port: PortId::from("dutch"),
+        port: PortId::from(port::NO_MATCH),
         to: NodeId::from("later"),
     });
     flow.edges.push(Edge {
@@ -4662,15 +4642,22 @@ fn a_block_that_needs_the_audio_is_refused_even_several_decisions_after_the_bot(
         to: NodeId::from("bye"),
     });
     let validation = validate(&flow, &directory());
-    let refused: Vec<&NodeId> = validation
-        .with_code(IssueCode::NeedsTheAudioBack)
-        .filter_map(|issue| issue.node.as_ref())
-        .collect();
-    assert_eq!(
-        refused,
-        vec![&NodeId::from("later")],
-        "{:#?}",
-        validation.issues
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = bot_says("sales", 3_000);
+    let run = run_with(Arc::new(flow), &with_trunk(), &scenario);
+    let commands: Vec<&Command> = run.commands.iter().map(|timed| &timed.command).collect();
+    let handed_back = commands
+        .iter()
+        .position(|command| **command == Command::DetachVoiceBot)
+        .unwrap_or_else(|| panic!("the audio is never taken back: {commands:#?}"));
+    let played = commands
+        .iter()
+        .position(|command| matches!(command, Command::Play { .. }))
+        .unwrap_or_else(|| panic!("the prompt is never played: {commands:#?}"));
+    assert!(
+        handed_back < played,
+        "the prompt must not be played to a leg the bot still has: {commands:#?}"
     );
 }
 
@@ -4784,13 +4771,16 @@ fn a_voice_block_warns_while_the_organisation_has_no_bot_endpoint() {
 }
 
 #[test]
-fn a_flow_may_not_send_a_call_to_a_voice_block_once_something_else_has_answered_it() {
-    // The commonest flow anybody will draw: greet the caller, then let the assistant take over. It cannot
-    // work — handing the caller to a bot IS the answer, and the engine will not give a leg it has already
-    // answered locally to a bot afterwards — so it is refused here rather than on every live call.
+fn a_bot_behind_a_greeting_publishes_now_and_is_warned_about() {
+    // The commonest flow anybody will draw: greet the caller, then let the assistant take over. It could
+    // not be drawn at all until siphon-rtp 0.10.0, because the engine refused to take over a leg it had
+    // answered itself (`ws-takeover-not-answered`) and the takeover had to be negotiated in the `200`.
+    // `attach_ws_bridge` now takes the leg off the engine's own pipeline, so the flow publishes.
     //
-    // This was claimed before it was written, which is why it has a test of its own: the downstream half
-    // of the rule walks forward from a voice block and would never have noticed a prompt in front of one.
+    // It is a warning and not silence because the hand-over carries no profile: the bot gets the leg's own
+    // sample rate and no barge-in, noise suppression or echo cancellation
+    // (`engine/takeover/anchor.rs`: "a runtime attach carries no profile; the uplink processing stays
+    // off"). That is a worse conversation, not a broken one, so the author is told and left to decide.
     let answering = [
         (
             "an announcement",
@@ -4798,7 +4788,7 @@ fn a_flow_may_not_send_a_call_to_a_voice_block_once_something_else_has_answered_
                 prompt: PromptId::from("closed"),
             }),
         ),
-        ("a menu", menu_block(&[("1", "one")], 1, false)),
+        ("a menu", menu_block(&[("one", "1")], 1, false)),
         (
             "a queue",
             Block::Queue(QueueBlock {
@@ -4820,23 +4810,44 @@ fn a_flow_may_not_send_a_call_to_a_voice_block_once_something_else_has_answered_
             .cloned()
             .expect("the block has a port");
         build.wire("first", port.as_str(), "ask");
-        let flow = Flow {
-            name: "answered first".to_owned(),
-            nodes: build.nodes.clone(),
-            edges: build.edges.clone(),
-        };
+        let mut spare: Vec<(&str, &str)> = vec![
+            ("ask", "sales"),
+            ("ask", port::NO_MATCH),
+            ("ask", port::UNAVAILABLE),
+        ];
+        let first_ports: Vec<PortId> = build.nodes[1].block.ports();
+        for other in first_ports.iter().skip(1) {
+            spare.push(("first", other.as_str()));
+        }
+        let flow = end_every_port(&build, &spare, "answered first");
         let validation = validate(&flow, &directory());
-        let refused: Vec<&NodeId> = validation
-            .with_code(IssueCode::AlreadyAnswered)
-            .filter_map(|issue| issue.node.as_ref())
-            .collect();
+        let warned: Vec<&Issue> = validation.with_code(IssueCode::BotBehindAnAnswer).collect();
         assert_eq!(
-            refused,
+            warned
+                .iter()
+                .filter_map(|issue| issue.node.as_ref())
+                .collect::<Vec<_>>(),
             vec![&NodeId::from("ask")],
-            "{what} before a voice block should be refused: {:#?}",
+            "{what} before a voice block should be warned about: {:#?}",
             validation.issues
         );
-        assert!(!validation.is_publishable(), "{what}");
+        assert_eq!(
+            warned[0].severity,
+            Severity::Warning,
+            "{what}: it works, so it must not block publishing"
+        );
+        // What the warning is for. Naming the answer alone would read as the old refusal and send the
+        // author looking for a fault; what they need is the cost and the one thing they can do about it.
+        assert!(
+            warned[0].message.contains("barge-in"),
+            "{what}: {}",
+            warned[0].message
+        );
+        assert!(
+            validation.is_publishable(),
+            "{what} before a voice block is served now: {:#?}",
+            validation.issues
+        );
     }
 }
 
@@ -4864,9 +4875,9 @@ fn a_voice_block_after_a_ring_that_nobody_answered_is_allowed() {
     let flow = build.finish();
     let validation = validate(&flow, &directory());
     assert_eq!(
-        validation.with_code(IssueCode::AlreadyAnswered).count(),
+        validation.with_code(IssueCode::BotBehindAnAnswer).count(),
         0,
-        "{:#?}",
+        "nothing answered the caller, so the bot still answers it: {:#?}",
         validation.issues
     );
     assert!(validation.is_publishable(), "{:#?}", validation.issues);
@@ -4891,9 +4902,9 @@ fn one_voice_block_may_follow_another_because_the_takeover_is_re_pointed() {
     let flow = build.finish();
     let validation = validate(&flow, &directory());
     assert_eq!(
-        validation.with_code(IssueCode::AlreadyAnswered).count(),
+        validation.with_code(IssueCode::BotBehindAnAnswer).count(),
         0,
-        "{:#?}",
+        "a re-point carries the bridge's wire shape across, so there is nothing to warn about: {:#?}",
         validation.issues
     );
     assert!(validation.is_publishable(), "{:#?}", validation.issues);

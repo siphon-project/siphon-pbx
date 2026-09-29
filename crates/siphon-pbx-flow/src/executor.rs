@@ -19,8 +19,8 @@ use serde::Serialize;
 use crate::directory::Directory;
 use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, TrunkId};
 use crate::model::{
-    Block, CallerId, DivertReason, DivertTarget, Flow, IvrMenu, MailboxOwner, OwnMailbox,
-    RejectCause, RingStrategy, Ringing, ValueSource, VoicemailTarget, port, variable,
+    Block, BlockKind, CallerId, DivertReason, DivertTarget, Flow, IvrMenu, MailboxOwner,
+    OwnMailbox, RejectCause, RingStrategy, Ringing, ValueSource, VoicemailTarget, port, variable,
 };
 use crate::numbers;
 use crate::queue::FailoverReason;
@@ -238,9 +238,25 @@ pub enum Command {
         options: Vec<VoiceOption>,
         timeout_ms: u64,
     },
-    /// Stop a voice bot: the flow has left the block it was serving. Best effort — the socket also
-    /// closes on its own when the call ends.
+    /// Stop a voice bot: the flow has left the block it was serving, so its session is closed and a
+    /// report arriving after this names nothing. The socket itself is left where it is; see
+    /// [`Command::DetachVoiceBot`] for why that is not the same decision.
     StopVoiceBot,
+    /// Take the caller off the bot and put it back on the media engine's own pipeline, so prompts,
+    /// keypresses, recording and a dial work on it again.
+    ///
+    /// **Separate from [`Command::StopVoiceBot`] on purpose, and issued later than it.** Closing a
+    /// session is about the bot; handing the audio back is about the call, and the two want different
+    /// timing. A bot handing the caller to another bot must *not* hand the audio back: the engine
+    /// re-points a bridge in place, carrying the codec, the wire rate, the uplink processing, the source
+    /// gate and the keying across, while a detach-then-attach would throw all of that away and come back
+    /// on the engine's bare defaults. And a call that is ending wants neither: a BYE is legal whatever
+    /// holds the media, so a detach there would be a verb issued on a call that is going away.
+    ///
+    /// So this is emitted by the one block that needs the engine to hold the caller's media, at the
+    /// moment it needs it, and never on the way out of a voice block. See
+    /// [`crate::model::BlockKind::needs_the_engines_audio`].
+    DetachVoiceBot,
     /// Put the caller in a queue; [`Event::QueueConnected`] or [`Event::QueueFailover`] follows.
     JoinQueue { queue: QueueId },
     /// Take the caller out of the queue they are waiting in.
@@ -593,6 +609,18 @@ pub struct CallExecutor {
     /// and the validator read one definition of it.
     ringing: Option<ExtensionId>,
     answered: bool,
+    /// Whether the flow has given the call to a voice bot and not yet asked for it back.
+    ///
+    /// Not the same question as whether the call is answered, and not derivable from the phase either: a
+    /// bot keeps the leg after the flow has left the block that gave it to it, which is exactly what lets
+    /// one voice block hand the caller to another without the engine rebuilding the bridge. It is put
+    /// down by [`Self::ensure_the_engine_has_the_audio`] and by nothing else.
+    ///
+    /// It says what the flow asked for, not what the media engine ended up holding — a bot that could not
+    /// be reached, or one that refused the call, leaves this set while nothing has the leg. That is
+    /// deliberate: the adapter is the only thing that knows whether a socket was ever opened, and it is
+    /// the one that decides whether a hand-back has anything to do.
+    bot_holds_the_audio: bool,
     /// Whether the settling pause before the caller's first audio has been spent. It is owed once per
     /// call: by the time a second prompt plays, the media path has already carried one and there is
     /// nothing left to wait for. See [`MEDIA_SETTLE_MS`].
@@ -629,6 +657,7 @@ impl CallExecutor {
             variables,
             ringing: None,
             answered: false,
+            bot_holds_the_audio: false,
             media_settled: false,
             phase: Phase::Finished,
             next_timer: 0,
@@ -791,6 +820,11 @@ impl CallExecutor {
                 Ringing::Several => self.ringing = None,
                 Ringing::Unchanged => {}
             }
+            // Before the block runs, not after: whatever it asks the engine for is played to, read from
+            // or bridged onto the caller's leg, and a bot still holding that leg would take all of it.
+            // Asked here rather than in each arm so that a block added to the model is classified in one
+            // place and cannot be forgotten in a second.
+            self.ensure_the_engine_has_the_audio(node.block.kind(), out);
             let next = match &node.block {
                 Block::Inbound(_) => {
                     let reason = format!(
@@ -912,23 +946,33 @@ impl CallExecutor {
                     // conversation, so it is put after whatever connected the two parties — and
                     // answering here would silently turn a ring into an answered call.
                     //
-                    // **Read this before wiring the adapter.** A tee needs the call's media to be
-                    // *decoded*, and for a secure call that is not automatic. siphon-rtp refuses a tee
-                    // on any crypto-bridge pipeline (`engine/tee.rs`: "the bridge relays ciphertext
-                    // without decoding"), and `engine/negotiate.rs` decides whether to decode from
-                    // `needs_decoded_audio`, which is `transcode || record_call || noise_suppression
-                    // || echo_cancellation || beep_detection` — **a tee is not one of them**, in either
-                    // its negotiated or its mid-call form. So two SRTP-capable parties are bridged
-                    // rather than decoded and the tee is refused, which on a deployment whose phones
-                    // use SRTP is every real conversation.
+                    // **Read this before wiring the adapter. The engine is no longer what blocks this;
+                    // the two things left are ours.** siphon-rtp 0.10.0 counts a tee among the reasons a
+                    // call is decoded rather than bridged (`engine/negotiate.rs`: `needs_decoded_audio =
+                    // decodes_for_the_whole_call || profile.ws_tee.is_some()`) and lets a tee attach
+                    // mid-call to an SDES or DTLS bridge, taking the plaintext the bridge already holds
+                    // between its two transforms. So a secure two-party call can be teed, and the
+                    // earlier advice here — render the profile with `noise_suppression` to force the
+                    // decode path — is obsolete and has been removed rather than left to be found and
+                    // followed.
                     //
-                    // The flow is unharmed either way: the refusal arrives as a failed command and
-                    // takes this block's `failed` port with the engine's own words in the trace. But
-                    // the adapter has to render the dialled call's media profile with something that
-                    // forces the decode path — `noise_suppression` is the honest one, since
-                    // `record_call` would also make a recording, which is a different thing to have
-                    // agreed to than a transcript. Written up upstream as R10, asking for a tee to
-                    // count as needing the decoded audio, which is one term in that boolean.
+                    // What is missing is the transcriber itself: where the organisation's is, a per-call
+                    // session it reads its brief from, and a route it posts the transcript back to. That
+                    // is the voice bot's shape (`voice_bots`, `voice_sessions`, `/voice/sessions/...`)
+                    // and none of it exists for transcription, so the adapter still answers
+                    // `Unsupported` and this block takes its `failed` port. Nothing reports success for
+                    // work that did not happen.
+                    //
+                    // **And transcribing a real conversation needs one more thing, which is also ours.**
+                    // A tee is addressed to the channel rather than to a media call-id, so the shape
+                    // that works is to re-issue it *after* the bridge, on `DialAnswered`: siphon-sip's
+                    // `bridge_media_plan` detaches a tee unconditionally when it re-offers the anchored
+                    // session onto a fresh call-id. Today the flow cannot get there at all — a ring,
+                    // a ring group, a dial-out and a divert have no answered port, and the executor
+                    // parks at `Phase::Connected` — so a Transcribe step can only ever run on an
+                    // anchored leg (a prompt, a menu, a mailbox). Keeping the executor driving past the
+                    // bridge and re-issuing the tee there is the work; no upstream change is needed for
+                    // it.
                     out.push(Command::StartTranscription {
                         summarise: block.summarise,
                     });
@@ -1892,6 +1936,9 @@ impl CallExecutor {
             timeout_ms,
         });
         self.answered = true;
+        // Whether the adapter answers the call with the bot or gives it a leg the engine already holds,
+        // the bot is the caller's far side from here until something asks for the audio back.
+        self.bot_holds_the_audio = true;
         let timer = self.start_timer(timeout_ms, out);
         self.phase = Phase::Voice(VoiceState {
             node,
@@ -2013,6 +2060,9 @@ impl CallExecutor {
                 return;
             }
         };
+        // The session closes here and the audio does not come back here: the block the call goes on to
+        // asks for it if it needs it, which is what lets a bot hand the caller to another bot without the
+        // engine throwing the bridge's wire shape away. See `Command::DetachVoiceBot`.
         out.push(Command::StopVoiceBot);
         out.push(Command::CancelTimer { timer: state.timer });
         self.exit(&state.node, &port, reason, now, directory, out);
@@ -2302,6 +2352,8 @@ impl CallExecutor {
                 out.push(Command::LeaveQueue);
                 node
             }
+            // The call is about to end as a flow error, so the leg is not wanted back: the hang-up that
+            // follows is a BYE, which is legal whatever holds the media.
             Phase::Voice(state) => {
                 out.push(Command::StopVoiceBot);
                 state.node
@@ -2359,6 +2411,19 @@ impl CallExecutor {
         if !self.answered {
             out.push(Command::Answer);
             self.answered = true;
+        }
+    }
+
+    /// Take the caller back from a voice bot if `kind` needs the media engine to be holding the audio,
+    /// and nothing if it does not.
+    ///
+    /// Shaped like [`Self::ensure_answered`] and for the same reason: the flow says what it needs and this
+    /// works out whether anything has to happen, so no block carries a copy of the decision. Which kinds
+    /// need it is [`BlockKind::needs_the_engines_audio`], one match over the model.
+    fn ensure_the_engine_has_the_audio(&mut self, kind: BlockKind, out: &mut Vec<Command>) {
+        if self.bot_holds_the_audio && kind.needs_the_engines_audio() {
+            out.push(Command::DetachVoiceBot);
+            self.bot_holds_the_audio = false;
         }
     }
 
