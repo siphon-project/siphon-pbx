@@ -2905,7 +2905,16 @@ async fn a_calls_legs_reach_the_console_with_the_call_each_under_its_own_call_id
     // own response: the operator opens a call and every leg it placed is there to look at.
     let test = TestDatabase::migrated().await.expect("test database");
     let (_operator, mut app) = onboard(&test).await;
-    let at: jiff::Timestamp = "2026-09-28T09:00:00Z".parse().expect("timestamp");
+    // An hour ago, not a fixed date: the list read at the end of this test asks for the last 24 hours, so a
+    // literal timestamp silently falls out of that window as the calendar moves on and the test then fails
+    // for the passage of time rather than for anything in the code. Whole seconds, because Postgres keeps
+    // microseconds and the legs are compared against this value after a round trip through it.
+    let at: jiff::Timestamp = jiff::Timestamp::now()
+        .round(jiff::Unit::Second)
+        .expect("whole seconds")
+        .checked_sub(jiff::SignedDuration::from_hours(1))
+        .expect("an hour ago is in range");
+    let at_text = at.to_string();
     let leg = |number: &str, outcome: siphon_pbx_core::calls::LegOutcome, code: u16| {
         siphon_pbx_core::calls::LegRecord {
             leg_id: format!("leg-{number}"),
@@ -2964,8 +2973,8 @@ async fn a_calls_legs_reach_the_console_with_the_call_each_under_its_own_call_id
                 "outcome": "cancelled",
                 "code": 487,
                 "reason": "Request Terminated",
-                "started_at": "2026-09-28T09:00:00Z",
-                "ended_at": "2026-09-28T09:00:00Z",
+                "started_at": at_text,
+                "ended_at": at_text,
             },
             {
                 "leg_id": "leg-202",
@@ -2976,8 +2985,8 @@ async fn a_calls_legs_reach_the_console_with_the_call_each_under_its_own_call_id
                 "outcome": "answered",
                 "code": 200,
                 "reason": "Request Terminated",
-                "started_at": "2026-09-28T09:00:00Z",
-                "ended_at": "2026-09-28T09:00:00Z",
+                "started_at": at_text,
+                "ended_at": at_text,
             },
         ]),
         "{}",
