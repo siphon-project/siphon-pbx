@@ -1,0 +1,102 @@
+{
+  "records": [
+    {
+      "fields": [
+        [
+          "transport",
+          "TLS"
+        ],
+        [
+          "listener",
+          "0.0.0.0:5061"
+        ],
+        [
+          "advertised",
+          "127.0.0.1"
+        ],
+        [
+          "certificate",
+          "/etc/siphon/tls/tls.crt"
+        ]
+      ],
+      "level": "WARN",
+      "message": "listen.tls listener advertises an IP literal in its Contact/Record-Route/Via and tls.certificate has no iPAddress subjectAltName for it. A peer that opens a new TLS connection to that address (to send the ACK or a later in-dialog request when the original connection is gone or not reused) fails certificate validation and never sends the request. Set `advertise:` on this listener to a DNS name the certificate carries.",
+      "target": "siphon::dispatcher::identity",
+      "timestamp_ms": 1790687575009
+    },
+    {
+      "fields": [
+        [
+          "app",
+          "pbx"
+        ],
+        [
+          "module",
+          "sip"
+        ],
+        [
+          "verb",
+          "dial"
+        ],
+        [
+          "channel",
+          "ch-3a017d48-fc9a-4e7a-a599-1e4eab336b2c"
+        ],
+        [
+          "sip_call_id",
+          "e2e-ring-1790687522@example.invalid"
+        ],
+        [
+          "code",
+          "not_found"
+        ],
+        [
+          "error",
+          "no registered contact for any target"
+        ]
+      ],
+      "level": "WARN",
+      "message": "control plane: command refused",
+      "target": "siphon::control",
+      "timestamp_ms": 1790687587683
+    },
+    {
+      "fields": [
+        [
+          "app",
+          "pbx"
+        ],
+        [
+          "module",
+          "sip"
+        ],
+        [
+          "verb",
+          "dial"
+        ],
+        [
+          "channel",
+          "ch-7ae276cc-e625-4b2c-89e1-1a4802988944"
+        ],
+        [
+          "sip_call_id",
+          "e2e-ext-1790687522@example.invalid"
+        ],
+        [
+          "code",
+          "not_found"
+        ],
+        [
+          "error",
+          "no registered contact for any target"
+        ]
+      ],
+      "level": "WARN",
+      "message": "control plane: command refused",
+      "target": "siphon::control",
+      "timestamp_ms": 1790687588067
+    }
+  ],
+  "retained": 3,
+  "streams": 0
+}

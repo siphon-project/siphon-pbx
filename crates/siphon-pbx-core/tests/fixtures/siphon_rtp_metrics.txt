@@ -1,0 +1,72 @@
+# HELP siphon_rtp_sessions Live calls in the session registry.
+# TYPE siphon_rtp_sessions gauge
+siphon_rtp_sessions 1
+# HELP siphon_rtp_conference_rooms Live conference rooms in the conference registry.
+# TYPE siphon_rtp_conference_rooms gauge
+siphon_rtp_conference_rooms 0
+# HELP siphon_rtp_conference_participants Live conference participants across all rooms.
+# TYPE siphon_rtp_conference_participants gauge
+siphon_rtp_conference_participants 0
+# HELP siphon_rtp_ws_tees Live WebSocket tees streaming a relaying call's audio.
+# TYPE siphon_rtp_ws_tees gauge
+siphon_rtp_ws_tees 0
+# HELP siphon_rtp_ws_bridges Live WebSocket takeover bridges (the WS server is one party's far side).
+# TYPE siphon_rtp_ws_bridges gauge
+siphon_rtp_ws_bridges 0
+# HELP siphon_rtp_ws_tee_frames_sent_total Audio frames handed to a WebSocket tee transport.
+# TYPE siphon_rtp_ws_tee_frames_sent_total counter
+siphon_rtp_ws_tee_frames_sent_total 0
+# HELP siphon_rtp_ws_tee_frames_dropped_total WebSocket tee frames dropped because the consumer stalled (the call is unaffected).
+# TYPE siphon_rtp_ws_tee_frames_dropped_total counter
+siphon_rtp_ws_tee_frames_dropped_total 0
+# HELP siphon_rtp_offers_total Control offer commands accepted.
+# TYPE siphon_rtp_offers_total counter
+siphon_rtp_offers_total 0
+# HELP siphon_rtp_answers_total Control answer commands accepted.
+# TYPE siphon_rtp_answers_total counter
+siphon_rtp_answers_total 0
+# HELP siphon_rtp_deletes_total Control delete commands accepted.
+# TYPE siphon_rtp_deletes_total counter
+siphon_rtp_deletes_total 0
+# HELP siphon_rtp_control_errors_total Control commands that returned an error result.
+# TYPE siphon_rtp_control_errors_total counter
+siphon_rtp_control_errors_total 0
+# HELP siphon_rtp_control_rate_limited_total Control commands rejected by the per-connection rate limiter.
+# TYPE siphon_rtp_control_rate_limited_total counter
+siphon_rtp_control_rate_limited_total 0
+# HELP siphon_rtp_conference_joins_total Conference join commands accepted.
+# TYPE siphon_rtp_conference_joins_total counter
+siphon_rtp_conference_joins_total 0
+# HELP siphon_rtp_conference_leaves_total Conference leave commands accepted.
+# TYPE siphon_rtp_conference_leaves_total counter
+siphon_rtp_conference_leaves_total 0
+# HELP siphon_rtp_jemalloc_allocated_bytes Live bytes allocated, per jemalloc stats.allocated.
+# TYPE siphon_rtp_jemalloc_allocated_bytes gauge
+siphon_rtp_jemalloc_allocated_bytes 3772544
+# HELP siphon_rtp_max_sessions Advertised maximum concurrent sessions for cluster load reporting (0 = unlimited).
+# TYPE siphon_rtp_max_sessions gauge
+siphon_rtp_max_sessions 0
+# HELP siphon_rtp_transcode_sessions Live transcoding calls (the expensive decode/re-encode subset of sessions).
+# TYPE siphon_rtp_transcode_sessions gauge
+siphon_rtp_transcode_sessions 1
+# HELP siphon_rtp_load_permille Normalized node load in per-mille (0..=1000): max of session utilization and host CPU.
+# TYPE siphon_rtp_load_permille gauge
+siphon_rtp_load_permille 165
+# HELP siphon_rtp_cpu_permille Host CPU utilization in per-mille (0..=1000), sampled from /proc/stat.
+# TYPE siphon_rtp_cpu_permille gauge
+siphon_rtp_cpu_permille 165
+# HELP siphon_rtp_draining Whether this node is draining (1) and refusing new sessions, or serving (0).
+# TYPE siphon_rtp_draining gauge
+siphon_rtp_draining 0
+# HELP siphon_rtp_aec_delay_locks_total Echo-canceller bulk delays committed by GCC-PHAT (first locks and re-aligns).
+# TYPE siphon_rtp_aec_delay_locks_total counter
+siphon_rtp_aec_delay_locks_total 0
+# HELP siphon_rtp_aec_delay_weak_locks_total Committed bulk delays whose correlation peak was too flat to be an echo — the search window is probably shorter than the echo path, and those legs are uncancelled.
+# TYPE siphon_rtp_aec_delay_weak_locks_total counter
+siphon_rtp_aec_delay_weak_locks_total 0
+# HELP siphon_rtp_aec_delay_never_locked_total Echo cancellers that consumed ~10 s of audio without committing any bulk delay.
+# TYPE siphon_rtp_aec_delay_never_locked_total counter
+siphon_rtp_aec_delay_never_locked_total 0
+# HELP siphon_rtp_aec_delay_rewidens_total Narrowed delay scans that widened back to the full search range because the echo left the re-lock margin — a path that genuinely moved, or a margin too tight for it.
+# TYPE siphon_rtp_aec_delay_rewidens_total counter
+siphon_rtp_aec_delay_rewidens_total 0

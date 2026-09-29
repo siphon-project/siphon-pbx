@@ -307,6 +307,47 @@ siphon_rtp_draining 0
         assert!(!series.keys().any(|name| name.len() > MAX_SERIES_NAME));
     }
 
+    /// siphon-rtp's own exposition, captured off a running stack rather than written here.
+    ///
+    /// A fixture somebody typed only proves this parser agrees with itself. What this one is worth is the
+    /// properties in the test below: 24 label-free series, none of them a packet counter, and the CPU gauge
+    /// absent because the engine withholds it until it has a sample. Re-captured by running
+    /// `deploy/e2e/telephony.sh` and reading the engine's metrics address from inside the stack's namespace.
+    const CAPTURED: &str = include_str!("../../tests/fixtures/siphon_rtp_metrics.txt");
+
+    #[test]
+    fn the_engines_own_exposition_parses_to_the_series_it_really_emits() {
+        let series = parse_exposition(CAPTURED);
+        assert_eq!(
+            series.len(),
+            24,
+            "siphon-rtp emitted {:?}",
+            series.keys().collect::<Vec<_>>()
+        );
+        // Every name the view shows is in what the engine really sent, so no tile is wired to a series that
+        // does not exist. This capture carries all 24 of them, `siphon_rtp_cpu_permille` included: the engine
+        // withholds that one only until it has sampled, which on a stack that has been up a moment it has.
+        // So what this arm proves is that the names are right, and the absent-series case is proven
+        // separately against a synthetic scrape above. Asserting the CPU gauge absent *here* was the first
+        // thing tried and it was wrong, which is what this comment exists to stop being reintroduced.
+        for (name, _) in SHOWN_SERIES {
+            assert!(series.contains_key(name), "{name} was not emitted");
+        }
+        // Nothing packet-shaped or port-shaped is in it, so no tile can be wired to one.
+        assert!(
+            !series
+                .keys()
+                .any(|name| name.contains("packet") || name.contains("port")),
+            "{:?}",
+            series.keys().collect::<Vec<_>>()
+        );
+        // Label-free, which is what lets the parser be three lines rather than a text-format parser.
+        assert!(!series.keys().any(|name| name.contains('{')));
+        // And a real gauge reads as its number, so the absences above are absences.
+        assert!(series.contains_key("siphon_rtp_sessions"));
+        assert_eq!(series.get("siphon_rtp_draining"), Some(&0));
+    }
+
     #[test]
     fn a_client_needs_a_url_it_can_send_to() {
         assert!(Engine::new("http://127.0.0.1:9091").is_ok());

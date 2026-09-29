@@ -1,0 +1,181 @@
+{
+  "capture": null,
+  "control": {
+    "auth_failures": 0,
+    "commands_total": {
+      "pbx": 9
+    },
+    "connections": {
+      "pbx": 1
+    },
+    "controlled_calls": {
+      "pbx": 1
+    },
+    "events_dropped_total": {}
+  },
+  "counters": {
+    "auth_failures_total": 0,
+    "credential_failures_total": 0,
+    "malformed_messages_total": 0,
+    "non_sip_datagrams_dropped": {},
+    "outbound_unserved": {},
+    "rate_limited_total": 0,
+    "registrar_refusals": {},
+    "requests_total": 10,
+    "responses_total": 10,
+    "scanner_blocked_total": 0,
+    "script_errors_total": 0
+  },
+  "diameter": null,
+  "gateways": {
+    "destinations_total": 0,
+    "destinations_up": 0,
+    "groups_total": 0,
+    "groups_with_issues": 0
+  },
+  "instance_id": "siphon-pbx",
+  "ipsec": null,
+  "jemalloc_active": true,
+  "log_tail": {
+    "dropped_total": 0,
+    "retained_warnings": 3,
+    "streams": 0
+  },
+  "memory": {
+    "active": 14516224,
+    "allocated": 12332000,
+    "glibc_arenas": 107,
+    "glibc_in_use": 2327774,
+    "glibc_system": 14708736,
+    "mapped": 226328576,
+    "metadata": 23325296,
+    "python_allocated_blocks": 83402,
+    "resident": 35045376,
+    "retained": 192577536
+  },
+  "provisioning": {
+    "gateway": {
+      "failures": 0,
+      "last_success": 1790687574
+    },
+    "registrant": {
+      "failures": 0,
+      "last_success": 0
+    }
+  },
+  "pyexec": {
+    "async_drivers_stalled": 0,
+    "inflight": 0,
+    "jobs_abandoned": 0,
+    "jobs_completed": 10,
+    "jobs_shed": 0,
+    "pool_max": 192,
+    "pool_size": 48,
+    "queue_depth": 0
+  },
+  "registrar_backend": {
+    "count_aors_duration": null,
+    "count_aors_queue_wait": null,
+    "dropped": {},
+    "queue_depth": 0
+  },
+  "registrations_active": 0,
+  "rtpengine": {
+    "instances": {
+      "127.0.0.1:8081": 1
+    },
+    "total": 1,
+    "up": 1
+  },
+  "sbi": null,
+  "security": {
+    "auth_backend_errors": 0,
+    "banned_ips": 0,
+    "connections_refused": {},
+    "firewall_command_failures": 0,
+    "firewall_commands_dropped": 0,
+    "firewall_redeclared": 0,
+    "handshake_failures": 0,
+    "requests_without_branch": 0,
+    "udp_at_buffer_limit": 0
+  },
+  "sessions": {
+    "li_remembered": null,
+    "rf": null,
+    "ro": null,
+    "ro_credit_teardowns": null,
+    "ro_denials": null
+  },
+  "sip": {
+    "b2bua_calls_active": 1,
+    "cdr_dropped": {},
+    "cdr_sessions": 0,
+    "connections": {},
+    "dialogs_active": 1,
+    "handshakes_in_flight": 0,
+    "proxy_dialog_sessions": 0,
+    "stream_connections": 0,
+    "subscribe_dialogs": 0,
+    "transactions_active": 0,
+    "uac_pending": 0
+  },
+  "spend": {
+    "cost_total": [],
+    "per_minute": {},
+    "rated_calls": 0
+  },
+  "traffic": {
+    "requests_in": {
+      "ACK": 4,
+      "BYE": 0,
+      "CANCEL": 0,
+      "INFO": 0,
+      "INVITE": 6,
+      "MESSAGE": 0,
+      "NOTIFY": 0,
+      "OPTIONS": 0,
+      "OTHER": 0,
+      "PRACK": 0,
+      "PUBLISH": 0,
+      "REFER": 0,
+      "REGISTER": 0,
+      "SUBSCRIBE": 0,
+      "UPDATE": 0
+    },
+    "requests_out": {
+      "ACK": 0,
+      "BYE": 0,
+      "CANCEL": 0,
+      "INFO": 0,
+      "INVITE": 0,
+      "MESSAGE": 0,
+      "NOTIFY": 0,
+      "OPTIONS": 0,
+      "OTHER": 0,
+      "PRACK": 0,
+      "PUBLISH": 0,
+      "REFER": 0,
+      "REGISTER": 0,
+      "SUBSCRIBE": 0,
+      "UPDATE": 0
+    },
+    "responses_in": {
+      "1xx": 0,
+      "2xx": 0,
+      "3xx": 0,
+      "4xx": 0,
+      "5xx": 0,
+      "6xx": 0
+    },
+    "responses_out": {
+      "1xx": 6,
+      "2xx": 1,
+      "3xx": 0,
+      "4xx": 3,
+      "5xx": 0,
+      "6xx": 0
+    }
+  },
+  "uptime_seconds": 14,
+  "version": "1.11.1"
+}

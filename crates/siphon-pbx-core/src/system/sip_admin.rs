@@ -999,6 +999,87 @@ mod tests {
         assert_eq!(short.clone().bounded(), short);
     }
 
+    /// siphon-sip's own output, captured off a running stack rather than written here.
+    ///
+    /// The snapshot is what `/admin/metrics.json` really answered, nulls and all, and the log is what
+    /// `/admin/logs` really answered. A fixture somebody typed would only prove this code agrees with
+    /// itself; these prove the nulls are real and that a log record's `fields` really is a list of pairs.
+    /// Re-captured by running `deploy/e2e/telephony.sh` and reading both from inside the stack's namespace.
+    const CAPTURED_METRICS: &str = include_str!("../../tests/fixtures/siphon_sip_metrics.json");
+    const CAPTURED_LOGS: &str = include_str!("../../tests/fixtures/siphon_sip_logs.json");
+
+    #[test]
+    fn siphon_sips_own_snapshot_carries_nulls_for_what_this_deployment_does_not_run() {
+        let snapshot: serde_json::Value =
+            serde_json::from_str(CAPTURED_METRICS).unwrap_or_else(|error| panic!("{error}"));
+        // Null rather than zero, on purpose upstream: that is what makes an idle subsystem tell apart from
+        // an absent one, and it is why `metrics()` hands this through as JSON instead of parsing it into a
+        // struct whose defaults would replace every one of these with the zero they exist to avoid.
+        for absent in ["capture", "diameter", "ipsec", "sbi"] {
+            assert_eq!(snapshot[absent], serde_json::Value::Null, "{absent}");
+        }
+        // The positive control: the subsystems this stack does run are objects, so the nulls above are
+        // those subsystems being absent and not the snapshot being empty.
+        for present in [
+            "control",
+            "rtpengine",
+            "sip",
+            "traffic",
+            "security",
+            "log_tail",
+        ] {
+            assert!(
+                snapshot[present].is_object(),
+                "{present} is {:?}",
+                snapshot[present]
+            );
+        }
+        // The one value that shows this came from siphon-sip and not from anything here.
+        assert_eq!(snapshot["version"], "1.11.1");
+        assert!(snapshot["sip"]["dialogs_active"].is_number());
+        // An empty by-label map is a third answer again: no connections, rather than no such gauge. A
+        // reader that treated `{}` as absent would report a healthy idle node as unmeasured.
+        assert!(snapshot["sip"]["connections"].is_object());
+        // And `security.banned_ips` is a plain number here, which is exactly why it cannot be used to tell
+        // an empty ban list from an unconfigured ban store: it is 0 in both cases. See `Bans`.
+        assert!(snapshot["security"]["banned_ips"].is_number());
+    }
+
+    #[test]
+    fn a_log_record_siphon_sip_really_sent_reads_back_whole() {
+        let body: LogsBody =
+            serde_json::from_str(CAPTURED_LOGS).unwrap_or_else(|error| panic!("{error}"));
+        assert!(!body.records.is_empty(), "the captured ring is empty");
+        // WARN and above is all the ring ever holds, which is why the view labels it the retained warnings
+        // and never scrollback.
+        assert!(
+            body.records
+                .iter()
+                .all(|record| record.level == "WARN" || record.level == "ERROR"),
+            "{:?}",
+            body.records
+                .iter()
+                .map(|record| &record.level)
+                .collect::<Vec<_>>()
+        );
+        let first = &body.records[0];
+        assert!(first.timestamp_ms > 1_700_000_000_000);
+        assert!(!first.message.is_empty());
+        assert!(!first.target.is_empty());
+        // A list of pairs and not an object, so a duplicate field name survives. Read off a real record
+        // rather than asserted about a shape written here.
+        assert!(
+            body.records.iter().any(|record| !record.fields.is_empty()),
+            "no captured record carried structured fields"
+        );
+        // Bounding a real record changes nothing, so the ceilings are headroom rather than a truncation
+        // every line pays for.
+        for record in body.records {
+            let bounded = record.clone().bounded();
+            assert_eq!(bounded, record, "bounding altered a real record");
+        }
+    }
+
     #[test]
     fn a_clamp_never_cuts_a_character_in_half() {
         assert_eq!(clamp("abc".to_owned(), 3), "abc");
