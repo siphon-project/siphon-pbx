@@ -445,7 +445,7 @@ export interface Binding {
   source_addr: string | null;
   /** siphon-sip's own reading: the contact names a different host or port than the REGISTER came from. */
   nated: boolean;
-  node: string | null;
+  /** The REGISTER's own Call-ID, which is what the capture files that registration's SIP under. */
   call_id: string | null;
 }
 
@@ -475,7 +475,6 @@ export interface LiveCall {
   talk_secs: number | null;
   a_transport: string | null;
   a_remote_addr: string | null;
-  control_app: string | null;
   branches: Branch[];
 }
 

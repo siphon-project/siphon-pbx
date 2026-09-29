@@ -342,12 +342,16 @@ pub struct Binding {
     /// from, so the phone is behind NAT.
     #[serde(default)]
     pub nated: bool,
-    /// Which siphon-sip accepted it, from `server.instance_id`.
-    #[serde(default)]
-    pub node: Option<String>,
+    /// The REGISTER's own Call-ID, which is what the capture files that registration's SIP under.
     #[serde(default)]
     pub call_id: Option<String>,
 }
+
+// Not carried through, deliberately: siphon-sip's `node` (which siphon-sip accepted the binding) and a
+// live call's `control_app` (which application owns it). Both are real values upstream and both are the
+// same string on every row of a stack siphon-pbx renders — it configures one siphon-sip with one
+// `server.instance_id` and one control application — so returning them would be a column of one repeated
+// constant rather than information. A deployment that ever ran two of either would want them back.
 
 /// One live B2BUA call.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -379,9 +383,6 @@ pub struct LiveCall {
     pub a_transport: Option<String>,
     #[serde(default)]
     pub a_remote_addr: Option<String>,
-    /// Which control application owns the call. `siphon-pbx` for every call a flow is running.
-    #[serde(default)]
-    pub control_app: Option<String>,
     /// One entry per rung leg. This is what diagnosing a ring group needs and what nothing else in the
     /// stack reports: `dial` tells a controller that a dial failed and never which branch answered.
     #[serde(default)]

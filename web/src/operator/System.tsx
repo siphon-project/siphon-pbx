@@ -249,7 +249,11 @@ export function SystemPage() {
                         <span className="mono">{binding.aor}</span>
                         {binding.transport ? <State tone="idle">{binding.transport}</State> : null}
                         {binding.nated ? <State tone="warn">behind NAT</State> : null}
-                        <span className="faint mono">{binding.source_addr ?? "source unknown"}</span>
+                        {/* The contact is where siphon-sip will send the INVITE, and the source is where
+                            the REGISTER came from. Showing both is the whole NAT diagnosis: a phone whose
+                            contact names an address its REGISTER did not come from cannot be rung there. */}
+                        <span className="faint mono">{binding.uri}</span>
+                        <span className="faint mono">from {binding.source_addr ?? "an unknown source"}</span>
                         <span className="faint" style={{ marginLeft: "auto" }}>
                           {binding.expires_remaining > 0
                             ? `${binding.expires_remaining}s to refresh`
