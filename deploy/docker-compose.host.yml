@@ -17,10 +17,15 @@
 # carrier or a browser must reach binds a public address** — SIP on 5060, the media window, and (in the
 # TLS layer) 80, 443 and 5061. Everything else binds loopback, and says so below.
 #
-# Service names. Docker's DNS does not exist on the host network, so the three names the stack resolves
-# — `postgres`, `telephony-net` and `siphon-pbx` — are mapped to loopback through `extra_hosts`. That
-# keeps siphon-sip's rendered configuration, the Caddyfile and the Prometheus scrape config identical
-# in both shapes, rather than forking each of them for this one.
+# Service names. Docker's DNS does not exist on the host network, so the four names the stack resolves
+# — `postgres`, `telephony-net`, `siphon-pbx` and `prometheus` — are mapped to loopback through
+# `extra_hosts`. That keeps siphon-sip's rendered configuration, the Caddyfile, the Prometheus scrape
+# config and siphon-pbx's own Prometheus URL identical in both shapes, rather than forking each of them
+# for this one.
+#
+# **A name added to the base stack has to be added here too**, and nothing says so until the shape is
+# run: `prometheus` was missed when the System view began reading rates, and the only symptom was one
+# e2e step failing with `Temporary failure in name resolution` while every other job passed.
 #
 # `telephony-net` stays as a container but holds nothing: with every service on the host namespace
 # there is no namespace to share, and nothing joins it. A compose override cannot remove a service, so
@@ -68,6 +73,10 @@ services:
       SIPHON_PBX_HEP_LISTEN: 127.0.0.1:9060
     extra_hosts:
       - "postgres:127.0.0.1"
+      # The System view reads its rates from Prometheus, which is on this machine here and binds loopback
+      # below. Mapped rather than overriding the URL, so the base stack's
+      # `SIPHON_PBX_PROMETHEUS_URL: http://prometheus:9090` is the same string in both shapes.
+      - "prometheus:127.0.0.1"
 
   # SIP on 5060 faces the world; its control plane and its metrics are already loopback in the
   # configuration siphon-pbx renders, and its credential backend reaches Postgres by name.
