@@ -6,6 +6,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **siphon-sip 1.11.1 to 1.11.3.** Exported RTCP is now filed under each leg's own SIP Call-ID instead of
+  the media engine's call id, so a call's quality reports join its signalling in the capture list rather
+  than standing alone as an unattributed `media only` exchange. siphon-sip stamps the id itself on every
+  offer, answer, re-offer and local answer, so nothing is rendered and no profile field is involved; the
+  engine has accepted it since 0.10.0, which this deployment already runs. The release also brings
+  `MediaStarted` and `MediaSummary` onto the control rail, offers each bridged leg the media its own
+  profile describes (so ringing a phone after a greeting no longer ends in a `488`), pins a bridged leg's
+  ingress the way every other answer is pinned, and expands `{call_id}` in a WebSocket URI on every path
+  while refusing a misspelt placeholder rather than sending it.
+
 ### Added
 
 - **A voice bot can sit anywhere in a flow.** A bot had to be the block that answered the call: the media
