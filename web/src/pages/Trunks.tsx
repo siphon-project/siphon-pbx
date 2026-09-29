@@ -1,5 +1,6 @@
 // The organisation's trunks: the SIP connections to carriers its calls come in and go out through.
-// Registration settings are applied by the deployment's configuration renderer.
+// A trunk saved or deleted here is followed by siphon-sip on its own, and goes back into the shared
+// directory the flow editor reads (`saveTrunk` / `removeTrunk`).
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
@@ -23,6 +24,8 @@ import {
   defaultPort,
   renewedEvery,
   trunkAddress,
+  removeTrunk,
+  saveTrunk,
   trunkForm,
   trunkProblems,
   trunkSettings,
@@ -45,19 +48,19 @@ export function Trunks() {
   // Outbound-registration state is live and changes on its own, so poll it (a failed poll is ignored
   // rather than toasted every time).
   useEffect(() => {
-    const refresh = () =>
+    const poll = () =>
       api.trunks.registrations().then(
         (list) => setRegistrations(new Map(list.map((entry) => [entry.trunk_id, entry]))),
         () => {},
       );
-    refresh();
-    const timer = window.setInterval(refresh, 30_000);
+    poll();
+    const timer = window.setInterval(poll, 30_000);
     return () => window.clearInterval(timer);
   }, []);
 
   const remove = async (trunk: Trunk) => {
     try {
-      await api.trunks.remove(trunk.id);
+      await removeTrunk(trunk.id);
       toast(`“${trunk.name}” deleted`);
     } catch (error) {
       toastError(error);
@@ -383,7 +386,7 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
     setError(null);
     try {
       const settings = trunkSettings(form);
-      const saved = stored ? await api.trunks.update(stored.id, settings) : await api.trunks.create(settings);
+      const saved = await saveTrunk(stored, settings);
       toast(stored ? `“${saved.name}” saved` : `“${saved.name}” added`);
       onSaved();
       onClose();

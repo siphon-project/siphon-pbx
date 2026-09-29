@@ -19,16 +19,35 @@ export interface Directory {
 
 type Part = Exclude<keyof Directory, "loaded">;
 
-let state: Directory = {
-  loaded: false,
-  extensions: [],
-  prompts: [],
-  mailboxes: [],
-  schedules: [],
-  toggles: [],
-  queues: [],
-  trunks: [],
+// Declared before the state it is used to build. `Record<Part, ...>` is what makes this list complete:
+// a kind added to `Directory` and not given a loader here is a type error, so `Object.keys(loaders)` is
+// every kind there is and nothing else has to repeat the list.
+const loaders: Record<Part, () => Promise<Directory[Part]>> = {
+  extensions: api.extensions.list,
+  prompts: api.prompts.list,
+  mailboxes: api.mailboxes.list,
+  schedules: api.schedules.list,
+  toggles: api.toggles.list,
+  queues: api.queues.list,
+  trunks: api.trunks.list,
 };
+
+/**
+ * Nothing loaded: the state before a sign-in and after a sign-out.
+ *
+ * Built from `loaders` rather than written out, because written out it was written out twice and the two
+ * copies disagreed — the sign-out one had no `trunks`, so one organisation's carrier names stayed in the
+ * flow editor's pickers after signing in as another.
+ */
+export function emptyDirectory(): Directory {
+  const empty: Directory = { loaded: false } as Directory;
+  for (const part of Object.keys(loaders) as Part[]) {
+    (empty as Record<Part, unknown>)[part] = [];
+  }
+  return empty;
+}
+
+let state: Directory = emptyDirectory();
 const listeners = new Set<() => void>();
 let loading: Promise<void> | null = null;
 /** Whether whoever is signed in may load it. Every list in it is an administrator's, so for a member each
@@ -44,16 +63,6 @@ function set(update: Partial<Directory>): void {
   state = { ...state, ...update };
   for (const listener of listeners) listener();
 }
-
-const loaders: Record<Part, () => Promise<Directory[Part]>> = {
-  extensions: api.extensions.list,
-  prompts: api.prompts.list,
-  mailboxes: api.mailboxes.list,
-  schedules: api.schedules.list,
-  toggles: api.toggles.list,
-  queues: api.queues.list,
-  trunks: api.trunks.list,
-};
 
 /** Reload some parts of the directory, or all of it. */
 export async function refresh(...parts: Part[]): Promise<void> {
@@ -94,7 +103,7 @@ export function remember<P extends Keyed>(part: P, record: Directory[P][number])
 /** Forget everything, on sign-out. */
 export function clearDirectory(): void {
   loading = null;
-  set({ loaded: false, extensions: [], prompts: [], mailboxes: [], schedules: [], toggles: [], queues: [] });
+  set(emptyDirectory());
 }
 
 export function useDirectory(): Directory {

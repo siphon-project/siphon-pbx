@@ -2,6 +2,7 @@
 // setting again and has the last word (`trunks::checked`); these checks say what is missing before
 // anything is sent.
 
+import { api } from "./api/client";
 import type {
   Trunk,
   TrunkAuthentication,
@@ -11,6 +12,7 @@ import type {
   TrunkSettings,
   TrunkTransport,
 } from "./api/types";
+import { refresh } from "./directory";
 
 /** The port a trunk is reached on unless given one, and over TLS. */
 export const DEFAULT_PORT = 5060;
@@ -232,4 +234,25 @@ export function trunkProblems(form: TrunkForm, stored: Trunk | null): string[] {
     }
   }
   return problems;
+}
+
+/**
+ * Save a trunk, and put the organisation's trunks back into the shared directory.
+ *
+ * That second half is the point. The Trunks page keeps a list of its own, so it always looked right;
+ * the flow editor reads `directory.trunks`, which is loaded once when the app starts and then only when
+ * somebody asks for it again. A trunk added here was missing from every Dial out and Divert picker for
+ * the rest of the session, and a deleted one went on being offered — the worse half, since a flow could
+ * be published naming a trunk that no longer exists.
+ */
+export async function saveTrunk(stored: Trunk | null, settings: TrunkSettings): Promise<Trunk> {
+  const saved = stored ? await api.trunks.update(stored.id, settings) : await api.trunks.create(settings);
+  await refresh("trunks");
+  return saved;
+}
+
+/** Delete a trunk, and take it out of the shared directory, for the same reason. */
+export async function removeTrunk(id: string): Promise<void> {
+  await api.trunks.remove(id);
+  await refresh("trunks");
 }

@@ -1,6 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Trunk } from "./api/types";
-import { blankTrunkForm, renewedEvery, type TrunkForm, trunkAddress, trunkForm, trunkProblems, trunkSettings } from "./trunks";
+import { emptyDirectory } from "./directory";
+import {
+  blankTrunkForm,
+  removeTrunk,
+  renewedEvery,
+  saveTrunk,
+  type TrunkForm,
+  trunkAddress,
+  trunkForm,
+  trunkProblems,
+  trunkSettings,
+} from "./trunks";
 
 /** A trunk known by the addresses it sends from, as typed. */
 const addressForm: TrunkForm = {
@@ -246,5 +257,71 @@ describe("what keeps a trunk form from being sent", () => {
       "“sip.example.com” is not a network: give one per line, such as 198.51.100.0/24 or 2001:db8::/32.",
     ]);
     expect(trunkProblems({ ...addressForm, sourceNetworks: "203.0.113.7\n2001:db8:10::/48" }, null)).toEqual([]);
+  });
+});
+
+describe("saving and deleting a trunk", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** Every request made, as "METHOD path". A read answers the list; anything else answers one trunk. */
+  function watched(): string[] {
+    const seen: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL, options?: { method?: string }) => {
+        const method = options?.method ?? "GET";
+        seen.push(`${method} ${String(input)}`);
+        const body = method === "GET" ? JSON.stringify([storedRegistrar]) : JSON.stringify(storedRegistrar);
+        return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    return seen;
+  }
+
+  // The flow editor reads `directory.trunks`, which is loaded once per session. Without the reload here,
+  // a trunk added on the Trunks page is missing from every Dial out and Divert picker until the whole page
+  // is reloaded. Asserted as the exact sequence, so a reload that happens before the save, or not at all,
+  // both fail.
+  it("reads the organisation's trunks again, so the flow editor's pickers have the new one", async () => {
+    const seen = watched();
+    await saveTrunk(null, trunkSettings(digestForm));
+    expect(seen).toEqual(["POST /api/v1/trunks", "GET /api/v1/trunks"]);
+  });
+
+  it("reads them again after a change too, since a renamed trunk is named on the canvas", async () => {
+    const seen = watched();
+    await saveTrunk(storedRegistrar, trunkSettings(digestForm));
+    expect(seen).toEqual([`PUT /api/v1/trunks/${storedRegistrar.id}`, "GET /api/v1/trunks"]);
+  });
+
+  // The worse half: a deleted trunk left in the directory is still offered by a picker, so a flow can be
+  // published naming a trunk that no longer exists.
+  it("reads them again after a delete, so a trunk that is gone stops being offered", async () => {
+    const seen = watched();
+    await removeTrunk(storedRegistrar.id);
+    expect(seen).toEqual([`DELETE /api/v1/trunks/${storedRegistrar.id}`, "GET /api/v1/trunks"]);
+  });
+
+  it("answers the save back to its caller, which is what the page names in its toast", async () => {
+    watched();
+    expect((await saveTrunk(null, trunkSettings(digestForm))).name).toBe(storedRegistrar.name);
+  });
+});
+
+describe("the directory with nothing loaded", () => {
+  // Written out by hand this was written out twice, and the sign-out copy had no `trunks`: one
+  // organisation's carrier names stayed in the flow editor after signing in as another. Take `trunks` out
+  // of the loaders and this fails, which is the point.
+  it("holds every kind it can hold, each empty", () => {
+    const empty = emptyDirectory();
+    expect(empty.loaded).toBe(false);
+    expect(Object.keys(empty).sort()).toEqual(
+      ["extensions", "loaded", "mailboxes", "prompts", "queues", "schedules", "toggles", "trunks"].sort(),
+    );
+    for (const [kind, value] of Object.entries(empty)) {
+      if (kind !== "loaded") expect(value, kind).toEqual([]);
+    }
   });
 });
