@@ -25,7 +25,7 @@ use siphon_pbx_flow::ids::PromptId;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson, Destroying};
 
 /// Content types a WAV upload may arrive with.
 const WAV_TYPES: [&str; 4] = ["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"];
@@ -57,11 +57,10 @@ fn require_wav(headers: &HeaderMap) -> ApiResult<()> {
     }
 }
 
-pub async fn list(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<Vec<Prompt>>> {
-    Ok(Json(prompts::list(&state.database, &user.tenant_id).await?))
+pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<Json<Vec<Prompt>>> {
+    Ok(Json(
+        prompts::list(&state.database, acting.organisation()).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -72,7 +71,7 @@ pub struct Upload {
 
 pub async fn create(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Query(upload): Query<Upload>,
     headers: HeaderMap,
     body: Bytes,
@@ -80,8 +79,8 @@ pub async fn create(
     require_wav(&headers)?;
     let created = prompts::create(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         &upload.name,
         &body,
     )
@@ -104,22 +103,22 @@ pub struct FromText {
 /// in the API. Nothing is written until the audio is in hand.
 pub async fn create_from_text(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Query(upload): Query<Upload>,
     ApiJson(body): ApiJson<FromText>,
 ) -> ApiResult<(StatusCode, Json<Prompt>)> {
     let audio = speech::generate(
         &state.database,
         state.master_key.as_deref(),
-        &user.tenant_id,
+        acting.organisation(),
         &AiVoiceId::new(body.voice_id),
         &body.text,
     )
     .await?;
     let created = prompts::create_generated(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         &upload.name,
         &audio,
     )
@@ -131,14 +130,14 @@ pub async fn create_from_text(
 /// so everything that plays it plays the new audio; a generation that fails changes nothing.
 pub async fn replace_audio_from_text(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<FromText>,
 ) -> ApiResult<Json<Prompt>> {
     let audio = speech::generate(
         &state.database,
         state.master_key.as_deref(),
-        &user.tenant_id,
+        acting.organisation(),
         &AiVoiceId::new(body.voice_id),
         &body.text,
     )
@@ -146,8 +145,8 @@ pub async fn replace_audio_from_text(
     Ok(Json(
         prompts::replace_audio_generated(
             &state.database,
-            Actor::User(&user),
-            &user.tenant_id,
+            acting.audit_actor(),
+            acting.organisation(),
             &PromptId::from(id),
             &audio,
         )
@@ -195,18 +194,18 @@ fn caching(entity_tag: &str) -> ApiResult<[(HeaderName, HeaderValue); 2]> {
 /// 304 reads only the stored hash, not the audio.
 pub async fn audio(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let id = PromptId::from(id);
-    let entity_tag = prompts::audio_entity_tag(&state.database, &user.tenant_id, &id).await?;
+    let entity_tag = prompts::audio_entity_tag(&state.database, acting.organisation(), &id).await?;
     if client_has(&headers, &entity_tag) {
         return Ok((StatusCode::NOT_MODIFIED, caching(&entity_tag)?).into_response());
     }
     // The audio comes with its own tag: audio replaced since the tag above was read is not served under
     // the tag of the audio before it.
-    let stored = prompts::audio(&state.database, &user.tenant_id, &id).await?;
+    let stored = prompts::audio(&state.database, acting.organisation(), &id).await?;
     Ok((
         caching(&stored.entity_tag())?,
         [(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"))],
@@ -217,7 +216,7 @@ pub async fn audio(
 
 pub async fn replace_audio(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -226,8 +225,8 @@ pub async fn replace_audio(
     Ok(Json(
         prompts::replace_audio(
             &state.database,
-            Actor::User(&user),
-            &user.tenant_id,
+            acting.audit_actor(),
+            acting.organisation(),
             &PromptId::from(id),
             &body,
         )
@@ -237,15 +236,15 @@ pub async fn replace_audio(
 
 pub async fn update(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<PromptUpdate>,
 ) -> ApiResult<Json<Prompt>> {
     Ok(Json(
         prompts::update(
             &state.database,
-            Actor::User(&user),
-            &user.tenant_id,
+            acting.audit_actor(),
+            acting.organisation(),
             &PromptId::from(id),
             &body,
         )
@@ -255,7 +254,7 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     prompts::delete(

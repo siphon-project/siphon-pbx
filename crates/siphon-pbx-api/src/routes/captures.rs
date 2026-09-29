@@ -12,7 +12,7 @@ use siphon_pbx_core::{Error, TrunkId, extensions, is_uuid, trunks};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::session::{CurrentOperator, CurrentUser};
+use crate::session::{Acting, CurrentOperator};
 
 /// How far back a list looks when nothing says otherwise.
 const DEFAULT_HOURS: i64 = 24;
@@ -39,14 +39,14 @@ pub struct Window {
 /// The organisation's recently captured SIP, newest first.
 pub async fn list(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Query(asked): Query<Window>,
 ) -> ApiResult<Json<Vec<ExchangeSummary>>> {
     let (since, limit) = window(asked.hours, asked.limit);
     Ok(Json(
         capture::recent_exchanges(
             &state.database,
-            CaptureScope::Tenant(&user.tenant_id),
+            CaptureScope::Tenant(acting.organisation()),
             asked.kind,
             since,
             limit,
@@ -91,10 +91,10 @@ pub struct ExtensionQuery {
 /// addressed to it, whether or not a flow took them.
 pub async fn extension(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Query(query): Query<ExtensionQuery>,
 ) -> ApiResult<Json<Vec<ExchangeSummary>>> {
-    if !extensions::exists(&state.database, &user.tenant_id, &query.number).await? {
+    if !extensions::exists(&state.database, acting.organisation(), &query.number).await? {
         return Err(Error::NotFound("extension").into());
     }
     let (since, limit) = window(query.hours, query.limit);
@@ -102,7 +102,7 @@ pub async fn extension(
     Ok(Json(
         capture::peer_exchanges(
             &state.database,
-            &user.tenant_id,
+            acting.organisation(),
             Peer::Extension {
                 number: &query.number,
             },
@@ -130,7 +130,7 @@ pub struct TrunkQuery {
 /// crossed it.
 pub async fn trunk(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Query(query): Query<TrunkQuery>,
 ) -> ApiResult<Json<Vec<ExchangeSummary>>> {
     if !is_uuid(&query.id) {
@@ -138,13 +138,13 @@ pub async fn trunk(
     }
     let id = TrunkId::new(query.id.clone());
     // Reads the trunk first, so a trunk of another organisation is "not found" rather than empty.
-    trunks::get(&state.database, &user.tenant_id, &id).await?;
+    trunks::get(&state.database, acting.organisation(), &id).await?;
     let (since, limit) = window(query.hours, query.limit);
     let kind = query.kind;
     Ok(Json(
         capture::peer_exchanges(
             &state.database,
-            &user.tenant_id,
+            acting.organisation(),
             Peer::Trunk { id: &id },
             kind,
             since,
@@ -212,10 +212,10 @@ async fn packets(
 /// Everything captured under one Call-ID of the organisation's.
 pub async fn exchange(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Query(query): Query<ExchangeQuery>,
 ) -> ApiResult<Json<ExchangeView>> {
-    view(&state, CaptureScope::Tenant(&user.tenant_id), query).await
+    view(&state, CaptureScope::Tenant(acting.organisation()), query).await
 }
 
 /// Everything captured under any Call-ID.
@@ -268,10 +268,10 @@ async fn view(
 /// One of the organisation's exchanges as a pcap file, frames rebuilt around each captured payload.
 pub async fn pcap(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Query(query): Query<ExchangeQuery>,
 ) -> ApiResult<Response> {
-    pcap_file(&state, CaptureScope::Tenant(&user.tenant_id), query).await
+    pcap_file(&state, CaptureScope::Tenant(acting.organisation()), query).await
 }
 
 /// Any exchange as a pcap file.

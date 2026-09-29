@@ -19,9 +19,11 @@ import { refresh, useDirectory } from "../directory";
 import { Link } from "../router";
 import { encodeQr } from "../qr";
 import { ago, avatarTint, initials, until } from "../format";
+import { unavailable, useViewing } from "../view";
 
 export function Extensions() {
   const directory = useDirectory();
+  const viewing = useViewing();
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<Extension | null>(null);
   const [removing, setRemoving] = useState<Extension | null>(null);
@@ -200,19 +202,34 @@ export function Extensions() {
                         <button
                           className="link"
                           type="button"
+                          {...unavailable(viewing, "secret")}
                           onClick={() => (credential ? setRotating(extension) : void issue(extension))}
                         >
                           {credential ? "New password" : "Set password"}
                         </button>
                         {credential ? (
-                          <button className="link danger" type="button" style={{ marginLeft: 14 }} onClick={() => setRevoking(extension)}>
+                          <button
+                            className="link danger"
+                            type="button"
+                            style={{ marginLeft: 14 }}
+                            {...unavailable(viewing, "secret")}
+                            onClick={() => setRevoking(extension)}
+                          >
                             Revoke
                           </button>
                         ) : null}
+                        {/* Renaming is an ordinary change, so it stays available: the carve-outs are the
+                            password beside it and the deletion after it, not the extension itself. */}
                         <button className="link" type="button" style={{ marginLeft: 14 }} onClick={() => setEditing(extension)}>
                           Rename
                         </button>
-                        <button className="link danger" type="button" style={{ marginLeft: 14 }} onClick={() => setRemoving(extension)}>
+                        <button
+                          className="link danger"
+                          type="button"
+                          style={{ marginLeft: 14 }}
+                          {...unavailable(viewing, "destructive")}
+                          onClick={() => setRemoving(extension)}
+                        >
                           Delete
                         </button>
                       </td>
@@ -303,6 +320,7 @@ function ExtensionDetail({
   onRemoveMailbox: () => void;
   onClose: () => void;
 }) {
+  const viewing = useViewing();
   const contacts = registration?.contacts ?? [];
   const registered = contacts.length > 0;
   const realm = credential?.realm;
@@ -344,7 +362,7 @@ function ExtensionDetail({
             <dt>Phone</dt>
             <dd>
               {credential?.current ? (
-                <button className="btn small" type="button" onClick={onProvision}>
+                <button className="btn small" type="button" {...unavailable(viewing, "secret")} onClick={onProvision}>
                   <Icon name="qr" size={14} strokeWidth={1.6} />
                   Set up a phone
                 </button>

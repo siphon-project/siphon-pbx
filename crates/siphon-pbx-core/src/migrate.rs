@@ -324,6 +324,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 27,
         sql: include_str!("../migrations/0034_number_blocks.sql"),
     },
+    // Expanding: it only adds the two tables an operator's way into an organisation lives in. A release
+    // that knows nothing of them issues no link and reads no session, so nobody enters an organisation
+    // that way and everything else is unchanged. `compatible_from` stays at 27 for the same reason as 28.
+    Migration {
+        version: 35,
+        name: "operator views",
+        compatible_from: 27,
+        sql: include_str!("../migrations/0035_operator_views.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -102,36 +102,40 @@ export function Settings({ me }: { me: Me }) {
             </div>
           </div>
 
-          <div className="stack">
-            <div className="card panel stack">
-              <div className="panel-head">
-                <h2>You</h2>
-              </div>
-              <div className="row" style={{ gap: 10 }}>
-                <span className="avatar" style={avatarTint(me.user.email)}>
-                  {initials(me.user.name)}
-                </span>
-                <span className="stack-tight" style={{ gap: 0 }}>
-                  <span style={{ fontWeight: 500 }}>{me.user.name}</span>
-                  <span className="faint">{me.user.email}</span>
-                </span>
-              </div>
-              <div className="row" style={{ flexWrap: "wrap" }}>
-                <button className="btn" type="button" onClick={() => setChangingPassword(true)}>
-                  <Icon name="key" />
-                  Change password
-                </button>
-                <button className="btn" type="button" onClick={() => setTwoStep(true)}>
-                  <Icon name="shield" />
-                  Two-step sign-in
-                </button>
-                <button className="btn" type="button" onClick={() => setManagingPasskeys(true)}>
-                  <Icon name="passkey" />
-                  Passkeys
-                </button>
+          {/* No account panel for an operator acting as the organisation: a password, a second factor and
+              passkeys all belong to a user, and every one of those calls is refused here. */}
+          {me.user ? (
+            <div className="stack">
+              <div className="card panel stack">
+                <div className="panel-head">
+                  <h2>You</h2>
+                </div>
+                <div className="row" style={{ gap: 10 }}>
+                  <span className="avatar" style={avatarTint(me.user.email)}>
+                    {initials(me.user.name)}
+                  </span>
+                  <span className="stack-tight" style={{ gap: 0 }}>
+                    <span style={{ fontWeight: 500 }}>{me.user.name}</span>
+                    <span className="faint">{me.user.email}</span>
+                  </span>
+                </div>
+                <div className="row" style={{ flexWrap: "wrap" }}>
+                  <button className="btn" type="button" onClick={() => setChangingPassword(true)}>
+                    <Icon name="key" />
+                    Change password
+                  </button>
+                  <button className="btn" type="button" onClick={() => setTwoStep(true)}>
+                    <Icon name="shield" />
+                    Two-step sign-in
+                  </button>
+                  <button className="btn" type="button" onClick={() => setManagingPasskeys(true)}>
+                    <Icon name="passkey" />
+                    Passkeys
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
+          ) : null}
         </div>
       </div>
       {changingPassword ? <ChangePassword change={api.changePassword} onClose={() => setChangingPassword(false)} /> : null}

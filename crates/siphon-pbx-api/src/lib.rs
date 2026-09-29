@@ -188,6 +188,10 @@ pub fn router(state: AppState) -> Router {
             post(routes::passkeys::start_sign_in),
         )
         .route("/session/passkey", post(routes::passkeys::sign_in))
+        // Where an operator's one-time link is exchanged for a session inside the organisation, on that
+        // organisation's own hostname. No session of any kind is needed: the token in the body is the
+        // whole authorisation, and it works once.
+        .route("/view", post(routes::system::exchange_view))
         .route("/operator/setup", post(routes::operator::setup))
         .route(
             "/operator/session",
@@ -261,6 +265,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/operator/organisations/{id}/invite",
             post(routes::operator::invite),
+        )
+        .route(
+            "/operator/organisations/{id}/view",
+            post(routes::operator::view),
         )
         .route("/operator/system", get(routes::system::operator_system))
         .route("/operator/audit", get(routes::audit::operator_list))

@@ -8,8 +8,9 @@ import type { Me, Operator } from "./api/types";
 import { startFor } from "./boot";
 import { Icon, type IconName, Logo } from "./components/Icon";
 import { LiveStatus } from "./components/LiveStatus";
-import { type Account, SignedIn } from "./components/SignedIn";
+import { type Account, SignedIn, endSession } from "./components/SignedIn";
 import { Toasts } from "./components/Toasts";
+import { ViewBanner } from "./components/ViewBanner";
 import { clearDirectory, useDirectory } from "./directory";
 import { FlowEditor } from "./editor/FlowEditor";
 import { Console } from "./operator/Console";
@@ -31,6 +32,7 @@ import { Trunks } from "./pages/Trunks";
 import { UnknownSite } from "./pages/UnknownSite";
 import { Link, match, navigate, useLocation } from "./router";
 import { isSecondFactorAsked } from "./secondFactor";
+import { setViewing } from "./view";
 
 type Boot =
   | { state: "loading" }
@@ -75,6 +77,14 @@ export function App() {
           window.history.replaceState(null, "", "/setup");
           setBoot({ state: "invite", token: begin.token });
           break;
+        case "view": {
+          // Spend the link at once and drop it from the address bar and the history: it works once, and a
+          // reload must not try it again. What comes back is the organisation's app with a banner on it.
+          window.history.replaceState(null, "", "/flows");
+          const me = await api.enterView(begin.token);
+          setBoot({ state: "signed-in", me });
+          break;
+        }
         case "operator": {
           const signedIn = await signedInAs(api.operator.me);
           setBoot(signedIn ? { state: "operator", operator: signedIn.operator } : { state: "operator-signed-out" });
@@ -213,24 +223,39 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   // hooks per component, so one left on the other side of that return would be skipped whenever a flow
   // is open and run again when it closes, which is an error, not a warning: the app blanks.
   const [menuOpen, setMenuOpen] = useState(false);
+  const viewing = me.view ?? null;
 
   useEffect(() => {
     if (path === "/" || path === "/setup" || path === "/sign-in") navigate("/flows", { replace: true });
   }, [path]);
+  // Tell every page who is acting as this organisation, so a carved-out control shows as unavailable
+  // rather than failing when it is pressed. The API refuses either way; this is what makes it legible.
+  useEffect(() => {
+    setViewing(viewing);
+    return () => setViewing(null);
+  }, [viewing]);
 
-  const account: Account = {
-    name: me.user.name,
-    email: me.user.email,
-    signOut: api.signOut,
-    changePassword: api.changePassword,
-    secondFactor: api.secondFactor,
-    passkeys: api.passkeys,
-    onSignedOut,
-  };
+  // An operator acting as the organisation has no account in it, so there is no account panel: a password,
+  // a second factor and passkeys all belong to a user, and every one of those calls is refused. The way out
+  // is in the banner instead, which is on every page for exactly that reason.
+  const user = me.user;
+  const account: Account | null = user
+    ? {
+        name: user.name,
+        email: user.email,
+        signOut: api.signOut,
+        changePassword: api.changePassword,
+        secondFactor: api.secondFactor,
+        passkeys: api.passkeys,
+        onSignedOut,
+      }
+    : null;
+  const leave = () => void endSession(api.signOut, onSignedOut);
+  const banner = viewing ? <ViewBanner viewing={viewing} organisation={me.organisation.name} onLeave={leave} /> : null;
 
   // Full screen, without the sidebar, so the editor carries the account in its own top bar.
   const editor = match("/flows/:id", path);
-  if (editor?.id) return <FlowEditor id={editor.id} key={editor.id} account={account} />;
+  if (editor?.id) return <FlowEditor id={editor.id} key={editor.id} account={account} banner={banner} />;
 
   const sections: { label: string; entries: NavEntry[] }[] = [
     {
@@ -326,12 +351,15 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
           ))}
         </nav>
         <div className="sidebar-foot">
-          <SignedIn {...account} />
+          {account ? <SignedIn {...account} /> : null}
           <LiveStatus />
           <span>siphon-pbx {release}</span>
         </div>
       </aside>
-      <div className="content">{page}</div>
+      <div className="content">
+        {banner}
+        {page}
+      </div>
     </div>
   );
 }

@@ -8563,3 +8563,836 @@ async fn a_provider_that_refuses_is_reported_with_its_reason_and_writes_no_promp
 
     test.finish().await.expect("cleanup");
 }
+
+/// The id of the one organisation on `hostname`, as the operator console names it.
+async fn organisation_id(operator: &mut App, hostname: &str) -> String {
+    let listed = operator.get("/api/v1/operator/organisations").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let organisations = listed.body.as_array().expect("organisations").clone();
+    let wanted = organisations
+        .iter()
+        .find(|organisation| {
+            organisation["hostnames"]
+                .as_array()
+                .is_some_and(|hostnames| hostnames.iter().any(|name| name == hostname))
+        })
+        .unwrap_or_else(|| panic!("no organisation on {hostname}: {organisations:?}"));
+    wanted["id"].as_str().expect("id").to_owned()
+}
+
+/// As a signed-in operator: enter the organisation `id` on `hostname` and come back with a browser
+/// holding the session inside it. The link is made at the operator address and opened there, exactly as a
+/// person would follow it.
+async fn enter_as_the_operator(operator: &mut App, id: &str, hostname: &str) -> App {
+    let opened = operator
+        .post(&format!("/api/v1/operator/organisations/{id}/view"))
+        .await;
+    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
+    assert_eq!(opened.cache_control.as_deref(), Some("no-store"));
+    let link = opened.body["link"].as_str().expect("link").to_owned();
+    assert!(
+        link.starts_with(&format!("http://{hostname}/view?token=")),
+        "{link}"
+    );
+    let token = link.rsplit_once("token=").expect("a token").1.to_owned();
+    let mut inside = operator.at(hostname);
+    let entered = inside
+        .json("POST", "/api/v1/view", json!({ "token": token }))
+        .await;
+    assert_eq!(entered.status, StatusCode::OK, "{}", entered.body);
+    assert_eq!(entered.body["view"]["operator"], "Robin Hale");
+    assert!(entered.body["view"]["expires_at"].is_string());
+    assert_eq!(entered.body["user"], Value::Null);
+    inside
+}
+
+#[tokio::test]
+async fn an_operator_enters_an_organisation_from_the_console_and_leaves_it_again() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, other_id) =
+        onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let id = organisation_id(&mut operator, "office.test").await;
+
+    // The link is one-time: opening it again, even on the right hostname, finds nothing.
+    let opened = operator
+        .post(&format!("/api/v1/operator/organisations/{id}/view"))
+        .await;
+    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
+    let link = opened.body["link"].as_str().expect("link").to_owned();
+    let token = link.rsplit_once("token=").expect("a token").1.to_owned();
+    // And it opens only on the organisation it was made for: another organisation's hostname refuses it,
+    // which is the control that makes the second refusal below about the link being spent.
+    assert_eq!(
+        operator
+            .at("other.test")
+            .json("POST", "/api/v1/view", json!({ "token": token.clone() }))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let mut inside = operator.at("office.test");
+    assert_eq!(
+        inside
+            .json("POST", "/api/v1/view", json!({ "token": token.clone() }))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let twice = operator
+        .at("office.test")
+        .json("POST", "/api/v1/view", json!({ "token": token }))
+        .await;
+    assert_eq!(twice.status, StatusCode::NOT_FOUND, "{}", twice.body);
+    assert_eq!(error_code(&twice), "view_link");
+
+    // Inside, the app is told whose organisation this is and when the session ends, so it can say so and
+    // offer the way out. There is no user: an operator has no account here.
+    let who = inside.get("/api/v1/session").await;
+    assert_eq!(who.status, StatusCode::OK, "{}", who.body);
+    assert_eq!(who.body["view"]["operator"], "Robin Hale");
+    assert!(who.body["view"]["expires_at"].is_string());
+    assert_eq!(who.body["user"], Value::Null);
+    assert_eq!(who.body["organisation"]["name"], "Example Office");
+
+    // It reads the organisation, and nothing of the other one: the cookie is bound to the hostname that
+    // set it, and a session is only ever a session of its own organisation.
+    for path in [
+        "/api/v1/organisation",
+        "/api/v1/extensions",
+        "/api/v1/trunks",
+        "/api/v1/flows",
+        "/api/v1/calls",
+        "/api/v1/captures",
+        "/api/v1/mailboxes",
+        "/api/v1/schedules",
+        "/api/v1/queues",
+        "/api/v1/toggles",
+        "/api/v1/prompts",
+        "/api/v1/ai/providers",
+        "/api/v1/voice-bot",
+        "/api/v1/audit",
+        "/api/v1/system",
+        "/api/v1/tokens",
+    ] {
+        assert_eq!(inside.get(path).await.status, StatusCode::OK, "{path}");
+    }
+    let elsewhere = App {
+        cookie: inside.cookie.clone(),
+        ..operator.at("other.test")
+    };
+    let mut elsewhere = elsewhere;
+    assert_eq!(
+        elsewhere.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED,
+        "the cookie is no session of the other organisation"
+    );
+    let _ = other_id;
+
+    // The organisation's own administrator is untouched throughout: still signed in, still able to change
+    // things, and their own session is a user session rather than a session of the operator's.
+    let theirs = office.get("/api/v1/session").await;
+    assert_eq!(theirs.body["user"]["name"], "Alex Morgan");
+    assert_eq!(theirs.body["view"], Value::Null);
+    assert_eq!(
+        office
+            .json("POST", "/api/v1/mailboxes", json!({ "name": "Theirs" }))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+
+    // Leaving ends it, and clears only the session's own cookie.
+    let left = inside.delete("/api/v1/session").await;
+    assert_eq!(left.status, StatusCode::NO_CONTENT);
+    assert!(
+        left.set_cookie
+            .as_deref()
+            .is_some_and(|cookie| cookie.starts_with("siphon_pbx_view=;")),
+        "{:?}",
+        left.set_cookie
+    );
+    assert_eq!(
+        inside.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        office.get("/api/v1/session").await.status,
+        StatusCode::OK,
+        "leaving a session did not sign the organisation's own user out"
+    );
+
+    // And the operator signing out at the console ends a live session inside an organisation with it.
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    assert_eq!(
+        inside.get("/api/v1/extensions").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        operator.delete("/api/v1/operator/session").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        inside.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED,
+        "the operator signed out and the session inside the organisation lived on"
+    );
+    let _ = other.get("/api/v1/session").await;
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn what_an_operator_changes_inside_an_organisation_is_in_its_audit_log_as_the_operator() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let operator_id: String = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one("SELECT id::text FROM operators", &[])
+        .await
+        .expect("the operator")
+        .get(0);
+
+    // The organisation's own user makes a change first, so the two kinds of entry sit side by side and one
+    // can be told from the other.
+    assert_eq!(
+        office
+            .json(
+                "POST",
+                "/api/v1/extensions",
+                json!({ "number": "301", "name": "Theirs" })
+            )
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+
+    // An operator changes the organisation's settings, and it takes effect: this is not a read-only visit.
+    let renamed = inside
+        .json(
+            "PUT",
+            "/api/v1/organisation",
+            json!({ "name": "Renamed By The Operator", "time_zone": "Europe/Amsterdam" }),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(
+        office.get("/api/v1/organisation").await.body["name"],
+        "Renamed By The Operator",
+        "the operator's change is what the organisation now reads"
+    );
+    let added = inside
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "302", "name": "Added by the operator" }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+
+    // The organisation's own log holds both, and says which is which.
+    let log = office.get("/api/v1/audit").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    let entries = log.body.as_array().expect("entries").clone();
+    let by_the_operator: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["actor_kind"] == "operator")
+        .collect();
+    assert!(
+        by_the_operator
+            .iter()
+            .any(|entry| entry["action"] == "organisation.updated"),
+        "the operator's rename is not in the organisation's log: {entries:?}"
+    );
+    assert!(
+        by_the_operator
+            .iter()
+            .any(|entry| entry["action"] == "extension.created" && entry["subject"] == "302"),
+        "the operator's extension is not in the organisation's log: {entries:?}"
+    );
+    for entry in &by_the_operator {
+        assert_eq!(entry["actor"], "Robin Hale", "{entry:?}");
+    }
+    // And the organisation's own entry is still theirs, which is what makes the distinction load-bearing.
+    let theirs = entries
+        .iter()
+        .find(|entry| entry["action"] == "extension.created" && entry["subject"] == "301")
+        .expect("the organisation's own entry");
+    assert_eq!(theirs["actor_kind"], "user");
+    assert_eq!(theirs["actor"], "Alex Morgan");
+
+    // The account the entry names is the operator's own, which only the stored row carries: the API answers
+    // with the name, not the id.
+    let rows = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query(
+            "SELECT actor_kind, actor_id::text, actor_name FROM audit_log
+             WHERE tenant_id = $1::text::uuid AND action = 'organisation.updated'",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("the stored entries");
+    let stored: Vec<(String, String, String)> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert!(
+        stored.contains(&(
+            "operator".to_owned(),
+            operator_id.clone(),
+            "Robin Hale".to_owned()
+        )),
+        "{stored:?}"
+    );
+
+    // The operator console's own log, which spans every organisation, shows it against this organisation.
+    let console = operator.get("/api/v1/operator/audit").await;
+    assert_eq!(console.status, StatusCode::OK, "{}", console.body);
+    assert!(
+        console
+            .body
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| {
+                entry["actor_kind"] == "operator"
+                    && entry["action"] == "organisation.updated"
+                    && entry["organisation"] == "Renamed By The Operator"
+            }),
+        "{}",
+        console.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowed_for_the_organisation()
+ {
+    use siphon_pbx_core::voicemail;
+    use siphon_pbx_flow::ids::MailboxId;
+
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    // A SIP domain, without which no extension can have a password at all: the credential carve-out has to
+    // be refused where issuing one would otherwise work.
+    assert_eq!(
+        operator
+            .json(
+                "PUT",
+                &format!("/api/v1/operator/organisations/{id}/sip-domain"),
+                json!({ "sip_domain": "phones.office.test" }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // Everything the carve-outs are about, made by the organisation itself.
+    let flow = publish_closed_line(&mut office).await;
+    let mailbox = office
+        .json("POST", "/api/v1/mailboxes", json!({ "name": "Inbox" }))
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED, "{}", mailbox.body);
+    let mailbox_id = mailbox.body["id"].as_str().expect("id").to_owned();
+    voicemail::save(
+        &test.database,
+        None,
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &MailboxId::from(mailbox_id.clone()),
+            key: "carve-out-recording",
+            sip_call_id: "voicemail@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(),
+    )
+    .await
+    .expect("a message in the mailbox");
+    let messages = office
+        .get(&format!("/api/v1/mailboxes/{mailbox_id}/messages"))
+        .await;
+    assert_eq!(messages.status, StatusCode::OK, "{}", messages.body);
+    let message = messages.body[0]["id"].as_str().expect("id").to_owned();
+
+    // A transcribed call, for the other half of the call-content carve-out.
+    let at: jiff::Timestamp = "2026-09-28T09:00:00Z".parse().expect("timestamp");
+    let sip_call_id = "carve-out@example.invalid";
+    siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::calls::CallRecord {
+            tenant: tenant.clone(),
+            sip_call_id: sip_call_id.to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            flow_id: None,
+            flow_version: 0,
+            started_at: at,
+            ended_at: at,
+            final_code: Some(200),
+            outcome: siphon_pbx_flow::executor::Outcome::HungUp {
+                node: siphon_pbx_flow::ids::NodeId::from("bye"),
+            },
+            trace: Vec::new(),
+            legs: Vec::new(),
+        },
+    )
+    .await
+    .expect("record the call");
+    siphon_pbx_core::transcripts::store(
+        &test.database,
+        &tenant,
+        sip_call_id,
+        siphon_pbx_core::ai::transcript::Transcript {
+            segments: vec![siphon_pbx_core::ai::transcript::Segment {
+                speaker: siphon_pbx_core::ai::transcript::Speaker::Caller,
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "Something a caller said.".to_owned(),
+            }],
+            language: Some("en".to_owned()),
+            summary: Some("A short call.".to_owned()),
+            truncated: false,
+        },
+    )
+    .await
+    .expect("store the transcript");
+    let calls = office
+        .get(&format!("/api/v1/calls?call_id={sip_call_id}"))
+        .await;
+    let call = calls.body[0]["id"].as_str().expect("a call id").to_owned();
+
+    // A trunk with a password, and an API token to revoke.
+    let trunk = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            json!({
+                "name": "Carrier", "direction": "both", "host": "registrar.example.com",
+                "transport": "tls", "authentication": "digest",
+                "username": "office", "password": "the carrier's secret", "registers": true
+            }),
+        )
+        .await;
+    assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
+    let trunk_id = trunk.body["id"].as_str().expect("id").to_owned();
+    let token = office
+        .json(
+            "POST",
+            "/api/v1/tokens",
+            json!({ "name": "Theirs", "scopes": ["flows:read"] }),
+        )
+        .await;
+    assert_eq!(token.status, StatusCode::CREATED, "{}", token.body);
+    let token_id = token.body["id"].as_str().expect("id").to_owned();
+    // A provider with a key, and a voice bot with a secret: the other two records whose secret is carved
+    // out while the rest of them is not.
+    let provider = office
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": "Speech", "kind": "cartesia", "hosting": "cloud",
+                "base_url": "https://api.example.com", "api_key": "the-organisations-key",
+            }),
+        )
+        .await;
+    assert_eq!(provider.status, StatusCode::CREATED, "{}", provider.body);
+    let provider_id = provider.body["id"].as_str().expect("id").to_owned();
+    let bot = office
+        .json(
+            "PUT",
+            "/api/v1/voice-bot",
+            json!({ "endpoint": "wss://bot.example.com/calls", "secret": "the-organisations-bot-secret" }),
+        )
+        .await;
+    assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+
+    // What an operator acting as the organisation may do, proven first: without these the refusals below
+    // would pass with the whole session broken.
+    for (method, path, body) in [
+        (
+            "PUT",
+            "/api/v1/organisation".to_owned(),
+            json!({ "name": "Example Office", "time_zone": "Europe/Amsterdam" }),
+        ),
+        (
+            "POST",
+            "/api/v1/mailboxes".to_owned(),
+            json!({ "name": "Added by the operator" }),
+        ),
+        (
+            "PUT",
+            format!("/api/v1/mailboxes/{mailbox_id}"),
+            json!({ "name": "Renamed by the operator" }),
+        ),
+        (
+            "PUT",
+            format!("/api/v1/trunks/{trunk_id}"),
+            json!({
+                "name": "Carrier", "direction": "both", "host": "other.registrar.example.com",
+                "transport": "tls", "authentication": "digest",
+                "username": "office", "registers": true
+            }),
+        ),
+        (
+            "PUT",
+            format!("/api/v1/ai/providers/{provider_id}"),
+            json!({
+                "name": "Speech", "kind": "cartesia", "hosting": "cloud",
+                "base_url": "https://other.example.com",
+            }),
+        ),
+        (
+            "PUT",
+            "/api/v1/voice-bot".to_owned(),
+            json!({ "endpoint": "wss://bot.example.com/other-calls" }),
+        ),
+    ] {
+        let allowed = inside.json(method, &path, body).await;
+        assert!(
+            allowed.status.is_success(),
+            "{method} {path}: {}",
+            allowed.body
+        );
+    }
+    // The metadata half of the call-content carve-out: which messages there are, and which calls, are read.
+    let listed = inside
+        .get(&format!("/api/v1/mailboxes/{mailbox_id}/messages"))
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body[0]["id"], message);
+    assert_eq!(listed.body[0]["caller_number"], "+15550142");
+    assert_eq!(inside.get("/api/v1/calls").await.status, StatusCode::OK);
+
+    // Destroying anything is refused.
+    for path in [
+        format!("/api/v1/flows/{flow}"),
+        format!("/api/v1/mailboxes/{mailbox_id}"),
+        format!("/api/v1/mailboxes/{mailbox_id}/messages/{message}"),
+        format!("/api/v1/trunks/{trunk_id}"),
+        "/api/v1/extensions/201".to_owned(),
+    ] {
+        let refused = inside.delete(&path).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{path}: {}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "destructive_in_a_view", "{path}");
+    }
+
+    // Credentials and secrets are refused, whether issued, revoked, handed to a phone, or set on the way
+    // through a change that is otherwise allowed.
+    let issued = inside.post("/api/v1/extensions/201/credential").await;
+    assert_eq!(issued.status, StatusCode::FORBIDDEN, "{}", issued.body);
+    assert_eq!(error_code(&issued), "secret_in_a_view");
+    let revoked = inside.delete("/api/v1/extensions/201/credential").await;
+    assert_eq!(revoked.status, StatusCode::FORBIDDEN, "{}", revoked.body);
+    assert_eq!(error_code(&revoked), "secret_in_a_view");
+    let provisioned = inside.post("/api/v1/extensions/201/provisioning").await;
+    assert_eq!(
+        provisioned.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        provisioned.body
+    );
+    assert_eq!(error_code(&provisioned), "secret_in_a_view");
+    let token_issued = inside
+        .json(
+            "POST",
+            "/api/v1/tokens",
+            json!({ "name": "The operator's", "scopes": ["flows:read"] }),
+        )
+        .await;
+    assert_eq!(
+        token_issued.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        token_issued.body
+    );
+    assert_eq!(error_code(&token_issued), "secret_in_a_view");
+    let token_revoked = inside.delete(&format!("/api/v1/tokens/{token_id}")).await;
+    assert_eq!(
+        token_revoked.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        token_revoked.body
+    );
+    assert_eq!(error_code(&token_revoked), "secret_in_a_view");
+    // The trunk's host moved above; its password may not, on the very same endpoint.
+    let password = inside
+        .json(
+            "PUT",
+            &format!("/api/v1/trunks/{trunk_id}"),
+            json!({
+                "name": "Carrier", "direction": "both", "host": "other.registrar.example.com",
+                "transport": "tls", "authentication": "digest",
+                "username": "office", "password": "the operator's own", "registers": true
+            }),
+        )
+        .await;
+    assert_eq!(password.status, StatusCode::FORBIDDEN, "{}", password.body);
+    assert_eq!(error_code(&password), "secret_in_a_view");
+    // Nor the other way the stored one changes: moving the trunk to authentication by IP clears it, which a
+    // check on the body alone would have let through.
+    let cleared = inside
+        .json(
+            "PUT",
+            &format!("/api/v1/trunks/{trunk_id}"),
+            json!({
+                "name": "Carrier", "direction": "both", "host": "other.registrar.example.com",
+                "transport": "tls", "authentication": "ip",
+                "source_networks": ["198.51.100.0/24"], "registers": false
+            }),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::FORBIDDEN, "{}", cleared.body);
+    assert_eq!(error_code(&cleared), "secret_in_a_view");
+    // And the same on the other two records whose secret is carved out while the rest is not.
+    let key = inside
+        .json(
+            "PUT",
+            &format!("/api/v1/ai/providers/{provider_id}"),
+            json!({
+                "name": "Speech", "kind": "cartesia", "hosting": "cloud",
+                "base_url": "https://other.example.com", "api_key": "a-key-of-the-operators",
+            }),
+        )
+        .await;
+    assert_eq!(key.status, StatusCode::FORBIDDEN, "{}", key.body);
+    assert_eq!(error_code(&key), "secret_in_a_view");
+    let bot_secret = inside
+        .json(
+            "PUT",
+            "/api/v1/voice-bot",
+            json!({
+                "endpoint": "wss://bot.example.com/other-calls",
+                "secret": "a-secret-of-the-operators",
+            }),
+        )
+        .await;
+    assert_eq!(
+        bot_secret.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        bot_secret.body
+    );
+    assert_eq!(error_code(&bot_secret), "secret_in_a_view");
+
+    // What a caller said is refused, in both the places it is kept.
+    let audio = inside
+        .get(&format!(
+            "/api/v1/mailboxes/{mailbox_id}/messages/{message}/audio"
+        ))
+        .await;
+    assert_eq!(audio.status, StatusCode::FORBIDDEN, "{}", audio.body);
+    assert_eq!(error_code(&audio), "call_content_in_a_view");
+    let transcript = inside
+        .get(&format!("/api/v1/calls/{call}/transcript"))
+        .await;
+    assert_eq!(
+        transcript.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        transcript.body
+    );
+    assert_eq!(error_code(&transcript), "call_content_in_a_view");
+    assert!(
+        !transcript
+            .body
+            .to_string()
+            .contains("Something a caller said"),
+        "the refusal carried the transcript: {}",
+        transcript.body
+    );
+
+    // The signed-in account's own way in is a different answer again: there is no account here to change.
+    let own_password = inside
+        .json(
+            "PUT",
+            "/api/v1/session/password",
+            json!({ "current_password": PASSWORD, "new_password": "another correct horse battery" }),
+        )
+        .await;
+    assert_eq!(
+        own_password.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        own_password.body
+    );
+    assert_eq!(error_code(&own_password), "no_account_in_a_view");
+    let passkeys = inside.get("/api/v1/session/passkeys").await;
+    assert_eq!(passkeys.status, StatusCode::FORBIDDEN, "{}", passkeys.body);
+    assert_eq!(error_code(&passkeys), "no_account_in_a_view");
+
+    // Nothing was destroyed or reissued by any of that.
+    assert_eq!(
+        office.get(&format!("/api/v1/flows/{flow}")).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        office
+            .get(&format!("/api/v1/mailboxes/{mailbox_id}/messages"))
+            .await
+            .body
+            .as_array()
+            .expect("messages")
+            .len(),
+        1
+    );
+    assert_eq!(
+        office
+            .get("/api/v1/tokens")
+            .await
+            .body
+            .as_array()
+            .expect("tokens")
+            .len(),
+        1
+    );
+
+    // THE POSITIVE CONTROL for every carve-out: the organisation's own user reaches each of them on the
+    // same endpoint. Without this each refusal above could be an unreachable path rather than a refusal.
+    let audio = office
+        .get(&format!(
+            "/api/v1/mailboxes/{mailbox_id}/messages/{message}/audio"
+        ))
+        .await;
+    assert_eq!(audio.status, StatusCode::OK, "{}", audio.body);
+    let theirs = office
+        .get(&format!("/api/v1/calls/{call}/transcript"))
+        .await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+    assert_eq!(theirs.body["summary"], "A short call.");
+    assert_eq!(
+        office
+            .post("/api/v1/extensions/201/credential")
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        office
+            .post("/api/v1/extensions/201/provisioning")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        office
+            .delete("/api/v1/extensions/201/credential")
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/tokens/{token_id}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                &format!("/api/v1/trunks/{trunk_id}"),
+                json!({
+                    "name": "Carrier", "direction": "both", "host": "other.registrar.example.com",
+                    "transport": "tls", "authentication": "digest",
+                    "username": "office", "password": "their own new secret", "registers": true
+                }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        office
+            .delete(&format!(
+                "/api/v1/mailboxes/{mailbox_id}/messages/{message}"
+            ))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office.delete(&format!("/api/v1/flows/{flow}")).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/session/password",
+                json!({ "current_password": PASSWORD, "new_password": "another correct horse battery" }),
+            )
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office.get("/api/v1/session/passkeys").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                &format!("/api/v1/ai/providers/{provider_id}"),
+                json!({
+                    "name": "Speech", "kind": "cartesia", "hosting": "cloud",
+                    "base_url": "https://other.example.com", "api_key": "their-own-new-key",
+                }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                "/api/v1/voice-bot",
+                json!({
+                    "endpoint": "wss://bot.example.com/other-calls",
+                    "secret": "their-own-new-bot-secret",
+                }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        office
+            .json(
+                "PUT",
+                &format!("/api/v1/trunks/{trunk_id}"),
+                json!({
+                    "name": "Carrier", "direction": "both", "host": "other.registrar.example.com",
+                    "transport": "tls", "authentication": "ip",
+                    "source_networks": ["198.51.100.0/24"], "registers": false
+                }),
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    test.finish().await.expect("cleanup");
+}

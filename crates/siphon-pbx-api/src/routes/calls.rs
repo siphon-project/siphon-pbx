@@ -12,7 +12,7 @@ use siphon_pbx_core::transcripts::{self, StoredTranscript};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::session::CurrentUser;
+use crate::session::{Acting, ReachingCallContent};
 
 /// How far back the list looks when nothing says otherwise, and at most: a month, about as long as
 /// the capture of a call is kept.
@@ -37,7 +37,7 @@ pub struct CallQuery {
 /// version each entered, the final response siphon-pbx sent, how it ended and the path it took.
 pub async fn list(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Query(query): Query<CallQuery>,
 ) -> ApiResult<Json<Vec<Call>>> {
     if let Some(call_id) = &query.call_id {
@@ -50,7 +50,7 @@ pub async fn list(
             return Err(ApiError::invalid("name the call to look at"));
         }
         return Ok(Json(
-            calls::by_sip_call_id(&state.database, &user.tenant_id, call_id).await?,
+            calls::by_sip_call_id(&state.database, acting.organisation(), call_id).await?,
         ));
     }
     let hours = query.hours.unwrap_or(DEFAULT_HOURS);
@@ -69,7 +69,7 @@ pub async fn list(
         .checked_sub(jiff::SignedDuration::from_hours(hours))
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
     Ok(Json(
-        calls::list(&state.database, &user.tenant_id, since, limit).await?,
+        calls::list(&state.database, acting.organisation(), since, limit).await?,
     ))
 }
 
@@ -78,9 +78,13 @@ pub async fn list(
 /// Its own route rather than a field on the call: a transcript is the largest thing a call has and the
 /// list shows a hundred calls at a time, so it is read when one is opened and not before. Not found is the
 /// ordinary answer — a call is transcribed only where its flow had a Transcribe step in it.
+///
+/// [`ReachingCallContent`]: the transcript and its summary are what was said, so an operator acting as the
+/// organisation is refused. That the call happened, how it ended and the path it took are in [`list`],
+/// which they may read.
 pub async fn transcript(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    ReachingCallContent(user): ReachingCallContent,
     Path(id): Path<String>,
 ) -> ApiResult<Json<StoredTranscript>> {
     Ok(Json(

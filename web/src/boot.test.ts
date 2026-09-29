@@ -30,6 +30,22 @@ describe("what the UI starts with", () => {
     expect(startFor(operator(false), at("/organisations"))).toEqual({ kind: "operator" });
   });
 
+  it("opens an operator's one-time link only from /view on an organisation's hostname", () => {
+    expect(startFor(organisation, at("/view?token=0f3a"))).toEqual({ kind: "view", token: "0f3a" });
+    expect(startFor(organisation, at("/view?token=%200f3a%20"))).toEqual({ kind: "view", token: "0f3a" });
+    expect(startFor(organisation, at("/view"))).toEqual({ kind: "organisation" });
+    expect(startFor(organisation, at("/view?token="))).toEqual({ kind: "organisation" });
+    expect(startFor(organisation, at("/flows?token=0f3a"))).toEqual({ kind: "organisation" });
+    // Never at the operator address, and never at a host siphon-pbx serves nothing at.
+    expect(startFor(operator(false), at("/view?token=0f3a"))).toEqual({ kind: "operator" });
+    expect(startFor({ site: "unknown" }, at("/view?token=0f3a"))).toEqual({ kind: "unknown-site" });
+  });
+
+  it("keeps the two tokened links apart: one onboards an organisation, the other enters it", () => {
+    expect(startFor(organisation, at("/setup?token=0f3a"))).toEqual({ kind: "organisation" });
+    expect(startFor(organisation, at("/view?invite=0f3a"))).toEqual({ kind: "organisation" });
+  });
+
   it("opens an invite only from the setup link on an organisation's hostname", () => {
     expect(startFor(organisation, at("/setup?invite=0f3a"))).toEqual({ kind: "invite", token: "0f3a" });
     expect(startFor(organisation, at("/setup?invite=%200f3a%20"))).toEqual({ kind: "invite", token: "0f3a" });

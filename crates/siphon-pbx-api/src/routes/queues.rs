@@ -10,46 +10,53 @@ use siphon_pbx_flow::queue::QueueSettings;
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson, Destroying};
 
 pub async fn list(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<Json<Vec<QueueRecord>>> {
-    Ok(Json(queues::list(&state.database, &user.tenant_id).await?))
+    Ok(Json(
+        queues::list(&state.database, acting.organisation()).await?,
+    ))
 }
 
 pub async fn get(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
 ) -> ApiResult<Json<QueueRecord>> {
     Ok(Json(
-        queues::get(&state.database, &user.tenant_id, &QueueId::from(id)).await?,
+        queues::get(&state.database, acting.organisation(), &QueueId::from(id)).await?,
     ))
 }
 
 pub async fn create(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<QueueSettings>,
 ) -> ApiResult<(StatusCode, Json<QueueRecord>)> {
-    let created =
-        queues::create(&state.database, Actor::User(&user), &user.tenant_id, &body).await?;
+    let created = queues::create(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &body,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
 pub async fn update(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<QueueSettings>,
 ) -> ApiResult<Json<QueueRecord>> {
     Ok(Json(
         queues::update(
             &state.database,
-            Actor::User(&user),
-            &user.tenant_id,
+            acting.audit_actor(),
+            acting.organisation(),
             &QueueId::from(id),
             &body,
         )
@@ -59,7 +66,7 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     queues::delete(

@@ -9,36 +9,40 @@ use siphon_pbx_flow::ids::ToggleId;
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson, Destroying};
 
-pub async fn list(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<Vec<Toggle>>> {
-    Ok(Json(toggles::list(&state.database, &user.tenant_id).await?))
+pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<Json<Vec<Toggle>>> {
+    Ok(Json(
+        toggles::list(&state.database, acting.organisation()).await?,
+    ))
 }
 
 pub async fn create(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<ToggleSettings>,
 ) -> ApiResult<(StatusCode, Json<Toggle>)> {
-    let created =
-        toggles::create(&state.database, Actor::User(&user), &user.tenant_id, &body).await?;
+    let created = toggles::create(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &body,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
 pub async fn update(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<ToggleSettings>,
 ) -> ApiResult<Json<Toggle>> {
     Ok(Json(
         toggles::update(
             &state.database,
-            Actor::User(&user),
-            &user.tenant_id,
+            acting.audit_actor(),
+            acting.organisation(),
             &ToggleId::from(id),
             &body,
         )
@@ -48,7 +52,7 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     toggles::delete(

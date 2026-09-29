@@ -18,7 +18,7 @@ use siphon_pbx_core::{AiModelId, AiProviderId, AiVoiceId};
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson, Destroying};
 
 /// The header every provider answer carries: a provider is the organisation's account with a service,
 /// not something for a cache to keep.
@@ -27,25 +27,27 @@ fn no_store() -> [(HeaderName, HeaderValue); 1] {
 }
 
 /// What this build can speak to, and what each kind's form needs. The same for every organisation.
-pub async fn kinds(CurrentUser(_): CurrentUser) -> ApiResult<Json<Vec<KindDescription>>> {
+pub async fn kinds(_acting: Acting) -> ApiResult<Json<Vec<KindDescription>>> {
     Ok(Json(providers::kinds()))
 }
 
 /// The organisation's providers, by name. Whether each has a key, never the key.
-pub async fn list(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-) -> ApiResult<impl IntoResponse> {
-    let providers = providers::list(&state.database, &user.tenant_id).await?;
+pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+    let providers = providers::list(&state.database, acting.organisation()).await?;
     Ok((no_store(), Json(providers)))
 }
 
 pub async fn get(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    let provider = providers::get(&state.database, &user.tenant_id, &AiProviderId::new(id)).await?;
+    let provider = providers::get(
+        &state.database,
+        acting.organisation(),
+        &AiProviderId::new(id),
+    )
+    .await?;
     Ok((no_store(), Json::<Provider>(provider)))
 }
 
@@ -53,13 +55,18 @@ pub async fn get(
 /// refused rather than stored in the clear.
 pub async fn create(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<ProviderSettings>,
 ) -> ApiResult<impl IntoResponse> {
+    // A provider's key is the carve-out; its name, kind and base URL are not. A stored key can only be
+    // replaced, never cleared, so a body carrying one is the whole of it.
+    if body.api_key.is_some() {
+        acting.may_set_a_secret()?;
+    }
     let created = providers::create(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         state.master_key.as_deref(),
         &body,
     )
@@ -70,14 +77,19 @@ pub async fn create(
 /// Change a provider. Sent without a key, or with an empty one, it keeps the key it has.
 pub async fn update(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<ProviderSettings>,
 ) -> ApiResult<impl IntoResponse> {
+    // A provider's key is the carve-out; its name, kind and base URL are not. A stored key can only be
+    // replaced, never cleared, so a body carrying one is the whole of it.
+    if body.api_key.is_some() {
+        acting.may_set_a_secret()?;
+    }
     let updated = providers::update(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         state.master_key.as_deref(),
         &AiProviderId::new(id),
         &body,
@@ -89,7 +101,7 @@ pub async fn update(
 /// Delete a provider, its key and its voices with it. Prompts already generated keep their audio.
 pub async fn delete(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     providers::delete(
@@ -105,33 +117,37 @@ pub async fn delete(
 /// The organisation's voices, by name, each with the provider it is on.
 pub async fn list_voices(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<impl IntoResponse> {
-    let voices = providers::list_voices(&state.database, &user.tenant_id).await?;
+    let voices = providers::list_voices(&state.database, acting.organisation()).await?;
     Ok((no_store(), Json::<Vec<Voice>>(voices)))
 }
 
 pub async fn create_voice(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<VoiceSettings>,
 ) -> ApiResult<impl IntoResponse> {
-    let created =
-        providers::create_voice(&state.database, Actor::User(&user), &user.tenant_id, &body)
-            .await?;
+    let created = providers::create_voice(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &body,
+    )
+    .await?;
     Ok((StatusCode::CREATED, no_store(), Json(created)))
 }
 
 pub async fn update_voice(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<VoiceSettings>,
 ) -> ApiResult<impl IntoResponse> {
     let updated = providers::update_voice(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         &AiVoiceId::new(id),
         &body,
     )
@@ -141,7 +157,7 @@ pub async fn update_voice(
 
 pub async fn delete_voice(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     providers::delete_voice(
@@ -158,9 +174,9 @@ pub async fn delete_voice(
 /// using it sends off this machine.
 pub async fn list_models(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<impl IntoResponse> {
-    let models = providers::list_models(&state.database, &user.tenant_id).await?;
+    let models = providers::list_models(&state.database, acting.organisation()).await?;
     Ok((no_store(), Json::<Vec<Model>>(models)))
 }
 
@@ -168,25 +184,29 @@ pub async fn list_models(
 /// provider's kind does not serve what is asked for.
 pub async fn create_model(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<ModelSettings>,
 ) -> ApiResult<impl IntoResponse> {
-    let created =
-        providers::create_model(&state.database, Actor::User(&user), &user.tenant_id, &body)
-            .await?;
+    let created = providers::create_model(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &body,
+    )
+    .await?;
     Ok((StatusCode::CREATED, no_store(), Json(created)))
 }
 
 pub async fn update_model(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<ModelSettings>,
 ) -> ApiResult<impl IntoResponse> {
     let updated = providers::update_model(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         &AiModelId::new(id),
         &body,
     )
@@ -196,7 +216,7 @@ pub async fn update_model(
 
 pub async fn delete_model(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     providers::delete_model(

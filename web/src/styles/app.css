@@ -1140,6 +1140,52 @@ button.chip:hover {
   min-height: 0;
 }
 
+/* An operator acting as somebody else's organisation. Amber rather than the brand's indigo: it is a state
+   to notice and leave, not a feature of the page, and it sits above everything because the way out has to
+   be reachable from every screen. */
+.view-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 20px;
+  background: var(--warn-soft);
+  color: #92400e;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.view-banner svg {
+  flex: none;
+}
+
+.view-banner-text {
+  min-width: 0;
+}
+
+.view-banner-left {
+  margin-left: auto;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--warn);
+}
+
+.view-banner .btn {
+  flex: none;
+}
+
+@media (max-width: 640px) {
+  .view-banner {
+    padding: 9px 16px;
+    flex-wrap: wrap;
+  }
+
+  .view-banner-left {
+    margin-left: 0;
+  }
+}
+
 .topbar {
   height: 56px;
   flex: none;

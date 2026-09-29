@@ -12,6 +12,7 @@ import { toastError } from "../components/Toasts";
 import { type Directory, extensionName, useDirectory } from "../directory";
 import type { Flow } from "../flow/model";
 import { ago, duration, offset } from "../format";
+import { useViewing, whyUnavailable } from "../view";
 
 /** How many calls a window lists at most; the API allows up to 500. */
 const LIMIT = 200;
@@ -307,12 +308,16 @@ function LegDetail({ leg }: { leg: Leg }) {
  * shows nothing at all — most calls are not transcribed, and a panel saying so on every one of them would
  * be noise. */
 function Transcript({ call }: { call: CallRecord }) {
+  const viewing = useViewing();
   const [transcript, setTranscript] = useState<CallTranscript | null>(null);
   const [looked, setLooked] = useState(false);
 
   useEffect(() => {
     setTranscript(null);
     setLooked(false);
+    // An operator acting as the organisation is refused the transcript, so it is not asked for: a request
+    // that can only be refused would toast on every call they opened.
+    if (viewing) return;
     let current = true;
     api.transcripts.get(call.id).then(
       (found) => {
@@ -331,8 +336,16 @@ function Transcript({ call }: { call: CallRecord }) {
     return () => {
       current = false;
     };
-  }, [call.id]);
+  }, [call.id, viewing]);
 
+  if (viewing) {
+    return (
+      <div className="stack-tight">
+        <span className="section-title">What was said</span>
+        <span className="faint">{whyUnavailable("call-content")}</span>
+      </div>
+    );
+  }
   if (!looked || transcript === null) return null;
 
   return (

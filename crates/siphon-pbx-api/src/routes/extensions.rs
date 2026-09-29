@@ -14,30 +14,35 @@ use siphon_pbx_flow::ids::ExtensionId;
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson, Destroying, HandlingASecret};
 
 pub async fn list(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<Json<Vec<Extension>>> {
     Ok(Json(
-        extensions::list(&state.database, &user.tenant_id).await?,
+        extensions::list(&state.database, acting.organisation()).await?,
     ))
 }
 
 pub async fn create(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<NewExtension>,
 ) -> ApiResult<(StatusCode, Json<Extension>)> {
-    let created =
-        extensions::create(&state.database, Actor::User(&user), &user.tenant_id, &body).await?;
+    let created = extensions::create(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &body,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
 pub async fn update(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(number): Path<String>,
     ApiJson(body): ApiJson<ExtensionUpdate>,
 ) -> ApiResult<Json<Extension>> {
@@ -45,8 +50,8 @@ pub async fn update(
     Ok(Json(
         extensions::update(
             &state.database,
-            Actor::User(&user),
-            &user.tenant_id,
+            acting.audit_actor(),
+            acting.organisation(),
             &number,
             &body,
         )
@@ -56,7 +61,7 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path(number): Path<String>,
 ) -> ApiResult<StatusCode> {
     extensions::delete(
@@ -74,13 +79,13 @@ pub async fn delete(
 /// mailbox, messages and all.
 pub async fn create_mailbox(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(number): Path<String>,
 ) -> ApiResult<(StatusCode, Json<Mailbox>)> {
     let mailbox = mailboxes::create_for_extension(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         &ExtensionId::from(number),
     )
     .await?;
@@ -91,10 +96,10 @@ pub async fn create_mailbox(
 /// Never a password.
 pub async fn credentials(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<Json<Vec<CredentialState>>> {
     Ok(Json(
-        sip_credentials::list(&state.database, &user.tenant_id).await?,
+        sip_credentials::list(&state.database, acting.organisation()).await?,
     ))
 }
 
@@ -102,18 +107,22 @@ pub async fn credentials(
 /// polls this to show registration state; an extension not in the answer is offline.
 pub async fn registrations(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<Json<Vec<ExtensionRegistration>>> {
     Ok(Json(
-        registrations::list_extensions(&state.database, &user.tenant_id).await?,
+        registrations::list_extensions(&state.database, acting.organisation()).await?,
     ))
 }
 
 /// A new password for the extension's phone, replacing the one it had. It is in this answer and
 /// nowhere else, so the answer must not be cached.
+///
+/// [`HandlingASecret`]: a password issued here goes on working long after any operator session ends, so an
+/// operator acting as the organisation is refused. The same holds for revoking one, for an API token, and
+/// for a provisioning link, which hands a phone its credential.
 pub async fn issue_credential(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    HandlingASecret(user): HandlingASecret,
     Path(number): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let issued = sip_credentials::issue(
@@ -134,7 +143,7 @@ pub async fn issue_credential(
 /// Take the extension's credential away: its phone can no longer register.
 pub async fn revoke_credential(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    HandlingASecret(user): HandlingASecret,
     Path(number): Path<String>,
 ) -> ApiResult<StatusCode> {
     let number = ExtensionId::from(number);

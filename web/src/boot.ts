@@ -11,6 +11,8 @@ export type Start =
   | { kind: "operator" }
   /** An organisation's hostname, opened from its invite link. */
   | { kind: "invite"; token: string }
+  /** An organisation's hostname, opened from an operator's one-time link: entering it to act as it. */
+  | { kind: "view"; token: string }
   /** An organisation's hostname: the user's session decides between signing in and the app. */
   | { kind: "organisation" };
 
@@ -23,6 +25,13 @@ export function startFor(status: Status, location: URL): Start {
         ? { kind: "operator-setup", code: (location.searchParams.get("code") ?? "").trim() }
         : { kind: "operator" };
     case "organisation": {
+      // Two links land on an organisation's hostname with a token in the query. They are told apart by the
+      // path, so neither can be mistaken for the other: /setup?invite= onboards its first administrator,
+      // /view?token= lets an operator in to act as the organisation.
+      if (location.pathname === "/view") {
+        const token = (location.searchParams.get("token") ?? "").trim();
+        if (token) return { kind: "view", token };
+      }
       const token = location.pathname === "/setup" ? (location.searchParams.get("invite") ?? "").trim() : "";
       return token ? { kind: "invite", token } : { kind: "organisation" };
     }

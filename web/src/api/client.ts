@@ -68,6 +68,7 @@ import type {
   TrunkRegistration,
   TrunkSettings,
   Validation,
+  ViewLink,
   VoiceBot,
   VoiceBotSettings,
 } from "./types";
@@ -218,7 +219,10 @@ export const api = {
   passkeySignInOptions: () => post<RequestOptionsJSON>("/session/passkey/options"),
   /** A refused passkey is a 403; one with the code `passkey_expired` means the options have to be asked again. */
   signInWithPasskey: (credential: AssertionCredentialJSON) => post<Me>("/session/passkey", credential),
+  /** Sign out, or leave an organisation entered from the operator console: whichever session this is. */
   signOut: () => remove("/session"),
+  /** Open a one-time link from the operator console: the token travels in a body, as an invite does. */
+  enterView: (token: string) => post<Me>("/view", { token }),
   secondFactor: secondFactor("/session"),
   passkeys: passkeys("/session"),
   /** Ends every other session of the account; this one goes on. A wrong current password is a 403. */
@@ -272,6 +276,8 @@ export const api = {
       setSipDomain: (id: string, sipDomain: string | null) =>
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}/sip-domain`, { sip_domain: sipDomain }),
       invite: (id: string, email: string) => post<Invitation>(`/operator/organisations/${segment(id)}/invite`, { email }),
+      /** A one-time link into the organisation, to open on its own hostname and act as it there. */
+      view: (id: string) => post<ViewLink>(`/operator/organisations/${segment(id)}/view`),
     },
   },
 

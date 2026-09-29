@@ -8,8 +8,10 @@ import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { ago, day } from "../format";
 import { DEFAULT_LIFETIME, expired, LIFETIMES, mcpEndpoint } from "../tokens";
+import { unavailable, useViewing } from "../view";
 
 export function Tokens() {
+  const viewing = useViewing();
   const [tokens, setTokens] = useState<ApiToken[] | null>(null);
   const [issuing, setIssuing] = useState(false);
   const [issued, setIssued] = useState<IssuedApiToken | null>(null);
@@ -39,7 +41,7 @@ export function Tokens() {
         title="API tokens"
         note={tokens ? `${tokens.length} ${tokens.length === 1 ? "token" : "tokens"}` : undefined}
         actions={
-          <button className="btn primary" type="button" onClick={() => setIssuing(true)}>
+          <button className="btn primary" type="button" {...unavailable(viewing, "secret")} onClick={() => setIssuing(true)}>
             <Icon name="plus" size={14} strokeWidth={1.8} />
             New token
           </button>
@@ -92,7 +94,7 @@ export function Tokens() {
                       {expired(token) ? <span className="pill warn">expired</span> : <span className="muted">{day(token.expires_at)}</span>}
                     </td>
                     <td className="actions">
-                      <button className="link danger" type="button" onClick={() => setRevoking(token)}>
+                      <button className="link danger" type="button" {...unavailable(viewing, "secret")} onClick={() => setRevoking(token)}>
                         Revoke
                       </button>
                     </td>

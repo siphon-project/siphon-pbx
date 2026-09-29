@@ -14,7 +14,7 @@ use siphon_pbx_core::operators::{self, NewOperator, OPERATOR_SESSION_LIFETIME, S
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::second_factor::SignedIn;
 use siphon_pbx_core::tenants::{self, Tenant};
-use siphon_pbx_core::{Error, TenantId, invites, is_uuid};
+use siphon_pbx_core::{Error, TenantId, invites, is_uuid, views};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -322,6 +322,60 @@ pub async fn invite(
         [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(Invitation {
             email: issued.email,
+            expires_at: issued.expires_at,
+            link,
+        }),
+    ))
+}
+
+/// A way into an organisation just made. The link carries its token, which is not kept, so this is the
+/// only time it is shown. No `Debug`: a link that can be printed ends up in a log.
+#[derive(Serialize)]
+pub struct ViewLink {
+    /// When the link stops working, whether or not it has been opened.
+    expires_at: jiff::Timestamp,
+    link: String,
+}
+
+/// Enter an organisation and act as it: make a one-time link the operator opens on the organisation's
+/// first hostname, where it becomes a session in that organisation. The link takes the operator address's
+/// scheme and port.
+///
+/// The organisation is not told, by decision, and nothing about entering goes in either audit log. What
+/// **is** recorded is every change made inside, in the organisation's own log as the operator. The one
+/// line written here is server-side, so the box's own logs show who entered which organisation and when.
+pub async fn view(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = organisation_id(&id)?;
+    let operator_token = token(&headers, operator_cookie(state.secure_cookies))
+        .ok_or_else(ApiError::unauthorized)?;
+    let issued = views::issue(&state.database, &tenant, &operator_token).await?;
+    let hostname = hostnames::list(&state.database, &tenant)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            Error::Conflict(
+                "the organisation lost its last hostname while the link was made; give it one and make the link again"
+                    .to_owned(),
+            )
+        })?;
+    tracing::info!(
+        organisation = %tenant,
+        operator = %operator.operator_id,
+        "an operator entered an organisation from the operator console"
+    );
+    let link = state
+        .public_address
+        .link(&hostname, &format!("/view?token={}", issued.token));
+    Ok((
+        StatusCode::CREATED,
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(ViewLink {
             expires_at: issued.expires_at,
             link,
         }),

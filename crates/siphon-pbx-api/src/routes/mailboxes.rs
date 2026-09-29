@@ -9,40 +9,42 @@ use siphon_pbx_flow::ids::MailboxId;
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson, Destroying, ReachingCallContent};
 use axum::response::IntoResponse;
 use siphon_pbx_core::voicemail;
 
-pub async fn list(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<Vec<Mailbox>>> {
+pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<Json<Vec<Mailbox>>> {
     Ok(Json(
-        mailboxes::list(&state.database, &user.tenant_id).await?,
+        mailboxes::list(&state.database, acting.organisation()).await?,
     ))
 }
 
 pub async fn create(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<MailboxSettings>,
 ) -> ApiResult<(StatusCode, Json<Mailbox>)> {
-    let created =
-        mailboxes::create(&state.database, Actor::User(&user), &user.tenant_id, &body).await?;
+    let created = mailboxes::create(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &body,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
 pub async fn update(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<MailboxSettings>,
 ) -> ApiResult<Json<Mailbox>> {
     Ok(Json(
         mailboxes::update(
             &state.database,
-            Actor::User(&user),
-            &user.tenant_id,
+            acting.audit_actor(),
+            acting.organisation(),
             &MailboxId::from(id),
             &body,
         )
@@ -52,7 +54,7 @@ pub async fn update(
 
 pub async fn delete(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     mailboxes::delete(
@@ -65,19 +67,29 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What a mailbox holds: one entry per message, with who left it, when and how long it is.
+///
+/// [`Acting`], not a carve-out: this is the metadata, which an operator acting as the organisation may
+/// read. The audio behind it is [`message_audio`], which they may not.
 pub async fn messages(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<voicemail::Message>>> {
     Ok(Json(
-        voicemail::list(&state.database, &user.tenant_id, &MailboxId::from(id)).await?,
+        voicemail::list(&state.database, acting.organisation(), &MailboxId::from(id)).await?,
     ))
 }
 
+/// A message's audio.
+///
+/// [`ReachingCallContent`]: recorded human speech is not configuration, so an operator acting as the
+/// organisation is refused. There is a second reason beyond privacy: reading a message marks it heard and
+/// pushes the mailbox's new state to every phone watching it, so an operator playing one would put the
+/// organisation's message-waiting light out.
 pub async fn message_audio(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    ReachingCallContent(user): ReachingCallContent,
     Path((mailbox, message)): Path<(String, String)>,
 ) -> ApiResult<axum::response::Response> {
     let audio = voicemail::audio(
@@ -98,9 +110,13 @@ pub async fn message_audio(
         .into_response())
 }
 
+/// Delete a message.
+///
+/// [`Destroying`]: a recording is named outright among the things an operator acting as the organisation
+/// may not throw away, and nobody can undo it for them afterwards.
 pub async fn delete_message(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path((mailbox, message)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
     voicemail::delete(

@@ -19,6 +19,7 @@ import {
 } from "@xyflow/react";
 import {
   type DragEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -52,10 +53,20 @@ import { SimulationPanel } from "./SimulationPanel";
 
 const nodeTypes = { block: BlockNode };
 
-export function FlowEditor({ id, account }: { id: string; account: Account }) {
+/// `account` is null and `banner` is set while an operator is acting as the organisation: they have no
+/// account here, and the banner carries the way out that the account menu would otherwise hold.
+export function FlowEditor({
+  id,
+  account,
+  banner,
+}: {
+  id: string;
+  account: Account | null;
+  banner?: ReactNode;
+}) {
   return (
     <ReactFlowProvider>
-      <Editor id={id} account={account} />
+      <Editor id={id} account={account} banner={banner} />
     </ReactFlowProvider>
   );
 }
@@ -72,7 +83,7 @@ interface DroppedCable {
   within: { width: number; height: number };
 }
 
-function Editor({ id, account }: { id: string; account: Account }) {
+function Editor({ id, account, banner }: { id: string; account: Account | null; banner?: ReactNode }) {
   const directory = useDirectory();
   const { screenToFlowPosition, zoomIn, zoomOut, fitView } = useReactFlow();
 
@@ -471,13 +482,16 @@ function Editor({ id, account }: { id: string; account: Account }) {
             Publish
           </button>
           <span className="tool-divider" />
-          <AccountMenu
-            {...account}
-            signOut={() => endSessionSavingFirst(() => autosave.flush(), account.signOut)}
-          />
+          {account ? (
+            <AccountMenu
+              {...account}
+              signOut={() => endSessionSavingFirst(() => autosave.flush(), account.signOut)}
+            />
+          ) : null}
         </div>
       </header>
 
+      {banner}
       {conflict ? (
         <div className="notice crit editor-banner">
           <Icon name="warning" />

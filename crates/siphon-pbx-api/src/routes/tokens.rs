@@ -11,22 +11,19 @@ use siphon_pbx_core::audit::Actor;
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson, HandlingASecret};
 
 /// The organisation's tokens, by name. Never a token itself.
-pub async fn list(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<Vec<ApiToken>>> {
+pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<Json<Vec<ApiToken>>> {
     Ok(Json(
-        api_tokens::list(&state.database, &user.tenant_id).await?,
+        api_tokens::list(&state.database, acting.organisation()).await?,
     ))
 }
 
 /// Issue a token. It is in this answer and nowhere else, so the answer must not be cached.
 pub async fn issue(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    HandlingASecret(user): HandlingASecret,
     ApiJson(body): ApiJson<NewToken>,
 ) -> ApiResult<impl IntoResponse> {
     let issued =
@@ -42,7 +39,7 @@ pub async fn issue(
 /// Revoke a token: it stops working at once.
 pub async fn revoke(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    HandlingASecret(user): HandlingASecret,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let id = ApiTokenId::new(id);

@@ -43,6 +43,47 @@ until the first tagged release.
 - **Behind a reverse proxy, pass Host through unchanged.** A proxy that rewrites Host to one name makes
   every request look like that one site.
 
+## An operator acting as an organisation
+
+An operator can enter an organisation from the operator console and act as it. This crosses the boundary
+every other rule above keeps, so it is built to be bounded, attributable and visible rather than quiet.
+
+- **It is a session of its own, not a session of the organisation's.** The console makes a one-time link,
+  which is opened on the organisation's own hostname and exchanged there for a session in a cookie of its
+  own (`siphon_pbx_view`, `__Host-` prefixed over HTTPS). It can neither overwrite nor be mistaken for a
+  real session in the same browser, and it is looked up against the organisation the host belongs to, so
+  carrying it to another organisation's hostname finds nothing.
+- **Bounded in time, twice.** The link lasts five minutes and works once; only a hash of it is kept, and
+  spending it removes it. The session lasts 30 minutes.
+- **It cannot outlive the way in that made it.** Both the link and the session are tied by foreign key to
+  the operator session they were made in, so signing out of the console, or a password change or reset that
+  ends the operator's sessions, ends them too.
+- **Every change is in the organisation's own audit log as the operator**, with the operator's own account
+  id and name (`actor_kind = 'operator'`), never against one of the organisation's users. An organisation
+  reading its own log can tell a change it did not make from one it did.
+- **Three things are refused even so**, server-side: by which extractor each handler takes, and for the
+  three records whose secret is only part of them, by a check in the handler on the change being asked for.
+  Each answers 403 with its own code, so the console can show the control as unavailable rather than let it
+  fail:
+  - `destructive_in_a_view` — deleting anything. A deletion is what nobody can undo afterwards.
+  - `secret_in_a_view` — issuing, rotating or revoking a credential or a secret: a phone's SIP password, a
+    provisioning link, an API token, a trunk's password, an AI provider's key, the voice bot's secret.
+    These are the ones that would let an operator act as the organisation **after** the session ended,
+    outside all of this. Whatever else those records hold may still be changed, which is what leaves a
+    carrier host or a provider's endpoint fixable. For a trunk that means both ways its stored password
+    changes are refused: sending a new one, and moving the trunk to authentication by IP, which clears it.
+  - `call_content_in_a_view` — opening a voicemail recording, a transcript or a summary. The metadata beside
+    them is read: which messages there are, who left them and when, and which calls there were.
+- **Visible while it lasts.** A banner on every screen names the organisation and the operator, counts the
+  session down and carries the way out. There is no account panel: an operator has no account there, and
+  anything about one answers `no_account_in_a_view`.
+- **The organisation is not notified**, by decision, and entering writes no audit entry. What is written is
+  one server-side line naming the operator, the organisation and the time, so the box's own logs have it.
+  A visit that changes nothing therefore leaves nothing in the organisation's log.
+- **What an operator reads is not narrowed.** An operator already reads every organisation's calls and
+  captured traffic from the console. The carve-outs above are about what a session inside an organisation
+  can reach, not a new claim about what an operator can see.
+
 ## Forgotten passwords
 
 - **Reset only where siphon-pbx runs.** There is no reset link and no reset by e-mail.

@@ -3,7 +3,7 @@
 
 import { type FormEvent, useEffect, useState } from "react";
 import { ApiError, api } from "../api/client";
-import type { Invitation, Organisation, OrganisationRecord } from "../api/types";
+import type { Invitation, Organisation, OrganisationRecord, ViewLink } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
@@ -25,9 +25,10 @@ export function OrganisationPage({ id }: { id: string }) {
   const [refusal, setRefusal] = useState<string | null>(null);
   const [email, setEmail] = useState("");
   const [invitation, setInvitation] = useState<Invitation | null>(null);
+  const [wayIn, setWayIn] = useState<ViewLink | null>(null);
   const [sipDomain, setSipDomain] = useState("");
   const [changingDomain, setChangingDomain] = useState(false);
-  const [busy, setBusy] = useState<"settings" | "hostname" | "invite" | "sip" | null>(null);
+  const [busy, setBusy] = useState<"settings" | "hostname" | "invite" | "sip" | "enter" | null>(null);
 
   const show = (updated: OrganisationRecord) => {
     setRecord(updated);
@@ -123,6 +124,19 @@ export function OrganisationPage({ id }: { id: string }) {
       // where it stays until the next attempt.
       if (error instanceof ApiError && error.status === 409) setRefusal(error.message);
       else toastError(error);
+    }
+  };
+
+  /// Make the one-time link into the organisation. It is not followed for the operator: it opens on the
+  /// organisation's own hostname, and the operator decides whether to go there.
+  const enter = async () => {
+    setBusy("enter");
+    try {
+      setWayIn(await api.operator.organisations.view(id));
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -285,6 +299,57 @@ export function OrganisationPage({ id }: { id: string }) {
           </div>
 
           <div className="stack">
+            {/* Acting as the organisation. Deliberately not a link the operator is sent down automatically:
+                entering somebody else's organisation is a decision, and the link says plainly what it does,
+                what it cannot do there, and how long it lasts. */}
+            {record.has_administrator && record.hostnames.length > 0 ? (
+              <div className="card panel stack">
+                <div className="panel-head">
+                  <h2>Act as this organisation</h2>
+                </div>
+                <p className="muted" style={{ margin: 0 }}>
+                  Open the organisation's own app as yourself and change what they can change. Every change is written
+                  into their audit log under your name. You cannot delete anything, issue or revoke any credential, or
+                  open a recording, a transcript or a summary. The session lasts 30 minutes and ends when you sign out.
+                </p>
+                {wayIn ? (
+                  <div className="stack-tight">
+                    <div className="notice info">
+                      <Icon name="lock" />
+                      <span>
+                        This link works once, until {day(wayIn.expires_at)}, and is not shown again. It opens at{" "}
+                        <span className="mono">{record.hostnames[0]}</span>.
+                      </span>
+                    </div>
+                    <div className="row">
+                      <input
+                        className="input mono"
+                        readOnly
+                        value={wayIn.link}
+                        onFocus={(event) => event.currentTarget.select()}
+                        aria-label="Link into the organisation"
+                      />
+                      {canCopy ? (
+                        <button className="btn" type="button" onClick={() => void copy(wayIn.link)}>
+                          Copy
+                        </button>
+                      ) : null}
+                      <a className="btn primary" href={wayIn.link} rel="noreferrer">
+                        Open
+                      </a>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="panel-foot">
+                    <button className="btn" type="button" disabled={busy === "enter"} onClick={() => void enter()}>
+                      <Icon name="shield" />
+                      {busy === "enter" ? "Making a link…" : "Make a link"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : null}
+
             <div className="card panel stack">
               <div className="panel-head">
                 <h2>Organisation</h2>

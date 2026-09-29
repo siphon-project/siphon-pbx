@@ -34,7 +34,7 @@ use siphon_pbx_core::voice_sessions::{SessionToken, VoiceReport};
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson, Destroying};
 
 /// The longest option a bot may report, in characters.
 ///
@@ -57,11 +57,8 @@ fn no_store() -> [(HeaderName, HeaderValue); 1] {
 // ── the organisation's settings ──────────────────────────────────────────────────────────────────────
 
 /// Where the organisation's bot is, or `null` while it has none.
-pub async fn get(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-) -> ApiResult<impl IntoResponse> {
-    let bot = voice_bots::get(&state.database, &user.tenant_id).await?;
+pub async fn get(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+    let bot = voice_bots::get(&state.database, acting.organisation()).await?;
     Ok((no_store(), Json::<Option<VoiceBot>>(bot)))
 }
 
@@ -69,13 +66,17 @@ pub async fn get(
 /// the secret it has.
 pub async fn set(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<VoiceBotSettings>,
 ) -> ApiResult<impl IntoResponse> {
+    // As for a provider's key: the bot's endpoint may be moved, its secret may not be set.
+    if body.secret.is_some() {
+        acting.may_set_a_secret()?;
+    }
     let bot = voice_bots::set(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         state.master_key.as_deref(),
         &body,
     )
@@ -87,7 +88,7 @@ pub async fn set(
 /// which is what an endpoint that is not there means.
 pub async fn delete(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
 ) -> ApiResult<StatusCode> {
     voice_bots::delete(&state.database, Actor::User(&user), &user.tenant_id).await?;
     Ok(StatusCode::NO_CONTENT)

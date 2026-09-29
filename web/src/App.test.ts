@@ -35,3 +35,35 @@ describe("the shell", () => {
     expect(skipped, "these hooks are skipped whenever a flow is open").toEqual([]);
   });
 });
+
+// A session opened from the operator console shows the organisation's own app. Two things have to hold on
+// every screen of it, and neither is visible in what a single component renders: the operator is told where
+// they are, and they can get out. The shell is the only place both are decided.
+describe("a session opened from the operator console", () => {
+  it("puts the banner in the shell and in the full-screen editor, so every screen carries the way out", () => {
+    // The sidebar is not on the editor's screen, so a banner rendered only beside the sidebar would leave the
+    // editor with no way out and nothing saying whose organisation it is.
+    expect(source).toMatch(/<FlowEditor[^>]*banner=\{banner\}/s);
+    const content = source.slice(source.indexOf('<div className="content">'));
+    expect(content.slice(0, 120), "the banner is above the page in the shell").toContain("{banner}");
+  });
+
+  it("ends the session on the server when the operator leaves, rather than only forgetting it here", () => {
+    const leave = source.split("\n").find((line) => line.includes("const leave ="));
+    expect(leave, "the shell still has a leave path").toBeDefined();
+    expect(leave).toContain("endSession(api.signOut");
+    expect(leave).toContain("onSignedOut");
+  });
+
+  it("offers no account panel to an operator, who has none in the organisation", () => {
+    // Every call behind it is refused with no_account_in_a_view, so offering it would only ever fail.
+    expect(source).toContain("{account ? <SignedIn {...account} /> : null}");
+  });
+
+  it("spends the one-time link at once and keeps it out of the history", () => {
+    const view = source.slice(source.indexOf('case "view":'));
+    const body = view.slice(0, view.indexOf("break;"));
+    expect(body).toContain("replaceState");
+    expect(body).toContain("api.enterView(begin.token)");
+  });
+});

@@ -31,7 +31,7 @@ use siphon_pbx_flow::validate::{Validation, validate};
 use tokio::sync::Semaphore;
 
 use crate::error::{ApiError, ApiResult};
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson};
 use crate::{AppState, Metrics};
 
 /// The most key presses a scenario may script.
@@ -253,12 +253,12 @@ pub(crate) async fn run(
 
 pub async fn simulate(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(request): ApiJson<SimulateRequest>,
 ) -> ApiResult<Json<SimulateResponse>> {
     run(
         &state.database,
-        &user.tenant_id,
+        acting.organisation(),
         &state.simulations,
         &state.metrics,
         request,

@@ -8,11 +8,13 @@ import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { refresh, useDirectory } from "../directory";
 import { duration } from "../format";
+import { unavailable, useViewing, whyUnavailable } from "../view";
 
 const DEFAULT_MAX_SECS = 180;
 
 export function Mailboxes() {
   const directory = useDirectory();
+  const viewing = useViewing();
   const [editing, setEditing] = useState<Mailbox | "new" | null>(null);
   const [removing, setRemoving] = useState<Mailbox | null>(null);
   const [opened, setOpened] = useState<Mailbox | null>(null);
@@ -81,7 +83,13 @@ export function Mailboxes() {
                         <button className="link" type="button" onClick={() => setEditing(mailbox)}>
                           Edit
                         </button>
-                        <button className="link danger" style={{ marginLeft: 14 }} type="button" onClick={() => setRemoving(mailbox)}>
+                        <button
+                          className="link danger"
+                          style={{ marginLeft: 14 }}
+                          type="button"
+                          {...unavailable(viewing, "destructive")}
+                          onClick={() => setRemoving(mailbox)}
+                        >
                           Delete
                         </button>
                       </td>
@@ -113,6 +121,7 @@ export function Mailboxes() {
 }
 
 function Inbox({ mailbox, onClose }: { mailbox: Mailbox; onClose: () => void }) {
+  const viewing = useViewing();
   const [messages, setMessages] = useState<VoicemailMessage[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [removing, setRemoving] = useState<VoicemailMessage | null>(null);
@@ -147,11 +156,23 @@ function Inbox({ mailbox, onClose }: { mailbox: Mailbox; onClose: () => void }) 
             {message.caller_name && message.caller_number ? <span className="muted"> · {message.caller_number}</span> : null}
             {message.heard ? null : <span className="pill ok" style={{ marginLeft: 8 }}>New</span>}</div>
           <div className="muted">{new Date(message.received_at).toLocaleString()} · {duration(message.duration_ms)}</div>
-          <audio controls preload="none" src={api.mailboxes.messageAudio(mailbox.id, message.id)} style={{ width: "100%" }} aria-label="Recorded message" />
-          <div className="row">
-            <a className="link" href={api.mailboxes.messageAudio(mailbox.id, message.id)} download={`voicemail-${message.id}.wav`}>Download</a>
-            <button className="link danger" type="button" onClick={() => setRemoving(message)}>Delete</button>
-          </div>
+          {/* Who left a message, when, and how long it is, are read by anybody who may read the mailbox.
+              What was said is not: an operator acting as the organisation gets no player, no download and
+              no delete, and the API refuses all three however this renders. */}
+          {viewing ? (
+            <div className="notice" title={whyUnavailable("call-content")}>
+              <Icon name="shield" />
+              <span>{whyUnavailable("call-content")}</span>
+            </div>
+          ) : (
+            <>
+              <audio controls preload="none" src={api.mailboxes.messageAudio(mailbox.id, message.id)} style={{ width: "100%" }} aria-label="Recorded message" />
+              <div className="row">
+                <a className="link" href={api.mailboxes.messageAudio(mailbox.id, message.id)} download={`voicemail-${message.id}.wav`}>Download</a>
+                <button className="link danger" type="button" onClick={() => setRemoving(message)}>Delete</button>
+              </div>
+            </>
+          )}
         </div>)}
       {messages?.length === 200 ? <span className="hint">Showing the newest 200 messages. Delete messages to see older ones.</span> : null}
     </div>

@@ -55,6 +55,7 @@ pub mod totp;
 pub mod transcripts;
 pub mod trunk_hosts;
 pub mod trunks;
+pub mod views;
 pub mod voice_bots;
 pub mod voice_sessions;
 pub mod voicemail;

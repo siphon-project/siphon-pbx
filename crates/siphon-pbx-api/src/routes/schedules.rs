@@ -10,26 +10,31 @@ use siphon_pbx_flow::schedule::Schedule;
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson, Destroying};
 
 pub async fn list(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<Json<Vec<ScheduleRecord>>> {
     Ok(Json(
-        schedules::list(&state.database, &user.tenant_id, jiff::Timestamp::now()).await?,
+        schedules::list(
+            &state.database,
+            acting.organisation(),
+            jiff::Timestamp::now(),
+        )
+        .await?,
     ))
 }
 
 pub async fn get(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ScheduleRecord>> {
     Ok(Json(
         schedules::get(
             &state.database,
-            &user.tenant_id,
+            acting.organisation(),
             &ScheduleId::from(id),
             jiff::Timestamp::now(),
         )
@@ -39,25 +44,30 @@ pub async fn get(
 
 pub async fn create(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<Schedule>,
 ) -> ApiResult<(StatusCode, Json<ScheduleRecord>)> {
-    let created =
-        schedules::create(&state.database, Actor::User(&user), &user.tenant_id, &body).await?;
+    let created = schedules::create(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &body,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
 pub async fn update(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<Schedule>,
 ) -> ApiResult<Json<ScheduleRecord>> {
     Ok(Json(
         schedules::update(
             &state.database,
-            Actor::User(&user),
-            &user.tenant_id,
+            acting.audit_actor(),
+            acting.organisation(),
             &ScheduleId::from(id),
             &body,
             jiff::Timestamp::now(),
@@ -68,15 +78,15 @@ pub async fn update(
 
 pub async fn set_override(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<OverrideRequest>,
 ) -> ApiResult<Json<ScheduleRecord>> {
     Ok(Json(
         schedules::set_override(
             &state.database,
-            Actor::User(&user),
-            &user.tenant_id,
+            acting.audit_actor(),
+            acting.organisation(),
             &ScheduleId::from(id),
             body,
             jiff::Timestamp::now(),
@@ -87,14 +97,14 @@ pub async fn set_override(
 
 pub async fn clear_override(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ScheduleRecord>> {
     Ok(Json(
         schedules::clear_override(
             &state.database,
-            Actor::User(&user),
-            &user.tenant_id,
+            acting.audit_actor(),
+            acting.organisation(),
             &ScheduleId::from(id),
         )
         .await?,
@@ -104,18 +114,23 @@ pub async fn clear_override(
 /// What the schedule says right now.
 pub async fn status(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
 ) -> ApiResult<Json<ScheduleStatus>> {
     let now = jiff::Timestamp::now();
-    let record =
-        schedules::get(&state.database, &user.tenant_id, &ScheduleId::from(id), now).await?;
+    let record = schedules::get(
+        &state.database,
+        acting.organisation(),
+        &ScheduleId::from(id),
+        now,
+    )
+    .await?;
     Ok(Json(schedules::status(&record, now)))
 }
 
 pub async fn delete(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     schedules::delete(

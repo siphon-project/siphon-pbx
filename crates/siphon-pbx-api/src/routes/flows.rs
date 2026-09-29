@@ -14,13 +14,15 @@ use siphon_pbx_flow::validate::{Validation, validate as validate_flow};
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson, Destroying};
 
 pub async fn list(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<Json<Vec<FlowSummary>>> {
-    Ok(Json(flows::list(&state.database, &user.tenant_id).await?))
+    Ok(Json(
+        flows::list(&state.database, acting.organisation()).await?,
+    ))
 }
 
 /// A flow and what the validator says about its draft right now.
@@ -55,12 +57,12 @@ pub(crate) async fn with_validation(
 
 pub async fn get(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
 ) -> ApiResult<Json<FlowWithValidation>> {
-    let flow = flows::get(&state.database, &user.tenant_id, &FlowId::new(id)).await?;
+    let flow = flows::get(&state.database, acting.organisation(), &FlowId::new(id)).await?;
     Ok(Json(
-        with_validation(&state.database, &user.tenant_id, flow).await?,
+        with_validation(&state.database, acting.organisation(), flow).await?,
     ))
 }
 
@@ -80,20 +82,20 @@ fn inbound() -> FlowDirection {
 
 pub async fn create(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<NewFlow>,
 ) -> ApiResult<(StatusCode, Json<FlowWithValidation>)> {
     let flow = flows::create(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         &body.name,
         body.direction,
     )
     .await?;
     Ok((
         StatusCode::CREATED,
-        Json(with_validation(&state.database, &user.tenant_id, flow).await?),
+        Json(with_validation(&state.database, acting.organisation(), flow).await?),
     ))
 }
 
@@ -107,20 +109,20 @@ pub struct DraftBody {
 
 pub async fn save_draft(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<DraftBody>,
 ) -> ApiResult<Json<FlowWithValidation>> {
     let flow = flows::save_draft(
         &state.database,
-        &user.tenant_id,
+        acting.organisation(),
         &FlowId::new(id),
         body.revision,
         &body.flow,
     )
     .await?;
     Ok(Json(
-        with_validation(&state.database, &user.tenant_id, flow).await?,
+        with_validation(&state.database, acting.organisation(), flow).await?,
     ))
 }
 
@@ -133,15 +135,20 @@ pub struct PublishBody {
 /// Publish the draft. A draft with errors is answered 422 with the validation.
 pub async fn publish(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<PublishBody>,
 ) -> ApiResult<Response> {
-    let seen = directory::load(&state.database, &user.tenant_id, jiff::Timestamp::now()).await?;
+    let seen = directory::load(
+        &state.database,
+        acting.organisation(),
+        jiff::Timestamp::now(),
+    )
+    .await?;
     let outcome = flows::publish(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         &FlowId::new(id),
         body.revision,
         &seen,
@@ -159,21 +166,27 @@ pub async fn publish(
 
 pub async fn versions(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<FlowVersion>>> {
     Ok(Json(
-        flows::versions(&state.database, &user.tenant_id, &FlowId::new(id)).await?,
+        flows::versions(&state.database, acting.organisation(), &FlowId::new(id)).await?,
     ))
 }
 
 pub async fn version(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path((id, version)): Path<(String, i32)>,
 ) -> ApiResult<Json<Flow>> {
     Ok(Json(
-        flows::version(&state.database, &user.tenant_id, &FlowId::new(id), version).await?,
+        flows::version(
+            &state.database,
+            acting.organisation(),
+            &FlowId::new(id),
+            version,
+        )
+        .await?,
     ))
 }
 
@@ -192,14 +205,19 @@ enum MakeLive {
 /// Make a published version live again. One that no longer validates is answered 422.
 pub async fn make_live(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path((id, version)): Path<(String, i32)>,
 ) -> ApiResult<Response> {
-    let seen = directory::load(&state.database, &user.tenant_id, jiff::Timestamp::now()).await?;
+    let seen = directory::load(
+        &state.database,
+        acting.organisation(),
+        jiff::Timestamp::now(),
+    )
+    .await?;
     let result = flows::make_live(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         &FlowId::new(id),
         version,
         &seen,
@@ -217,7 +235,7 @@ pub async fn make_live(
 
 pub async fn delete(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     flows::delete(
@@ -239,10 +257,10 @@ pub struct ValidateBody {
 /// Validate a flow document (usually the editor's unsaved state) against the directory.
 pub async fn validate(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<ValidateBody>,
 ) -> ApiResult<Json<Validation>> {
     Ok(Json(
-        validation(&state.database, &user.tenant_id, &body.flow).await?,
+        validation(&state.database, acting.organisation(), &body.flow).await?,
     ))
 }

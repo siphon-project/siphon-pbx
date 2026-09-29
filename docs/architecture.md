@@ -424,6 +424,19 @@ and its own hostnames.
   line inside a department's block is expressed.
 - **Capture.** A call's captured traffic belongs to the organisation whose flow took it (see capture
   above).
+- **An operator acting as an organisation.** The console makes a one-time link into an organisation; it is
+  opened on that organisation's own hostname and exchanged there for a 30-minute session in a cookie of its
+  own. The session reads and changes the organisation as its own user would, and every change it makes is
+  recorded in that organisation's audit log against the operator, never against one of its users. Three
+  things are refused even so, each with its own error code: deleting anything, touching a credential or a
+  secret (which would outlive the session), and opening a voicemail recording, a transcript or a summary.
+  Which handlers such a session can reach is decided by the extractor each one takes: `Acting` resolves
+  either the organisation's own user or an operator acting as it and says which, while `Destroying`,
+  `HandlingASecret` and `ReachingCallContent` resolve the organisation's own user only. A trunk, an AI
+  provider and the voice bot are not carved out whole, because only part of each is a secret; those
+  handlers take `Acting` and call `Acting::may_set_a_secret` when the body they were sent really changes
+  one. Link and session are both tied by foreign key to the operator session they were made in, so signing
+  out of the console ends them. `SECURITY.md` has the rest.
 
 ## First start
 
@@ -451,6 +464,10 @@ and its own hostnames.
 - A session works only for the organisation it was started for, or only at the operator address; over
   HTTPS its cookie carries the `__Host-` prefix. `SECURITY.md` says what the Host header decides and
   what it does not.
+- An operator acting as an organisation is bounded, attributed and visible: a five-minute one-time link, a
+  30-minute session tied to the operator session it was made in, every change in the organisation's own
+  audit log under the operator's name, a banner with the way out on every screen, and three carve-outs
+  refused server-side.
 
 ## Crates
 

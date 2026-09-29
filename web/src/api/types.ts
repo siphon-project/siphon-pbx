@@ -45,8 +45,23 @@ export interface User {
 }
 
 export interface Me {
-  user: User;
+  /** Absent when an operator is acting as the organisation: they have no account in it. */
+  user?: User;
   organisation: Organisation;
+  /** Present when an operator is acting as this organisation, for the banner and the carve-outs. */
+  view?: ViewInfo;
+}
+
+/** Who is acting as an organisation from the operator console, and until when. */
+export interface ViewInfo {
+  operator: string;
+  expires_at: string;
+}
+
+/** A one-time link into an organisation, made at the operator console. */
+export interface ViewLink {
+  link: string;
+  expires_at: string;
 }
 
 /** An operator: runs this siphon-pbx and the organisations on it, at the operator address. */

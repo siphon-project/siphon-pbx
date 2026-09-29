@@ -15,11 +15,11 @@ use axum::response::IntoResponse;
 use siphon_pbx_core::TrunkId;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::registrations::{self, TrunkRegistration};
-use siphon_pbx_core::trunks::{self, TrunkSettings};
+use siphon_pbx_core::trunks::{self, Authentication, TrunkSettings};
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{ApiJson, CurrentUser};
+use crate::session::{Acting, ApiJson, Destroying};
 
 /// The header every trunk answer carries: a trunk is the organisation's account with a carrier, not
 /// something for a cache to keep.
@@ -28,20 +28,17 @@ fn no_store() -> [(HeaderName, HeaderValue); 1] {
 }
 
 /// The organisation's trunks, by name. Whether each has a password, never the password.
-pub async fn list(
-    State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
-) -> ApiResult<impl IntoResponse> {
-    let trunks = trunks::list(&state.database, &user.tenant_id).await?;
+pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+    let trunks = trunks::list(&state.database, acting.organisation()).await?;
     Ok((no_store(), Json(trunks)))
 }
 
 pub async fn get(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    let trunk = trunks::get(&state.database, &user.tenant_id, &TrunkId::new(id)).await?;
+    let trunk = trunks::get(&state.database, acting.organisation(), &TrunkId::new(id)).await?;
     Ok((no_store(), Json(trunk)))
 }
 
@@ -49,10 +46,10 @@ pub async fn get(
 /// page polls this; a trunk not in the answer has reported no state yet.
 pub async fn registrations(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<impl IntoResponse> {
     let states: Vec<TrunkRegistration> =
-        registrations::list_trunks(&state.database, &user.tenant_id).await?;
+        registrations::list_trunks(&state.database, acting.organisation()).await?;
     Ok((no_store(), Json(states)))
 }
 
@@ -60,13 +57,18 @@ pub async fn registrations(
 /// is refused.
 pub async fn create(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<TrunkSettings>,
 ) -> ApiResult<impl IntoResponse> {
+    // A digest trunk is created with a password, so an operator acting as the organisation can add one
+    // recognised by its source network and not one that authenticates.
+    if body.authentication == Authentication::Digest {
+        acting.may_set_a_secret()?;
+    }
     let created = trunks::create(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         state.master_key.as_deref(),
         &body,
     )
@@ -78,16 +80,29 @@ pub async fn create(
 /// Change a trunk. A digest trunk sent without a password, or with an empty one, keeps the one it has.
 pub async fn update(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<TrunkSettings>,
 ) -> ApiResult<impl IntoResponse> {
+    let id = TrunkId::new(id);
+    // The two ways a trunk write changes the stored password: sending one replaces it, and moving the trunk
+    // to authentication by IP clears it. Everything else about the trunk is an ordinary change, which is
+    // what leaves the carrier host fixable from inside the organisation.
+    let replaces_it = body.password.is_some();
+    let clears_it = !replaces_it
+        && body.authentication == Authentication::Ip
+        && trunks::get(&state.database, acting.organisation(), &id)
+            .await?
+            .has_password;
+    if replaces_it || clears_it {
+        acting.may_set_a_secret()?;
+    }
     let updated = trunks::update(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         state.master_key.as_deref(),
-        &TrunkId::new(id),
+        &id,
         &body,
     )
     .await?;
@@ -98,7 +113,7 @@ pub async fn update(
 /// Delete a trunk, its password and its source networks with it.
 pub async fn delete(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    Destroying(user): Destroying,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     trunks::delete(

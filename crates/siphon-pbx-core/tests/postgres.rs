@@ -52,6 +52,7 @@ use siphon_pbx_core::trunks::{
     self, Authentication, Direction, DiversionHeaders, Identification, Password, Transport, Trunk,
     TrunkSettings,
 };
+use siphon_pbx_core::views::{self, Viewing};
 use siphon_pbx_core::webauthn::Refusal;
 use siphon_pbx_core::{
     AiModelId, AiProviderId, AiVoiceId, ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId,
@@ -1222,14 +1223,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 34 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // to 35 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
     // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
     // headers a trunk sends, the recognisers and language models on those providers, the legs a call
-    // placed, where its voice bot is, where a call's transcript is kept, and the blocks of numbers a
-    // flow claims. No mailbox reads any of them.
+    // placed, where its voice bot is, where a call's transcript is kept, the blocks of numbers a flow
+    // claims, and an operator's way into an organisation. No mailbox reads any of them.
     assert_eq!(
         report.applied,
-        vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
+        vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
     );
     drop(connection);
 
@@ -3222,11 +3223,11 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 to 34 ride along and add an organisation's AI
+        // 27 repartitions the captured traffic; 28 to 35 ride along and add an organisation's AI
         // providers, the diversion headers a trunk sends, the models on those providers, the legs a call
-        // placed, its voice-bot endpoint, a call's transcript and the blocks of numbers a flow claims,
-        // none of which a capture reads.
-        assert_eq!(report.applied, vec![27, 28, 29, 30, 31, 32, 33, 34]);
+        // placed, its voice-bot endpoint, a call's transcript, the blocks of numbers a flow claims and an
+        // operator's way into an organisation, none of which a capture reads.
+        assert_eq!(report.applied, vec![27, 28, 29, 30, 31, 32, 33, 34, 35]);
     }
 
     // Every partition is a day now, and no month is left for the sweep to wait a month on.
@@ -14396,5 +14397,269 @@ async fn a_failed_generation_says_why_and_adds_no_prompt() {
         Err(Error::Conflict(_))
     ));
 
+    test.finish().await.expect("cleanup");
+}
+
+/// The `expires_at` of one row of `table`, keyed by its token hash, moved into the past.
+async fn expire(test: &TestDatabase, table: &str, token: &str) {
+    let affected = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            &format!(
+                "UPDATE {table} SET expires_at = now() - interval '1 second' WHERE token_hash = $1"
+            ),
+            &[&password::token_hash(token)],
+        )
+        .await
+        .expect("expire");
+    assert_eq!(affected, 1, "{table} had no row for that token");
+}
+
+#[tokio::test]
+async fn an_operator_enters_an_organisation_through_a_one_time_link() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let issuer = the_operator(&test).await;
+    let other = other_organisation(&test, &issuer).await;
+    // The operator session the link and the session inside the organisation are made in and tied to.
+    let operator = operators::sign_in(database, "operator@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+
+    // A link cannot be made for an organisation with no hostname to open it on.
+    let no_hostname = tenants::create(database, &issuer, &amsterdam("No Hostname"))
+        .await
+        .expect("organisation");
+    assert!(matches!(
+        views::issue(database, &no_hostname, &operator.token).await,
+        Err(Error::Conflict(message)) if message.contains("hostname")
+    ));
+
+    // A wrong link exchanges to nothing and starts nothing.
+    assert!(
+        views::exchange(database, &tenant, "00ff")
+            .await
+            .expect("exchange")
+            .is_none()
+    );
+
+    let issued = views::issue(database, &tenant, &operator.token)
+        .await
+        .expect("issued");
+
+    // The link opens only on the organisation it was made for, not another.
+    assert!(
+        views::exchange(database, &other, &issued.token)
+            .await
+            .expect("exchange")
+            .is_none()
+    );
+
+    let started = views::exchange(database, &tenant, &issued.token)
+        .await
+        .expect("exchange")
+        .expect("a session");
+    assert_eq!(started.operator.name, "Robin Hale");
+    assert_eq!(started.operator.email, "operator@example.com");
+
+    // The link works once: a second exchange finds nothing.
+    assert!(
+        views::exchange(database, &tenant, &issued.token)
+            .await
+            .expect("exchange")
+            .is_none()
+    );
+
+    // The cookie reads the organisation it is in and the whole operator behind it, which is what an audit
+    // entry for a change made inside is written against. It reads no other organisation.
+    let viewing = views::viewer(database, &tenant, &started.token)
+        .await
+        .expect("viewer")
+        .expect("a live session");
+    assert_eq!(
+        viewing,
+        Viewing {
+            tenant: tenant.clone(),
+            operator: started.operator.clone(),
+            expires_at: started.expires_at,
+        }
+    );
+    assert_eq!(viewing.operator.operator_id, issuer.operator_id);
+    assert!(
+        views::viewer(database, &other, &started.token)
+            .await
+            .expect("viewer")
+            .is_none()
+    );
+
+    // Leaving ends it: the cookie no longer reads anything.
+    views::end(database, &tenant, &started.token)
+        .await
+        .expect("end");
+    assert!(
+        views::viewer(database, &tenant, &started.token)
+            .await
+            .expect("viewer")
+            .is_none()
+    );
+
+    // It is tied to the operator session it was made in: signing that operator out ends the session inside
+    // the organisation, and a link made in it can no longer be exchanged. That is what keeps a way into
+    // someone else's organisation from outliving the way in that made it.
+    let pending = views::issue(database, &tenant, &operator.token)
+        .await
+        .expect("issued");
+    let live = views::exchange(database, &tenant, &pending.token)
+        .await
+        .expect("exchange")
+        .expect("a session");
+    let unopened = views::issue(database, &tenant, &operator.token)
+        .await
+        .expect("issued");
+    // The control: both are good right up to the sign-out.
+    assert!(
+        views::viewer(database, &tenant, &live.token)
+            .await
+            .expect("viewer")
+            .is_some()
+    );
+    operators::end_session(database, &operator.token)
+        .await
+        .expect("sign out");
+    assert!(
+        views::viewer(database, &tenant, &live.token)
+            .await
+            .expect("viewer")
+            .is_none()
+    );
+    assert!(
+        views::exchange(database, &tenant, &unopened.token)
+            .await
+            .expect("exchange")
+            .is_none()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_one_time_link_and_a_session_inside_an_organisation_both_stop_at_their_expiry() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let _issuer = the_operator(&test).await;
+    let operator = operators::sign_in(database, "operator@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+
+    // An unopened link past its expiry exchanges to nothing, while a fresh one exchanges: the control that
+    // makes the refusal about the expiry and not about the link.
+    let stale = views::issue(database, &tenant, &operator.token)
+        .await
+        .expect("issued");
+    expire(&test, "operator_view_links", &stale.token).await;
+    assert!(
+        views::exchange(database, &tenant, &stale.token)
+            .await
+            .expect("exchange")
+            .is_none()
+    );
+    let fresh = views::issue(database, &tenant, &operator.token)
+        .await
+        .expect("issued");
+    let started = views::exchange(database, &tenant, &fresh.token)
+        .await
+        .expect("exchange")
+        .expect("a session");
+
+    // And a live session past its expiry reads nothing, having read something before it.
+    assert!(
+        views::viewer(database, &tenant, &started.token)
+            .await
+            .expect("viewer")
+            .is_some()
+    );
+    expire(&test, "operator_view_sessions", &started.token).await;
+    assert!(
+        views::viewer(database, &tenant, &started.token)
+            .await
+            .expect("viewer")
+            .is_none()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_way_into_an_organisation_drains_to_nothing_once_every_session_is_over() {
+    // The steady-state leak test this project asks of every per-session store: the two tables hold rows
+    // only while something is live, whether it was left properly, abandoned until it expired, or cut off by
+    // the operator signing out.
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let _issuer = the_operator(&test).await;
+    let baseline = ["operator_view_links", "operator_view_sessions"];
+    for table in baseline {
+        assert_eq!(rows_in(&test, table).await, 0, "{table} before anything");
+    }
+
+    for round in 0..3 {
+        let operator = operators::sign_in(database, "operator@example.com", PASSWORD, now())
+            .await
+            .expect("sign in")
+            .map(session_of)
+            .expect("signed in");
+        // One session left properly, one abandoned mid-link, one abandoned after it was opened.
+        let left = views::issue(database, &tenant, &operator.token)
+            .await
+            .expect("issued");
+        let left = views::exchange(database, &tenant, &left.token)
+            .await
+            .expect("exchange")
+            .expect("a session");
+        views::end(database, &tenant, &left.token)
+            .await
+            .expect("end");
+
+        let abandoned_link = views::issue(database, &tenant, &operator.token)
+            .await
+            .expect("issued");
+        expire(&test, "operator_view_links", &abandoned_link.token).await;
+
+        let abandoned_session = views::issue(database, &tenant, &operator.token)
+            .await
+            .expect("issued");
+        let abandoned_session = views::exchange(database, &tenant, &abandoned_session.token)
+            .await
+            .expect("exchange")
+            .expect("a session");
+        expire(&test, "operator_view_sessions", &abandoned_session.token).await;
+
+        // Making the next one sweeps what expired, and signing out takes the rest with it.
+        let swept = views::issue(database, &tenant, &operator.token)
+            .await
+            .expect("issued");
+        assert_eq!(
+            rows_in(&test, "operator_view_links").await,
+            1,
+            "round {round}: only the link just made is left"
+        );
+        assert_eq!(
+            rows_in(&test, "operator_view_sessions").await,
+            0,
+            "round {round}: nothing live is left to read"
+        );
+        let _ = swept;
+        operators::end_session(database, &operator.token)
+            .await
+            .expect("sign out");
+        for table in baseline {
+            assert_eq!(rows_in(&test, table).await, 0, "round {round}: {table}");
+        }
+    }
     test.finish().await.expect("cleanup");
 }

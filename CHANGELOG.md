@@ -8,6 +8,45 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An operator can enter an organisation from the operator console and act as it.** Diagnosing what an
+  organisation had actually configured meant reading its rows in the database or asking its administrator
+  to share a screen. The console now makes a one-time link into an organisation, which opens on that
+  organisation's own hostname and becomes a session there: the organisation's own app, with the operator's
+  own name on every change they make.
+
+  **Every change is written into that organisation's audit log as the operator**, with the operator's own
+  account id and name beside the organisation's own entries. So the organisation can tell a change it did
+  not make from one it did, and so can the operator months later. A change is never recorded against one
+  of the organisation's users.
+
+  **Three things are refused even so, each with its own error code so the console can show the affected
+  control as unavailable rather than let it fail when it is pressed:**
+
+  - *Deleting anything* (`destructive_in_a_view`). An operator may change an organisation's configuration
+    and not throw any of it away, because a deletion is the one thing nobody can undo for them afterwards.
+  - *Issuing, rotating or revoking a credential or a secret* (`secret_in_a_view`): a phone's SIP password,
+    a provisioning link, an API token, a trunk's password, an AI provider's key, the voice bot's secret.
+    These are exactly the ones that would let an operator act as the organisation **after** the session
+    ended, outside all of this. Everything else about a trunk or a provider may still be changed, so the
+    carrier host anybody actually needs fixed is fixable.
+  - *Opening what a caller said* (`call_content_in_a_view`): a voicemail recording, a transcript, a
+    summary. Which messages a mailbox holds, who left them and when, and which calls there were, are all
+    read; the audio and the words are not. Recorded human speech is a different category from
+    configuration.
+
+  A fourth answer, `no_account_in_a_view`, covers the signed-in account's own way in (its password, its
+  second factor, its passkeys): an operator acting as an organisation has no account in it, which is a
+  different thing from being refused.
+
+  **The session is time-boxed and visible.** The link lasts five minutes and works once; the session it
+  becomes lasts 30 minutes, is held in a cookie of its own so it can neither overwrite nor be mistaken for
+  a real session in the same browser, and ends when the operator signs out of the console, when their
+  password is changed or reset, or when they leave. A banner on every screen names whose organisation it
+  is, counts the time down and carries the way out.
+
+  **The organisation is not notified**, by decision, and entering leaves no audit entry: one server-side
+  line records who entered which organisation and when.
+
 - **A flow can claim a block of numbers, and one flow can take every other number an organisation has.**
   Getting a block of numbers from a carrier meant a row per number, and until each one was claimed by hand
   the carrier was answered `404` for numbers the organisation genuinely owned. An inbound block now takes

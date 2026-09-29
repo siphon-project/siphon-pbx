@@ -3,17 +3,37 @@
 //!
 //! A user's session and an operator's are held in different cookies and each is checked only on its
 //! own site: a user's on its organisation's hostnames, an operator's at the operator address.
+//!
+//! A third cookie holds an operator acting as an organisation ([`siphon_pbx_core::views`]), on that
+//! organisation's own hostname. **Which handlers such a session can reach is decided here, by which
+//! extractor each handler takes**, and that is the whole enforcement:
+//!
+//! - [`Acting`] resolves the organisation's own user *or* an operator acting as it, and says which, so
+//!   the change is recorded in the organisation's audit log against whoever really made it. Reads and
+//!   ordinary changes take it.
+//! - [`Destroying`], [`HandlingASecret`] and [`ReachingCallContent`] resolve the organisation's own user
+//!   **only**. They are the three carve-outs: an operator acting as the organisation is refused, with a
+//!   code naming which one, so the console can show the action as unavailable rather than broken.
+//! - [`CurrentUser`] stays on the handlers about the signed-in account's own way in (its password, its
+//!   second factor, its passkeys). An operator acting as the organisation has no account in it, which is
+//!   a different answer again.
+//!
+//! **Adding a handler is choosing one of these.** A handler that deletes, that touches a credential or a
+//! secret, or that opens what a caller said must not take [`Acting`].
 
 use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::http::StatusCode;
 use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
 use serde::de::DeserializeOwned;
+use siphon_pbx_core::audit;
 use siphon_pbx_core::operators::{self, SessionOperator};
 use siphon_pbx_core::sessions::{self, SessionUser};
+use siphon_pbx_core::{TenantId, views};
 
 use crate::AppState;
 use crate::error::ApiError;
@@ -23,6 +43,10 @@ use crate::site::{OperatorSite, TenantSite};
 pub const SESSION_COOKIE: &str = "siphon_pbx_session";
 /// The cookie of an operator's session, at the operator address.
 pub const OPERATOR_COOKIE: &str = "siphon_pbx_operator";
+/// The cookie of an operator acting as an organisation, on that organisation's hostname. It is its own
+/// cookie, never the user's, so it neither overwrites a real session in the same browser nor is mistaken
+/// for one by a release that knows nothing of it.
+pub const VIEW_COOKIE: &str = "siphon_pbx_view";
 
 /// The name a user's session cookie goes by. Over HTTPS it carries the `__Host-` prefix: a browser
 /// accepts such a cookie only from the host itself, marked Secure and for the whole site, so another
@@ -32,6 +56,15 @@ pub fn session_cookie(secure: bool) -> &'static str {
         "__Host-siphon_pbx_session"
     } else {
         SESSION_COOKIE
+    }
+}
+
+/// The name the cookie of an operator acting as an organisation goes by; see [`session_cookie`].
+pub fn view_cookie(secure: bool) -> &'static str {
+    if secure {
+        "__Host-siphon_pbx_view"
+    } else {
+        VIEW_COOKIE
     }
 }
 
@@ -91,21 +124,227 @@ pub fn with_cookie(value: HeaderValue) -> [(axum::http::HeaderName, HeaderValue)
     [(SET_COOKIE, value)]
 }
 
+/// Why a handler is closed to an operator acting as an organisation, and what they are told instead of a
+/// bare 403. Each has its own code, so the console can show exactly the affected control as unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// It destroys something. An operator may change an organisation's configuration and not throw any
+    /// of it away: a deletion is what nobody can undo for them afterwards.
+    Destroying,
+    /// It issues, rotates or revokes a credential or a secret. These are the ones that would let an
+    /// operator act as the organisation *after* the session ends, outside all of this.
+    ASecret,
+    /// It opens what a caller said: a voicemail recording, a transcript or a summary. Recorded human
+    /// speech is a different category from configuration, and the metadata beside it is not carved out:
+    /// an operator sees that a mailbox has messages, and who left them when, but not what is in them.
+    CallContent,
+    /// It is about the signed-in account's own way in, and an operator acting as an organisation has no
+    /// account in it. Not a carve-out but a category error, answered distinguishably so the console does
+    /// not read it as a stale session and sign the operator out.
+    OwnAccount,
+}
+
+impl Refused {
+    /// The code the answer carries.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Destroying => "destructive_in_a_view",
+            Self::ASecret => "secret_in_a_view",
+            Self::CallContent => "call_content_in_a_view",
+            Self::OwnAccount => "no_account_in_a_view",
+        }
+    }
+
+    /// What the operator is told, which says what to do instead.
+    fn message(self) -> &'static str {
+        match self {
+            Self::Destroying => {
+                "nothing can be deleted while acting as the organisation from the operator console. Ask the organisation to delete it."
+            }
+            Self::ASecret => {
+                "credentials and secrets cannot be issued, rotated or revoked while acting as the organisation from the operator console: they would still work after the session ends. Ask the organisation to change them."
+            }
+            Self::CallContent => {
+                "recorded audio, transcripts and summaries cannot be opened while acting as the organisation from the operator console. Which messages and calls there are is here; what was said in them is not."
+            }
+            Self::OwnAccount => {
+                "this changes the signed-in account's own way in, and an operator acting as the organisation has no account in it."
+            }
+        }
+    }
+}
+
+impl From<Refused> for ApiError {
+    /// 403, never 401: the session is perfectly good and the console must not sign anybody out over it.
+    fn from(refused: Refused) -> Self {
+        Self::new(StatusCode::FORBIDDEN, refused.code(), refused.message())
+    }
+}
+
+/// The organisation's own signed-in user, for a handler that an operator acting as the organisation may
+/// not have. `refused` says which of [`Refused`] applies, and is what an operator is answered with.
+///
+/// The view cookie is only looked at when there is no user session, so an ordinary request costs the same
+/// as it did before any of this existed.
+async fn the_organisations_own_user(
+    parts: &mut Parts,
+    state: &AppState,
+    refused: Refused,
+) -> Result<SessionUser, ApiError> {
+    let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
+    if let Some(token) = token(&parts.headers, session_cookie(state.secure_cookies))
+        && let Some(user) = sessions::user(&state.database, &tenant, &token).await?
+    {
+        return Ok(user);
+    }
+    if let Some(token) = token(&parts.headers, view_cookie(state.secure_cookies))
+        && views::viewer(&state.database, &tenant, &token)
+            .await?
+            .is_some()
+    {
+        return Err(refused.into());
+    }
+    Err(ApiError::unauthorized())
+}
+
 /// The signed-in user of the organisation whose hostname the request was sent to. Handlers that take
 /// it answer 404 on any other site, and 401 without a valid session of that organisation.
+///
+/// It is now kept for the handlers about that user's **own** way in: their password, their second factor,
+/// their passkeys. An operator acting as the organisation is answered [`Refused::OwnAccount`] rather than
+/// 401, because there is nothing there for them to sign in to. Anything about the organisation itself
+/// takes [`Acting`] or one of the three carve-outs instead.
 pub struct CurrentUser(pub SessionUser);
 
 impl FromRequestParts<AppState> for CurrentUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        Ok(Self(
+            the_organisations_own_user(parts, state, Refused::OwnAccount).await?,
+        ))
+    }
+}
+
+/// The organisation's own user, in a handler that destroys something. An operator acting as the
+/// organisation is refused with [`Refused::Destroying`].
+pub struct Destroying(pub SessionUser);
+
+impl FromRequestParts<AppState> for Destroying {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        Ok(Self(
+            the_organisations_own_user(parts, state, Refused::Destroying).await?,
+        ))
+    }
+}
+
+/// The organisation's own user, in a handler that issues, rotates or revokes a credential or a secret. An
+/// operator acting as the organisation is refused with [`Refused::ASecret`].
+///
+/// A write that only *may* carry a secret (a trunk, an AI provider, the voice bot) takes [`Acting`]
+/// instead and calls [`Acting::may_set_a_secret`] when the request it was sent actually carries one.
+pub struct HandlingASecret(pub SessionUser);
+
+impl FromRequestParts<AppState> for HandlingASecret {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        Ok(Self(
+            the_organisations_own_user(parts, state, Refused::ASecret).await?,
+        ))
+    }
+}
+
+/// The organisation's own user, in a handler that opens what a caller said. An operator acting as the
+/// organisation is refused with [`Refused::CallContent`].
+pub struct ReachingCallContent(pub SessionUser);
+
+impl FromRequestParts<AppState> for ReachingCallContent {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        Ok(Self(
+            the_organisations_own_user(parts, state, Refused::CallContent).await?,
+        ))
+    }
+}
+
+/// Whoever is acting as an organisation on one of its own hostnames: its own signed-in user, or an
+/// operator inside a live session opened from the operator console.
+///
+/// Handlers that read, and handlers that make an ordinary change, take this. It carries **who**, not just
+/// which organisation, because every change it makes is recorded in that organisation's audit log against
+/// whoever really made it: an operator's write is `actor_kind = 'operator'` with the operator's own id and
+/// name, never the organisation's user. See [`Acting::audit_actor`].
+///
+/// A handler that destroys something, that issues or revokes a credential or a secret, or that opens what
+/// a caller said must take [`Destroying`], [`HandlingASecret`] or [`ReachingCallContent`] instead.
+pub enum Acting {
+    /// The organisation's own signed-in user.
+    TheOrganisationsUser(SessionUser),
+    /// An operator inside a live session in the organisation.
+    AnOperator {
+        organisation: TenantId,
+        operator: SessionOperator,
+    },
+}
+
+impl Acting {
+    /// The organisation being acted on.
+    pub fn organisation(&self) -> &TenantId {
+        match self {
+            Self::TheOrganisationsUser(user) => &user.tenant_id,
+            Self::AnOperator { organisation, .. } => organisation,
+        }
+    }
+
+    /// Who the audit log records a change as. An operator's write is recorded in the organisation's own
+    /// log as the operator, so the organisation can tell a change it did not make from one it did, and so
+    /// can the operator months later.
+    pub fn audit_actor(&self) -> audit::Actor<'_> {
+        match self {
+            Self::TheOrganisationsUser(user) => audit::Actor::User(user),
+            Self::AnOperator { operator, .. } => audit::Actor::Operator(operator),
+        }
+    }
+
+    /// Refuse the request when an operator is making it and it sets or clears one of the organisation's
+    /// stored secrets: a trunk's password, an AI provider's key, the voice bot's secret.
+    ///
+    /// These records are not carved out as a whole, because everything else about them is what anybody
+    /// diagnosing an organisation actually needs to change: the carrier host, the endpoint, the base URL.
+    /// Only the secret is, and for the reason the whole family is: it would go on working long after the
+    /// session ended. The handler calls this when the body it was sent really carries one, so it stays a
+    /// decision about this request rather than about the endpoint.
+    pub fn may_set_a_secret(&self) -> Result<(), ApiError> {
+        match self {
+            Self::TheOrganisationsUser(_) => Ok(()),
+            Self::AnOperator { .. } => Err(Refused::ASecret.into()),
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for Acting {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
-        let token = token(&parts.headers, session_cookie(state.secure_cookies))
-            .ok_or_else(ApiError::unauthorized)?;
-        let user = sessions::user(&state.database, &tenant, &token)
-            .await?
-            .ok_or_else(ApiError::unauthorized)?;
-        Ok(Self(user))
+        if let Some(token) = token(&parts.headers, session_cookie(state.secure_cookies))
+            && let Some(user) = sessions::user(&state.database, &tenant, &token).await?
+        {
+            return Ok(Self::TheOrganisationsUser(user));
+        }
+        if let Some(token) = token(&parts.headers, view_cookie(state.secure_cookies))
+            && let Some(viewing) = views::viewer(&state.database, &tenant, &token).await?
+        {
+            return Ok(Self::AnOperator {
+                organisation: viewing.tenant,
+                operator: viewing.operator,
+            });
+        }
+        Err(ApiError::unauthorized())
     }
 }
 

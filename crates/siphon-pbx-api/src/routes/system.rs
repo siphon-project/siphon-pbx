@@ -3,6 +3,7 @@
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,7 @@ use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::second_factor::SignedIn;
 use siphon_pbx_core::sessions::{self, SESSION_LIFETIME, SessionUser};
 use siphon_pbx_core::setup::TenantSetup;
+use siphon_pbx_core::views::{self, VIEW_SESSION_LIFETIME};
 use siphon_pbx_core::{FlowId, TenantId, operators};
 use siphon_pbx_flow::numbers::NumberPlan;
 
@@ -22,8 +24,8 @@ use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::second_factor;
 use crate::session::{
-    ApiJson, CurrentOperator, CurrentUser, end_cookie, session_cookie, start_cookie, token,
-    with_cookie,
+    Acting, ApiJson, CurrentOperator, CurrentUser, end_cookie, session_cookie, start_cookie, token,
+    view_cookie, with_cookie,
 };
 use crate::site::{Site, TenantSite};
 
@@ -88,10 +90,27 @@ pub struct SetupBody {
     setup: TenantSetup,
 }
 
+/// Who the app is being used by, and which organisation it is showing.
 #[derive(Serialize)]
 pub struct Me {
-    user: SessionUser,
+    /// The signed-in user; absent when an operator is acting as the organisation, who has no account in
+    /// it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<SessionUser>,
     organisation: Organisation,
+    /// Present when an operator is acting as this organisation, so the app shows a banner saying whose
+    /// organisation this is and when the session ends, and offers the way out of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view: Option<ViewInfo>,
+}
+
+/// Who is acting as an organisation from the operator console, for the banner its app shows.
+#[derive(Serialize)]
+pub struct ViewInfo {
+    /// The operator's name, as the banner names them.
+    operator: String,
+    /// When the session ends whatever happens, which the banner counts down to.
+    expires_at: jiff::Timestamp,
 }
 
 /// Set the organisation up by accepting its invite, and sign its new administrator in.
@@ -118,7 +137,11 @@ async fn me(state: &AppState, tenant: &TenantId, token: &str) -> ApiResult<Me> {
         .await?
         .ok_or_else(ApiError::unauthorized)?;
     let organisation = organisation::get(&state.database, &user.tenant_id).await?;
-    Ok(Me { user, organisation })
+    Ok(Me {
+        user: Some(user),
+        organisation,
+        view: None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -176,31 +199,97 @@ pub(crate) async fn signed_in(
     Ok((with_cookie(cookie), Json(me)).into_response())
 }
 
-/// Sign out: end the session, if it is this organisation's, and clear the cookie.
+/// Sign out, or leave an organisation being acted as: end whichever session's cookie the request carries
+/// on this organisation, and clear it. It is the one changing request an operator acting as the
+/// organisation must always be able to make, which is why it takes neither [`Acting`] nor a carve-out.
 pub async fn sign_out(
     State(state): State<AppState>,
     TenantSite(tenant): TenantSite,
     headers: HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
-    let name = session_cookie(state.secure_cookies);
-    if let Some(token) = token(&headers, name) {
+    let mut cleared = HeaderMap::new();
+    let user_name = session_cookie(state.secure_cookies);
+    if let Some(token) = token(&headers, user_name) {
         sessions::end(&state.database, &tenant, &token).await?;
+        cleared.append(SET_COOKIE, end_cookie(user_name, state.secure_cookies)?);
     }
-    Ok((
-        StatusCode::NO_CONTENT,
-        with_cookie(end_cookie(name, state.secure_cookies)?),
-    ))
+    let view_name = view_cookie(state.secure_cookies);
+    if let Some(token) = token(&headers, view_name) {
+        views::end(&state.database, &tenant, &token).await?;
+        cleared.append(SET_COOKIE, end_cookie(view_name, state.secure_cookies)?);
+    }
+    Ok((StatusCode::NO_CONTENT, cleared))
 }
 
-/// The signed-in user and their organisation.
+/// Who is on this organisation's hostname: its own signed-in user, or an operator acting as it.
 pub async fn session(
     State(state): State<AppState>,
     TenantSite(tenant): TenantSite,
     headers: HeaderMap,
 ) -> ApiResult<Json<Me>> {
-    let token =
-        token(&headers, session_cookie(state.secure_cookies)).ok_or_else(ApiError::unauthorized)?;
-    Ok(Json(me(&state, &tenant, &token).await?))
+    if let Some(token) = token(&headers, session_cookie(state.secure_cookies))
+        && sessions::user(&state.database, &tenant, &token)
+            .await?
+            .is_some()
+    {
+        return Ok(Json(me(&state, &tenant, &token).await?));
+    }
+    if let Some(token) = token(&headers, view_cookie(state.secure_cookies))
+        && let Some(viewing) = views::viewer(&state.database, &tenant, &token).await?
+    {
+        return Ok(Json(Me {
+            user: None,
+            organisation: organisation::get(&state.database, &tenant).await?,
+            view: Some(ViewInfo {
+                operator: viewing.operator.name,
+                expires_at: viewing.expires_at,
+            }),
+        }));
+    }
+    Err(ApiError::unauthorized())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewToken {
+    token: String,
+}
+
+/// Open a one-time link on the organisation's hostname: exchange it for a session inside the organisation
+/// and its cookie. The token travels in the body, so it stays out of access logs, as an invite does.
+pub async fn exchange_view(
+    State(state): State<AppState>,
+    TenantSite(tenant): TenantSite,
+    ApiJson(body): ApiJson<ViewToken>,
+) -> ApiResult<Response> {
+    let started = views::exchange(&state.database, &tenant, body.token.trim())
+        .await?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "view_link",
+                "this link is not valid any more",
+            )
+        })?;
+    let organisation = organisation::get(&state.database, &tenant).await?;
+    let cookie = start_cookie(
+        view_cookie(state.secure_cookies),
+        &started.token,
+        VIEW_SESSION_LIFETIME,
+        state.secure_cookies,
+    )?;
+    Ok((
+        with_cookie(cookie),
+        Json(Me {
+            user: None,
+            organisation,
+            view: Some(ViewInfo {
+                operator: started.operator.name,
+                expires_at: started.expires_at,
+            }),
+        }),
+    )
+        .into_response())
 }
 
 /// Change the signed-in user's own password. Their other sessions end; the one this request was sent
@@ -225,21 +314,27 @@ pub async fn change_password(
 /// The organisation's settings.
 pub async fn organisation(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<Json<Organisation>> {
     Ok(Json(
-        organisation::get(&state.database, &user.tenant_id).await?,
+        organisation::get(&state.database, acting.organisation()).await?,
     ))
 }
 
 /// Change the organisation's settings.
 pub async fn update_organisation(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<Organisation>,
 ) -> ApiResult<Json<Organisation>> {
     Ok(Json(
-        organisation::update(&state.database, Actor::User(&user), &user.tenant_id, &body).await?,
+        organisation::update(
+            &state.database,
+            acting.audit_actor(),
+            acting.organisation(),
+            &body,
+        )
+        .await?,
     ))
 }
 
@@ -255,22 +350,22 @@ pub struct OutboundFlowState {
 /// Which flow the organisation's outbound calls run.
 pub async fn outbound_flow(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<Json<OutboundFlowState>> {
-    let flow_id = organisation::outbound_flow(&state.database, &user.tenant_id).await?;
+    let flow_id = organisation::outbound_flow(&state.database, acting.organisation()).await?;
     Ok(Json(OutboundFlowState { flow_id }))
 }
 
 /// Choose the flow outbound calls run, or take it away with a null id.
 pub async fn set_outbound_flow(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<OutboundFlowState>,
 ) -> ApiResult<Json<OutboundFlowState>> {
     let flow_id = organisation::set_outbound_flow(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         body.flow_id.as_ref(),
     )
     .await?;
@@ -288,22 +383,22 @@ pub struct DiallingPlanState {
 /// The organisation's dialling conventions.
 pub async fn dialling_plan(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
 ) -> ApiResult<Json<DiallingPlanState>> {
-    let plan = organisation::dialling_plan(&state.database, &user.tenant_id).await?;
+    let plan = organisation::dialling_plan(&state.database, acting.organisation()).await?;
     Ok(Json(DiallingPlanState { plan }))
 }
 
 /// Set the organisation's dialling conventions, or clear them with a null plan.
 pub async fn update_dialling_plan(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    acting: Acting,
     ApiJson(body): ApiJson<DiallingPlanState>,
 ) -> ApiResult<Json<DiallingPlanState>> {
     let plan = organisation::set_dialling_plan(
         &state.database,
-        Actor::User(&user),
-        &user.tenant_id,
+        acting.audit_actor(),
+        acting.organisation(),
         body.plan.as_ref(),
     )
     .await?;
@@ -339,7 +434,7 @@ pub struct OrganisationSystem {
 /// This build and the state of live calls.
 pub async fn system(
     State(state): State<AppState>,
-    CurrentUser(_): CurrentUser,
+    _acting: Acting,
 ) -> ApiResult<Json<OrganisationSystem>> {
     Ok(Json(OrganisationSystem {
         release: state.release,
