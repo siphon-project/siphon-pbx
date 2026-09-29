@@ -22,6 +22,19 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **A host-namespace stack can say which addresses it binds, so two of them fit on one machine.**
+  `init-telephony` reads `SIPHON_PBX_SIP_BIND` for siphon-sip's SIP and Prometheus listeners and
+  `SIPHON_PBX_TELEPHONY_ADDRESS` for everything internal to the stack — the control plane, the admin API,
+  the media engine's control listener, the HEP collector and the siphon-pbx it polls carriers and trunks
+  from. Both default to the addresses this stack has always used (`0.0.0.0` and `127.0.0.1`), so a
+  deployment that sets neither renders exactly the file it rendered before, and a test asserts that rather
+  than leaving it to review. `deploy/docker-compose.host.yml` derives every bind in that shape from the
+  two, because there the namespace is the machine and a second stack on it used to take the same real
+  ports as the first. The end-to-end run for that shape now gives itself a /24 of `127.0.0.0/8` and derives
+  everything from it, so several run side by side and the CI job for it no longer needs a concurrency
+  group that cancelled whoever was queued. Note what it does not buy: a wildcard bind anywhere on the
+  machine still blocks every address for that port.
+
 - **siphon-sip 1.11.1 to 1.11.3.** Exported RTCP is now filed under each leg's own SIP Call-ID instead of
   the media engine's call id, so a call's quality reports join its signalling in the capture list rather
   than standing alone as an unattributed `media only` exchange. siphon-sip stamps the id itself on every

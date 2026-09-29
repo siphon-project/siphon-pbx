@@ -220,6 +220,7 @@ fn main() -> ExitCode {
             match telephony::init(
                 &secrets,
                 &config,
+                &telephony::Namespace::from_environment(),
                 &address,
                 proxy_cidrs,
                 trunk_networks,

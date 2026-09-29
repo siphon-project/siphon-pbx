@@ -4,11 +4,20 @@
 #
 # Separate from that file because it is the only host-mode override for a service the TLS layer adds: a
 # stack composed without the proxy must not inherit a Caddy with no image behind it.
+#
+# **This layer is still one stack to a machine, where docker-compose.host.yml is not.** That file gives a
+# stack an address of its own out of 127.0.0.0/8 so two can run side by side; this one cannot follow,
+# because Caddy's own three ports come from caddy/Caddyfile, where the site block and the layer4 address
+# bind every interface rather than a named one. So two host-namespace stacks *with the proxy* collide on
+# 80, 443 and 5061 however their internal addresses are derived, and a CI job for this shape needs a
+# concurrency group of its own until that is fixed. The fix is known and small — Caddy's global
+# `default_bind` for the HTTPS site plus an address on the `layer4` block, both from one placeholder —
+# but it belongs with the job that would prove it rather than shipped ahead of it.
 
 services:
   # 80, 443 and 5061 are what a browser and a phone reach, bound rather than published. Docker's DNS
-  # does not exist here, so the name the Caddyfile reaches siphon-pbx by is mapped to loopback — which
-  # is why that file needs no host-mode variant of its own.
+  # does not exist here, so the name the Caddyfile reaches siphon-pbx by is mapped to the stack's internal
+  # address — which is why that file needs no host-mode variant of its own.
   caddy:
     network_mode: host
     ports: !reset []
@@ -19,4 +28,4 @@ services:
       # can reach the hop only by reusing the connection its ring arrived on (upstream P23).
       SIPHON_PBX_SIP_TLS_UPSTREAM_PORT: "5062"
     extra_hosts:
-      - "siphon-pbx:127.0.0.1"
+      - "siphon-pbx:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"

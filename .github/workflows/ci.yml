@@ -202,15 +202,23 @@ jobs:
         run: deploy/e2e/teardown.sh siphon-pbx-tls-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
   # The same stack in the shape the deployment runs: every service on the host's own network namespace,
-  # nothing published. It takes the machine's real ports (5060, 8080, 9090, the media window), so only
-  # one of these fits on a runner at a time and the group below serialises them. Worth its own job
-  # rather than a variant of the one above: the shape that ships is the shape that should be tested,
-  # and the two differ in exactly the places a deployment goes wrong — what binds, and what resolves.
+  # nothing published. Worth its own job rather than a variant of the one above: the shape that ships is
+  # the shape that should be tested, and the two differ in exactly the places a deployment goes wrong —
+  # what binds, and what resolves.
+  #
+  # It has NO concurrency group, deliberately. It used to carry a bare global one, because the stack took
+  # the machine's real ports on 127.0.0.1 and two of them collided. But GitHub keeps at most one job queued
+  # per group, so a third branch entering cancelled whoever was waiting — reported as `cancelled`, which
+  # the aggregate gate below turns into a red PR that says nothing about the branch. Now each run takes a
+  # /24 of 127.0.0.0/8 and derives every bind from it, so two can share a runner and nothing has to queue.
+  # Do NOT answer a future collision here by putting the ref in a group key: branches would then collide on
+  # real host ports, which is what the group was for. Find the bind that did not follow the address instead
+  # — deploy/e2e/telephony.sh's address block, deploy/docker-compose.host.yml and the two variables
+  # init-telephony reads are the whole of it.
   telephony-host:
     name: telephony stack (host namespace)
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 45
-    concurrency: telephony-host-e2e
     steps:
       - uses: actions/checkout@v7
       - run: deploy/e2e/telephony.sh
@@ -221,14 +229,17 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-host-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
-  # NOTE: the TLS suite has no host-namespace job, so the host shape is proven for telephony only — the
-  # proxy's own re-encrypted hop, which is the part that has to move ports there, is not covered. An
-  # attempt to run both suites in one job failed: siphon-pbx could not start, "cannot listen on
-  # 127.0.0.1:8080: Address already in use", because in host mode the second stack takes the same real
-  # ports as the first and the teardown between them does not reliably free them. Serialising cannot fix
-  # that — the two stacks are the collision. The fix is to give each run its own loopback address
-  # (127.0.0.0/8 is all local, so 127.0.0.N:8080 is free while 127.0.0.1:8080 is not) and derive every
-  # bind from it, which is its own change. Until then the host shape's proxy path is unproven.
+  # NOTE: the TLS suite still has no host-namespace job, so the host shape is proven for telephony only —
+  # the proxy's own re-encrypted hop, which is the part that has to move ports there, is not covered.
+  #
+  # Half of what blocked it is gone. The old reason was that two host-mode stacks in one job took the same
+  # real ports ("cannot listen on 127.0.0.1:8080: Address already in use"), and the stacks themselves now
+  # take a /24 of 127.0.0.0/8 each. What is left is the proxy: caddy/Caddyfile binds its HTTPS site and its
+  # layer4 SIP block on every interface, so two Caddys collide on 80, 443 and 5061 however their stacks are
+  # addressed. Adding the job therefore means giving Caddy an address too — its global `default_bind` for
+  # the site plus an address on the `layer4` block, both from one placeholder — and giving deploy/e2e/tls.sh
+  # the address block telephony.sh has. Left for the change that can prove it, rather than shipped as a
+  # configuration nothing runs.
 
   # The MCP endpoint driven by the official MCP client, in each protocol generation the client speaks,
   # against a siphon-pbx built from this commit and a real Postgres. The client is pinned by its

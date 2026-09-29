@@ -24,6 +24,15 @@
 # (crates/siphon-pbx/src/telephony.rs explains why). A pause container holds that namespace and
 # publishes the ports, so any of the three can restart, however it stopped, and come back into it.
 # Needs Docker Compose 2.24 or newer, for `!reset`.
+#
+# SIPHON_PBX_TELEPHONY_ADDRESS is that loopback address, written once and read by every side of it: the
+# four internal URLs below, the engine's control listener, the HEP collector, the readiness probe, and
+# init-telephony, which renders the matching addresses into siphon-sip's own configuration. Leave it
+# unset here. The namespace this stack has to itself, so 127.0.0.1 is the whole of the topology and the
+# default is right. It exists because docker-compose.host.yml has no namespace to itself: there loopback
+# is the machine's, shared with whatever else is on it, so a stack that must not collide with another
+# names an address in 127.0.0.0/8 of its own and every bind follows from it. That is what lets two
+# host-namespace end-to-end runs sit on one machine at the same time.
 
 # Every container's log is bounded. Nothing bounded them before, on a disk that also holds Postgres and
 # the capture: a `json-file` log grows without limit by default, and siphon-sip alone writes a line per
@@ -170,7 +179,7 @@ services:
     environment:
       # The REGISTER script pushes registration state to siphon-pbx over the http extension, on
       # loopback in the shared namespace, authenticated with the shared token from the secrets volume.
-      SIPHON_PBX_INTERNAL_URL: http://127.0.0.1:8080
+      SIPHON_PBX_INTERNAL_URL: http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8080
       SIPHON_PBX_REGISTRATION_TOKEN_FILE: /secrets/registration_token
       # Where the script's own route listens, read by ./siphon-sip/http.yaml through the `${VAR}`
       # expansion siphon-http gained in 1.1.0 — so this address is set once and siphon-pbx's
@@ -178,7 +187,7 @@ services:
       # Loopback in the shared namespace: siphon-pbx is its one client. If this cannot bind, siphon-sip
       # now exits at startup rather than running with the route unreachable, so a changed port that
       # collides is a stack that does not come up rather than a light that never lights.
-      SIPHON_PBX_SIP_HTTP_LISTEN: ${SIPHON_PBX_SIP_HTTP_LISTEN:-127.0.0.1:8090}
+      SIPHON_PBX_SIP_HTTP_LISTEN: ${SIPHON_PBX_SIP_HTTP_LISTEN:-${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8090}
     volumes:
       - siphon-sip-config:/etc/siphon/pbx:ro
       # 1.9.0 takes calls with no script (control.inbound). Only REGISTER needs one: this handles it
@@ -217,7 +226,7 @@ services:
     # (docs/security-and-nat.md). On the loopback e2e that address is 127.0.0.1, so media stays local.
     command:
       - --control
-      - 127.0.0.1:8081
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8081
       - --control-secret-file
       - /secrets/media_engine_secret
       - --metrics-addr
@@ -233,7 +242,7 @@ services:
       - --port-max
       - ${SIPHON_PBX_MEDIA_PORT_MAX:-30063}
     environment:
-      SIPHON_RTP_HEP_COLLECTOR: 127.0.0.1:9060
+      SIPHON_RTP_HEP_COLLECTOR: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9060
     volumes:
       - secrets:/secrets:ro
       - recordings:/recordings
@@ -260,7 +269,7 @@ services:
     # Published by telephony-net instead; a service in another's network namespace cannot publish.
     ports: !reset []
     environment:
-      SIPHON_PBX_CONTROL_URL: ws://127.0.0.1:9092/control/ws
+      SIPHON_PBX_CONTROL_URL: ws://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9092/control/ws
       SIPHON_PBX_CONTROL_TOKEN_FILE: /secrets/control_token
       # siphon-pbx sets this password on the siphon_sip login role, which siphon-sip's credential
       # backend reads the sip_credentials view as, so phones can REGISTER.
@@ -274,7 +283,7 @@ services:
       # One value, two readers: compose substitutes SIPHON_PBX_SIP_HTTP_LISTEN into this URL, and
       # siphon-sip expands the same variable inside ./siphon-sip/http.yaml when it binds the listener.
       # So the address cannot be changed on one side only.
-      SIPHON_PBX_SIP_NOTIFY_URL: http://${SIPHON_PBX_SIP_HTTP_LISTEN:-127.0.0.1:8090}
+      SIPHON_PBX_SIP_NOTIFY_URL: http://${SIPHON_PBX_SIP_HTTP_LISTEN:-${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8090}
       # What the operator console's System view reads siphon-sip's own state through: its registrations,
       # its live calls with per-branch outcomes, its bans and its retained warnings. None of that is on
       # the Prometheus scrape, so before this block nothing siphon-sip knows about itself was reachable.
@@ -284,12 +293,12 @@ services:
       # into siphon-sip's own configuration, so the two cannot disagree — and it is not optional, because
       # siphon-sip's auth.protect_reads gates every read on it and it refuses to serve its log at all
       # without one. A URL without the token file is refused at startup rather than half-applied.
-      SIPHON_PBX_SIP_ADMIN_URL: http://127.0.0.1:9093
+      SIPHON_PBX_SIP_ADMIN_URL: http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9093
       SIPHON_PBX_ADMIN_TOKEN_FILE: /secrets/admin_token
       # The media engine's --metrics-addr, which is the whole of its HTTP surface: /metrics, /healthz and
       # /readyz. It has no admin API, no per-call listing and no log surface at all, so the System view
       # says so for that component rather than showing an empty pane.
-      SIPHON_PBX_MEDIA_METRICS_URL: http://127.0.0.1:9091
+      SIPHON_PBX_MEDIA_METRICS_URL: http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9091
     depends_on:
       telephony-net:
         condition: service_started
@@ -311,9 +320,9 @@ services:
       - probe
       - --wait
       - "120"
-      - http://127.0.0.1:8888/metrics
-      - http://127.0.0.1:9091/readyz
-      - http://127.0.0.1:9109/healthz
+      - http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8888/metrics
+      - http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9091/readyz
+      - http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9109/healthz
     depends_on:
       siphon-sip:
         condition: service_started

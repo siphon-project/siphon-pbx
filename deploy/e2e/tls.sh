@@ -32,7 +32,13 @@ project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-tls-e2e}"
 # namespace, nothing published. The proxy then binds 80, 443 and 5061 on the machine itself, which is
 # the shape this test has to cover — the two of them sharing a namespace is exactly where the proxy
 # and siphon-sip's own TLS listener can collide, and a collision there answers phones with the wrong
-# certificate. Only one such run fits on a machine at a time; the CI job that uses it runs alone.
+# certificate. Only one such run fits on a machine at a time, and no CI job runs it.
+#
+# That last part is where this script differs from telephony.sh, which gives each host-namespace run an
+# address in 127.0.0.0/8 of its own and can therefore run several at once. Two things would have to happen
+# here for the same: this script deriving its binds from such an address, and caddy/Caddyfile taking one,
+# since its HTTPS site and its layer4 block bind every interface rather than a named one. The second is
+# the load-bearing half — without it two proxies collide on 80, 443 and 5061 whatever the rest does.
 host_network="${HOST_NETWORK:-0}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
 

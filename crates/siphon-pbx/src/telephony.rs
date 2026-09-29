@@ -33,27 +33,54 @@ use std::path::Path;
 use siphon_pbx_core::config::DEFAULT_CONTROL_APP;
 use siphon_pbx_core::siphon_sip::{Telephony, render};
 
-/// siphon-sip takes SIP on every interface of the shared namespace.
-const SIP_LISTEN: &str = "0.0.0.0:5060";
-/// siphon-sip's control plane, on loopback only: siphon-pbx is its one client.
-const CONTROL_LISTEN: &str = "127.0.0.1:9092";
+/// Where siphon-sip takes SIP, and serves the metrics the stack's Prometheus scrapes: every interface of
+/// the namespace it runs in.
+const SIP_BIND: &str = "0.0.0.0";
+/// What names one interface instead of every one, for a deployment that cannot have every one.
+///
+/// On the shared namespace of the compose stack there is nothing else in it to collide with, so the
+/// default is right and this stays unset. On the host's own network namespace there is: that namespace is
+/// the machine, and a second stack on it takes the same real ports as the first. Naming an address is
+/// what lets two of them run at once — `127.0.0.0/8` is entirely local, so a run gets an address out of
+/// it of its own, and `deploy/e2e/telephony.sh` derives every bind of a host-namespace run from one.
+///
+/// It also covers the metrics listener, because that is where that listener already binds. Whether the
+/// scrape face belongs with the internal address instead is a fair question and not this variable's to
+/// settle: Prometheus reaches it from inside the namespace, so `0.0.0.0` is wider than it needs to be.
+/// Changing that default is a behaviour change on a running deployment, so it is left exactly as it was.
+const SIP_BIND_VARIABLE: &str = "SIPHON_PBX_SIP_BIND";
+/// The address the containers of one namespace reach each other at: siphon-sip's control plane and its
+/// admin API bind it, and siphon-sip reaches siphon-rtp's control listener, siphon-pbx's HEP collector
+/// and siphon-pbx's internal routes there. Loopback, because the three share a network namespace and
+/// siphon-pbx is the only client of any of them.
+const TELEPHONY_ADDRESS: &str = "127.0.0.1";
+/// What moves it, for the reason [`SIP_BIND_VARIABLE`] gives: on the host's own namespace loopback is the
+/// machine's loopback, which a second stack is on too.
+const TELEPHONY_ADDRESS_VARIABLE: &str = "SIPHON_PBX_TELEPHONY_ADDRESS";
+
+/// siphon-sip's SIP port, on [`SIP_BIND`], over UDP and TCP.
+const SIP_PORT: u16 = 5060;
+/// siphon-sip's Prometheus port, for the stack's Prometheus (the compose file publishes it nowhere).
+const METRICS_PORT: u16 = 8888;
+/// siphon-sip's control plane: siphon-pbx is its one client.
+const CONTROL_PORT: u16 = 9092;
 /// siphon-rtp's control listener.
-const ENGINE_ADDRESS: &str = "127.0.0.1:8081";
+const ENGINE_PORT: u16 = 8081;
 /// siphon-pbx's HEP collector.
-const HEP_ENDPOINT: &str = "127.0.0.1:9060";
-/// siphon-sip's Prometheus listener, for the stack's Prometheus (the compose file publishes it nowhere).
-const METRICS_LISTEN: &str = "0.0.0.0:8888";
-/// siphon-sip's admin HTTP API, on loopback only, like the control plane above and for the same reason:
-/// siphon-pbx is its one client and the two share a network namespace. It is what the operator console's
-/// System view reads siphon-sip's own state through, and it carries a bearer token, so it is bound where
-/// only the three containers of that namespace can reach it and published nowhere.
+const HEP_PORT: u16 = 9060;
+/// siphon-sip's admin HTTP API, on [`TELEPHONY_ADDRESS`] like the control plane above and for the same
+/// reason: siphon-pbx is its one client and the two share a network namespace. It is what the operator
+/// console's System view reads siphon-sip's own state through, and it carries a bearer token, so it is
+/// bound where only the containers of that namespace can reach it and published nowhere.
 ///
 /// The port is free of every other listener in the shared namespace: SIP 5060, the TLS hop 5061,
 /// siphon-pbx 8080, the engine's control 8081, the register script's route 8090, siphon-sip's metrics
 /// 8888, HEP 9060, the engine's metrics 9091, siphon-sip's control 9092, siphon-pbx's metrics 9109, and
 /// the media window from 30000 up. siphon-sip's own documentation suggests 9091 for this, which is the
 /// engine's metrics port here, so it is deliberately not that.
-const ADMIN_LISTEN: &str = "127.0.0.1:9093";
+const ADMIN_PORT: u16 = 9093;
+/// siphon-pbx's own HTTP listener, which siphon-sip polls the carriers and the registering trunks from.
+const INTERNAL_PORT: u16 = 8080;
 /// Where siphon-sip takes the proxy's re-encrypted SIP/TLS when nothing says otherwise: every
 /// interface of the compose network, on the same port a phone dials, which is how the proxy reaches it
 /// from its own container.
@@ -76,8 +103,6 @@ const SCRIPT_PATH: &str = "/etc/siphon/scripts/pbx_register.py";
 const CREDENTIALS_ROLE: &str = "siphon_sip";
 /// Where siphon-sip reaches Postgres: the compose service, on the shared default network.
 const CREDENTIALS_DATABASE: &str = "postgres:5432/siphon_pbx";
-/// Where siphon-sip reaches siphon-pbx: the two share a network namespace in the telephony stack.
-const INTERNAL_URL: &str = "http://127.0.0.1:8080";
 /// The route siphon-sip polls for the carriers a call may go out through.
 const GATEWAY_PATH: &str = "/internal/gateways";
 /// The route siphon-sip polls for the trunks it registers to.
@@ -104,15 +129,16 @@ pub enum Written {
 }
 
 /// Write siphon-sip's configuration into `config_directory`, taking the secrets from `secrets`.
-/// `advertised_address` is the address phones and trunks reach this machine at, and
-/// `sip_tls_proxy_cidrs` the networks the TLS proxy opens the re-encrypted SIP hop from (see
-/// [`sip_tls_proxy_cidrs`]). `trunk_networks` are the networks the configured trunks are reached at or
-/// send from, which the abuse controls exempt because a carrier cannot clear its own ban score.
-/// `apiban_api_key` is the community blocklist's key if the deployment has one (see
-/// [`apiban_api_key`]); `None` renders no such block.
+/// `namespace` is where its listeners bind and what they reach (see [`Namespace`]). `advertised_address`
+/// is the address phones and trunks reach this machine at, and `sip_tls_proxy_cidrs` the networks the TLS
+/// proxy opens the re-encrypted SIP hop from (see [`sip_tls_proxy_cidrs`]). `trunk_networks` are the
+/// networks the configured trunks are reached at or send from, which the abuse controls exempt because a
+/// carrier cannot clear its own ban score. `apiban_api_key` is the community blocklist's key if the
+/// deployment has one (see [`apiban_api_key`]); `None` renders no such block.
 pub fn init(
     secrets: &Path,
     config_directory: &Path,
+    namespace: &Namespace,
     advertised_address: &str,
     sip_tls_proxy_cidrs: Vec<String>,
     trunk_networks: Vec<String>,
@@ -141,17 +167,17 @@ pub fn init(
         // domain.local bootstraps with the advertised address; the REGISTER script authenticates each
         // organisation's phones against their own SIP domain as realm, whatever host they reach.
         local_domains: vec![advertised_address.to_owned()],
-        sip_listen: SIP_LISTEN.to_owned(),
+        sip_listen: namespace.sip_listen.clone(),
         script_path: SCRIPT_PATH.to_owned(),
         credentials_url,
-        control_listen: CONTROL_LISTEN.to_owned(),
+        control_listen: namespace.control_listen.clone(),
         control_app: DEFAULT_CONTROL_APP.to_owned(),
         control_token: secret(secrets, "control_token")?,
-        engine_address: ENGINE_ADDRESS.to_owned(),
+        engine_address: namespace.engine_address.clone(),
         engine_secret: secret(secrets, "media_engine_secret")?,
-        hep_endpoint: HEP_ENDPOINT.to_owned(),
-        metrics_listen: METRICS_LISTEN.to_owned(),
-        admin_listen: ADMIN_LISTEN.to_owned(),
+        hep_endpoint: namespace.hep_endpoint.clone(),
+        metrics_listen: namespace.metrics_listen.clone(),
+        admin_listen: namespace.admin_listen.clone(),
         // Not best-effort, unlike the gateway token above: without it siphon-sip would leave every
         // registration, live call and ban readable by anything in the namespace and refuse to serve the
         // log tail at all, so a missing secret file stops the render rather than degrading it.
@@ -167,10 +193,10 @@ pub fn init(
         // call can be placed out, and no trunk is registered to.
         gateway_url: internal_token
             .is_some()
-            .then(|| format!("{INTERNAL_URL}{GATEWAY_PATH}")),
+            .then(|| format!("{}{GATEWAY_PATH}", namespace.internal_url)),
         registrant_url: internal_token
             .is_some()
-            .then(|| format!("{INTERNAL_URL}{REGISTRANT_PATH}")),
+            .then(|| format!("{}{REGISTRANT_PATH}", namespace.internal_url)),
         internal_auth_header: internal_token
             .map(|token| format!("Bearer {token}"))
             .unwrap_or_default(),
@@ -215,6 +241,82 @@ pub fn init(
     std::fs::rename(&partial, &path)
         .map_err(|error| format!("cannot move {} into place: {error}", path.display()))?;
     Ok(written)
+}
+
+/// Where siphon-sip binds, and what it reaches, for the network namespace this stack runs in.
+///
+/// Two addresses decide all of it, and they are the two concepts there are: the one SIP and the scrape
+/// face, `SIPHON_PBX_SIP_BIND`, and the one the containers of the namespace reach each other at,
+/// `SIPHON_PBX_TELEPHONY_ADDRESS`. The ports never move — they are a topology this repository owns, and
+/// one listener moved without the peer that talks to it is a configuration that cannot work.
+pub struct Namespace {
+    sip_listen: String,
+    metrics_listen: String,
+    control_listen: String,
+    admin_listen: String,
+    engine_address: String,
+    hep_endpoint: String,
+    internal_url: String,
+}
+
+impl Namespace {
+    /// The addresses `sip_bind` and `address` give, with this stack's ports on them.
+    fn new(sip_bind: &str, address: &str) -> Self {
+        Self {
+            sip_listen: socket_address(sip_bind, SIP_PORT),
+            metrics_listen: socket_address(sip_bind, METRICS_PORT),
+            control_listen: socket_address(address, CONTROL_PORT),
+            admin_listen: socket_address(address, ADMIN_PORT),
+            engine_address: socket_address(address, ENGINE_PORT),
+            hep_endpoint: socket_address(address, HEP_PORT),
+            internal_url: format!("http://{}", socket_address(address, INTERNAL_PORT)),
+        }
+    }
+
+    /// What the deployment's environment says, or the defaults — which are the addresses this stack has
+    /// always used, so an environment that says nothing renders the file it always rendered.
+    ///
+    /// Read here rather than inside `init`, so that `init` takes values and can be tested against an
+    /// address this process was never started with. The proxy networks and the APIBAN key beside it are
+    /// resolved the same way, for the same reason.
+    pub fn from_environment() -> Self {
+        Self::new(
+            &configured_address(SIP_BIND_VARIABLE, SIP_BIND),
+            &configured_address(TELEPHONY_ADDRESS_VARIABLE, TELEPHONY_ADDRESS),
+        )
+    }
+}
+
+/// The address `variable` names, or `default` when it names none.
+fn configured_address(variable: &str, default: &str) -> String {
+    chosen_address(std::env::var(variable).ok(), default)
+}
+
+/// `configured` if it names an address, `default` otherwise.
+///
+/// Trimmed, and blank counts as unset: a compose variable that is not set is passed through as an empty
+/// string, so an unset variable and an empty one have to be one thing. That is the rule
+/// [`TLS_LISTEN_VARIABLE`] already follows, and the same reasoning as the APIBAN key's. Split from the
+/// environment read so the rule is testable: `std::env::set_var` is unsafe from edition 2024 on and this
+/// workspace forbids unsafe, so no test here can set a variable.
+fn chosen_address(configured: Option<String>, default: &str) -> String {
+    configured
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default.to_owned())
+}
+
+/// `host` and `port` as the socket address siphon-sip parses, bracketing an IPv6 literal.
+///
+/// An unbracketed IPv6 address with a port appended is not an address at all, and siphon-sip's failure for
+/// one is quiet on three of these listeners: it logs the value and starts nothing. So the brackets are put
+/// on here rather than asked for. A host that already carries them, and a name or an IPv4 literal, are
+/// left exactly as they are.
+fn socket_address(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        return format!("[{host}]:{port}");
+    }
+    format!("{host}:{port}")
 }
 
 /// The networks the TLS proxy reaches siphon-sip from, which are the ones its abuse controls exempt.
@@ -361,6 +463,14 @@ mod tests {
             self
         }
 
+        /// The token that makes the two internal routes worth rendering, so a test can see the address
+        /// siphon-sip polls siphon-pbx at. Without it both blocks are left out on purpose.
+        fn with_internal_token(self) -> Self {
+            std::fs::write(self.secrets().join("registration_token"), "7a6b5c4d3e2f\n")
+                .expect("registration token");
+            self
+        }
+
         fn secrets(&self) -> PathBuf {
             self.0.join("secrets")
         }
@@ -393,6 +503,7 @@ mod tests {
             init(
                 &scratch.secrets(),
                 &scratch.config(),
+                &Namespace::from_environment(),
                 " 192.0.2.10 ",
                 proxy_cidrs(),
                 Vec::new(),
@@ -421,9 +532,13 @@ mod tests {
             engine_secret: "a1b2c3d4e5f6".to_owned(),
             hep_endpoint: "127.0.0.1:9060".to_owned(),
             metrics_listen: "0.0.0.0:8888".to_owned(),
-            admin_listen: ADMIN_LISTEN.to_owned(),
+            // Written out rather than taken from the constants, on purpose: these literals are what the
+            // deployed stack renders today, so a change to an address that should not have moved fails
+            // here instead of reaching a box. See
+            // `an_environment_that_names_no_address_renders_what_this_stack_always_rendered`.
+            admin_listen: "127.0.0.1:9093".to_owned(),
             admin_token: "5c4b3a2f1e0d".to_owned(),
-            tls_listen: TLS_LISTEN.to_owned(),
+            tls_listen: "0.0.0.0:5061".to_owned(),
             // This scratch writes no registration token, so neither the carriers nor the trunks to
             // register to are served, and neither block is rendered.
             gateway_url: None,
@@ -443,6 +558,7 @@ mod tests {
         init(
             &scratch.secrets(),
             &scratch.config(),
+            &Namespace::from_environment(),
             "192.0.2.10",
             proxy_cidrs(),
             Vec::new(),
@@ -467,6 +583,7 @@ mod tests {
         init(
             &scratch.secrets(),
             &scratch.config(),
+            &Namespace::from_environment(),
             "192.0.2.10",
             proxy_cidrs(),
             carriers.clone(),
@@ -499,6 +616,7 @@ mod tests {
         init(
             &scratch.secrets(),
             &scratch.config(),
+            &Namespace::from_environment(),
             "192.0.2.10",
             proxy_cidrs(),
             Vec::new(),
@@ -530,6 +648,7 @@ mod tests {
             init(
                 &scratch.secrets(),
                 &scratch.config(),
+                &Namespace::from_environment(),
                 "192.0.2.10",
                 proxy_cidrs(),
                 Vec::new(),
@@ -539,6 +658,146 @@ mod tests {
             let written = scratch.written();
             assert!(!written.contains("apiban"), "{key:?} rendered:\n{written}");
             assert_eq!(written, render(&rendered_telephony()).expect("render"));
+        }
+    }
+
+    /// The claim the live deployment rests on: neither address variable set renders exactly the addresses
+    /// this stack has always used. Written as literals rather than against the constants, so moving a
+    /// constant cannot move the expectation with it.
+    #[test]
+    fn an_environment_that_names_no_address_renders_what_this_stack_always_rendered() {
+        let namespace = Namespace::from_environment();
+        assert_eq!(namespace.sip_listen, "0.0.0.0:5060");
+        assert_eq!(namespace.metrics_listen, "0.0.0.0:8888");
+        assert_eq!(namespace.control_listen, "127.0.0.1:9092");
+        assert_eq!(namespace.admin_listen, "127.0.0.1:9093");
+        assert_eq!(namespace.engine_address, "127.0.0.1:8081");
+        assert_eq!(namespace.hep_endpoint, "127.0.0.1:9060");
+        assert_eq!(namespace.internal_url, "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn a_named_address_moves_every_listener_and_every_peer_on_it() {
+        // One address for both, which is the host-namespace end-to-end run's shape: the whole stack sits
+        // on one loopback address of its own, so a second run on another one collides with none of it.
+        // Every field is asserted, because a listener left behind on 127.0.0.1 is exactly the collision
+        // this exists to remove, and it would collide silently.
+        let namespace = Namespace::new("127.0.0.9", "127.0.0.9");
+        assert_eq!(namespace.sip_listen, "127.0.0.9:5060");
+        assert_eq!(namespace.metrics_listen, "127.0.0.9:8888");
+        assert_eq!(namespace.control_listen, "127.0.0.9:9092");
+        assert_eq!(namespace.admin_listen, "127.0.0.9:9093");
+        assert_eq!(namespace.engine_address, "127.0.0.9:8081");
+        assert_eq!(namespace.hep_endpoint, "127.0.0.9:9060");
+        assert_eq!(namespace.internal_url, "http://127.0.0.9:8080");
+    }
+
+    #[test]
+    fn the_sip_face_and_the_namespace_address_move_apart() {
+        // The positive control for the test above: with one address named and not the other, only the
+        // listeners that belong to it move. Without this, a single variable driving everything would pass
+        // that test identically and the two concepts would not be distinguishable.
+        let namespace = Namespace::new("198.51.100.7", TELEPHONY_ADDRESS);
+        assert_eq!(namespace.sip_listen, "198.51.100.7:5060");
+        assert_eq!(namespace.metrics_listen, "198.51.100.7:8888");
+        assert_eq!(namespace.control_listen, "127.0.0.1:9092");
+        assert_eq!(namespace.internal_url, "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn a_named_address_reaches_the_file_siphon_sip_reads() {
+        // The end of the wiring, in one process: an address that is not this stack's default comes out the
+        // other side in the document siphon-sip loads. Without this, everything above could pass while the
+        // Namespace was built and then dropped on the floor — which is exactly the shape of a stub.
+        let scratch = Scratch::new("named-address")
+            .with_secrets()
+            .with_internal_token();
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &Namespace::new("127.0.77.1", "127.0.77.1"),
+            "127.0.77.1",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+        )
+        .expect("init");
+        let written = scratch.written();
+        for expected in [
+            "127.0.77.1:5060",
+            "127.0.77.1:8888",
+            "127.0.77.1:9092",
+            "127.0.77.1:9093",
+            "127.0.77.1:8081",
+            "127.0.77.1:9060",
+            "http://127.0.77.1:8080/internal/gateways",
+        ] {
+            assert!(
+                written.contains(expected),
+                "{expected} never reached the file:\n{written}"
+            );
+        }
+        // And none of them was left behind on the address it would have used by default. This half is what
+        // makes the test discriminating: a renderer that wrote both would satisfy the loop above, and one
+        // listener left on 127.0.0.1 is exactly the collision a per-run address exists to remove.
+        for stale in [
+            "0.0.0.0:5060",
+            "0.0.0.0:8888",
+            "127.0.0.1:9092",
+            "127.0.0.1:9093",
+            "127.0.0.1:8081",
+            "127.0.0.1:9060",
+            "http://127.0.0.1:8080",
+        ] {
+            assert!(
+                !written.contains(stale),
+                "{stale} did not move with the namespace:\n{written}"
+            );
+        }
+        // The internal TLS hop is deliberately NOT in either list: it has a variable of its own
+        // (SIPHON_PBX_SIP_TLS_LISTEN, which the host-namespace layer sets), because the proxy reaches it
+        // from another container in one shape and over loopback in the other. So it is still on every
+        // interface here, and that is correct.
+        assert!(written.contains("0.0.0.0:5061"), "{written}");
+    }
+
+    #[test]
+    fn a_variable_set_to_nothing_is_a_variable_that_was_not_set() {
+        // An unset compose variable arrives as an empty string, so the two have to mean one thing, or a
+        // stack composed without the host-namespace layer would render ":5060" and bind nothing.
+        for configured in [None, Some(String::new()), Some("   ".to_owned())] {
+            assert_eq!(chosen_address(configured.clone(), SIP_BIND), "0.0.0.0");
+        }
+        assert_eq!(
+            chosen_address(Some("  127.0.0.9  ".to_owned()), SIP_BIND),
+            "127.0.0.9"
+        );
+    }
+
+    #[test]
+    fn an_ipv6_address_keeps_its_port_separable_from_it() {
+        // Three of these listeners fail quietly on an address siphon-sip cannot parse — it logs the value
+        // and starts nothing — so the brackets go on here rather than being asked for.
+        assert_eq!(socket_address("::1", SIP_PORT), "[::1]:5060");
+        assert_eq!(socket_address("[::1]", SIP_PORT), "[::1]:5060");
+        assert_eq!(socket_address("127.0.0.9", SIP_PORT), "127.0.0.9:5060");
+    }
+
+    #[test]
+    fn the_host_namespace_layer_passes_the_variables_the_addresses_are_read_from() {
+        // The one wiring mistake a unit test can catch and a running stack would hide: a variable spelled
+        // one way here and another in the compose file is an address an operator sets and nothing reads.
+        // The host-namespace layer is the one that has to name them, since it is the shape where loopback
+        // is shared with everything else on the machine.
+        let compose = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/docker-compose.host.yml"),
+        )
+        .expect("the host-namespace compose file");
+        for variable in [SIP_BIND_VARIABLE, TELEPHONY_ADDRESS_VARIABLE] {
+            assert!(
+                compose.contains(&format!("{variable}: ${{{variable}:-")),
+                "{variable} is not passed into init-telephony"
+            );
         }
     }
 
@@ -566,6 +825,7 @@ mod tests {
             init(
                 &scratch.secrets(),
                 &scratch.config(),
+                &Namespace::from_environment(),
                 "192.0.2.10",
                 proxy_cidrs(),
                 Vec::new(),
@@ -577,6 +837,7 @@ mod tests {
             init(
                 &scratch.secrets(),
                 &scratch.config(),
+                &Namespace::from_environment(),
                 "192.0.2.10",
                 proxy_cidrs(),
                 Vec::new(),
@@ -590,6 +851,7 @@ mod tests {
             init(
                 &scratch.secrets(),
                 &scratch.config(),
+                &Namespace::from_environment(),
                 "192.0.2.10",
                 vec!["198.51.100.0/24".to_owned()],
                 Vec::new(),
@@ -602,6 +864,7 @@ mod tests {
             init(
                 &scratch.secrets(),
                 &scratch.config(),
+                &Namespace::from_environment(),
                 "198.51.100.7",
                 proxy_cidrs(),
                 Vec::new(),
@@ -625,6 +888,7 @@ mod tests {
         let error = init(
             &scratch.secrets(),
             &scratch.config(),
+            &Namespace::from_environment(),
             "192.0.2.10",
             proxy_cidrs(),
             Vec::new(),
@@ -643,6 +907,7 @@ mod tests {
                 init(
                     &scratch.secrets(),
                     &scratch.config(),
+                    &Namespace::from_environment(),
                     address,
                     proxy_cidrs(),
                     Vec::new(),
@@ -661,6 +926,7 @@ mod tests {
         let error = init(
             &scratch.secrets(),
             &scratch.config(),
+            &Namespace::from_environment(),
             "192.0.2.10",
             vec!["192.0.2.7".to_owned()],
             Vec::new(),

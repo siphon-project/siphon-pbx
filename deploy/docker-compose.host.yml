@@ -17,11 +17,36 @@
 # carrier or a browser must reach binds a public address** — SIP on 5060, the media window, and (in the
 # TLS layer) 80, 443 and 5061. Everything else binds loopback, and says so below.
 #
+# Two variables say which addresses those are, and every bind in this file is derived from one of them.
+# A deployment sets neither: the defaults are the addresses this shape has always used.
+#
+#   SIPHON_PBX_TELEPHONY_ADDRESS  (127.0.0.1) everything internal: the database, the console's listener,
+#                                 every metrics endpoint, the control plane, the admin API, the HEP
+#                                 collector, the internal TLS hop, and the four names below. Also read by
+#                                 init-telephony, which renders the matching addresses into siphon-sip's
+#                                 own configuration.
+#   SIPHON_PBX_SIP_BIND           (0.0.0.0) what faces the outside: siphon-sip's SIP listener and its
+#                                 Prometheus listener, and the media window the engine relays on.
+#
+# **Why they exist at all.** This shape has no network namespace of its own — that is the point of it —
+# so a second stack on the machine takes the same real ports as the first, and no amount of serialising
+# fixes that, because the two stacks are the collision. 127.0.0.0/8 is entirely local, so a stack that
+# must sit beside another takes an address out of it and derives everything from that instead. It is what
+# lets two host-namespace end-to-end runs share a machine: `deploy/e2e/telephony.sh` gives each run a
+# /24 of 127.0.0.0/8 and sets both variables from it.
+#
+# **The one place the end-to-end run differs from a deployment, stated here because a PR body is read
+# once.** A run sets SIPHON_PBX_SIP_BIND to its own loopback address, where a deployment leaves it
+# 0.0.0.0. So the SIP listener under test binds one address rather than every one. Nothing else about the
+# shape changes, every party in that run is on loopback anyway, and the deployment's default is what this
+# file renders when the variable is unset — but "what binds" is exactly what this job exists to check, so
+# the difference is worth knowing before reading a failure.
+#
 # Service names. Docker's DNS does not exist on the host network, so the four names the stack resolves
-# — `postgres`, `telephony-net`, `siphon-pbx` and `prometheus` — are mapped to loopback through
-# `extra_hosts`. That keeps siphon-sip's rendered configuration, the Caddyfile, the Prometheus scrape
-# config and siphon-pbx's own Prometheus URL identical in both shapes, rather than forking each of them
-# for this one.
+# — `postgres`, `telephony-net`, `siphon-pbx` and `prometheus` — are mapped to the internal address
+# through `extra_hosts`. That keeps siphon-sip's rendered configuration, the Caddyfile, the Prometheus
+# scrape config and siphon-pbx's own Prometheus URL identical in both shapes, rather than forking each of
+# them for this one.
 #
 # **A name added to the base stack has to be added here too**, and nothing says so until the shape is
 # run: `prometheus` was missed when the System view began reading rates, and the only symptom was one
@@ -35,7 +60,10 @@ services:
   # Loopback only: nothing outside this machine reads the database.
   postgres:
     network_mode: host
-    command: ["postgres", "-c", "listen_addresses=127.0.0.1"]
+    command:
+      - postgres
+      - -c
+      - listen_addresses=${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}
 
   init:
     network_mode: host
@@ -43,21 +71,30 @@ services:
   init-recordings:
     network_mode: host
 
+  # NOTE: `init-prompts` is missing from this list and is left that way here. It is a one-shot chown that
+  # needs no network at all, so it stays on the project's bridge while everything else is on the host's
+  # namespace — an inconsistency with the rule this file's header states, not a fault, and putting it right
+  # would change what a deployment brings up for reasons that have nothing to do with addressing.
   init-sip-tls:
     network_mode: host
 
   init-telephony:
     network_mode: host
     extra_hosts:
-      - "postgres:127.0.0.1"
+      - "postgres:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
     environment:
+      # The two addresses siphon-sip's own listeners are rendered from. Its SIP and metrics listeners take
+      # the outward-facing one; its control plane, its admin API, the engine it drives, the HEP collector
+      # it reports to and the siphon-pbx it polls carriers and trunks from take the internal one.
+      SIPHON_PBX_SIP_BIND: ${SIPHON_PBX_SIP_BIND:-0.0.0.0}
+      SIPHON_PBX_TELEPHONY_ADDRESS: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}
       # The proxy is this machine here, so the hop it re-encrypts onto has no business being reachable
       # from anywhere else — and 5061 is the proxy's, because that is the port a phone opens.
-      SIPHON_PBX_SIP_TLS_LISTEN: 127.0.0.1:5062
+      SIPHON_PBX_SIP_TLS_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:5062
       # And the proxy reaches it over loopback, so that is the only address to exempt from the abuse
       # controls. Said outright, because reading it off the routing table here would name the machine's
       # own LAN instead.
-      SIPHON_PBX_SIP_TLS_PROXY_CIDR: ${SIPHON_PBX_SIP_TLS_PROXY_CIDR:-127.0.0.1/32}
+      SIPHON_PBX_SIP_TLS_PROXY_CIDR: ${SIPHON_PBX_SIP_TLS_PROXY_CIDR:-${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}/32}
 
   # Holds nothing now. See the header.
   telephony-net:
@@ -68,37 +105,38 @@ services:
     ports: !reset []
     environment:
       # The console is reached through the TLS proxy, which is on this machine too.
-      SIPHON_PBX_LISTEN: 127.0.0.1:8080
-      SIPHON_PBX_METRICS_LISTEN: 127.0.0.1:9109
-      SIPHON_PBX_HEP_LISTEN: 127.0.0.1:9060
+      SIPHON_PBX_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8080
+      SIPHON_PBX_METRICS_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9109
+      SIPHON_PBX_HEP_LISTEN: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9060
     extra_hosts:
-      - "postgres:127.0.0.1"
-      # The System view reads its rates from Prometheus, which is on this machine here and binds loopback
-      # below. Mapped rather than overriding the URL, so the base stack's
+      - "postgres:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
+      # The System view reads its rates from Prometheus, which is on this machine here and binds the
+      # internal address below. Mapped rather than overriding the URL, so the base stack's
       # `SIPHON_PBX_PROMETHEUS_URL: http://prometheus:9090` is the same string in both shapes.
-      - "prometheus:127.0.0.1"
+      - "prometheus:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
 
-  # SIP on 5060 faces the world; its control plane and its metrics are already loopback in the
-  # configuration siphon-pbx renders, and its credential backend reaches Postgres by name.
+  # SIP faces the world on 5060; its control plane and its metrics are already the internal address in
+  # the configuration siphon-pbx renders, and its credential backend reaches Postgres by name.
   siphon-sip:
     network_mode: host
     extra_hosts:
-      - "postgres:127.0.0.1"
+      - "postgres:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"
 
   # The media window is bound, not published: that is the whole point of this layer. Restated in full
   # because a command is a list — keep it in step with docker-compose.telephony.yml, from which it
-  # differs only in the metrics address, which has no reason to leave this machine.
+  # differs only in the metrics address, which has no reason to leave this machine, and in binding the
+  # relay to the outward-facing address rather than to every one.
   siphon-rtp:
     network_mode: host
     command:
       - --control
-      - 127.0.0.1:8081
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8081
       - --control-secret-file
       - /secrets/media_engine_secret
       - --metrics-addr
-      - 127.0.0.1:9091
+      - ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9091
       - --relay-bind-ip
-      - 0.0.0.0
+      - ${SIPHON_PBX_SIP_BIND:-0.0.0.0}
       - --advertise-ip
       - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
       - --port-min
@@ -117,6 +155,6 @@ services:
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=30d
       - --web.enable-lifecycle
-      - --web.listen-address=127.0.0.1:9090
+      - --web.listen-address=${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9090
     extra_hosts:
-      - "telephony-net:127.0.0.1"
+      - "telephony-net:${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}"

@@ -150,9 +150,12 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 deploy="$(dirname "$here")"
 # HOST_NETWORK=1 runs the stack the way the deployment does: every service on the host's own network
-# namespace, nothing published (deploy/docker-compose.host.yml). That shape takes the machine's real
-# ports, so only one such run fits on a machine at a time — the CI job that uses it runs alone, and a
-# developer with anything on 5060, 8080, 9090 or the media window will see it refuse to bind.
+# namespace, nothing published (deploy/docker-compose.host.yml). That shape binds the machine's own
+# interfaces, so each such run takes an address in 127.0.0.0/8 of its own and derives every bind from it
+# (see the address block below). Several therefore fit on one machine, which is what let the CI job for
+# this shape drop its concurrency group. A developer with a WILDCARD bind on one of the stack's ports —
+# 0.0.0.0:5060 is the usual one, a softphone — will still see it refuse, because a wildcard holder blocks
+# every address for that port and no per-run address can get around it.
 host_network="${HOST_NETWORK:-0}"
 project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-e2e}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
@@ -168,24 +171,83 @@ BOT_PORT=9101
 REGISTRAR_PORT=5092
 run="$(date +%s)"
 
-# Every call comes from inside the stack, so siphon-sip advertises loopback.
-export SIPHON_PBX_SIP_ADDRESS=127.0.0.1
+# The address this run's stack answers on, and the address of a caller no trunk of it names.
+#
+# In the published-port shape the stack has a network namespace of its own, so loopback inside it is its
+# own: 127.0.0.1 is the whole of the topology and nothing below moves. On the host's own namespace loopback
+# is the machine's, shared with every other stack on it — which is why only one such run used to fit, and
+# why the CI job for that shape carried a global concurrency group that cancelled whoever was queued rather
+# than let two run. 127.0.0.0/8 is entirely local, so a host-namespace run takes a /24 out of it and
+# derives every bind from that: the stack answers on <prefix>.1, and <prefix>.2 is the stranger the
+# dropped-call steps call from. Two runs on different /24s share nothing, so no group is needed.
+#
+# The /24 is derived from the project name, so a re-run picks the same one, then walked forward until one
+# is genuinely free (pick_address.py — a checksum collides, and a silently shared address would read as a
+# product fault rather than as contention). SIPHON_PBX_E2E_ADDRESS forces the prefix instead, which is how
+# the collision control is written: two runs handed the same prefix must not both come up.
+#
+# What a per-run address does NOT buy, worth knowing before reading a bind failure: it separates runs from
+# each other, not from anything on the machine holding a wildcard bind on the same port. A process on
+# 0.0.0.0:5060 blocks every address for that port — which is precisely what this job used to do to its own
+# successor, and why moving the SIP listener off 0.0.0.0 is the half of this that matters.
+if [ "$host_network" = 1 ]; then
+  address_prefix="${SIPHON_PBX_E2E_ADDRESS:-}"
+  if [ -z "$address_prefix" ]; then
+    address_prefix="$(docker run --rm --network host \
+      --volume "$here/pick_address.py:/pick_address.py:ro" "$python_image" \
+      python /pick_address.py \
+      --start "$(($(cksum <<<"$project" | cut -d' ' -f1) % 254))")" || exit 1
+  fi
+  stack_address="$address_prefix.1"
+  stranger_address="$address_prefix.2"
+  printf 'this run has %s.0/24: the stack on %s, a stranger on %s\n' \
+    "$address_prefix" "$stack_address" "$stranger_address"
+  # siphon-sip's SIP and metrics listeners, and the address the engine relays media on, face this run's
+  # own address rather than every interface — the one way this differs from a deployment, which leaves
+  # SIPHON_PBX_SIP_BIND at 0.0.0.0. docker-compose.host.yml's header says why.
+  export SIPHON_PBX_SIP_BIND="$stack_address"
+  # And everything internal: the database, both metrics listeners, the control plane, the admin API, the
+  # HEP collector, the internal TLS hop and the names the configs resolve.
+  export SIPHON_PBX_TELEPHONY_ADDRESS="$stack_address"
+  # The DNS-named-trunk step needs a trunk whose host is a NAME, so that its addresses come from the sweep
+  # rather than from the row, and that name has to resolve to the address this run's calls come from.
+  # `localhost` does not once a run has an address of its own, so siphon-pbx is given one.
+  carrier_name=carrier.test
+  carrier_mapping=$'    extra_hosts:\n      - "carrier.test:'"$stack_address"'"'
+else
+  stack_address=127.0.0.1
+  stranger_address=127.0.0.2
+  # In this shape `localhost` is exactly the address these calls come from (RFC 6761), and it has to be:
+  # Docker REFUSES extra_hosts for a container that joins another's network namespace, which siphon-pbx
+  # does here — "conflicting options: custom host-to-IP mapping and the network mode", and the container
+  # does not start at all. So the name is forked by shape rather than the mapping being added in both.
+  carrier_name=localhost
+  carrier_mapping=""
+fi
+
+# Every call comes from inside the stack, so siphon-sip advertises the address that stack answers on.
+export SIPHON_PBX_SIP_ADDRESS="$stack_address"
 # The restart assertions observe the SDK handshake; a caller's warn-only filter hides it.
 export RUST_LOG=info
-# The compose files publish "<port>:<container port>"; "127.0.0.1:" as the port makes that
-# "127.0.0.1::<container port>", a free port on loopback that Docker picks.
-export SIPHON_PBX_PORT=127.0.0.1:
-export SIPHON_PBX_SIP_PORT=127.0.0.1:
-export SIPHON_PBX_HEP_PORT=127.0.0.1:
+# The compose files publish "<port>:<container port>"; the address with an empty port makes that
+# "<address>::<container port>", a free port on that address which Docker picks. Nothing publishes anything
+# in the host-namespace shape, so these are the published-port shape's alone.
+export SIPHON_PBX_PORT="$stack_address:"
+export SIPHON_PBX_SIP_PORT="$stack_address:"
+export SIPHON_PBX_HEP_PORT="$stack_address:"
 # Media ports cannot take a random host port the way the ports above do: the port the engine binds is
 # the port it advertises, so host and container port must be the same number. The project name picks
 # the window instead, keeping it below the ephemeral range, so this run, a tls.sh run and another
 # run of this script can all be up on one machine.
+#
+# So the media window is separated by the WINDOW and not by the address, in both shapes, and that predates
+# this run having an address at all. The window is what a port number has to agree on end to end; the
+# address the engine relays on follows this run's own anyway, which makes two runs doubly disjoint.
 media_base=$((30000 + $(cksum <<<"$project" | cut -d' ' -f1) % 160 * 16))
-export SIPHON_PBX_MEDIA_BIND=127.0.0.1:
+export SIPHON_PBX_MEDIA_BIND="$stack_address:"
 export SIPHON_PBX_MEDIA_PORT_MIN=$media_base
 export SIPHON_PBX_MEDIA_PORT_MAX=$((media_base + 15))
-export PROMETHEUS_PORT=127.0.0.1:
+export PROMETHEUS_PORT="$stack_address:"
 # The operator address. The organisation answers on office.test; curl sends both names to the port
 # the stack is published on, so no name has to resolve.
 export SIPHON_PBX_PUBLIC_URL=http://pbx.test:8080
@@ -194,6 +256,10 @@ port=""
 work="$(mktemp -d)"
 mkdir "$work/scenarios"
 # The image goes by the project's name too, so a stack never starts from an image another run built.
+#
+# In the host-namespace shape the layer also gives siphon-pbx the name the DNS-named trunk is reached by,
+# pointing at this run's own address (see the address block above for why, and for why only that shape has
+# it). Compose merges extra_hosts across layers, so it adds to the ones the host-namespace layer sets.
 image="siphon-pbx:$project"
 cat >"$work/image.yml" <<EOF
 services:
@@ -201,6 +267,7 @@ services:
     image: $image
   siphon-pbx:
     image: $image
+$carrier_mapping
   init-telephony:
     image: $image
   init-sip-tls:
@@ -278,7 +345,7 @@ trap 'exit 143' TERM
 request() {
   local host="$1" jar="$2" method="$3" path="$4" body="${5:-}"
   local arguments=(--silent --show-error --fail-with-body --cookie "$jar" --cookie-jar "$jar"
-    --resolve "$host:$port:127.0.0.1" --request "$method" --header "x-requested-with: siphon-pbx")
+    --resolve "$host:$port:$stack_address" --request "$method" --header "x-requested-with: siphon-pbx")
   if [ -n "$body" ]; then
     arguments+=(--header "content-type: application/json" --data "$body")
   fi
@@ -321,7 +388,7 @@ publish_flow() {
 # The prompt is the raw WAV body with an audio/wav content type, named in the query string.
 upload_prompt() {
   curl --silent --show-error --fail-with-body --cookie "$office_cookies" --cookie-jar "$office_cookies" \
-    --resolve "office.test:$port:127.0.0.1" --header "x-requested-with: siphon-pbx" \
+    --resolve "office.test:$port:$stack_address" --header "x-requested-with: siphon-pbx" \
     --header "content-type: audio/wav" --data-binary "@$2" \
     "http://office.test:$port/api/v1/prompts?name=$(uri_encoded "$1")" | jq -r .id
 }
@@ -374,8 +441,8 @@ place_call() {
   sed "s/EXPECTED_STATUS/$status/" "$here/invite_final_uac.xml" >"$work/scenarios/$scenario"
   if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-    -sf "/scenarios/$scenario" -i 127.0.0.1 -p 5070 -s "$number" -cid_str "$call_id" \
-    -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$log" 2>&1; then
+    -sf "/scenarios/$scenario" -i "$stack_address" -p 5070 -s "$number" -cid_str "$call_id" \
+    -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$log" 2>&1; then
     tail -n 40 "$log" >&2
     fail "the call to $number did not end in $status"
   fi
@@ -387,15 +454,16 @@ place_call() {
 # ours to suppress.
 #
 # The source address is a parameter because whether a call is dropped turns on its source and nothing else.
-# Once the loopback carrier trunk exists, 127.0.0.1 is a configured peer and no longer a stranger — but
-# 127.0.0.0/8 is all local, so another address in it is a source that trunk does not name.
+# Once the loopback carrier trunk exists, the address this stack answers on is a configured peer and no
+# longer a stranger — but this run holds a whole /24, so another address in it is a source that trunk does
+# not name, and it is not another run's stack either.
 place_dropped_call() {
-  local number="$1" call_id="$2" from="${3:-127.0.0.1}" log="$work/sipp-$call_id.log"
+  local number="$1" call_id="$2" from="${3:-$stack_address}" log="$work/sipp-$call_id.log"
   cp "$here/invite_dropped_uac.xml" "$work/scenarios/invite_dropped_uac.xml"
   if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/invite_dropped_uac.xml" -i "$from" -p 5080 -s "$number" -cid_str "$call_id" \
-    -m 1 -timeout 30s 127.0.0.1:5060 >"$log" 2>&1; then
+    -m 1 -timeout 30s "$stack_address:5060" >"$log" 2>&1; then
     tail -n 40 "$log" >&2
     fail "the call to $number got a final response, and it should have been dropped in silence"
   fi
@@ -404,10 +472,15 @@ place_dropped_call() {
 # metric <sample>: one Prometheus sample's value from siphon-pbx's own metrics listener. Nothing
 # publishes that port on purpose (docker-compose.yml says so), so it is read from inside the container —
 # with bash's own TCP redirection, since the runtime image carries no HTTP client.
+#
+# The address is passed in rather than written here: on the host's own namespace the container's loopback
+# is the machine's, and this run's siphon-pbx bound its own address in it, so 127.0.0.1 would reach
+# whatever else is on the machine or nothing at all.
 metric() {
   local sample="$1"
   compose exec -T siphon-pbx bash -c \
-    'exec 3<>/dev/tcp/127.0.0.1/9109; printf "GET /metrics HTTP/1.0\r\nHost: metrics\r\n\r\n" >&3; cat <&3' |
+    'exec 3<>/dev/tcp/"$1"/9109; printf "GET /metrics HTTP/1.0\r\nHost: metrics\r\n\r\n" >&3; cat <&3' \
+    metrics "$stack_address" |
     awk -v sample="$sample" '$1 == sample {print $2}'
 }
 
@@ -418,8 +491,8 @@ place_answered_call() {
   cp "$here/invite_answered_uac.xml" "$work/scenarios/invite_answered_uac.xml"
   if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-    -sf "/scenarios/invite_answered_uac.xml" -i 127.0.0.1 -p 5072 -s "$number" -cid_str "$call_id" \
-    -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$log" 2>&1; then
+    -sf "/scenarios/invite_answered_uac.xml" -i "$stack_address" -p 5072 -s "$number" -cid_str "$call_id" \
+    -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$log" 2>&1; then
     tail -n 40 "$log" >&2
     fail "the answered call to $number did not complete"
   fi
@@ -443,7 +516,7 @@ register_phone() {
   docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf /scenarios/register_uac.xml -inf /scenarios/register.csv -au "$extension" -ap "$password" \
-    -m 1 -timeout "$timeout" -i 127.0.0.1 -p "$port_local" 127.0.0.1:5060 \
+    -m 1 -timeout "$timeout" -i "$stack_address" -p "$port_local" "$stack_address:5060" \
     >"$work/sipp-register-$extension-$port_local.log" 2>&1
 }
 
@@ -460,7 +533,7 @@ subscribe_refused() {
   sed "${program[@]}" "$here/$scenario" >"$work/scenarios/$name.xml"
   printf 'SEQUENTIAL\n%s;%s;r%s\n' "$domain" "$resource" "$(date +%s%N)" >"$work/scenarios/$name.csv"
   local arguments=(-sf "/scenarios/$name.xml" -inf "/scenarios/$name.csv" -m 1 -timeout 30s
-    -i 127.0.0.1 -p 5078 127.0.0.1:5060)
+    -i "$stack_address" -p 5078 "$stack_address:5060")
   if [ -n "$username" ]; then
     arguments+=(-au "$username" -ap "$password")
   fi
@@ -533,13 +606,13 @@ captured() {
 # office_status <path>: the HTTP status the organisation's administrator gets for a GET of the path.
 office_status() {
   curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$office_cookies" \
-    --resolve "office.test:$port:127.0.0.1" "http://office.test:$port/api/v1$1"
+    --resolve "office.test:$port:$stack_address" "http://office.test:$port/api/v1$1"
 }
 
 # operator_status <path>: the HTTP status the operator gets for a GET of the path.
 operator_status() {
   curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$operator_cookies" \
-    --resolve "pbx.test:$port:127.0.0.1" "http://pbx.test:$port/api/v1$1"
+    --resolve "pbx.test:$port:$stack_address" "http://pbx.test:$port/api/v1$1"
 }
 
 # reset_password <reset-password arguments>: resets a forgotten password with the command, as whoever
@@ -692,23 +765,24 @@ done
   fail "the dropped call was written to the call log"
 
 step "a carrier configured by a DNS name, with no source network declared: the same number gets its 404"
-# The trunk shape nothing in the database names an address for. `localhost` is the one name that resolves
-# the same inside every container without a network (RFC 6761), and it resolves to the address these calls
-# come from. Nothing is looked up on the call's path: the addresses are resolved by a task of its own, which
-# creating the trunk asks to run at once rather than at the end of its interval.
+# The trunk shape nothing in the database names an address for. Its host is a name that resolves to the
+# address these calls come from: `localhost` where the stack has a namespace to itself, and a name mapped
+# onto siphon-pbx where it does not (the address block above explains why they differ). Nothing is looked
+# up on the call's path: the addresses are resolved by a task of its own, which creating the trunk asks to
+# run at once rather than at the end of its interval.
 resolutions="$(logged siphon-pbx 'resolved the addresses of the trunks named by DNS')"
-named_trunk="$(api_call POST /trunks '{
-  "name": "Carrier by name",
-  "direction": "inbound",
-  "host": "localhost",
-  "port": 5091,
-  "transport": "udp",
-  "authentication": "digest",
-  "username": "office-pbx",
-  "password": "carrier secret for the office",
-  "registers": false,
-  "source_networks": []
-}' | jq -r .id)"
+named_trunk="$(api_call POST /trunks "$(jq -cn --arg host "$carrier_name" '{
+  name: "Carrier by name",
+  direction: "inbound",
+  host: $host,
+  port: 5091,
+  transport: "udp",
+  authentication: "digest",
+  username: "office-pbx",
+  password: "carrier secret for the office",
+  registers: false,
+  source_networks: []
+}')" | jq -r .id)"
 [ -n "$named_trunk" ] && [ "$named_trunk" != null ] || fail "the trunk named by DNS was not created"
 wait_for_logged siphon-pbx "resolved the addresses of the trunks named by DNS" $((resolutions + 1))
 call_id="e2e-404-named-trunk-$run@example.invalid"
@@ -764,9 +838,9 @@ cp "$here/invite_auto_ring_voicemail_uac.xml" "$work/scenarios/invite_auto_ring_
 cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf "/scenarios/invite_auto_ring_voicemail_uac.xml" -i 127.0.0.1 -p 5073 -mi 127.0.0.1 -mp 6073 \
+  -sf "/scenarios/invite_auto_ring_voicemail_uac.xml" -i "$stack_address" -p 5073 -mi "$stack_address" -mp 6073 \
   -s 202 -cid_str "$call_id" \
-  -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   fail "the directly-dialled extension did not reach its own mailbox"
 fi
@@ -790,8 +864,8 @@ call_id="e2e-ext-no-mailbox-$run@example.invalid"
 cp "$here/invite_auto_ring_uac.xml" "$work/scenarios/invite_auto_ring_uac.xml"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf "/scenarios/invite_auto_ring_uac.xml" -i 127.0.0.1 -p 5074 -s 204 -cid_str "$call_id" \
-  -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  -sf "/scenarios/invite_auto_ring_uac.xml" -i "$stack_address" -p 5074 -s 204 -cid_str "$call_id" \
+  -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   fail "the call to an extension with no mailbox did not end in 480"
 fi
@@ -818,9 +892,9 @@ cp "$here/invite_menu_digit_uac.xml" "$work/scenarios/invite_menu_digit_uac.xml"
 cp "$here/menu_digit_one.pcap" "$work/scenarios/menu_digit_one.pcap"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf "/scenarios/invite_menu_digit_uac.xml" -i 127.0.0.1 -p 5079 -mi 127.0.0.1 -mp 6079 \
+  -sf "/scenarios/invite_menu_digit_uac.xml" -i "$stack_address" -p 5079 -mi "$stack_address" -mp 6079 \
   -s +15550104 -cid_str "$call_id" \
-  -m 1 -timeout 40s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  -m 1 -timeout 40s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   fail "the IVR menu call did not complete"
 fi
@@ -843,10 +917,15 @@ step "the engine allocates media inside the window the stack publishes"
 # engine says it bound, in its own call summary, rather than on the flags it was given.
 bound_ports=""
 escape="$(printf '\033')"
+# The address the engine says it bound, which is the address it was told to relay on: every interface in
+# the published-port shape, and this run's own address on the host's namespace, where every interface
+# would be shared with every other run. Its dots are escaped because this goes into a regular expression,
+# where an unescaped one matches any character and would quietly widen the assertion.
+media_bind="${SIPHON_PBX_SIP_BIND:-0.0.0.0}"
 for _ in $(seq 30); do
   # --no-color is compose's own colouring; the engine writes its fields in ANSI too.
   bound_ports="$(compose logs --no-color siphon-rtp | sed "s/${escape}\[[0-9;]*m//g" |
-    grep -o 'local=0\.0\.0\.0:[0-9]\+' | cut -d: -f2 | sort -u || true)"
+    grep -oE "local=${media_bind//./\\.}:[0-9]+" | cut -d: -f2 | sort -u || true)"
   [ -n "$bound_ports" ] && break
   sleep 1
 done
@@ -884,8 +963,8 @@ for ending in limit hash hangup; do
   call_id="e2e-voicemail-$ending-$run@example.invalid"
   docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-    -sf "/scenarios/$scenario" -i 127.0.0.1 -p 5075 -mi 127.0.0.1 -mp 6075 \
-    -s +15550103 -cid_str "$call_id" -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 \
+    -sf "/scenarios/$scenario" -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+    -s +15550103 -cid_str "$call_id" -m 1 -timeout 30s -timeout_error "$stack_address:5060" \
     >"$work/sipp-voicemail-$ending.log" 2>&1 || fail "voicemail $ending SIP call failed"
   record="$(call_record "$call_id")"
   jq -e '.outcome.outcome == "voicemail_left" and .outcome.duration_ms > 1000' <<<"$record" >/dev/null ||
@@ -980,8 +1059,8 @@ cp "$here/invite_voicemail_no_message_uac.xml" "$work/scenarios/invite_voicemail
 call_id="e2e-voicemail-silent-$run@example.invalid"
 docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/invite_voicemail_silent_uac.xml -i 127.0.0.1 -p 5078 -mi 127.0.0.1 -mp 6078 \
-  -s +15550105 -cid_str "$call_id" -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 \
+  -sf /scenarios/invite_voicemail_silent_uac.xml -i "$stack_address" -p 5078 -mi "$stack_address" -mp 6078 \
+  -s +15550105 -cid_str "$call_id" -m 1 -timeout 60s -timeout_error "$stack_address:5060" \
   >"$work/sipp-voicemail-silent.log" 2>&1 || {
   tail -n 40 "$work/sipp-voicemail-silent.log" >&2
   fail "the silent voicemail call failed"
@@ -997,8 +1076,8 @@ jq -e '.outcome.message | contains("could not be saved") | not' <<<"$record" >/d
 call_id="e2e-voicemail-nothing-$run@example.invalid"
 docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/invite_voicemail_no_message_uac.xml -i 127.0.0.1 -p 5079 -mi 127.0.0.1 -mp 6079 \
-  -s +15550105 -cid_str "$call_id" -m 1 -timeout 30s -timeout_error 127.0.0.1:5060 \
+  -sf /scenarios/invite_voicemail_no_message_uac.xml -i "$stack_address" -p 5079 -mi "$stack_address" -mp 6079 \
+  -s +15550105 -cid_str "$call_id" -m 1 -timeout 30s -timeout_error "$stack_address:5060" \
   >"$work/sipp-voicemail-nothing.log" 2>&1 || {
   tail -n 40 "$work/sipp-voicemail-nothing.log" >&2
   fail "the call that leaves no message failed"
@@ -1025,9 +1104,9 @@ step "a spoken menu hands the caller's audio to a bot and routes on what the bot
 # caller's voice may only cross a network in the clear to a written-out loopback address. A host process
 # would satisfy neither in the published-port shape.
 bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://127.0.0.1:$BOT_PORT/stream" --arg secret "$bot_secret" \
+api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://$stack_address:$BOT_PORT/stream" --arg secret "$bot_secret" \
   '{endpoint: $endpoint, secret: $secret}')" |
-  jq -e '.endpoint_host == "127.0.0.1" and .has_secret == true and .is_protected == true' >/dev/null ||
+  jq -e --arg host "$stack_address" '.endpoint_host == $host and .has_secret == true and .is_protected == true' >/dev/null ||
   fail "the organisation's voice bot was not configured"
 
 # Every port its own hang-up, so the path trace says which one the call took rather than only that it
@@ -1066,9 +1145,9 @@ cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 # every step that needs a bot rather than once: one step deletes the bot on purpose, so a step that assumed
 # an earlier one had configured it would fail for a reason that has nothing to do with what it tests.
 configure_stub_bot() {
-  api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://127.0.0.1:$BOT_PORT/stream" \
+  api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://$stack_address:$BOT_PORT/stream" \
     --arg secret "$bot_secret" '{endpoint: $endpoint, secret: $secret}')" |
-    jq -e '.endpoint_host == "127.0.0.1" and .has_secret == true' >/dev/null ||
+    jq -e --arg host "$stack_address" '.endpoint_host == $host and .has_secret == true' >/dev/null ||
     fail "the organisation's voice bot was not configured"
 }
 
@@ -1084,8 +1163,8 @@ serve_one_bot_call() {
   esac
   bot_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$python_image" \
-    python /scenarios/stub_bot.py --host 127.0.0.1 --port "$BOT_PORT" \
-    --pbx "http://127.0.0.1:8080" --secret "$bot_secret" \
+    python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+    --pbx "http://$stack_address:8080" --secret "$bot_secret" \
     --report "$reported" $flags --listen-secs 4 --linger-secs 1 --calls 1)"
   local listening=""
   for _ in $(seq 40); do
@@ -1101,9 +1180,9 @@ serve_one_bot_call() {
   }
   if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-    -sf "/scenarios/$scenario" -i 127.0.0.1 -p 5083 -mi 127.0.0.1 -mp 6083 \
+    -sf "/scenarios/$scenario" -i "$stack_address" -p 5083 -mi "$stack_address" -mp 6083 \
     -s "$number" -cid_str "$call_id" \
-    -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
     tail -n 40 "$work/sipp-$call_id.log" >&2
     docker logs "$bot_container" 2>&1 | tail -n 20 >&2
     fail "the call to the spoken menu did not complete"
@@ -1340,7 +1419,7 @@ step "a bot cannot read or report on a call without the organisation's secret"
 # The session token in the address names a call and grants nothing; the secret is the credential. Both
 # halves are checked here, and a wrong one is answered exactly as an unknown token is — otherwise a bot
 # could tell which tokens exist.
-api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://127.0.0.1:$BOT_PORT/stream" --arg secret "$bot_secret" \
+api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://$stack_address:$BOT_PORT/stream" --arg secret "$bot_secret" \
   '{endpoint: $endpoint, secret: $secret}')" >/dev/null
 for attempt in "no-secret" "wrong-secret"; do
   case "$attempt" in
@@ -1348,7 +1427,7 @@ for attempt in "no-secret" "wrong-secret"; do
     *) authorization="Authorization: Bearer not-the-secret" ;;
   esac
   status="$(curl --silent --output /dev/null --write-out '%{http_code}' \
-    --resolve "office.test:$port:127.0.0.1" ${authorization:+--header "$authorization"} \
+    --resolve "office.test:$port:$stack_address" ${authorization:+--header "$authorization"} \
     "http://office.test:$port/voice/sessions/0123456789abcdef0123456789abcdef")"
   [ "$status" = 404 ] || fail "a brief read with $attempt answered $status, not 404"
 done
@@ -1389,7 +1468,7 @@ rendered_admin="$(compose run --rm --no-deps -T --entrypoint sh init-telephony \
   -c 'sed -n "/^admin:/,/^[a-z]/p" /siphon-sip/siphon.yaml')" ||
   fail "siphon-sip's rendered configuration could not be read back"
 printf '%s\n' "$rendered_admin" >"$work/rendered-admin.yaml"
-grep -q 'listen: 127.0.0.1:9093' <<<"$rendered_admin" ||
+grep -q "listen: $stack_address:9093" <<<"$rendered_admin" ||
   fail "the rendered admin block does not listen where siphon-pbx looks: $rendered_admin"
 # The one field whose absence would leave every read open. It defaults to false upstream, so a token
 # without it gates the DELETEs alone and hands the registration list to anything in the namespace.
@@ -1428,7 +1507,7 @@ fi
 admin_probe() {
   docker run --rm $(sipp_network) \
     --volume "$here/admin_probe.py:/admin_probe.py:ro" "$python_image" \
-    python3 /admin_probe.py "$1" "$2" "${3:-}"
+    python3 /admin_probe.py "http://$stack_address:9093" "$1" "$2" "${3:-}"
 }
 unauthenticated="$(admin_probe GET /admin/registrations)"
 [ "$unauthenticated" = 401 ] ||
@@ -1523,8 +1602,8 @@ step "a ringing call is listed with the leg it is ringing, and an operator ends 
 sed 's/EXPECTED_STATUS/603/' "$here/invite_final_uac.xml" >"$work/scenarios/invite_ringing.xml"
 ringing_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/invite_ringing.xml -i 127.0.0.1 -p 5079 -s "+15550101" \
-  -cid_str "e2e-live-$run" -m 1 -timeout 40s -timeout_error 127.0.0.1:5060)"
+  -sf /scenarios/invite_ringing.xml -i "$stack_address" -p 5079 -s "+15550101" \
+  -cid_str "e2e-live-$run" -m 1 -timeout 40s -timeout_error "$stack_address:5060")"
 
 live_call=""
 for _ in $(seq 60); do
@@ -1576,7 +1655,7 @@ done
 [ "$gone" = true ] || fail "the call is still listed after it was ended"
 # And ending it again says siphon-sip's own reason rather than claiming success a second time.
 again="$(curl --silent --output /dev/null --write-out '%{http_code}' \
-  --cookie "$operator_cookies" --resolve "pbx.test:$port:127.0.0.1" \
+  --cookie "$operator_cookies" --resolve "pbx.test:$port:$stack_address" \
   --request POST --header 'x-requested-with: siphon-pbx' --header 'content-type: application/json' \
   --data "$(jq -cn --arg id "e2e-live-$run" '{call_id: $id}')" \
   "http://pbx.test:$port/api/v1/operator/system/calls/hangup")"
@@ -1599,7 +1678,7 @@ operator_call GET /operator/system/registrations |
   fail "the binding is still registered after it was dropped"
 # Dropping it again says siphon-sip's own reason, with its own status, rather than claiming success.
 again="$(curl --silent --output /dev/null --write-out '%{http_code}' \
-  --cookie "$operator_cookies" --resolve "pbx.test:$port:127.0.0.1" \
+  --cookie "$operator_cookies" --resolve "pbx.test:$port:$stack_address" \
   --request DELETE --header 'x-requested-with: siphon-pbx' --header 'content-type: application/json' \
   --data "$(jq -cn --arg aor "$listed_aor" '{aor: $aor}')" \
   "http://pbx.test:$port/api/v1/operator/system/registrations")"
@@ -1670,19 +1749,19 @@ done
 be tied to the phone placing it"
 api_call PUT /organisation/dialling-plan \
   '{"plan":{"country_code":"1","national_prefix":"1","international_prefix":"011"}}' >/dev/null
-carrier_trunk="$(api_call POST /trunks '{
-  "name": "Loopback carrier",
-  "direction": "outbound",
-  "host": "127.0.0.1",
-  "port": 5090,
-  "transport": "udp",
-  "authentication": "ip",
-  "source_networks": ["127.0.0.1"]
-}' | jq -r .id)"
+carrier_trunk="$(api_call POST /trunks "$(jq -cn --arg host "$stack_address" '{
+  name: "Loopback carrier",
+  direction: "outbound",
+  host: $host,
+  port: 5090,
+  transport: "udp",
+  authentication: "ip",
+  source_networks: [$host]
+}')" | jq -r .id)"
 [ -n "$carrier_trunk" ] && [ "$carrier_trunk" != null ] || fail "the loopback carrier trunk was not created"
 
 step "the same unclaimed number, now that a trunk is configured at its source: 404 comes back"
-# The trunk above declares 127.0.0.1 as a source network, so every call in this stack now comes from a
+# The trunk above declares this run's own address as a source network, so every call in this stack comes from a
 # configured peer. The identical INVITE that was dropped at the top of this run must be refused properly
 # now: a carrier offering a number we do not host needs the 404, or it retries and then marks us down.
 # This is the same assertion the drop step makes, with only the relationship changed.
@@ -1720,16 +1799,16 @@ cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 carrier_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/carrier_uas.xml \
-  -i 127.0.0.1 -p 5090 -mi 127.0.0.1 -mp 6090 \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 \
   -m 10 -timeout 120s)"
 call_id="e2e-out-$run@example.invalid"
 engine_lines_before="$(engine_log | wc -l)"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_out_nat_uac.xml \
-  -i 127.0.0.1 -p 5075 -mi 127.0.0.1 -mp 6075 \
+  -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
   -s +15550188 -cid_str "$call_id" \
-  -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   docker logs "$carrier_container" >"$work/sipp-carrier.log" 2>&1 || true
   tail -n 40 "$work/sipp-carrier.log" >&2
@@ -1757,7 +1836,9 @@ far_out="$(leg_field far packets_out)"
 [ -n "$near_in" ] && [ -n "$near_dropped" ] && [ -n "$far_in" ] && [ -n "$far_out" ] ||
   fail "siphon-rtp's per-leg summary is missing the counters this step reads: $call_legs"
 # The far leg is the SIPp carrier's own media socket, so the call this step reads is the call it placed.
-printf '%s\n' "$call_legs" | grep 'leg="far"' | grep -q 'remote=127\.0\.0\.1:6090' ||
+# The carrier was started on this run's address, so that is the address to expect; its dots are escaped
+# because this is a regular expression, where an unescaped one matches any character.
+printf '%s\n' "$call_legs" | grep 'leg="far"' | grep -q "remote=${stack_address//./\\.}:6090" ||
   fail "the far leg of the call out is not the carrier's media socket: $call_legs"
 [ "$far_in" -gt 0 ] ||
   fail "the carrier sent no media, so the reverse direction proves nothing: $call_legs"
@@ -1862,12 +1943,13 @@ for claimed in "+15550100:$hang_up_flow" "15550146:$block_flow" "15550145:$direc
     fail "$number stopped reaching the flow that claims it once a catch-all existed: $record"
 done
 # AND THE ONE THAT MATTERS: a catch-all must not make this stack answer an enumeration sweep again. The
-# loopback carrier declares 127.0.0.1 only, so 127.0.0.2 is a source no trunk names — a stranger, which is
+# loopback carrier declares this run's own address only, so the second address in this run's /24 is a
+# source no trunk names — a stranger, which is
 # owed nothing whatever the organisation's catch-all says. A stranger has no organisation here for a
 # catch-all to belong to, and that is why.
 dropped_before="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
 call_id="e2e-stranger-vs-catch-all-$run@example.invalid"
-place_dropped_call +15550199 "$call_id" 127.0.0.2
+place_dropped_call +15550199 "$call_id" "$stranger_address"
 for _ in $(seq 20); do
   dropped_after="$(metric 'siphon_pbx_calls_ended_total{outcome="dropped"}')"
   [ "$dropped_after" != "$dropped_before" ] && break
@@ -1933,9 +2015,9 @@ engine_lines_before="$(engine_log | wc -l)"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_anchor_nat_uac.xml \
-  -i 127.0.0.1 -p 5078 -mi 127.0.0.1 -mp 6078 \
+  -i "$stack_address" -p 5078 -mi "$stack_address" -mp 6078 \
   -s 202 -cid_str "$call_id" \
-  -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   fail "the call from a phone behind NAT to an offline extension did not reach its mailbox"
 fi
@@ -2037,14 +2119,14 @@ rm -f "$work"/carrier/carrier_uas_*_messages.log
 carrier_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
   "$sipp_image" -sf /carrier/carrier_uas.xml \
-  -i 127.0.0.1 -p 5090 -mi 127.0.0.1 -mp 6090 -m 10 -timeout 120s -trace_msg)"
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
 call_id="e2e-divert-$run@example.invalid"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_divert_uac.xml \
-  -i 127.0.0.1 -p 5076 -mi 127.0.0.1 -mp 6076 \
+  -i "$stack_address" -p 5076 -mi "$stack_address" -mp 6076 \
   -s +15550166 -cid_str "$call_id" \
-  -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   docker logs "$carrier_container" >"$work/sipp-carrier-divert.log" 2>&1 || true
   tail -n 40 "$work/sipp-carrier-divert.log" >&2
@@ -2054,7 +2136,9 @@ invite="$(diverted_invite)"
 docker rm --force "$carrier_container" >/dev/null 2>&1 || true
 # The chain, in the order RFC 7044 orders it: the number the call came in on, carrying the cause it moved
 # on for, then the number it was forwarded to. The cause is the one the reason names — 408 for no answer.
-grep -qE '^History-Info: <sip:\+15550166@office\.test\?Reason=SIP%3Bcause%3D408>;index=1, <sip:\+15550199@127\.0\.0\.1(:5090)?>;index=2$' \
+# The second hop names the carrier trunk's own host, which is this run's address, so its dots are escaped
+# rather than left to match any character.
+grep -qE "^History-Info: <sip:\+15550166@office\.test\?Reason=SIP%3Bcause%3D408>;index=1, <sip:\+15550199@${stack_address//./\\.}(:5090)?>;index=2\$" \
   <<<"$invite" || fail "the carrier's INVITE carries no History-Info chain: $invite"
 # And the deprecated header most carriers actually parse, in its own spelling of the reason.
 grep -qE '^Diversion: <sip:\+15550166@office\.test>;reason=no-answer;counter=1$' <<<"$invite" ||
@@ -2092,29 +2176,29 @@ step "a carrier that takes only one of the two diversion headers is sent only th
 # The knob, on the wire. A carrier that chokes on one of them is a real failure mode, and the way round it
 # has to be a setting rather than a release. Narrowing the trunk and placing the same call again must drop
 # Diversion and keep History-Info; the step above is the positive control that both were there before.
-api_call PUT "/trunks/$carrier_trunk" '{
-  "name": "Loopback carrier",
-  "direction": "outbound",
-  "host": "127.0.0.1",
-  "port": 5090,
-  "transport": "udp",
-  "authentication": "ip",
-  "diversion_headers": "history_info",
-  "source_networks": ["127.0.0.1"]
-}' | jq -e '.diversion_headers == "history_info"' >/dev/null ||
+api_call PUT "/trunks/$carrier_trunk" "$(jq -cn --arg host "$stack_address" '{
+  name: "Loopback carrier",
+  direction: "outbound",
+  host: $host,
+  port: 5090,
+  transport: "udp",
+  authentication: "ip",
+  diversion_headers: "history_info",
+  source_networks: [$host]
+}')" | jq -e '.diversion_headers == "history_info"' >/dev/null ||
   fail "the trunk would not take the narrowed set of diversion headers"
 rm -f "$work"/carrier/carrier_uas_*_messages.log
 carrier_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
   "$sipp_image" -sf /carrier/carrier_uas.xml \
-  -i 127.0.0.1 -p 5090 -mi 127.0.0.1 -mp 6090 -m 10 -timeout 120s -trace_msg)"
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
 call_id="e2e-divert-narrowed-$run@example.invalid"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_divert_uac.xml \
-  -i 127.0.0.1 -p 5077 -mi 127.0.0.1 -mp 6077 \
+  -i "$stack_address" -p 5077 -mi "$stack_address" -mp 6077 \
   -s +15550166 -cid_str "$call_id" \
-  -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   fail "the forwarded call did not complete with the narrowed trunk"
 fi
@@ -2191,8 +2275,8 @@ printf 'SEQUENTIAL\noffice.test;202;r%s\n' "$(date +%s%N)" >"$work/scenarios/sub
 docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" \
   "$sipp_image" \
   -sf /scenarios/subscribe_mwi_uac.xml -inf /scenarios/subscribe_mwi.csv \
-  -au 202 -ap "$password_202" -m 1 -timeout 180s -i 127.0.0.1 -p 5076 \
-  -trace_err -error_file /out/sipp-subscribe-mwi-errors.log 127.0.0.1:5060 \
+  -au 202 -ap "$password_202" -m 1 -timeout 180s -i "$stack_address" -p 5076 \
+  -trace_err -error_file /out/sipp-subscribe-mwi-errors.log "$stack_address:5060" \
   >"$work/sipp-subscribe-mwi.log" 2>&1 &
 subscriber=$!
 wait_for_logged siphon-sip "message-summary subscription 202@office.test" 1
@@ -2203,9 +2287,9 @@ wait_for_logged siphon-sip "message-summary subscription 202@office.test" 1
 cp "$here/invite_auto_ring_voicemail_uac.xml" "$work/scenarios/invite_auto_ring_voicemail_uac.xml"
 cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/invite_auto_ring_voicemail_uac.xml -i 127.0.0.1 -p 5077 -mi 127.0.0.1 -mp 6077 \
+  -sf /scenarios/invite_auto_ring_voicemail_uac.xml -i "$stack_address" -p 5077 -mi "$stack_address" -mp 6077 \
   -s 202 -cid_str "e2e-voicemail-mwi-$run@example.invalid" -m 1 -timeout 30s \
-  -timeout_error 127.0.0.1:5060 >"$work/sipp-voicemail-mwi.log" 2>&1 ||
+  -timeout_error "$stack_address:5060" >"$work/sipp-voicemail-mwi.log" 2>&1 ||
   fail "the call that leaves a message in 202's own mailbox failed"
 for _ in $(seq 30); do
   [ "$(api_call GET "/mailboxes/$own_202/messages" | jq length)" = 1 ] && break
@@ -2237,7 +2321,7 @@ case "$provisioning_url" in
 esac
 provisioning_path="/provision/${provisioning_url##*/provision/}"
 provisioning_document="$(curl --silent --show-error --fail-with-body \
-  --resolve "office.test:$port:127.0.0.1" "http://office.test:$port$provisioning_path")" ||
+  --resolve "office.test:$port:$stack_address" "http://office.test:$port$provisioning_path")" ||
   fail "the provisioning link did not answer"
 expected_ha1="$(printf '201:office.test:%s' "$password_201" | md5sum | cut -d' ' -f1)"
 grep -qF "<entry name=\"ha1\" overwrite=\"true\">$expected_ha1</entry>" <<<"$provisioning_document" ||
@@ -2250,18 +2334,18 @@ if grep -qF "$password_201" <<<"$provisioning_document"; then
   fail "the provisioning document carries the password itself, not only its digest"
 fi
 # Spent on the way out: the same link a second time is nothing.
-if curl --silent --fail --resolve "office.test:$port:127.0.0.1" \
+if curl --silent --fail --resolve "office.test:$port:$stack_address" \
   "http://office.test:$port$provisioning_path" >/dev/null 2>&1; then
   fail "the provisioning link worked a second time"
 fi
 # And a browser page cannot quietly spend one.
 fresh_url="$(api_call POST /extensions/201/provisioning | jq -r .url)"
 fresh_path="/provision/${fresh_url##*/provision/}"
-if curl --silent --fail --resolve "office.test:$port:127.0.0.1" \
+if curl --silent --fail --resolve "office.test:$port:$stack_address" \
   --header "origin: http://elsewhere.test" "http://office.test:$port$fresh_path" >/dev/null 2>&1; then
   fail "a request carrying an Origin spent a provisioning link"
 fi
-curl --silent --show-error --fail-with-body --resolve "office.test:$port:127.0.0.1" \
+curl --silent --show-error --fail-with-body --resolve "office.test:$port:$stack_address" \
   "http://office.test:$port$fresh_path" >/dev/null ||
   fail "the link a page could not spend stopped working"
 
@@ -2333,15 +2417,15 @@ cp "$here/invite_ring_answered_uac.xml" "$work/scenarios/invite_ring_answered_ua
 phone_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/phone_answers_uas.xml \
-  -i 127.0.0.1 -p 5081 -mi 127.0.0.1 -mp 6081 \
+  -i "$stack_address" -p 5081 -mi "$stack_address" -mp 6081 \
   -m 1 -timeout 120s)"
 call_id="e2e-legs-$run@example.invalid"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_ring_answered_uac.xml \
-  -i 127.0.0.1 -p 5085 -mi 127.0.0.1 -mp 6085 \
+  -i "$stack_address" -p 5085 -mi "$stack_address" -mp 6085 \
   -s +15550111 -cid_str "$call_id" \
-  -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   docker logs "$phone_container" 2>&1 | tail -n 40 >&2
   docker rm --force "$phone_container" >/dev/null 2>&1 || true
@@ -2419,15 +2503,15 @@ prompt_ring_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
 phone_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/phone_answers_bridged_uas.xml \
-  -i 127.0.0.1 -p 5081 -mi 127.0.0.1 -mp 6110 \
+  -i "$stack_address" -p 5081 -mi "$stack_address" -mp 6110 \
   -m 1 -timeout 120s)"
 call_id="e2e-prompt-ring-$run@example.invalid"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_prompt_then_ring_uac.xml \
-  -i 127.0.0.1 -p 5086 -mi 127.0.0.1 -mp 6114 \
+  -i "$stack_address" -p 5086 -mi "$stack_address" -mp 6114 \
   -s +15550112 -cid_str "$call_id" \
-  -m 1 -timeout 90s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   docker logs "$phone_container" 2>&1 | tail -n 40 >&2
   docker rm --force "$phone_container" >/dev/null 2>&1 || true
@@ -2476,20 +2560,20 @@ group_prompt_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
 phone_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/phone_answers_bridged_uas.xml \
-  -i 127.0.0.1 -p 5081 -mi 127.0.0.1 -mp 6110 \
+  -i "$stack_address" -p 5081 -mi "$stack_address" -mp 6110 \
   -m 1 -timeout 120s)"
 other_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/phone_rings_on_uas.xml \
-  -i 127.0.0.1 -p 5082 -mi 127.0.0.1 -mp 6118 \
+  -i "$stack_address" -p 5082 -mi "$stack_address" -mp 6118 \
   -m 1 -timeout 120s)"
 call_id="e2e-prompt-group-$run@example.invalid"
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_prompt_then_ring_uac.xml \
-  -i 127.0.0.1 -p 5086 -mi 127.0.0.1 -mp 6122 \
+  -i "$stack_address" -p 5086 -mi "$stack_address" -mp 6122 \
   -s +15550113 -cid_str "$call_id" \
-  -m 1 -timeout 90s -timeout_error 127.0.0.1:5060 >"$work/sipp-$call_id.log" 2>&1; then
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   docker logs "$phone_container" 2>&1 | tail -n 40 >&2
   docker logs "$other_container" 2>&1 | tail -n 40 >&2
@@ -2521,7 +2605,7 @@ registrations="$(logged siphon-sip "registered successfully")"
 registrar_password="a shared secret only the database holds"
 registrar_container="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$python_image" \
-  python /scenarios/fake_registrar.py --host 127.0.0.1 --port "$REGISTRAR_PORT" \
+  python /scenarios/fake_registrar.py --host "$stack_address" --port "$REGISTRAR_PORT" \
   --realm carrier.example --username office-pbx --password "$registrar_password" --seconds 240)"
 listening=""
 for _ in $(seq 40); do
@@ -2540,10 +2624,11 @@ done
 # has to find it by reading siphon-pbx. The password goes nowhere but the database, sealed, so the
 # registrar accepting a digest over it is proof that it came back out over the provisioning route.
 registering_trunk="$(api_call POST /trunks "$(jq -cn \
-  --arg password "$registrar_password" --argjson port "$REGISTRAR_PORT" '{
+  --arg password "$registrar_password" --argjson port "$REGISTRAR_PORT" \
+  --arg host "$stack_address" '{
   name: "Carrier we register to",
   direction: "inbound",
-  host: "127.0.0.1",
+  host: $host,
   port: $port,
   transport: "udp",
   authentication: "digest",
@@ -2658,11 +2743,11 @@ sip_after="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quie
 internal_token="$(compose exec -T siphon-pbx cat /secrets/registration_token | tr -d '\r\n')"
 [ -n "$internal_token" ] || fail "the stack has no registration token"
 [ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
-  "http://127.0.0.1:$port/internal/registrants")" = 401 ] ||
+  "http://$stack_address:$port/internal/registrants")" = 401 ] ||
   fail "the trunks to register to are served to a caller with no token"
 [ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
   --header "authorization: Bearer $internal_token" \
-  "http://127.0.0.1:$port/internal/registrants")" = 200 ] ||
+  "http://$stack_address:$port/internal/registrants")" = 200 ] ||
   fail "siphon-sip's own token does not read the trunks to register to"
 
 step "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"
