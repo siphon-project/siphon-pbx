@@ -31,7 +31,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 
 use siphon_pbx_core::config::DEFAULT_CONTROL_APP;
-use siphon_pbx_core::siphon_sip::{RegistrantEntry, Telephony, render};
+use siphon_pbx_core::siphon_sip::{Telephony, render};
 
 /// siphon-sip takes SIP on every interface of the shared namespace.
 const SIP_LISTEN: &str = "0.0.0.0:5060";
@@ -80,6 +80,8 @@ const CREDENTIALS_DATABASE: &str = "postgres:5432/siphon_pbx";
 const INTERNAL_URL: &str = "http://127.0.0.1:8080";
 /// The route siphon-sip polls for the carriers a call may go out through.
 const GATEWAY_PATH: &str = "/internal/gateways";
+/// The route siphon-sip polls for the trunks it registers to.
+const REGISTRANT_PATH: &str = "/internal/registrants";
 /// Where an operator (or a compose layer that knows the shape) names the networks the TLS proxy reaches
 /// siphon-sip's TLS listener from, comma-separated CIDRs. Unset means: read them off this container's own
 /// routing table.
@@ -112,13 +114,12 @@ pub fn init(
     secrets: &Path,
     config_directory: &Path,
     advertised_address: &str,
-    registrants: Vec<RegistrantEntry>,
     sip_tls_proxy_cidrs: Vec<String>,
     trunk_networks: Vec<String>,
     apiban_api_key: Option<String>,
 ) -> Result<Written, String> {
-    // Best effort: an installation without the token simply serves no carriers.
-    let gateway_token = secret(secrets, "registration_token").ok();
+    // Best effort: an installation without the token serves no carriers and registers to no trunk.
+    let internal_token = secret(secrets, "registration_token").ok();
     let advertised_address = advertised_address.trim();
     if advertised_address.is_empty()
         || advertised_address
@@ -160,16 +161,19 @@ pub fn init(
             .map(|listen| listen.trim().to_owned())
             .filter(|listen| !listen.is_empty())
             .unwrap_or_else(|| TLS_LISTEN.to_owned()),
-        // siphon-sip reads the carriers from siphon-pbx over loopback, with the same shared token the
-        // REGISTER script pushes registration state with. Without the token there is no way to serve
-        // them safely, so no gateway block is rendered and no call can be placed out.
-        gateway_url: gateway_token
+        // siphon-sip reads both the carriers and the trunks it registers to from siphon-pbx over
+        // loopback, with the same shared token the REGISTER script pushes registration state with.
+        // Without the token there is no way to serve either safely, so neither block is rendered: no
+        // call can be placed out, and no trunk is registered to.
+        gateway_url: internal_token
             .is_some()
             .then(|| format!("{INTERNAL_URL}{GATEWAY_PATH}")),
-        gateway_auth_header: gateway_token
+        registrant_url: internal_token
+            .is_some()
+            .then(|| format!("{INTERNAL_URL}{REGISTRANT_PATH}")),
+        internal_auth_header: internal_token
             .map(|token| format!("Bearer {token}"))
             .unwrap_or_default(),
-        registrants,
         sip_tls_proxy_cidrs,
         trunk_networks,
         // Blank is dropped by the renderer, so an unset variable and no variable are one thing.
@@ -390,7 +394,6 @@ mod tests {
                 &scratch.secrets(),
                 &scratch.config(),
                 " 192.0.2.10 ",
-                Vec::new(),
                 proxy_cidrs(),
                 Vec::new(),
                 None,
@@ -421,11 +424,11 @@ mod tests {
             admin_listen: ADMIN_LISTEN.to_owned(),
             admin_token: "5c4b3a2f1e0d".to_owned(),
             tls_listen: TLS_LISTEN.to_owned(),
-            // This scratch writes no registration token, so no carriers are served and no gateway
-            // block is rendered.
+            // This scratch writes no registration token, so neither the carriers nor the trunks to
+            // register to are served, and neither block is rendered.
             gateway_url: None,
-            gateway_auth_header: String::new(),
-            registrants: Vec::new(),
+            registrant_url: None,
+            internal_auth_header: String::new(),
             sip_tls_proxy_cidrs: proxy_cidrs(),
             trunk_networks: Vec::new(),
             apiban_api_key: None,
@@ -441,7 +444,6 @@ mod tests {
             &scratch.secrets(),
             &scratch.config(),
             "192.0.2.10",
-            Vec::new(),
             proxy_cidrs(),
             Vec::new(),
             None,
@@ -466,7 +468,6 @@ mod tests {
             &scratch.secrets(),
             &scratch.config(),
             "192.0.2.10",
-            Vec::new(),
             proxy_cidrs(),
             carriers.clone(),
             None,
@@ -499,7 +500,6 @@ mod tests {
             &scratch.secrets(),
             &scratch.config(),
             "192.0.2.10",
-            Vec::new(),
             proxy_cidrs(),
             Vec::new(),
             Some(FAKE_APIBAN_KEY.to_owned()),
@@ -531,7 +531,6 @@ mod tests {
                 &scratch.secrets(),
                 &scratch.config(),
                 "192.0.2.10",
-                Vec::new(),
                 proxy_cidrs(),
                 Vec::new(),
                 key.clone(),
@@ -568,7 +567,6 @@ mod tests {
                 &scratch.secrets(),
                 &scratch.config(),
                 "192.0.2.10",
-                Vec::new(),
                 proxy_cidrs(),
                 Vec::new(),
                 None,
@@ -580,7 +578,6 @@ mod tests {
                 &scratch.secrets(),
                 &scratch.config(),
                 "192.0.2.10",
-                Vec::new(),
                 proxy_cidrs(),
                 Vec::new(),
                 None,
@@ -594,7 +591,6 @@ mod tests {
                 &scratch.secrets(),
                 &scratch.config(),
                 "192.0.2.10",
-                Vec::new(),
                 vec!["198.51.100.0/24".to_owned()],
                 Vec::new(),
                 None,
@@ -607,7 +603,6 @@ mod tests {
                 &scratch.secrets(),
                 &scratch.config(),
                 "198.51.100.7",
-                Vec::new(),
                 proxy_cidrs(),
                 Vec::new(),
                 None,
@@ -631,7 +626,6 @@ mod tests {
             &scratch.secrets(),
             &scratch.config(),
             "192.0.2.10",
-            Vec::new(),
             proxy_cidrs(),
             Vec::new(),
             None,
@@ -650,7 +644,6 @@ mod tests {
                     &scratch.secrets(),
                     &scratch.config(),
                     address,
-                    Vec::new(),
                     proxy_cidrs(),
                     Vec::new(),
                     None,
@@ -669,7 +662,6 @@ mod tests {
             &scratch.secrets(),
             &scratch.config(),
             "192.0.2.10",
-            Vec::new(),
             vec!["192.0.2.7".to_owned()],
             Vec::new(),
             None,

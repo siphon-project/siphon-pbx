@@ -84,11 +84,14 @@ services:
     command: ["init-telephony", "/secrets", "/siphon-sip"]
     environment:
       SIPHON_PBX_SIP_ADDRESS: ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
-      # So it can read the registering trunks and open their passwords for siphon-sip's registrant
-      # entries. Best-effort: a fresh database (no trunks table yet, before migrations) renders none.
+      # So it can read the networks the configured trunks are reached at, which siphon-sip's abuse
+      # controls exempt: a carrier authenticates to us and never the other way round, so it can never
+      # clear a ban score of its own. Best-effort: a fresh database (no trunks table yet, before
+      # migrations) renders none. No master key here any more - the trunks siphon-sip registers to are
+      # served to it by the running siphon-pbx over /internal/registrants, which unseals in-process, so
+      # nothing sealed has to be opened to render this file.
       SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
       SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
-      SIPHON_PBX_MASTER_KEY_FILE: /secrets/master_key
       # Which networks the TLS proxy reaches siphon-sip from, as CIDRs: the only addresses siphon-sip
       # exempts from its abuse controls, because every phone's SIP arrives through that one address.
       # Left empty it reads the networks this container is attached to, which here is the project's own

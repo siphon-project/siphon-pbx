@@ -248,6 +248,20 @@ impl App {
         let request = builder.body(Body::from(body.to_string())).unwrap();
         self.send(request).await
     }
+
+    /// A read of an internal provisioning route, with an optional Bearer token and an optional browser
+    /// Origin, as siphon-sip's own source would send it (minus the token or Origin under test).
+    async fn fetch(&mut self, path: &str, token: Option<&str>, origin: bool) -> Reply {
+        let mut builder = self.builder("GET", path);
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if origin {
+            builder = builder.header(header::ORIGIN, "https://attacker.test");
+        }
+        let request = builder.body(Body::empty()).unwrap();
+        self.send(request).await
+    }
 }
 
 /// The master key of the servers in these tests.
@@ -7481,6 +7495,200 @@ async fn registration_ingest_needs_the_token_and_refuses_a_browser_origin() {
             .await
             .status,
         StatusCode::NO_CONTENT
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// The trunk siphon-sip registers to reaches it over the internal route, with its password in the
+/// clear, and nobody else can read it.
+///
+/// One test covers the refusals and the success, because a refusal on its own proves nothing here: an
+/// endpoint that answered `401` to everybody, or that was never mounted at all, would pass half of it.
+#[tokio::test]
+async fn the_trunks_to_register_to_are_served_to_siphon_sip_and_to_nobody_else() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let trunk = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            json!({
+                "name": "Carrier",
+                "direction": "both",
+                "host": "carrier.example",
+                "port": 5060,
+                "transport": "udp",
+                "authentication": "digest",
+                "username": "office-pbx",
+                "password": "the carrier's shared secret",
+                "realm": "carrier.example",
+                "registers": true,
+                "registration_interval_secs": 600,
+                "source_networks": ["198.51.100.0/24"]
+            }),
+        )
+        .await;
+    assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
+    let trunk_id = trunk.body["id"].as_str().expect("id").to_owned();
+
+    let path = "/internal/registrants";
+    let mut server = office.with_registration_token("t0ken");
+
+    // Without the token, with the wrong one, or from a browser: refused, and the refusal carries
+    // nothing of the trunk.
+    for (token, origin) in [(None, false), (Some("nope"), false), (Some("t0ken"), true)] {
+        let refused = server.fetch(path, token, origin).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNAUTHORIZED,
+            "{token:?} {origin}"
+        );
+        assert!(
+            !refused.body.to_string().contains("shared secret"),
+            "a refusal carried the password: {}",
+            refused.body
+        );
+    }
+
+    // The same request with the token: the trunk, once, in the shape the contract describes.
+    let served = server.fetch(path, Some("t0ken"), false).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    assert_eq!(served.body["version"], "1");
+    assert_eq!(served.cache_control.as_deref(), Some("no-store"));
+    let rows = served.body["registrants"]
+        .as_array()
+        .expect("registrants")
+        .clone();
+    assert_eq!(rows.len(), 1, "{}", served.body);
+    let row = &rows[0];
+    assert_eq!(row["aor"], "sip:office-pbx@carrier.example");
+    assert_eq!(row["registrar"], "sip:carrier.example:5060");
+    assert_eq!(row["username"], "office-pbx");
+    assert_eq!(row["password"], "the carrier's shared secret");
+    assert_eq!(row["realm"], "carrier.example");
+    assert_eq!(row["interval"], 600);
+    assert_eq!(row["transport"], "udp");
+    assert_eq!(row["enabled"], true);
+    // The contact is siphon-sip's to fill with its advertised address, and a registrant row's gateway
+    // is read by nothing upstream — the link that is honoured runs the other way.
+    assert!(row.get("contact").is_none(), "{row}");
+    assert!(row.get("gateway").is_none(), "{row}");
+
+    // The egress destination borrows this registration's credential by naming its address-of-record,
+    // so the two must spell it identically. Asserted across the two endpoints rather than trusted.
+    let gateways = server
+        .fetch("/internal/gateways", Some("t0ken"), false)
+        .await;
+    assert_eq!(gateways.status, StatusCode::OK, "{}", gateways.body);
+    let destination = gateways.body["gateways"]
+        .as_array()
+        .expect("gateways")
+        .iter()
+        .find(|entry| entry["group"] == json!(trunk_id))
+        .expect("the trunk's own destination")
+        .clone();
+    assert_eq!(destination["registers"], row["aor"]);
+
+    // Turned off: the row leaves the list, which siphon-sip reconciles by de-registering it. Sending it
+    // back with `enabled: false` would mean the same thing to siphon-sip, so an absent row is the one
+    // way of saying it.
+    let stopped = office
+        .json(
+            "PUT",
+            &format!("/api/v1/trunks/{trunk_id}"),
+            json!({
+                "name": "Carrier",
+                "direction": "both",
+                "host": "carrier.example",
+                "port": 5060,
+                "transport": "udp",
+                "authentication": "digest",
+                "username": "office-pbx",
+                "registers": false,
+                "source_networks": ["198.51.100.0/24"]
+            }),
+        )
+        .await;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+    let served = server.fetch(path, Some("t0ken"), false).await;
+    assert_eq!(served.body["registrants"], json!([]), "{}", served.body);
+
+    // On again, then deleted: gone from the list too, so the answer is the complete desired state and
+    // not a delta that could quietly go stale.
+    let again = office
+        .json(
+            "PUT",
+            &format!("/api/v1/trunks/{trunk_id}"),
+            json!({
+                "name": "Carrier",
+                "direction": "both",
+                "host": "carrier.example",
+                "port": 5060,
+                "transport": "udp",
+                "authentication": "digest",
+                "username": "office-pbx",
+                "registers": true,
+                "source_networks": ["198.51.100.0/24"]
+            }),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    let served = server.fetch(path, Some("t0ken"), false).await;
+    assert_eq!(served.body["registrants"].as_array().map(Vec::len), Some(1));
+    let removed = office.delete(&format!("/api/v1/trunks/{trunk_id}")).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    let served = server.fetch(path, Some("t0ken"), false).await;
+    assert_eq!(served.body["registrants"], json!([]), "{}", served.body);
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A stack that cannot open its sealed passwords answers `503`, never an empty list: siphon-sip
+/// reconciles an empty `200` by de-registering every trunk it holds, so an outage served as "no
+/// trunks" would take the carriers down with it.
+#[tokio::test]
+async fn trunks_that_cannot_be_opened_are_refused_rather_than_served_as_none() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    let trunk = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            json!({
+                "name": "Carrier",
+                "direction": "both",
+                "host": "carrier.example",
+                "transport": "udp",
+                "authentication": "digest",
+                "username": "office-pbx",
+                "password": "the carrier's shared secret",
+                "registers": true,
+                "source_networks": ["198.51.100.0/24"]
+            }),
+        )
+        .await;
+    assert_eq!(trunk.status, StatusCode::CREATED, "{}", trunk.body);
+
+    // The positive control beside it: the same database and the same trunk, served by a server that
+    // holds the key. Without it a `503` would read the same whether the key was missing or the route
+    // was never there.
+    let mut keyed = office.with_registration_token("t0ken");
+    let served = keyed
+        .fetch("/internal/registrants", Some("t0ken"), false)
+        .await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    assert_eq!(served.body["registrants"].as_array().map(Vec::len), Some(1));
+
+    let mut keyless = office.without_master_key().with_registration_token("t0ken");
+    let refused = keyless
+        .fetch("/internal/registrants", Some("t0ken"), false)
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        refused.body
     );
 
     test.finish().await.expect("cleanup");

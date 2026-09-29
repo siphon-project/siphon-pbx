@@ -41,7 +41,6 @@ use siphon_pbx_core::config::{Config, environment};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
-use siphon_pbx_core::siphon_sip::RegistrantEntry;
 use siphon_pbx_core::{
     hostnames, instances, message_waiting, operators, password, sip_credentials, trunk_hosts,
     trunks,
@@ -192,17 +191,20 @@ fn main() -> ExitCode {
         },
         Command::InitTelephony { secrets, config } => {
             let address = std::env::var("SIPHON_PBX_SIP_ADDRESS").unwrap_or_default();
-            // Reading the registering trunks is best-effort: it must never stop the base configuration
+            // Reading the trunk networks is best-effort: it must never stop the base configuration
             // from rendering. On a fresh database the trunks table does not exist yet (this runs before
-            // migrations), and the database may be unreachable; either way, render no trunks.
-            let trunks = match tokio::runtime::Builder::new_current_thread()
+            // migrations), and the database may be unreachable; either way, render none.
+            let trunk_networks = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
-                Ok(runtime) => runtime.block_on(trunks_from_database()),
+                Ok(runtime) => runtime.block_on(trunk_networks_from_database()),
                 Err(error) => {
-                    eprintln!("cannot start a runtime to read trunks; rendering none: {error}");
-                    TrunkFacts::default()
+                    eprintln!(
+                        "cannot start a runtime to read the trunk networks, so the abuse controls \
+                         will not exempt the carriers: {error}"
+                    );
+                    Vec::new()
                 }
             };
             // Which networks may name a phone's real address on the proxy's hop. Not best-effort: a
@@ -219,9 +221,8 @@ fn main() -> ExitCode {
                 &secrets,
                 &config,
                 &address,
-                trunks.registrants,
                 proxy_cidrs,
-                trunks.networks,
+                trunk_networks,
                 telephony::apiban_api_key(),
             ) {
                 Ok(written) => {
@@ -715,22 +716,14 @@ async fn shutdown_signal() {
     tracing::info!("shutting down");
 }
 
-/// The registering trunks, opened under the master key, for siphon-sip's `registrant.entries`. Reads
-/// the database with the server's own configuration (the environment) and its master key. Best-effort:
-/// any problem — no master key, an unreachable database, a trunks table that does not exist yet — is a
-/// warning and no trunks, never a failure to render the base configuration siphon-sip needs to start.
-/// What init-telephony reads out of the trunks table: the trunks siphon-sip registers to, and every
-/// network a trunk is configured at, which the rendered abuse controls exempt.
+/// What init-telephony still reads out of the trunks table: every network a trunk is configured at,
+/// which the rendered abuse controls exempt because a carrier cannot clear its own ban score.
 ///
-/// Both are best effort, and separately so: the networks need no master key, so a stack that cannot
-/// open its sealed passwords still renders the exemption that keeps its carrier from being banned.
-#[derive(Default)]
-struct TrunkFacts {
-    registrants: Vec<RegistrantEntry>,
-    networks: Vec<String>,
-}
-
-async fn trunks_from_database() -> TrunkFacts {
+/// Best-effort, and it needs no master key. The trunks siphon-sip registers to are **not** read here
+/// any more: they are served to siphon-sip by the running server over `/internal/registrants`, which
+/// is what lets a trunk added or deleted in the UI be followed without re-rendering this file and
+/// restarting siphon-sip.
+async fn trunk_networks_from_database() -> Vec<String> {
     let config = match Config::load(
         std::env::var_os("SIPHON_PBX_CONFIG")
             .map(PathBuf::from)
@@ -739,24 +732,27 @@ async fn trunks_from_database() -> TrunkFacts {
     ) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("cannot load the configuration to read trunks; rendering none: {error}");
-            return TrunkFacts::default();
+            eprintln!(
+                "cannot load the configuration to read the trunk networks; rendering none: {error}"
+            );
+            return Vec::new();
         }
     };
     let database = match Database::new(&config.database) {
         Ok(database) => database,
         Err(error) => {
-            eprintln!("cannot reach the database to read trunks; rendering none: {error}");
-            return TrunkFacts::default();
+            eprintln!(
+                "cannot reach the database to read the trunk networks; rendering none: {error}"
+            );
+            return Vec::new();
         }
     };
     if database.wait_until_reachable(5).await.is_err() {
-        eprintln!("the database was not reachable to read trunks; rendering none");
-        return TrunkFacts::default();
+        eprintln!("the database was not reachable to read the trunk networks; rendering none");
+        return Vec::new();
     }
-    // First, because it needs no master key: without this the carrier can be banned by the abuse
-    // controls and inbound calling stops, which is worse than not registering to it.
-    let networks = match trunks::peer_networks(&database).await {
+    // Without this the carrier can be banned by the abuse controls and inbound calling stops.
+    match trunks::peer_networks(&database).await {
         Ok(networks) => networks,
         Err(error) => {
             eprintln!(
@@ -765,48 +761,6 @@ async fn trunks_from_database() -> TrunkFacts {
             );
             Vec::new()
         }
-    };
-    let master_key = match config.master_key() {
-        Ok(Some(key)) => key,
-        Ok(None) => {
-            eprintln!("no master key is configured, so trunks cannot be opened; rendering none");
-            return TrunkFacts {
-                networks,
-                ..TrunkFacts::default()
-            };
-        }
-        Err(error) => {
-            eprintln!("cannot load the master key to open trunks; rendering none: {error}");
-            return TrunkFacts {
-                networks,
-                ..TrunkFacts::default()
-            };
-        }
-    };
-    let registrants = match trunks::registering(&database, &master_key).await {
-        Ok(trunks) => trunks.iter().map(registrant_entry).collect(),
-        Err(error) => {
-            eprintln!("cannot read the registering trunks (rendering none): {error}");
-            Vec::new()
-        }
-    };
-    TrunkFacts {
-        registrants,
-        networks,
-    }
-}
-
-/// One registering trunk as a `registrant.entries` entry: the SIP URIs are formed here; the contact is
-/// left to siphon-sip, which fills it with its advertised address.
-fn registrant_entry(trunk: &trunks::RegisteringTrunk) -> RegistrantEntry {
-    RegistrantEntry {
-        aor: format!("sip:{}@{}", trunk.username, trunk.host),
-        registrar: format!("sip:{}:{}", trunk.host, trunk.port),
-        user: trunk.username.clone(),
-        password: trunk.password.clone(),
-        realm: trunk.realm.clone(),
-        interval_secs: Some(trunk.interval_secs),
-        transport: trunk.transport.as_str().to_owned(),
     }
 }
 

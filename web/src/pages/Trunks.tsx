@@ -79,14 +79,6 @@ export function Trunks() {
         }
       />
       <div className="page stack">
-        <div className="notice warn">
-          <Icon name="warning" />
-          <span>
-            Trunk registration changes are saved here but are not applied automatically. Your operator must regenerate
-            the telephony configuration and restart the SIP service to apply additions, edits or deletions. Outbound
-            calling through trunks is not implemented in this PBX release.
-          </span>
-        </div>
         <div className="card table-card">
           {!trunks ? (
             <div className="loading">Loading…</div>

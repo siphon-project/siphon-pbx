@@ -192,11 +192,17 @@ pub struct Telephony {
     /// Where siphon-sip polls for the carriers a call may go out through, served by siphon-pbx's
     /// internal gateway route. `None` renders no `gateway` block, and no call can be placed out.
     pub gateway_url: Option<String>,
-    /// What siphon-sip presents on that poll: the shared registration token as a bearer.
-    pub gateway_auth_header: String,
-    /// The trunks siphon-sip registers to, one `registrant.entries` entry each. Empty renders no
-    /// `registrant` block. Read from the database and their passwords opened, so this is not committed.
-    pub registrants: Vec<RegistrantEntry>,
+    /// Where siphon-sip polls for the trunks it registers to, served by siphon-pbx's internal
+    /// registrant route. `None` renders no `registrant` block, and no trunk is registered to.
+    ///
+    /// An http source rather than a list in this file, because that list is read once at start: a
+    /// trunk added, edited or deleted there needs the file re-rendered and siphon-sip restarted,
+    /// which drops every phone's registration. Polled, the same change is followed in place.
+    pub registrant_url: Option<String>,
+    /// What siphon-sip presents on either poll: the shared registration token as a bearer. One header
+    /// for both, because it is one token — two fields holding the same secret is one edit away from
+    /// disagreeing.
+    pub internal_auth_header: String,
     /// The networks the TLS proxy opens the re-encrypted SIP hop from, as CIDRs.
     ///
     /// They are rendered twice, for two different powers granted to the same front, and the rendered
@@ -237,22 +243,6 @@ pub struct Telephony {
     /// box-wide blocklist. It lands in the rendered file in the clear, which is why that file is written
     /// to its owner alone on a volume only siphon-sip mounts, like the control token beside it.
     pub apiban_api_key: Option<String>,
-}
-
-/// A trunk siphon-sip registers to, for `registrant.entries`. The URIs are already formed; the contact
-/// is left to siphon-sip, which fills it with its advertised address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RegistrantEntry {
-    /// The address-of-record, `sip:<user>@<host>`.
-    pub aor: String,
-    /// The registrar, `sip:<host>:<port>`.
-    pub registrar: String,
-    pub user: String,
-    pub password: String,
-    pub realm: Option<String>,
-    pub interval_secs: Option<u32>,
-    /// `udp`, `tcp` or `tls`.
-    pub transport: String,
 }
 
 /// Why siphon-sip's configuration could not be rendered.
@@ -341,11 +331,12 @@ fn advertised_address_fault(value: &str) -> Option<&'static str> {
 /// What siphon-sip calls itself in its `Server` and `User-Agent` headers.
 const PRODUCT: &str = "SIPhon PBX";
 
-/// How often siphon-sip re-reads the carriers. Short: a trunk added in the UI should work within a
-/// poll, and the answer is a handful of rows from the same host.
-const GATEWAY_REFRESH_SECS: u64 = 15;
-/// How long siphon-sip waits for that answer.
-const GATEWAY_TIMEOUT_MS: u64 = 2_000;
+/// How often siphon-sip re-reads what siphon-pbx provisions it with: the carriers a call may go out
+/// through, and the trunks it registers to. Short, because a trunk added in the UI should work within
+/// a poll, and the answer is a handful of rows from the same host over loopback.
+const PROVISIONING_REFRESH_SECS: u64 = 15;
+/// How long siphon-sip waits for either answer.
+const PROVISIONING_TIMEOUT_MS: u64 = 2_000;
 
 /// How long siphon-sip keeps a call for siphon-pbx after the control connection drops.
 const REATTACH_GRACE_SECS: u64 = 10;
@@ -641,23 +632,26 @@ struct Extensions {
     http: &'static str,
 }
 
-/// Outbound registrations: the trunks siphon-sip registers to.
+/// Outbound registrations: where siphon-sip reads the trunks it registers to.
+///
+/// An http source rather than this file's own `entries` list, so a trunk added, edited or deleted in
+/// the UI is followed by a reconcile instead of needing a restart. Deliberately **no `entries`**
+/// beside it: siphon-sip's reconcile owns only what it created, so an AoR a static entry already
+/// holds is refused with a warning and left alone, which would leave the polled source inert and the
+/// trunk stuck on the credentials the file was rendered with.
 #[derive(Serialize)]
 struct Registrant<'a> {
-    entries: Vec<RegistrantYaml<'a>>,
+    backend: &'static str,
+    http: RegistrantSource<'a>,
 }
 
 #[derive(Serialize)]
-struct RegistrantYaml<'a> {
-    aor: &'a str,
-    registrar: &'a str,
-    user: &'a str,
-    password: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    realm: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    interval: Option<u32>,
-    transport: &'a str,
+struct RegistrantSource<'a> {
+    url: String,
+    refresh_secs: u64,
+    timeout_ms: u64,
+    /// The same shared token the registration ingest takes, so one secret serves every direction.
+    auth_header: &'a str,
 }
 
 /// The networks siphon-sip exempts from its abuse controls: the TLS proxy's own, and every network a
@@ -1450,16 +1444,10 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     if let Some(key) = apiban_api_key {
         fields.push(("APIBAN key", key));
     }
-    for entry in &telephony.registrants {
-        fields.push(("trunk address of record", &entry.aor));
-        fields.push(("trunk registrar", &entry.registrar));
-        fields.push(("trunk user", &entry.user));
-        fields.push(("trunk password", &entry.password));
-        if let Some(realm) = &entry.realm {
-            fields.push(("trunk realm", realm));
-        }
-        fields.push(("trunk transport", &entry.transport));
-    }
+    // A trunk's own values are not checked here any more: none of them enters this file. They travel
+    // to siphon-sip as JSON over the registrant route, where `${` is an ordinary two characters. The
+    // trunks table still refuses it in a username or a realm, which are the two that also reach a SIP
+    // header.
     for (field, value) in fields {
         if value.contains("${") {
             return Err(RenderError::Expansion { field });
@@ -1511,20 +1499,14 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             exempt_networks.push(cidr);
         }
     }
-    let registrant = (!telephony.registrants.is_empty()).then(|| Registrant {
-        entries: telephony
-            .registrants
-            .iter()
-            .map(|entry| RegistrantYaml {
-                aor: &entry.aor,
-                registrar: &entry.registrar,
-                user: &entry.user,
-                password: &entry.password,
-                realm: entry.realm.as_deref(),
-                interval: entry.interval_secs,
-                transport: &entry.transport,
-            })
-            .collect(),
+    let registrant = telephony.registrant_url.as_ref().map(|url| Registrant {
+        backend: "http",
+        http: RegistrantSource {
+            url: url.clone(),
+            refresh_secs: PROVISIONING_REFRESH_SECS,
+            timeout_ms: PROVISIONING_TIMEOUT_MS,
+            auth_header: &telephony.internal_auth_header,
+        },
     });
     let document = Document {
         listen: Listen {
@@ -1577,9 +1559,9 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             backend: "http",
             http: GatewaySource {
                 url: url.clone(),
-                refresh_secs: GATEWAY_REFRESH_SECS,
-                timeout_ms: GATEWAY_TIMEOUT_MS,
-                auth_header: &telephony.gateway_auth_header,
+                refresh_secs: PROVISIONING_REFRESH_SECS,
+                timeout_ms: PROVISIONING_TIMEOUT_MS,
+                auth_header: &telephony.internal_auth_header,
             },
         }),
         control: Control {
@@ -1737,8 +1719,8 @@ mod tests {
             admin_token: "9f8e7d6c5b4a".to_owned(),
             tls_listen: "0.0.0.0:5061".to_owned(),
             gateway_url: Some("http://127.0.0.1:8080/internal/gateways".to_owned()),
-            gateway_auth_header: "Bearer test-token".to_owned(),
-            registrants: Vec::new(),
+            registrant_url: Some("http://127.0.0.1:8080/internal/registrants".to_owned()),
+            internal_auth_header: "Bearer test-token".to_owned(),
             sip_tls_proxy_cidrs: vec!["192.0.2.7/32".to_owned()],
             trunk_networks: Vec::new(),
             apiban_api_key: None,
@@ -1779,11 +1761,15 @@ mod tests {
     }
 
     #[test]
-    fn no_trunks_render_no_registrant_block() {
-        let config = rendered();
+    fn without_the_internal_route_no_registrant_block_is_rendered() {
+        let mut telephony = telephony();
+        telephony.registrant_url = None;
+        let text = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value =
+            serde_yaml_ng::from_str(&text).unwrap_or_else(|error| panic!("not YAML: {error}"));
         assert!(
             config.get("registrant").is_none(),
-            "an empty trunk list must not render a registrant block"
+            "with nowhere to read the trunks from, no registrant block may be rendered"
         );
     }
 
@@ -1925,50 +1911,44 @@ mod tests {
     }
 
     #[test]
-    fn a_registering_trunk_becomes_a_registrant_entry() {
-        let mut telephony = telephony();
-        telephony.registrants = vec![RegistrantEntry {
-            aor: "sip:6001@trunk.example.com".to_owned(),
-            registrar: "sip:trunk.example.com:5060".to_owned(),
-            user: "6001".to_owned(),
-            password: "s3cret".to_owned(),
-            realm: Some("trunk.example.com".to_owned()),
-            interval_secs: Some(300),
-            transport: "udp".to_owned(),
-        }];
-        let yaml = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
-        let config: Value =
-            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
-        let entry = &config["registrant"]["entries"][0];
-        assert_eq!(text(&entry["aor"]), "sip:6001@trunk.example.com");
-        assert_eq!(text(&entry["registrar"]), "sip:trunk.example.com:5060");
-        assert_eq!(text(&entry["user"]), "6001");
-        assert_eq!(text(&entry["password"]), "s3cret");
-        assert_eq!(text(&entry["realm"]), "trunk.example.com");
-        assert_eq!(entry["interval"].as_u64(), Some(300));
-        assert_eq!(text(&entry["transport"]), "udp");
-        // The contact is left out, so siphon-sip fills it with its advertised address.
-        assert!(entry.get("contact").is_none());
+    fn the_trunks_to_register_to_are_polled_from_siphon_pbx() {
+        let config = rendered();
+        assert_eq!(text(&config["registrant"]["backend"]), "http");
+        let source = &config["registrant"]["http"];
+        assert_eq!(
+            text(&source["url"]),
+            "http://127.0.0.1:8080/internal/registrants"
+        );
+        assert_eq!(text(&source["auth_header"]), "Bearer test-token");
+        assert_eq!(source["refresh_secs"].as_u64(), Some(15));
+        assert_eq!(source["timeout_ms"].as_u64(), Some(2_000));
     }
 
+    /// The half of the change that makes the other half work. siphon-sip's reconcile owns only the
+    /// entries it created: an AoR a static `entries` row already holds is refused with a warning and
+    /// left alone, so one entry left in this file would pin that trunk to the credentials the file
+    /// was rendered with and quietly undo the polling for it.
     #[test]
-    fn a_trunk_value_siphon_sip_would_expand_is_refused() {
-        let mut telephony = telephony();
-        telephony.registrants = vec![RegistrantEntry {
-            aor: "sip:6001@trunk.example.com".to_owned(),
-            registrar: "sip:trunk.example.com:5060".to_owned(),
-            user: "6001".to_owned(),
-            password: "pa${SECRET}word".to_owned(),
-            realm: None,
-            interval_secs: None,
-            transport: "udp".to_owned(),
-        }];
-        assert!(matches!(
-            render(&telephony),
-            Err(RenderError::Expansion {
-                field: "trunk password"
-            })
-        ));
+    fn no_trunk_is_written_into_the_file_beside_the_polled_source() {
+        let config = rendered();
+        // First that there is a block at all: `[...].get(...)` on an absent key answers `None` too, so
+        // without this the assertion below would hold just as well for no `registrant` block.
+        assert_eq!(text(&config["registrant"]["backend"]), "http");
+        assert!(
+            config["registrant"].get("entries").is_none(),
+            "a static entry would make the polled source inert for that trunk"
+        );
+    }
+
+    /// Both polls carry the one shared token, so a deployment cannot end up with a carrier list it
+    /// can read and a trunk list it cannot.
+    #[test]
+    fn the_carrier_and_trunk_polls_present_the_same_token() {
+        let config = rendered();
+        assert_eq!(
+            text(&config["gateway"]["http"]["auth_header"]),
+            text(&config["registrant"]["http"]["auth_header"])
+        );
     }
 
     fn text(value: &Value) -> &str {
@@ -2066,6 +2046,7 @@ mod tests {
                 "listen",
                 "media",
                 "metrics",
+                "registrant",
                 "registrar",
                 "script",
                 "security",

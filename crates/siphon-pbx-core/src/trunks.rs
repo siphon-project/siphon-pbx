@@ -824,8 +824,15 @@ pub async fn get(database: &Database, tenant: &TenantId, id: &TrunkId) -> Result
 }
 
 /// A registering trunk, with its password opened under the master key. Raw fields — forming the SIP
-/// URIs (aor, registrar, contact) is the SIP side's job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// URIs (registrar, contact) is the SIP side's job, except the address-of-record, which
+/// [`registration_aor`] forms so that the registration and the egress destination naming it cannot
+/// spell it two ways.
+///
+/// Neither `Debug` nor `Serialize` is derived: this is the one struct in the crate that carries a
+/// trunk password in the clear, so a derived `Debug` would put it in any log line that formatted the
+/// struct, and a derived `Serialize` would put it in any response that returned one. The hand-written
+/// `Debug` below redacts it; JSON is built field by field by the endpoint that serves siphon-sip.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RegisteringTrunk {
     pub id: TrunkId,
     pub tenant: TenantId,
@@ -840,9 +847,39 @@ pub struct RegisteringTrunk {
     pub contact_user: String,
 }
 
-/// Every organisation's trunks that register, with their passwords opened under the master key. For the
-/// internal endpoint the SIP-side registration bridge pulls to `registration.add` each one, until
-/// siphon-sip reads them from a database backend itself (upstream P6). Never exposed to a tenant.
+impl std::fmt::Debug for RegisteringTrunk {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RegisteringTrunk")
+            .field("id", &self.id)
+            .field("tenant", &self.tenant)
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("transport", &self.transport)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("realm", &self.realm)
+            .field("interval_secs", &self.interval_secs)
+            .field("contact_user", &self.contact_user)
+            .finish()
+    }
+}
+
+/// The address-of-record a registering trunk registers under.
+///
+/// One function because two places need the same string and a difference between them is silent: the
+/// registration is keyed on it, and the egress destination served to siphon-sip's gateway source names
+/// it in `registers` to borrow that registration's credential and to know whether it is up. Spelled
+/// two ways, the destination would answer no challenge and never be held back while the registration
+/// was down, with nothing logged either way.
+pub fn registration_aor(username: &str, host: &str) -> String {
+    format!("sip:{username}@{host}")
+}
+
+/// Every organisation's trunks that register, with their passwords opened under the master key. Served
+/// to siphon-sip's registrant source over the internal route, so a trunk added, edited or deleted
+/// applies without re-rendering its configuration and restarting it. Never exposed to a tenant.
 pub async fn registering(database: &Database, key: &MasterKey) -> Result<Vec<RegisteringTrunk>> {
     let connection = database.get().await?;
     let rows = connection
@@ -1175,7 +1212,7 @@ fn opened_outbound(row: &Row, key: &MasterKey) -> Result<OutboundTrunk> {
         transport: Transport::from_stored(row.get(5))?,
         registers: row
             .get::<_, bool>(8)
-            .then(|| username_for_aor.map(|user| format!("sip:{user}@{host}")))
+            .then(|| username_for_aor.map(|user: String| registration_aor(&user, &host)))
             .flatten(),
         username,
         password,
@@ -1353,6 +1390,56 @@ pub async fn delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The address-of-record is formed in one place because two consumers must spell it the same, and
+    /// a difference between them is silent: the egress destination names it to borrow the
+    /// registration's credential and to know whether the registration is up.
+    #[test]
+    fn the_address_of_record_is_the_username_at_the_carriers_host() {
+        assert_eq!(
+            registration_aor("office-pbx", "carrier.example"),
+            "sip:office-pbx@carrier.example"
+        );
+        // A host written as an address, and one written as a bracketed IPv6 literal as the trunks table
+        // keeps it, go in whole: a registrar URI takes either.
+        assert_eq!(
+            registration_aor("6001", "198.51.100.7"),
+            "sip:6001@198.51.100.7"
+        );
+        assert_eq!(
+            registration_aor("6001", "[2001:db8::1]"),
+            "sip:6001@[2001:db8::1]"
+        );
+    }
+
+    /// The one struct in this crate that holds a trunk password in the clear must not print it. Break
+    /// the hand-written `Debug` (or derive one instead) and this fails, which is the point of having it.
+    #[test]
+    fn a_registering_trunks_password_is_not_printed_by_its_debug() {
+        let trunk = RegisteringTrunk {
+            id: TrunkId::new("11111111-2222-3333-4444-555555555555".to_owned()),
+            tenant: TenantId::new("66666666-7777-8888-9999-000000000000".to_owned()),
+            name: "Carrier".to_owned(),
+            host: "carrier.example".to_owned(),
+            port: 5060,
+            transport: Transport::Udp,
+            username: "office-pbx".to_owned(),
+            password: "correct horse battery staple".to_owned(),
+            realm: Some("carrier.example".to_owned()),
+            interval_secs: 3600,
+            contact_user: "0123456789abcdef0123456789abcdef".to_owned(),
+        };
+        let printed = format!("{trunk:?}");
+        assert!(
+            !printed.contains("correct horse battery staple"),
+            "the password was printed: {printed}"
+        );
+        assert!(printed.contains("<redacted>"), "{printed}");
+        // The positive control: everything else worth seeing in a log line is still there, so this is
+        // redaction and not a Debug that prints nothing.
+        assert!(printed.contains("office-pbx"), "{printed}");
+        assert!(printed.contains("carrier.example"), "{printed}");
+    }
 
     fn invalid_message<T: fmt::Debug>(result: Result<T>) -> String {
         match result {

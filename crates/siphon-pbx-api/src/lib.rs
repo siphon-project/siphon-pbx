@@ -611,6 +611,7 @@ pub fn router(state: AppState) -> Router {
             .route("/internal/registrations", post(internal::extension))
             .route("/internal/trunk-registrations", post(internal::trunk))
             .route("/internal/gateways", get(internal::gateways))
+            .route("/internal/registrants", get(internal::registrants))
             // A lookup, but a POST: it carries SIP identities verbatim rather than URL-encoded into a
             // query string, and its answer is never to be cached anywhere.
             .route("/internal/message-waiting", post(internal::message_waiting))

@@ -429,13 +429,13 @@ pub async fn gateways(State(state): State<AppState>, headers: HeaderMap) -> Resp
         // Without the master key no password opens, and a destination with no credential would
         // answer no challenge. Saying so beats serving carriers that cannot authenticate.
         tracing::error!("no master key is configured, so no carrier can be served to siphon-sip");
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return unavailable();
     };
     let trunks = match trunks::outbound(&state.database, key).await {
         Ok(trunks) => trunks,
         Err(error) => {
             tracing::error!(%error, "the carriers could not be read for siphon-sip");
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            return unavailable();
         }
     };
     let gateways = trunks
@@ -461,8 +461,210 @@ pub async fn gateways(State(state): State<AppState>, headers: HeaderMap) -> Resp
         })
         .collect();
     axum::Json(GatewayList {
-        version: "1",
+        version: CONTRACT_VERSION,
         gateways,
     })
     .into_response()
+}
+
+/// The version of siphon-sip's provisioning contracts these routes answer in.
+const CONTRACT_VERSION: &str = "1";
+
+/// One trunk siphon-sip registers to, in the shape its registrant source reads
+/// (`docs/reference/registrant-api.md`).
+///
+/// **This row carries a trunk's password in the clear**, which is what the contract's `http` source
+/// exists for: siphon-pbx unseals under the master key in-process and hands the credential over the
+/// loopback hop it shares with siphon-sip, so no sealing construction has to enter siphon-sip and no
+/// recoverable secret has to sit in a credential view. A registering trunk needs a *recoverable*
+/// password — the H(A1) that verifies a subscriber is not enough to *be* one.
+///
+/// So: no derived `Debug`, and nothing here is ever logged. The hand-written one below redacts the
+/// password, so a log line added later cannot print it by accident.
+#[derive(Serialize)]
+struct RegistrantRow {
+    aor: String,
+    registrar: String,
+    username: String,
+    password: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    realm: Option<String>,
+    interval: u32,
+    transport: String,
+    /// Always true. A trunk that should not be registered is not in the list at all, and siphon-sip's
+    /// reconcile de-registers an absent row exactly as it de-registers a disabled one.
+    enabled: bool,
+}
+
+impl std::fmt::Debug for RegistrantRow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RegistrantRow")
+            .field("aor", &self.aor)
+            .field("registrar", &self.registrar)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("realm", &self.realm)
+            .field("interval", &self.interval)
+            .field("transport", &self.transport)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+#[derive(Serialize)]
+struct RegistrantList {
+    version: &'static str,
+    registrants: Vec<RegistrantRow>,
+}
+
+/// The trunks siphon-sip registers to, polled by its registrant source. The complete desired state,
+/// not a delta: a trunk removed here is a registration siphon-sip de-registers with `Expires: 0`, and
+/// one whose credential changed is refreshed in place, keeping its Call-ID and CSeq.
+///
+/// Every organisation's, because siphon-sip serves them all and a registration is not a tenant's to
+/// read. Nothing about this answer is scoped to a request's host: it is not a tenant route.
+///
+/// **An outage must not read as "no trunks".** siphon-sip reconciles an empty `200` to "de-register
+/// everything", so a failure here answers `503` and leaves the estate registered, which is why the
+/// master key and the read are separate refusals rather than an empty list.
+pub async fn registrants(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorised(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(key) = state.master_key.as_deref() else {
+        // Without the master key no password opens, and a registration with no credential answers no
+        // challenge. Saying so beats serving trunks that cannot authenticate.
+        tracing::error!(
+            "no master key is configured, so no registering trunk can be served to siphon-sip"
+        );
+        return unavailable();
+    };
+    let trunks = match trunks::registering(&state.database, key).await {
+        Ok(trunks) => trunks,
+        Err(error) => {
+            // The error names the trunk and why its password would not open, never the password.
+            tracing::error!(%error, "the registering trunks could not be read for siphon-sip");
+            return unavailable();
+        }
+    };
+    let registrants = trunks
+        .into_iter()
+        .map(|trunk| RegistrantRow {
+            aor: trunks::registration_aor(&trunk.username, &trunk.host),
+            registrar: format!("sip:{}:{}", trunk.host, trunk.port),
+            username: trunk.username,
+            password: trunk.password,
+            realm: trunk.realm,
+            interval: trunk.interval_secs,
+            transport: trunk.transport.as_str().to_owned(),
+            enabled: true,
+            // No `contact`: siphon-sip fills it with its own advertised address, as it did when these
+            // were written into its configuration file. No `gateway` either — at v1.11.1 a registrant
+            // row's `gateway` is parsed and then read by nothing, and the link that is really honoured
+            // runs the other way, from the gateway destination's `registers` to this row's `aor`.
+        })
+        .collect();
+    written_as_json(&RegistrantList {
+        version: CONTRACT_VERSION,
+        registrants,
+    })
+}
+
+/// A body serialised here rather than by `axum::Json`, because this one carries credentials.
+///
+/// `Json`'s own failure path puts the serializer's error text into the response body; a body we do not
+/// control is not one to hand a password to. Every field of a [`RegistrantList`] is a string, a number
+/// or a bool, so there is nothing serde can fail on — which is worth writing down once rather than
+/// relying on. The category of any failure is logged, never its message, since a message can quote the
+/// value it choked on.
+///
+/// `no-store` because the answer holds a password: nothing between these two processes caches today,
+/// and a cache put between them later must not keep it.
+fn written_as_json(list: &RegistrantList) -> Response {
+    match serde_json::to_vec(list) {
+        Ok(body) => (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                ),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            body,
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(
+                category = ?error.classify(),
+                "the registering trunks could not be written as JSON for siphon-sip"
+            );
+            unavailable()
+        }
+    }
+}
+
+/// What siphon-sip is told when what it polls for cannot be served: never an empty list. It
+/// reconciles one by de-registering every trunk it holds and dropping every destination it can dial,
+/// so an outage answered `200 []` would tear the estate down over a database hiccup.
+fn unavailable() -> Response {
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The row served to siphon-sip holds a trunk password in the clear. Derive `Debug` on it instead of
+    /// keeping the one above, and this fails — which is the whole reason the hand-written one exists.
+    #[test]
+    fn a_served_trunks_password_is_not_printed_by_its_debug() {
+        let row = RegistrantRow {
+            aor: "sip:office-pbx@carrier.example".to_owned(),
+            registrar: "sip:carrier.example:5060".to_owned(),
+            username: "office-pbx".to_owned(),
+            password: "correct horse battery staple".to_owned(),
+            realm: Some("carrier.example".to_owned()),
+            interval: 3600,
+            transport: "udp".to_owned(),
+            enabled: true,
+        };
+        let printed = format!("{row:?}");
+        assert!(
+            !printed.contains("correct horse battery staple"),
+            "the password was printed: {printed}"
+        );
+        assert!(printed.contains("<redacted>"), "{printed}");
+        // The positive control: what is useful in a log line is still there, so this is redaction and
+        // not a Debug that prints nothing.
+        assert!(
+            printed.contains("sip:office-pbx@carrier.example"),
+            "{printed}"
+        );
+        assert!(printed.contains("udp"), "{printed}");
+    }
+
+    /// And the body that actually goes to siphon-sip does carry it, so the redaction above is not hiding
+    /// it from the one reader that needs it.
+    #[test]
+    fn the_body_served_to_siphon_sip_does_carry_the_password() {
+        let list = RegistrantList {
+            version: CONTRACT_VERSION,
+            registrants: vec![RegistrantRow {
+                aor: "sip:office-pbx@carrier.example".to_owned(),
+                registrar: "sip:carrier.example:5060".to_owned(),
+                username: "office-pbx".to_owned(),
+                password: "correct horse battery staple".to_owned(),
+                realm: None,
+                interval: 3600,
+                transport: "udp".to_owned(),
+                enabled: true,
+            }],
+        };
+        let body = serde_json::to_string(&list).expect("a row of strings and numbers serialises");
+        assert!(body.contains("correct horse battery staple"), "{body}");
+        // A realm nobody set is left out rather than sent as null, which the contract reads as "from the
+        // challenge" instead of as a realm named "null".
+        assert!(!body.contains("realm"), "{body}");
+    }
 }

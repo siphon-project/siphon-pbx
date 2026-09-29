@@ -115,6 +115,11 @@
 #   the same with a ring group        both phones ring, the one that answers is bridged and named on the
 #                                      record, and the one still ringing when the bridge formed is
 #                                      recorded as cancelled because of it
+#   a trunk that registers, added     it registers with the carrier while the stack runs: no re-render,
+#     through the API                   no restart of siphon-sip, one binding and not two, and a digest a
+#                                      fake registrar verifies against the password only the database
+#                                      held. Deleted, the binding is cleared with Expires: 0. And the
+#                                      route it is all served over is refused without siphon-sip's token
 #
 # The offline-ring case proves the dial verb is wired end to end against the real stack (the extension is
 # not registered, so siphon-sip answers "no contact"); the ring group above is the case where a registered
@@ -148,6 +153,9 @@ python_image="python:3.13-alpine@sha256:79e7a9b9ff1cbceff819f856fb374477792a5967
 # Where the stub voice bot listens, inside the shared namespace. Free in both compose shapes, and clear of
 # every port the stack binds there (5060, 5061, 8080, 8081, 8090, 8888, 9060, 9091, 9092, 9109).
 BOT_PORT=9101
+# Where the fake carrier's registrar listens, inside the same namespace: clear of every port the stack
+# binds, of the SIPp signalling ports (5070-5086) and of the loopback carrier's 5090.
+REGISTRAR_PORT=5092
 run="$(date +%s)"
 
 # Every call comes from inside the stack, so siphon-sip advertises loopback.
@@ -231,6 +239,10 @@ finish() {
   # The ringing caller, for the same reason: detached and outside the project, so nothing else finds it.
   if [ -n "${ringing_container:-}" ]; then
     docker rm --force "$ringing_container" >/dev/null 2>&1 || true
+  fi
+  # The fake carrier's registrar, the same again.
+  if [ -n "${registrar_container:-}" ]; then
+    docker rm --force "$registrar_container" >/dev/null 2>&1 || true
   fi
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
@@ -461,6 +473,14 @@ engine_log() {
 # logged <service> <text>: how many of the service's log lines contain the text.
 logged() {
   compose logs --no-color "$1" | grep -c -F "$2" || true
+}
+
+# said <container> <text>: how many of a detached container's log lines contain the text. For the
+# containers outside the compose project, where `logged` cannot reach. Counted, like `logged`, rather
+# than matched with `grep -q`: that exits on the first hit and SIGPIPEs `docker logs`, and under
+# `pipefail` the pipeline then reports a failure exactly when the text was found.
+said() {
+  docker logs "$1" 2>&1 | grep -c -F "$2" || true
 }
 
 # wait_for_logged <service> <text> <count>: waits until the text has been logged that many times.
@@ -2335,6 +2355,159 @@ jq -e '(.legs | length) == 2
 # like the phone itself declining.
 jq -e '.legs | map(select(.extension_number == "203"))[0] | .outcome == "cancelled"' <<<"$record" >/dev/null ||
   fail "the phone stopped because another was bridged is not recorded as cancelled: $(jq -c .legs <<<"$record")"
+
+step "a trunk that registers, created through the API: it registers with no restart and no re-render, and stops when it is deleted"
+cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
+# The whole claim of this step is "no restart", so what siphon-sip was doing before the trunk existed is
+# recorded first: the same process has to still be running at the end for any of this to mean anything.
+sip_before="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")"
+registrations="$(logged siphon-sip "registered successfully")"
+registrar_password="a shared secret only the database holds"
+registrar_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/fake_registrar.py --host 127.0.0.1 --port "$REGISTRAR_PORT" \
+  --realm carrier.example --username office-pbx --password "$registrar_password" --seconds 240)"
+listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$registrar_container" "the registrar is listening on")" -ge 1 ]; then
+    listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$listening" ] || {
+  docker logs "$registrar_container" 2>&1 | tail -n 20 >&2
+  fail "the fake registrar did not start listening"
+}
+
+# Nothing is re-rendered and nothing restarted: the trunk is created in the running stack and siphon-sip
+# has to find it by reading siphon-pbx. The password goes nowhere but the database, sealed, so the
+# registrar accepting a digest over it is proof that it came back out over the provisioning route.
+registering_trunk="$(api_call POST /trunks "$(jq -cn \
+  --arg password "$registrar_password" --argjson port "$REGISTRAR_PORT" '{
+  name: "Carrier we register to",
+  direction: "inbound",
+  host: "127.0.0.1",
+  port: $port,
+  transport: "udp",
+  authentication: "digest",
+  username: "office-pbx",
+  password: $password,
+  realm: "carrier.example",
+  registers: true,
+  registration_interval_secs: 600,
+  source_networks: []
+}')" | jq -r .id)"
+[ -n "$registering_trunk" ] && [ "$registering_trunk" != null ] ||
+  fail "the registering trunk was not created"
+
+# The registrar granted a binding, which took a correct digest over a password it was told separately.
+accepted=0
+for _ in $(seq 90); do
+  accepted="$(said "$registrar_container" "accepted aor=")"
+  if [ "$accepted" -ge 1 ]; then
+    break
+  fi
+  sleep 1
+done
+[ "$accepted" -ge 1 ] || {
+  docker logs "$registrar_container" 2>&1 | tail -n 30 >&2
+  compose logs --no-color siphon-sip | tail -n 30 >&2
+  fail "the trunk never registered, so a trunk added while the stack runs is not followed"
+}
+# Once, not twice: one reconcile, one binding. The refresh interval is far longer than this step, so a
+# second acceptance here would be a second registration and not a refresh of the first.
+#
+# It is NOT what catches a static entry left in the rendered file beside the polled source. siphon-sip's
+# reconcile owns only what it created, so such an entry makes the polled row inert rather than doubling
+# it, and a trunk created after the stack started is in no file either way. That case is held by the
+# renderer's own test, and by the two assertions below reading the rendered file.
+[ "$accepted" -eq 1 ] || {
+  docker logs "$registrar_container" 2>&1 | tail -n 30 >&2
+  fail "the trunk registered $accepted times, not once"
+}
+# It was the right credential, and the registrar was not merely accepting whatever arrived: a wrong
+# password, or a username from somewhere else, is answered 401 and logged as refused.
+[ "$(said "$registrar_container" "digest=ok")" -ge 1 ] ||
+  fail "the registrar granted a binding without ever checking a digest"
+[ "$(said "$registrar_container" "digest=bad")" -eq 0 ] ||
+  fail "the credential siphon-sip registered with is not the trunk's"
+[ "$(said "$registrar_container" "digest=unsupported")" -eq 0 ] ||
+  fail "the registrar could not check the digest siphon-sip sent"
+# And siphon-sip says so itself, and siphon-pbx knows: the registration state an administrator reads on
+# the Trunks page, which arrives the whole way round through the script's push.
+wait_for_logged siphon-sip "registered successfully" $((registrations + 1))
+state=""
+for _ in $(seq 60); do
+  state="$(api_call GET /trunks/registrations |
+    jq -r --arg id "$registering_trunk" '.[] | select(.trunk_id == $id) | .state')"
+  if [ "$state" = registered ]; then
+    break
+  fi
+  sleep 1
+done
+[ "$state" = registered ] || fail "siphon-pbx reports the trunk's registration as \"$state\""
+
+# The other half of "no restart": the trunk is in no file, so there is nothing a restart would read
+# differently and no entries list for siphon-sip's reconcile to refuse the polled row against. Checked
+# on the running configuration and again after a deliberate re-render, since a re-render is what used to
+# be the way to apply a trunk at all.
+for when in "as it runs" "after a re-render"; do
+  rendered_config="$(compose run --rm --no-deps --entrypoint /bin/sh init-telephony \
+    -ec 'cat /siphon-sip/siphon.yaml')"
+  case "$rendered_config" in
+  *"$registrar_password"*) fail "the trunk's password is written into siphon-sip's configuration $when" ;;
+  esac
+  case "$rendered_config" in
+  *"entries:"*) fail "siphon-sip's configuration carries a static registrant entry $when" ;;
+  esac
+  # The positive control for both: it does have somewhere to read them from, so the two refusals above
+  # are not merely a file with no registrant block in it.
+  case "$rendered_config" in
+  *"/internal/registrants"*) ;;
+  *) fail "siphon-sip is not told where to read the trunks it registers to $when" ;;
+  esac
+done
+
+# Deleted: the binding is cleared on the wire with Expires: 0 rather than left on the registrar until it
+# ages out. This is the half that a reconcile owning only what it created gets wrong.
+api_call DELETE "/trunks/$registering_trunk" >/dev/null
+cleared=""
+for _ in $(seq 90); do
+  if [ "$(said "$registrar_container" "expires=0 digest=")" -ge 1 ]; then
+    cleared=1
+    break
+  fi
+  sleep 1
+done
+[ -n "$cleared" ] || {
+  docker logs "$registrar_container" 2>&1 | tail -n 30 >&2
+  compose logs --no-color siphon-sip | tail -n 30 >&2
+  fail "the deleted trunk was never de-registered, so it would sit on the carrier until it aged out"
+}
+api_call GET /trunks/registrations |
+  jq -e --arg id "$registering_trunk" 'all(.[]; .trunk_id != $id)' >/dev/null ||
+  fail "siphon-pbx still holds a registration for the deleted trunk"
+docker rm --force "$registrar_container" >/dev/null 2>&1 || true
+registrar_container=""
+
+# Nothing above was allowed to work by restarting anything. Asserted last, so it covers the re-render too.
+sip_after="$(docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)")"
+[ "$sip_after" = "$sip_before" ] ||
+  fail "siphon-sip restarted during this step, so it proves nothing about following a trunk without one"
+
+# The provisioning route is siphon-sip's alone. A read without the token is refused, and that refusal is
+# only worth asserting beside the read that works — an unmounted route would answer the first one too.
+# The token comes off the secrets volume, which is where siphon-sip takes it from.
+internal_token="$(compose exec -T siphon-pbx cat /secrets/registration_token | tr -d '\r\n')"
+[ -n "$internal_token" ] || fail "the stack has no registration token"
+[ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  "http://127.0.0.1:$port/internal/registrants")" = 401 ] ||
+  fail "the trunks to register to are served to a caller with no token"
+[ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --header "authorization: Bearer $internal_token" \
+  "http://127.0.0.1:$port/internal/registrants")" = 200 ] ||
+  fail "siphon-sip's own token does not read the trunks to register to"
 
 step "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"
