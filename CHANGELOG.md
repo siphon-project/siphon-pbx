@@ -8,6 +8,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Members see their own calls and the shared mailboxes they are given.** A member's app gains a Calls
+  page: the calls an extension they hold placed, the calls that rang one of their extensions, and the calls
+  that ended in a mailbox they read. A call that rang them while a colleague answered is marked missed, and
+  what was said on it (transcript and summary) is not shown to them; it is shown for a call they placed or
+  answered, or that ended in their mailbox. An administrator gives a shared mailbox to members on the
+  mailbox's own form (`PUT /api/v1/mailboxes/{id}/members`); a mailbox of an extension's own is read by
+  whoever holds the extension and takes no members. Calls now record which of the organisation's own
+  extensions placed them (`caller_extension` in the call log), from the connection the call arrived on;
+  calls recorded before this, and calls from anywhere else, have none. A member sees only the legs that
+  rang their own phones. Migration 39 is expanding.
+
 - **Outbound email through a configured SMTP server.** The operator console has a Mail page for the
   instance's default server, and an organisation's Settings has an Email card for its own, which overrides
   the default for that organisation and says plainly which server its mail leaves through. Each takes a

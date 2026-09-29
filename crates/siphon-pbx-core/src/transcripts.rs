@@ -16,6 +16,7 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 
+use crate::access::{Viewer, call_content_visible};
 use crate::ai::transcript::{Segment, Transcript};
 use crate::db::Database;
 use crate::error::{Error, Result, parse_stored, to_stored};
@@ -141,18 +142,32 @@ async fn fetch(
     from_row(&row)
 }
 
-/// The transcript of the organisation's call `call_id`, or not found.
-pub async fn get(
-    database: &Database,
-    tenant: &TenantId,
-    call_id: &str,
-) -> Result<StoredTranscript> {
+/// The transcript of the call `call_id`, when `viewer` may read what was said on it, or not found.
+///
+/// An administrator reads every call's. A member reads the transcript of a call they placed, one their own
+/// phone answered, or one that ended in a mailbox they may see ([`crate::access`]) — not that of a call
+/// their phone only rang while a colleague took it. Such a call is not found, exactly as one with no
+/// transcript is, so the answer says nothing about what was said to somebody else.
+pub async fn get(database: &Database, viewer: &Viewer, call_id: &str) -> Result<StoredTranscript> {
     // A malformed id is "not found" rather than a database error, as every id in a URL is here.
     if !is_uuid(call_id) {
         return Err(Error::NotFound("transcript"));
     }
     let connection = database.get().await?;
-    fetch(&*connection, tenant, call_id).await
+    let visible = connection
+        .query_opt(
+            &format!(
+                "SELECT 1 FROM calls WHERE {} AND calls.id = $3::text::uuid",
+                call_content_visible(1, 2)
+            ),
+            &[&viewer.tenant().as_str(), &viewer.member(), &call_id],
+        )
+        .await?
+        .is_some();
+    if !visible {
+        return Err(Error::NotFound("transcript"));
+    }
+    fetch(&*connection, viewer.tenant(), call_id).await
 }
 
 /// Which of `call_ids` have a transcript, so the call log can say so without reading every one of them.

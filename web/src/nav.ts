@@ -66,6 +66,7 @@ const MEMBER: NavSection[] = [
     label: "Yours",
     entries: [
       { to: "/voicemail", label: "Voicemail", icon: "voicemail" },
+      { to: "/calls", label: "Calls", icon: "pulse" },
       { to: "/you", label: "You", icon: "person" },
     ],
   },

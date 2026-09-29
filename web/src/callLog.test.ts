@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CallLeg, CallRecord, LegOutcome, RecordedTraceEntry } from "./api/types";
-import { callLegs, callLength, callPath, legOutcome, outcomeSentence, outcomeView, stepLabel } from "./callLog";
+import memberCalls from "./api/member-calls.fixture.json";
+import { callLegs, callLength, callPath, legOutcome, missedByThem, outcomeSentence, outcomeView, placedBy, stepLabel } from "./callLog";
 import type { Directory } from "./directory";
 import type { Flow } from "./flow/model";
 
@@ -11,8 +12,8 @@ const directory: Directory = {
     { id: "welcome", name: "Welcome", duration_ms: 4800, sample_rate: 8000, channels: 1, size_bytes: 38_444, created_at: "2026-09-01T09:00:00Z" },
   ],
   mailboxes: [
-    { id: "office", name: "Office", greeting: null, max_message_secs: null, extension: null },
-    { id: "vm-201", name: "Alex Morgan (201)", greeting: null, max_message_secs: null, extension: "201" },
+    { id: "office", name: "Office", greeting: null, max_message_secs: null, extension: null, members: [] },
+    { id: "vm-201", name: "Alex Morgan (201)", greeting: null, max_message_secs: null, extension: "201", members: [] },
   ],
   schedules: [],
   toggles: [],
@@ -67,6 +68,8 @@ function record(overrides: Partial<CallRecord> = {}): CallRecord {
     dialled_number: "+15550100",
     caller_number: "+15550142",
     caller_name: "Test Caller",
+    caller_extension: null,
+    missed: null,
     flow_id: "5d0b7a4e-1c2f-4f7a-9d3b-6e8a2c1f0b94",
     flow_name: "Main line",
     flow_version: 3,
@@ -318,5 +321,37 @@ describe("the call log", () => {
   it("measures a call from start to end", () => {
     expect(callLength(record())).toBe(121_000);
     expect(callLength(record({ ended_at: "2026-09-16T15:27:00Z" }))).toBe(0);
+  });
+});
+
+describe("a member's call log", () => {
+  // Written by the API's own test from what it answered a member (crates/siphon-pbx-api/tests/api.rs), so a
+  // field renamed on one side fails here rather than showing every call as missed, or none.
+  const calls = memberCalls as CallRecord[];
+  const byCallId = (sipCallId: string): CallRecord => {
+    const found = calls.find((call) => call.sip_call_id === sipCallId);
+    if (!found) throw new Error(`the fixture has no call ${sipCallId}`);
+    return found;
+  };
+  const placed = byCallId("placed@example.invalid");
+  const group = byCallId("group@example.invalid");
+
+  it("reads the call their phone placed as theirs and not missed", () => {
+    expect(placed.caller_extension).toBe("201");
+    expect(placedBy(placed)).toBe("extension 201");
+    expect(missedByThem(placed)).toBe(false);
+  });
+
+  it("reads a group call a colleague answered as missed, with only their own leg", () => {
+    expect(missedByThem(group)).toBe(true);
+    expect(placedBy(group)).toBe("+15550142");
+    expect(group.legs.map((leg) => leg.extension_number)).toEqual(["201"]);
+    expect(callLegs(group).map((leg) => leg.who)).toEqual([null, "extension 201"]);
+  });
+
+  it("says nothing about who missed a call in an administrator's log", () => {
+    expect(missedByThem(record())).toBe(false);
+    expect(missedByThem(record({ missed: false }))).toBe(false);
+    expect(placedBy(record({ caller_number: "" }))).toBe("unknown");
   });
 });

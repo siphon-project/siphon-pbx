@@ -46,8 +46,16 @@ until the first tagged release.
 ## Roles inside an organisation
 
 - **An organisation's users are administrators or members.** An administrator sets the organisation up
-  and manages its people. A member reaches the voicemail of the extensions they hold, and their own
-  account (password, two-step sign-in, passkeys), and nothing else.
+  and manages its people. A member reaches the voicemail of the extensions they hold and of the shared
+  mailboxes an administrator gave them, their own calls, and their own account (password, two-step
+  sign-in, passkeys), and nothing else.
+- **A member's calls are the ones that were theirs:** placed by an extension they hold, rung on one, or
+  ended in a mailbox they may see. Who placed a call is taken from the connection its INVITE arrived on,
+  never from anything the caller wrote, and only for a phone of the organisation the call belongs to, so a
+  phone of another organisation dialling in is nobody's here. **What was said on a call** (its transcript
+  and summary) is narrower: a member whose phone only rang while a colleague answered sees the call, marked
+  missed, and gets 404 for what was said, the same answer as a call with no transcript. Which phone answered
+  is read from the call's legs and never from its outcome, which can name a guess.
 - **Default-deny.** Every API route of an organisation refuses a member with 403 `admin_only` unless it was
   explicitly opted in; a route added later is an administrator's unless somebody decides otherwise. The
   routes a member is let into filter what they return in the database query itself, and answer a mailbox

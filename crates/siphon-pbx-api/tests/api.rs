@@ -2760,6 +2760,7 @@ async fn a_transcript_comes_back_on_the_calls_own_route_and_only_for_its_organis
             dialled_number: "+15550100".to_owned(),
             caller_number: "+15550142".to_owned(),
             caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
             flow_id: None,
             flow_version: 0,
             started_at: at,
@@ -2871,6 +2872,7 @@ async fn a_finished_call_is_read_back_by_its_call_id() {
             dialled_number: "+15550100".to_owned(),
             caller_number: "+15550142".to_owned(),
             caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
             flow_id: Some(siphon_pbx_core::FlowId::new(flow_id.clone())),
             flow_version: 1,
             started_at: at,
@@ -2948,6 +2950,7 @@ async fn a_calls_legs_reach_the_console_with_the_call_each_under_its_own_call_id
             dialled_number: "+15550100".to_owned(),
             caller_number: "+15550142".to_owned(),
             caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
             flow_id: None,
             flow_version: 0,
             started_at: at,
@@ -3036,6 +3039,7 @@ async fn the_call_log_lists_an_organisations_own_calls_over_a_window_of_hours() 
                 dialled_number: "+15550100".to_owned(),
                 caller_number: "+15550142".to_owned(),
                 caller_name: "Test Caller".to_owned(),
+                caller_extension: None,
                 flow_id: Some(siphon_pbx_core::FlowId::new(flow_id.clone())),
                 flow_version: 1,
                 started_at,
@@ -9225,6 +9229,7 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
             dialled_number: "+15550100".to_owned(),
             caller_number: "+15550142".to_owned(),
             caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
             flow_id: None,
             flow_version: 0,
             started_at: at,
@@ -10061,7 +10066,11 @@ fn member_route(method: &str, path: &str) -> bool {
     let message = format!("{messages}/00000000-0000-4000-8000-000000000001");
     match method {
         "GET" => {
-            path == "/api/v1/mailboxes" || path == messages || path == format!("{message}/audio")
+            path == "/api/v1/mailboxes"
+                || path == messages
+                || path == format!("{message}/audio")
+                || path == "/api/v1/calls"
+                || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/transcript"
         }
         "DELETE" => path == message,
         _ => false,
@@ -10088,6 +10097,11 @@ async fn a_member_is_refused_every_route_that_is_not_opted_in_while_an_administr
         ("GET", "/extensions"),
         ("PUT", "/users/00000000-0000-4000-8000-000000000000/role"),
         ("GET", "/mailboxes"),
+        // Saying who shares a mailbox is an administrator's, while reading one is a member's too.
+        (
+            "PUT",
+            "/mailboxes/00000000-0000-4000-8000-000000000000/members",
+        ),
     ] {
         assert!(
             routes
@@ -11559,4 +11573,402 @@ async fn operator_session(
         .await
         .expect("read the session")
         .expect("a signed-in operator")
+}
+
+/// Record a finished, transcribed call of `tenant`: placed by `caller_extension` if any, ringing `legs`
+/// (each an extension and whether it answered), ending with `outcome`.
+async fn transcribed_call(
+    test: &TestDatabase,
+    tenant: &siphon_pbx_core::TenantId,
+    sip_call_id: &str,
+    caller_extension: Option<&str>,
+    legs: &[(&str, bool)],
+    outcome: siphon_pbx_flow::executor::Outcome,
+) {
+    use siphon_pbx_core::calls::{self, CallRecord, LegEnd, LegOutcome, LegRecord};
+    let started = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let ended = started + jiff::SignedDuration::from_secs(30);
+    calls::record(
+        &test.database,
+        &CallRecord {
+            tenant: tenant.clone(),
+            sip_call_id: sip_call_id.to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            caller_extension: caller_extension.map(siphon_pbx_flow::ids::ExtensionId::from),
+            flow_id: None,
+            flow_version: 0,
+            started_at: started,
+            ended_at: ended,
+            final_code: Some(200),
+            outcome,
+            trace: Vec::new(),
+            legs: legs
+                .iter()
+                .map(|(number, answered)| LegRecord {
+                    leg_id: format!("leg-{number}"),
+                    sip_call_id: format!("b2b-{sip_call_id}-{number}"),
+                    target: format!("sip:{number}@192.0.2.10:5060"),
+                    aor: Some(format!("sip:{number}@office.test")),
+                    extension_number: Some((*number).to_owned()),
+                    started_at: started,
+                    ended: Some(LegEnd {
+                        outcome: if *answered {
+                            LegOutcome::Answered
+                        } else {
+                            LegOutcome::Cancelled
+                        },
+                        code: Some(if *answered { 200 } else { 487 }),
+                        reason: None,
+                        at: ended,
+                    }),
+                })
+                .collect(),
+        },
+    )
+    .await
+    .expect("record the call");
+    siphon_pbx_core::transcripts::store(
+        &test.database,
+        tenant,
+        sip_call_id,
+        siphon_pbx_core::ai::transcript::Transcript {
+            segments: vec![siphon_pbx_core::ai::transcript::Segment {
+                speaker: siphon_pbx_core::ai::transcript::Speaker::Caller,
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "Something a caller said.".to_owned(),
+            }],
+            language: Some("en".to_owned()),
+            summary: Some("A short call.".to_owned()),
+            truncated: false,
+        },
+    )
+    .await
+    .expect("store the transcript");
+}
+
+/// The id the call log gives the call with `sip_call_id`, read as the administrator.
+async fn call_id_of(administrator: &mut App, sip_call_id: &str) -> String {
+    let calls = administrator
+        .get(&format!("/api/v1/calls?call_id={sip_call_id}"))
+        .await;
+    assert_eq!(calls.status, StatusCode::OK, "{}", calls.body);
+    calls.body[0]["id"].as_str().expect("a call id").to_owned()
+}
+
+/// The calls `app` is listed, as `(sip_call_id, missed)`, sorted.
+async fn listed_calls(app: &mut App) -> Vec<(String, Value)> {
+    let calls = app.get("/api/v1/calls").await;
+    assert_eq!(calls.status, StatusCode::OK, "{}", calls.body);
+    let mut listed: Vec<(String, Value)> = calls
+        .body
+        .as_array()
+        .expect("calls")
+        .iter()
+        .map(|call| {
+            (
+                call["sip_call_id"]
+                    .as_str()
+                    .expect("sip_call_id")
+                    .to_owned(),
+                call["missed"].clone(),
+            )
+        })
+        .collect();
+    listed.sort_by(|one, other| one.0.cmp(&other.0));
+    listed
+}
+
+#[tokio::test]
+async fn a_member_sees_their_own_calls_and_only_the_transcripts_of_their_own_conversations() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let mut kim = invite_and_join(&mut office, "kim@example.com", "Kim Lee", "member").await;
+    let mut lee = invite_and_join(&mut office, "lee@example.com", "Lee Park", "member").await;
+    for (number, email) in [
+        ("201", "sam@example.com"),
+        ("202", "kim@example.com"),
+        ("203", "lee@example.com"),
+    ] {
+        let holder = user_id(&mut office, email).await;
+        let held = office
+            .json(
+                "PUT",
+                &format!("/api/v1/extensions/{number}/holder"),
+                json!({ "holder": holder }),
+            )
+            .await;
+        assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    }
+    let tenant = tenant_of(&test, "office.test").await;
+    // Sam's phone placed a call; a carrier's call rang Sam and Kim, and Kim answered.
+    transcribed_call(
+        &test,
+        &tenant,
+        "placed@example.invalid",
+        Some("201"),
+        &[],
+        siphon_pbx_flow::executor::Outcome::DialledOut {
+            number: "+15550199".to_owned(),
+        },
+    )
+    .await;
+    transcribed_call(
+        &test,
+        &tenant,
+        "group@example.invalid",
+        None,
+        &[("201", false), ("202", true)],
+        siphon_pbx_flow::executor::Outcome::Answered {
+            by: siphon_pbx_flow::ids::ExtensionId::from("202"),
+        },
+    )
+    .await;
+    let placed = call_id_of(&mut office, "placed@example.invalid").await;
+    let group = call_id_of(&mut office, "group@example.invalid").await;
+    let transcript = |call: &str| format!("/api/v1/calls/{call}/transcript");
+
+    // Sam: both calls, the group one missed.
+    assert_eq!(
+        listed_calls(&mut sam).await,
+        vec![
+            ("group@example.invalid".to_owned(), json!(true)),
+            ("placed@example.invalid".to_owned(), json!(false)),
+        ]
+    );
+    // Kim: the answered call, not missed. Lee, beside them: neither.
+    assert_eq!(
+        listed_calls(&mut kim).await,
+        vec![("group@example.invalid".to_owned(), json!(false))]
+    );
+    assert!(listed_calls(&mut lee).await.is_empty());
+    // The administrator: both, missed by nobody in particular.
+    assert_eq!(
+        listed_calls(&mut office).await,
+        vec![
+            ("group@example.invalid".to_owned(), Value::Null),
+            ("placed@example.invalid".to_owned(), Value::Null),
+        ]
+    );
+    // The placed call says who placed it.
+    let by_call_id = sam
+        .get("/api/v1/calls?call_id=placed@example.invalid")
+        .await;
+    assert_eq!(by_call_id.status, StatusCode::OK, "{}", by_call_id.body);
+    assert_eq!(by_call_id.body[0]["caller_extension"], "201");
+    assert_eq!(
+        lee.get("/api/v1/calls?call_id=placed@example.invalid")
+            .await
+            .body,
+        json!([])
+    );
+
+    // What was said on the group call is Kim's and the administrator's, and not found for Sam, whose phone
+    // only rang: the same answer as a call with no transcript at all.
+    let for_sam = sam.get(&transcript(&group)).await;
+    assert_eq!(for_sam.status, StatusCode::NOT_FOUND, "{}", for_sam.body);
+    for app in [&mut kim, &mut office] {
+        let reply = app.get(&transcript(&group)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(reply.body["summary"], "A short call.");
+    }
+    // The placed call's is Sam's; Kim and Lee get not found on it.
+    assert_eq!(sam.get(&transcript(&placed)).await.status, StatusCode::OK);
+    for app in [&mut kim, &mut lee] {
+        assert_eq!(
+            app.get(&transcript(&placed)).await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    // An operator acting as the organisation still lists the calls and is still refused what was said.
+    let id = organisation_id(&mut operator, "office.test").await;
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    assert_eq!(listed_calls(&mut inside).await.len(), 2);
+    assert_eq!(
+        error_code(&inside.get(&transcript(&group)).await),
+        "call_content_in_a_view"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_administrator_gives_a_shared_mailbox_to_members_and_takes_it_back() {
+    use siphon_pbx_core::voicemail;
+    use siphon_pbx_flow::ids::MailboxId;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut sam = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let mut lee = invite_and_join(&mut office, "lee@example.com", "Lee Park", "member").await;
+    let sam_id = user_id(&mut office, "sam@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let created = office
+        .json("POST", "/api/v1/mailboxes", json!({ "name": "Sales" }))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["members"], json!([]));
+    let sales = created.body["id"].as_str().expect("id").to_owned();
+    voicemail::save(
+        &test.database,
+        None,
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &MailboxId::from(sales.as_str()),
+            key: "for-sales",
+            sip_call_id: "sales@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(),
+    )
+    .await
+    .unwrap();
+    let members = format!("/api/v1/mailboxes/{sales}/members");
+    let messages = format!("/api/v1/mailboxes/{sales}/messages");
+
+    // Before: Sam is refused it like any mailbox that is not theirs.
+    assert_eq!(sam.get(&messages).await.status, StatusCode::NOT_FOUND);
+    // A member cannot give it to themselves.
+    let own = sam
+        .json("PUT", &members, json!({ "members": [sam_id] }))
+        .await;
+    assert_eq!(
+        (own.status, error_code(&own)),
+        (StatusCode::FORBIDDEN, "admin_only")
+    );
+
+    let given = office
+        .json("PUT", &members, json!({ "members": [sam_id] }))
+        .await;
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+    assert_eq!(given.body["members"], json!([sam_id]));
+    // Sam lists it and reads it; Lee, on the very same path, gets not found; the administrator reads it.
+    let listed = sam.get("/api/v1/mailboxes").await;
+    assert_eq!(listed.body[0]["id"], sales.as_str(), "{}", listed.body);
+    let read = sam.get(&messages).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body.as_array().expect("messages").len(), 1);
+    assert_eq!(lee.get(&messages).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(office.get(&messages).await.status, StatusCode::OK);
+
+    // Taken back, Sam is refused it again.
+    let taken = office.json("PUT", &members, json!({ "members": [] })).await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    assert_eq!(sam.get(&messages).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        sam.get("/api/v1/mailboxes").await.body,
+        json!([]),
+        "Sam holds no extension and shares no mailbox"
+    );
+
+    // A mailbox of an extension's own takes no members: whoever holds the extension reads it.
+    let personal = office.get("/api/v1/extensions").await.body[0]["mailbox"]
+        .as_str()
+        .expect("an extension's own mailbox")
+        .to_owned();
+    let refused = office
+        .json(
+            "PUT",
+            &format!("/api/v1/mailboxes/{personal}/members"),
+            json!({ "members": [sam_id] }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    // Somebody who is not a user of the organisation is refused too.
+    let stranger = office
+        .json(
+            "PUT",
+            &members,
+            json!({ "members": ["00000000-0000-4000-8000-000000000000"] }),
+        )
+        .await;
+    assert_eq!(
+        stranger.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        stranger.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A member's call log as the web app reads it, pinned to `web/src/api/member-calls.fixture.json`: one call
+/// the member placed, and one that rang them in a group while a colleague answered, so the calling extension,
+/// the missed mark and a member's own legs all reach the client as the server emits them.
+#[tokio::test]
+async fn a_members_call_log_is_the_shape_the_web_app_reads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam = user_id(&mut office, "sam@example.com").await;
+    let held = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/holder",
+            json!({ "holder": sam }),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    let tenant = tenant_of(&test, "office.test").await;
+    transcribed_call(
+        &test,
+        &tenant,
+        "placed@example.invalid",
+        Some("201"),
+        &[],
+        siphon_pbx_flow::executor::Outcome::DialledOut {
+            number: "+15550199".to_owned(),
+        },
+    )
+    .await;
+    transcribed_call(
+        &test,
+        &tenant,
+        "group@example.invalid",
+        None,
+        &[("201", false), ("202", true)],
+        siphon_pbx_flow::executor::Outcome::Answered {
+            by: siphon_pbx_flow::ids::ExtensionId::from("202"),
+        },
+    )
+    .await;
+    let mut calls = Vec::new();
+    for sip_call_id in ["placed@example.invalid", "group@example.invalid"] {
+        let reply = member
+            .get(&format!("/api/v1/calls?call_id={sip_call_id}"))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let mut call = reply.body[0].clone();
+        // The only values that differ from run to run.
+        call["id"] = json!(format!(
+            "00000000-0000-4000-8000-00000000000{}",
+            calls.len() + 1
+        ));
+        call["started_at"] = json!("2026-09-29T09:00:00Z");
+        call["ended_at"] = json!("2026-09-29T09:00:30Z");
+        for leg in call["legs"].as_array_mut().expect("legs") {
+            leg["started_at"] = json!("2026-09-29T09:00:00Z");
+            leg["ended_at"] = json!("2026-09-29T09:00:30Z");
+        }
+        calls.push(call);
+    }
+    let expected = format!("{}\n", serde_json::to_string_pretty(&calls).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/member-calls.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/member-calls.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
 }

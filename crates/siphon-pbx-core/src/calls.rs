@@ -14,7 +14,9 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 use siphon_pbx_flow::executor::{Outcome, TraceEntry};
+use siphon_pbx_flow::ids::ExtensionId;
 
+use crate::access::{Viewer, missed_call, visible_call, visible_leg};
 use crate::db::Database;
 use crate::error::{Error, Result, parse_stored, to_stored};
 use crate::{FlowId, TenantId, time};
@@ -27,6 +29,10 @@ pub struct CallRecord {
     pub dialled_number: String,
     pub caller_number: String,
     pub caller_name: String,
+    /// The organisation's own extension that placed the call, when the call came from one of its
+    /// registered phones: settled from the connection the INVITE arrived on, never from what the caller
+    /// wrote in its `From`. `None` for a call from anywhere else, a phone of another organisation included.
+    pub caller_extension: Option<ExtensionId>,
     /// The stored flow the call ran, or `None` for a call an auto-generated flow handled (an internal
     /// call to an extension), which is not stored. `flow_version` is 0 then.
     pub flow_id: Option<FlowId>,
@@ -153,6 +159,12 @@ pub struct Call {
     pub dialled_number: String,
     pub caller_number: String,
     pub caller_name: String,
+    /// The organisation's own extension that placed the call, when one of its registered phones did. Null
+    /// for a call from anywhere else and for a call recorded before this was kept.
+    pub caller_extension: Option<String>,
+    /// For a member: the call rang one of their extensions, none of their phones answered it, and they did
+    /// not place it. Null for a viewer who sees everything, for whom a call is nobody's to have missed.
+    pub missed: Option<bool>,
     /// The flow the call entered, while that flow still exists.
     pub flow_id: Option<FlowId>,
     /// That flow's name as it is now, which may not be the name it had when the call came in.
@@ -168,14 +180,19 @@ pub struct Call {
     pub legs: Vec<Leg>,
 }
 
-/// What [`from_row`] reads. A deleted flow has left `calls.flow_id` null, so the join finds no name
-/// for its calls.
-const SELECT_CALLS: &str =
-    "SELECT calls.id::text, calls.sip_call_id, calls.dialled_number, calls.caller_number,
-            calls.caller_name, calls.flow_id::text, calls.flow_version, calls.started_at,
-            calls.ended_at, calls.final_code, calls.outcome::text, calls.trace::text, flows.name
-     FROM calls
-     LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id";
+/// What [`from_row`] reads, for the viewer bound as parameter `$member`. A deleted flow has left
+/// `calls.flow_id` null, so the join finds no name for its calls.
+fn select_calls(member: usize) -> String {
+    format!(
+        "SELECT calls.id::text, calls.sip_call_id, calls.dialled_number, calls.caller_number,
+                calls.caller_name, calls.flow_id::text, calls.flow_version, calls.started_at,
+                calls.ended_at, calls.final_code, calls.outcome::text, calls.trace::text, flows.name,
+                calls.caller_extension, {}
+         FROM calls
+         LEFT JOIN flows ON flows.tenant_id = calls.tenant_id AND flows.id = calls.flow_id",
+        missed_call(member)
+    )
+}
 
 /// Write a finished call and the legs it placed, in one transaction.
 ///
@@ -221,14 +238,16 @@ pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
     let trace = to_stored("call trace", &call.trace)?;
     let final_code = call.final_code.map(i32::from);
     let flow_id = call.flow_id.as_ref().map(FlowId::as_str);
+    let caller_extension = call.caller_extension.as_ref().map(ExtensionId::as_str);
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let id: String = transaction
         .query_one(
             "INSERT INTO calls (tenant_id, sip_call_id, dialled_number, caller_number, caller_name,
-                                flow_id, flow_version, started_at, ended_at, final_code, outcome, trace)
+                                flow_id, flow_version, started_at, ended_at, final_code, outcome, trace,
+                                caller_extension)
              VALUES ($1::text::uuid, $2, $3, $4, $5, $6::text::uuid, $7, $8, $9, $10,
-                     $11::text::jsonb, $12::text::jsonb)
+                     $11::text::jsonb, $12::text::jsonb, $13)
              RETURNING id::text",
             &[
                 &call.tenant.as_str(),
@@ -243,6 +262,7 @@ pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
                 &final_code,
                 &outcome,
                 &trace,
+                &caller_extension,
             ],
         )
         .await?
@@ -287,67 +307,88 @@ pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
     Ok(())
 }
 
-/// The organisation's calls that started at or after `since`, newest first, at most `limit` of them.
+/// The calls `viewer` may see that started at or after `since`, newest first, at most `limit` of them:
+/// every call of the organisation for an administrator, a member's own for a member (see
+/// [`crate::access`]).
 pub async fn list(
     database: &Database,
-    tenant: &TenantId,
+    viewer: &Viewer,
     since: jiff::Timestamp,
     limit: i64,
 ) -> Result<Vec<Call>> {
     let sql = format!(
-        "{SELECT_CALLS}
-         WHERE calls.tenant_id = $1::text::uuid AND calls.started_at >= $2
+        "{}
+         WHERE {} AND calls.started_at >= $3
          ORDER BY calls.started_at DESC, calls.id DESC
-         LIMIT $3"
+         LIMIT $4",
+        select_calls(2),
+        visible_call(1, 2)
     );
     let connection = database.get().await?;
     let rows = connection
         .query(
             sql.as_str(),
-            &[&tenant.as_str(), &time::system_time(since), &limit],
+            &[
+                &viewer.tenant().as_str(),
+                &viewer.member(),
+                &time::system_time(since),
+                &limit,
+            ],
         )
         .await?;
     let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
-    with_legs(&connection, calls).await
+    with_legs(&connection, viewer, calls).await
 }
 
-/// The calls carrying this SIP Call-ID, oldest first. A Call-ID names one call in practice, but a
-/// caller that retries can send the same one again, so this answers a list.
+/// The calls carrying this SIP Call-ID that `viewer` may see, oldest first. A Call-ID names one call in
+/// practice, but a caller that retries can send the same one again, so this answers a list.
 pub async fn by_sip_call_id(
     database: &Database,
-    tenant: &TenantId,
+    viewer: &Viewer,
     sip_call_id: &str,
 ) -> Result<Vec<Call>> {
     let sql = format!(
-        "{SELECT_CALLS}
-         WHERE calls.tenant_id = $1::text::uuid AND calls.sip_call_id = $2
-         ORDER BY calls.started_at, calls.id"
+        "{}
+         WHERE {} AND calls.sip_call_id = $3
+         ORDER BY calls.started_at, calls.id",
+        select_calls(2),
+        visible_call(1, 2)
     );
     let connection = database.get().await?;
     let rows = connection
-        .query(sql.as_str(), &[&tenant.as_str(), &sip_call_id])
+        .query(
+            sql.as_str(),
+            &[&viewer.tenant().as_str(), &viewer.member(), &sip_call_id],
+        )
         .await?;
     let calls = rows.iter().map(from_row).collect::<Result<Vec<Call>>>()?;
-    with_legs(&connection, calls).await
+    with_legs(&connection, viewer, calls).await
 }
 
 /// Fill in each call's legs, in one query for the whole page of calls.
 ///
 /// One query rather than one per call: the call log lists up to five hundred at a time and most of them
-/// placed no leg at all.
-async fn with_legs(connection: &crate::db::Connection, mut calls: Vec<Call>) -> Result<Vec<Call>> {
+/// placed no leg at all. A member is given only the legs that rang their own extensions.
+async fn with_legs(
+    connection: &crate::db::Connection,
+    viewer: &Viewer,
+    mut calls: Vec<Call>,
+) -> Result<Vec<Call>> {
     if calls.is_empty() {
         return Ok(calls);
     }
     let ids: Vec<&str> = calls.iter().map(|call| call.id.as_str()).collect();
     let rows = connection
         .query(
-            "SELECT call_id::text, leg_id, sip_call_id, target, aor, extension_number, outcome, code,
-                    reason, started_at, ended_at
-             FROM call_legs
-             WHERE call_id = ANY ($1::text[]::uuid[])
-             ORDER BY call_id, position",
-            &[&ids],
+            &format!(
+                "SELECT call_id::text, leg_id, sip_call_id, target, aor, extension_number, outcome,
+                        code, reason, started_at, ended_at
+                 FROM call_legs
+                 WHERE call_id = ANY ($1::text[]::uuid[]) AND {}
+                 ORDER BY call_id, position",
+                visible_leg(2)
+            ),
+            &[&ids, &viewer.member()],
         )
         .await?;
     let mut by_call: std::collections::HashMap<String, Vec<Leg>> = std::collections::HashMap::new();
@@ -412,6 +453,8 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Call> {
         dialled_number: row.get(2),
         caller_number: row.get(3),
         caller_name: row.get(4),
+        caller_extension: row.get(13),
+        missed: row.get(14),
         flow_id: row.get::<_, Option<String>>(5).map(FlowId::new),
         flow_name: row.get(12),
         flow_version: row.get(6),

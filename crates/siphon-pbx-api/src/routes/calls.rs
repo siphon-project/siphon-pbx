@@ -3,16 +3,21 @@
 //! Without a Call-ID it lists the organisation's calls of the last hours, newest first. A call is
 //! named by its SIP Call-ID, which can hold characters a path segment cannot, so it is a query
 //! parameter, as on the capture pages.
+//!
+//! Both routes are an organisation's members' too ([`MembersToo`]): a member is shown the calls their
+//! extensions placed, were rung by or left in a mailbox of theirs, and the transcript of the ones whose
+//! conversation was theirs. The filter is the core query's, through the extractor's viewer.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
+use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::calls::{self, Call};
 use siphon_pbx_core::transcripts::{self, StoredTranscript};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::session::{Acting, ReachingCallContent};
+use crate::session::{Acting, MembersToo, ReachingCallContent};
 
 /// How far back the list looks when nothing says otherwise, and at most: a month, about as long as
 /// the capture of a call is kept.
@@ -34,10 +39,11 @@ pub struct CallQuery {
 }
 
 /// The calls carrying a SIP Call-ID, or else the organisation's recent calls, newest first: the flow
-/// version each entered, the final response siphon-pbx sent, how it ended and the path it took.
+/// version each entered, the final response siphon-pbx sent, how it ended and the path it took. A member
+/// gets their own calls only, each saying whether it was one they missed.
 pub async fn list(
     State(state): State<AppState>,
-    acting: Acting,
+    MembersToo(acting): MembersToo<Acting>,
     Query(query): Query<CallQuery>,
 ) -> ApiResult<Json<Vec<Call>>> {
     if let Some(call_id) = &query.call_id {
@@ -50,7 +56,7 @@ pub async fn list(
             return Err(ApiError::invalid("name the call to look at"));
         }
         return Ok(Json(
-            calls::by_sip_call_id(&state.database, acting.organisation(), call_id).await?,
+            calls::by_sip_call_id(&state.database, &acting.viewer(), call_id).await?,
         ));
     }
     let hours = query.hours.unwrap_or(DEFAULT_HOURS);
@@ -69,7 +75,7 @@ pub async fn list(
         .checked_sub(jiff::SignedDuration::from_hours(hours))
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
     Ok(Json(
-        calls::list(&state.database, acting.organisation(), since, limit).await?,
+        calls::list(&state.database, &acting.viewer(), since, limit).await?,
     ))
 }
 
@@ -82,12 +88,16 @@ pub async fn list(
 /// [`ReachingCallContent`]: the transcript and its summary are what was said, so an operator acting as the
 /// organisation is refused. That the call happened, how it ended and the path it took are in [`list`],
 /// which they may read.
+///
+/// A member reads the transcript of a call they placed, answered, or that ended in a mailbox of theirs.
+/// A call their phone only rang while a colleague took it is not found for them, exactly as a call with no
+/// transcript, so the answer does not say that anything was said.
 pub async fn transcript(
     State(state): State<AppState>,
-    ReachingCallContent(user): ReachingCallContent,
+    MembersToo(ReachingCallContent(user)): MembersToo<ReachingCallContent>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<StoredTranscript>> {
     Ok(Json(
-        transcripts::get(&state.database, &user.tenant_id, &id).await?,
+        transcripts::get(&state.database, &Viewer::for_user(&user), &id).await?,
     ))
 }

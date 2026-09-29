@@ -360,6 +360,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 37,
         sql: include_str!("../migrations/0038_mail_transports.sql"),
     },
+    // Expanding: a shared mailbox's members and a call's calling extension only widen what a member is
+    // shown. A release that knows nothing of them grants no shared mailbox and records no calling
+    // extension, so its members see less and never more.
+    Migration {
+        version: 39,
+        name: "member calls and mailboxes",
+        compatible_from: 37,
+        sql: include_str!("../migrations/0039_member_calls_and_mailboxes.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

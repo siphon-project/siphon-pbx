@@ -3,11 +3,13 @@
 //! Reading a mailbox, playing a message and deleting one are the routes an organisation's members reach
 //! ([`MembersToo`]): a member sees the mailboxes of the extensions they hold and no other, filtered in the
 //! core query through the extractor's [`Viewer`](siphon_pbx_core::access::Viewer). Creating, changing and
-//! deleting a mailbox stay an administrator's.
+//! deleting a mailbox, and saying who shares one, stay an administrator's.
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use serde::Deserialize;
+use siphon_pbx_core::UserId;
 use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::mailboxes::{self, Mailbox, MailboxSettings};
@@ -19,8 +21,8 @@ use crate::session::{Acting, ApiJson, Destroying, MembersToo, ReachingCallConten
 use axum::response::IntoResponse;
 use siphon_pbx_core::voicemail;
 
-/// The mailboxes the signed-in user may see: every one for an administrator, the mailboxes of the
-/// extensions they hold for a member.
+/// The mailboxes the signed-in user may see: every one for an administrator, for a member the mailboxes of
+/// the extensions they hold and the shared ones they were given.
 pub async fn list(
     State(state): State<AppState>,
     MembersToo(acting): MembersToo<Acting>,
@@ -58,6 +60,36 @@ pub async fn update(
             acting.organisation(),
             &MailboxId::from(id),
             &body,
+        )
+        .await?,
+    ))
+}
+
+/// Who reads a shared mailbox besides the organisation's administrators.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailboxMembers {
+    members: Vec<UserId>,
+}
+
+/// Give a shared mailbox to exactly these users of the organisation, replacing whoever had it before. A
+/// mailbox of an extension's own is refused: whoever holds the extension reads it.
+///
+/// [`Acting`]: who may read a mailbox is configuration, like who holds an extension, so an operator acting
+/// as the organisation may change it. Reading the messages is still a member's own, through the carve-out.
+pub async fn set_members(
+    State(state): State<AppState>,
+    acting: Acting,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<MailboxMembers>,
+) -> ApiResult<Json<Mailbox>> {
+    Ok(Json(
+        mailboxes::set_members(
+            &state.database,
+            acting.audit_actor(),
+            acting.organisation(),
+            &MailboxId::from(id),
+            &body.members,
         )
         .await?,
     ))

@@ -278,56 +278,66 @@ pub async fn run(
     };
     // Every field named, no `..`: what a resolution carries is what the call is set up from, so a field
     // added there has to be answered here rather than quietly dropped. One was, and nothing read it.
-    let (tenant, flow_id, version, flow, directory, caller_origin) = match resolution {
-        Ok(Resolution::Live {
-            tenant,
-            flow_id,
-            version,
-            flow,
-            directory,
-            caller,
-        }) => (tenant, flow_id, version, flow, directory, caller),
-        Ok(Resolution::Unknown {
-            peer: Peer::Stranger,
-        }) => {
-            warn_unroutable(
-                services,
-                source,
-                sip_call_id,
-                Some(&number),
-                "no published flow claims the dialled number and the call comes from a source with no relationship to any organisation; dropping it without answering it",
-            );
-            return abandon(control, sip_call_id).await;
-        }
-        Ok(Resolution::Unknown { peer: Peer::Known }) => {
-            warn_unroutable(
-                services,
-                source,
-                sip_call_id,
-                Some(&number),
-                "no published flow claims the dialled number; rejecting the call 404",
-            );
-            return refuse(
-                control,
-                sip_call_id,
-                404,
-                "Not Found",
-                Ending::UnknownNumber,
-            )
-            .await;
-        }
-        Err(error) => {
-            tracing::error!(sip_call_id, %number, %error, "cannot look up the dialled number's flow; rejecting the call 500");
-            return refuse(
-                control,
-                sip_call_id,
-                500,
-                "Server Internal Error",
-                Ending::LookupFailed,
-            )
-            .await;
-        }
-    };
+    let (tenant, flow_id, version, flow, directory, caller_origin, caller_extension) =
+        match resolution {
+            Ok(Resolution::Live {
+                tenant,
+                flow_id,
+                version,
+                flow,
+                directory,
+                caller,
+                caller_extension,
+            }) => (
+                tenant,
+                flow_id,
+                version,
+                flow,
+                directory,
+                caller,
+                caller_extension,
+            ),
+            Ok(Resolution::Unknown {
+                peer: Peer::Stranger,
+            }) => {
+                warn_unroutable(
+                    services,
+                    source,
+                    sip_call_id,
+                    Some(&number),
+                    "no published flow claims the dialled number and the call comes from a source with no relationship to any organisation; dropping it without answering it",
+                );
+                return abandon(control, sip_call_id).await;
+            }
+            Ok(Resolution::Unknown { peer: Peer::Known }) => {
+                warn_unroutable(
+                    services,
+                    source,
+                    sip_call_id,
+                    Some(&number),
+                    "no published flow claims the dialled number; rejecting the call 404",
+                );
+                return refuse(
+                    control,
+                    sip_call_id,
+                    404,
+                    "Not Found",
+                    Ending::UnknownNumber,
+                )
+                .await;
+            }
+            Err(error) => {
+                tracing::error!(sip_call_id, %number, %error, "cannot look up the dialled number's flow; rejecting the call 500");
+                return refuse(
+                    control,
+                    sip_call_id,
+                    500,
+                    "Server Internal Error",
+                    Ending::LookupFailed,
+                )
+                .await;
+            }
+        };
 
     // Claimed before the flow runs, so the capture of a call still in progress can already be read,
     // and so can that of a call whose record fails to be written at its end.
@@ -499,6 +509,7 @@ pub async fn run(
         dialled_number: number,
         caller_number: handover.call.caller_number,
         caller_name: handover.call.caller_name,
+        caller_extension,
         flow_id,
         flow_version: version,
         started_at,
@@ -2895,6 +2906,8 @@ mod tests {
         diversion_headers: DiversionHeaders,
         /// Where the call came from, which names the media profile a call out anchors both legs under.
         caller: CallerOrigin,
+        /// The organisation's own extension whose phone placed the call, as the resolver settled it.
+        caller_extension: Option<ExtensionId>,
         /// Where the organisation's voice bot is. `None` is an organisation that has configured none.
         voice_bot: Option<&'static str>,
     }
@@ -2912,8 +2925,16 @@ mod tests {
                 // A call out is only ever placed for a caller tied to a live registration, so that is
                 // the origin every dial-out test runs with unless it says otherwise.
                 caller: CallerOrigin::RegisteredPhone,
+                caller_extension: None,
                 voice_bot: None,
             }
+        }
+
+        /// The call was placed by the registered phone of this extension of the organisation.
+        fn placed_by(mut self, extension: &str) -> Self {
+            self.caller = CallerOrigin::RegisteredPhone;
+            self.caller_extension = Some(ExtensionId::from(extension));
+            self
         }
 
         /// The trunk's carrier recognises a call out by this.
@@ -3000,6 +3021,7 @@ mod tests {
                         flow: Arc::new(flow.clone()),
                         directory: Arc::new(directory()),
                         caller: self.caller,
+                        caller_extension: self.caller_extension.clone(),
                     }),
                     // A synthesised internal-ring flow: no stored flow, so no id and version 0.
                     Lookup::Synthesised(flow) => Ok(Resolution::Live {
@@ -3009,6 +3031,7 @@ mod tests {
                         flow: Arc::new(flow.clone()),
                         directory: Arc::new(directory()),
                         caller: self.caller,
+                        caller_extension: self.caller_extension.clone(),
                     }),
                     Lookup::Unknown => Ok(Resolution::Unknown { peer: Peer::Known }),
                     Lookup::UnknownFromAStranger => Ok(Resolution::Unknown {
@@ -4711,6 +4734,44 @@ mod tests {
                 finished.dial_out_callers,
                 vec![expected],
                 "the resolution's caller has to reach the dial, not stop at the lookup"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_record_keeps_the_extension_whose_phone_placed_the_call_and_none_for_a_carrier() {
+        // What makes a call its caller's to see: the member holding the extension finds the call in their
+        // own call log by it. Carried from the resolution, which settled it from the connection the INVITE
+        // arrived on, and never from anything the caller wrote.
+        for (resolver, expected) in [
+            (
+                FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Trunk))).placed_by("201"),
+                Some("201"),
+            ),
+            (
+                FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Trunk)))
+                    .called_in_from_elsewhere(),
+                None,
+            ),
+        ] {
+            let finished = run_call_with(
+                resolver,
+                handover(Some("0015550100")),
+                Plan {
+                    ring: Some(RingResult::NoAnswer),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(finished.records.len(), 1, "the call was recorded once");
+            assert_eq!(
+                finished.records[0]
+                    .caller_extension
+                    .as_ref()
+                    .map(ExtensionId::as_str),
+                expected,
+                "the resolution's calling extension has to reach the record"
             );
         }
     }

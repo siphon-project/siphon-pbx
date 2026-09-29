@@ -1,0 +1,57 @@
+[
+  {
+    "caller_extension": "201",
+    "caller_name": "Test Caller",
+    "caller_number": "+15550142",
+    "dialled_number": "+15550100",
+    "ended_at": "2026-09-29T09:00:30Z",
+    "final_code": 200,
+    "flow_id": null,
+    "flow_name": null,
+    "flow_version": 0,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "legs": [],
+    "missed": false,
+    "outcome": {
+      "number": "+15550199",
+      "outcome": "dialled_out"
+    },
+    "sip_call_id": "placed@example.invalid",
+    "started_at": "2026-09-29T09:00:00Z",
+    "trace": []
+  },
+  {
+    "caller_extension": null,
+    "caller_name": "Test Caller",
+    "caller_number": "+15550142",
+    "dialled_number": "+15550100",
+    "ended_at": "2026-09-29T09:00:30Z",
+    "final_code": 200,
+    "flow_id": null,
+    "flow_name": null,
+    "flow_version": 0,
+    "id": "00000000-0000-4000-8000-000000000002",
+    "legs": [
+      {
+        "aor": "sip:201@office.test",
+        "code": 487,
+        "ended_at": "2026-09-29T09:00:30Z",
+        "extension_number": "201",
+        "leg_id": "leg-201",
+        "outcome": "cancelled",
+        "reason": null,
+        "sip_call_id": "b2b-group@example.invalid-201",
+        "started_at": "2026-09-29T09:00:00Z",
+        "target": "sip:201@192.0.2.10:5060"
+      }
+    ],
+    "missed": true,
+    "outcome": {
+      "by": "202",
+      "outcome": "answered"
+    },
+    "sip_call_id": "group@example.invalid",
+    "started_at": "2026-09-29T09:00:00Z",
+    "trace": []
+  }
+]

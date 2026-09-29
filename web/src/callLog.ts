@@ -240,3 +240,16 @@ export function legOutcome(outcome: LegOutcome): string {
 export function callLength(call: CallRecord): number {
   return between(call.started_at, call.ended_at);
 }
+
+/** Whether the call is one the member reading it missed: it rang one of their phones and none of them took
+ *  it. Only ever true in a member's own log; an administrator's says nothing about who missed what. */
+export function missedByThem(call: CallRecord): boolean {
+  return call.missed === true;
+}
+
+/** Who placed the call: one of the organisation's own extensions when its phone did, otherwise the number it
+ *  came from. */
+export function placedBy(call: CallRecord): string {
+  if (call.caller_extension) return `extension ${call.caller_extension}`;
+  return call.caller_number || "unknown";
+}

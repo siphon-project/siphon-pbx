@@ -1231,17 +1231,17 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 38 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // to 39 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
     // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
     // headers a trunk sends, the recognisers and language models on those providers, the legs a call
     // placed, where its voice bot is, where a call's transcript is kept, the blocks of numbers a flow
     // claims, an operator's way into an organisation, the invites that bring in another operator, an
-    // organisation's roles with the extensions its users hold, and the SMTP server mail leaves through.
-    // No mailbox reads any of them.
+    // organisation's roles with the extensions its users hold, the SMTP server mail leaves through, and
+    // who shares a mailbox with which calls a member placed. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
-            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38
+            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39
         ]
     );
     drop(connection);
@@ -3273,14 +3273,15 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 to 38 ride along and add an organisation's AI
+        // 27 repartitions the captured traffic; 28 to 39 ride along and add an organisation's AI
         // providers, the diversion headers a trunk sends, the models on those providers, the legs a call
         // placed, its voice-bot endpoint, a call's transcript, the blocks of numbers a flow claims, an
         // operator's way into an organisation, the invites that bring in another operator, an
-        // organisation's roles and the SMTP server mail leaves through, none of which a capture reads.
+        // organisation's roles, the SMTP server mail leaves through and who shares a mailbox and placed a
+        // call, none of which a capture reads.
         assert_eq!(
             report.applied,
-            vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38]
+            vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
         );
     }
 
@@ -4385,6 +4386,7 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
         dialled_number: "+15550100".to_owned(),
         caller_number: "+15550142".to_owned(),
         caller_name: "Test Caller".to_owned(),
+        caller_extension: None,
         flow_id: Some(id.clone()),
         flow_version: 1,
         started_at: started,
@@ -4396,9 +4398,13 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
     };
     calls::record(database, &record).await.expect("record");
 
-    let found = calls::by_sip_call_id(database, &tenant, "e2e-500-1@example.invalid")
-        .await
-        .expect("read");
+    let found = calls::by_sip_call_id(
+        database,
+        &Viewer::Everything(tenant.clone()),
+        "e2e-500-1@example.invalid",
+    )
+    .await
+    .expect("read");
     assert_eq!(found.len(), 1);
     let call = &found[0];
     assert_eq!(call.sip_call_id, "e2e-500-1@example.invalid");
@@ -4413,19 +4419,27 @@ async fn a_finished_call_is_recorded_with_its_path_and_outlives_its_flow() {
     assert_eq!(call.outcome, serde_json::to_value(&outcome).unwrap());
     assert_eq!(call.trace, serde_json::to_value(&trace).unwrap());
     assert!(
-        calls::by_sip_call_id(database, &tenant, "someone-else@example.invalid")
-            .await
-            .expect("read")
-            .is_empty()
+        calls::by_sip_call_id(
+            database,
+            &Viewer::Everything(tenant.clone()),
+            "someone-else@example.invalid"
+        )
+        .await
+        .expect("read")
+        .is_empty()
     );
 
     // The history stays when the flow goes.
     flows::delete(database, by, &tenant, &id)
         .await
         .expect("delete");
-    let kept = calls::by_sip_call_id(database, &tenant, "e2e-500-1@example.invalid")
-        .await
-        .expect("read");
+    let kept = calls::by_sip_call_id(
+        database,
+        &Viewer::Everything(tenant.clone()),
+        "e2e-500-1@example.invalid",
+    )
+    .await
+    .expect("read");
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].flow_id, None);
     assert_eq!(kept[0].flow_version, 1);
@@ -4467,6 +4481,7 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
         dialled_number: "+15550100".to_owned(),
         caller_number: "+15550142".to_owned(),
         caller_name: "Test Caller".to_owned(),
+        caller_extension: None,
         flow_id: None,
         flow_version: 0,
         started_at: started,
@@ -4486,9 +4501,13 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
     };
     calls::record(database, &record).await.expect("record");
 
-    let found = calls::by_sip_call_id(database, &tenant, "legs-1@example.invalid")
-        .await
-        .expect("read");
+    let found = calls::by_sip_call_id(
+        database,
+        &Viewer::Everything(tenant.clone()),
+        "legs-1@example.invalid",
+    )
+    .await
+    .expect("read");
     let [call] = found.as_slice() else {
         panic!("expected one call, got {found:?}");
     };
@@ -4534,7 +4553,7 @@ async fn every_leg_a_call_placed_is_stored_with_it_and_read_back_in_ring_order()
     // The call log lists them too, so the console does not need a second request per call.
     let listed = calls::list(
         database,
-        &tenant,
+        &Viewer::Everything(tenant.clone()),
         started - jiff::SignedDuration::from_hours(1),
         10,
     )
@@ -4578,6 +4597,7 @@ async fn a_leg_that_cannot_be_stored_takes_its_whole_call_with_it() {
         dialled_number: "+15550100".to_owned(),
         caller_number: "+15550142".to_owned(),
         caller_name: "Test Caller".to_owned(),
+        caller_extension: None,
         flow_id: None,
         flow_version: 0,
         started_at: at,
@@ -4604,10 +4624,14 @@ async fn a_leg_that_cannot_be_stored_takes_its_whole_call_with_it() {
     };
     assert!(calls::record(database, &record).await.is_err());
     assert!(
-        calls::by_sip_call_id(database, &tenant, "legs-bad@example.invalid")
-            .await
-            .expect("read")
-            .is_empty(),
+        calls::by_sip_call_id(
+            database,
+            &Viewer::Everything(tenant.clone()),
+            "legs-bad@example.invalid"
+        )
+        .await
+        .expect("read")
+        .is_empty(),
         "the call was recorded although one of its legs could not be"
     );
     // The positive control: the same call with a response code in range is stored, legs and all, so the
@@ -4626,9 +4650,13 @@ async fn a_leg_that_cannot_be_stored_takes_its_whole_call_with_it() {
     };
     calls::record(database, &good).await.expect("record");
     assert_eq!(
-        calls::by_sip_call_id(database, &tenant, "legs-bad@example.invalid")
-            .await
-            .expect("read")[0]
+        calls::by_sip_call_id(
+            database,
+            &Viewer::Everything(tenant.clone()),
+            "legs-bad@example.invalid"
+        )
+        .await
+        .expect("read")[0]
             .legs
             .len(),
         1
@@ -4672,6 +4700,7 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
             dialled_number: "+15550100".to_owned(),
             caller_number: "+15550142".to_owned(),
             caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
             flow_id: Some(flow_id.clone()),
             flow_version: 1,
             started_at,
@@ -4718,7 +4747,7 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
         found.iter().map(|call| call.sip_call_id.clone()).collect()
     };
     let early = at("2026-09-16T08:00:00Z");
-    let all = calls::list(database, &tenant, early, 10)
+    let all = calls::list(database, &Viewer::Everything(tenant.clone()), early, 10)
         .await
         .expect("list");
     assert_eq!(
@@ -4731,23 +4760,32 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
     );
     assert!(all.iter().all(|call| call.flow_id.as_ref() == Some(&flow)
         && call.flow_name.as_deref() == Some("Main line")));
-    let by_call_id = calls::by_sip_call_id(database, &tenant, "noon@example.invalid")
-        .await
-        .expect("read");
+    let by_call_id = calls::by_sip_call_id(
+        database,
+        &Viewer::Everything(tenant.clone()),
+        "noon@example.invalid",
+    )
+    .await
+    .expect("read");
     assert_eq!(by_call_id[0].flow_name.as_deref(), Some("Main line"));
 
     // Only calls that started at or after `since`, and no more than the limit, newest kept.
     assert_eq!(
         listed(
-            &calls::list(database, &tenant, at("2026-09-16T12:00:00Z"), 10)
-                .await
-                .expect("list")
+            &calls::list(
+                database,
+                &Viewer::Everything(tenant.clone()),
+                at("2026-09-16T12:00:00Z"),
+                10
+            )
+            .await
+            .expect("list")
         ),
         ["afternoon@example.invalid", "noon@example.invalid"]
     );
     assert_eq!(
         listed(
-            &calls::list(database, &tenant, early, 1)
+            &calls::list(database, &Viewer::Everything(tenant.clone()), early, 1)
                 .await
                 .expect("list")
         ),
@@ -4756,7 +4794,7 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
     // Each organisation lists its own calls only.
     assert_eq!(
         listed(
-            &calls::list(database, &other, early, 10)
+            &calls::list(database, &Viewer::Everything(other.clone()), early, 10)
                 .await
                 .expect("list")
         ),
@@ -4774,7 +4812,7 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
     .await
     .expect("rename");
     assert!(
-        calls::list(database, &tenant, early, 10)
+        calls::list(database, &Viewer::Everything(tenant.clone()), early, 10)
             .await
             .expect("list")
             .iter()
@@ -4785,7 +4823,7 @@ async fn calls_are_listed_newest_first_for_their_own_organisation_under_their_fl
     flows::delete(database, by, &tenant, &flow)
         .await
         .expect("delete");
-    let kept = calls::list(database, &tenant, early, 10)
+    let kept = calls::list(database, &Viewer::Everything(tenant.clone()), early, 10)
         .await
         .expect("list");
     assert_eq!(kept.len(), 3);
@@ -14334,6 +14372,7 @@ async fn a_calls_transcript_is_stored_against_it_and_is_the_organisations_alone(
         dialled_number: "+15550100".to_owned(),
         caller_number: "+15550142".to_owned(),
         caller_name: "Test Caller".to_owned(),
+        caller_extension: None,
         flow_id: None,
         flow_version: 0,
         started_at: jiff::Timestamp::now(),
@@ -14388,9 +14427,13 @@ async fn a_calls_transcript_is_stored_against_it_and_is_the_organisations_alone(
     assert_eq!(stored.as_text(), "Caller: Hello?\nCallee: Good morning.");
 
     // It reads back by the call's id, which is what the call log opens it with.
-    let read = transcripts::get(database, &tenant, &stored.call_id)
-        .await
-        .expect("read it back");
+    let read = transcripts::get(
+        database,
+        &Viewer::Everything(tenant.clone()),
+        &stored.call_id,
+    )
+    .await
+    .expect("read it back");
     assert_eq!(read, stored);
     assert_eq!(
         transcripts::which_have_one(database, &tenant, std::slice::from_ref(&stored.call_id))
@@ -14454,7 +14497,12 @@ async fn a_calls_transcript_is_stored_against_it_and_is_the_organisations_alone(
             .get::<_, String>(0),
     );
     assert!(matches!(
-        transcripts::get(database, &other, &stored.call_id).await,
+        transcripts::get(
+            database,
+            &Viewer::Everything(other.clone()),
+            &stored.call_id
+        )
+        .await,
         Err(Error::NotFound(_))
     ));
     assert!(
@@ -14481,7 +14529,12 @@ async fn a_calls_transcript_is_stored_against_it_and_is_the_organisations_alone(
 
     // A malformed id is "not found" rather than a database error.
     assert!(matches!(
-        transcripts::get(database, &tenant, "../../etc/passwd").await,
+        transcripts::get(
+            database,
+            &Viewer::Everything(tenant.clone()),
+            "../../etc/passwd"
+        )
+        .await,
         Err(Error::NotFound(_))
     ));
     assert!(
@@ -14503,7 +14556,12 @@ async fn a_calls_transcript_is_stored_against_it_and_is_the_organisations_alone(
         .await
         .expect("delete the call");
     assert!(matches!(
-        transcripts::get(database, &tenant, &stored.call_id).await,
+        transcripts::get(
+            database,
+            &Viewer::Everything(tenant.clone()),
+            &stored.call_id
+        )
+        .await,
         Err(Error::NotFound(_))
     ));
 
@@ -16461,5 +16519,553 @@ async fn an_operator_cannot_change_an_organisations_mail_server_while_it_holds_a
     )
     .await
     .expect("the operator moves their own default");
+    test.finish().await.expect("cleanup");
+}
+
+/// Hold `number` for `holder`.
+async fn hold(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    by: &sessions::SessionUser,
+    number: &str,
+    holder: &UserId,
+) {
+    extensions::set_holder(
+        &test.database,
+        Actor::User(by),
+        tenant,
+        &ExtensionId::from(number),
+        Some(holder),
+    )
+    .await
+    .expect("hold");
+}
+
+/// A finished call of `tenant` with `sip_call_id`, placed by `caller_extension` if any, that rang `legs`
+/// (each an extension and whether it answered) and ended with `outcome`. Recorded, with a transcript.
+async fn transcribed_call(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    sip_call_id: &str,
+    caller_extension: Option<&str>,
+    legs: &[(&str, bool)],
+    outcome: Outcome,
+) -> String {
+    let started: jiff::Timestamp = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let ended = started + jiff::SignedDuration::from_secs(30);
+    let record = CallRecord {
+        tenant: tenant.clone(),
+        sip_call_id: sip_call_id.to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        caller_extension: caller_extension.map(ExtensionId::from),
+        flow_id: None,
+        flow_version: 0,
+        started_at: started,
+        ended_at: ended,
+        final_code: Some(200),
+        outcome,
+        trace: Vec::new(),
+        legs: legs
+            .iter()
+            .map(|(number, answered)| calls::LegRecord {
+                leg_id: format!("leg-{sip_call_id}-{number}"),
+                sip_call_id: format!("b2b-{sip_call_id}-{number}"),
+                target: format!("sip:{number}@192.0.2.10:5060"),
+                aor: Some(format!("sip:{number}@office.test")),
+                extension_number: Some((*number).to_owned()),
+                started_at: started,
+                ended: Some(calls::LegEnd {
+                    outcome: if *answered {
+                        calls::LegOutcome::Answered
+                    } else {
+                        calls::LegOutcome::Cancelled
+                    },
+                    code: Some(if *answered { 200 } else { 487 }),
+                    reason: None,
+                    at: ended,
+                }),
+            })
+            .collect(),
+    };
+    calls::record(&test.database, &record)
+        .await
+        .expect("record");
+    transcripts::store(
+        &test.database,
+        tenant,
+        sip_call_id,
+        Transcript {
+            segments: vec![Segment {
+                speaker: Speaker::Caller,
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "Hello?".to_owned(),
+            }],
+            language: Some("en".to_owned()),
+            summary: None,
+            truncated: false,
+        },
+    )
+    .await
+    .expect("transcript")
+    .call_id
+}
+
+/// The ids of the mailboxes `viewer` may see.
+async fn listed_mailboxes(test: &TestDatabase, viewer: &Viewer) -> Vec<MailboxId> {
+    mailboxes::list(&test.database, viewer)
+        .await
+        .expect("mailboxes")
+        .into_iter()
+        .map(|mailbox| mailbox.id)
+        .collect()
+}
+
+/// What `viewer` sees of the organisation's recent calls: each call's Call-ID, and whether it was missed.
+async fn seen_calls(test: &TestDatabase, viewer: &Viewer) -> Vec<(String, Option<bool>)> {
+    let mut seen: Vec<(String, Option<bool>)> = calls::list(
+        &test.database,
+        viewer,
+        jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1),
+        100,
+    )
+    .await
+    .expect("calls")
+    .into_iter()
+    .map(|call| (call.sip_call_id, call.missed))
+    .collect();
+    seen.sort();
+    seen
+}
+
+/// Whether `viewer` may read the transcript of `call_id`: Ok, or not found.
+async fn reads_transcript(test: &TestDatabase, viewer: &Viewer, call_id: &str) -> bool {
+    match transcripts::get(&test.database, viewer, call_id).await {
+        Ok(_) => true,
+        Err(Error::NotFound(_)) => false,
+        Err(error) => panic!("reading a transcript failed: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn a_member_sees_the_calls_that_rang_them_and_reads_only_the_conversations_that_were_theirs()
+{
+    let (test, tenant, _user) = set_up().await;
+    let alex = the_administrator(&test, &tenant).await;
+    let sam = joined(
+        &test,
+        &tenant,
+        &alex,
+        "sam@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let kim = joined(
+        &test,
+        &tenant,
+        &alex,
+        "kim@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let lee = joined(
+        &test,
+        &tenant,
+        &alex,
+        "lee@example.com",
+        users::Role::Member,
+    )
+    .await;
+    hold(&test, &tenant, &alex, "201", &sam.user_id).await;
+    hold(&test, &tenant, &alex, "202", &kim.user_id).await;
+    hold(&test, &tenant, &alex, "203", &lee.user_id).await;
+
+    // Sam's phone placed one call out; a carrier's call rang Sam and Kim, and Kim answered it.
+    let placed = transcribed_call(
+        &test,
+        &tenant,
+        "placed@example.invalid",
+        Some("201"),
+        &[],
+        Outcome::DialledOut {
+            number: "+15550199".to_owned(),
+        },
+    )
+    .await;
+    let group = transcribed_call(
+        &test,
+        &tenant,
+        "group@example.invalid",
+        None,
+        &[("201", false), ("202", true)],
+        // Recorded against the first phone rung, as a ring the control plane did not name the winner of
+        // is: which is Sam's, and must not hand Sam Kim's conversation.
+        Outcome::Answered {
+            by: ExtensionId::from("201"),
+        },
+    )
+    .await;
+    let (sams, kims, lees) = (
+        Viewer::for_user(&sam),
+        Viewer::for_user(&kim),
+        Viewer::for_user(&lee),
+    );
+    let administrator = Viewer::for_user(&alex);
+
+    // Sam sees both: the one placed, and the one that rang and was missed.
+    assert_eq!(
+        seen_calls(&test, &sams).await,
+        vec![
+            ("group@example.invalid".to_owned(), Some(true)),
+            ("placed@example.invalid".to_owned(), Some(false)),
+        ]
+    );
+    // Kim sees the call Kim answered, not missed; Lee, beside them, sees neither.
+    assert_eq!(
+        seen_calls(&test, &kims).await,
+        vec![("group@example.invalid".to_owned(), Some(false))]
+    );
+    assert!(seen_calls(&test, &lees).await.is_empty());
+    // The administrator sees both, missed by nobody in particular.
+    assert_eq!(
+        seen_calls(&test, &administrator).await,
+        vec![
+            ("group@example.invalid".to_owned(), None),
+            ("placed@example.invalid".to_owned(), None),
+        ]
+    );
+    // The same by Call-ID, which is the other way the call log reads a call.
+    assert_eq!(
+        calls::by_sip_call_id(&test.database, &sams, "group@example.invalid")
+            .await
+            .expect("by call id")
+            .len(),
+        1
+    );
+    assert!(
+        calls::by_sip_call_id(&test.database, &lees, "group@example.invalid")
+            .await
+            .expect("by call id")
+            .is_empty()
+    );
+
+    // The call keeps who placed it.
+    let sams_calls = calls::list(
+        &test.database,
+        &sams,
+        jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1),
+        100,
+    )
+    .await
+    .expect("calls");
+    let placed_record = sams_calls
+        .iter()
+        .find(|call| call.sip_call_id == "placed@example.invalid")
+        .expect("the placed call");
+    assert_eq!(placed_record.caller_extension.as_deref(), Some("201"));
+    // A member is given only the legs that rang their own phones: where Kim's phone is, is not Sam's.
+    let group_record = sams_calls
+        .iter()
+        .find(|call| call.sip_call_id == "group@example.invalid")
+        .expect("the group call");
+    assert_eq!(group_record.caller_extension, None);
+    let legs: Vec<Option<&str>> = group_record
+        .legs
+        .iter()
+        .map(|leg| leg.extension_number.as_deref())
+        .collect();
+    assert_eq!(legs, vec![Some("201")]);
+    let everything = calls::by_sip_call_id(&test.database, &administrator, "group@example.invalid")
+        .await
+        .expect("by call id");
+    assert_eq!(everything[0].legs.len(), 2);
+
+    // What was said: the placed call is Sam's, the answered one Kim's. Sam only rang in the group, so its
+    // transcript is not found for Sam, while it is for Kim and for the administrator.
+    assert!(reads_transcript(&test, &sams, &placed).await);
+    assert!(!reads_transcript(&test, &sams, &group).await);
+    assert!(reads_transcript(&test, &kims, &group).await);
+    assert!(reads_transcript(&test, &administrator, &group).await);
+    assert!(reads_transcript(&test, &administrator, &placed).await);
+    assert!(!reads_transcript(&test, &kims, &placed).await);
+    assert!(!reads_transcript(&test, &lees, &placed).await);
+    assert!(!reads_transcript(&test, &lees, &group).await);
+
+    // Whose an extension is, is who holds it now: 201 given to Lee moves Sam's calls with it.
+    hold(&test, &tenant, &alex, "201", &lee.user_id).await;
+    assert!(seen_calls(&test, &sams).await.is_empty());
+    assert_eq!(seen_calls(&test, &lees).await.len(), 2);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_call_that_ended_in_a_mailbox_is_seen_and_heard_by_whoever_may_read_that_mailbox() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let sam = joined(
+        &test,
+        &tenant,
+        &alex,
+        "sam@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let lee = joined(
+        &test,
+        &tenant,
+        &alex,
+        "lee@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let shared = mailboxes::create(
+        database,
+        Actor::User(&alex),
+        &tenant,
+        &MailboxSettings {
+            name: "Sales".to_owned(),
+            greeting: None,
+            max_message_secs: None,
+        },
+    )
+    .await
+    .expect("shared mailbox");
+    let call = transcribed_call(
+        &test,
+        &tenant,
+        "sales@example.invalid",
+        None,
+        &[],
+        Outcome::VoicemailLeft {
+            mailbox: shared.id.clone(),
+            duration_ms: 4_000,
+        },
+    )
+    .await;
+    let (sams, lees) = (Viewer::for_user(&sam), Viewer::for_user(&lee));
+
+    // Nobody but the administrator has the mailbox yet, so the call is nobody's.
+    assert!(seen_calls(&test, &sams).await.is_empty());
+    assert!(!reads_transcript(&test, &sams, &call).await);
+    // Given it, Sam sees the call and what was said, not as missed; Lee, beside Sam, does not.
+    mailboxes::set_members(
+        database,
+        Actor::User(&alex),
+        &tenant,
+        &shared.id,
+        std::slice::from_ref(&sam.user_id),
+    )
+    .await
+    .expect("members");
+    assert_eq!(
+        seen_calls(&test, &sams).await,
+        vec![("sales@example.invalid".to_owned(), Some(false))]
+    );
+    assert!(reads_transcript(&test, &sams, &call).await);
+    assert!(seen_calls(&test, &lees).await.is_empty());
+    assert!(!reads_transcript(&test, &lees, &call).await);
+    // Taken back, it is gone again.
+    mailboxes::set_members(database, Actor::User(&alex), &tenant, &shared.id, &[])
+        .await
+        .expect("members");
+    assert!(seen_calls(&test, &sams).await.is_empty());
+    assert!(!reads_transcript(&test, &sams, &call).await);
+
+    // A caller who reached Lee's own mailbox and left nothing is Lee's call too.
+    hold(&test, &tenant, &alex, "203", &lee.user_id).await;
+    let own = personal_mailbox(&test, &tenant, "203").await;
+    transcribed_call(
+        &test,
+        &tenant,
+        "own@example.invalid",
+        None,
+        &[],
+        Outcome::NoMessageLeft { mailbox: own },
+    )
+    .await;
+    assert_eq!(
+        seen_calls(&test, &lees).await,
+        vec![("own@example.invalid".to_owned(), Some(false))]
+    );
+    assert!(seen_calls(&test, &sams).await.is_empty());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_shared_mailbox_is_read_by_the_members_given_it_and_a_personal_one_takes_none() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&alex);
+    let sam = joined(
+        &test,
+        &tenant,
+        &alex,
+        "sam@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let lee = joined(
+        &test,
+        &tenant,
+        &alex,
+        "lee@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let shared = mailboxes::create(
+        database,
+        by,
+        &tenant,
+        &MailboxSettings {
+            name: "Sales".to_owned(),
+            greeting: None,
+            max_message_secs: None,
+        },
+    )
+    .await
+    .expect("shared mailbox");
+    voicemail::save(
+        database,
+        None,
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &shared.id,
+            key: "sales",
+            sip_call_id: "message@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(1_000),
+    )
+    .await
+    .expect("a message");
+    let (sams, lees) = (Viewer::for_user(&sam), Viewer::for_user(&lee));
+    let given = mailboxes::set_members(
+        database,
+        by,
+        &tenant,
+        &shared.id,
+        &[sam.user_id.clone(), sam.user_id.clone()],
+    )
+    .await
+    .expect("members");
+    assert_eq!(
+        given.members,
+        vec![sam.user_id.clone()],
+        "one row per member"
+    );
+    // Sam lists it and reads it; Lee, on the same mailbox, does not.
+    assert_eq!(
+        listed_mailboxes(&test, &sams).await,
+        vec![shared.id.clone()]
+    );
+    let message = voicemail::list(database, &sams, &shared.id)
+        .await
+        .expect("Sam reads it")[0]
+        .id
+        .clone();
+    assert!(
+        !voicemail::audio(database, None, &sams, &shared.id, &message)
+            .await
+            .expect("Sam hears it")
+            .is_empty()
+    );
+    assert!(listed_mailboxes(&test, &lees).await.is_empty());
+    assert!(matches!(
+        voicemail::list(database, &lees, &shared.id).await,
+        Err(Error::NotFound(_))
+    ));
+    // The administrator reads it either way, and sees who has it.
+    let everything = mailboxes::list(database, &Viewer::for_user(&alex))
+        .await
+        .expect("mailboxes");
+    let seen = everything
+        .iter()
+        .find(|mailbox| mailbox.id == shared.id)
+        .expect("the shared mailbox");
+    assert_eq!(seen.members, vec![sam.user_id.clone()]);
+
+    // Taken back from Sam, it is Sam's no more.
+    mailboxes::set_members(database, by, &tenant, &shared.id, &[])
+        .await
+        .expect("members");
+    assert!(listed_mailboxes(&test, &sams).await.is_empty());
+    assert!(matches!(
+        voicemail::list(database, &sams, &shared.id).await,
+        Err(Error::NotFound(_))
+    ));
+
+    // A personal mailbox is its holder's and takes no members.
+    let own = personal_mailbox(&test, &tenant, "201").await;
+    assert!(matches!(
+        mailboxes::set_members(
+            database,
+            by,
+            &tenant,
+            &own,
+            std::slice::from_ref(&lee.user_id)
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    // Not even a row put there some other way grants anything: the read ignores it.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO mailbox_members (tenant_id, mailbox_id, user_id)
+             VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid)",
+            &[&tenant.as_str(), &own.as_str(), &lee.user_id.as_str()],
+        )
+        .await
+        .expect("a stray row");
+    assert!(listed_mailboxes(&test, &lees).await.is_empty());
+    assert!(matches!(
+        voicemail::list(database, &lees, &own).await,
+        Err(Error::NotFound(_))
+    ));
+    // Beside that refusal, the holder of 201 reads it: the path is reachable for someone entitled to it.
+    hold(&test, &tenant, &alex, "201", &lee.user_id).await;
+    assert_eq!(listed_mailboxes(&test, &lees).await, vec![own.clone()]);
+
+    // An id that names no user of this organisation is refused, as is one that is no id at all.
+    for stranger in [
+        UserId::new("00000000-0000-4000-8000-000000000000"),
+        UserId::new("not-a-user"),
+    ] {
+        assert!(matches!(
+            mailboxes::set_members(database, by, &tenant, &shared.id, &[stranger]).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    // Removing a user takes their memberships with them.
+    mailboxes::set_members(
+        database,
+        by,
+        &tenant,
+        &shared.id,
+        std::slice::from_ref(&sam.user_id),
+    )
+    .await
+    .expect("members");
+    users::remove(database, &alex, &tenant, &sam.user_id)
+        .await
+        .expect("remove");
+    let everything = mailboxes::list(database, &Viewer::for_user(&alex))
+        .await
+        .expect("mailboxes");
+    assert!(
+        everything
+            .iter()
+            .find(|mailbox| mailbox.id == shared.id)
+            .expect("the shared mailbox")
+            .members
+            .is_empty()
+    );
     test.finish().await.expect("cleanup");
 }

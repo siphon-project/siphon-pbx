@@ -1,7 +1,9 @@
 //! Who may see what inside an organisation.
 //!
 //! An administrator sees everything of their organisation, and so does an operator acting as it. A member
-//! sees only what is theirs: today, the mailboxes of the extensions they hold. The filter lives here and in
+//! sees only what is theirs: the mailboxes of the extensions they hold and the shared mailboxes an
+//! administrator gave them, and the calls their extensions placed or were rung by or that ended in one of
+//! those mailboxes. The filter lives here and in
 //! the SQL of the query it guards, never in the API or the page, so there is one answer to "whose is this"
 //! and a route cannot forget to ask it.
 
@@ -51,15 +53,125 @@ impl Viewer {
 /// bound as parameter `$tenant` (text) and [`Viewer::member`] as parameter `$member` (text, null for
 /// everything).
 ///
-/// A member sees the mailbox of an extension they hold and no other: a mailbox a team shares has no
-/// extension, so it is an administrator's until members can be given it.
+/// A member sees the mailbox of an extension they hold, and a mailbox a team shares that an administrator
+/// has given them. A membership row on a personal mailbox grants nothing: that mailbox is its extension's
+/// holder's, and there is one answer to whose it is.
 pub(crate) fn visible_mailbox(tenant: usize, member: usize) -> String {
     format!(
         "mailboxes.tenant_id = ${tenant}::text::uuid
-         AND (${member}::text IS NULL OR EXISTS (
+         AND (${member}::text IS NULL
+              OR EXISTS (
+                  SELECT 1 FROM extensions
+                  WHERE extensions.tenant_id = mailboxes.tenant_id
+                    AND extensions.number = mailboxes.extension_number
+                    AND extensions.user_id = ${member}::text::uuid)
+              OR (mailboxes.extension_number IS NULL AND EXISTS (
+                  SELECT 1 FROM mailbox_members
+                  WHERE mailbox_members.tenant_id = mailboxes.tenant_id
+                    AND mailbox_members.mailbox_id = mailboxes.id
+                    AND mailbox_members.user_id = ${member}::text::uuid)))"
+    )
+}
+
+/// On a row of `calls`: one of the member's extensions placed it.
+fn placed_by(member: usize) -> String {
+    format!(
+        "EXISTS (
              SELECT 1 FROM extensions
-             WHERE extensions.tenant_id = mailboxes.tenant_id
-               AND extensions.number = mailboxes.extension_number
+             WHERE extensions.tenant_id = calls.tenant_id
+               AND extensions.number = calls.caller_extension
+               AND extensions.user_id = ${member}::text::uuid)"
+    )
+}
+
+/// On a row of `calls`: a leg of it rang one of the member's extensions, or with `answered` one that
+/// answered.
+///
+/// Who answered is read from the legs and never from the call's outcome: a ring the control plane did not
+/// name the winner of is recorded against the first extension it rang, which is a guess, and a guess must
+/// not hand somebody else's conversation to the member it named.
+fn rang(member: usize, answered: bool) -> String {
+    let answered = if answered {
+        "AND call_legs.outcome = 'answered'"
+    } else {
+        ""
+    };
+    format!(
+        "EXISTS (
+             SELECT 1 FROM call_legs
+             JOIN extensions ON extensions.tenant_id = calls.tenant_id
+                            AND extensions.number = call_legs.extension_number
+             WHERE call_legs.call_id = calls.id
+               AND extensions.user_id = ${member}::text::uuid
+               {answered})"
+    )
+}
+
+/// On a row of `calls`: it ended in a mailbox the member may see, with a message or without one.
+fn reached_a_visible_mailbox(tenant: usize, member: usize) -> String {
+    format!(
+        "(calls.outcome->>'outcome' IN ('voicemail_left', 'no_message_left')
+          AND EXISTS (
+              SELECT 1 FROM mailboxes
+              WHERE {} AND mailboxes.id::text = calls.outcome->>'mailbox'))",
+        visible_mailbox(tenant, member)
+    )
+}
+
+/// A SQL condition on a row of `calls` that holds when the viewer may see the call, bound as
+/// [`visible_mailbox`] is.
+///
+/// A member sees a call one of their extensions placed, one that rang one of their extensions whoever took
+/// it, and one that ended in a mailbox they may see. Whose an extension is, is who holds it now.
+pub(crate) fn visible_call(tenant: usize, member: usize) -> String {
+    format!(
+        "calls.tenant_id = ${tenant}::text::uuid
+         AND (${member}::text IS NULL OR {} OR {} OR {})",
+        placed_by(member),
+        rang(member, false),
+        reached_a_visible_mailbox(tenant, member)
+    )
+}
+
+/// A SQL condition on a row of `calls` that holds when the viewer may read what was said on it, its
+/// transcript and its summary, bound as [`visible_mailbox`] is.
+///
+/// Narrower than [`visible_call`]: a member whose phone rang in a group and did not answer sees that the
+/// call happened, not what was said to whoever did. What was said is theirs when they placed the call,
+/// when their phone answered it, or when it ended in a mailbox they may see.
+pub(crate) fn call_content_visible(tenant: usize, member: usize) -> String {
+    format!(
+        "calls.tenant_id = ${tenant}::text::uuid
+         AND (${member}::text IS NULL OR {} OR {} OR {})",
+        placed_by(member),
+        rang(member, true),
+        reached_a_visible_mailbox(tenant, member)
+    )
+}
+
+/// A SQL expression on a row of `calls`: for a member, whether the call rang one of their extensions, none
+/// of their phones answered it and they did not place it; null for a viewer who sees everything, for whom a
+/// call is nobody's in particular to have missed.
+pub(crate) fn missed_call(member: usize) -> String {
+    format!(
+        "CASE WHEN ${member}::text IS NULL THEN NULL
+              ELSE {} AND NOT {} AND NOT {} END",
+        rang(member, false),
+        rang(member, true),
+        placed_by(member)
+    )
+}
+
+/// A SQL condition on a row of `call_legs` that holds when the viewer may see the leg: every leg for a
+/// viewer who sees everything, only the legs that rang one of their own extensions for a member. A leg to
+/// somebody else's phone names where that phone is.
+pub(crate) fn visible_leg(member: usize) -> String {
+    format!(
+        "(${member}::text IS NULL OR EXISTS (
+             SELECT 1 FROM calls
+             JOIN extensions ON extensions.tenant_id = calls.tenant_id
+                            AND extensions.number = call_legs.extension_number
+             WHERE calls.id = call_legs.call_id
                AND extensions.user_id = ${member}::text::uuid))"
     )
 }

@@ -6,8 +6,8 @@ import { landingFor, loadsDirectory, navFor, offers, roleOf } from "./nav";
 const paths = (role: "admin" | "member") => navFor(role).flatMap((section) => section.entries.map((entry) => entry.to));
 
 describe("what the app offers", () => {
-  it("offers a member their voicemail and their account, and nothing else", () => {
-    expect(paths("member")).toEqual(["/voicemail", "/you"]);
+  it("offers a member their voicemail, their calls and their account, and nothing else", () => {
+    expect(paths("member")).toEqual(["/voicemail", "/calls", "/you"]);
     // Nothing a member is offered counts from the directory, which they never load.
     expect(navFor("member").flatMap((section) => section.entries).some((entry) => entry.count)).toBe(false);
   });
@@ -29,13 +29,16 @@ describe("what the app offers", () => {
   });
 
   it("does not offer a member an administrator's page, even by its address", () => {
-    for (const page of ["/flows", "/flows/0f3a", "/extensions", "/users", "/calls", "/settings", "/tokens"]) {
+    for (const page of ["/flows", "/flows/0f3a", "/extensions", "/users", "/settings", "/tokens"]) {
       expect(offers("member", page), page).toBe(false);
       expect(offers("admin", page), page).toBe(true);
     }
     // A prefix is not a page: /voicemailbox is not /voicemail.
     expect(offers("member", "/voicemailbox")).toBe(false);
     expect(offers("member", "/voicemail")).toBe(true);
+    // The call log is both of theirs: the API shows a member their own calls in it.
+    expect(offers("member", "/calls")).toBe(true);
+    expect(offers("admin", "/calls")).toBe(true);
     expect(offers("member", "/you")).toBe(true);
     expect(offers("admin", "/you")).toBe(true);
   });

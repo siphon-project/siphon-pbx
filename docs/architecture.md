@@ -503,7 +503,8 @@ and its own hostnames.
   **member**. An administrator adds somebody through a one-time link to the organisation's own hostname
   (`/join?invite=`), shown once, working once for seven days, stored only as a hash; inviting the same
   address again voids the earlier link. An administrator sets the organisation up; a member reaches the
-  voicemail of the extensions they hold and their own account, nothing else. An extension has at most
+  voicemail of the extensions they hold and of the shared mailboxes an administrator gives them, their own
+  calls, and their own account, nothing else. An extension has at most
   one holder and a user may hold several. The organisation always keeps an administrator: a role change
   or a removal that would take the last one away is refused, counted under an advisory lock of the
   organisation's own, and the one asking is checked to still be an administrator under the same lock,
@@ -516,8 +517,23 @@ and its own hostnames.
   admits either role. A handler opted in reads through a `Viewer` (`access.rs`): everything for an
   administrator or an operator acting as the organisation, only their own for a member, and the filter
   is in the SQL of the core query, next to what it guards. The member routes today are listing
-  mailboxes, listing a mailbox's messages, playing one and deleting one; a mailbox the member may not
-  see is answered 404, exactly as one that does not exist.
+  mailboxes, listing a mailbox's messages, playing one and deleting one, listing calls and reading a
+  call's transcript; a mailbox, call or transcript the member may not see is answered 404, exactly as one
+  that does not exist.
+- **What is a member's.** Ownership is who holds an extension **now**, read on every request, so handing an
+  extension over hands over its mailbox and its call history with it. A member sees:
+  - the mailbox of every extension they hold, and every shared mailbox (one with no extension) an
+    administrator gave them (`mailbox_members`). A personal mailbox takes no members, refused where members
+    are set and ignored by the read, so there is one answer to whose it is;
+  - a call their extension placed (`calls.caller_extension`, settled from the connection the INVITE
+    arrived on and only for the resolved organisation's own phone, never from the `From`), a call a leg of
+    which rang one of their extensions (`call_legs.extension_number`), and a call that ended in a mailbox
+    they may see. A call that rang them and that none of their phones answered is marked `missed`;
+  - of those, **what was said** (transcript and summary) only where the conversation was theirs: they
+    placed the call, their phone answered it (read from the legs, never from the call's outcome, which
+    names the first phone rung when the control plane did not say who answered), or it ended in a mailbox
+    they may see. A ring-group member who only rang gets 404 for the transcript;
+  - only the legs that rang their own extensions, since a leg to somebody else's phone names where it is.
 - **Numbers.** An inbound number leads to one flow on the whole system, so the number decides which
   organisation a call from a trunk belongs to, whatever hostnames the organisation has. A flow claims
   numbers three ways and a call takes the most specific claim that matches it: a number named outright,

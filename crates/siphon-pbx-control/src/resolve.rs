@@ -50,6 +50,12 @@ pub enum Resolution {
         /// caller's own leg is anchored under the dial's media profile, and a phone behind NAT needs a
         /// different gate there from a carrier. See [`crate::control::CallerOrigin`].
         caller: CallerOrigin,
+        /// The extension of **this** organisation whose registered phone placed the call, which the call's
+        /// record keeps so the member who holds it sees the call as theirs. `None` for a call from anywhere
+        /// else, and for a phone of another organisation calling one of this one's numbers: that phone is
+        /// still a registered phone to the media gate, but its extension number means nothing here, and
+        /// recording it would hand the call to whoever holds the same number in this organisation.
+        caller_extension: Option<ExtensionId>,
     },
     /// No flow claims the number and it is not an extension to ring. How the call ends depends on
     /// who placed it.
@@ -262,6 +268,7 @@ impl FlowResolver for DatabaseResolver {
             };
             if let Some(live) = flows::live_for_number(&self.database, number).await? {
                 let directory = directory::load(&self.database, &live.tenant, now).await?;
+                let caller_extension = own_extension(caller.as_ref(), &live.tenant);
                 return Ok(Resolution::Live {
                     tenant: live.tenant,
                     flow_id: Some(live.flow_id),
@@ -269,10 +276,11 @@ impl FlowResolver for DatabaseResolver {
                     flow: Arc::new(live.document),
                     directory: Arc::new(directory),
                     caller: origin,
+                    caller_extension,
                 });
             }
             // No stored flow claims the number.
-            if let Some((tenant, _)) = &caller
+            if let Some((tenant, extension)) = &caller
                 && extensions::exists(&self.database, tenant, number).await?
             {
                 let directory = directory::load(&self.database, tenant, now).await?;
@@ -284,6 +292,7 @@ impl FlowResolver for DatabaseResolver {
                     flow: Arc::new(flow),
                     directory: Arc::new(directory),
                     caller: CallerOrigin::RegisteredPhone,
+                    caller_extension: Some(extension.clone()),
                 });
             }
             // A call from somewhere that is not one of our phones can still reach an extension of the
@@ -300,8 +309,10 @@ impl FlowResolver for DatabaseResolver {
                     version: 0,
                     flow: Arc::new(flow),
                     directory: Arc::new(directory),
-                    // This branch is reached only because the caller is not one of our phones.
+                    // This branch is reached only because the caller is not one of this organisation's
+                    // phones: none at all, or one of another organisation's, whose number is nothing here.
                     caller: CallerOrigin::Elsewhere,
+                    caller_extension: None,
                 });
             }
             // Nothing here answers on that number, so it is a call going out, which we pay for. It is
@@ -330,6 +341,7 @@ impl FlowResolver for DatabaseResolver {
                         directory: Arc::new(directory),
                         // This branch is reached only because no registration owns the source.
                         caller: CallerOrigin::Elsewhere,
+                        caller_extension: None,
                     });
                 }
                 return Ok(Resolution::Unknown { peer });
@@ -359,8 +371,10 @@ impl FlowResolver for DatabaseResolver {
                 flow: Arc::new(live.document),
                 directory: Arc::new(directory),
                 // A call out is placed only for a caller tied to a live registration, which is the
-                // guard a few lines above: so this flow's caller is one of our own phones.
+                // guard a few lines above: so this flow's caller is one of our own phones, and the
+                // organisation whose outbound flow it is is that phone's own.
                 caller: CallerOrigin::RegisteredPhone,
+                caller_extension: Some(extension),
             })
         })
     }
@@ -417,6 +431,20 @@ impl FlowResolver for DatabaseResolver {
             }
         })
     }
+}
+
+/// The extension that placed a call, when the registered phone it came from is one of `tenant`'s own.
+///
+/// A phone of another organisation can dial a number this one's flow claims. It is a registered phone all
+/// the same, but its extension is a number in *its* organisation, and recording it here would make the call
+/// look placed by whoever holds that number in this one.
+fn own_extension(
+    caller: Option<&(TenantId, ExtensionId)>,
+    tenant: &TenantId,
+) -> Option<ExtensionId> {
+    caller
+        .filter(|(organisation, _)| organisation == tenant)
+        .map(|(_, extension)| extension.clone())
 }
 
 /// The flow an internal call to `number` runs: ring the extension, and take a message when it does

@@ -482,6 +482,8 @@ export const api = {
     list: () => get<Mailbox[]>("/mailboxes"),
     create: (settings: MailboxSettings) => post<Mailbox>("/mailboxes", settings),
     update: (id: string, settings: MailboxSettings) => put<Mailbox>(`/mailboxes/${segment(id)}`, settings),
+    /** Give a shared mailbox to exactly these users, replacing whoever had it. */
+    setMembers: (id: string, members: string[]) => put<Mailbox>(`/mailboxes/${segment(id)}/members`, { members }),
     remove: (id: string) => remove(`/mailboxes/${segment(id)}`),
   },
 

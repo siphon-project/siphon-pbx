@@ -104,6 +104,8 @@ export function useDirectory(): Directory {
       return () => listeners.delete(listener);
     },
     () => state,
+    // The same snapshot when a page is rendered to markup, which is how a page's tests read it.
+    () => state,
   );
   useEffect(() => {
     if (allowed && !state.loaded && !loading) {

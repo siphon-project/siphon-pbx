@@ -11,7 +11,7 @@ use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::references::ensure_unused;
-use crate::{TenantId, clean_name, is_uuid};
+use crate::{TenantId, UserId, clean_name, is_uuid};
 
 /// The limits on how long a message may be.
 pub const MESSAGE_SECS: std::ops::RangeInclusive<u32> = 10..=3600;
@@ -27,6 +27,9 @@ pub struct Mailbox {
     /// The extension this mailbox belongs to, or `None` for one a team shares. A flow reaches this
     /// one by ringing its extension as well as by naming it.
     pub extension: Option<ExtensionId>,
+    /// The users an administrator has given this mailbox to, when a team shares it. Always empty for a
+    /// mailbox of an extension's own, which is its holder's.
+    pub members: Vec<UserId>,
 }
 
 /// A mailbox as created or changed.
@@ -101,11 +104,19 @@ fn from_row(row: &tokio_postgres::Row) -> Mailbox {
             .get::<_, Option<i32>>(3)
             .and_then(|secs| u32::try_from(secs).ok()),
         extension: row.get::<_, Option<String>>(4).map(ExtensionId::from),
+        members: row
+            .get::<_, Vec<String>>(5)
+            .into_iter()
+            .map(UserId::new)
+            .collect(),
     }
 }
 
-const COLUMNS: &str =
-    "id::text, name, greeting_prompt_id::text, max_message_secs, extension_number";
+const COLUMNS: &str = "mailboxes.id::text, mailboxes.name, mailboxes.greeting_prompt_id::text,
+     mailboxes.max_message_secs, mailboxes.extension_number,
+     ARRAY(SELECT mailbox_members.user_id::text FROM mailbox_members
+           WHERE mailbox_members.mailbox_id = mailboxes.id
+           ORDER BY mailbox_members.user_id)";
 
 /// The name a mailbox of one extension's own carries: the extension's name and its number, so the
 /// voicemail list and a flow's mailbox picker read like the directory does. Kept inside the same 80
@@ -192,8 +203,8 @@ pub async fn create_for_extension(
     Ok(mailbox)
 }
 
-/// The mailboxes `viewer` may see, by name: every one for an administrator, the mailboxes of the
-/// extensions they hold for a member.
+/// The mailboxes `viewer` may see, by name: every one for an administrator, for a member the mailboxes of
+/// the extensions they hold and the shared ones they were given.
 pub async fn list(database: &Database, viewer: &Viewer) -> Result<Vec<Mailbox>> {
     let connection = database.get().await?;
     let rows = connection
@@ -277,6 +288,102 @@ pub async fn update(
         }))?
         .ok_or(Error::NotFound("mailbox"))?;
     audit::record(&transaction, Some(tenant), by, "mailbox.updated", &name).await?;
+    transaction.commit().await?;
+    Ok(from_row(&row))
+}
+
+/// Say who, besides the organisation's administrators, reads the shared mailbox `id`: exactly `members`,
+/// replacing whoever did before. An empty list takes it back from everybody.
+///
+/// Only a mailbox a team shares takes members. A mailbox of an extension's own is read by whoever holds
+/// the extension, and giving it to somebody else as well would be a second answer to whose it is; who
+/// holds the extension is the thing to change instead.
+pub async fn set_members(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &MailboxId,
+    members: &[UserId],
+) -> Result<Mailbox> {
+    check_id(id)?;
+    let mut wanted: Vec<&str> = members.iter().map(UserId::as_str).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.iter().any(|user| !is_uuid(user)) {
+        return Err(Error::Invalid(
+            "a member is not a user of this organisation".to_owned(),
+        ));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    // Locked, so a mailbox deleted meanwhile is not found rather than a member row failing its reference.
+    let mailbox = transaction
+        .query_opt(
+            "SELECT name, extension_number FROM mailboxes
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             FOR UPDATE",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("mailbox"))?;
+    let name: String = mailbox.get(0);
+    if let Some(number) = mailbox.get::<_, Option<String>>(1) {
+        return Err(Error::Invalid(format!(
+            "this mailbox belongs to extension {number} and is read by whoever holds it; give the extension to somebody instead"
+        )));
+    }
+    let known: i64 = transaction
+        .query_one(
+            "SELECT count(*) FROM users
+             WHERE tenant_id = $1::text::uuid AND id = ANY ($2::text[]::uuid[])",
+            &[&tenant.as_str(), &wanted],
+        )
+        .await?
+        .get(0);
+    if usize::try_from(known).ok() != Some(wanted.len()) {
+        return Err(Error::Invalid(
+            "a member is not a user of this organisation".to_owned(),
+        ));
+    }
+    transaction
+        .execute(
+            "DELETE FROM mailbox_members WHERE tenant_id = $1::text::uuid AND mailbox_id = $2::text::uuid",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO mailbox_members (tenant_id, mailbox_id, user_id)
+             SELECT $1::text::uuid, $2::text::uuid, member
+             FROM unnest($3::text[]::uuid[]) AS member",
+            &[&tenant.as_str(), &id.as_str(), &wanted],
+        )
+        .await?;
+    let row = transaction
+        .query_one(
+            &format!(
+                "SELECT {COLUMNS} FROM mailboxes
+                 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid"
+            ),
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "mailbox.members_set",
+        &format!(
+            "{name} to {} {}",
+            wanted.len(),
+            if wanted.len() == 1 {
+                "member"
+            } else {
+                "members"
+            }
+        ),
+    )
+    .await?;
     transaction.commit().await?;
     Ok(from_row(&row))
 }

@@ -304,7 +304,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
 
   let page: ReactNode;
   if (path.startsWith("/you") && account) page = <You me={me} account={account} />;
-  else if (role === "member") page = <MemberVoicemail />;
+  else if (role === "member") page = path.startsWith("/calls") ? <Calls member /> : <MemberVoicemail />;
   else if (path.startsWith("/calls")) page = <Calls />;
   else if (path.startsWith("/flows")) page = <Flows />;
   else if (path.startsWith("/schedules")) page = <Schedules />;

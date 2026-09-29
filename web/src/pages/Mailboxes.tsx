@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Mailbox, VoicemailMessage } from "../api/types";
+import type { Mailbox, OrganisationUser, VoicemailMessage } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
@@ -70,9 +70,16 @@ export function Mailboxes() {
                     <tr key={mailbox.id}>
                       <td style={{ fontWeight: 500 }}><button className="link" type="button" onClick={() => setOpened(mailbox)}>{mailbox.name}</button></td>
                       <td className="muted">
-                        {mailbox.extension
-                          ? <span className="mono">{mailbox.extension}</span>
-                          : <span className="faint">shared</span>}
+                        {mailbox.extension ? (
+                          <span className="mono">{mailbox.extension}</span>
+                        ) : (
+                          <span className="faint">
+                            shared
+                            {mailbox.members.length > 0
+                              ? ` · ${mailbox.members.length} ${mailbox.members.length === 1 ? "member" : "members"}`
+                              : ""}
+                          </span>
+                        )}
                       </td>
                       <td className="muted">{greeting ? greeting.name : <span className="faint">Beep only</span>}</td>
                       <td className="mono muted">
@@ -146,7 +153,10 @@ export function MemberVoicemail() {
         ) : mailboxes.length === 0 ? (
           <div className="card">
             <Empty title="No voicemail for you yet">
-              <span>You hear the messages left for the extensions you hold. Ask an administrator to give you yours.</span>
+              <span>
+                You hear the messages left for the extensions you hold, and in the mailboxes a team shares with you. Ask
+                an administrator to give you yours.
+              </span>
             </Empty>
           </div>
         ) : (
@@ -234,20 +244,30 @@ function Messages({ mailbox }: { mailbox: Mailbox }) {
   </>;
 }
 
-function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: () => void }) {
+/** Whether two member lists name the same users, in any order. */
+export function sameMembers(one: string[], other: string[]): boolean {
+  const sorted = (list: string[]) => [...new Set(list)].sort();
+  const [left, right] = [sorted(one), sorted(other)];
+  return left.length === right.length && left.every((user, index) => user === right[index]);
+}
+
+export function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: () => void }) {
   const directory = useDirectory();
   const [name, setName] = useState(mailbox?.name ?? "");
   const [greeting, setGreeting] = useState(mailbox?.greeting ?? "");
   const [limit, setLimit] = useState(mailbox?.max_message_secs ?? null);
+  const [members, setMembers] = useState<string[]>(mailbox?.members ?? []);
   const [busy, setBusy] = useState(false);
+  // A mailbox of an extension's own is read by whoever holds the extension; only a shared one takes members.
+  const shared = !mailbox?.extension;
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
     const settings = { name, greeting: greeting || null, max_message_secs: limit };
     try {
-      if (mailbox) await api.mailboxes.update(mailbox.id, settings);
-      else await api.mailboxes.create(settings);
+      const saved = mailbox ? await api.mailboxes.update(mailbox.id, settings) : await api.mailboxes.create(settings);
+      if (shared && !sameMembers(saved.members, members)) await api.mailboxes.setMembers(saved.id, members);
       await refresh("mailboxes");
       onClose();
     } catch (error) {
@@ -289,6 +309,7 @@ function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: () => v
             onChange={(event) => setLimit(event.target.value === "" ? null : Number(event.target.value))}
           />
         </Field>
+        {shared ? <MembersPicker members={members} onChange={setMembers} /> : null}
         <div className="panel-foot" style={{ marginTop: 4 }}>
           <button className="btn" type="button" onClick={onClose}>
             Cancel
@@ -299,5 +320,51 @@ function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: () => v
         </div>
       </form>
     </Modal>
+  );
+}
+
+/** Who reads a shared mailbox besides the administrators, picked from the organisation's users. Each one
+ *  listed hears its messages and sees the calls that ended in it; nobody else does. */
+function MembersPicker({ members, onChange }: { members: string[]; onChange: (members: string[]) => void }) {
+  const [users, setUsers] = useState<OrganisationUser[] | null>(null);
+  useEffect(() => {
+    let active = true;
+    api.users.list().then((people) => {
+      if (active) setUsers(people.users);
+    }, toastError);
+    return () => {
+      active = false;
+    };
+  }, []);
+  const toggle = (id: string, on: boolean) =>
+    onChange(on ? [...members.filter((member) => member !== id), id] : members.filter((member) => member !== id));
+  // Only members need it given: an administrator reads every mailbox already.
+  const candidates = users?.filter((user) => user.role === "member") ?? [];
+
+  return (
+    <Field
+      label="Shared with"
+      hint="The members who hear this mailbox's messages and see the calls that end in it. Administrators always can."
+    >
+      {users === null ? (
+        <span className="hint">Loading…</span>
+      ) : candidates.length === 0 ? (
+        <span className="hint">The organisation has no members to share it with yet.</span>
+      ) : (
+        <div className="stack-tight">
+          {candidates.map((user) => (
+            <label key={user.id} className="row" style={{ gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={members.includes(user.id)}
+                onChange={(event) => toggle(user.id, event.target.checked)}
+              />
+              <span>{user.name}</span>
+              <span className="faint">{user.email}</span>
+            </label>
+          ))}
+        </div>
+      )}
+    </Field>
   );
 }

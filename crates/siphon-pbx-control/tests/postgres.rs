@@ -142,6 +142,17 @@ fn rings_the_extension(
     assert_eq!(rings.expect("a ring block").extension.as_str(), number);
 }
 
+/// The extension of the resolved organisation whose registered phone placed the call, as the resolution
+/// says for the call's record.
+fn placed_by(resolution: &Resolution) -> Option<&str> {
+    match resolution {
+        Resolution::Live {
+            caller_extension, ..
+        } => caller_extension.as_ref().map(ExtensionId::as_str),
+        Resolution::Unknown { .. } => panic!("expected a live resolution, got {resolution:?}"),
+    }
+}
+
 /// An organisation with a SIP domain and one extension, and the operator who set it up.
 async fn set_up() -> (TestDatabase, TenantId, SessionOperator) {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -321,6 +332,8 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     // naming no organisation still found one — and the same match is what says its media leaves a NAT
     // binding rather than the address it signalled.
     rings_the_extension(&resolution, &tenant, "202", CallerOrigin::RegisteredPhone);
+    // And the call's record will say 203 placed it, which is what makes it 203's holder's to see.
+    assert_eq!(placed_by(&resolution), Some("203"));
 
     // The same extension reached from a connection nobody registered — a trunk delivering a call to the
     // organisation's own SIP domain — rings it too, found by the domain rather than by the caller.
@@ -336,6 +349,8 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     // No registration owns that source, so it is a carrier's call — which keeps the gate its signalled
     // address earns, because a carrier's media really does leave the address it signalled.
     rings_the_extension(&resolution, &tenant, "202", CallerOrigin::Elsewhere);
+    // And no extension of ours placed it, whatever its From says.
+    assert_eq!(placed_by(&resolution), None);
 
     // And it must not become a call out through a trunk, whatever the organisation's outbound flow
     // says: an internal number is internal, and sending it to a carrier would be billed.
@@ -436,6 +451,105 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
         ),
         "a call out from a registered phone was not recognised as one: {resolution:?}"
     );
+    // A call out is its caller's: the member holding 203 finds it in their own call log.
+    assert_eq!(placed_by(&resolution), Some("203"));
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_phone_of_another_organisation_calling_one_of_this_ones_numbers_places_it_as_nobody_here()
+{
+    // Its extension number is a number in its own organisation. Recorded here, the call would look placed
+    // by whoever holds the same number in this one, and land in their call log with its transcript.
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = resolver_for(database);
+    publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Main line",
+        Inbound {
+            numbers: vec!["+15550100".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+    )
+    .await
+    .expect("organisation");
+    // The same number in both organisations: the collision this guards against.
+    for organisation in [&tenant, &other] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            organisation,
+            &NewExtension {
+                number: ExtensionId::from("203"),
+                name: "Alex Morgan".to_owned(),
+                voicemail: true,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    let ours = "sip:198.51.100.7:47811;transport=tls";
+    let theirs = "sip:198.51.100.8:47811;transport=tls";
+    for (organisation, source) in [(&tenant, ours), (&other, theirs)] {
+        registrations::record_extension(
+            database,
+            organisation,
+            "203",
+            "sip:203@office.test:5061",
+            &[Binding {
+                contact: format!("sip:203@{}", source.trim_start_matches("sip:")),
+                source: Some(source.to_owned()),
+                expires_secs: 120,
+            }],
+        )
+        .await
+        .expect("record");
+    }
+
+    // This organisation's own 203 placed its call to the number.
+    let resolution = resolver
+        .resolve("+15550100", Some("office.test"), arriving_from(ours), now())
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(&resolution, Resolution::Live { tenant: resolved, .. } if resolved == &tenant),
+        "{resolution:?}"
+    );
+    assert_eq!(placed_by(&resolution), Some("203"));
+
+    // The other organisation's 203 reaches the same flow, as a registered phone for the media gate, but it
+    // is nobody's call here.
+    let resolution = resolver
+        .resolve(
+            "+15550100",
+            Some("office.test"),
+            arriving_from(theirs),
+            now(),
+        )
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(
+            &resolution,
+            Resolution::Live { tenant: resolved, caller: CallerOrigin::RegisteredPhone, .. }
+                if resolved == &tenant
+        ),
+        "{resolution:?}"
+    );
+    assert_eq!(placed_by(&resolution), None);
 
     test.finish().await.expect("cleanup");
 }

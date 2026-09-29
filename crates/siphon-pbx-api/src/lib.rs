@@ -460,6 +460,10 @@ pub fn router(state: AppState) -> Router {
             "/mailboxes/{id}",
             put(routes::mailboxes::update).delete(routes::mailboxes::delete),
         )
+        .route(
+            "/mailboxes/{id}/members",
+            put(routes::mailboxes::set_members),
+        )
         .route("/mailboxes/{id}/messages", get(routes::mailboxes::messages))
         .route(
             "/mailboxes/{id}/messages/{message}/audio",

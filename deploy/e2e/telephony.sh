@@ -53,7 +53,9 @@
 #   a mailbox reached from behind     the same caller, now dialling an offline extension so the call is
 #     NAT                              answered and anchored at the relay rather than bridged. The engine
 #                                      has to report writing real audio: an anchored leg gated on the
-#                                      address the phone signalled records a WAV header and nothing else
+#                                      address the phone signalled records a WAV header and nothing else.
+#                                      The record names 201 as the calling extension, where the same
+#                                      call from a source nothing registered names none
 #   a call forwarded out a trunk      an inbound call on one of the organisation's numbers is diverted to
 #                                      a number outside, and the INVITE the SIPp carrier itself received
 #                                      has to carry the History-Info chain with the cause the reason
@@ -727,9 +729,12 @@ if ! docker run --rm $(sipp_network) \
   fail "the directly-dialled extension did not reach its own mailbox"
 fi
 record="$(call_record "$call_id")"
+# No phone of ours placed it (SIPp sends from a source nothing registered), so the record names no calling
+# extension: the other half of the pair the NAT'd phone's call to a mailbox below completes.
 jq -e --arg mailbox "$own_mailbox" '.final_code == 200 and .flow_id == null and .flow_version == 0
   and .dialled_number == "202" and .outcome.outcome == "voicemail_left"
-  and .outcome.mailbox == $mailbox and .outcome.duration_ms > 1000' \
+  and .outcome.mailbox == $mailbox and .outcome.duration_ms > 1000
+  and .caller_extension == null' \
   <<<"$record" >/dev/null || fail "the directly-dialled extension was kept as $record"
 own_messages="$(api_call GET "/mailboxes/$own_mailbox/messages")"
 [ "$(jq length <<<"$own_messages")" = 1 ] || fail "202's own mailbox holds $own_messages"
@@ -1792,6 +1797,11 @@ jq -e --arg mailbox "$anchor_mailbox" '.final_code == 200 and .flow_id == null a
   and .outcome.mailbox == $mailbox and .outcome.duration_ms > 1000' \
   <<<"$record" >/dev/null ||
   fail "the call from a phone behind NAT left no playable message: $record"
+# The call is 201's: its phone placed it, recognised by the source its binding registered from, so the
+# member holding 201 finds it in their own call log. Beside the directly-dialled call above, which SIPp
+# placed from a source nothing registered and which names no calling extension.
+jq -e '.caller_extension == "201"' <<<"$record" >/dev/null ||
+  fail "the call 201's phone placed does not name 201 as its caller: $record"
 anchor_messages="$(api_call GET "/mailboxes/$anchor_mailbox/messages")"
 [ "$(jq length <<<"$anchor_messages")" = 1 ] ||
   fail "202's mailbox holds $anchor_messages"

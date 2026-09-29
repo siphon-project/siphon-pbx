@@ -1,10 +1,25 @@
 // The organisation's call log: every call its flows took, newest first. A call opens on the path it
 // took through its flow, block by block, and on its legs, each with what the capture kept of it.
+//
+// A member reads the same page in its own mode: their own calls only (the API filters them), each marked
+// when they missed it, and a call opens on what was said when the API says that was theirs to read. The
+// path and the captures are an administrator's, so a member's page does not ask for them.
 
 import { Fragment, useEffect, useState } from "react";
 import { ApiError, api } from "../api/client";
 import type { CallRecord, CallTranscript, ExchangeView } from "../api/types";
-import { type Leg, callLegs, callLength, callPath, legOutcome, outcomeSentence, outcomeView, stepLabel } from "../callLog";
+import {
+  type Leg,
+  callLegs,
+  callLength,
+  callPath,
+  legOutcome,
+  missedByThem,
+  outcomeSentence,
+  outcomeView,
+  placedBy,
+  stepLabel,
+} from "../callLog";
 import { CallQuality, Ladder, PcapLink } from "../components/Capture";
 import { Icon } from "../components/Icon";
 import { Empty, Topbar, WindowPicker } from "../components/Page";
@@ -17,7 +32,8 @@ import { useViewing, whyUnavailable } from "../view";
 /** How many calls a window lists at most; the API allows up to 500. */
 const LIMIT = 200;
 
-export function Calls() {
+/** The call log. `member` is a member's own: their calls, no flow column, no path and no captures. */
+export function Calls({ member = false }: { member?: boolean }) {
   const [hours, setHours] = useState(24);
   const [calls, setCalls] = useState<CallRecord[] | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
@@ -41,12 +57,21 @@ export function Calls() {
           <div className="loading">Loading…</div>
         ) : calls.length === 0 ? (
           <div className="card">
-            <Empty title="No calls yet">
-              <span>
-                Every call a flow of this organisation takes is kept here, with the path it took through the flow and what
-                was said on the wire.
-              </span>
-            </Empty>
+            {member ? (
+              <Empty title="No calls for you in this window">
+                <span>
+                  The calls your extensions placed or were rung by, and the ones that ended in a mailbox you read, show
+                  here.
+                </span>
+              </Empty>
+            ) : (
+              <Empty title="No calls yet">
+                <span>
+                  Every call a flow of this organisation takes is kept here, with the path it took through the flow and
+                  what was said on the wire.
+                </span>
+              </Empty>
+            )}
           </div>
         ) : (
           <div className="split">
@@ -56,7 +81,7 @@ export function Calls() {
                   <tr>
                     <th style={{ width: 100 }}>Started</th>
                     <th>Call</th>
-                    <th>Flow</th>
+                    {member ? null : <th>Flow</th>}
                     <th style={{ width: 130 }}>Outcome</th>
                     <th style={{ width: 60 }}>Code</th>
                     <th style={{ width: 70 }}>Length</th>
@@ -73,14 +98,16 @@ export function Calls() {
                       <td>
                         <span className="stack-tight" style={{ gap: 2 }}>
                           <span className="mono">
-                            {call.caller_number || "unknown"} → {call.dialled_number}
+                            {placedBy(call)} → {call.dialled_number}
                           </span>
                           {call.caller_name ? <span className="faint">{call.caller_name}</span> : null}
                         </span>
                       </td>
-                      <td>
-                        <FlowName call={call} />
-                      </td>
+                      {member ? null : (
+                        <td>
+                          <FlowName call={call} />
+                        </td>
+                      )}
                       <td>
                         <OutcomePill call={call} />
                       </td>
@@ -91,7 +118,7 @@ export function Calls() {
                 </tbody>
               </table>
             </div>
-            {open ? <CallDetail key={open.id} call={open} /> : null}
+            {open ? <CallDetail key={open.id} call={open} member={member} /> : null}
           </div>
         )}
       </div>
@@ -99,7 +126,9 @@ export function Calls() {
   );
 }
 
+/** How the call ended; for a member, first of all whether it was one they missed. */
 function OutcomePill({ call }: { call: CallRecord }) {
+  if (missedByThem(call)) return <span className="pill warn">missed</span>;
   const view = outcomeView(call.outcome);
   return <span className={`pill ${view.tone}`}>{view.label}</span>;
 }
@@ -119,7 +148,7 @@ function FlowName({ call }: { call: CallRecord }) {
   );
 }
 
-function CallDetail({ call }: { call: CallRecord }) {
+function CallDetail({ call, member }: { call: CallRecord; member: boolean }) {
   const directory = useDirectory();
   return (
     <div className="card panel stack">
@@ -130,15 +159,19 @@ function CallDetail({ call }: { call: CallRecord }) {
       <dl className="review" style={{ gridTemplateColumns: "90px 1fr" }}>
         <dt>From</dt>
         <dd>
-          <span className="mono">{call.caller_number || "unknown"}</span>
+          <span className="mono">{placedBy(call)}</span>
           {call.caller_name ? ` ${call.caller_name}` : ""}
         </dd>
         <dt>Dialled</dt>
         <dd className="mono">{call.dialled_number}</dd>
-        <dt>Flow</dt>
-        <dd>
-          <FlowName call={call} />
-        </dd>
+        {member ? null : (
+          <>
+            <dt>Flow</dt>
+            <dd>
+              <FlowName call={call} />
+            </dd>
+          </>
+        )}
         <dt>Started</dt>
         <dd>{new Date(call.started_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}</dd>
         <dt>Length</dt>
@@ -146,14 +179,16 @@ function CallDetail({ call }: { call: CallRecord }) {
         <dt>Final code</dt>
         <dd className="mono">{call.final_code ?? "none sent"}</dd>
       </dl>
-      <Path call={call} directory={directory} />
+      {member ? null : <Path call={call} directory={directory} />}
       <Transcript call={call} />
-      <div className="stack-tight">
-        <span className="section-title">Legs</span>
-        {callLegs(call).map((leg) => (
-          <LegDetail key={leg.number} leg={leg} />
-        ))}
-      </div>
+      {member ? null : (
+        <div className="stack-tight">
+          <span className="section-title">Legs</span>
+          {callLegs(call).map((leg) => (
+            <LegDetail key={leg.number} leg={leg} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

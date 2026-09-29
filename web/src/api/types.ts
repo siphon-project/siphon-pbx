@@ -928,6 +928,9 @@ export interface Mailbox {
    * its message-waiting light: a phone is told about the mailbox it owns and no other.
    */
   extension: string | null;
+  /** The users an administrator gave this mailbox to, when a team shares it. Always empty for a mailbox of
+   *  an extension's own, which whoever holds the extension reads. */
+  members: string[];
 }
 
 export interface MailboxSettings {
@@ -1154,6 +1157,12 @@ export interface CallRecord {
   dialled_number: string;
   caller_number: string;
   caller_name: string;
+  /** The organisation's own extension whose registered phone placed the call. Null for a call from anywhere
+   *  else, and for a call recorded before this was kept. */
+  caller_extension: string | null;
+  /** For a member: the call rang one of their extensions and none of their phones answered it. Null for an
+   *  administrator, for whom a call is nobody's in particular to have missed. */
+  missed: boolean | null;
   /**
    * The flow the call entered, while that flow still exists, and the name it has now. Both are null
    * for a call that entered no stored flow: a deleted flow (version kept) or an internal call to an
