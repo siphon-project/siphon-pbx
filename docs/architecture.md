@@ -402,6 +402,13 @@ and its own hostnames.
   in a second one. A user's session is found only on its own organisation's hostnames, an operator's
   only at the operator address. The Host header is not what enforces this: the session lookup filters
   on the organisation the host belongs to, so a session carried to another host is simply not there.
+- **Operators.** All operators are equal. The first is created with the one-time code from the log;
+  every later one is invited by an operator already there, through a link to the operator address that
+  works once, for 48 hours, and only a hash of which is stored. Inviting an address again voids the
+  earlier link, and an invite goes with the operator who issued it. Any operator removes another, never
+  themselves; that refusal and a check that the remover still exists are taken under the same advisory
+  lock as creating the first operator, so two operators removing each other at once leave one, never
+  none. Removing an operator ends their sessions, and their second factor and passkeys go with them.
 - **Onboarding.** An operator creates an organisation, gives it a hostname and issues an invite for its
   first administrator. The invite works once, for seven days, on the organisation's own hostname; only
   a hash of it is stored, and issuing another voids it.

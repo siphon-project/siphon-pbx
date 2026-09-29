@@ -38,7 +38,9 @@ import type {
   NewApiToken,
   NewExtension,
   NumberPlan,
+  OperatorInviteDetails,
   OperatorMe,
+  OperatorRecord,
   OutboundFlowState,
   Organisation,
   OrganisationRecord,
@@ -279,6 +281,18 @@ export const api = {
       /** A one-time link into the organisation, to open on its own hostname and act as it there. */
       view: (id: string) => post<ViewLink>(`/operator/organisations/${segment(id)}/view`),
     },
+    /** The operators of this siphon-pbx. Nobody removes themselves; that is a 409. */
+    operators: {
+      list: () => get<OperatorRecord[]>("/operator/operators"),
+      /** The link opens the join page at the operator address and is shown this once. */
+      invite: (email: string) => post<Invitation>("/operator/operators/invite", { email }),
+      remove: (id: string) => remove(`/operator/operators/${segment(id)}`),
+    },
+    /** What an invite to become an operator says; needs no session, and the token travels in a body. */
+    joinInvite: (invite: string) => post<OperatorInviteDetails>("/operator/join/invite", { invite }),
+    /** Accept an invite to become an operator and be signed in as them. */
+    join: (invite: string, name: string, password: string) =>
+      post<OperatorMe>("/operator/join", { invite, name, password }),
   },
 
   extensions: {

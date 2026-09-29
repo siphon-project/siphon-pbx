@@ -193,6 +193,19 @@ pub fn router(state: AppState) -> Router {
         // whole authorisation, and it works once.
         .route("/view", post(routes::system::exchange_view))
         .route("/operator/setup", post(routes::operator::setup))
+        // Where an invited operator reads their invite and creates their account. No session is
+        // needed: the token in the body is the whole authorisation, and it works once.
+        .route("/operator/join/invite", post(routes::operator::join_invite))
+        .route("/operator/join", post(routes::operator::join))
+        .route("/operator/operators", get(routes::operator::operators))
+        .route(
+            "/operator/operators/invite",
+            post(routes::operator::invite_operator),
+        )
+        .route(
+            "/operator/operators/{id}",
+            delete(routes::operator::remove_operator),
+        )
         .route(
             "/operator/session",
             get(routes::operator::session)

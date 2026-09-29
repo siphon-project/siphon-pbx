@@ -43,6 +43,20 @@ until the first tagged release.
 - **Behind a reverse proxy, pass Host through unchanged.** A proxy that rewrites Host to one name makes
   every request look like that one site.
 
+## Several operators
+
+- **Every operator can do everything an operator can**, including inviting and removing other operators.
+  There are no operator roles, so invite only people you would trust with every organisation's calls.
+- **An invite is a one-time link, shown once**, valid for 48 hours at the operator address only. Only a
+  hash of its token is stored, and the token travels in a request body rather than a URL when it is read
+  or accepted. Inviting the same address again makes an earlier link stop working, and removing the
+  operator who issued a link makes it stop working too.
+- **Nobody removes themselves, so at least one operator always remains**, even when two remove each other
+  at the same moment. Both refusals are checked under one database lock.
+- **Removing an operator ends every session of theirs at once**, including any session they held inside
+  an organisation, and deletes their second factor and passkeys. Invites, joins and removals are in the
+  operator's audit log.
+
 ## An operator acting as an organisation
 
 An operator can enter an organisation from the operator console and act as it. This crosses the boundary

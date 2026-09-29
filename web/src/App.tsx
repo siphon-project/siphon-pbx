@@ -1,6 +1,6 @@
 // Start-up and the shells. What a host shows depends on the site siphon-pbx says it is: the operator
-// address (creating the first operator, then sign-in, then the console), an organisation's hostname
-// (its invite, then sign-in, then the app), or neither.
+// address (creating the first operator or joining from an invite, then sign-in, then the console), an
+// organisation's hostname (its invite, then sign-in, then the app), or neither.
 
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { ApiError, api, whenUnauthorized } from "./api/client";
@@ -14,6 +14,7 @@ import { ViewBanner } from "./components/ViewBanner";
 import { clearDirectory, useDirectory } from "./directory";
 import { FlowEditor } from "./editor/FlowEditor";
 import { Console } from "./operator/Console";
+import { OperatorJoin } from "./operator/OperatorJoin";
 import { OperatorSetup } from "./operator/OperatorSetup";
 import { AiProviders } from "./pages/AiProviders";
 import { Calls } from "./pages/Calls";
@@ -40,6 +41,7 @@ type Boot =
   | { state: "unknown-site" }
   | { state: "operator-setup"; code: string }
   | { state: "operator-signed-out" }
+  | { state: "operator-join"; token: string }
   | { state: "operator"; operator: Operator }
   | { state: "invite"; token: string }
   | { state: "signed-out" }
@@ -76,6 +78,11 @@ export function App() {
         case "invite":
           window.history.replaceState(null, "", "/setup");
           setBoot({ state: "invite", token: begin.token });
+          break;
+        case "operator-join":
+          // Read once: from here on the token stays out of the address bar and the history.
+          window.history.replaceState(null, "", "/join");
+          setBoot({ state: "operator-join", token: begin.token });
           break;
         case "view": {
           // Spend the link at once and drop it from the address bar and the history: it works once, and a
@@ -161,6 +168,21 @@ export function App() {
           signInWithPasskey={async (credential) => {
             const { operator } = await api.operator.signInWithPasskey(credential);
             setBoot({ state: "operator", operator });
+          }}
+        />
+      );
+      break;
+    case "operator-join":
+      body = (
+        <OperatorJoin
+          token={boot.token}
+          onDone={(operator) => {
+            setBoot({ state: "operator", operator });
+            navigate("/organisations", { replace: true });
+          }}
+          onSignIn={() => {
+            navigate("/organisations", { replace: true });
+            setBoot({ state: "operator-signed-out" });
           }}
         />
       );

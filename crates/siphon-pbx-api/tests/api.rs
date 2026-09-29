@@ -5374,6 +5374,279 @@ async fn a_user_changes_their_own_password_and_their_other_sessions_are_signed_o
     test.finish().await.expect("cleanup");
 }
 
+/// As a signed-in operator: invite `email` to become an operator. The link, shown this once.
+async fn invite_operator(operator: &mut App, email: &str) -> String {
+    let invited = operator
+        .json(
+            "POST",
+            "/api/v1/operator/operators/invite",
+            json!({ "email": email }),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED, "{}", invited.body);
+    assert_eq!(invited.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(invited.body["email"], email);
+    invited.body["link"].as_str().expect("link").to_owned()
+}
+
+/// Accept the operator invite in `link` as `name` in a new browser at the operator address, signed in
+/// as the new operator.
+async fn join_as_operator(server: &App, link: &str, name: &str) -> App {
+    let mut browser = server.at("pbx.test");
+    let joined = browser
+        .json(
+            "POST",
+            "/api/v1/operator/join",
+            json!({ "invite": invite_token(link), "name": name, "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(joined.status, StatusCode::CREATED, "{}", joined.body);
+    browser
+}
+
+/// The operators the operator list names, by address.
+async fn operator_emails(operator: &mut App) -> Vec<String> {
+    let listed = operator.get("/api/v1/operator/operators").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    listed
+        .body
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|entry| entry["email"].as_str().expect("email").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_invited_operator_joins_at_the_operator_address_and_runs_the_organisations() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+
+    let link = invite_operator(&mut operator, "sam@example.com").await;
+    assert!(
+        link.starts_with("http://pbx.test/join?invite="),
+        "the link opens the operator address: {link}"
+    );
+    let token = invite_token(&link);
+
+    // Reading and accepting the invite need no session, and work only at the operator address: an
+    // organisation's hostname answers the same path as a route it does not have.
+    let mut stranger = operator.at("pbx.test");
+    let read = stranger
+        .json(
+            "POST",
+            "/api/v1/operator/join/invite",
+            json!({ "invite": token }),
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["email"], "sam@example.com");
+    assert_eq!(read.body["invited_by"], "Robin Hale");
+    let mut elsewhere = operator.at("office.test");
+    let read_elsewhere = elsewhere
+        .json(
+            "POST",
+            "/api/v1/operator/join/invite",
+            json!({ "invite": token }),
+        )
+        .await;
+    assert_eq!(read_elsewhere.status, StatusCode::NOT_FOUND);
+    let joined_elsewhere = elsewhere
+        .json(
+            "POST",
+            "/api/v1/operator/join",
+            json!({ "invite": token, "name": "Sam Carter", "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(joined_elsewhere.status, StatusCode::NOT_FOUND);
+    assert_eq!(joined_elsewhere.set_cookie, None);
+
+    let joined = stranger
+        .json(
+            "POST",
+            "/api/v1/operator/join",
+            json!({ "invite": token, "name": "Sam Carter", "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(joined.status, StatusCode::CREATED, "{}", joined.body);
+    assert_eq!(joined.body["operator"]["email"], "sam@example.com");
+    assert_eq!(joined.body["operator"]["name"], "Sam Carter");
+    let mut sam = stranger;
+
+    // Signed in as the new operator, who sees the organisations.
+    let organisations = sam.get("/api/v1/operator/organisations").await;
+    assert_eq!(
+        organisations.status,
+        StatusCode::OK,
+        "{}",
+        organisations.body
+    );
+    assert_eq!(organisations.body[0]["name"], "Example Office");
+    assert_eq!(
+        operator_emails(&mut sam).await,
+        ["operator@example.com", "sam@example.com"]
+    );
+
+    // The link worked once.
+    let again = operator
+        .at("pbx.test")
+        .json(
+            "POST",
+            "/api/v1/operator/join",
+            json!({ "invite": token, "name": "Kim Lee", "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+
+    // And the new operator signs in with their own password afterwards.
+    let mut later = operator.at("pbx.test");
+    let signed_in = later
+        .json(
+            "POST",
+            "/api/v1/operator/session",
+            json!({ "email": "sam@example.com", "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisations_user_is_refused_the_operators_while_an_operator_reads_them() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+
+    // The same path, in the same test: the operator reads it, the organisation's user does not.
+    let read = operator.get("/api/v1/operator/operators").await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let refused = office.get("/api/v1/operator/operators").await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    let invite_refused = office
+        .json(
+            "POST",
+            "/api/v1/operator/operators/invite",
+            json!({ "email": "sam@example.com" }),
+        )
+        .await;
+    assert_eq!(invite_refused.status, StatusCode::NOT_FOUND);
+    // Nobody signed in at the operator address reads them either.
+    let signed_out = operator
+        .at("pbx.test")
+        .get("/api/v1/operator/operators")
+        .await;
+    assert_eq!(signed_out.status, StatusCode::UNAUTHORIZED);
+    // And nothing was invited by the refused request.
+    let log = operator.get("/api/v1/operator/audit").await;
+    assert!(
+        !actions(&log).contains(&"operator.invited".to_owned()),
+        "{}",
+        log.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn nobody_removes_themselves_and_a_joined_operator_removes_the_one_who_invited_them() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut robin, _office) = onboard(&test).await;
+    let robin_id = {
+        let me = robin.get("/api/v1/operator/session").await;
+        me.body["operator"]["operator_id"]
+            .as_str()
+            .expect("id")
+            .to_owned()
+    };
+    let path = |id: &str| format!("/api/v1/operator/operators/{id}");
+
+    // The last operator is the only one there is to remove, and nobody removes themselves.
+    let alone = robin.delete(&path(&robin_id)).await;
+    assert_eq!(alone.status, StatusCode::CONFLICT, "{}", alone.body);
+
+    // Removing somebody else goes through, on the same route.
+    let kim_link = invite_operator(&mut robin, "kim@example.com").await;
+    let mut kim = join_as_operator(&robin, &kim_link, "Kim Lee").await;
+    let kim_id = kim.get("/api/v1/operator/session").await.body["operator"]["operator_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    // Kim is also inside the organisation, acting as it, which works before the removal.
+    let office = organisation_id(&mut kim, "office.test").await;
+    let opened = kim
+        .post(&format!("/api/v1/operator/organisations/{office}/view"))
+        .await;
+    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
+    let view_token = opened.body["link"]
+        .as_str()
+        .expect("link")
+        .rsplit_once("token=")
+        .expect("a token")
+        .1
+        .to_owned();
+    let mut kim_inside = kim.at("office.test");
+    let entered = kim_inside
+        .json("POST", "/api/v1/view", json!({ "token": view_token }))
+        .await;
+    assert_eq!(entered.status, StatusCode::OK, "{}", entered.body);
+    assert_eq!(
+        kim_inside.get("/api/v1/extensions").await.status,
+        StatusCode::OK
+    );
+
+    let still_alone = robin.delete(&path(&robin_id)).await;
+    assert_eq!(
+        still_alone.status,
+        StatusCode::CONFLICT,
+        "{}",
+        still_alone.body
+    );
+    let removed = robin.delete(&path(&kim_id)).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+    assert_eq!(
+        kim.get("/api/v1/operator/session").await.status,
+        StatusCode::UNAUTHORIZED,
+        "a removed operator's session ends"
+    );
+    assert_eq!(
+        kim_inside.get("/api/v1/extensions").await.status,
+        StatusCode::UNAUTHORIZED,
+        "and so does their session inside an organisation"
+    );
+    assert_eq!(
+        robin.delete(&path(&kim_id)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        robin.delete(&path("not-an-id")).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // An operator who joined removes the one who invited them.
+    let sam_link = invite_operator(&mut robin, "sam@example.com").await;
+    let mut sam = join_as_operator(&robin, &sam_link, "Sam Carter").await;
+    let removed_robin = sam.delete(&path(&robin_id)).await;
+    assert_eq!(
+        removed_robin.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        removed_robin.body
+    );
+    assert_eq!(
+        robin.get("/api/v1/operator/session").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(operator_emails(&mut sam).await, ["sam@example.com"]);
+    let log = sam.get("/api/v1/operator/audit").await;
+    let recorded = actions(&log);
+    for action in ["operator.invited", "operator.joined", "operator.removed"] {
+        assert!(
+            recorded.contains(&action.to_owned()),
+            "{action}: {}",
+            log.body
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_operator_changes_their_own_password_and_their_other_sessions_are_signed_out() {
     let test = TestDatabase::migrated().await.expect("test database");

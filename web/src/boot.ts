@@ -9,6 +9,8 @@ export type Start =
   | { kind: "operator-setup"; code: string }
   /** The operator address: the operator's session decides between signing in and the console. */
   | { kind: "operator" }
+  /** The operator address, opened from an invite to become an operator: creating that account. */
+  | { kind: "operator-join"; token: string }
   /** An organisation's hostname, opened from its invite link. */
   | { kind: "invite"; token: string }
   /** An organisation's hostname, opened from an operator's one-time link: entering it to act as it. */
@@ -20,10 +22,13 @@ export function startFor(status: Status, location: URL): Start {
   switch (status.site) {
     case "unknown":
       return { kind: "unknown-site" };
-    case "operator":
-      return status.setup_required
-        ? { kind: "operator-setup", code: (location.searchParams.get("code") ?? "").trim() }
-        : { kind: "operator" };
+    case "operator": {
+      if (status.setup_required) return { kind: "operator-setup", code: (location.searchParams.get("code") ?? "").trim() };
+      // /join?invite= brings in another operator. Only once one exists: before that nobody could have
+      // issued it, and setup comes first.
+      const token = location.pathname === "/join" ? (location.searchParams.get("invite") ?? "").trim() : "";
+      return token ? { kind: "operator-join", token } : { kind: "operator" };
+    }
     case "organisation": {
       // Two links land on an organisation's hostname with a token in the query. They are told apart by the
       // path, so neither can be mistaken for the other: /setup?invite= onboards its first administrator,

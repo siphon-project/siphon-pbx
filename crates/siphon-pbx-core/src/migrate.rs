@@ -333,6 +333,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 27,
         sql: include_str!("../migrations/0035_operator_views.sql"),
     },
+    // Expanding: it only adds the invites that bring in another operator. A release that knows nothing
+    // of them issues none and never removes an operator, so it goes on exactly as before. `compatible_from`
+    // stays at 27 for the same reason as 28.
+    Migration {
+        version: 36,
+        name: "operator invites",
+        compatible_from: 27,
+        sql: include_str!("../migrations/0036_operator_invites.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

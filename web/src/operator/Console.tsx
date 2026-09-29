@@ -1,5 +1,5 @@
 // The operator console, at the operator address: the organisations on this siphon-pbx, every call
-// captured, and the system itself.
+// captured, the operators who run it, and the system itself.
 
 import { type ReactNode, useEffect } from "react";
 import { api } from "../api/client";
@@ -8,6 +8,7 @@ import { Icon, type IconName, Logo } from "../components/Icon";
 import { SignedIn } from "../components/SignedIn";
 import { Link, match, navigate, useLocation } from "../router";
 import { Captures } from "./Captures";
+import { Operators } from "./Operators";
 import { OrganisationPage } from "./Organisation";
 import { Organisations } from "./Organisations";
 import { SystemPage } from "./System";
@@ -15,6 +16,7 @@ import { SystemPage } from "./System";
 const SECTIONS: { to: string; label: string; icon: IconName }[] = [
   { to: "/organisations", label: "Organisations", icon: "people" },
   { to: "/sip", label: "SIP", icon: "pulse" },
+  { to: "/operators", label: "Operators", icon: "shield" },
   { to: "/system", label: "System", icon: "server" },
 ];
 
@@ -29,6 +31,7 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
   let page: ReactNode;
   if (opened?.id) page = <OrganisationPage id={opened.id} key={opened.id} />;
   else if (path.startsWith("/sip")) page = <Captures />;
+  else if (path.startsWith("/operators")) page = <Operators me={operator} />;
   else if (path.startsWith("/system")) page = <SystemPage />;
   else page = <Organisations />;
 

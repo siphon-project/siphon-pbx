@@ -30,6 +30,20 @@ describe("what the UI starts with", () => {
     expect(startFor(operator(false), at("/organisations"))).toEqual({ kind: "operator" });
   });
 
+  it("opens an invite to become an operator only from /join at the operator address, once an operator exists", () => {
+    expect(startFor(operator(false), at("/join?invite=0f3a"))).toEqual({ kind: "operator-join", token: "0f3a" });
+    expect(startFor(operator(false), at("/join?invite=%200f3a%20"))).toEqual({ kind: "operator-join", token: "0f3a" });
+    expect(startFor(operator(false), at("/join"))).toEqual({ kind: "operator" });
+    expect(startFor(operator(false), at("/join?invite="))).toEqual({ kind: "operator" });
+    expect(startFor(operator(false), at("/join?token=0f3a"))).toEqual({ kind: "operator" });
+    expect(startFor(operator(false), at("/organisations?invite=0f3a"))).toEqual({ kind: "operator" });
+    // Before any operator exists there is nobody who could have invited anyone: setup comes first.
+    expect(startFor(operator(true), at("/join?invite=0f3a"))).toEqual({ kind: "operator-setup", code: "" });
+    // Never on an organisation's hostname, and never at a host siphon-pbx serves nothing at.
+    expect(startFor(organisation, at("/join?invite=0f3a"))).toEqual({ kind: "organisation" });
+    expect(startFor({ site: "unknown" }, at("/join?invite=0f3a"))).toEqual({ kind: "unknown-site" });
+  });
+
   it("opens an operator's one-time link only from /view on an organisation's hostname", () => {
     expect(startFor(organisation, at("/view?token=0f3a"))).toEqual({ kind: "view", token: "0f3a" });
     expect(startFor(organisation, at("/view?token=%200f3a%20"))).toEqual({ kind: "view", token: "0f3a" });

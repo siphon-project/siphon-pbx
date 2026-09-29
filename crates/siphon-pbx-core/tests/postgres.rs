@@ -1223,14 +1223,15 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 35 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // to 36 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
     // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
     // headers a trunk sends, the recognisers and language models on those providers, the legs a call
     // placed, where its voice bot is, where a call's transcript is kept, the blocks of numbers a flow
-    // claims, and an operator's way into an organisation. No mailbox reads any of them.
+    // claims, an operator's way into an organisation, and the invites that bring in another operator.
+    // No mailbox reads any of them.
     assert_eq!(
         report.applied,
-        vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+        vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
     );
     drop(connection);
 
@@ -3223,11 +3224,12 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 to 35 ride along and add an organisation's AI
+        // 27 repartitions the captured traffic; 28 to 36 ride along and add an organisation's AI
         // providers, the diversion headers a trunk sends, the models on those providers, the legs a call
-        // placed, its voice-bot endpoint, a call's transcript, the blocks of numbers a flow claims and an
-        // operator's way into an organisation, none of which a capture reads.
-        assert_eq!(report.applied, vec![27, 28, 29, 30, 31, 32, 33, 34, 35]);
+        // placed, its voice-bot endpoint, a call's transcript, the blocks of numbers a flow claims, an
+        // operator's way into an organisation and the invites that bring in another operator, none of
+        // which a capture reads.
+        assert_eq!(report.applied, vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36]);
     }
 
     // Every partition is a day now, and no month is left for the sweep to wait a month on.
@@ -4960,6 +4962,368 @@ async fn the_first_operator_is_created_once_even_when_two_arrive_together() {
     let refused = if one.is_err() { one } else { two };
     assert!(matches!(refused, Err(Error::Conflict(_))));
     assert!(operators::exist(database).await.expect("exist"));
+    test.finish().await.expect("cleanup");
+}
+
+/// The first operator, Robin Hale, as their session names them.
+async fn first_operator(database: &siphon_pbx_core::db::Database) -> SessionOperator {
+    operators::create_first(
+        database,
+        &operator("Robin Hale", "operator@example.com", PASSWORD),
+    )
+    .await
+    .expect("first operator");
+    signed_in_operator(database, "operator@example.com").await
+}
+
+/// The operator with `email`, signed in with [`PASSWORD`], as their session names them.
+async fn signed_in_operator(
+    database: &siphon_pbx_core::db::Database,
+    email: &str,
+) -> SessionOperator {
+    let session = operators::sign_in(database, email, PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    operators::session_operator(database, &session.token)
+        .await
+        .expect("session")
+        .expect("an operator")
+}
+
+/// `by` invites `email`, who joins as `name` with [`PASSWORD`]: the new operator, signed in.
+async fn invite_operator(
+    database: &siphon_pbx_core::db::Database,
+    by: &SessionOperator,
+    name: &str,
+    email: &str,
+) -> SessionOperator {
+    let issued = operators::invite(database, by, email)
+        .await
+        .expect("invite");
+    operators::accept_invite(database, &issued.token, &joining(name, PASSWORD))
+        .await
+        .expect("join");
+    signed_in_operator(database, email).await
+}
+
+fn joining(name: &str, password: &str) -> operators::JoiningOperator {
+    operators::JoiningOperator {
+        name: name.to_owned(),
+        password: password.to_owned(),
+    }
+}
+
+fn operator_emails(list: &[operators::OperatorRecord]) -> Vec<&str> {
+    list.iter()
+        .map(|operator| operator.email.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_operator_invites_another_who_joins_once_with_the_link_and_signs_in() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let robin = first_operator(database).await;
+
+    // An address that already has an operator account is not invited again.
+    assert!(matches!(
+        operators::invite(database, &robin, " OPERATOR@example.com ").await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        operators::invite(database, &robin, "not an address").await,
+        Err(Error::Invalid(_))
+    ));
+
+    let issued = operators::invite(database, &robin, " sam@example.com ")
+        .await
+        .expect("invite");
+    assert_eq!(issued.email, "sam@example.com");
+    let details = operators::peek_invite(database, &issued.token)
+        .await
+        .expect("an open invite");
+    assert_eq!(details.email, "sam@example.com");
+    assert_eq!(details.invited_by, "Robin Hale");
+    assert!(matches!(
+        operators::peek_invite(database, "not the token").await,
+        Err(Error::NotFound(_))
+    ));
+
+    // A weak password is refused before the invite is touched, so it still works afterwards.
+    assert!(matches!(
+        operators::accept_invite(database, &issued.token, &joining("Sam Carter", "short")).await,
+        Err(Error::Invalid(_))
+    ));
+    let sam = operators::accept_invite(database, &issued.token, &joining("Sam Carter", PASSWORD))
+        .await
+        .expect("join");
+
+    // It worked once: neither reading it nor using it again works now.
+    assert!(matches!(
+        operators::peek_invite(database, &issued.token).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        operators::accept_invite(database, &issued.token, &joining("Somebody Else", PASSWORD))
+            .await,
+        Err(Error::NotFound(_))
+    ));
+
+    let signed_in = signed_in_operator(database, "sam@example.com").await;
+    assert_eq!(signed_in.operator_id, sam);
+    assert_eq!(signed_in.name, "Sam Carter");
+    let listed = operators::list(database).await.expect("list");
+    assert_eq!(
+        operator_emails(&listed),
+        ["operator@example.com", "sam@example.com"]
+    );
+
+    let log = audit::list(database, AuditScope::Everything, None, 10)
+        .await
+        .expect("audit");
+    let entries: Vec<(&str, &str, &str, bool)> = log
+        .iter()
+        .map(|entry| {
+            (
+                entry.actor.as_str(),
+                entry.action.as_str(),
+                entry.subject.as_str(),
+                entry.organisation_id.is_none(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("Sam Carter", "operator.joined", "sam@example.com", true),
+            ("Robin Hale", "operator.invited", "sam@example.com", true),
+            (
+                "Robin Hale",
+                "operator.created",
+                "operator@example.com",
+                true
+            ),
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_invite_expires_and_a_newer_one_for_the_address_voids_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let robin = first_operator(database).await;
+
+    let first = operators::invite(database, &robin, "sam@example.com")
+        .await
+        .expect("invite");
+    let second = operators::invite(database, &robin, "SAM@example.com")
+        .await
+        .expect("invite again");
+    // The earlier link is void; the later one is open.
+    assert!(matches!(
+        operators::peek_invite(database, &first.token).await,
+        Err(Error::NotFound(_))
+    ));
+    operators::peek_invite(database, &second.token)
+        .await
+        .expect("the later invite is open");
+
+    // The same invite that was open a moment ago is refused once it has expired.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE operator_invites SET created_at = now() - interval '10 days',
+                                          expires_at = now() - interval '1 second'",
+            &[],
+        )
+        .await
+        .expect("expire the invite");
+    assert!(matches!(
+        operators::peek_invite(database, &second.token).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        operators::accept_invite(database, &second.token, &joining("Sam Carter", PASSWORD)).await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(operators::list(database).await.expect("list").len(), 1);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_cannot_remove_themselves_and_another_can_remove_them() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let robin = first_operator(database).await;
+
+    // The only operator is the last one, and the only one they could remove is themselves.
+    assert!(matches!(
+        operators::remove(database, &robin, &robin.operator_id).await,
+        Err(Error::Conflict(_))
+    ));
+    let sam = invite_operator(database, &robin, "Sam Carter", "sam@example.com").await;
+    assert!(matches!(
+        operators::remove(database, &sam, &sam.operator_id).await,
+        Err(Error::Conflict(_))
+    ));
+    // Somebody else, though, is removed: the invited operator removes the one who invited them.
+    operators::remove(database, &sam, &robin.operator_id)
+        .await
+        .expect("remove the first operator");
+    assert_eq!(
+        operator_emails(&operators::list(database).await.expect("list")),
+        ["sam@example.com"]
+    );
+    assert!(matches!(
+        operators::remove(database, &sam, &robin.operator_id).await,
+        Err(Error::NotFound(_))
+    ));
+    let log = audit::list(database, AuditScope::Everything, None, 1)
+        .await
+        .expect("audit");
+    assert_eq!(log[0].action, "operator.removed");
+    assert_eq!(log[0].actor, "Sam Carter");
+    assert_eq!(log[0].subject, "operator@example.com");
+    assert_eq!(log[0].organisation_id, None);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn two_operators_removing_each_other_at_once_never_leave_none() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let mut survivor = first_operator(database).await;
+    // Several rounds, since one race could go either way by luck.
+    for round in 0..8 {
+        let other = invite_operator(
+            database,
+            &survivor,
+            "Sam Carter",
+            &format!("sam{round}@example.com"),
+        )
+        .await;
+        let (one, two) = tokio::join!(
+            operators::remove(database, &survivor, &other.operator_id),
+            operators::remove(database, &other, &survivor.operator_id)
+        );
+        assert_eq!(
+            [one.is_ok(), two.is_ok()]
+                .into_iter()
+                .filter(|removed| *removed)
+                .count(),
+            1,
+            "exactly one of the two removals goes through in round {round}"
+        );
+        let refused = if one.is_err() { &one } else { &two };
+        assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+        let left = operators::list(database).await.expect("list");
+        assert_eq!(left.len(), 1, "one operator is left after round {round}");
+        survivor = signed_in_operator(database, &left[0].email).await;
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// How many rows of `table` belong to the operator `id`.
+async fn operator_rows(
+    database: &siphon_pbx_core::db::Database,
+    table: &str,
+    id: &siphon_pbx_core::OperatorId,
+) -> i64 {
+    database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            &format!("SELECT count(*) FROM {table} WHERE operator_id = $1::text::uuid"),
+            &[&id.as_str()],
+        )
+        .await
+        .expect("count")
+        .get(0)
+}
+
+#[tokio::test]
+async fn removing_an_operator_ends_their_sessions_and_takes_their_factors_passkeys_and_invites() {
+    const TABLES: [&str; 6] = [
+        "operator_sessions",
+        "operator_second_factors",
+        "operator_recovery_codes",
+        "operator_pending_sign_ins",
+        "operator_passkeys",
+        "operator_passkey_ceremonies",
+    ];
+    let test = TestDatabase::migrated().await.expect("test database");
+    let database = &test.database;
+    let robin = first_operator(database).await;
+    let sam = invite_operator(database, &robin, "Sam Carter", "sam@example.com").await;
+    let session = operators::start_session(database, &sam.operator_id)
+        .await
+        .expect("session");
+    let invite = operators::invite(database, &sam, "kim@example.com")
+        .await
+        .expect("sam invites somebody");
+    {
+        let connection = database.get().await.expect("connection");
+        for statement in [
+            "INSERT INTO operator_second_factors (operator_id, secret, created_at)
+             VALUES ($1::text::uuid, '\\x00', now())",
+            "INSERT INTO operator_recovery_codes (operator_id, code_hash) VALUES ($1::text::uuid, '\\x01')",
+            "INSERT INTO operator_pending_sign_ins (token_hash, operator_id, expires_at)
+             VALUES ('\\x02', $1::text::uuid, now() + interval '5 minutes')",
+            "INSERT INTO operator_passkeys (operator_id, credential_id, public_key, algorithm, sign_count,
+                                            name, transports, rp_id, created_at)
+             VALUES ($1::text::uuid, '\\x03', '\\x04', -7, 0, 'Laptop', '{}', 'pbx.test', now())",
+            "INSERT INTO operator_passkey_ceremonies (challenge_hash, purpose, operator_id, rp_id, expires_at)
+             VALUES ('\\x05', 'registration', $1::text::uuid, 'pbx.test', now() + interval '5 minutes')",
+        ] {
+            connection
+                .execute(statement, &[&sam.operator_id.as_str()])
+                .await
+                .expect(statement);
+        }
+    }
+    // Every row is there before the removal, so their absence afterwards is the removal's doing.
+    for table in TABLES {
+        assert!(
+            operator_rows(database, table, &sam.operator_id).await > 0,
+            "{table} holds sam's rows first"
+        );
+    }
+    operators::peek_invite(database, &invite.token)
+        .await
+        .expect("sam's invite is open");
+
+    operators::remove(database, &robin, &sam.operator_id)
+        .await
+        .expect("remove sam");
+
+    for table in TABLES {
+        assert_eq!(
+            operator_rows(database, table, &sam.operator_id).await,
+            0,
+            "{table} kept sam's rows"
+        );
+    }
+    assert_eq!(
+        operators::session_operator(database, &session.token)
+            .await
+            .expect("session"),
+        None
+    );
+    assert!(matches!(
+        operators::peek_invite(database, &invite.token).await,
+        Err(Error::NotFound(_))
+    ));
+    // Robin is untouched.
+    assert_eq!(
+        signed_in_operator(database, "operator@example.com").await,
+        robin
+    );
     test.finish().await.expect("cleanup");
 }
 

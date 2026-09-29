@@ -75,6 +75,22 @@ export interface OperatorMe {
   operator: Operator;
 }
 
+/** One operator, as the list of operators shows them. All operators are equal. */
+export interface OperatorRecord {
+  id: string;
+  name: string;
+  email: string;
+  created_at: string;
+}
+
+/** What an invite to become an operator says, read at the operator address before it is accepted. */
+export interface OperatorInviteDetails {
+  email: string;
+  /** The name of the operator who issued it. */
+  invited_by: string;
+  expires_at: string;
+}
+
 /** A right password for an account with two-step sign-in on: no session yet, only the pending sign-in a
  *  code completes before it expires. */
 export interface PendingSignIn {

@@ -1,5 +1,6 @@
-//! The operator address: the first operator, operators signing in and out, and the organisations they
-//! run, with their hostnames and the invites for their first administrators.
+//! The operator address: the first operator, the operators invited after them, operators signing in
+//! and out, and the organisations they run, with their hostnames and the invites for their first
+//! administrators.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -10,11 +11,14 @@ use serde::{Deserialize, Serialize};
 use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::hostnames::{self, Hostname};
-use siphon_pbx_core::operators::{self, NewOperator, OPERATOR_SESSION_LIFETIME, SessionOperator};
+use siphon_pbx_core::operators::{
+    self, JoiningOperator, NewOperator, OPERATOR_SESSION_LIFETIME, OperatorInviteDetails,
+    OperatorRecord, SessionOperator,
+};
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::second_factor::SignedIn;
 use siphon_pbx_core::tenants::{self, Tenant};
-use siphon_pbx_core::{Error, TenantId, invites, is_uuid, views};
+use siphon_pbx_core::{Error, OperatorId, TenantId, invites, is_uuid, views};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
@@ -326,6 +330,98 @@ pub async fn invite(
             link,
         }),
     ))
+}
+
+/// Every operator of this siphon-pbx.
+pub async fn operators(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+) -> ApiResult<Json<Vec<OperatorRecord>>> {
+    Ok(Json(operators::list(&state.database).await?))
+}
+
+/// Invite somebody to become an operator. The link opens the join page at the operator address, and
+/// carries a token that is not kept, so this is the only time it is shown. An open invite for the same
+/// address issued before is void.
+pub async fn invite_operator(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ApiJson(body): ApiJson<InviteRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let issued = operators::invite(&state.database, &operator, &body.email).await?;
+    tracing::info!(operator = %operator.operator_id, "operator invite issued");
+    let link = state.public_address.link(
+        state.public_address.host(),
+        &format!("/join?invite={}", issued.token),
+    );
+    Ok((
+        StatusCode::CREATED,
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(Invitation {
+            email: issued.email,
+            expires_at: issued.expires_at,
+            link,
+        }),
+    ))
+}
+
+/// Remove another operator. Their sessions end at once, and the invites they issued that nobody has
+/// used yet stop working. Nobody removes themselves, which is also why the last operator stays.
+pub async fn remove_operator(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    if !is_uuid(&id) {
+        return Err(Error::NotFound("operator").into());
+    }
+    let removed = OperatorId::new(id);
+    operators::remove(&state.database, &operator, &removed).await?;
+    tracing::info!(operator = %operator.operator_id, %removed, "operator removed");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinInviteBody {
+    invite: String,
+}
+
+/// What an invite to become an operator says, for the join page. No session is needed; the token
+/// travels in the body rather than the URL, so it stays out of access logs.
+pub async fn join_invite(
+    State(state): State<AppState>,
+    _site: OperatorSite,
+    ApiJson(body): ApiJson<JoinInviteBody>,
+) -> ApiResult<Json<OperatorInviteDetails>> {
+    Ok(Json(
+        operators::peek_invite(&state.database, body.invite.trim()).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinBody {
+    invite: String,
+    name: String,
+    password: String,
+}
+
+/// Accept an invite to become an operator: create the account with the invite's address, and sign the
+/// new operator in.
+pub async fn join(
+    State(state): State<AppState>,
+    _site: OperatorSite,
+    ApiJson(body): ApiJson<JoinBody>,
+) -> ApiResult<impl IntoResponse> {
+    let joining = JoiningOperator {
+        name: body.name,
+        password: body.password,
+    };
+    let operator = operators::accept_invite(&state.database, body.invite.trim(), &joining).await?;
+    tracing::info!(%operator, "an operator joined through an invite");
+    let session = operators::start_session(&state.database, &operator).await?;
+    signed_in(&state, &session.token, StatusCode::CREATED).await
 }
 
 /// A way into an organisation just made. The link carries its token, which is not kept, so this is the

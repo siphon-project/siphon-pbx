@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Several operators.** A siphon-pbx could have exactly one operator. The console now has an Operators
+  page: invite someone by e-mail address, which makes a one-time link to the operator address that is
+  shown once and works for 48 hours, and remove an operator, which signs them out everywhere at once. All
+  operators are equal. Nobody removes their own account, which is also what keeps the last operator; two
+  operators removing each other at the same moment leave one of them. Invites, joins and removals are in
+  the operator's audit log. Migration 36 adds the invites and is expanding.
+
 - **An operator can enter an organisation from the operator console and act as it.** Diagnosing what an
   organisation had actually configured meant reading its rows in the database or asking its administrator
   to share a screen. The console now makes a one-time link into an organisation, which opens on that
