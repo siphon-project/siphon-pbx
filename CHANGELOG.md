@@ -6,6 +6,20 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`deploy/deploy-remote.sh`: build here, deploy there.** A Rust release build is more than a small
+  server usually has, so the image is built locally from a clean checkout of a committed ref and shipped
+  as a tarball. It backs the database up first and verifies the dump, compares the loaded image's
+  filesystem layers against what was built rather than its id (which docker recomputes on load), leaves
+  the server's own `.env` untouched, waits for telephony to come up, and prints how to roll back. It
+  refuses an arm64 host up front, because the media engine publishes amd64 images only.
+
+### Fixed
+
+- The README named siphon-sip 1.11.1 and siphon-rtp 0.9.1 while the stack had moved to 1.11.3 and
+  0.10.0.
+
 ### Changed
 
 - **siphon-sip 1.11.1 to 1.11.3.** Exported RTCP is now filed under each leg's own SIP Call-ID instead of

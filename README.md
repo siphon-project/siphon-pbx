@@ -101,6 +101,33 @@ that holds both is as good as those secrets in plain text. Running `init-secrets
 root, or for a siphon-pbx that runs as a uid other than the image's 10001, takes
 `--key-owner <uid>`.
 
+### Deploying to a server
+
+A Rust release build wants more CPU and memory than a small VPS usually has, so build the image where
+you are and ship it:
+
+```sh
+./deploy/deploy-remote.sh pbx.example.com          # deploys origin/main
+./deploy/deploy-remote.sh user@198.51.100.7 v1.2.3 # deploys a tag
+```
+
+It builds a clean checkout of the committed ref, copies the image and the deploy files over, backs the
+database up, starts the stack and waits for telephony to come up. Nothing is built on the far end, and
+your working tree is never deployed: only what is committed.
+
+The server keeps its own `deploy/.env`, which holds its address and its settings and is never part of
+what is copied, so a deploy cannot overwrite it. The script's header lists what to put in it the first
+time, and refuses to run without it.
+
+Two things it will tell you rather than let you find out later: the media engine publishes amd64 images
+only, so an arm64 host cannot run this stack; and starting restarts the SIP service even when only the
+application changed, because the configuration is re-rendered on every start, so phones re-register
+within a minute and calls in progress drop.
+
+Rolling back is retagging the previous image and starting again, which the script prints when it
+finishes. A release that applied a database migration may need its dump restored as well, and the
+script says so when migrations ran.
+
 ### HTTPS
 
 `deploy/docker-compose.tls.yml` puts Caddy in front of siphon-pbx, on ports 80 and 443:
@@ -124,7 +151,7 @@ together.
 
 ### Taking calls
 
-`deploy/docker-compose.telephony.yml` adds siphon-sip 1.11.1 and siphon-rtp 0.9.1, both pinned by
+`deploy/docker-compose.telephony.yml` adds siphon-sip 1.11.3 and siphon-rtp 0.10.0, both pinned by
 digest, on top of the stack above:
 
 ```sh
