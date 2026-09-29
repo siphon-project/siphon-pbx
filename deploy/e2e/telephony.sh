@@ -226,6 +226,10 @@ finish() {
   if [ -n "${bot_container:-}" ]; then
     docker rm --force "$bot_container" >/dev/null 2>&1 || true
   fi
+  # The ringing caller, for the same reason: detached and outside the project, so nothing else finds it.
+  if [ -n "${ringing_container:-}" ]; then
+    docker rm --force "$ringing_container" >/dev/null 2>&1 || true
+  fi
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
     printf 'logs of the stack and of each SIPp run are in %s\n' "$work" >&2
@@ -1326,6 +1330,76 @@ jq -e '[.records[] | select(.level == "INFO")] | length == 0' \
   fail "a level filter let an info record through"
 jq -e 'any(.records[]; .level == "INFO")' <<<"$(operator_call GET /operator/system/pbx/log)" >/dev/null ||
   fail "filtering the log consumed the records it filtered out"
+
+step "a ringing call is listed with the leg it is ringing, and an operator ends it from the console"
+# The one thing a list of live calls is for, and the one thing `dial` never reports: which leg is being rung
+# and what it answered. Exercised on a real ringing call rather than asserted about a shape, because a panel
+# that renders a field nothing has ever produced is the shape this repository keeps being bitten by.
+#
+# Extension 201 is registered (the step above) and nothing is answering for it, so a call to the reception
+# number rings for the flow's 20 s and gives a window with a live call in it. The call is then ended through
+# siphon-pbx's own endpoint, so the teardown is proven on a call that exists rather than on a 404.
+sed 's/EXPECTED_STATUS/603/' "$here/invite_final_uac.xml" >"$work/scenarios/invite_ringing.xml"
+ringing_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_ringing.xml -i 127.0.0.1 -p 5079 -s "+15550101" \
+  -cid_str "e2e-live-$run" -m 1 -timeout 40s -timeout_error 127.0.0.1:5060)"
+
+live_call=""
+for _ in $(seq 60); do
+  live_call="$(operator_call GET /operator/system/calls |
+    jq -c --arg id "e2e-live-$run" 'first(.value[] | select(.call_id == $id)) // empty')"
+  # Wait for the branch as well as the call: the call appears the moment it is handed over, and the leg
+  # only once the flow has reached the ring block, so asserting on the call alone would race.
+  if [ -n "$live_call" ] && [ "$(jq '.branches | length' <<<"$live_call")" -ge 1 ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ -n "$live_call" ] || fail "the ringing call is not in siphon-sip's live call list"
+printf '   (%s)\n' "$(jq -c '{state, a_party, b_party, branches}' <<<"$live_call")"
+jq -e '.branches | length >= 1' <<<"$live_call" >/dev/null ||
+  fail "the ringing call carries no branch: $live_call"
+# The branch names the extension being rung, which is the whole of the ring-group diagnosis.
+jq -e '.branches[0].target | test("201")' <<<"$live_call" >/dev/null ||
+  fail "the branch does not name the extension it is ringing: $live_call"
+# `code` is null while the branch has not ended. It is not a code that is missing, and a view that drew it
+# as a failure would report every ringing leg as failed.
+jq -e '.branches[0].code == null' <<<"$live_call" >/dev/null ||
+  fail "a branch that has not ended carries a status code: $live_call"
+jq -e '.branches[0].status | test("trying|ringing")' <<<"$live_call" >/dev/null ||
+  fail "the branch is not trying or ringing: $live_call"
+# Not answered yet, so there is no talk time. Null rather than zero, for the same reason.
+jq -e '.talk_secs == null and (.state | test("calling|ringing"))' <<<"$live_call" >/dev/null ||
+  fail "a call that is still ringing reports itself answered: $live_call"
+
+ended="$(operator_call POST /operator/system/calls/hangup \
+  "$(jq -cn --arg id "e2e-live-$run" '{call_id: $id}')")"
+jq -e --arg id "e2e-live-$run" '.outcome == "call_ended" and .call_id == $id' <<<"$ended" >/dev/null ||
+  fail "the call was not ended: $ended"
+# The side effect, not the answer: the caller really got a final response and the call really left the list.
+# An endpoint that answered this and tore nothing down is the stub shape.
+if ! docker wait "$ringing_container" | grep -q '^0$'; then
+  docker logs "$ringing_container" 2>&1 | tail -n 30 >&2
+  fail "the caller did not get the 603 the teardown sends"
+fi
+docker rm --force "$ringing_container" >/dev/null 2>&1 || true
+ringing_container=""
+gone=""
+for _ in $(seq 40); do
+  gone="$(operator_call GET /operator/system/calls |
+    jq -r --arg id "e2e-live-$run" 'all(.value[]; .call_id != $id)')"
+  [ "$gone" = true ] && break
+  sleep 0.5
+done
+[ "$gone" = true ] || fail "the call is still listed after it was ended"
+# And ending it again says siphon-sip's own reason rather than claiming success a second time.
+again="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --cookie "$operator_cookies" --resolve "pbx.test:$port:127.0.0.1" \
+  --request POST --header 'x-requested-with: siphon-pbx' --header 'content-type: application/json' \
+  --data "$(jq -cn --arg id "e2e-live-$run" '{call_id: $id}')" \
+  "http://pbx.test:$port/api/v1/operator/system/calls/hangup")"
+[ "$again" = 404 ] || fail "ending a call that is over answered $again"
 
 step "the registration extension 201 holds is listed through siphon-sip, and an operator can drop it"
 listed_aor="$(operator_call GET /operator/system/registrations |
