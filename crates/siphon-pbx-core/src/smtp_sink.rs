@@ -13,6 +13,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -27,6 +28,9 @@ pub struct SinkBehaviour {
     /// Accept the connection and never say anything, as a firewall that drops rather than refuses does
     /// once the handshake is through.
     pub silent: bool,
+    /// Answer this many recipients, counted across every connection, with 451, as a server that is
+    /// briefly unable to take mail does; every one after them is accepted.
+    pub temporarily_refuse: usize,
 }
 
 /// One message the sink accepted.
@@ -66,6 +70,7 @@ impl SmtpSink {
         let address = listener.local_addr().expect("the sink's address");
         let deliveries = Arc::new(Mutex::new(Vec::new()));
         let sessions = Arc::new(Mutex::new(Vec::new()));
+        let refused = Arc::new(AtomicUsize::new(0));
         let task = tokio::spawn({
             let deliveries = Arc::clone(&deliveries);
             let sessions = Arc::clone(&sessions);
@@ -73,6 +78,7 @@ impl SmtpSink {
                 while let Ok((stream, _)) = listener.accept().await {
                     let deliveries = Arc::clone(&deliveries);
                     let sessions = Arc::clone(&sessions);
+                    let refused = Arc::clone(&refused);
                     tokio::spawn(async move {
                         let index = {
                             let mut sessions =
@@ -80,7 +86,7 @@ impl SmtpSink {
                             sessions.push(Vec::new());
                             sessions.len() - 1
                         };
-                        serve(stream, behaviour, &deliveries, &sessions, index).await;
+                        serve(stream, behaviour, &deliveries, &sessions, index, &refused).await;
                     });
                 }
             }
@@ -121,6 +127,7 @@ async fn serve(
     deliveries: &Mutex<Vec<Delivery>>,
     sessions: &Mutex<Vec<Vec<String>>>,
     index: usize,
+    refused: &AtomicUsize,
 ) {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -183,6 +190,10 @@ async fn serve(
         } else if upper.starts_with("MAIL FROM:") {
             current.mail_from = angle_address(&command["MAIL FROM:".len()..]);
             b"250 2.1.0 OK\r\n".to_vec()
+        } else if upper.starts_with("RCPT TO:")
+            && refused.fetch_add(1, Ordering::SeqCst) < behaviour.temporarily_refuse
+        {
+            b"451 4.3.0 Try again later\r\n".to_vec()
         } else if upper.starts_with("RCPT TO:") {
             current
                 .recipients

@@ -931,12 +931,23 @@ export interface Mailbox {
   /** The users an administrator gave this mailbox to, when a team shares it. Always empty for a mailbox of
    *  an extension's own, which whoever holds the extension reads. */
   members: string[];
+  /** Whether a new message is emailed to the mailbox's people, and whether the recording goes with it. */
+  email_delivery: EmailDelivery;
 }
+
+/**
+ * Whether a new message is emailed: not at all, as a note with a link to listen here, or with the recording
+ * attached, which sends it off the box. It goes to whoever holds the extension of a mailbox of its own, and
+ * to the members of a shared one.
+ */
+export type EmailDelivery = "off" | "notify" | "attach";
 
 export interface MailboxSettings {
   name: string;
   greeting: string | null;
   max_message_secs: number | null;
+  /** Off when left out, so a change that leaves it out turns it off. */
+  email_delivery: EmailDelivery;
 }
 
 export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";

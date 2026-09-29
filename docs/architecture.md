@@ -374,8 +374,31 @@ Sending uses `lettre` (SMTP transport, tokio, rustls on ring, MIME builder; no c
 connection per message, each SMTP step bounded at 20 s and the whole send at 60 s. A message is one
 recipient, a subject, a plain-text body and at most one attachment. A failure is logged with where it was
 going and why, never the password, and the server's own reply is carried back so a "send a test" action
-tells an administrator which setting to fix. Nothing sends mail yet except that test; voicemail to email
-and invites by email build on this.
+tells an administrator which setting to fix. Invites by email build on this next.
+
+### Voicemail to email
+
+Each mailbox says whether a new message is emailed (`mailboxes.email_delivery`): `off` (the default),
+`notify` (who called, when on the organisation's clock, how long, which mailbox, and a link to the Voicemail
+page on the organisation's first hostname) or `attach` (the same with the recording as `audio/wav`). It goes
+to whoever holds the extension of a mailbox of its own, and to the members of a shared one, each address
+once; an administrator is not mailed every message just for being able to read it.
+
+Sending never sits on the call's path. `voicemail::save` stores the message and, when its mailbox emails,
+a row in `voicemail_email_outbox`, in one statement: a stored message is one that will be emailed, whatever
+happens to the process afterwards. A worker (`voicemail_email::Outbox`, spawned at startup) takes due rows
+with `FOR UPDATE SKIP LOCKED` and a lease, so several instances can run it and a worker that dies mid-send
+leaves the row to be taken up again. The recording import wakes it after a save; a 30 s poll is the
+backstop for retries and for rows another instance queued. A mail server that is slow or down therefore
+delays only the email, never the call or the save.
+
+Every row settles and leaves the outbox. Nobody to send to, no mail server at either scope
+(`NotConfigured`), or the setting turned off since are settled at once with the reason in the log and are
+not retried. A refusal, a failed connection or a timeout is retried with backoff (1 minute doubling to an
+hour, eight attempts), and the addresses already sent to are recorded on the row, so a partial failure
+never sends anybody a second copy. After the last attempt it is given up with an `error!`; the message
+itself is kept. A recording over 10 MB is linked instead of attached, and the email says so. There is no
+transcript in it yet.
 
 ## Call flows
 

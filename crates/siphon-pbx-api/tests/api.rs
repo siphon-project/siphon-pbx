@@ -12180,3 +12180,72 @@ async fn a_members_call_log_is_the_shape_the_web_app_reads() {
     );
     test.finish().await.expect("cleanup");
 }
+#[tokio::test]
+async fn whether_a_mailbox_emails_new_messages_starts_off_and_is_an_administrators_to_change() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let created = office
+        .json("POST", "/api/v1/mailboxes", json!({ "name": "Sales" }))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["email_delivery"], "off");
+    let sales = created.body["id"].as_str().expect("id").to_owned();
+    let path = format!("/api/v1/mailboxes/{sales}");
+    let attach = json!({ "name": "Sales", "email_delivery": "attach" });
+
+    let refused = member.json("PUT", &path, attach.clone()).await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "admin_only")
+    );
+    let changed = office.json("PUT", &path, attach).await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(changed.body["email_delivery"], "attach");
+    let listed = office.get("/api/v1/mailboxes").await;
+    let found = listed
+        .body
+        .as_array()
+        .expect("mailboxes")
+        .iter()
+        .find(|mailbox| mailbox["id"] == sales.as_str())
+        .expect("listed");
+    assert_eq!(found["email_delivery"], "attach");
+
+    let nonsense = office
+        .json(
+            "PUT",
+            &path,
+            json!({ "name": "Sales", "email_delivery": "sometimes" }),
+        )
+        .await;
+    assert!(nonsense.status.is_client_error(), "{}", nonsense.body);
+    let listed = office.get("/api/v1/mailboxes").await;
+    assert!(
+        listed
+            .body
+            .as_array()
+            .expect("mailboxes")
+            .iter()
+            .any(|mailbox| mailbox["id"] == sales.as_str() && mailbox["email_delivery"] == "attach"),
+        "{}",
+        listed.body
+    );
+
+    let id = organisation_id(&mut operator, "office.test").await;
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let by_operator = inside
+        .json(
+            "PUT",
+            &path,
+            json!({ "name": "Sales", "email_delivery": "notify" }),
+        )
+        .await;
+    assert_eq!(by_operator.status, StatusCode::OK, "{}", by_operator.body);
+    assert_eq!(by_operator.body["email_delivery"], "notify");
+
+    let left_out = office.json("PUT", &path, json!({ "name": "Sales" })).await;
+    assert_eq!(left_out.status, StatusCode::OK, "{}", left_out.body);
+    assert_eq!(left_out.body["email_delivery"], "off");
+    test.finish().await.expect("cleanup");
+}

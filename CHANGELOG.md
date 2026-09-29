@@ -39,6 +39,17 @@ All notable changes to siphon-pbx are documented here. The format follows
   a pipeline choice: the engine will not take a leg away from its own pipeline while it is copying that
   leg's audio. The other order works, since the flow takes the audio back before the tee is asked for.
 
+- **Voicemail to email.** A mailbox's form has "Email new messages": Off (the default), Notify only, or
+  Attach the recording, which says plainly that the recording then leaves the PBX by email. A new message
+  goes to whoever holds the extension of a mailbox of its own, or to the members of a shared one, each
+  once, and the form names them and warns when there is nobody or no mail server set up. The email says who
+  called, when on the organisation's clock, how long, and links to the Voicemail page; a recording over
+  10 MB is linked instead of attached. Sending happens in the background from a queue in the database, so a
+  slow or unreachable mail server never delays a call, and a restart does not lose a message still to be
+  emailed. A server that refuses for a while is retried with backoff for about two hours, without sending
+  anybody a second copy; with no mail server set up the message is not retried. `email_delivery` on
+  `/api/v1/mailboxes`. Migration 40 is expanding.
+
 - **Members see their own calls and the shared mailboxes they are given.** A member's app gains a Calls
   page: the calls an extension they hold placed, the calls that rang one of their extensions, and the calls
   that ended in a mailbox they read. A call that rang them while a colleague answered is marked missed, and
@@ -58,7 +69,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   that reports the server's own reply when it refuses. The password is sealed under the master key and
   never returned. To an operator acting as an organisation a server holding a password is read-only, like
   every other record holding a secret, and sending a test is refused.
-  Nothing else sends mail yet; voicemail to email and invites by email build on this. Adds the `lettre`
+  Voicemail to email (above) is the first thing that sends through it; invites by email follow. Adds the `lettre`
   crate. Migration 38 adds the table and is expanding.
 
 - **A trunk that registers with a carrier now takes effect on its own.** Adding, editing, disabling or

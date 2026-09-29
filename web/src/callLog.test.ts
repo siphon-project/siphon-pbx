@@ -12,8 +12,8 @@ const directory: Directory = {
     { id: "welcome", name: "Welcome", duration_ms: 4800, sample_rate: 8000, channels: 1, size_bytes: 38_444, created_at: "2026-09-01T09:00:00Z" },
   ],
   mailboxes: [
-    { id: "office", name: "Office", greeting: null, max_message_secs: null, extension: null, members: [] },
-    { id: "vm-201", name: "Alex Morgan (201)", greeting: null, max_message_secs: null, extension: "201", members: [] },
+    { id: "office", name: "Office", greeting: null, max_message_secs: null, extension: null, members: [], email_delivery: "off" },
+    { id: "vm-201", name: "Alex Morgan (201)", greeting: null, max_message_secs: null, extension: "201", members: [], email_delivery: "off" },
   ],
   schedules: [],
   toggles: [],

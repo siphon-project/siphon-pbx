@@ -47,14 +47,36 @@ pub async fn save(
     let duration = i64::try_from(info.duration_ms)
         .map_err(|_| Error::Invalid("recording too long".to_owned()))?;
     let connection = database.get().await?;
-    let inserted = connection.execute(
-        "INSERT INTO voicemail_messages (tenant_id, mailbox_id, recording_key, sip_call_id, caller_number, caller_name, duration_ms, audio)
-         SELECT tenant_id, id, $3, $4, $5, $6, $7, $8 FROM mailboxes
-         WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
-         ON CONFLICT (recording_key) DO NOTHING",
+    // The message and, when its mailbox emails new messages, its place in the email outbox, in one
+    // statement: a stored message is one that will be emailed, and nothing here waits on a mail server.
+    // The worker in [`crate::voicemail_email`] sends it later.
+    let row = connection.query_one(
+        "WITH inserted AS (
+             INSERT INTO voicemail_messages (tenant_id, mailbox_id, recording_key, sip_call_id, caller_number, caller_name, duration_ms, audio)
+             SELECT tenant_id, id, $3, $4, $5, $6, $7, $8 FROM mailboxes
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             ON CONFLICT (recording_key) DO NOTHING
+             RETURNING id, tenant_id, mailbox_id
+         ), queued AS (
+             INSERT INTO voicemail_email_outbox (message_id, tenant_id)
+             SELECT inserted.id, inserted.tenant_id FROM inserted
+             JOIN mailboxes ON mailboxes.tenant_id = inserted.tenant_id AND mailboxes.id = inserted.mailbox_id
+             WHERE mailboxes.email_delivery <> 'off'
+             RETURNING message_id
+         )
+         SELECT (SELECT count(*) FROM inserted), (SELECT count(*) FROM queued)",
         &[&recording.tenant.as_str(), &recording.mailbox.as_str(), &recording.key,
           &recording.sip_call_id, &recording.caller_number, &recording.caller_name, &duration, &audio],
     ).await?;
+    let inserted: i64 = row.get(0);
+    let queued: i64 = row.get(1);
+    if queued > 0 {
+        tracing::debug!(
+            tenant = %recording.tenant.as_str(),
+            mailbox = %recording.mailbox.as_str(),
+            "a new voicemail message is queued to be emailed"
+        );
+    }
     if inserted == 0 && connection.query_opt(
         "SELECT 1 FROM voicemail_messages WHERE tenant_id = $1::text::uuid AND mailbox_id = $2::text::uuid AND recording_key = $3",
         &[&recording.tenant.as_str(), &recording.mailbox.as_str(), &recording.key],

@@ -1,6 +1,6 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { Mailbox, OrganisationUser, VoicemailMessage } from "../api/types";
+import type { EmailDelivery, Extension, Mailbox, OrganisationMail, OrganisationUser, VoicemailMessage } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
@@ -251,20 +251,59 @@ export function sameMembers(one: string[], other: string[]): boolean {
   return left.length === right.length && left.every((user, index) => user === right[index]);
 }
 
+/** Who a mailbox's new messages are emailed to: whoever holds the extension of a mailbox of its own, the
+ *  members of a shared one. Null while the users are not loaded yet. The server decides the same way when
+ *  it sends; this only says it ahead of time. */
+export function emailRecipients(
+  extension: string | null,
+  members: string[],
+  extensions: Extension[],
+  users: OrganisationUser[] | null,
+): OrganisationUser[] | null {
+  if (users === null) return null;
+  const wanted = extension
+    ? [extensions.find((candidate) => candidate.number === extension)?.holder].filter((id): id is string => !!id)
+    : members;
+  return users.filter((user) => wanted.includes(user.id));
+}
+
+const DELIVERY_HINTS: Record<EmailDelivery, string> = {
+  off: "Nobody is emailed. Messages are heard here.",
+  notify: "An email says who called, when and for how long, with a link to listen here. No audio leaves the PBX.",
+  attach:
+    "The email carries the recording itself, so what the caller said leaves this PBX by email and stays in every mailbox it reaches. Recordings over 10 MB are linked instead.",
+};
+
 export function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: () => void }) {
   const directory = useDirectory();
   const [name, setName] = useState(mailbox?.name ?? "");
   const [greeting, setGreeting] = useState(mailbox?.greeting ?? "");
   const [limit, setLimit] = useState(mailbox?.max_message_secs ?? null);
   const [members, setMembers] = useState<string[]>(mailbox?.members ?? []);
+  const [delivery, setDelivery] = useState<EmailDelivery>(mailbox?.email_delivery ?? "off");
+  const [users, setUsers] = useState<OrganisationUser[] | null>(null);
+  const [mail, setMail] = useState<OrganisationMail | null>(null);
   const [busy, setBusy] = useState(false);
   // A mailbox of an extension's own is read by whoever holds the extension; only a shared one takes members.
   const shared = !mailbox?.extension;
+  useEffect(() => {
+    let active = true;
+    api.users.list().then((people) => {
+      if (active) setUsers(people.users);
+    }, toastError);
+    api.mail.get().then((settings) => {
+      if (active) setMail(settings);
+    }, toastError);
+    return () => {
+      active = false;
+    };
+  }, []);
+  const recipients = emailRecipients(mailbox?.extension ?? null, members, directory.extensions, users);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
-    const settings = { name, greeting: greeting || null, max_message_secs: limit };
+    const settings = { name, greeting: greeting || null, max_message_secs: limit, email_delivery: delivery };
     try {
       const saved = mailbox ? await api.mailboxes.update(mailbox.id, settings) : await api.mailboxes.create(settings);
       if (shared && !sameMembers(saved.members, members)) await api.mailboxes.setMembers(saved.id, members);
@@ -309,7 +348,17 @@ export function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: 
             onChange={(event) => setLimit(event.target.value === "" ? null : Number(event.target.value))}
           />
         </Field>
-        {shared ? <MembersPicker members={members} onChange={setMembers} /> : null}
+        {shared ? <MembersPicker users={users} members={members} onChange={setMembers} /> : null}
+        <Field label="Email new messages" hint={DELIVERY_HINTS[delivery]}>
+          <select className="select" value={delivery} onChange={(event) => setDelivery(event.target.value as EmailDelivery)}>
+            <option value="off">Off</option>
+            <option value="notify">Notify only</option>
+            <option value="attach">Attach the recording</option>
+          </select>
+        </Field>
+        {delivery === "off" ? null : (
+          <EmailNotices extension={mailbox?.extension ?? null} recipients={recipients} mail={mail} />
+        )}
         <div className="panel-foot" style={{ marginTop: 4 }}>
           <button className="btn" type="button" onClick={onClose}>
             Cancel
@@ -323,19 +372,58 @@ export function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: 
   );
 }
 
+/** Who a new message would be emailed to, and a warning when nothing would be sent at all: nobody to send
+ *  it to, or no mail server set up for the organisation or the instance. */
+export function EmailNotices({
+  extension,
+  recipients,
+  mail,
+}: {
+  extension: string | null;
+  recipients: OrganisationUser[] | null;
+  mail: OrganisationMail | null;
+}) {
+  const noServer = mail !== null && mail.leaves_through === null;
+  let who: ReactNode;
+  if (recipients === null) who = <span className="hint">Loading who it goes to…</span>;
+  else if (recipients.length === 0)
+    who = (
+      <div className="notice warn">
+        {extension
+          ? `Nobody holds extension ${extension}, so nobody is emailed. Give the extension to somebody under Extensions.`
+          : "This mailbox is shared with nobody yet, so nobody is emailed. Tick the members above."}
+      </div>
+    );
+  else
+    who = (
+      <span className="hint">
+        Goes to {recipients.map((user) => `${user.name} (${user.email})`).join(", ")}.
+      </span>
+    );
+  return (
+    <>
+      {who}
+      {noServer ? (
+        <div className="notice warn">
+          No mail server is set up for this organisation or for the PBX as a whole, so nothing will be sent. Set one up
+          under Settings.
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 /** Who reads a shared mailbox besides the administrators, picked from the organisation's users. Each one
  *  listed hears its messages and sees the calls that ended in it; nobody else does. */
-function MembersPicker({ members, onChange }: { members: string[]; onChange: (members: string[]) => void }) {
-  const [users, setUsers] = useState<OrganisationUser[] | null>(null);
-  useEffect(() => {
-    let active = true;
-    api.users.list().then((people) => {
-      if (active) setUsers(people.users);
-    }, toastError);
-    return () => {
-      active = false;
-    };
-  }, []);
+function MembersPicker({
+  users,
+  members,
+  onChange,
+}: {
+  users: OrganisationUser[] | null;
+  members: string[];
+  onChange: (members: string[]) => void;
+}) {
   const toggle = (id: string, on: boolean) =>
     onChange(on ? [...members.filter((member) => member !== id), id] : members.filter((member) => member !== id));
   // Only members need it given: an administrator reads every mailbox already.

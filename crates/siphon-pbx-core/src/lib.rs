@@ -66,6 +66,7 @@ pub mod views;
 pub mod voice_bots;
 pub mod voice_sessions;
 pub mod voicemail;
+pub mod voicemail_email;
 pub mod wav;
 pub mod webauthn;
 

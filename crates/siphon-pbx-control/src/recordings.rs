@@ -1,6 +1,7 @@
 //! Import finalised engine WAVs from the private shared recording volume.
 
 use siphon_pbx_core::message_waiting::Notifier;
+use siphon_pbx_core::voicemail_email::Wake;
 use siphon_pbx_core::{Error, TenantId, db::Database, voicemail, wav};
 use siphon_pbx_flow::ids::MailboxId;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
@@ -43,13 +44,23 @@ pub struct DatabaseRecordings {
     /// How a saved message reaches the phones watching the mailbox, when the telephony stack configures
     /// one: a message left is exactly when a message-waiting light has to come on.
     notifier: Option<Arc<Notifier>>,
+    /// Wakes the voicemail email worker once a message is saved. Saving queues the email itself, in the
+    /// statement that stores the message; this only makes it go now rather than at the worker's next
+    /// poll, and nothing here waits on a mail server.
+    email: Wake,
 }
 impl DatabaseRecordings {
-    pub fn new(database: Database, directory: PathBuf, notifier: Option<Arc<Notifier>>) -> Self {
+    pub fn new(
+        database: Database,
+        directory: PathBuf,
+        notifier: Option<Arc<Notifier>>,
+        email: Wake,
+    ) -> Self {
         Self {
             database,
             directory,
             notifier,
+            email,
         }
     }
 }
@@ -147,6 +158,7 @@ impl Recordings for DatabaseRecordings {
                 &bytes,
             )
             .await?;
+            self.email.wake();
             if let Err(error) = tokio::fs::remove_file(&path).await {
                 tracing::error!(%error, %path, "saved voicemail but could not remove the engine file");
             }

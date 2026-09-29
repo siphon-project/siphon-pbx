@@ -43,7 +43,7 @@ use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
 use siphon_pbx_core::{
     hostnames, instances, message_waiting, operators, password, sip_credentials, trunk_hosts,
-    trunks,
+    trunks, voicemail_email,
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -445,6 +445,20 @@ async fn serve(
         );
     }
 
+    // Emails a new voicemail message to the people its mailbox belongs to. A saved message is queued in
+    // the database in the statement that stores it, and this worker sends it later, so a mail server that
+    // is slow or down never holds a call up; the wake only makes it go now rather than at the next poll.
+    let voicemail_email_wake = voicemail_email::Wake::default();
+    let emailing_voicemail = tokio::spawn(
+        voicemail_email::Outbox::new(
+            database.clone(),
+            master_key.clone(),
+            public_address.clone(),
+            voicemail_email::Policy::default(),
+        )
+        .run(voicemail_email_wake.clone()),
+    );
+
     let live_calls = Arc::new(LiveCalls::default());
     // Shared with the API, which is where a voice bot's report arrives: a bot is a media peer and
     // reports to siphon-pbx over its own HTTP API, never to siphon-sip's control plane.
@@ -480,6 +494,7 @@ async fn serve(
                         .map(std::path::PathBuf::from)
                         .unwrap_or_else(|| "/recordings".into()),
                     sip_notifier.clone(),
+                    voicemail_email_wake.clone(),
                 )),
                 resolver: Arc::new(DatabaseResolver::new(
                     database.clone(),
@@ -608,6 +623,8 @@ async fn serve(
     }
     heartbeat.abort();
     resolving_trunk_hosts.abort();
+    // A message it was sending stays in the outbox and is sent by the next process to start.
+    emailing_voicemail.abort();
     if let Some(pruning) = pruning {
         pruning.abort();
     }

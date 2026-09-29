@@ -16,6 +16,42 @@ use crate::{TenantId, UserId, clean_name, is_uuid};
 /// The limits on how long a message may be.
 pub const MESSAGE_SECS: std::ops::RangeInclusive<u32> = 10..=3600;
 
+/// Whether a new message in a mailbox is emailed to the people it belongs to (the holder of a mailbox of
+/// an extension's own, the members of a shared one), and whether the recording goes with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmailDelivery {
+    /// Nothing is emailed.
+    #[default]
+    Off,
+    /// An email says who called, when and for how long, and links to the Voicemail page. No audio.
+    Notify,
+    /// The same email with the recording attached, which sends recorded speech off the box.
+    Attach,
+}
+
+impl EmailDelivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Notify => "notify",
+            Self::Attach => "attach",
+        }
+    }
+
+    pub(crate) fn from_stored(text: &str) -> Result<Self> {
+        match text {
+            "off" => Ok(Self::Off),
+            "notify" => Ok(Self::Notify),
+            "attach" => Ok(Self::Attach),
+            other => Err(Error::Corrupt {
+                what: "mailbox",
+                reason: format!("{other} is not a way of emailing a message"),
+            }),
+        }
+    }
+}
+
 /// A mailbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Mailbox {
@@ -30,6 +66,8 @@ pub struct Mailbox {
     /// The users an administrator has given this mailbox to, when a team shares it. Always empty for a
     /// mailbox of an extension's own, which is its holder's.
     pub members: Vec<UserId>,
+    /// Whether a new message is emailed to them, and with the recording or without.
+    pub email_delivery: EmailDelivery,
 }
 
 /// A mailbox as created or changed.
@@ -41,6 +79,9 @@ pub struct MailboxSettings {
     pub greeting: Option<PromptId>,
     #[serde(default)]
     pub max_message_secs: Option<u32>,
+    /// Off when not given: attaching sends recorded speech off the box, so it is never a default.
+    #[serde(default)]
+    pub email_delivery: EmailDelivery,
 }
 
 fn check_id(id: &MailboxId) -> Result<()> {
@@ -95,8 +136,8 @@ async fn checked(
     ))
 }
 
-fn from_row(row: &tokio_postgres::Row) -> Mailbox {
-    Mailbox {
+fn from_row(row: &tokio_postgres::Row) -> Result<Mailbox> {
+    Ok(Mailbox {
         id: MailboxId::from(row.get::<_, String>(0)),
         name: row.get(1),
         greeting: row.get::<_, Option<String>>(2).map(PromptId::from),
@@ -109,14 +150,16 @@ fn from_row(row: &tokio_postgres::Row) -> Mailbox {
             .into_iter()
             .map(UserId::new)
             .collect(),
-    }
+        email_delivery: EmailDelivery::from_stored(row.get(6))?,
+    })
 }
 
 const COLUMNS: &str = "mailboxes.id::text, mailboxes.name, mailboxes.greeting_prompt_id::text,
      mailboxes.max_message_secs, mailboxes.extension_number,
      ARRAY(SELECT mailbox_members.user_id::text FROM mailbox_members
            WHERE mailbox_members.mailbox_id = mailboxes.id
-           ORDER BY mailbox_members.user_id)";
+           ORDER BY mailbox_members.user_id),
+     mailboxes.email_delivery";
 
 /// The name a mailbox of one extension's own carries: the extension's name and its number, so the
 /// voicemail list and a flow's mailbox picker read like the directory does. Kept inside the same 80
@@ -149,7 +192,7 @@ pub(crate) async fn insert_personal(
         .map_err(conflict_on_duplicate(|| {
             format!("extension {number} already has a mailbox of its own")
         }))?;
-    Ok(from_row(&row))
+    from_row(&row)
 }
 
 /// Rename the mailbox `number` owns, if it has one, to follow the extension's new name.
@@ -216,7 +259,7 @@ pub async fn list(database: &Database, viewer: &Viewer) -> Result<Vec<Mailbox>> 
             &[&viewer.tenant().as_str(), &viewer.member()],
         )
         .await?;
-    Ok(rows.iter().map(from_row).collect())
+    rows.iter().map(from_row).collect()
 }
 
 /// Create a mailbox.
@@ -232,10 +275,16 @@ pub async fn create(
     let row = transaction
         .query_one(
             &format!(
-                "INSERT INTO mailboxes (tenant_id, name, greeting_prompt_id, max_message_secs)
-                 VALUES ($1::text::uuid, $2, $3::text::uuid, $4) RETURNING {COLUMNS}"
+                "INSERT INTO mailboxes (tenant_id, name, greeting_prompt_id, max_message_secs, email_delivery)
+                 VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5) RETURNING {COLUMNS}"
             ),
-            &[&tenant.as_str(), &name, &greeting, &max],
+            &[
+                &tenant.as_str(),
+                &name,
+                &greeting,
+                &max,
+                &settings.email_delivery.as_str(),
+            ],
         )
         .await
         .map_err(conflict_on_duplicate(|| {
@@ -243,7 +292,7 @@ pub async fn create(
         }))?;
     audit::record(&transaction, Some(tenant), by, "mailbox.created", &name).await?;
     transaction.commit().await?;
-    Ok(from_row(&row))
+    from_row(&row)
 }
 
 /// Change a mailbox. A mailbox of an extension's own keeps its name: it follows the extension, so
@@ -277,10 +326,18 @@ pub async fn update(
     let row = transaction
         .query_opt(
             &format!(
-                "UPDATE mailboxes SET name = $3, greeting_prompt_id = $4::text::uuid, max_message_secs = $5
+                "UPDATE mailboxes SET name = $3, greeting_prompt_id = $4::text::uuid, max_message_secs = $5,
+                     email_delivery = $6
                  WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid RETURNING {COLUMNS}"
             ),
-            &[&tenant.as_str(), &id.as_str(), &name, &greeting, &max],
+            &[
+                &tenant.as_str(),
+                &id.as_str(),
+                &name,
+                &greeting,
+                &max,
+                &settings.email_delivery.as_str(),
+            ],
         )
         .await
         .map_err(conflict_on_duplicate(|| {
@@ -289,7 +346,7 @@ pub async fn update(
         .ok_or(Error::NotFound("mailbox"))?;
     audit::record(&transaction, Some(tenant), by, "mailbox.updated", &name).await?;
     transaction.commit().await?;
-    Ok(from_row(&row))
+    from_row(&row)
 }
 
 /// Say who, besides the organisation's administrators, reads the shared mailbox `id`: exactly `members`,
@@ -385,7 +442,7 @@ pub async fn set_members(
     )
     .await?;
     transaction.commit().await?;
-    Ok(from_row(&row))
+    from_row(&row)
 }
 
 /// Delete a mailbox no flow uses.

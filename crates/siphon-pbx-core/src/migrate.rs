@@ -369,6 +369,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 37,
         sql: include_str!("../migrations/0039_member_calls_and_mailboxes.sql"),
     },
+    // Expanding: a mailbox's email setting and the outbox of messages still to be emailed. A release that
+    // knows nothing of them leaves every mailbox off and queues nothing, which is what it did before.
+    Migration {
+        version: 40,
+        name: "voicemail email",
+        compatible_from: 37,
+        sql: include_str!("../migrations/0040_voicemail_email.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

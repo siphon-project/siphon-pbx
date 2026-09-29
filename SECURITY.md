@@ -164,6 +164,14 @@ every other rule above keeps, so it is built to be bounded, attributable and vis
 - **A test message is fixed text.** "Send a test" chooses only the recipient, so it cannot be used to put
   arbitrary content into someone's inbox. Changes to the settings are in the audit log, named by host and
   port; the test itself is logged on the server, not audited.
+- **Voicemail audio leaves the box by email only when a mailbox is set to attach it.** Every mailbox starts
+  with email off. "Notify only" sends who called, when and for how long, and a link to the web UI, where
+  hearing the message still takes a signed-in session; no audio is in it. "Attach the recording" sends the
+  recording itself, which then sits in every mailbox and mail server it passes through, and the form says
+  so. It goes only to the people the mailbox belongs to (the holder of its extension, or the members of a
+  shared mailbox), never to an address typed into the mailbox, so the setting cannot be used to send
+  recordings anywhere else. An operator acting as the organisation may change it like any other ordinary
+  setting: it holds no secret and sends nothing to the operator.
 
 ## Forgotten passwords
 

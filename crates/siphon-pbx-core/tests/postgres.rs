@@ -28,7 +28,7 @@ use siphon_pbx_core::flows::{self, PublishOutcome};
 use siphon_pbx_core::hostnames::{self, Hostname, PublicAddress};
 use siphon_pbx_core::invites;
 use siphon_pbx_core::mail;
-use siphon_pbx_core::mailboxes::{self, MailboxSettings};
+use siphon_pbx_core::mailboxes::{self, EmailDelivery, MailboxSettings};
 use siphon_pbx_core::migrate::{
     MIGRATIONS, Migration, MigrationError, latest_version, migrate, schema_version,
 };
@@ -45,7 +45,7 @@ use siphon_pbx_core::second_factor::{
 };
 use siphon_pbx_core::sessions::NewSession;
 use siphon_pbx_core::setup::{ExtensionRange, InvitedAdministrator, TenantSetup};
-use siphon_pbx_core::smtp_sink::{SinkBehaviour, SmtpSink};
+use siphon_pbx_core::smtp_sink::{self, SinkBehaviour, SmtpSink};
 use siphon_pbx_core::tenants;
 use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::toggles::{self, ToggleSettings};
@@ -58,6 +58,8 @@ use siphon_pbx_core::trunks::{
 use siphon_pbx_core::users;
 use siphon_pbx_core::views::{self, Viewing};
 use siphon_pbx_core::voicemail;
+use siphon_pbx_core::voicemail_email;
+use siphon_pbx_core::wav;
 use siphon_pbx_core::webauthn::Refusal;
 use siphon_pbx_core::{
     AiModelId, AiProviderId, AiVoiceId, ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId,
@@ -1029,6 +1031,7 @@ async fn every_extension_has_a_mailbox_of_its_own_that_follows_its_name() {
             name: "Somewhere else".to_owned(),
             greeting: None,
             max_message_secs: None,
+            email_delivery: EmailDelivery::Off,
         },
     )
     .await;
@@ -1042,6 +1045,7 @@ async fn every_extension_has_a_mailbox_of_its_own_that_follows_its_name() {
             name: "Alex Moreno (201)".to_owned(),
             greeting: None,
             max_message_secs: Some(45),
+            email_delivery: EmailDelivery::Off,
         },
     )
     .await
@@ -1231,17 +1235,18 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 39 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // to 40 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
     // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
     // headers a trunk sends, the recognisers and language models on those providers, the legs a call
     // placed, where its voice bot is, where a call's transcript is kept, the blocks of numbers a flow
     // claims, an operator's way into an organisation, the invites that bring in another operator, an
-    // organisation's roles with the extensions its users hold, the SMTP server mail leaves through, and
-    // who shares a mailbox with which calls a member placed. No mailbox reads any of them.
+    // organisation's roles with the extensions its users hold, the SMTP server mail leaves through,
+    // who shares a mailbox with which calls a member placed, and whether a mailbox emails a new message,
+    // which starts off. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
-            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39
+            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40
         ]
     );
     drop(connection);
@@ -1371,6 +1376,7 @@ async fn prompts_keep_their_audio_and_length() {
             name: "General".to_owned(),
             greeting: Some(prompt.id.clone()),
             max_message_secs: Some(120),
+            email_delivery: EmailDelivery::Off,
         },
     )
     .await
@@ -1406,6 +1412,7 @@ async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages()
             name: "Inbox".to_owned(),
             greeting: None,
             max_message_secs: Some(30),
+            email_delivery: EmailDelivery::Off,
         },
     )
     .await
@@ -1558,6 +1565,7 @@ async fn a_phones_summary_is_the_mailbox_its_extension_owns_and_goes_when_that_d
             name: "Sales".to_owned(),
             greeting: None,
             max_message_secs: None,
+            email_delivery: EmailDelivery::Off,
         },
     )
     .await
@@ -1887,6 +1895,7 @@ async fn a_mailbox_that_changes_is_pushed_to_every_phone_watching_its_extension(
             name: "Sales".to_owned(),
             greeting: None,
             max_message_secs: None,
+            email_delivery: EmailDelivery::Off,
         },
     )
     .await
@@ -1982,6 +1991,7 @@ async fn a_prompts_audio_is_replaced_keeping_its_id_its_name_and_every_use() {
             name: "General".to_owned(),
             greeting: Some(prompt.id.clone()),
             max_message_secs: None,
+            email_delivery: EmailDelivery::Off,
         },
     )
     .await
@@ -2529,6 +2539,7 @@ async fn the_directory_sees_everything_a_flow_can_name() {
                 name: "Nobody".to_owned(),
                 greeting: None,
                 max_message_secs: None,
+                email_delivery: EmailDelivery::Off,
             }
         )
         .await,
@@ -3273,15 +3284,15 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 to 39 ride along and add an organisation's AI
+        // 27 repartitions the captured traffic; 28 to 40 ride along and add an organisation's AI
         // providers, the diversion headers a trunk sends, the models on those providers, the legs a call
         // placed, its voice-bot endpoint, a call's transcript, the blocks of numbers a flow claims, an
         // operator's way into an organisation, the invites that bring in another operator, an
-        // organisation's roles, the SMTP server mail leaves through and who shares a mailbox and placed a
-        // call, none of which a capture reads.
+        // organisation's roles, the SMTP server mail leaves through, who shares a mailbox and placed a
+        // call, and the voicemail email outbox, none of which a capture reads.
         assert_eq!(
             report.applied,
-            vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
+            vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
         );
     }
 
@@ -7299,6 +7310,7 @@ async fn what_an_organisation_changes_in_its_own_setup_is_in_its_audit_log() {
             name: "General".to_owned(),
             greeting: None,
             max_message_secs: None,
+            email_delivery: EmailDelivery::Off,
         },
     )
     .await
@@ -7312,6 +7324,7 @@ async fn what_an_organisation_changes_in_its_own_setup_is_in_its_audit_log() {
             name: "Sales".to_owned(),
             greeting: None,
             max_message_secs: None,
+            email_delivery: EmailDelivery::Off,
         },
     )
     .await
@@ -16829,6 +16842,7 @@ async fn a_call_that_ended_in_a_mailbox_is_seen_and_heard_by_whoever_may_read_th
             name: "Sales".to_owned(),
             greeting: None,
             max_message_secs: None,
+            email_delivery: EmailDelivery::Off,
         },
     )
     .await
@@ -16924,6 +16938,7 @@ async fn a_shared_mailbox_is_read_by_the_members_given_it_and_a_personal_one_tak
             name: "Sales".to_owned(),
             greeting: None,
             max_message_secs: None,
+            email_delivery: EmailDelivery::Off,
         },
     )
     .await
@@ -17067,5 +17082,506 @@ async fn a_shared_mailbox_is_read_by_the_members_given_it_and_a_personal_one_tak
             .members
             .is_empty()
     );
+    test.finish().await.expect("cleanup");
+}
+/// The master key the voicemail email tests seal a mail server's password under.
+const VOICEMAIL_MAIL_KEY: [u8; 32] = [0x4e; 32];
+
+/// Retries at once and gives up after three attempts, so a test sees every attempt in one pass.
+fn retry_at_once() -> voicemail_email::Policy {
+    voicemail_email::Policy {
+        first_retry: std::time::Duration::ZERO,
+        longest_wait: std::time::Duration::ZERO,
+        most_attempts: 3,
+        ..voicemail_email::Policy::default()
+    }
+}
+
+/// The outbox worker, as the process builds it, with links on the operator address `https://pbx.test`.
+fn outbox_worker(test: &TestDatabase, policy: voicemail_email::Policy) -> voicemail_email::Outbox {
+    voicemail_email::Outbox::new(
+        test.database.clone(),
+        Some(std::sync::Arc::new(MasterKey::new(VOICEMAIL_MAIL_KEY))),
+        PublicAddress::parse("https://pbx.test").unwrap(),
+        policy,
+    )
+}
+
+/// Make the test sink on `port` the instance's default mail server.
+async fn instance_mail_through(test: &TestDatabase, port: u16) {
+    let operator = the_operator(test).await;
+    mail::set(
+        &test.database,
+        Actor::Operator(&operator),
+        mail::Scope::Instance,
+        Some(&MasterKey::new(VOICEMAIL_MAIL_KEY)),
+        &loopback_mail(port, None),
+    )
+    .await
+    .expect("instance mail server");
+}
+
+/// Say whether `mailbox` emails a new message, keeping everything else about it.
+async fn email_new_messages(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    mailbox: &MailboxId,
+    delivery: EmailDelivery,
+) {
+    let administrator = the_administrator(test, tenant).await;
+    let current = mailboxes::list(&test.database, &everything(tenant))
+        .await
+        .expect("mailboxes")
+        .into_iter()
+        .find(|found| &found.id == mailbox)
+        .expect("the mailbox");
+    let saved = mailboxes::update(
+        &test.database,
+        Actor::User(&administrator),
+        tenant,
+        mailbox,
+        &MailboxSettings {
+            name: current.name,
+            greeting: current.greeting,
+            max_message_secs: current.max_message_secs,
+            email_delivery: delivery,
+        },
+    )
+    .await
+    .expect("email setting");
+    assert_eq!(saved.email_delivery, delivery);
+}
+
+/// Leave a one-second message from Robin Hale in `mailbox`, stored under `key`.
+async fn leave_message(test: &TestDatabase, tenant: &TenantId, mailbox: &MailboxId, key: &str) {
+    voicemail::save(
+        &test.database,
+        None,
+        &voicemail::Recording {
+            tenant,
+            mailbox,
+            key,
+            sip_call_id: "message@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: Some("Robin Hale"),
+        },
+        &wav(1_000),
+    )
+    .await
+    .expect("a message");
+}
+
+/// The audio stored for the message saved under `key`.
+async fn stored_message_audio(test: &TestDatabase, key: &str) -> Vec<u8> {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT audio FROM voicemail_messages WHERE recording_key = $1",
+            &[&key],
+        )
+        .await
+        .expect("the message")
+        .get(0)
+}
+
+/// `number` given to a new member `email`, who is returned.
+async fn held_by_member(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    number: &str,
+    email: &str,
+) -> sessions::SessionUser {
+    let administrator = the_administrator(test, tenant).await;
+    let member = joined(test, tenant, &administrator, email, users::Role::Member).await;
+    extensions::set_holder(
+        &test.database,
+        Actor::User(&administrator),
+        tenant,
+        &ExtensionId::from(number),
+        Some(&member.user_id),
+    )
+    .await
+    .expect("hold");
+    member
+}
+
+/// The messages the sink took for `address`.
+fn mail_for(sink: &SmtpSink, address: &str) -> Vec<smtp_sink::Delivery> {
+    sink.deliveries()
+        .into_iter()
+        .filter(|delivery| delivery.recipients == vec![address.to_owned()])
+        .collect()
+}
+
+/// A shared mailbox named `name` that emails new messages as `delivery`, read by `members`.
+async fn shared_mailbox(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    name: &str,
+    delivery: EmailDelivery,
+    members: &[UserId],
+) -> MailboxId {
+    let administrator = the_administrator(test, tenant).await;
+    let by = Actor::User(&administrator);
+    let created = mailboxes::create(
+        &test.database,
+        by,
+        tenant,
+        &MailboxSettings {
+            name: name.to_owned(),
+            greeting: None,
+            max_message_secs: None,
+            email_delivery: delivery,
+        },
+    )
+    .await
+    .expect("shared mailbox");
+    assert_eq!(created.email_delivery, delivery);
+    mailboxes::set_members(&test.database, by, tenant, &created.id, members)
+        .await
+        .expect("members");
+    created.id
+}
+
+#[tokio::test]
+async fn a_new_message_is_emailed_to_the_holder_with_the_recording_announced_or_not_at_all() {
+    let (test, tenant, _) = set_up().await;
+    let sink = SmtpSink::start(SinkBehaviour::default()).await;
+    instance_mail_through(&test, sink.port()).await;
+    held_by_member(&test, &tenant, "201", "sam@example.com").await;
+    held_by_member(&test, &tenant, "202", "kim@example.com").await;
+    held_by_member(&test, &tenant, "203", "lee@example.com").await;
+    let attach = personal_mailbox(&test, &tenant, "201").await;
+    let notify = personal_mailbox(&test, &tenant, "202").await;
+    let off = personal_mailbox(&test, &tenant, "203").await;
+    email_new_messages(&test, &tenant, &attach, EmailDelivery::Attach).await;
+    email_new_messages(&test, &tenant, &notify, EmailDelivery::Notify).await;
+    assert_eq!(
+        mailboxes::list(&test.database, &everything(&tenant))
+            .await
+            .expect("mailboxes")
+            .into_iter()
+            .find(|mailbox| mailbox.id == off)
+            .expect("203's")
+            .email_delivery,
+        EmailDelivery::Off
+    );
+    leave_message(&test, &tenant, &attach, "for-201").await;
+    leave_message(&test, &tenant, &notify, "for-202").await;
+    leave_message(&test, &tenant, &off, "for-203").await;
+    assert_eq!(voicemail_email::pending(&test.database).await.unwrap(), 2);
+    assert!(sink.sessions().is_empty());
+
+    let pass = outbox_worker(&test, retry_at_once())
+        .deliver_due()
+        .await
+        .expect("a pass");
+    assert_eq!(pass.sent, 2, "{pass:?}");
+    assert_eq!(voicemail_email::pending(&test.database).await.unwrap(), 0);
+    assert_eq!(sink.deliveries().len(), 2);
+
+    let to_sam = mail_for(&sink, "sam@example.com");
+    assert_eq!(to_sam.len(), 1);
+    let data = &to_sam[0].data;
+    assert_eq!(
+        smtp_sink::header(data, "Subject").as_deref(),
+        Some("New voicemail from Robin Hale (+15550142) (0:01)")
+    );
+    let parts = smtp_sink::parts(data).expect("decodable");
+    assert_eq!(parts.len(), 2, "{}", String::from_utf8_lossy(data));
+    let text = String::from_utf8_lossy(&parts[0].body).into_owned();
+    assert!(text.contains("Alex Morgan (201)"), "{text}");
+    assert!(text.contains("(Europe/Amsterdam)"), "{text}");
+    assert!(text.contains("Length: 0:01"), "{text}");
+    assert!(text.contains("https://office.test/voicemail"), "{text}");
+    assert_eq!(
+        parts[1].header("Content-Type").as_deref(),
+        Some("audio/wav")
+    );
+    assert_eq!(parts[1].body, stored_message_audio(&test, "for-201").await);
+    assert!(wav::normalise(&parts[1].body).is_ok());
+
+    let to_kim = mail_for(&sink, "kim@example.com");
+    assert_eq!(to_kim.len(), 1);
+    let parts = smtp_sink::parts(&to_kim[0].data).expect("decodable");
+    assert_eq!(parts.len(), 1);
+    let text = String::from_utf8_lossy(&parts[0].body).into_owned();
+    assert!(text.contains("https://office.test/voicemail"), "{text}");
+    assert!(!text.contains("attached"), "{text}");
+
+    assert!(mail_for(&sink, "lee@example.com").is_empty());
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_shared_mailbox_emails_each_member_once_and_nobody_else() {
+    let (test, tenant, _) = set_up().await;
+    let sink = SmtpSink::start(SinkBehaviour::default()).await;
+    instance_mail_through(&test, sink.port()).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let sam = joined(
+        &test,
+        &tenant,
+        &administrator,
+        "sam@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let kim = joined(
+        &test,
+        &tenant,
+        &administrator,
+        "kim@example.com",
+        users::Role::Member,
+    )
+    .await;
+    joined(
+        &test,
+        &tenant,
+        &administrator,
+        "lee@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let sales = shared_mailbox(
+        &test,
+        &tenant,
+        "Sales",
+        EmailDelivery::Notify,
+        &[
+            sam.user_id.clone(),
+            kim.user_id.clone(),
+            sam.user_id.clone(),
+        ],
+    )
+    .await;
+    leave_message(&test, &tenant, &sales, "for-sales").await;
+    let pass = outbox_worker(&test, retry_at_once())
+        .deliver_due()
+        .await
+        .expect("a pass");
+    assert_eq!(pass.sent, 2, "{pass:?}");
+    let mut recipients: Vec<String> = sink
+        .deliveries()
+        .into_iter()
+        .flat_map(|delivery| delivery.recipients)
+        .collect();
+    recipients.sort();
+    assert_eq!(recipients, vec!["kim@example.com", "sam@example.com"]);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_mailbox_nobody_holds_emails_nobody_and_settles_without_an_error() {
+    let (test, tenant, _) = set_up().await;
+    let sink = SmtpSink::start(SinkBehaviour::default()).await;
+    instance_mail_through(&test, sink.port()).await;
+    let mailbox = personal_mailbox(&test, &tenant, "204").await;
+    email_new_messages(&test, &tenant, &mailbox, EmailDelivery::Attach).await;
+    leave_message(&test, &tenant, &mailbox, "held-by-nobody").await;
+    let worker = outbox_worker(&test, retry_at_once());
+    let pass = worker.deliver_due().await.expect("no error");
+    assert_eq!(pass.taken_up, 1);
+    assert_eq!(pass.sent, 0);
+    assert_eq!(voicemail_email::pending(&test.database).await.unwrap(), 0);
+    assert!(sink.sessions().is_empty());
+
+    held_by_member(&test, &tenant, "204", "sam@example.com").await;
+    leave_message(&test, &tenant, &mailbox, "held-by-sam").await;
+    assert_eq!(worker.deliver_due().await.expect("a pass").sent, 1);
+    assert_eq!(mail_for(&sink, "sam@example.com").len(), 1);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn with_no_mail_server_a_message_is_settled_once_rather_than_retried() {
+    let (test, tenant, _) = set_up().await;
+    held_by_member(&test, &tenant, "201", "sam@example.com").await;
+    let mailbox = personal_mailbox(&test, &tenant, "201").await;
+    email_new_messages(&test, &tenant, &mailbox, EmailDelivery::Notify).await;
+    leave_message(&test, &tenant, &mailbox, "no-server").await;
+    let worker = outbox_worker(&test, retry_at_once());
+    let pass = worker.deliver_due().await.expect("no error");
+    assert_eq!(pass.taken_up, 1, "{pass:?}");
+    assert_eq!(voicemail_email::pending(&test.database).await.unwrap(), 0);
+
+    let sink = SmtpSink::start(SinkBehaviour::default()).await;
+    instance_mail_through(&test, sink.port()).await;
+    leave_message(&test, &tenant, &mailbox, "with-server").await;
+    assert_eq!(worker.deliver_due().await.expect("a pass").sent, 1);
+    assert_eq!(mail_for(&sink, "sam@example.com").len(), 1);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_for_a_while_is_retried_and_one_that_keeps_refusing_is_given_up() {
+    let (test, tenant, _) = set_up().await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let sam = joined(
+        &test,
+        &tenant,
+        &administrator,
+        "sam@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let kim = joined(
+        &test,
+        &tenant,
+        &administrator,
+        "kim@example.com",
+        users::Role::Member,
+    )
+    .await;
+    let sales = shared_mailbox(
+        &test,
+        &tenant,
+        "Sales",
+        EmailDelivery::Attach,
+        &[sam.user_id.clone(), kim.user_id.clone()],
+    )
+    .await;
+
+    let briefly = SmtpSink::start(SinkBehaviour {
+        temporarily_refuse: 1,
+        ..SinkBehaviour::default()
+    })
+    .await;
+    instance_mail_through(&test, briefly.port()).await;
+    leave_message(&test, &tenant, &sales, "refused-once").await;
+    let pass = outbox_worker(&test, retry_at_once())
+        .deliver_due()
+        .await
+        .expect("a pass");
+    assert_eq!(pass.taken_up, 2, "{pass:?}");
+    assert_eq!(pass.sent, 2, "{pass:?}");
+    assert_eq!(mail_for(&briefly, "kim@example.com").len(), 1);
+    assert_eq!(mail_for(&briefly, "sam@example.com").len(), 1);
+    assert_eq!(voicemail_email::pending(&test.database).await.unwrap(), 0);
+
+    let always = SmtpSink::start(SinkBehaviour {
+        temporarily_refuse: usize::MAX,
+        ..SinkBehaviour::default()
+    })
+    .await;
+    instance_mail_through(&test, always.port()).await;
+    leave_message(&test, &tenant, &sales, "always-refused").await;
+    let pass = outbox_worker(&test, retry_at_once())
+        .deliver_due()
+        .await
+        .expect("a pass");
+    assert_eq!(pass.taken_up, 3, "{pass:?}");
+    assert_eq!(pass.sent, 0);
+    assert!(always.deliveries().is_empty());
+    assert_eq!(voicemail_email::pending(&test.database).await.unwrap(), 0);
+    assert_eq!(
+        voicemail::list(&test.database, &everything(&tenant), &sales)
+            .await
+            .expect("inbox")
+            .len(),
+        2
+    );
+
+    leave_message(&test, &tenant, &sales, "waits").await;
+    let pass = outbox_worker(&test, voicemail_email::Policy::default())
+        .deliver_due()
+        .await
+        .expect("a pass");
+    assert_eq!(pass.taken_up, 1, "{pass:?}");
+    assert_eq!(voicemail_email::pending(&test.database).await.unwrap(), 1);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn saving_a_message_does_not_wait_on_a_mail_server_that_has_stopped_answering() {
+    let (test, tenant, _) = set_up().await;
+    let stalled = SmtpSink::start(SinkBehaviour {
+        silent: true,
+        ..SinkBehaviour::default()
+    })
+    .await;
+    instance_mail_through(&test, stalled.port()).await;
+    held_by_member(&test, &tenant, "201", "sam@example.com").await;
+    let mailbox = personal_mailbox(&test, &tenant, "201").await;
+    email_new_messages(&test, &tenant, &mailbox, EmailDelivery::Attach).await;
+    let bound = std::time::Duration::from_secs(3);
+    tokio::time::timeout(bound, leave_message(&test, &tenant, &mailbox, "first"))
+        .await
+        .expect("saved without waiting on the mail server");
+
+    let worker = outbox_worker(&test, retry_at_once());
+    let stuck = tokio::spawn(async move { worker.deliver_due().await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(stalled.sessions().len(), 1, "the worker reached the server");
+    assert!(!stuck.is_finished(), "the worker is still waiting on it");
+    tokio::time::timeout(bound, leave_message(&test, &tenant, &mailbox, "second"))
+        .await
+        .expect("saved while the worker waits on the mail server");
+    stuck.abort();
+    assert_eq!(
+        voicemail::list(&test.database, &everything(&tenant), &mailbox)
+            .await
+            .expect("inbox")
+            .len(),
+        2
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_recording_too_large_to_attach_is_announced_without_it() {
+    let (test, tenant, _) = set_up().await;
+    let sink = SmtpSink::start(SinkBehaviour::default()).await;
+    instance_mail_through(&test, sink.port()).await;
+    held_by_member(&test, &tenant, "201", "sam@example.com").await;
+    let mailbox = personal_mailbox(&test, &tenant, "201").await;
+    email_new_messages(&test, &tenant, &mailbox, EmailDelivery::Attach).await;
+    leave_message(&test, &tenant, &mailbox, "large").await;
+    let size = stored_message_audio(&test, "large").await.len();
+    let pass = outbox_worker(
+        &test,
+        voicemail_email::Policy {
+            attachment_limit: size - 1,
+            ..retry_at_once()
+        },
+    )
+    .deliver_due()
+    .await
+    .expect("a pass");
+    assert_eq!(pass.sent, 1);
+    let delivered = mail_for(&sink, "sam@example.com");
+    let parts = smtp_sink::parts(&delivered[0].data).expect("decodable");
+    assert_eq!(parts.len(), 1);
+    let text = String::from_utf8_lossy(&parts[0].body).into_owned();
+    assert!(text.contains("too large to attach"), "{text}");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_voicemail_email_outbox_drains_to_empty_after_every_round_of_messages() {
+    let (test, tenant, _) = set_up().await;
+    let sink = SmtpSink::start(SinkBehaviour::default()).await;
+    instance_mail_through(&test, sink.port()).await;
+    held_by_member(&test, &tenant, "201", "sam@example.com").await;
+    let held = personal_mailbox(&test, &tenant, "201").await;
+    let unheld = personal_mailbox(&test, &tenant, "204").await;
+    email_new_messages(&test, &tenant, &held, EmailDelivery::Attach).await;
+    email_new_messages(&test, &tenant, &unheld, EmailDelivery::Notify).await;
+    let worker = outbox_worker(&test, retry_at_once());
+    assert_eq!(voicemail_email::pending(&test.database).await.unwrap(), 0);
+    for round in 0..3 {
+        leave_message(&test, &tenant, &held, &format!("held-{round}")).await;
+        leave_message(&test, &tenant, &unheld, &format!("unheld-{round}")).await;
+        assert_eq!(voicemail_email::pending(&test.database).await.unwrap(), 2);
+        worker.deliver_due().await.expect("a pass");
+        assert_eq!(
+            voicemail_email::pending(&test.database).await.unwrap(),
+            0,
+            "round {round}"
+        );
+    }
+    assert_eq!(mail_for(&sink, "sam@example.com").len(), 3);
     test.finish().await.expect("cleanup");
 }
