@@ -1,21 +1,32 @@
 //! `/mailboxes`
+//!
+//! Reading a mailbox, playing a message and deleting one are the routes an organisation's members reach
+//! ([`MembersToo`]): a member sees the mailboxes of the extensions they hold and no other, filtered in the
+//! core query through the extractor's [`Viewer`](siphon_pbx_core::access::Viewer). Creating, changing and
+//! deleting a mailbox stay an administrator's.
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::mailboxes::{self, Mailbox, MailboxSettings};
 use siphon_pbx_flow::ids::MailboxId;
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::session::{Acting, ApiJson, Destroying, ReachingCallContent};
+use crate::session::{Acting, ApiJson, Destroying, MembersToo, ReachingCallContent};
 use axum::response::IntoResponse;
 use siphon_pbx_core::voicemail;
 
-pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<Json<Vec<Mailbox>>> {
+/// The mailboxes the signed-in user may see: every one for an administrator, the mailboxes of the
+/// extensions they hold for a member.
+pub async fn list(
+    State(state): State<AppState>,
+    MembersToo(acting): MembersToo<Acting>,
+) -> ApiResult<Json<Vec<Mailbox>>> {
     Ok(Json(
-        mailboxes::list(&state.database, acting.organisation()).await?,
+        mailboxes::list(&state.database, &acting.viewer()).await?,
     ))
 }
 
@@ -73,11 +84,11 @@ pub async fn delete(
 /// read. The audio behind it is [`message_audio`], which they may not.
 pub async fn messages(
     State(state): State<AppState>,
-    acting: Acting,
+    MembersToo(acting): MembersToo<Acting>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<voicemail::Message>>> {
     Ok(Json(
-        voicemail::list(&state.database, acting.organisation(), &MailboxId::from(id)).await?,
+        voicemail::list(&state.database, &acting.viewer(), &MailboxId::from(id)).await?,
     ))
 }
 
@@ -89,13 +100,13 @@ pub async fn messages(
 /// organisation's message-waiting light out.
 pub async fn message_audio(
     State(state): State<AppState>,
-    ReachingCallContent(user): ReachingCallContent,
+    MembersToo(ReachingCallContent(user)): MembersToo<ReachingCallContent>,
     Path((mailbox, message)): Path<(String, String)>,
 ) -> ApiResult<axum::response::Response> {
     let audio = voicemail::audio(
         &state.database,
         state.sip_notifier.as_deref(),
-        &user.tenant_id,
+        &Viewer::for_user(&user),
         &MailboxId::from(mailbox),
         &message,
     )
@@ -116,13 +127,13 @@ pub async fn message_audio(
 /// may not throw away, and nobody can undo it for them afterwards.
 pub async fn delete_message(
     State(state): State<AppState>,
-    Destroying(user): Destroying,
+    MembersToo(Destroying(user)): MembersToo<Destroying>,
     Path((mailbox, message)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
     voicemail::delete(
         &state.database,
         state.sip_notifier.as_deref(),
-        &user.tenant_id,
+        &Viewer::for_user(&user),
         &MailboxId::from(mailbox),
         &message,
     )

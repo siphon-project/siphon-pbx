@@ -683,7 +683,7 @@ async fn complete(
         Some(tenant) => transaction
             .query_opt(
                 "SELECT users.id::text, users.name, users.email, pending_sign_ins.expires_at,
-                        pending_sign_ins.failed_attempts
+                        pending_sign_ins.failed_attempts, users.role
                  FROM pending_sign_ins JOIN users ON users.id = pending_sign_ins.user_id
                  WHERE pending_sign_ins.token_hash = $1
                    AND pending_sign_ins.tenant_id = $2::text::uuid
@@ -697,9 +697,11 @@ async fn complete(
                     tenant_id: tenant.clone(),
                     name: row.get(1),
                     email: row.get(2),
+                    role: crate::users::Role::parse(row.get(5))?,
                 };
-                (Account::User(user), row.get(3), row.get(4))
-            }),
+                Ok::<_, Error>((Account::User(user), row.get(3), row.get(4)))
+            })
+            .transpose()?,
         None => transaction
             .query_opt(
                 "SELECT operators.id::text, operators.name, operators.email,

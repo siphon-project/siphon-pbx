@@ -1,17 +1,18 @@
 // Start-up and the shells. What a host shows depends on the site siphon-pbx says it is: the operator
 // address (creating the first operator or joining from an invite, then sign-in, then the console), an
-// organisation's hostname (its invite, then sign-in, then the app), or neither.
+// organisation's hostname (its invite or an invite to join it, then sign-in, then the app), or neither.
+// What the app offers inside an organisation depends on the signed-in user's role (nav.ts).
 
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { ApiError, api, whenUnauthorized } from "./api/client";
 import type { Me, Operator } from "./api/types";
 import { startFor } from "./boot";
-import { Icon, type IconName, Logo } from "./components/Icon";
+import { Icon, Logo } from "./components/Icon";
 import { LiveStatus } from "./components/LiveStatus";
 import { type Account, SignedIn, endSession } from "./components/SignedIn";
 import { Toasts } from "./components/Toasts";
 import { ViewBanner } from "./components/ViewBanner";
-import { clearDirectory, useDirectory } from "./directory";
+import { allowDirectory, clearDirectory, useDirectory } from "./directory";
 import { FlowEditor } from "./editor/FlowEditor";
 import { Console } from "./operator/Console";
 import { OperatorJoin } from "./operator/OperatorJoin";
@@ -20,7 +21,9 @@ import { AiProviders } from "./pages/AiProviders";
 import { Calls } from "./pages/Calls";
 import { Extensions } from "./pages/Extensions";
 import { Flows } from "./pages/Flows";
-import { Mailboxes } from "./pages/Mailboxes";
+import { Join } from "./pages/Join";
+import { Mailboxes, MemberVoicemail } from "./pages/Mailboxes";
+import { landingFor, loadsDirectory, navFor, offers, roleOf } from "./nav";
 import { Prompts } from "./pages/Prompts";
 import { Queues } from "./pages/Queues";
 import { Schedules } from "./pages/Schedules";
@@ -31,6 +34,8 @@ import { Toggles } from "./pages/Toggles";
 import { Tokens } from "./pages/Tokens";
 import { Trunks } from "./pages/Trunks";
 import { UnknownSite } from "./pages/UnknownSite";
+import { Users } from "./pages/Users";
+import { You } from "./pages/You";
 import { Link, match, navigate, useLocation } from "./router";
 import { isSecondFactorAsked } from "./secondFactor";
 import { setViewing } from "./view";
@@ -44,6 +49,7 @@ type Boot =
   | { state: "operator-join"; token: string }
   | { state: "operator"; operator: Operator }
   | { state: "invite"; token: string }
+  | { state: "join"; token: string }
   | { state: "signed-out" }
   | { state: "signed-in"; me: Me };
 
@@ -60,6 +66,13 @@ async function signedInAs<T>(load: () => Promise<T>): Promise<T | null> {
 export function App() {
   const [boot, setBoot] = useState<Boot>({ state: "loading" });
   const [release, setRelease] = useState("");
+
+  /** Into the organisation's app as `me`. Whether the directory may load is settled here, before any page
+   *  that reads it renders: a member's would only be refused. */
+  const enter = useCallback((me: Me) => {
+    allowDirectory(loadsDirectory(roleOf(me)));
+    setBoot({ state: "signed-in", me });
+  }, []);
 
   const start = useCallback(async () => {
     try {
@@ -79,6 +92,11 @@ export function App() {
           window.history.replaceState(null, "", "/setup");
           setBoot({ state: "invite", token: begin.token });
           break;
+        case "join":
+          // Read once: from here on the token stays out of the address bar and the history.
+          window.history.replaceState(null, "", "/join");
+          setBoot({ state: "join", token: begin.token });
+          break;
         case "operator-join":
           // Read once: from here on the token stays out of the address bar and the history.
           window.history.replaceState(null, "", "/join");
@@ -89,7 +107,7 @@ export function App() {
           // reload must not try it again. What comes back is the organisation's app with a banner on it.
           window.history.replaceState(null, "", "/flows");
           const me = await api.enterView(begin.token);
-          setBoot({ state: "signed-in", me });
+          enter(me);
           break;
         }
         case "operator": {
@@ -99,14 +117,15 @@ export function App() {
         }
         case "organisation": {
           const me = await signedInAs(api.me);
-          setBoot(me ? { state: "signed-in", me } : { state: "signed-out" });
+          if (me) enter(me);
+          else setBoot({ state: "signed-out" });
           break;
         }
       }
     } catch (error) {
       setBoot({ state: "unreachable", message: error instanceof Error ? error.message : String(error) });
     }
-  }, []);
+  }, [enter]);
 
   useEffect(() => {
     whenUnauthorized(() => {
@@ -117,9 +136,11 @@ export function App() {
   }, [start]);
 
   const signedIn = (me: Me) => {
-    setBoot({ state: "signed-in", me });
+    enter(me);
     const { pathname } = window.location;
-    if (pathname === "/setup" || pathname === "/sign-in") navigate("/flows", { replace: true });
+    if (pathname === "/setup" || pathname === "/sign-in" || pathname === "/join") {
+      navigate(landingFor(roleOf(me)), { replace: true });
+    }
   };
 
   let body: ReactNode;
@@ -193,6 +214,9 @@ export function App() {
     case "invite":
       body = <SetupWizard token={boot.token} onDone={signedIn} onSignIn={() => setBoot({ state: "signed-out" })} />;
       break;
+    case "join":
+      body = <Join token={boot.token} onDone={signedIn} onSignIn={() => setBoot({ state: "signed-out" })} />;
+      break;
     case "signed-out":
       body = (
         <SignIn
@@ -231,13 +255,6 @@ export function App() {
   );
 }
 
-interface NavEntry {
-  to: string;
-  label: string;
-  icon: IconName;
-  count?: number;
-}
-
 function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSignedOut: () => void }) {
   const { path } = useLocation();
   const directory = useDirectory();
@@ -246,10 +263,14 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   // is open and run again when it closes, which is an error, not a warning: the app blanks.
   const [menuOpen, setMenuOpen] = useState(false);
   const viewing = me.view ?? null;
+  // An operator acting as the organisation reads as an administrator does (roleOf).
+  const role = roleOf(me);
 
+  // A page the role is not offered, by its address or a stale link, goes to where the role opens: the API
+  // would refuse everything on it anyway.
   useEffect(() => {
-    if (path === "/" || path === "/setup" || path === "/sign-in") navigate("/flows", { replace: true });
-  }, [path]);
+    if (path === "/" || !offers(role, path)) navigate(landingFor(role), { replace: true });
+  }, [path, role]);
   // Tell every page who is acting as this organisation, so a carved-out control shows as unavailable
   // rather than failing when it is pressed. The API refuses either way; this is what makes it legible.
   useEffect(() => {
@@ -279,50 +300,19 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   const editor = match("/flows/:id", path);
   if (editor?.id) return <FlowEditor id={editor.id} key={editor.id} account={account} banner={banner} />;
 
-  const sections: { label: string; entries: NavEntry[] }[] = [
-    {
-      label: "Overview",
-      entries: [{ to: "/calls", label: "Calls", icon: "pulse" }],
-    },
-    {
-      label: "Routing",
-      entries: [
-        { to: "/flows", label: "Flows", icon: "flows" },
-        { to: "/schedules", label: "Schedules", icon: "calendar", count: directory.schedules.length },
-        { to: "/overrides", label: "Overrides", icon: "toggle", count: directory.toggles.length },
-      ],
-    },
-    {
-      label: "People",
-      entries: [
-        { to: "/extensions", label: "Extensions", icon: "phone", count: directory.extensions.length },
-        { to: "/queues", label: "Queues", icon: "queue", count: directory.queues.length },
-        { to: "/voicemail", label: "Voicemail", icon: "voicemail", count: directory.mailboxes.length },
-      ],
-    },
-    {
-      label: "Media",
-      entries: [{ to: "/prompts", label: "Prompts", icon: "speaker", count: directory.prompts.length }],
-    },
-    {
-      label: "System",
-      entries: [
-        { to: "/trunks", label: "Trunks", icon: "server" },
-        { to: "/ai-providers", label: "AI providers", icon: "braces" },
-        { to: "/tokens", label: "API tokens", icon: "shield" },
-        { to: "/settings", label: "Settings", icon: "settings" },
-      ],
-    },
-  ];
+  const sections = navFor(role);
 
   let page: ReactNode;
-  if (path.startsWith("/calls")) page = <Calls />;
+  if (path.startsWith("/you") && account) page = <You me={me} account={account} />;
+  else if (role === "member") page = <MemberVoicemail />;
+  else if (path.startsWith("/calls")) page = <Calls />;
   else if (path.startsWith("/flows")) page = <Flows />;
   else if (path.startsWith("/schedules")) page = <Schedules />;
   else if (path.startsWith("/overrides")) page = <Toggles />;
   else if (path.startsWith("/extensions")) page = <Extensions />;
   else if (path.startsWith("/queues")) page = <Queues />;
   else if (path.startsWith("/voicemail")) page = <Mailboxes />;
+  else if (path.startsWith("/users")) page = <Users me={me} />;
   else if (path.startsWith("/prompts")) page = <Prompts />;
   else if (path.startsWith("/trunks")) page = <Trunks />;
   else if (path.startsWith("/ai-providers")) page = <AiProviders />;
@@ -366,7 +356,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
                 <Link key={entry.to} to={entry.to} className={path.startsWith(entry.to) ? "nav-item on" : "nav-item"}>
                   <Icon name={entry.icon} size={17} strokeWidth={1.5} />
                   {entry.label}
-                  {entry.count !== undefined && directory.loaded ? <span className="count">{entry.count}</span> : null}
+                  {entry.count !== undefined && directory.loaded ? <span className="count">{directory[entry.count].length}</span> : null}
                 </Link>
               ))}
             </div>

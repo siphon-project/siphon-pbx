@@ -7,6 +7,7 @@ import type {
   ExtensionRegistration,
   IssuedCredential,
   IssuedProvisioningLink,
+  OrganisationUser,
 } from "../api/types";
 import { SipTrace } from "../components/Capture";
 import { Field, SwitchRow } from "../components/Fields";
@@ -36,6 +37,23 @@ export function Extensions() {
   const [credentials, setCredentials] = useState<Map<string, CredentialState>>(new Map());
   const [registrations, setRegistrations] = useState<Map<string, ExtensionRegistration>>(new Map());
   const [filter, setFilter] = useState("");
+  const [users, setUsers] = useState<OrganisationUser[]>([]);
+
+  // Who can hold an extension: the organisation's users. A member hears the voicemail of what they hold.
+  useEffect(() => {
+    api.users.list().then((people) => setUsers(people.users), toastError);
+  }, []);
+
+  const setHolder = async (extension: Extension, holder: string | null) => {
+    try {
+      await api.extensions.setHolder(extension.number, holder);
+      await refresh("extensions");
+      const who = users.find((user) => user.id === holder);
+      toast(who ? `${who.name} holds extension ${extension.number}` : `Nobody holds extension ${extension.number}`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
 
   const loadCredentials = useCallback(() => {
     api.credentials.list().then((list) => setCredentials(new Map(list.map((entry) => [entry.number, entry]))), toastError);
@@ -170,6 +188,7 @@ export function Extensions() {
                   <th style={{ width: 230 }}>Phone</th>
                   <th style={{ width: 120 }}>Status</th>
                   <th style={{ width: 130 }}>Voicemail</th>
+                  <th style={{ width: 190 }}>Held by</th>
                   <th />
                 </tr>
               </thead>
@@ -197,6 +216,22 @@ export function Extensions() {
                       </td>
                       <td className="muted">
                         {extension.mailbox ? "own mailbox" : <span className="faint">none</span>}
+                      </td>
+                      <td>
+                        <select
+                          className="select"
+                          aria-label={`Who holds extension ${extension.number}`}
+                          title="A member hears this extension's voicemail. An administrator hears every mailbox anyway."
+                          value={extension.holder ?? ""}
+                          onChange={(event) => void setHolder(extension, event.target.value || null)}
+                        >
+                          <option value="">Nobody</option>
+                          {users.map((user) => (
+                            <option key={user.id} value={user.id}>
+                              {user.name}
+                            </option>
+                          ))}
+                        </select>
                       </td>
                       <td className="actions">
                         <button

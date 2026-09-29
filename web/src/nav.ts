@@ -1,0 +1,103 @@
+// What the organisation's app offers whoever is signed in, decided in one pure place so it can be tested.
+//
+// The API is the boundary, not this file: a member is refused every route an administrator's page calls,
+// whatever the app shows. What this decides is that a member is never offered a page that would only fail,
+// and never loads the directory, whose every list is an administrator's.
+
+import type { Me, Role } from "./api/types";
+import type { IconName } from "./components/Icon";
+
+/** The parts of the directory a navigation entry shows a count of. */
+export type DirectoryCount = "schedules" | "toggles" | "extensions" | "queues" | "mailboxes" | "prompts";
+
+export interface NavEntry {
+  to: string;
+  label: string;
+  icon: IconName;
+  /** Which part of the directory the entry counts, if it shows a count. */
+  count?: DirectoryCount;
+}
+
+export interface NavSection {
+  label: string;
+  entries: NavEntry[];
+}
+
+const ADMINISTRATOR: NavSection[] = [
+  {
+    label: "Overview",
+    entries: [{ to: "/calls", label: "Calls", icon: "pulse" }],
+  },
+  {
+    label: "Routing",
+    entries: [
+      { to: "/flows", label: "Flows", icon: "flows" },
+      { to: "/schedules", label: "Schedules", icon: "calendar", count: "schedules" },
+      { to: "/overrides", label: "Overrides", icon: "toggle", count: "toggles" },
+    ],
+  },
+  {
+    label: "People",
+    entries: [
+      { to: "/extensions", label: "Extensions", icon: "phone", count: "extensions" },
+      { to: "/queues", label: "Queues", icon: "queue", count: "queues" },
+      { to: "/voicemail", label: "Voicemail", icon: "voicemail", count: "mailboxes" },
+      { to: "/users", label: "Users", icon: "people" },
+    ],
+  },
+  {
+    label: "Media",
+    entries: [{ to: "/prompts", label: "Prompts", icon: "speaker", count: "prompts" }],
+  },
+  {
+    label: "System",
+    entries: [
+      { to: "/trunks", label: "Trunks", icon: "server" },
+      { to: "/ai-providers", label: "AI providers", icon: "braces" },
+      { to: "/tokens", label: "API tokens", icon: "shield" },
+      { to: "/settings", label: "Settings", icon: "settings" },
+    ],
+  },
+];
+
+/** A member's own things. No counts: those come from the directory, which a member does not load. */
+const MEMBER: NavSection[] = [
+  {
+    label: "Yours",
+    entries: [
+      { to: "/voicemail", label: "Voicemail", icon: "voicemail" },
+      { to: "/you", label: "You", icon: "person" },
+    ],
+  },
+];
+
+/** The role the app is shown for. An operator acting as the organisation has no account in it and reads
+ *  what an administrator reads; what they may not do there the API refuses with its own carve-outs. */
+export function roleOf(me: Me): Role {
+  return me.user?.role ?? "admin";
+}
+
+/** The sections of the sidebar for `role`. An operator acting as the organisation sees an administrator's. */
+export function navFor(role: Role): NavSection[] {
+  return role === "admin" ? ADMINISTRATOR : MEMBER;
+}
+
+/** Where the app opens for `role`, and where a path it does not offer sends them. */
+export function landingFor(role: Role): string {
+  return role === "admin" ? "/flows" : "/voicemail";
+}
+
+/** Whether `path` is one of the pages `role` is offered. An administrator's also include the flow editor
+ *  (`/flows/:id`) and an account page reached from the account panel. */
+export function offers(role: Role, path: string): boolean {
+  if (role === "admin" && path === "/you") return true;
+  return navFor(role).some((section) =>
+    section.entries.some((entry) => path === entry.to || path.startsWith(`${entry.to}/`)),
+  );
+}
+
+/** Whether the directory is loaded for `role`: every list in it is an administrator's, so a member's would
+ *  only answer admin_only. */
+export function loadsDirectory(role: Role): boolean {
+  return role === "admin";
+}

@@ -8,6 +8,19 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Several users per organisation, as administrators or members.** An organisation had exactly one
+  account, which could do everything. A new Users page lets an administrator invite somebody as an
+  administrator or a member by a one-time link to the organisation's own hostname (shown once, working
+  once for seven days), change a user's role, withdraw an invite and remove a user, which signs them out
+  everywhere at once. The Extensions page says who holds each extension. A member signs in to their
+  voicemail: the mailboxes of the extensions they hold, where they play and delete messages, and their own
+  account page, and nothing else. Every other route answers a member 403 `admin_only`, including any route
+  added later unless it is opted in; a mailbox that is not theirs is not found. The organisation always
+  keeps an administrator, even when two demote each other at once. Existing accounts become
+  administrators. Migration 37 adds roles, the invites and who holds an extension, and is **contracting**:
+  a release that knows nothing of roles would treat a member as an administrator, so every running
+  instance must be on this release before it is applied.
+
 - **Several operators.** A siphon-pbx could have exactly one operator. The console now has an Operators
   page: invite someone by e-mail address, which makes a one-time link to the operator address that is
   shown once and works for 48 hours, and remove an operator, which signs them out everywhere at once. All

@@ -5,18 +5,25 @@
 //! own site: a user's on its organisation's hostnames, an operator's at the operator address.
 //!
 //! A third cookie holds an operator acting as an organisation ([`siphon_pbx_core::views`]), on that
-//! organisation's own hostname. **Which handlers such a session can reach is decided here, by which
-//! extractor each handler takes**, and that is the whole enforcement:
+//! organisation's own hostname. **Who can reach which handler is decided here, by which extractor each
+//! handler takes**, and that is the whole enforcement:
 //!
-//! - [`Acting`] resolves the organisation's own user *or* an operator acting as it, and says which, so
-//!   the change is recorded in the organisation's audit log against whoever really made it. Reads and
-//!   ordinary changes take it.
-//! - [`Destroying`], [`HandlingASecret`] and [`ReachingCallContent`] resolve the organisation's own user
-//!   **only**. They are the three carve-outs: an operator acting as the organisation is refused, with a
-//!   code naming which one, so the console can show the action as unavailable rather than broken.
-//! - [`CurrentUser`] stays on the handlers about the signed-in account's own way in (its password, its
-//!   second factor, its passkeys). An operator acting as the organisation has no account in it, which is
-//!   a different answer again.
+//! - [`Acting`] resolves one of the organisation's administrators *or* an operator acting as it, and says
+//!   which, so the change is recorded in the organisation's audit log against whoever really made it.
+//!   Reads and ordinary changes take it.
+//! - [`Destroying`], [`HandlingASecret`] and [`ReachingCallContent`] resolve the organisation's own
+//!   administrator **only**. They are the three carve-outs: an operator acting as the organisation is
+//!   refused, with a code naming which one, so the console can show the action as unavailable rather than
+//!   broken.
+//! - [`SignedIn`] stays on the handlers about the signed-in account's own way in (its password, its second
+//!   factor, its passkeys), for a user of either role. An operator acting as the organisation has no
+//!   account in it, which is a different answer again.
+//!
+//! **An organisation's members are refused by default.** Every extractor above but [`SignedIn`] answers a
+//! member 403 `admin_only`, so a handler is an administrator's unless it was opted in by wrapping its
+//! extractor in [`MembersToo`], and a handler added later is an administrator's unless somebody decides
+//! otherwise. A handler opted in reads through the extractor's [`Viewer`], and the core query it calls
+//! shows a member only what is theirs.
 //!
 //! **Adding a handler is choosing one of these.** A handler that deletes, that touches a credential or a
 //! secret, or that opens what a caller said must not take [`Acting`].
@@ -30,9 +37,11 @@ use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
 use serde::de::DeserializeOwned;
+use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::audit;
 use siphon_pbx_core::operators::{self, SessionOperator};
 use siphon_pbx_core::sessions::{self, SessionUser};
+use siphon_pbx_core::users::Role;
 use siphon_pbx_core::{TenantId, views};
 
 use crate::AppState;
@@ -181,64 +190,150 @@ impl From<Refused> for ApiError {
     }
 }
 
-/// The organisation's own signed-in user, for a handler that an operator acting as the organisation may
-/// not have. `refused` says which of [`Refused`] applies, and is what an operator is answered with.
-///
-/// The view cookie is only looked at when there is no user session, so an ordinary request costs the same
-/// as it did before any of this existed.
-async fn the_organisations_own_user(
-    parts: &mut Parts,
-    state: &AppState,
-    refused: Refused,
-) -> Result<SessionUser, ApiError> {
+/// The answer to a member of the organisation reaching a handler that is an administrator's. 403, not
+/// 401: the session is good, and the page must not sign them out over it.
+pub fn admin_only() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "admin_only",
+        "this needs an administrator of the organisation",
+    )
+}
+
+/// Who is on an organisation's hostname, before anything about the handler they reached is applied.
+pub enum Present {
+    /// The organisation's own signed-in user, of either role.
+    User(SessionUser),
+    /// An operator inside a live session in the organisation.
+    Operator {
+        organisation: TenantId,
+        operator: SessionOperator,
+    },
+}
+
+/// Who is on the organisation's hostname: its own user's session if the request carries one, otherwise an
+/// operator's session inside it, otherwise 401. The view cookie is only looked at when there is no user
+/// session, so an ordinary request costs the same as it did before operators could enter.
+async fn present(parts: &mut Parts, state: &AppState) -> Result<Present, ApiError> {
     let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
     if let Some(token) = token(&parts.headers, session_cookie(state.secure_cookies))
         && let Some(user) = sessions::user(&state.database, &tenant, &token).await?
     {
-        return Ok(user);
+        return Ok(Present::User(user));
     }
     if let Some(token) = token(&parts.headers, view_cookie(state.secure_cookies))
-        && views::viewer(&state.database, &tenant, &token)
-            .await?
-            .is_some()
+        && let Some(viewing) = views::viewer(&state.database, &tenant, &token).await?
     {
-        return Err(refused.into());
+        return Ok(Present::Operator {
+            organisation: viewing.tenant,
+            operator: viewing.operator,
+        });
     }
     Err(ApiError::unauthorized())
 }
 
-/// The signed-in user of the organisation whose hostname the request was sent to. Handlers that take
-/// it answer 404 on any other site, and 401 without a valid session of that organisation.
-///
-/// It is now kept for the handlers about that user's **own** way in: their password, their second factor,
-/// their passkeys. An operator acting as the organisation is answered [`Refused::OwnAccount`] rather than
-/// 401, because there is nothing there for them to sign in to. Anything about the organisation itself
-/// takes [`Acting`] or one of the three carve-outs instead.
-pub struct CurrentUser(pub SessionUser);
+/// Whether a handler lets the organisation's members in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Members {
+    /// The default: only an administrator, or an operator acting as the organisation, gets through.
+    Refused,
+    /// The handler was opted in with [`MembersToo`], and reads through a [`Viewer`] that shows a member
+    /// only what is theirs.
+    Admitted,
+}
 
-impl FromRequestParts<AppState> for CurrentUser {
+/// **The one place a member is kept out.** Every organisation extractor but [`SignedIn`] passes the user
+/// through here, so a handler that takes one of them is an administrator's unless it was wrapped in
+/// [`MembersToo`].
+fn admit(user: SessionUser, members: Members) -> Result<SessionUser, ApiError> {
+    match (members, user.role) {
+        (Members::Refused, Role::Member) => Err(admin_only()),
+        (Members::Refused | Members::Admitted, Role::Admin | Role::Member) => Ok(user),
+    }
+}
+
+/// An extractor about the organisation whose hostname the request was sent to, built from who is
+/// [`Present`] and whether the handler lets members in.
+pub trait OfTheOrganisation: Sized {
+    fn from_present(present: Present, members: Members) -> Result<Self, ApiError>;
+}
+
+/// The organisation's own user, or [`Refused`] for an operator acting as it.
+fn own_user(present: Present, members: Members, refused: Refused) -> Result<SessionUser, ApiError> {
+    match present {
+        Present::User(user) => admit(user, members),
+        Present::Operator { .. } => Err(refused.into()),
+    }
+}
+
+/// A handler an organisation's members may reach as well as its administrators, reading through a
+/// [`Viewer`] so a member sees only what is theirs. What an operator acting as the organisation may do is
+/// still `T`'s to say.
+///
+/// Opting a handler in is a decision about that handler alone, and the filter behind it lives in the core
+/// query it calls, never here.
+pub struct MembersToo<T>(pub T);
+
+impl<T: OfTheOrganisation> FromRequestParts<AppState> for MembersToo<T> {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        Ok(Self(
-            the_organisations_own_user(parts, state, Refused::OwnAccount).await?,
-        ))
+        Ok(Self(T::from_present(
+            present(parts, state).await?,
+            Members::Admitted,
+        )?))
     }
+}
+
+/// The signed-in user of the organisation whose hostname the request was sent to, **of either role**.
+/// Handlers that take it answer 404 on any other site, and 401 without a valid session of that
+/// organisation.
+///
+/// Only the handlers about that user's **own** way in take it: their password, their second factor, their
+/// passkeys. An operator acting as the organisation is answered [`Refused::OwnAccount`] rather than 401,
+/// because there is nothing there for them to sign in to. Anything about the organisation itself takes
+/// [`Acting`] or one of the three carve-outs, which keep a member out unless wrapped in [`MembersToo`].
+pub struct SignedIn(pub SessionUser);
+
+impl FromRequestParts<AppState> for SignedIn {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        Ok(Self(own_user(
+            present(parts, state).await?,
+            Members::Admitted,
+            Refused::OwnAccount,
+        )?))
+    }
+}
+
+/// Implement [`FromRequestParts`] for an organisation extractor by refusing members, which is what every
+/// one of them does unless it is wrapped in [`MembersToo`].
+macro_rules! refusing_members {
+    ($extractor:ty) => {
+        impl FromRequestParts<AppState> for $extractor {
+            type Rejection = ApiError;
+
+            async fn from_request_parts(
+                parts: &mut Parts,
+                state: &AppState,
+            ) -> Result<Self, ApiError> {
+                <$extractor>::from_present(present(parts, state).await?, Members::Refused)
+            }
+        }
+    };
 }
 
 /// The organisation's own user, in a handler that destroys something. An operator acting as the
 /// organisation is refused with [`Refused::Destroying`].
 pub struct Destroying(pub SessionUser);
 
-impl FromRequestParts<AppState> for Destroying {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        Ok(Self(
-            the_organisations_own_user(parts, state, Refused::Destroying).await?,
-        ))
+impl OfTheOrganisation for Destroying {
+    fn from_present(present: Present, members: Members) -> Result<Self, ApiError> {
+        own_user(present, members, Refused::Destroying).map(Self)
     }
 }
+refusing_members!(Destroying);
 
 /// The organisation's own user, in a handler that issues, rotates or revokes a credential or a secret. An
 /// operator acting as the organisation is refused with [`Refused::ASecret`].
@@ -247,31 +342,25 @@ impl FromRequestParts<AppState> for Destroying {
 /// instead and calls [`Acting::may_set_a_secret`] when the request it was sent actually carries one.
 pub struct HandlingASecret(pub SessionUser);
 
-impl FromRequestParts<AppState> for HandlingASecret {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        Ok(Self(
-            the_organisations_own_user(parts, state, Refused::ASecret).await?,
-        ))
+impl OfTheOrganisation for HandlingASecret {
+    fn from_present(present: Present, members: Members) -> Result<Self, ApiError> {
+        own_user(present, members, Refused::ASecret).map(Self)
     }
 }
+refusing_members!(HandlingASecret);
 
 /// The organisation's own user, in a handler that opens what a caller said. An operator acting as the
 /// organisation is refused with [`Refused::CallContent`].
 pub struct ReachingCallContent(pub SessionUser);
 
-impl FromRequestParts<AppState> for ReachingCallContent {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        Ok(Self(
-            the_organisations_own_user(parts, state, Refused::CallContent).await?,
-        ))
+impl OfTheOrganisation for ReachingCallContent {
+    fn from_present(present: Present, members: Members) -> Result<Self, ApiError> {
+        own_user(present, members, Refused::CallContent).map(Self)
     }
 }
+refusing_members!(ReachingCallContent);
 
-/// Whoever is acting as an organisation on one of its own hostnames: its own signed-in user, or an
+/// Whoever is acting as an organisation on one of its own hostnames: one of its administrators, or an
 /// operator inside a live session opened from the operator console.
 ///
 /// Handlers that read, and handlers that make an ordinary change, take this. It carries **who**, not just
@@ -297,6 +386,15 @@ impl Acting {
         match self {
             Self::TheOrganisationsUser(user) => &user.tenant_id,
             Self::AnOperator { organisation, .. } => organisation,
+        }
+    }
+
+    /// Who reads: everything for an administrator or an operator acting as the organisation, only their
+    /// own for a member (who is only ever here through [`MembersToo`]).
+    pub fn viewer(&self) -> Viewer {
+        match self {
+            Self::TheOrganisationsUser(user) => Viewer::for_user(user),
+            Self::AnOperator { organisation, .. } => Viewer::Everything(organisation.clone()),
         }
     }
 
@@ -326,27 +424,21 @@ impl Acting {
     }
 }
 
-impl FromRequestParts<AppState> for Acting {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
-        if let Some(token) = token(&parts.headers, session_cookie(state.secure_cookies))
-            && let Some(user) = sessions::user(&state.database, &tenant, &token).await?
-        {
-            return Ok(Self::TheOrganisationsUser(user));
+impl OfTheOrganisation for Acting {
+    fn from_present(present: Present, members: Members) -> Result<Self, ApiError> {
+        match present {
+            Present::User(user) => admit(user, members).map(Self::TheOrganisationsUser),
+            Present::Operator {
+                organisation,
+                operator,
+            } => Ok(Self::AnOperator {
+                organisation,
+                operator,
+            }),
         }
-        if let Some(token) = token(&parts.headers, view_cookie(state.secure_cookies))
-            && let Some(viewing) = views::viewer(&state.database, &tenant, &token).await?
-        {
-            return Ok(Self::AnOperator {
-                organisation: viewing.tenant,
-                operator: viewing.operator,
-            });
-        }
-        Err(ApiError::unauthorized())
     }
 }
+refusing_members!(Acting);
 
 /// The signed-in operator. Handlers that take it answer 404 anywhere but the operator address, and 401
 /// without a valid operator session.

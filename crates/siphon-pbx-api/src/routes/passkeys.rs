@@ -44,9 +44,7 @@ use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::second_factor::{PasswordBody, not_cached};
 use crate::routes::{operator, system};
-use crate::session::{
-    ApiJson, CurrentOperator, CurrentUser, operator_cookie, session_cookie, token,
-};
+use crate::session::{ApiJson, CurrentOperator, SignedIn, operator_cookie, session_cookie, token};
 use crate::site::{OperatorSite, RequestHost, TenantSite};
 
 /// A passkey's new name.
@@ -64,7 +62,7 @@ fn relying_party(state: &AppState, host: &Hostname) -> ApiResult<RelyingParty> {
 /// The signed-in user's passkeys, each saying whether it is still usable.
 pub async fn list(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
 ) -> ApiResult<Json<Vec<Passkey>>> {
     Ok(Json(
         passkeys::list(&state.database, &state.public_address, Actor::User(&user)).await?,
@@ -111,7 +109,7 @@ pub async fn related_origins(
 /// Options for adding a passkey to the signed-in user, on the hostname this is, with their password.
 pub async fn start_registration(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
     RequestHost(host): RequestHost,
     headers: HeaderMap,
     ApiJson(body): ApiJson<PasswordBody>,
@@ -167,7 +165,7 @@ async fn registration_options(
 /// password.
 pub async fn finish_registration(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
     RequestHost(host): RequestHost,
     headers: HeaderMap,
     ApiJson(body): ApiJson<NewPasskey>,
@@ -230,7 +228,7 @@ fn sign_in_options(start: SignInStart) -> ApiResult<Response> {
 /// Rename one of the signed-in user's passkeys.
 pub async fn rename(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<RenameBody>,
 ) -> ApiResult<Json<Passkey>> {
@@ -268,7 +266,7 @@ pub async fn operator_rename(
 /// Delete one of the signed-in user's passkeys, with their password.
 pub async fn delete(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
     headers: HeaderMap,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<PasswordBody>,

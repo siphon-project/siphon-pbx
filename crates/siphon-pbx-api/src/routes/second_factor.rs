@@ -20,9 +20,7 @@ use siphon_pbx_core::second_factor::{
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::{operator, system};
-use crate::session::{
-    ApiJson, CurrentOperator, CurrentUser, operator_cookie, session_cookie, token,
-};
+use crate::session::{ApiJson, CurrentOperator, SignedIn, operator_cookie, session_cookie, token};
 use crate::site::{OperatorSite, TenantSite};
 
 /// An answer that must not be cached: what it carries is shown this once.
@@ -171,7 +169,7 @@ pub async fn operator_complete_sign_in(
 /// Whether the signed-in user's second factor is on, and how many recovery codes are left.
 pub async fn status(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
 ) -> ApiResult<Json<Status>> {
     Ok(Json(
         second_factor::status(&state.database, Actor::User(&user)).await?,
@@ -191,7 +189,7 @@ pub async fn operator_status(
 /// Start turning the signed-in user's second factor on: the secret for the app, shown this once.
 pub async fn start_enrolment(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
 ) -> ApiResult<Response> {
     enrol(&state, Actor::User(&user)).await
 }
@@ -219,7 +217,7 @@ async fn enrol(state: &AppState, account: Actor<'_>) -> ApiResult<Response> {
 /// once. The user's other sessions end; the one this request was sent in goes on.
 pub async fn confirm_enrolment(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
     headers: HeaderMap,
     ApiJson(body): ApiJson<CodeBody>,
 ) -> ApiResult<Response> {
@@ -268,7 +266,7 @@ async fn confirm(
 /// Turn the signed-in user's second factor off, with their password.
 pub async fn disable(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
     headers: HeaderMap,
     ApiJson(body): ApiJson<PasswordBody>,
 ) -> ApiResult<StatusCode> {
@@ -309,7 +307,7 @@ async fn turn_off(
 /// stop working.
 pub async fn regenerate_recovery_codes(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
     headers: HeaderMap,
     ApiJson(body): ApiJson<PasswordBody>,
 ) -> ApiResult<Response> {

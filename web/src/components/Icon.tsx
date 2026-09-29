@@ -67,6 +67,12 @@ const paths = {
     </g>
   ),
   phone,
+  person: (
+    <>
+      <circle cx="8" cy="5.3" r="2.6" />
+      <path d="M3 13.8c.4-2.7 2.4-4.2 5-4.2s4.6 1.5 5 4.2" />
+    </>
+  ),
   people: (
     <>
       <circle cx="6" cy="5.5" r="2.3" />

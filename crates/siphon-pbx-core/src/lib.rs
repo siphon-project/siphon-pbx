@@ -6,6 +6,7 @@
 //! the API exchanges and read back through the same serde definitions, so there is one shape for
 //! each.
 
+pub mod access;
 pub mod accounts;
 pub mod ai;
 pub mod api_tokens;
@@ -55,6 +56,7 @@ pub mod totp;
 pub mod transcripts;
 pub mod trunk_hosts;
 pub mod trunks;
+pub mod users;
 pub mod views;
 pub mod voice_bots;
 pub mod voice_sessions;
@@ -98,7 +100,7 @@ uuid_id!(
     TenantId
 );
 uuid_id!(
-    /// An administrator account.
+    /// A user of an organisation: an administrator or a member.
     UserId
 );
 uuid_id!(

@@ -197,7 +197,7 @@ pub async fn reset_password(
         ResetFor::User { tenant, email } => {
             let Some(row) = transaction
                 .query_opt(
-                    "SELECT id::text, name, email FROM users
+                    "SELECT id::text, name, email, role FROM users
                      WHERE tenant_id = $1::text::uuid AND lower(email) = lower($2)
                      FOR UPDATE",
                     &[&tenant.as_str(), &email.trim()],
@@ -211,6 +211,7 @@ pub async fn reset_password(
                 tenant_id: tenant.clone(),
                 name: row.get(1),
                 email: row.get(2),
+                role: crate::users::Role::parse(row.get(3))?,
             };
             transaction
                 .execute(

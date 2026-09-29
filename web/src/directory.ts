@@ -31,6 +31,14 @@ let state: Directory = {
 };
 const listeners = new Set<() => void>();
 let loading: Promise<void> | null = null;
+/** Whether whoever is signed in may load it. Every list in it is an administrator's, so for a member each
+ *  would answer admin_only; the app says which before it renders anything that reads the directory. */
+let allowed = true;
+
+/** Say whether the directory may be loaded, before the pages that read it render (see `loadsDirectory`). */
+export function allowDirectory(allow: boolean): void {
+  allowed = allow;
+}
 
 function set(update: Partial<Directory>): void {
   state = { ...state, ...update };
@@ -49,6 +57,7 @@ const loaders: Record<Part, () => Promise<Directory[Part]>> = {
 
 /** Reload some parts of the directory, or all of it. */
 export async function refresh(...parts: Part[]): Promise<void> {
+  if (!allowed) return;
   const wanted = parts.length ? parts : (Object.keys(loaders) as Part[]);
   try {
     const values = await Promise.all(wanted.map((part) => loaders[part]()));
@@ -97,7 +106,7 @@ export function useDirectory(): Directory {
     () => state,
   );
   useEffect(() => {
-    if (!state.loaded && !loading) {
+    if (allowed && !state.loaded && !loading) {
       loading = refresh().finally(() => {
         loading = null;
       });

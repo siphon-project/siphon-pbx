@@ -1169,7 +1169,8 @@ async fn find_passkey(
             client
                 .query_opt(
                     "SELECT passkeys.id::text, passkeys.public_key, passkeys.algorithm, passkeys.sign_count,
-                            passkeys.name, passkeys.rp_id, users.id::text, users.name, users.email
+                            passkeys.name, passkeys.rp_id, users.id::text, users.name, users.email,
+                            users.role
                      FROM passkeys JOIN users ON users.id = passkeys.user_id
                      WHERE passkeys.credential_id = $1 AND passkeys.tenant_id = $2::text::uuid
                      FOR UPDATE OF passkeys",
@@ -1205,6 +1206,7 @@ async fn find_passkey(
             tenant_id: tenant.clone(),
             name: row.get(7),
             email: row.get(8),
+            role: crate::users::Role::parse(row.get(9))?,
         }),
         Site::Operator => Account::Operator(SessionOperator {
             operator_id: OperatorId::new(row.get::<_, String>(6)),

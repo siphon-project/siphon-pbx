@@ -120,7 +120,62 @@ export function Mailboxes() {
   );
 }
 
+/** The voicemail of a member: the mailboxes of the extensions they hold, each with its messages open. The
+ *  list comes from the API, which filters it for them; the directory is an administrator's and is not
+ *  loaded for a member. */
+export function MemberVoicemail() {
+  const [mailboxes, setMailboxes] = useState<Mailbox[] | null>(null);
+  useEffect(() => {
+    let active = true;
+    api.mailboxes.list().then((list) => {
+      if (active) setMailboxes(list);
+    }, toastError);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return (
+    <>
+      <Topbar title="Voicemail" note={mailboxes ? `${mailboxes.length} ${mailboxes.length === 1 ? "mailbox" : "mailboxes"}` : undefined} />
+      <div className="page stack">
+        {mailboxes === null ? (
+          <div className="card">
+            <div className="loading">Loading…</div>
+          </div>
+        ) : mailboxes.length === 0 ? (
+          <div className="card">
+            <Empty title="No voicemail for you yet">
+              <span>You hear the messages left for the extensions you hold. Ask an administrator to give you yours.</span>
+            </Empty>
+          </div>
+        ) : (
+          mailboxes.map((mailbox) => (
+            <section className="stack" key={mailbox.id}>
+              <h2 style={{ fontSize: 15, margin: 0 }}>
+                {mailbox.name}
+                {mailbox.extension ? <span className="mono faint"> · {mailbox.extension}</span> : null}
+              </h2>
+              <Messages mailbox={mailbox} />
+            </section>
+          ))
+        )}
+      </div>
+    </>
+  );
+}
+
 function Inbox({ mailbox, onClose }: { mailbox: Mailbox; onClose: () => void }) {
+  return (
+    <Modal title={mailbox.name} onClose={onClose}>
+      <Messages mailbox={mailbox} />
+    </Modal>
+  );
+}
+
+/** A mailbox's messages, newest first, each with a player and a way to delete it. Polled, since a message
+ *  arrives without anybody here doing anything. */
+function Messages({ mailbox }: { mailbox: Mailbox }) {
   const viewing = useViewing();
   const [messages, setMessages] = useState<VoicemailMessage[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -144,13 +199,13 @@ function Inbox({ mailbox, onClose }: { mailbox: Mailbox; onClose: () => void }) 
       setRevision((value) => value + 1);
     } catch (error) { toastError(error); }
   };
-  if (removing) return <Confirm title="Delete this message?" message="The recording will be permanently deleted." confirm="Delete"
-    onConfirm={() => void remove(removing)} onClose={() => setRemoving(null)} />;
-  return <Modal title={mailbox.name} onClose={onClose}>
+  return <>
+    {removing ? <Confirm title="Delete this message?" message="The recording will be permanently deleted." confirm="Delete"
+      onConfirm={() => void remove(removing)} onClose={() => setRemoving(null)} /> : null}
     <div className="stack">
       {problem ? <div className="notice warn">{problem}</div> : null}
       {messages === null ? <div className="loading">Loading messages…</div> : messages.length === 0 ?
-        <Empty title="No messages yet"><span>Choose this mailbox in a flow's voicemail block to collect messages.</span></Empty> :
+        <Empty title="No messages yet"><span>A message left here shows up as it arrives.</span></Empty> :
         messages.map((message) => <div className="card panel stack" key={message.id}>
           <div><strong>{message.caller_name || message.caller_number || "Unknown caller"}</strong>
             {message.caller_name && message.caller_number ? <span className="muted"> · {message.caller_number}</span> : null}
@@ -176,7 +231,7 @@ function Inbox({ mailbox, onClose }: { mailbox: Mailbox; onClose: () => void }) 
         </div>)}
       {messages?.length === 200 ? <span className="hint">Showing the newest 200 messages. Delete messages to see older ones.</span> : null}
     </div>
-  </Modal>;
+  </>;
 }
 
 function MailboxForm({ mailbox, onClose }: { mailbox?: Mailbox; onClose: () => void }) {

@@ -43,6 +43,32 @@ until the first tagged release.
 - **Behind a reverse proxy, pass Host through unchanged.** A proxy that rewrites Host to one name makes
   every request look like that one site.
 
+## Roles inside an organisation
+
+- **An organisation's users are administrators or members.** An administrator sets the organisation up
+  and manages its people. A member reaches the voicemail of the extensions they hold, and their own
+  account (password, two-step sign-in, passkeys), and nothing else.
+- **Default-deny.** Every API route of an organisation refuses a member with 403 `admin_only` unless it was
+  explicitly opted in; a route added later is an administrator's unless somebody decides otherwise. The
+  routes a member is let into filter what they return in the database query itself, and answer a mailbox
+  or message that is not theirs with 404, exactly as one that does not exist, so nothing says it is there.
+  API tokens and `/mcp` belong to the organisation, not to a person, and only an administrator issues one.
+- **Roles are read with every request**, so a promotion, a demotion or a removal takes effect on the
+  user's very next request, in the session they already have.
+- **An organisation always keeps an administrator.** Demoting or removing the last one is refused, and so
+  is removing yourself. Both, and a check that whoever asks is still an administrator, are made under one
+  database lock per organisation, so two administrators demoting each other at the same moment leave one.
+- **An invite is a one-time link, shown once**, valid for seven days on the organisation's own hostnames
+  only. Only a hash of its token is stored, and the token travels in a request body rather than a URL when
+  it is read or accepted. Inviting the same address again makes an earlier link stop working, and an
+  administrator can withdraw one.
+- **Removing a user ends every session of theirs at once** and deletes their second factor and passkeys.
+  The extensions they held stay, with their phones and mailboxes, held by nobody. Invites, joins, role
+  changes, removals and who holds an extension are in the organisation's audit log.
+- **An operator acting as the organisation is not a member.** It reads what an administrator reads; issuing
+  or withdrawing an invite is refused to it (`secret_in_a_view`, a link outlives the session), and so is
+  removing a user (`destructive_in_a_view`).
+
 ## Several operators
 
 - **Every operator can do everything an operator can**, including inviting and removing other operators.

@@ -5,6 +5,7 @@ use axum::extract::{Path, State};
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
+use siphon_pbx_core::UserId;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::extensions::{self, Extension, ExtensionUpdate, NewExtension};
 use siphon_pbx_core::mailboxes::{self, Mailbox};
@@ -156,4 +157,31 @@ pub async fn revoke_credential(
     .await?;
     tracing::info!(organisation = %user.tenant_id, extension = %number, "SIP credential revoked");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Who holds an extension, as set: a user of the organisation, or null for nobody.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HolderBody {
+    holder: Option<UserId>,
+}
+
+/// Say who holds the extension, or that nobody does. The holder sees its mailbox's messages when they are
+/// a member; an administrator sees them anyway.
+pub async fn set_holder(
+    State(state): State<AppState>,
+    acting: Acting,
+    Path(number): Path<String>,
+    ApiJson(body): ApiJson<HolderBody>,
+) -> ApiResult<Json<Extension>> {
+    Ok(Json(
+        extensions::set_holder(
+            &state.database,
+            acting.audit_actor(),
+            acting.organisation(),
+            &ExtensionId::from(number),
+            body.holder.as_ref(),
+        )
+        .await?,
+    ))
 }

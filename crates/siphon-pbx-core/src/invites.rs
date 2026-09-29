@@ -187,8 +187,8 @@ pub async fn accept(
         .await?;
     let user: String = transaction
         .query_one(
-            "INSERT INTO users (tenant_id, email, name, password_hash)
-             VALUES ($1::text::uuid, $2, $3, $4) RETURNING id::text",
+            "INSERT INTO users (tenant_id, email, name, password_hash, role)
+             VALUES ($1::text::uuid, $2, $3, $4, 'admin') RETURNING id::text",
             &[&tenant.as_str(), &email, &name, &password_hash],
         )
         .await
@@ -219,6 +219,7 @@ pub async fn accept(
         tenant_id: tenant.clone(),
         name,
         email,
+        role: crate::users::Role::Admin,
     };
     audit::record(
         &transaction,

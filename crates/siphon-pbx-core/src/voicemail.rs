@@ -1,5 +1,6 @@
 //! Completed voicemail audio, owned by the mailbox's organisation.
 
+use crate::access::{Viewer, visible_mailbox};
 use crate::message_waiting::{self, Notifier};
 use crate::{Error, TenantId, db::Database, error::Result, is_uuid, wav};
 use serde::Serialize;
@@ -74,17 +75,23 @@ fn check(mailbox: &MailboxId, message: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The messages in a mailbox `viewer` may see, newest first. A mailbox they may not see is not found,
+/// exactly as one that does not exist, so the answer tells a member nothing about anybody else's.
 pub async fn list(
     database: &Database,
-    tenant: &TenantId,
+    viewer: &Viewer,
     mailbox: &MailboxId,
 ) -> Result<Vec<Message>> {
     check(mailbox, None)?;
+    let tenant = viewer.tenant();
     let connection = database.get().await?;
     if connection
         .query_opt(
-            "SELECT 1 FROM mailboxes WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
-            &[&tenant.as_str(), &mailbox.as_str()],
+            &format!(
+                "SELECT 1 FROM mailboxes WHERE {} AND mailboxes.id = $3::text::uuid",
+                visible_mailbox(1, 2)
+            ),
+            &[&tenant.as_str(), &viewer.member(), &mailbox.as_str()],
         )
         .await?
         .is_none()
@@ -118,17 +125,30 @@ pub async fn list(
 /// ([`message_waiting`]). One statement, so the mark cannot be lost between reading and setting. The
 /// phones are then told what the mailbox holds, whether or not this message was the last unheard one:
 /// what they are sent is the summary itself, so a second identical one costs a NOTIFY and no more.
+///
+/// Only in a mailbox `viewer` may see: any other is not found, exactly as a message that does not exist.
 pub async fn audio(
     database: &Database,
     notifier: Option<&Notifier>,
-    tenant: &TenantId,
+    viewer: &Viewer,
     mailbox: &MailboxId,
     message: &str,
 ) -> Result<Vec<u8>> {
     check(mailbox, Some(message))?;
+    let tenant = viewer.tenant();
     let connection = database.get().await?;
-    let row = connection.query_opt("UPDATE voicemail_messages SET heard = true WHERE tenant_id = $1::text::uuid AND mailbox_id = $2::text::uuid AND id = $3::text::uuid RETURNING audio",
-        &[&tenant.as_str(), &mailbox.as_str(), &message]).await?
+    let row = connection
+        .query_opt(
+            &format!(
+                "UPDATE voicemail_messages SET heard = true
+                 WHERE tenant_id = $1::text::uuid AND mailbox_id = $3::text::uuid AND id = $4::text::uuid
+                   AND mailbox_id IN (SELECT mailboxes.id FROM mailboxes WHERE {})
+                 RETURNING audio",
+                visible_mailbox(1, 2)
+            ),
+            &[&tenant.as_str(), &viewer.member(), &mailbox.as_str(), &message],
+        )
+        .await?
         .ok_or(Error::NotFound("voicemail message"))?;
     drop(connection);
     message_waiting::mailbox_changed(database, notifier, tenant, mailbox).await;
@@ -137,17 +157,30 @@ pub async fn audio(
 
 /// Delete a message, and tell the phones what the mailbox holds now: deleting the last unheard message
 /// is what puts the light out for someone who cleared their inbox without listening.
+///
+/// Only in a mailbox `viewer` may see: any other is not found, exactly as a message that does not exist.
 pub async fn delete(
     database: &Database,
     notifier: Option<&Notifier>,
-    tenant: &TenantId,
+    viewer: &Viewer,
     mailbox: &MailboxId,
     message: &str,
 ) -> Result<()> {
     check(mailbox, Some(message))?;
+    let tenant = viewer.tenant();
     let connection = database.get().await?;
-    if connection.execute("DELETE FROM voicemail_messages WHERE tenant_id = $1::text::uuid AND mailbox_id = $2::text::uuid AND id = $3::text::uuid",
-        &[&tenant.as_str(), &mailbox.as_str(), &message]).await? == 0 {
+    let deleted = connection
+        .execute(
+            &format!(
+                "DELETE FROM voicemail_messages
+                 WHERE tenant_id = $1::text::uuid AND mailbox_id = $3::text::uuid AND id = $4::text::uuid
+                   AND mailbox_id IN (SELECT mailboxes.id FROM mailboxes WHERE {})",
+                visible_mailbox(1, 2)
+            ),
+            &[&tenant.as_str(), &viewer.member(), &mailbox.as_str(), &message],
+        )
+        .await?;
+    if deleted == 0 {
         return Err(Error::NotFound("voicemail message"));
     }
     drop(connection);

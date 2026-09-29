@@ -192,6 +192,11 @@ pub fn router(state: AppState) -> Router {
         // organisation's own hostname. No session of any kind is needed: the token in the body is the
         // whole authorisation, and it works once.
         .route("/view", post(routes::system::exchange_view))
+        // Where somebody invited to join an organisation reads their invite and creates their account, on
+        // the organisation's own hostname. No session is needed: the token in the body is the whole
+        // authorisation, and it works once.
+        .route("/join/invite", post(routes::users::join_invite))
+        .route("/join", post(routes::users::join))
         .route("/operator/setup", post(routes::operator::setup))
         // Where an invited operator reads their invite and creates their account. No session is
         // needed: the token in the body is the whole authorisation, and it works once.
@@ -307,6 +312,14 @@ pub fn router(state: AppState) -> Router {
             get(routes::system::outbound_flow).put(routes::system::set_outbound_flow),
         )
         .route("/system", get(routes::system::system))
+        .route("/users", get(routes::users::list))
+        .route("/users/invites", post(routes::users::invite))
+        .route(
+            "/users/invites/{id}",
+            delete(routes::users::withdraw_invite),
+        )
+        .route("/users/{id}/role", put(routes::users::set_role))
+        .route("/users/{id}", delete(routes::users::remove))
         .route("/audit", get(routes::audit::list))
         .route(
             "/tokens",
@@ -330,6 +343,10 @@ pub fn router(state: AppState) -> Router {
             "/extensions/{number}/credential",
             post(routes::extensions::issue_credential)
                 .delete(routes::extensions::revoke_credential),
+        )
+        .route(
+            "/extensions/{number}/holder",
+            put(routes::extensions::set_holder),
         )
         .route(
             "/extensions/{number}/mailbox",

@@ -1,0 +1,180 @@
+//! `/users`: an organisation's people, their roles, and the one-time links that add somebody; and
+//! `/join`, where somebody opens such a link.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use serde::{Deserialize, Serialize};
+use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::users::{self, Joining, People, Role, User, UserInviteDetails};
+use siphon_pbx_core::{Error, UserId, hostnames, sessions};
+
+use crate::AppState;
+use crate::error::ApiResult;
+use crate::routes::system::signed_in;
+use crate::session::{Acting, ApiJson, Destroying, HandlingASecret};
+use crate::site::TenantSite;
+
+/// Everybody in the organisation, with the extensions each holds, and the invites nobody has used yet.
+pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<Json<People>> {
+    Ok(Json(
+        users::list(&state.database, acting.organisation()).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InviteRequest {
+    email: String,
+    role: Role,
+}
+
+/// An invite just made, with the link that is shown this once.
+#[derive(Serialize)]
+pub struct Invitation {
+    id: String,
+    email: String,
+    role: Role,
+    expires_at: jiff::Timestamp,
+    link: String,
+}
+
+/// Invite somebody to join the organisation as an administrator or a member. The link opens the join
+/// page on the organisation's first hostname and carries a token that is not kept, so this is the only
+/// time it is shown, and the answer must not be cached.
+///
+/// [`HandlingASecret`]: the link is a way in that goes on working after any operator session ends, so an
+/// operator acting as the organisation is refused, as for any other credential.
+pub async fn invite(
+    State(state): State<AppState>,
+    HandlingASecret(user): HandlingASecret,
+    ApiJson(body): ApiJson<InviteRequest>,
+) -> ApiResult<impl IntoResponse> {
+    let tenant = &user.tenant_id;
+    let hostname = hostnames::list(&state.database, tenant)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            Error::Conflict("the organisation has no hostname to open the link on".to_owned())
+        })?;
+    let issued = users::invite(
+        &state.database,
+        Actor::User(&user),
+        tenant,
+        &body.email,
+        body.role,
+    )
+    .await?;
+    tracing::info!(organisation = %tenant, user = %user.user_id, role = issued.role.as_str(), "user invite issued");
+    let link = state
+        .public_address
+        .link(&hostname, &format!("/join?invite={}", issued.token));
+    Ok((
+        StatusCode::CREATED,
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(Invitation {
+            id: issued.id,
+            email: issued.email,
+            role: issued.role,
+            expires_at: issued.expires_at,
+            link,
+        }),
+    ))
+}
+
+/// Withdraw an invite nobody has used yet: its link stops working. [`HandlingASecret`], as issuing it is.
+pub async fn withdraw_invite(
+    State(state): State<AppState>,
+    HandlingASecret(user): HandlingASecret,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    users::withdraw_invite(&state.database, Actor::User(&user), &user.tenant_id, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleBody {
+    role: Role,
+}
+
+/// Make a user an administrator or a member. The organisation's last administrator stays one.
+pub async fn set_role(
+    State(state): State<AppState>,
+    acting: Acting,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<RoleBody>,
+) -> ApiResult<Json<User>> {
+    let changed = users::set_role(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        &UserId::new(id),
+        body.role,
+    )
+    .await?;
+    tracing::info!(organisation = %acting.organisation(), user = %changed.id, role = changed.role.as_str(), "role changed");
+    Ok(Json(changed))
+}
+
+/// Remove a user from the organisation: their sessions end at once, and the extensions they held stay,
+/// held by nobody. Nobody removes themselves, and the last administrator stays.
+pub async fn remove(
+    State(state): State<AppState>,
+    Destroying(user): Destroying,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let removed = UserId::new(id);
+    users::remove(&state.database, &user, &user.tenant_id, &removed).await?;
+    tracing::info!(organisation = %user.tenant_id, user = %user.user_id, %removed, "user removed");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinInviteBody {
+    invite: String,
+}
+
+/// What an invite to join the organisation says, for the join page. No session is needed; the token
+/// travels in the body rather than the URL, so it stays out of access logs.
+pub async fn join_invite(
+    State(state): State<AppState>,
+    TenantSite(tenant): TenantSite,
+    ApiJson(body): ApiJson<JoinInviteBody>,
+) -> ApiResult<Json<UserInviteDetails>> {
+    Ok(Json(
+        users::peek_invite(&state.database, &tenant, body.invite.trim()).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinBody {
+    invite: String,
+    name: String,
+    password: String,
+}
+
+/// Accept an invite to join the organisation: create the account with the invite's address and role,
+/// and sign the new user in.
+pub async fn join(
+    State(state): State<AppState>,
+    TenantSite(tenant): TenantSite,
+    ApiJson(body): ApiJson<JoinBody>,
+) -> ApiResult<impl IntoResponse> {
+    let joining = Joining {
+        name: body.name,
+        password: body.password,
+    };
+    let user = users::accept_invite(&state.database, &tenant, body.invite.trim(), &joining).await?;
+    tracing::info!(organisation = %tenant, %user, "a user joined through an invite");
+    let session = sessions::start(&state.database, &user).await?;
+    Ok((
+        StatusCode::CREATED,
+        signed_in(&state, &tenant, &session.token).await?,
+    ))
+}

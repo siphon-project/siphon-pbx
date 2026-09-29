@@ -191,3 +191,19 @@ export function AccountMenu(account: Account) {
     </div>
   );
 }
+
+/** The same actions on a page of their own, as buttons, for the account page. */
+export function AccountActions(account: Account) {
+  const { leaving, settings, signOut, dialog } = useAccountActions(account);
+  return (
+    <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+      {[...settings, signOut].map((action) => (
+        <button key={action.label} className="btn" type="button" disabled={leaving} onClick={action.run}>
+          <Icon name={action.icon} />
+          {action.label}
+        </button>
+      ))}
+      {dialog}
+    </div>
+  );
+}

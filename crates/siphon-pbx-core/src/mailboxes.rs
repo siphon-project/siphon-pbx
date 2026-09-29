@@ -6,6 +6,7 @@ use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId};
 use siphon_pbx_flow::model::Reference;
 use tokio_postgres::GenericClient;
 
+use crate::access::{Viewer, visible_mailbox};
 use crate::audit::{self, Actor};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
@@ -191,15 +192,17 @@ pub async fn create_for_extension(
     Ok(mailbox)
 }
 
-/// All mailboxes, by name.
-pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Mailbox>> {
+/// The mailboxes `viewer` may see, by name: every one for an administrator, the mailboxes of the
+/// extensions they hold for a member.
+pub async fn list(database: &Database, viewer: &Viewer) -> Result<Vec<Mailbox>> {
     let connection = database.get().await?;
     let rows = connection
         .query(
             &format!(
-                "SELECT {COLUMNS} FROM mailboxes WHERE tenant_id = $1::text::uuid ORDER BY name"
+                "SELECT {COLUMNS} FROM mailboxes WHERE {} ORDER BY name",
+                visible_mailbox(1, 2)
             ),
-            &[&tenant.as_str()],
+            &[&viewer.tenant().as_str(), &viewer.member()],
         )
         .await?;
     Ok(rows.iter().map(from_row).collect())

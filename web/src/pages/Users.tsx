@@ -1,0 +1,300 @@
+// The organisation's people: who can sign in, whether each is an administrator or a member, which
+// extensions each holds, and the one-time links that add somebody. An administrator's page.
+
+import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { api } from "../api/client";
+import type { Me, OrganisationUser, People, Role, UserInvitation } from "../api/types";
+import { Field } from "../components/Fields";
+import { Icon } from "../components/Icon";
+import { Confirm, Modal } from "../components/Modal";
+import { Topbar } from "../components/Page";
+import { toast, toastError } from "../components/Toasts";
+import { avatarTint, day, initials } from "../format";
+import { unavailable, useViewing } from "../view";
+
+const EMAIL = /^[^@\s]+@[^@\s]+$/;
+
+const ROLE_NAMES: Record<Role, string> = { admin: "Administrator", member: "Member" };
+
+export function Users({ me }: { me: Me }) {
+  const viewing = useViewing();
+  const [people, setPeople] = useState<People | null>(null);
+  const [inviting, setInviting] = useState(false);
+  const [removing, setRemoving] = useState<OrganisationUser | null>(null);
+
+  const load = useCallback(() => {
+    api.users.list().then(setPeople, toastError);
+  }, []);
+  useEffect(load, [load]);
+
+  const setRole = async (user: OrganisationUser, role: Role) => {
+    try {
+      await api.users.setRole(user.id, role);
+      toast(`${user.name} is now ${role === "admin" ? "an administrator" : "a member"}`);
+    } catch (error) {
+      toastError(error);
+    }
+    load();
+  };
+
+  const remove = async (user: OrganisationUser) => {
+    try {
+      await api.users.remove(user.id);
+      toast(`${user.name} removed`);
+    } catch (error) {
+      toastError(error);
+    }
+    load();
+  };
+
+  const withdraw = async (id: string, email: string) => {
+    try {
+      await api.users.withdrawInvite(id);
+      toast(`The invite for ${email} no longer works`);
+    } catch (error) {
+      toastError(error);
+    }
+    load();
+  };
+
+  const administrators = people?.users.filter((user) => user.role === "admin").length ?? 0;
+
+  return (
+    <>
+      <Topbar
+        title="Users"
+        note={people ? `${people.users.length} in ${me.organisation.name}` : undefined}
+        actions={
+          <button className="btn primary" type="button" {...unavailable(viewing, "secret")} onClick={() => setInviting(true)}>
+            <Icon name="plus" size={14} strokeWidth={1.8} />
+            Invite someone
+          </button>
+        }
+      />
+      <div className="page stack">
+        <div className="card table-card">
+          {!people ? (
+            <div className="loading">Loading…</div>
+          ) : (
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Person</th>
+                  <th style={{ width: 170 }}>Role</th>
+                  <th style={{ width: 180 }}>Extensions</th>
+                  <th style={{ width: 120 }}>Since</th>
+                  <th style={{ width: 100 }} />
+                </tr>
+              </thead>
+              <tbody>
+                {people.users.map((user) => {
+                  const yourself = user.id === me.user?.user_id;
+                  // The last administrator stays one: the API refuses it too, this says why before anybody tries.
+                  const lastAdministrator = user.role === "admin" && administrators === 1;
+                  return (
+                    <tr key={user.id}>
+                      <td>
+                        <span className="row" style={{ gap: 10 }}>
+                          <span className="avatar" style={avatarTint(user.email)}>
+                            {initials(user.name)}
+                          </span>
+                          <span>
+                            <span style={{ fontWeight: 500, display: "block" }}>{user.name}</span>
+                            <span className="mono faint" style={{ fontSize: 12 }}>
+                              {user.email}
+                            </span>
+                          </span>
+                        </span>
+                      </td>
+                      <td>
+                        <select
+                          className="select"
+                          aria-label={`${user.name}'s role`}
+                          value={user.role}
+                          disabled={lastAdministrator}
+                          title={lastAdministrator ? "The organisation's only administrator stays one. Make somebody else one first." : undefined}
+                          onChange={(event) => void setRole(user, event.target.value as Role)}
+                        >
+                          <option value="admin">{ROLE_NAMES.admin}</option>
+                          <option value="member">{ROLE_NAMES.member}</option>
+                        </select>
+                      </td>
+                      <td className="mono muted">
+                        {user.extensions.length ? user.extensions.join(", ") : <span className="faint">none</span>}
+                      </td>
+                      <td className="mono muted">{day(user.created_at)}</td>
+                      <td className="actions">
+                        {yourself ? (
+                          <span className="pill idle">You</span>
+                        ) : (
+                          <button
+                            className="link danger"
+                            type="button"
+                            disabled={lastAdministrator}
+                            {...unavailable(viewing, "destructive")}
+                            onClick={() => setRemoving(user)}
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+        {people && people.invites.length > 0 ? (
+          <div className="card table-card">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Invited</th>
+                  <th style={{ width: 170 }}>As</th>
+                  <th style={{ width: 180 }}>By</th>
+                  <th style={{ width: 120 }}>Until</th>
+                  <th style={{ width: 100 }} />
+                </tr>
+              </thead>
+              <tbody>
+                {people.invites.map((invite) => (
+                  <tr key={invite.id}>
+                    <td className="mono">{invite.email}</td>
+                    <td className="muted">{ROLE_NAMES[invite.role]}</td>
+                    <td className="muted">{invite.invited_by ?? <span className="faint">nobody here now</span>}</td>
+                    <td className="mono muted">{day(invite.expires_at)}</td>
+                    <td className="actions">
+                      <button
+                        className="link danger"
+                        type="button"
+                        {...unavailable(viewing, "secret")}
+                        onClick={() => void withdraw(invite.id, invite.email)}
+                      >
+                        Withdraw
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
+        <p className="faint" style={{ fontSize: 12.5, margin: 0 }}>
+          An administrator sets the organisation up. A member signs in to hear the voicemail of the extensions they
+          hold, and nothing else; give them an extension on the Extensions page.
+        </p>
+      </div>
+      {inviting ? (
+        <InviteUser
+          onClose={() => {
+            setInviting(false);
+            load();
+          }}
+        />
+      ) : null}
+      {removing ? (
+        <Confirm
+          title={`Remove ${removing.name}?`}
+          message={`${removing.email} is signed out everywhere at once and can no longer sign in here.${
+            removing.extensions.length
+              ? ` ${removing.extensions.length === 1 ? "Extension" : "Extensions"} ${removing.extensions.join(", ")} stay${removing.extensions.length === 1 ? "s" : ""}, with ${removing.extensions.length === 1 ? "its" : "their"} phone and mailbox, held by nobody.`
+              : ""
+          }`}
+          confirm="Remove"
+          onConfirm={() => void remove(removing)}
+          onClose={() => setRemoving(null)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function InviteUser({ onClose }: { onClose: () => void }) {
+  const [email, setEmail] = useState("");
+  const [role, setRole] = useState<Role>("member");
+  const [invitation, setInvitation] = useState<UserInvitation | null>(null);
+  const [busy, setBusy] = useState(false);
+  const canCopy = window.isSecureContext && typeof navigator.clipboard?.writeText === "function";
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      setInvitation(await api.users.invite(email.trim(), role));
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copy = async (link: string) => {
+    try {
+      await navigator.clipboard.writeText(link);
+      toast("Invite link copied");
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
+  return (
+    <Modal title="Invite someone" onClose={onClose}>
+      {invitation ? (
+        <div className="stack">
+          <div className="notice ok">
+            <Icon name="check" />
+            <span>
+              Send this link to {invitation.email}. It works once, until {day(invitation.expires_at)}, and is not shown
+              again.
+            </span>
+          </div>
+          <div className="row">
+            <input className="input mono" readOnly value={invitation.link} onFocus={(event) => event.currentTarget.select()} aria-label="Invite link" />
+            {canCopy ? (
+              <button className="btn" type="button" onClick={() => void copy(invitation.link)}>
+                Copy
+              </button>
+            ) : null}
+          </div>
+          <div className="panel-foot">
+            <button className="btn primary" type="button" onClick={onClose}>
+              Done
+            </button>
+          </div>
+        </div>
+      ) : (
+        <form className="stack" onSubmit={submit}>
+          <p className="muted" style={{ margin: 0 }}>
+            The link opens this organisation's address, where they choose their name and password. It works once and
+            expires after a week. Inviting the same address again makes an earlier link stop working.
+          </p>
+          <Field label="E-mail address" hint="They sign in with this.">
+            <input className="input" type="email" placeholder="name@example.com" value={email} onChange={(event) => setEmail(event.target.value)} autoFocus />
+          </Field>
+          <Field
+            label="Role"
+            hint={
+              role === "admin"
+                ? "Sets the organisation up: phones, numbers, call flows, and its people."
+                : "Hears the voicemail of the extensions they hold, and nothing else."
+            }
+          >
+            <select className="select" value={role} onChange={(event) => setRole(event.target.value as Role)}>
+              <option value="member">{ROLE_NAMES.member}</option>
+              <option value="admin">{ROLE_NAMES.admin}</option>
+            </select>
+          </Field>
+          <div className="panel-foot" style={{ marginTop: 4 }}>
+            <button className="btn" type="button" onClick={onClose}>
+              Cancel
+            </button>
+            <button className="btn primary" type="submit" disabled={busy || !EMAIL.test(email.trim())}>
+              Make invite link
+            </button>
+          </div>
+        </form>
+      )}
+    </Modal>
+  );
+}

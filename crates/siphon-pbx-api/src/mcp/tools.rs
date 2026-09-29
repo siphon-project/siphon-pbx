@@ -8,6 +8,7 @@
 use axum::http::StatusCode;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::api_tokens::{Scope, TokenGrant};
 use siphon_pbx_core::extensions::{self, Extension};
 use siphon_pbx_core::flows::{self, FlowSummary};
@@ -471,7 +472,8 @@ async fn run(
         Kind::ListDirectory => Ok(Content::Directory {
             extensions: extensions::list(database, tenant).await?,
             prompts: prompts::list(database, tenant).await?,
-            mailboxes: mailboxes::list(database, tenant).await?,
+            // A token is the organisation's, not a person's: it reads every mailbox.
+            mailboxes: mailboxes::list(database, &Viewer::Everything(tenant.clone())).await?,
             schedules: schedules::list(database, tenant, jiff::Timestamp::now()).await?,
             toggles: toggles::list(database, tenant).await?,
             queues: queues::list(database, tenant).await?,

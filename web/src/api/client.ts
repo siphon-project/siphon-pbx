@@ -43,6 +43,9 @@ import type {
   OperatorRecord,
   OutboundFlowState,
   Organisation,
+  OrganisationUser,
+  People,
+  Role,
   OrganisationRecord,
   OrganisationSystem,
   OverrideReset,
@@ -69,6 +72,8 @@ import type {
   Trunk,
   TrunkRegistration,
   TrunkSettings,
+  UserInvitation,
+  UserInviteDetails,
   Validation,
   ViewLink,
   VoiceBot,
@@ -225,6 +230,19 @@ export const api = {
   signOut: () => remove("/session"),
   /** Open a one-time link from the operator console: the token travels in a body, as an invite does. */
   enterView: (token: string) => post<Me>("/view", { token }),
+  /** What an invite to join the organisation says; needs no session, and the token travels in a body. */
+  joinInvite: (invite: string) => post<UserInviteDetails>("/join/invite", { invite }),
+  /** Accept an invite to join the organisation and be signed in as the new user. */
+  join: (invite: string, name: string, password: string) => post<Me>("/join", { invite, name, password }),
+  /** The organisation's people: an administrator's. Taking the last administrator away is a 409. */
+  users: {
+    list: () => get<People>("/users"),
+    /** The link opens the join page on the organisation's hostname and is shown this once. */
+    invite: (email: string, role: Role) => post<UserInvitation>("/users/invites", { email, role }),
+    withdrawInvite: (id: string) => remove(`/users/invites/${segment(id)}`),
+    setRole: (id: string, role: Role) => put<OrganisationUser>(`/users/${segment(id)}/role`, { role }),
+    remove: (id: string) => remove(`/users/${segment(id)}`),
+  },
   secondFactor: secondFactor("/session"),
   passkeys: passkeys("/session"),
   /** Ends every other session of the account; this one goes on. A wrong current password is a 403. */
@@ -304,6 +322,9 @@ export const api = {
     createMailbox: (number: string) => post<Mailbox>(`/extensions/${segment(number)}/mailbox`, {}),
     /** Which extensions' phones are registered right now; one not listed is offline. */
     registrations: () => get<ExtensionRegistration[]>("/extensions/registrations"),
+    /** Who holds the extension, or null for nobody. */
+    setHolder: (number: string, holder: string | null) =>
+      put<Extension>(`/extensions/${segment(number)}/holder`, { holder }),
   },
 
   /** The organisation's API tokens, which programs use to reach its MCP endpoint. */

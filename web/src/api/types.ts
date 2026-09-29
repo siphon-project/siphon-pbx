@@ -38,10 +38,61 @@ export interface DiallingPlanState {
   plan: NumberPlan | null;
 }
 
+/** What a user of an organisation may do: an administrator sets it up, a member reaches only what is
+ *  theirs. The API is what enforces it; the app only decides what to offer. */
+export type Role = "admin" | "member";
+
+/** The signed-in user of an organisation. */
 export interface User {
   user_id: string;
   name: string;
   email: string;
+  role: Role;
+  /** The extensions they hold, by number: a member's voicemail is theirs. */
+  extensions: string[];
+}
+
+/** A user as the organisation's list of people shows them. */
+export interface OrganisationUser {
+  id: string;
+  name: string;
+  email: string;
+  role: Role;
+  extensions: string[];
+  created_at: string;
+}
+
+/** An invite to join the organisation that nobody has used yet. Its link is never shown again. */
+export interface OpenInvite {
+  id: string;
+  email: string;
+  role: Role;
+  /** The administrator who made it, while they are still a user here. */
+  invited_by: string | null;
+  expires_at: string;
+}
+
+/** Everybody in the organisation, and everybody invited to it. */
+export interface People {
+  users: OrganisationUser[];
+  invites: OpenInvite[];
+}
+
+/** An invite to join the organisation just made, with the link shown this once. */
+export interface UserInvitation {
+  id: string;
+  email: string;
+  role: Role;
+  expires_at: string;
+  link: string;
+}
+
+/** What an invite to join the organisation says, read before it is accepted. */
+export interface UserInviteDetails {
+  email: string;
+  role: Role;
+  organisation: Organisation;
+  expires_at: string;
 }
 
 export interface Me {
@@ -245,6 +296,8 @@ export interface Extension {
   name: string;
   /** The mailbox of its own, or null when an administrator took it away. */
   mailbox: string | null;
+  /** The user who holds it, or null when nobody does. */
+  holder: string | null;
 }
 
 /** An extension as created. It gets a mailbox of its own unless `voicemail` says otherwise. */

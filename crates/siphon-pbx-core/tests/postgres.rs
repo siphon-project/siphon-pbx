@@ -8,6 +8,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use serde_json::{Value, json};
+use siphon_pbx_core::access::Viewer;
 use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged, ResetFor};
 use siphon_pbx_core::ai::providers::{
     self as providers, ApiKey, Capability, Hosting, ModelSettings, ProviderKind, ProviderSettings,
@@ -52,7 +53,9 @@ use siphon_pbx_core::trunks::{
     self, Authentication, Direction, DiversionHeaders, Identification, Password, Transport, Trunk,
     TrunkSettings,
 };
+use siphon_pbx_core::users;
 use siphon_pbx_core::views::{self, Viewing};
+use siphon_pbx_core::voicemail;
 use siphon_pbx_core::webauthn::Refusal;
 use siphon_pbx_core::{
     AiModelId, AiProviderId, AiVoiceId, ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId,
@@ -973,7 +976,9 @@ async fn every_extension_has_a_mailbox_of_its_own_that_follows_its_name() {
         created.iter().all(|extension| extension.mailbox.is_some()),
         "{created:?}"
     );
-    let mailboxes = mailboxes::list(database, &tenant).await.expect("mailboxes");
+    let mailboxes = mailboxes::list(database, &everything(&tenant))
+        .await
+        .expect("mailboxes");
     let alex = mailboxes
         .iter()
         .find(|mailbox| mailbox.extension.as_ref() == Some(&ExtensionId::from("201")))
@@ -1004,7 +1009,9 @@ async fn every_extension_has_a_mailbox_of_its_own_that_follows_its_name() {
     .await
     .expect("rename");
     assert_eq!(renamed.mailbox.as_ref(), Some(&alex.id));
-    let after = mailboxes::list(database, &tenant).await.expect("mailboxes");
+    let after = mailboxes::list(database, &everything(&tenant))
+        .await
+        .expect("mailboxes");
     assert!(
         after
             .iter()
@@ -1093,7 +1100,7 @@ async fn every_extension_has_a_mailbox_of_its_own_that_follows_its_name() {
     )
     .await
     .expect("a namesake");
-    let names: Vec<String> = mailboxes::list(database, &tenant)
+    let names: Vec<String> = mailboxes::list(database, &everything(&tenant))
         .await
         .expect("mailboxes")
         .into_iter()
@@ -1109,7 +1116,6 @@ async fn every_extension_has_a_mailbox_of_its_own_that_follows_its_name() {
 
 #[tokio::test]
 async fn an_extensions_mailbox_goes_with_it_unless_a_flow_records_into_it() {
-    use siphon_pbx_core::voicemail;
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     let administrator = the_administrator(&test, &tenant).await;
@@ -1138,7 +1144,7 @@ async fn an_extensions_mailbox_goes_with_it_unless_a_flow_records_into_it() {
     .await
     .expect("a message");
     assert_eq!(
-        voicemail::list(database, &tenant, &mailbox)
+        voicemail::list(database, &everything(&tenant), &mailbox)
             .await
             .expect("inbox")
             .len(),
@@ -1173,7 +1179,7 @@ async fn an_extensions_mailbox_goes_with_it_unless_a_flow_records_into_it() {
         .await
         .expect("the extension goes");
     assert!(
-        mailboxes::list(database, &tenant)
+        mailboxes::list(database, &everything(&tenant))
             .await
             .expect("mailboxes")
             .iter()
@@ -1181,7 +1187,7 @@ async fn an_extensions_mailbox_goes_with_it_unless_a_flow_records_into_it() {
         "the mailbox goes with the extension"
     );
     assert!(matches!(
-        voicemail::list(database, &tenant, &mailbox).await,
+        voicemail::list(database, &everything(&tenant), &mailbox).await,
         Err(Error::NotFound(_))
     ));
     test.finish().await.expect("cleanup");
@@ -1223,15 +1229,15 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 36 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // to 37 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
     // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
     // headers a trunk sends, the recognisers and language models on those providers, the legs a call
     // placed, where its voice bot is, where a call's transcript is kept, the blocks of numbers a flow
-    // claims, an operator's way into an organisation, and the invites that bring in another operator.
-    // No mailbox reads any of them.
+    // claims, an operator's way into an organisation, the invites that bring in another operator, and
+    // an organisation's roles with the extensions its users hold. No mailbox reads any of them.
     assert_eq!(
         report.applied,
-        vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
+        vec![23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37]
     );
     drop(connection);
 
@@ -1242,7 +1248,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
         listed.iter().all(|extension| extension.mailbox.is_some()),
         "{listed:?}"
     );
-    let mailboxes = mailboxes::list(&test.database, &tenant)
+    let mailboxes = mailboxes::list(&test.database, &everything(&tenant))
         .await
         .expect("mailboxes");
     // Three: the two the migration made and the one that was there, which keeps its name and
@@ -1385,7 +1391,6 @@ async fn prompts_keep_their_audio_and_length() {
 
 #[tokio::test]
 async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages() {
-    use siphon_pbx_core::voicemail;
     let (test, tenant, _) = set_up().await;
     let administrator = the_administrator(&test, &tenant).await;
     let mailbox = mailboxes::create(
@@ -1414,7 +1419,7 @@ async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages()
             .is_err()
     );
     assert!(
-        voicemail::list(&test.database, &tenant, &mailbox.id)
+        voicemail::list(&test.database, &everything(&tenant), &mailbox.id)
             .await
             .unwrap()
             .is_empty()
@@ -1429,7 +1434,7 @@ async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages()
     voicemail::save(&test.database, None, &recording, &audio)
         .await
         .unwrap();
-    let messages = voicemail::list(&test.database, &tenant, &mailbox.id)
+    let messages = voicemail::list(&test.database, &everything(&tenant), &mailbox.id)
         .await
         .unwrap();
     assert_eq!(messages.len(), 1, "completion is idempotent");
@@ -1437,35 +1442,68 @@ async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages()
     assert_eq!(message.caller_number.as_deref(), Some("+15550142"));
     assert_eq!(message.duration_ms, 1500);
     assert_eq!(
-        voicemail::audio(&test.database, None, &tenant, &mailbox.id, &message.id)
-            .await
-            .unwrap(),
+        voicemail::audio(
+            &test.database,
+            None,
+            &everything(&tenant),
+            &mailbox.id,
+            &message.id
+        )
+        .await
+        .unwrap(),
         audio
     );
     let other = TenantId::new("11111111-1111-1111-1111-111111111111");
     assert!(matches!(
-        voicemail::list(&test.database, &other, &mailbox.id).await,
+        voicemail::list(&test.database, &everything(&other), &mailbox.id).await,
         Err(Error::NotFound(_))
     ));
     assert!(matches!(
-        voicemail::audio(&test.database, None, &other, &mailbox.id, &message.id).await,
+        voicemail::audio(
+            &test.database,
+            None,
+            &everything(&other),
+            &mailbox.id,
+            &message.id
+        )
+        .await,
         Err(Error::NotFound(_))
     ));
     assert!(matches!(
-        voicemail::delete(&test.database, None, &other, &mailbox.id, &message.id).await,
+        voicemail::delete(
+            &test.database,
+            None,
+            &everything(&other),
+            &mailbox.id,
+            &message.id
+        )
+        .await,
         Err(Error::NotFound(_))
     ));
-    voicemail::delete(&test.database, None, &tenant, &mailbox.id, &message.id)
-        .await
-        .unwrap();
+    voicemail::delete(
+        &test.database,
+        None,
+        &everything(&tenant),
+        &mailbox.id,
+        &message.id,
+    )
+    .await
+    .unwrap();
     assert!(
-        voicemail::list(&test.database, &tenant, &mailbox.id)
+        voicemail::list(&test.database, &everything(&tenant), &mailbox.id)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(matches!(
-        voicemail::audio(&test.database, None, &tenant, &mailbox.id, &message.id).await,
+        voicemail::audio(
+            &test.database,
+            None,
+            &everything(&tenant),
+            &mailbox.id,
+            &message.id
+        )
+        .await,
         Err(Error::NotFound(_))
     ));
     test.finish().await.unwrap();
@@ -1474,7 +1512,7 @@ async fn voicemail_keeps_completed_audio_isolates_tenants_and_deletes_messages()
 #[tokio::test]
 async fn a_phones_summary_is_the_mailbox_its_extension_owns_and_goes_when_that_does() {
     use siphon_pbx_core::message_waiting;
-    use siphon_pbx_core::voicemail;
+
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     let administrator = the_administrator(&test, &tenant).await;
@@ -1483,7 +1521,7 @@ async fn a_phones_summary_is_the_mailbox_its_extension_owns_and_goes_when_that_d
     // The organisation was set up with extensions 201 to 204, each with the mailbox of its own. That
     // ownership *is* the light: a phone subscribes to its own address-of-record and the summary names
     // that account, so the mailbox it owns is the only one whose counts can truthfully go in it.
-    let mailbox = mailboxes::list(database, &tenant)
+    let mailbox = mailboxes::list(database, &everything(&tenant))
         .await
         .expect("mailboxes")
         .into_iter()
@@ -1601,7 +1639,7 @@ async fn a_phones_summary_is_the_mailbox_its_extension_owns_and_goes_when_that_d
         None
     );
     assert!(
-        mailboxes::list(database, &tenant)
+        mailboxes::list(database, &everything(&tenant))
             .await
             .expect("mailboxes")
             .iter()
@@ -1612,7 +1650,7 @@ async fn a_phones_summary_is_the_mailbox_its_extension_owns_and_goes_when_that_d
     );
     // None of it touched the shared mailbox.
     assert_eq!(
-        voicemail::list(database, &tenant, &shared.id)
+        voicemail::list(database, &everything(&tenant), &shared.id)
             .await
             .expect("messages")
             .len(),
@@ -1670,7 +1708,7 @@ async fn a_script_answering(
 #[tokio::test]
 async fn a_mailbox_that_changes_is_pushed_to_every_phone_watching_its_extension() {
     use siphon_pbx_core::message_waiting::{self, Notifier};
-    use siphon_pbx_core::voicemail;
+
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     let administrator = the_administrator(&test, &tenant).await;
@@ -1684,7 +1722,7 @@ async fn a_mailbox_that_changes_is_pushed_to_every_phone_watching_its_extension(
     .await
     .expect("SIP domain");
     // The mailbox extension 201 owns, which is the one its phones are told about.
-    let mailbox = mailboxes::list(database, &tenant)
+    let mailbox = mailboxes::list(database, &everything(&tenant))
         .await
         .expect("mailboxes")
         .into_iter()
@@ -1770,13 +1808,13 @@ async fn a_mailbox_that_changes_is_pushed_to_every_phone_watching_its_extension(
     );
 
     // Playing it back is what marks it heard, so the next push says the light is out.
-    let messages = voicemail::list(database, &tenant, &mailbox.id)
+    let messages = voicemail::list(database, &everything(&tenant), &mailbox.id)
         .await
         .expect("messages");
     voicemail::audio(
         database,
         Some(&notifier),
-        &tenant,
+        &everything(&tenant),
         &mailbox.id,
         &messages[0].id,
     )
@@ -1790,9 +1828,15 @@ async fn a_mailbox_that_changes_is_pushed_to_every_phone_watching_its_extension(
     // A dialog siphon-sip no longer holds is dropped, so nothing is pushed to it again.
     let (gone_address, mut refused) = a_script_answering("HTTP/1.1 404 Not Found").await;
     let gone = Notifier::new(&format!("http://{gone_address}"), "t0ken").expect("a notifier");
-    voicemail::delete(database, Some(&gone), &tenant, &mailbox.id, &messages[0].id)
-        .await
-        .expect("deleted");
+    voicemail::delete(
+        database,
+        Some(&gone),
+        &everything(&tenant),
+        &mailbox.id,
+        &messages[0].id,
+    )
+    .await
+    .expect("deleted");
     for _ in 0..2 {
         refused.recv().await.expect("a push");
     }
@@ -1985,7 +2029,7 @@ async fn a_prompts_audio_is_replaced_keeping_its_id_its_name_and_every_use() {
         .expect("flow")
         .draft;
     assert_eq!(validate(&draft, &seen).issues, vec![]);
-    let general = mailboxes::list(database, &tenant)
+    let general = mailboxes::list(database, &everything(&tenant))
         .await
         .expect("mailboxes")
         .into_iter()
@@ -3224,12 +3268,15 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 to 36 ride along and add an organisation's AI
+        // 27 repartitions the captured traffic; 28 to 37 ride along and add an organisation's AI
         // providers, the diversion headers a trunk sends, the models on those providers, the legs a call
         // placed, its voice-bot endpoint, a call's transcript, the blocks of numbers a flow claims, an
-        // operator's way into an organisation and the invites that bring in another operator, none of
-        // which a capture reads.
-        assert_eq!(report.applied, vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36]);
+        // operator's way into an organisation, the invites that bring in another operator and an
+        // organisation's roles, none of which a capture reads.
+        assert_eq!(
+            report.applied,
+            vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37]
+        );
     }
 
     // Every partition is a day now, and no month is left for the sweep to wait a month on.
@@ -5544,8 +5591,8 @@ async fn an_address_has_an_account_in_each_organisation_that_invites_it() {
         .await
         .expect("connection")
         .execute(
-            "INSERT INTO users (tenant_id, email, name, password_hash)
-             VALUES ($1::text::uuid, 'ADMIN@example.com', 'Copy', 'unused')",
+            "INSERT INTO users (tenant_id, email, name, password_hash, role)
+             VALUES ($1::text::uuid, 'ADMIN@example.com', 'Copy', 'unused', 'admin')",
             &[&tenant.as_str()],
         )
         .await
@@ -7123,6 +7170,11 @@ async fn a_token_works_only_for_its_organisation_until_it_expires_or_is_revoked(
     test.finish().await.expect("cleanup");
 }
 
+/// The whole organisation, as an administrator reads it.
+fn everything(tenant: &TenantId) -> Viewer {
+    Viewer::Everything(tenant.clone())
+}
+
 /// The administrator `set_up` invited, as their session names them.
 async fn the_administrator(test: &TestDatabase, tenant: &TenantId) -> sessions::SessionUser {
     let session = sessions::sign_in(&test.database, tenant, "admin@example.com", PASSWORD, now())
@@ -7445,8 +7497,8 @@ async fn a_user_changes_their_own_password_and_only_their_other_sessions_end() {
         .await
         .expect("connection")
         .query_one(
-            "INSERT INTO users (tenant_id, email, name, password_hash)
-             VALUES ($1::text::uuid, 'colleague@example.com', 'Sam Carter', $2) RETURNING id::text",
+            "INSERT INTO users (tenant_id, email, name, password_hash, role)
+             VALUES ($1::text::uuid, 'colleague@example.com', 'Sam Carter', $2, 'admin') RETURNING id::text",
             &[&tenant.as_str(), &password::hash(PASSWORD).expect("hash")],
         )
         .await
@@ -7749,8 +7801,8 @@ async fn a_forgotten_password_is_reset_for_one_user_and_every_way_in_the_old_one
     let connection = database.get().await.expect("connection");
     let colleague: String = connection
         .query_one(
-            "INSERT INTO users (tenant_id, email, name, password_hash)
-             VALUES ($1::text::uuid, 'colleague@example.com', 'Sam Carter', $2) RETURNING id::text",
+            "INSERT INTO users (tenant_id, email, name, password_hash, role)
+             VALUES ($1::text::uuid, 'colleague@example.com', 'Sam Carter', $2, 'admin') RETURNING id::text",
             &[&tenant.as_str(), &password::hash(PASSWORD).expect("hash")],
         )
         .await
@@ -7758,8 +7810,8 @@ async fn a_forgotten_password_is_reset_for_one_user_and_every_way_in_the_old_one
         .get(0);
     connection
         .execute(
-            "INSERT INTO users (tenant_id, email, name, password_hash)
-             VALUES ($1::text::uuid, 'visitor@example.com', 'Kim Lee', $2)",
+            "INSERT INTO users (tenant_id, email, name, password_hash, role)
+             VALUES ($1::text::uuid, 'visitor@example.com', 'Kim Lee', $2, 'admin')",
             &[&other.as_str(), &password::hash(PASSWORD).expect("hash")],
         )
         .await
@@ -15094,5 +15146,651 @@ async fn the_way_into_an_organisation_drains_to_nothing_once_every_session_is_ov
             assert_eq!(rows_in(&test, table).await, 0, "round {round}: {table}");
         }
     }
+    test.finish().await.expect("cleanup");
+}
+
+/// `email` invited by `by` as `role` and joined, signed in: their session's user.
+async fn joined(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    by: &sessions::SessionUser,
+    email: &str,
+    role: users::Role,
+) -> sessions::SessionUser {
+    let issued = users::invite(&test.database, Actor::User(by), tenant, email, role)
+        .await
+        .expect("invite");
+    users::accept_invite(
+        &test.database,
+        tenant,
+        &issued.token,
+        &users::Joining {
+            name: format!("Joined {email}"),
+            password: PASSWORD.to_owned(),
+        },
+    )
+    .await
+    .expect("join");
+    let session = sessions::sign_in(&test.database, tenant, email, PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    sessions::user(&test.database, tenant, &session.token)
+        .await
+        .expect("session")
+        .expect("a user")
+}
+
+/// The number of administrators `tenant` has.
+async fn administrators(test: &TestDatabase, tenant: &TenantId) -> i64 {
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT count(*) FROM users WHERE tenant_id = $1::text::uuid AND role = 'admin'",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("count")
+        .get(0)
+}
+
+#[tokio::test]
+async fn an_invite_to_join_an_organisation_works_once_before_it_expires_and_for_a_new_address() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    // The first administrator came through the operator's invite, and is one.
+    assert_eq!(administrator.role, users::Role::Admin);
+    let by = Actor::User(&administrator);
+
+    let issued = users::invite(
+        database,
+        by,
+        &tenant,
+        " sam@example.com ",
+        users::Role::Member,
+    )
+    .await
+    .expect("invite");
+    assert_eq!(issued.email, "sam@example.com");
+    let details = users::peek_invite(database, &tenant, &issued.token)
+        .await
+        .expect("an open invite");
+    assert_eq!(details.email, "sam@example.com");
+    assert_eq!(details.role, users::Role::Member);
+    assert_eq!(details.organisation.name, "Example Office");
+    let listed = users::list(database, &tenant).await.expect("people");
+    assert_eq!(listed.invites.len(), 1);
+    assert_eq!(listed.invites[0].invited_by.as_deref(), Some("Alex Morgan"));
+
+    // A weak password is refused before the invite is touched, so it still works afterwards.
+    let weak = users::Joining {
+        name: "Sam Carter".to_owned(),
+        password: "short".to_owned(),
+    };
+    assert!(matches!(
+        users::accept_invite(database, &tenant, &issued.token, &weak).await,
+        Err(Error::Invalid(_))
+    ));
+    let joining = users::Joining {
+        name: "Sam Carter".to_owned(),
+        password: PASSWORD.to_owned(),
+    };
+    let sam = users::accept_invite(database, &tenant, &issued.token, &joining)
+        .await
+        .expect("join");
+    // Once: the same link neither reads nor joins again.
+    assert!(matches!(
+        users::peek_invite(database, &tenant, &issued.token).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        users::accept_invite(database, &tenant, &issued.token, &joining).await,
+        Err(Error::NotFound(_))
+    ));
+    let session = sessions::sign_in(database, &tenant, "sam@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    let member = sessions::user(database, &tenant, &session.token)
+        .await
+        .expect("session")
+        .expect("a user");
+    assert_eq!(member.user_id, sam);
+    assert_eq!(member.role, users::Role::Member);
+
+    // An address with an account here is refused an invite, beside the new one above that was not.
+    assert!(matches!(
+        users::invite(database, by, &tenant, "SAM@example.com", users::Role::Admin).await,
+        Err(Error::Conflict(_))
+    ));
+
+    // A second invite for one address voids the first.
+    let first = users::invite(
+        database,
+        by,
+        &tenant,
+        "kim@example.com",
+        users::Role::Member,
+    )
+    .await
+    .expect("invite");
+    let second = users::invite(database, by, &tenant, "kim@example.com", users::Role::Admin)
+        .await
+        .expect("invite again");
+    assert!(matches!(
+        users::peek_invite(database, &tenant, &first.token).await,
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(
+        users::peek_invite(database, &tenant, &second.token)
+            .await
+            .expect("the newer one")
+            .role,
+        users::Role::Admin
+    );
+
+    // An expired invite reads and joins as nothing, exactly as a wrong one.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE user_invites SET created_at = now() - interval '8 days',
+                    expires_at = now() - interval '1 day'
+             WHERE id = $1::text::uuid",
+            &[&second.id],
+        )
+        .await
+        .expect("expire it");
+    assert!(matches!(
+        users::peek_invite(database, &tenant, &second.token).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        users::accept_invite(database, &tenant, &second.token, &joining).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(
+        users::list(database, &tenant)
+            .await
+            .expect("people")
+            .invites
+            .is_empty(),
+        "an expired invite is not open"
+    );
+
+    // Withdrawn: the link stops working.
+    let third = users::invite(
+        database,
+        by,
+        &tenant,
+        "lee@example.com",
+        users::Role::Member,
+    )
+    .await
+    .expect("invite");
+    users::withdraw_invite(database, by, &tenant, &third.id)
+        .await
+        .expect("withdraw");
+    assert!(matches!(
+        users::peek_invite(database, &tenant, &third.token).await,
+        Err(Error::NotFound(_))
+    ));
+
+    let actions: Vec<String> = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit")
+        .into_iter()
+        .map(|entry| entry.action)
+        .collect();
+    for action in ["user.invited", "user.joined", "user.invite_withdrawn"] {
+        assert!(
+            actions.iter().any(|logged| logged == action),
+            "{action} in {actions:?}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_organisation_keeps_its_last_administrator() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    // Alone, Alex can be neither demoted nor, by anybody, removed.
+    assert!(matches!(
+        users::set_role(
+            database,
+            Actor::User(&alex),
+            &tenant,
+            &alex.user_id,
+            users::Role::Member
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    let sam = joined(&test, &tenant, &alex, "sam@example.com", users::Role::Admin).await;
+    assert!(matches!(
+        users::remove(database, &alex, &tenant, &alex.user_id).await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(administrators(&test, &tenant).await, 2);
+
+    // With a second administrator the same demotion goes through: the refusal above was about the last.
+    users::set_role(
+        database,
+        Actor::User(&sam),
+        &tenant,
+        &alex.user_id,
+        users::Role::Member,
+    )
+    .await
+    .expect("demote while another administrator remains");
+    // Sam is now the last one: demoting themselves is refused.
+    assert!(matches!(
+        users::set_role(
+            database,
+            Actor::User(&sam),
+            &tenant,
+            &sam.user_id,
+            users::Role::Member
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(administrators(&test, &tenant).await, 1);
+
+    // An administrator demoted a moment ago cannot finish a change with a request that was let in
+    // while they were one: Alex's session still says admin, the database no longer does.
+    assert_eq!(alex.role, users::Role::Admin);
+    assert!(matches!(
+        users::set_role(
+            database,
+            Actor::User(&alex),
+            &tenant,
+            &alex.user_id,
+            users::Role::Admin
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    // Beside it, Sam, who still is one, promotes Alex back.
+    let promoted = users::set_role(
+        database,
+        Actor::User(&sam),
+        &tenant,
+        &alex.user_id,
+        users::Role::Admin,
+    )
+    .await
+    .expect("promote");
+    assert_eq!(promoted.role, users::Role::Admin);
+    assert_eq!(administrators(&test, &tenant).await, 2);
+
+    // And with two again, one removes the other: the removal refused above was about the last, and
+    // about themselves.
+    users::remove(database, &sam, &tenant, &alex.user_id)
+        .await
+        .expect("remove while another administrator remains");
+    assert_eq!(administrators(&test, &tenant).await, 1);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn two_administrators_demoting_each_other_at_once_leave_one() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let sam = joined(&test, &tenant, &alex, "sam@example.com", users::Role::Admin).await;
+    // Several rounds, since two requests only sometimes overlap: each round starts with both
+    // administrators and has each demote the other at the same moment.
+    for round in 0..20 {
+        assert_eq!(administrators(&test, &tenant).await, 2, "round {round}");
+        let (one, two) = tokio::join!(
+            users::set_role(
+                database,
+                Actor::User(&alex),
+                &tenant,
+                &sam.user_id,
+                users::Role::Member
+            ),
+            users::set_role(
+                database,
+                Actor::User(&sam),
+                &tenant,
+                &alex.user_id,
+                users::Role::Member
+            ),
+        );
+        assert_eq!(
+            administrators(&test, &tenant).await,
+            1,
+            "round {round}: {one:?} {two:?}"
+        );
+        assert_eq!(
+            [one.is_ok(), two.is_ok()]
+                .into_iter()
+                .filter(|done| *done)
+                .count(),
+            1,
+            "round {round}: exactly one demotion goes through"
+        );
+        // Whoever is still an administrator makes the other one again.
+        let (remaining, other) = if one.is_ok() {
+            (&alex, &sam)
+        } else {
+            (&sam, &alex)
+        };
+        users::set_role(
+            database,
+            Actor::User(remaining),
+            &tenant,
+            &other.user_id,
+            users::Role::Admin,
+        )
+        .await
+        .expect("promote again");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn removing_a_user_ends_their_sessions_and_releases_their_extensions() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&alex);
+    let sam = joined(
+        &test,
+        &tenant,
+        &alex,
+        "sam@example.com",
+        users::Role::Member,
+    )
+    .await;
+    for number in ["201", "202"] {
+        let set = extensions::set_holder(
+            database,
+            by,
+            &tenant,
+            &ExtensionId::from(number),
+            Some(&sam.user_id),
+        )
+        .await
+        .expect("hold");
+        assert_eq!(set.holder.as_ref(), Some(&sam.user_id));
+    }
+    assert_eq!(
+        users::held_extensions(database, &tenant, &sam.user_id)
+            .await
+            .expect("held"),
+        vec![ExtensionId::from("201"), ExtensionId::from("202")]
+    );
+    let listed = users::list(database, &tenant).await.expect("people");
+    let listed_sam = listed
+        .users
+        .iter()
+        .find(|user| user.id == sam.user_id)
+        .expect("Sam");
+    assert_eq!(listed_sam.extensions.len(), 2);
+    let session = sessions::sign_in(database, &tenant, "sam@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    let alex_session = sessions::sign_in(database, &tenant, "admin@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    assert!(
+        sessions::user(database, &tenant, &session.token)
+            .await
+            .expect("session")
+            .is_some()
+    );
+
+    users::remove(database, &alex, &tenant, &sam.user_id)
+        .await
+        .expect("remove");
+    assert!(
+        sessions::user(database, &tenant, &session.token)
+            .await
+            .expect("session")
+            .is_none(),
+        "the removed user's session ended"
+    );
+    assert!(
+        sessions::user(database, &tenant, &alex_session.token)
+            .await
+            .expect("session")
+            .is_some(),
+        "nobody else's did"
+    );
+    let after = extensions::list(database, &tenant)
+        .await
+        .expect("extensions");
+    for number in ["201", "202"] {
+        let extension = after
+            .iter()
+            .find(|extension| extension.number == ExtensionId::from(number))
+            .expect("the extension stays");
+        assert_eq!(extension.holder, None, "{number} is held by nobody");
+        assert!(extension.mailbox.is_some(), "{number} keeps its mailbox");
+    }
+    assert!(matches!(
+        users::remove(database, &alex, &tenant, &sam.user_id).await,
+        Err(Error::NotFound(_))
+    ));
+    let actions: Vec<String> = audit::list(database, AuditScope::Tenant(&tenant), None, 50)
+        .await
+        .expect("audit")
+        .into_iter()
+        .map(|entry| entry.action)
+        .collect();
+    for action in ["extension.holder_set", "user.removed"] {
+        assert!(
+            actions.iter().any(|logged| logged == action),
+            "{action} in {actions:?}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_extension_is_held_only_by_a_user_of_its_own_organisation() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&alex);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    let stranger: String = database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "INSERT INTO users (tenant_id, email, name, password_hash, role)
+             VALUES ($1::text::uuid, 'kim@example.com', 'Kim Lee', 'unused', 'admin')
+             RETURNING id::text",
+            &[&other.as_str()],
+        )
+        .await
+        .expect("a user of the other organisation")
+        .get(0);
+    for holder in [UserId::new(stranger), UserId::new("not-a-uuid")] {
+        assert!(matches!(
+            extensions::set_holder(
+                database,
+                by,
+                &tenant,
+                &ExtensionId::from("201"),
+                Some(&holder)
+            )
+            .await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        extensions::set_holder(
+            database,
+            by,
+            &tenant,
+            &ExtensionId::from("299"),
+            Some(&alex.user_id)
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    // The organisation's own user, on its own extension, is accepted, and cleared again with none.
+    let held = extensions::set_holder(
+        database,
+        by,
+        &tenant,
+        &ExtensionId::from("201"),
+        Some(&alex.user_id),
+    )
+    .await
+    .expect("hold");
+    assert_eq!(held.holder, Some(alex.user_id.clone()));
+    let cleared = extensions::set_holder(database, by, &tenant, &ExtensionId::from("201"), None)
+        .await
+        .expect("clear");
+    assert_eq!(cleared.holder, None);
+    test.finish().await.expect("cleanup");
+}
+
+/// The mailbox of `number`'s own.
+async fn personal_mailbox(test: &TestDatabase, tenant: &TenantId, number: &str) -> MailboxId {
+    let number = ExtensionId::from(number);
+    extensions::list(&test.database, tenant)
+        .await
+        .expect("extensions")
+        .into_iter()
+        .find(|extension| extension.number == number)
+        .and_then(|extension| extension.mailbox)
+        .expect("a mailbox of its own")
+}
+
+#[tokio::test]
+async fn a_member_reads_only_the_voicemail_of_the_extensions_they_hold() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let alex = the_administrator(&test, &tenant).await;
+    let sam = joined(
+        &test,
+        &tenant,
+        &alex,
+        "sam@example.com",
+        users::Role::Member,
+    )
+    .await;
+    extensions::set_holder(
+        database,
+        Actor::User(&alex),
+        &tenant,
+        &ExtensionId::from("201"),
+        Some(&sam.user_id),
+    )
+    .await
+    .expect("hold");
+    let own = personal_mailbox(&test, &tenant, "201").await;
+    let others = personal_mailbox(&test, &tenant, "202").await;
+    for (mailbox, key) in [(&own, "own"), (&others, "others")] {
+        voicemail::save(
+            database,
+            None,
+            &voicemail::Recording {
+                tenant: &tenant,
+                mailbox,
+                key,
+                sip_call_id: "message@example.invalid",
+                caller_number: Some("+15550142"),
+                caller_name: None,
+            },
+            &wav(1_000),
+        )
+        .await
+        .expect("a message");
+    }
+    let member = Viewer::for_user(&sam);
+    let administrator = Viewer::for_user(&alex);
+
+    let seen: Vec<_> = mailboxes::list(database, &member)
+        .await
+        .expect("mailboxes")
+        .into_iter()
+        .map(|mailbox| mailbox.id)
+        .collect();
+    assert_eq!(seen, vec![own.clone()]);
+    assert!(
+        mailboxes::list(database, &administrator)
+            .await
+            .expect("mailboxes")
+            .len()
+            > 2
+    );
+    let theirs = voicemail::list(database, &administrator, &others)
+        .await
+        .expect("an administrator reads 202's")[0]
+        .id
+        .clone();
+    assert!(matches!(
+        voicemail::list(database, &member, &others).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        voicemail::audio(database, None, &member, &others, &theirs).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        voicemail::delete(database, None, &member, &others, &theirs).await,
+        Err(Error::NotFound(_))
+    ));
+    // Beside those refusals, the same three on the member's own mailbox go through.
+    let mine = voicemail::list(database, &member, &own)
+        .await
+        .expect("their own")[0]
+        .id
+        .clone();
+    assert!(
+        !voicemail::audio(database, None, &member, &own, &mine)
+            .await
+            .expect("their own audio")
+            .is_empty()
+    );
+    voicemail::delete(database, None, &member, &own, &mine)
+        .await
+        .expect("delete their own");
+    // 202's message is untouched by the refused delete, and still unheard after the refused play.
+    let still = voicemail::list(database, &administrator, &others)
+        .await
+        .expect("202's");
+    assert_eq!(still.len(), 1);
+    assert!(!still[0].heard);
+
+    // Released, the extension's mailbox is theirs no more.
+    extensions::set_holder(
+        database,
+        Actor::User(&alex),
+        &tenant,
+        &ExtensionId::from("201"),
+        None,
+    )
+    .await
+    .expect("release");
+    assert!(
+        mailboxes::list(database, &member)
+            .await
+            .expect("mailboxes")
+            .is_empty()
+    );
     test.finish().await.expect("cleanup");
 }

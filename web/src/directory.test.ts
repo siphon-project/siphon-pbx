@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Prompt } from "./api/types";
-import { withRecord } from "./directory";
+import { allowDirectory, refresh, withRecord } from "./directory";
 
 function prompt(id: string, name: string, durationMs = 2000): Prompt {
   return {
@@ -33,5 +33,24 @@ describe("a record the API answered with, put into the directory", () => {
     withRecord(list, prompt("menu", "Menu"));
     withRecord(list, prompt("welcome", "Hello"));
     expect(list).toEqual([prompt("welcome", "Welcome")]);
+  });
+});
+
+describe("the directory for somebody who may not load it", () => {
+  afterEach(() => {
+    allowDirectory(true);
+    vi.unstubAllGlobals();
+  });
+
+  it("asks the API nothing for a member, and every list for an administrator", async () => {
+    const fetch = vi.fn(async () => new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetch);
+    allowDirectory(false);
+    await refresh();
+    expect(fetch).not.toHaveBeenCalled();
+    // The same refresh, allowed, asks: the silence above was the refusal, not a refresh that does nothing.
+    allowDirectory(true);
+    await refresh();
+    expect(fetch).toHaveBeenCalled();
   });
 });

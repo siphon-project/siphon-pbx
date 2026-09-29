@@ -1,0 +1,15 @@
+{
+  "organisation": {
+    "name": "Example Office",
+    "time_zone": "Europe/Amsterdam"
+  },
+  "user": {
+    "email": "sam@example.com",
+    "extensions": [
+      "201"
+    ],
+    "name": "Sam Carter",
+    "role": "member",
+    "user_id": "00000000-0000-4000-8000-00000000000a"
+  }
+}

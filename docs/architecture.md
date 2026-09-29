@@ -412,6 +412,25 @@ and its own hostnames.
 - **Onboarding.** An operator creates an organisation, gives it a hostname and issues an invite for its
   first administrator. The invite works once, for seven days, on the organisation's own hostname; only
   a hash of it is stored, and issuing another voids it.
+- **An organisation's people.** An organisation has several users, each an **administrator** or a
+  **member**. An administrator adds somebody through a one-time link to the organisation's own hostname
+  (`/join?invite=`), shown once, working once for seven days, stored only as a hash; inviting the same
+  address again voids the earlier link. An administrator sets the organisation up; a member reaches the
+  voicemail of the extensions they hold and their own account, nothing else. An extension has at most
+  one holder and a user may hold several. The organisation always keeps an administrator: a role change
+  or a removal that would take the last one away is refused, counted under an advisory lock of the
+  organisation's own, and the one asking is checked to still be an administrator under the same lock,
+  so two administrators demoting each other at once leave one. Removing a user ends their sessions and
+  leaves the extensions they held in place, held by nobody.
+- **Default-deny, by type.** Who reaches a handler is decided by the extractor it takes
+  (`crates/siphon-pbx-api/src/session.rs`). Every organisation extractor refuses a member with 403
+  `admin_only`, so a handler, including one added later, is an administrator's unless its extractor is
+  wrapped in `MembersToo`. The handlers about the signed-in account's own way in take `SignedIn`, which
+  admits either role. A handler opted in reads through a `Viewer` (`access.rs`): everything for an
+  administrator or an operator acting as the organisation, only their own for a member, and the filter
+  is in the SQL of the core query, next to what it guards. The member routes today are listing
+  mailboxes, listing a mailbox's messages, playing one and deleting one; a mailbox the member may not
+  see is answered 404, exactly as one that does not exist.
 - **Numbers.** An inbound number leads to one flow on the whole system, so the number decides which
   organisation a call from a trunk belongs to, whatever hostnames the organisation has. A flow claims
   numbers three ways and a call takes the most specific claim that matches it: a number named outright,
@@ -438,8 +457,10 @@ and its own hostnames.
   things are refused even so, each with its own error code: deleting anything, touching a credential or a
   secret (which would outlive the session), and opening a voicemail recording, a transcript or a summary.
   Which handlers such a session can reach is decided by the extractor each one takes: `Acting` resolves
-  either the organisation's own user or an operator acting as it and says which, while `Destroying`,
-  `HandlingASecret` and `ReachingCallContent` resolve the organisation's own user only. A trunk, an AI
+  either one of the organisation's administrators or an operator acting as it and says which, while
+  `Destroying`, `HandlingASecret` and `ReachingCallContent` resolve the organisation's own administrator
+  only. An operator acting as the organisation is never taken for a member: it reads what an
+  administrator reads, and the carve-outs still apply on the routes a member is let into. A trunk, an AI
   provider and the voice bot are not carved out whole, because only part of each is a secret; those
   handlers take `Acting` and call `Acting::may_set_a_secret` when the body they were sent really changes
   one. Link and session are both tied by foreign key to the operator session they were made in, so signing

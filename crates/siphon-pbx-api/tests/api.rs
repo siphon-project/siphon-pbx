@@ -9675,3 +9675,635 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
     );
     test.finish().await.expect("cleanup");
 }
+
+/// As `administrator`: invite `email` as `role`, and come back with a browser on the same hostname
+/// signed in as the person who opened the link and joined.
+async fn invite_and_join(administrator: &mut App, email: &str, name: &str, role: &str) -> App {
+    let invited = administrator
+        .json(
+            "POST",
+            "/api/v1/users/invites",
+            json!({ "email": email, "role": role }),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED, "{}", invited.body);
+    assert_eq!(invited.cache_control.as_deref(), Some("no-store"));
+    let link = invited.body["link"].as_str().expect("link").to_owned();
+    assert!(
+        link.starts_with(&format!("http://{}/join?invite=", administrator.host)),
+        "{link}"
+    );
+    let token = invite_token(&link);
+    let mut joining = administrator.at(&administrator.host.clone());
+    let details = joining
+        .json("POST", "/api/v1/join/invite", json!({ "invite": token }))
+        .await;
+    assert_eq!(details.status, StatusCode::OK, "{}", details.body);
+    assert_eq!(details.body["email"], email);
+    assert_eq!(details.body["role"], role);
+    let joined = joining
+        .json(
+            "POST",
+            "/api/v1/join",
+            json!({ "invite": token, "name": name, "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(joined.status, StatusCode::CREATED, "{}", joined.body);
+    assert_eq!(joined.body["user"]["email"], email);
+    assert_eq!(joined.body["user"]["role"], role);
+    assert!(joining.cookie.is_some(), "joining signs the new user in");
+    // Once: the same link neither reads nor joins again.
+    let again = administrator
+        .at(&administrator.host.clone())
+        .json(
+            "POST",
+            "/api/v1/join",
+            json!({ "invite": token, "name": name, "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+    joining
+}
+
+/// The id of the user with `email`, from the organisation's list.
+async fn user_id(administrator: &mut App, email: &str) -> String {
+    let people = administrator.get("/api/v1/users").await;
+    assert_eq!(people.status, StatusCode::OK, "{}", people.body);
+    people.body["users"]
+        .as_array()
+        .expect("users")
+        .iter()
+        .find(|user| user["email"] == email)
+        .unwrap_or_else(|| panic!("no {email} in {}", people.body))["id"]
+        .as_str()
+        .expect("id")
+        .to_owned()
+}
+
+/// Every route the API mounts on an organisation's hostname, as `(method, path)` read from the router's
+/// own source, with each path parameter filled in with a value that names nothing. Reading the source
+/// rather than a hand-kept list is what makes a route added later part of the sweep without anybody
+/// remembering to add it.
+fn organisation_routes() -> Vec<(&'static str, String)> {
+    const SOURCE: &str = include_str!("../src/lib.rs");
+    let api = SOURCE
+        .split_once("let api = Router::new()")
+        .expect("the API router")
+        .1
+        .split_once(".fallback(api_not_found)")
+        .expect("the end of the API router")
+        .0;
+    let mut routes = Vec::new();
+    for chunk in api.split(".route(").skip(1) {
+        let path = chunk
+            .split('"')
+            .nth(1)
+            .expect("a route's path is its first string");
+        if path.starts_with("/operator") {
+            continue;
+        }
+        let filled = path
+            .replace("{number}", "299")
+            .replace("{version}", "1")
+            .replace("{id}", "00000000-0000-4000-8000-000000000000")
+            .replace("{message}", "00000000-0000-4000-8000-000000000001");
+        assert!(!filled.contains('{'), "an unfilled parameter in {path}");
+        for method in ["get", "post", "put", "delete"] {
+            let call = format!("{method}(");
+            let mounted = chunk.match_indices(&call).any(|(at, _)| {
+                at == 0
+                    || !chunk[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|before| before.is_ascii_alphanumeric() || before == '_')
+            });
+            if mounted {
+                routes.push((
+                    match method {
+                        "get" => "GET",
+                        "post" => "POST",
+                        "put" => "PUT",
+                        _ => "DELETE",
+                    },
+                    filled.clone(),
+                ));
+            }
+        }
+    }
+    routes
+}
+
+/// Whether a route answers without any session, or is about the signed-in account's own way in, which a
+/// member has as much as an administrator does.
+fn about_signing_in(path: &str) -> bool {
+    ["/status", "/setup", "/session", "/view", "/join"]
+        .iter()
+        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
+}
+
+/// The routes an organisation's members are let into, and no others.
+fn member_route(method: &str, path: &str) -> bool {
+    let messages = "/api/v1/mailboxes/00000000-0000-4000-8000-000000000000/messages";
+    let message = format!("{messages}/00000000-0000-4000-8000-000000000001");
+    match method {
+        "GET" => {
+            path == "/api/v1/mailboxes" || path == messages || path == format!("{message}/audio")
+        }
+        "DELETE" => path == message,
+        _ => false,
+    }
+}
+
+/// Send `method` to `path` with no body, as a probe: what matters is who is let past the extractor.
+async fn probe(app: &mut App, method: &str, path: &str) -> Reply {
+    let request = app.builder(method, path).body(Body::empty()).unwrap();
+    app.send(request).await
+}
+
+#[tokio::test]
+async fn a_member_is_refused_every_route_that_is_not_opted_in_while_an_administrator_is_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+
+    let routes = organisation_routes();
+    // Read from the source, so a parse that found nothing would pass vacuously: there are well over a
+    // hundred, and the ones this test is about are among them.
+    assert!(routes.len() > 100, "{} routes: {routes:?}", routes.len());
+    for known in [
+        ("GET", "/extensions"),
+        ("PUT", "/users/00000000-0000-4000-8000-000000000000/role"),
+        ("GET", "/mailboxes"),
+    ] {
+        assert!(
+            routes
+                .iter()
+                .any(|(method, path)| *method == known.0 && path == known.1),
+            "{known:?} is swept"
+        );
+    }
+
+    let mut refused = 0;
+    for (method, path) in &routes {
+        let path = format!("/api/v1{path}");
+        if about_signing_in(path.trim_start_matches("/api/v1")) || member_route(method, &path) {
+            continue;
+        }
+        let as_member = probe(&mut member, method, &path).await;
+        assert_eq!(
+            (as_member.status, error_code(&as_member)),
+            (StatusCode::FORBIDDEN, "admin_only"),
+            "a member reaching {method} {path}: {}",
+            as_member.body
+        );
+        // The same request as an administrator is let past the same extractor: whatever it answers, it is
+        // not a refusal of who is asking.
+        let as_administrator = probe(&mut office, method, &path).await;
+        assert!(
+            as_administrator.status != StatusCode::FORBIDDEN
+                && as_administrator.status != StatusCode::UNAUTHORIZED,
+            "an administrator reaching {method} {path}: {} {}",
+            as_administrator.status,
+            as_administrator.body
+        );
+        refused += 1;
+    }
+    assert!(refused > 90, "only {refused} routes were swept");
+
+    // The routes a member is let into, and their own account's, never answer admin_only.
+    for (method, path) in &routes {
+        let path = format!("/api/v1{path}");
+        if !(about_signing_in(path.trim_start_matches("/api/v1")) || member_route(method, &path))
+            || (*method == "DELETE" && path == "/api/v1/session")
+        {
+            continue;
+        }
+        let as_member = probe(&mut member, method, &path).await;
+        assert_ne!(
+            error_code(&as_member),
+            "admin_only",
+            "a member reaching {method} {path}"
+        );
+    }
+    // Still signed in after all of that: none of it was a sign-out.
+    let me = member.get("/api/v1/session").await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    assert_eq!(me.body["user"]["role"], "member");
+    assert_eq!(me.body["user"]["extensions"], json!([]));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_member_reads_the_voicemail_of_the_extensions_they_hold_and_nobody_elses() {
+    use siphon_pbx_core::voicemail;
+    use siphon_pbx_flow::ids::MailboxId;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut first = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let mut second = invite_and_join(&mut office, "kim@example.com", "Kim Lee", "member").await;
+    let sam = user_id(&mut office, "sam@example.com").await;
+    let kim = user_id(&mut office, "kim@example.com").await;
+    for (number, holder) in [("201", &sam), ("202", &kim)] {
+        let held = office
+            .json(
+                "PUT",
+                &format!("/api/v1/extensions/{number}/holder"),
+                json!({ "holder": holder }),
+            )
+            .await;
+        assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+        assert_eq!(held.body["holder"], json!(holder));
+    }
+    let tenant = tenant_of(&test, "office.test").await;
+    let extensions = office.get("/api/v1/extensions").await.body;
+    let mailbox_of = |number: &str| {
+        extensions
+            .as_array()
+            .expect("extensions")
+            .iter()
+            .find(|extension| extension["number"] == number)
+            .expect("the extension")["mailbox"]
+            .as_str()
+            .expect("its own mailbox")
+            .to_owned()
+    };
+    let (sams, kims) = (mailbox_of("201"), mailbox_of("202"));
+    for (mailbox, key) in [(&sams, "for-sam"), (&kims, "for-kim")] {
+        voicemail::save(
+            &test.database,
+            None,
+            &voicemail::Recording {
+                tenant: &tenant,
+                mailbox: &MailboxId::from(mailbox.as_str()),
+                key,
+                sip_call_id: "test@example.invalid",
+                caller_number: Some("+15550142"),
+                caller_name: None,
+            },
+            &wav(),
+        )
+        .await
+        .unwrap();
+    }
+    // Who holds what reaches the app with the session.
+    assert_eq!(
+        first.get("/api/v1/session").await.body["user"]["extensions"],
+        json!(["201"])
+    );
+
+    let messages = |mailbox: &str| format!("/api/v1/mailboxes/{mailbox}/messages");
+    let message_of = |reply: &Reply| reply.body[0]["id"].as_str().expect("a message").to_owned();
+
+    // Each member lists only their own mailbox; the administrator lists every one.
+    let listed = first.get("/api/v1/mailboxes").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(
+        listed.body.as_array().expect("mailboxes").len(),
+        1,
+        "{}",
+        listed.body
+    );
+    assert_eq!(listed.body[0]["id"], sams.as_str());
+    assert!(
+        office
+            .get("/api/v1/mailboxes")
+            .await
+            .body
+            .as_array()
+            .expect("mailboxes")
+            .len()
+            >= 3
+    );
+
+    // Sam reads Sam's messages and audio.
+    let sams_messages = first.get(&messages(&sams)).await;
+    assert_eq!(
+        sams_messages.status,
+        StatusCode::OK,
+        "{}",
+        sams_messages.body
+    );
+    let sams_message = message_of(&sams_messages);
+    let sams_audio = format!("{}/{sams_message}/audio", messages(&sams));
+    assert_eq!(first.get(&sams_audio).await.status, StatusCode::OK);
+    // Kim's, on the very same routes, are not found for Sam: not refused, so nothing says they exist.
+    let kims_messages = second.get(&messages(&kims)).await;
+    assert_eq!(
+        kims_messages.status,
+        StatusCode::OK,
+        "{}",
+        kims_messages.body
+    );
+    let kims_message = message_of(&kims_messages);
+    let kims_audio = format!("{}/{kims_message}/audio", messages(&kims));
+    assert_eq!(second.get(&kims_audio).await.status, StatusCode::OK);
+    for path in [messages(&kims), kims_audio.clone()] {
+        let reply = first.get(&path).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            reply.body
+        );
+    }
+    let kims_delete = format!("{}/{kims_message}", messages(&kims));
+    assert_eq!(
+        first.delete(&kims_delete).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // And Sam's for Kim.
+    assert_eq!(
+        second.get(&messages(&sams)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(second.get(&sams_audio).await.status, StatusCode::NOT_FOUND);
+
+    // The administrator reads both.
+    assert_eq!(office.get(&messages(&sams)).await.status, StatusCode::OK);
+    assert_eq!(office.get(&kims_audio).await.status, StatusCode::OK);
+    // Kim's message survived Sam's attempt to delete it, and Kim deletes it.
+    assert_eq!(
+        second.delete(&kims_delete).await.status,
+        StatusCode::NO_CONTENT
+    );
+    // A member manages messages, not mailboxes: creating one is an administrator's.
+    let created = first
+        .json("POST", "/api/v1/mailboxes", json!({ "name": "Mine" }))
+        .await;
+    assert_eq!(
+        (created.status, error_code(&created)),
+        (StatusCode::FORBIDDEN, "admin_only")
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_operator_acting_as_the_organisation_is_not_taken_for_a_member() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+
+    // The operator reads what an administrator reads, the people included, where a member is refused.
+    for path in ["/api/v1/users", "/api/v1/extensions", "/api/v1/mailboxes"] {
+        let reply = inside.get(path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
+    }
+    assert_eq!(error_code(&member.get("/api/v1/users").await), "admin_only");
+    let people = inside.get("/api/v1/users").await;
+    assert_eq!(
+        people.body["users"].as_array().expect("users").len(),
+        2,
+        "{}",
+        people.body
+    );
+    // An ordinary change goes through, as it does for an administrator: here, who holds an extension.
+    let sam = user_id(&mut office, "sam@example.com").await;
+    let held = inside
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/holder",
+            json!({ "holder": sam }),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    // The carve-outs still hold on the routes a member was let into: the audio and deleting a message
+    // stay the organisation's, whatever MembersToo lets in.
+    let mailbox = office.get("/api/v1/extensions").await.body[0]["mailbox"]
+        .as_str()
+        .expect("201's mailbox")
+        .to_owned();
+    let message_path =
+        format!("/api/v1/mailboxes/{mailbox}/messages/00000000-0000-4000-8000-000000000001");
+    assert_eq!(
+        error_code(&inside.get(&format!("{message_path}/audio")).await),
+        "call_content_in_a_view"
+    );
+    assert_eq!(
+        error_code(&inside.delete(&message_path).await),
+        "destructive_in_a_view"
+    );
+    // A link that adds somebody is a way in that outlives the session, and removing somebody destroys.
+    let invited = inside
+        .json(
+            "POST",
+            "/api/v1/users/invites",
+            json!({ "email": "kim@example.com", "role": "admin" }),
+        )
+        .await;
+    assert_eq!(error_code(&invited), "secret_in_a_view", "{}", invited.body);
+    assert_eq!(
+        error_code(&inside.delete(&format!("/api/v1/users/{sam}")).await),
+        "destructive_in_a_view"
+    );
+    // The same two go through for the organisation's own administrator.
+    let invited = office
+        .json(
+            "POST",
+            "/api/v1/users/invites",
+            json!({ "email": "kim@example.com", "role": "admin" }),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED, "{}", invited.body);
+    assert_eq!(
+        office.delete(&format!("/api/v1/users/{sam}")).await.status,
+        StatusCode::NO_CONTENT
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_administrator_manages_the_organisations_people_and_keeps_one_administrator() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let me = office.get("/api/v1/session").await;
+    assert_eq!(me.body["user"]["role"], "admin");
+    let alex = me.body["user"]["user_id"].as_str().expect("id").to_owned();
+
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam = user_id(&mut office, "sam@example.com").await;
+    // An invite is only good on its own organisation's hostnames.
+    let invited = office
+        .json(
+            "POST",
+            "/api/v1/users/invites",
+            json!({ "email": "kim@example.com", "role": "member" }),
+        )
+        .await;
+    let token = invite_token(invited.body["link"].as_str().expect("link"));
+    let elsewhere = other
+        .at("other.test")
+        .json("POST", "/api/v1/join/invite", json!({ "invite": token }))
+        .await;
+    assert_eq!(
+        elsewhere.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        elsewhere.body
+    );
+    let here = office
+        .at("office.test")
+        .json("POST", "/api/v1/join/invite", json!({ "invite": token }))
+        .await;
+    assert_eq!(here.status, StatusCode::OK, "{}", here.body);
+    // Open until used or withdrawn, listed with who made it, and withdrawn it opens nothing.
+    let people = office.get("/api/v1/users").await;
+    let open = &people.body["invites"][0];
+    assert_eq!(open["email"], "kim@example.com");
+    assert_eq!(open["invited_by"], "Alex Morgan");
+    assert!(open.get("token").is_none() && !people.body.to_string().contains(&token));
+    let invite = open["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/users/invites/{invite}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office
+            .at("office.test")
+            .json("POST", "/api/v1/join/invite", json!({ "invite": token }))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // An address that already has an account here is refused an invite.
+    let taken = office
+        .json(
+            "POST",
+            "/api/v1/users/invites",
+            json!({ "email": "SAM@example.com", "role": "admin" }),
+        )
+        .await;
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
+
+    // A member changes their own password, the one thing about the account that is theirs to change.
+    let changed = member
+        .json(
+            "PUT",
+            "/api/v1/session/password",
+            json!({ "current_password": PASSWORD, "new_password": OTHER_PASSWORD }),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.body);
+
+    // Alone, Alex cannot step down; with Sam made an administrator, Alex can.
+    let alone = office
+        .json(
+            "PUT",
+            &format!("/api/v1/users/{alex}/role"),
+            json!({ "role": "member" }),
+        )
+        .await;
+    assert_eq!(alone.status, StatusCode::CONFLICT, "{}", alone.body);
+    let promoted = office
+        .json(
+            "PUT",
+            &format!("/api/v1/users/{sam}/role"),
+            json!({ "role": "admin" }),
+        )
+        .await;
+    assert_eq!(promoted.status, StatusCode::OK, "{}", promoted.body);
+    assert_eq!(promoted.body["role"], "admin");
+    // The role is read with every request: Sam, still in the same session, reaches the people now.
+    assert_eq!(member.get("/api/v1/users").await.status, StatusCode::OK);
+    let stepped_down = office
+        .json(
+            "PUT",
+            &format!("/api/v1/users/{alex}/role"),
+            json!({ "role": "member" }),
+        )
+        .await;
+    assert_eq!(stepped_down.status, StatusCode::OK, "{}", stepped_down.body);
+    assert_eq!(error_code(&office.get("/api/v1/users").await), "admin_only");
+    // Nobody removes themselves; Sam removes Alex, and Alex's session ends with the account.
+    assert_eq!(
+        member.delete(&format!("/api/v1/users/{sam}")).await.status,
+        StatusCode::CONFLICT
+    );
+    let held = member
+        .json(
+            "PUT",
+            "/api/v1/extensions/203/holder",
+            json!({ "holder": alex }),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    assert_eq!(
+        member.delete(&format!("/api/v1/users/{alex}")).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        office.get("/api/v1/session").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let released = member.get("/api/v1/extensions").await.body;
+    let extension = released
+        .as_array()
+        .expect("extensions")
+        .iter()
+        .find(|extension| extension["number"] == "203")
+        .expect("203 stays");
+    assert_eq!(extension["holder"], Value::Null);
+
+    // Nobody outside the organisation reaches any of it.
+    assert_eq!(
+        other.get("/api/v1/users").await.body["users"]
+            .as_array()
+            .expect("their own users")
+            .len(),
+        1
+    );
+    let log = member.get("/api/v1/audit").await.body.to_string();
+    for action in [
+        "user.invited",
+        "user.joined",
+        "user.role_changed",
+        "user.removed",
+        "extension.holder_set",
+    ] {
+        assert!(log.contains(action), "{action} in the audit log");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// The member's session as the web app reads it, pinned to `web/src/api/member-session.fixture.json`: the
+/// app's tests read that same file, so the shape the app is written against is the one this server emits.
+/// Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn a_members_session_is_the_shape_the_web_app_reads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+    let sam = user_id(&mut office, "sam@example.com").await;
+    let held = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/201/holder",
+            json!({ "holder": sam }),
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+    let mut session = member.get("/api/v1/session").await.body;
+    // The only value that differs from run to run.
+    assert_eq!(session["user"]["user_id"], json!(sam));
+    session["user"]["user_id"] = json!("00000000-0000-4000-8000-00000000000a");
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&session).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/member-session.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/member-session.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
+    test.finish().await.expect("cleanup");
+}

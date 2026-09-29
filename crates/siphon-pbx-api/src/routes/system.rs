@@ -13,18 +13,20 @@ use siphon_pbx_core::instances::{self, Instance};
 use siphon_pbx_core::invites::{self, InviteDetails};
 use siphon_pbx_core::migrate::latest_version;
 use siphon_pbx_core::organisation::{self, Organisation};
-use siphon_pbx_core::second_factor::SignedIn;
+use siphon_pbx_core::second_factor::SignedIn as SignInAttempt;
 use siphon_pbx_core::sessions::{self, SESSION_LIFETIME, SessionUser};
 use siphon_pbx_core::setup::TenantSetup;
+use siphon_pbx_core::users;
 use siphon_pbx_core::views::{self, VIEW_SESSION_LIFETIME};
 use siphon_pbx_core::{FlowId, TenantId, operators};
+use siphon_pbx_flow::ids::ExtensionId;
 use siphon_pbx_flow::numbers::NumberPlan;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::second_factor;
 use crate::session::{
-    Acting, ApiJson, CurrentOperator, CurrentUser, end_cookie, session_cookie, start_cookie, token,
+    Acting, ApiJson, CurrentOperator, SignedIn, end_cookie, session_cookie, start_cookie, token,
     view_cookie, with_cookie,
 };
 use crate::site::{Site, TenantSite};
@@ -96,12 +98,21 @@ pub struct Me {
     /// The signed-in user; absent when an operator is acting as the organisation, who has no account in
     /// it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    user: Option<SessionUser>,
+    user: Option<MeUser>,
     organisation: Organisation,
     /// Present when an operator is acting as this organisation, so the app shows a banner saying whose
     /// organisation this is and when the session ends, and offers the way out of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     view: Option<ViewInfo>,
+}
+
+/// The signed-in user as the app sees them: who they are, their role, and the extensions they hold, which
+/// is what a member's voicemail is.
+#[derive(Serialize)]
+pub struct MeUser {
+    #[serde(flatten)]
+    user: SessionUser,
+    extensions: Vec<ExtensionId>,
 }
 
 /// Who is acting as an organisation from the operator console, for the banner its app shows.
@@ -137,8 +148,10 @@ async fn me(state: &AppState, tenant: &TenantId, token: &str) -> ApiResult<Me> {
         .await?
         .ok_or_else(ApiError::unauthorized)?;
     let organisation = organisation::get(&state.database, &user.tenant_id).await?;
+    let extensions =
+        users::held_extensions(&state.database, &user.tenant_id, &user.user_id).await?;
     Ok(Me {
-        user: Some(user),
+        user: Some(MeUser { user, extensions }),
         organisation,
         view: None,
     })
@@ -166,12 +179,12 @@ pub async fn sign_in(
     )
     .await?;
     match attempt {
-        Some(SignedIn::Session(session)) => {
+        Some(SignInAttempt::Session(session)) => {
             state.metrics.sign_in(true);
             signed_in(&state, &tenant, &session.token).await
         }
         // Counted as a sign-in once its second step is done or refused.
-        Some(SignedIn::SecondFactor(pending)) => Ok(second_factor::asked(pending)),
+        Some(SignInAttempt::SecondFactor(pending)) => Ok(second_factor::asked(pending)),
         None => {
             state.metrics.sign_in(false);
             Err(ApiError::new(
@@ -296,7 +309,7 @@ pub async fn exchange_view(
 /// in goes on, so the browser that made the change stays signed in.
 pub async fn change_password(
     State(state): State<AppState>,
-    CurrentUser(user): CurrentUser,
+    SignedIn(user): SignedIn,
     headers: HeaderMap,
     ApiJson(body): ApiJson<PasswordChange>,
 ) -> ApiResult<StatusCode> {

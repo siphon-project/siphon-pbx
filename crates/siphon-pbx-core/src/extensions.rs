@@ -12,7 +12,7 @@ use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::mailboxes;
 use crate::references::ensure_unused;
-use crate::{TenantId, clean_name};
+use crate::{TenantId, UserId, clean_name, is_uuid};
 
 /// The shortest and longest extension numbers.
 pub const NUMBER_DIGITS: std::ops::RangeInclusive<usize> = 2..=6;
@@ -28,6 +28,9 @@ pub struct Extension {
     /// the ringing extension's mailbox.
     #[serde(default)]
     pub mailbox: Option<MailboxId>,
+    /// The user who holds it, if anybody does: a member sees the voicemail of the extensions they hold.
+    #[serde(default)]
+    pub holder: Option<UserId>,
 }
 
 /// An extension as created.
@@ -83,7 +86,7 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extensio
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT extensions.number, extensions.name, mailboxes.id::text
+            "SELECT extensions.number, extensions.name, mailboxes.id::text, extensions.user_id::text
              FROM extensions LEFT JOIN mailboxes
                ON mailboxes.tenant_id = extensions.tenant_id
               AND mailboxes.extension_number = extensions.number
@@ -98,6 +101,7 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<Extensio
             number: ExtensionId::from(row.get::<_, String>(0)),
             name: row.get(1),
             mailbox: row.get::<_, Option<String>>(2).map(MailboxId::from),
+            holder: row.get::<_, Option<String>>(3).map(UserId::new),
         })
         .collect())
 }
@@ -142,6 +146,7 @@ pub async fn create(
         number: extension.number.clone(),
         name,
         mailbox,
+        holder: None,
     })
 }
 
@@ -172,15 +177,16 @@ pub async fn update(
     let name = clean_name("extension", &update.name)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    let updated = transaction
-        .execute(
-            "UPDATE extensions SET name = $3 WHERE tenant_id = $1::text::uuid AND number = $2",
+    let holder = transaction
+        .query_opt(
+            "UPDATE extensions SET name = $3 WHERE tenant_id = $1::text::uuid AND number = $2
+             RETURNING user_id::text",
             &[&tenant.as_str(), &number.as_str(), &name],
         )
-        .await?;
-    if updated == 0 {
-        return Err(Error::NotFound("extension"));
-    }
+        .await?
+        .ok_or(Error::NotFound("extension"))?
+        .get::<_, Option<String>>(0)
+        .map(UserId::new);
     mailboxes::rename_personal(&transaction, tenant, number, &name).await?;
     let mailbox = personal_mailbox(&transaction, tenant, number).await?;
     audit::record(
@@ -196,6 +202,75 @@ pub async fn update(
         number: number.clone(),
         name,
         mailbox,
+        holder,
+    })
+}
+
+/// Say who holds `number`, or with `None` that nobody does. The holder must be a user of the same
+/// organisation; a user may hold several extensions and an extension has at most one holder.
+pub async fn set_holder(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    number: &ExtensionId,
+    holder: Option<&UserId>,
+) -> Result<Extension> {
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let holder_email: Option<String> = match holder {
+        Some(user) => {
+            let found = if is_uuid(user.as_str()) {
+                transaction
+                    .query_opt(
+                        "SELECT email FROM users
+                         WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+                        &[&tenant.as_str(), &user.as_str()],
+                    )
+                    .await?
+            } else {
+                None
+            };
+            Some(
+                found
+                    .ok_or_else(|| {
+                        Error::Invalid("the holder is not a user of this organisation".to_owned())
+                    })?
+                    .get(0),
+            )
+        }
+        None => None,
+    };
+    let row = transaction
+        .query_opt(
+            "UPDATE extensions SET user_id = $3::text::uuid
+             WHERE tenant_id = $1::text::uuid AND number = $2
+             RETURNING name",
+            &[
+                &tenant.as_str(),
+                &number.as_str(),
+                &holder.map(UserId::as_str),
+            ],
+        )
+        .await?
+        .ok_or(Error::NotFound("extension"))?;
+    let mailbox = personal_mailbox(&transaction, tenant, number).await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "extension.holder_set",
+        &format!(
+            "{number} to {}",
+            holder_email.as_deref().unwrap_or("nobody")
+        ),
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(Extension {
+        number: number.clone(),
+        name: row.get(0),
+        mailbox,
+        holder: holder.cloned(),
     })
 }
 

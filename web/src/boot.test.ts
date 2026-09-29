@@ -39,8 +39,9 @@ describe("what the UI starts with", () => {
     expect(startFor(operator(false), at("/organisations?invite=0f3a"))).toEqual({ kind: "operator" });
     // Before any operator exists there is nobody who could have invited anyone: setup comes first.
     expect(startFor(operator(true), at("/join?invite=0f3a"))).toEqual({ kind: "operator-setup", code: "" });
-    // Never on an organisation's hostname, and never at a host siphon-pbx serves nothing at.
-    expect(startFor(organisation, at("/join?invite=0f3a"))).toEqual({ kind: "organisation" });
+    // Never on an organisation's hostname, where /join is the organisation's own invite to join it, and never
+    // at a host siphon-pbx serves nothing at.
+    expect(startFor(organisation, at("/join?invite=0f3a"))).toEqual({ kind: "join", token: "0f3a" });
     expect(startFor({ site: "unknown" }, at("/join?invite=0f3a"))).toEqual({ kind: "unknown-site" });
   });
 
@@ -57,6 +58,17 @@ describe("what the UI starts with", () => {
 
   it("keeps the two tokened links apart: one onboards an organisation, the other enters it", () => {
     expect(startFor(organisation, at("/setup?token=0f3a"))).toEqual({ kind: "organisation" });
+    expect(startFor(organisation, at("/view?invite=0f3a"))).toEqual({ kind: "organisation" });
+  });
+
+  it("opens an invite to join an organisation only from /join on its hostname", () => {
+    expect(startFor(organisation, at("/join?invite=0f3a"))).toEqual({ kind: "join", token: "0f3a" });
+    expect(startFor(organisation, at("/join?invite=%200f3a%20"))).toEqual({ kind: "join", token: "0f3a" });
+    expect(startFor(organisation, at("/join"))).toEqual({ kind: "organisation" });
+    expect(startFor(organisation, at("/join?invite="))).toEqual({ kind: "organisation" });
+    // Neither the first administrator's link nor an operator's is taken for it, nor it for them.
+    expect(startFor(organisation, at("/join?token=0f3a"))).toEqual({ kind: "organisation" });
+    expect(startFor(organisation, at("/setup?invite=0f3a"))).toEqual({ kind: "invite", token: "0f3a" });
     expect(startFor(organisation, at("/view?invite=0f3a"))).toEqual({ kind: "organisation" });
   });
 

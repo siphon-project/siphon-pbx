@@ -342,6 +342,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 27,
         sql: include_str!("../migrations/0036_operator_invites.sql"),
     },
+    // Contracting, though it only adds: a release that knows nothing of roles treats every account as an
+    // administrator, so a member signing in to one would reach everything the role keeps from them. Every
+    // running instance must be at this schema or newer first, as for 13.
+    Migration {
+        version: 37,
+        name: "organisation roles",
+        compatible_from: 37,
+        sql: include_str!("../migrations/0037_organisation_roles.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

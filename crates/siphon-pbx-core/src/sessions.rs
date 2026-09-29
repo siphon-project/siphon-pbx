@@ -10,6 +10,7 @@ use tokio_postgres::GenericClient;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::second_factor::{self, SignedIn, SigningIn};
+use crate::users::Role;
 use crate::{TenantId, UserId, password};
 
 /// How long a session lasts after signing in.
@@ -23,6 +24,9 @@ pub struct SessionUser {
     pub tenant_id: TenantId,
     pub name: String,
     pub email: String,
+    /// What they may do in the organisation, read afresh with every request, so a role change or a
+    /// removal takes effect on the next one.
+    pub role: Role,
 }
 
 /// A new session: the token for the cookie and when it expires.
@@ -136,19 +140,23 @@ pub async fn user(
     let connection = database.get().await?;
     let row = connection
         .query_opt(
-            "SELECT users.id::text, users.tenant_id::text, users.name, users.email
+            "SELECT users.id::text, users.tenant_id::text, users.name, users.email, users.role
              FROM sessions JOIN users ON users.id = sessions.user_id
              WHERE sessions.token_hash = $1 AND sessions.tenant_id = $2::text::uuid
                AND sessions.expires_at > now()",
             &[&password::token_hash(token), &tenant.as_str()],
         )
         .await?;
-    Ok(row.map(|row| SessionUser {
-        user_id: UserId::new(row.get::<_, String>(0)),
-        tenant_id: TenantId::new(row.get::<_, String>(1)),
-        name: row.get(2),
-        email: row.get(3),
-    }))
+    row.map(|row| {
+        Ok(SessionUser {
+            user_id: UserId::new(row.get::<_, String>(0)),
+            tenant_id: TenantId::new(row.get::<_, String>(1)),
+            name: row.get(2),
+            email: row.get(3),
+            role: Role::parse(row.get(4))?,
+        })
+    })
+    .transpose()
 }
 
 /// End one of the organisation's sessions. Another organisation's session is left alone.
