@@ -532,11 +532,6 @@ impl SipAdmin {
         })
     }
 
-    /// Whether siphon-sip has refused this token, in which case nothing more is sent to it.
-    pub fn token_was_refused(&self) -> bool {
-        self.token_refused.load(Ordering::Relaxed)
-    }
-
     /// siphon-sip's liveness and uptime.
     pub async fn health(&self) -> Result<Health, SipAdminError> {
         self.json(AdminRequest::Health).await
