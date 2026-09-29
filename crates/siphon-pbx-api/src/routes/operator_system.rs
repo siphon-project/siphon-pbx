@@ -1,0 +1,470 @@
+//! The System view's endpoints: the live state of siphon-sip, siphon-rtp and siphon-pbx, the three
+//! actions an operator may take on them, and the logs each component genuinely has.
+//!
+//! Everything here takes [`CurrentOperator`], which is the operator address's guard and nothing new. It
+//! fails twice for anyone else: the guard begins by requiring the operator site, and a request to an
+//! organisation's hostname is answered **404** by that check before any session is looked at, so a
+//! tenant's user does not reach these handlers at all. That 404 is byte-identical to the one an
+//! unregistered path gives, which is what makes the positive control in each refusal test the only thing
+//! that can tell the guard from a route that was never mounted.
+//!
+//! # Three states, never two
+//!
+//! Every reading is a [`Reading`]: not configured, unavailable with a reason, or a value. A component
+//! siphon-pbx was given no address for is not down, and one that did not answer is not idle. Neither is
+//! ever rendered as a zero, because a zero is a measurement and these are the absence of one.
+//!
+//! # What is machine-wide, and why there is no tenant view of it
+//!
+//! Every number here is the whole machine's: siphon-sip holds one registrar for every organisation, the
+//! engine one session table, siphon-pbx one control connection. There is nothing to narrow to one
+//! organisation, so there is no read-only tenant version of this and the guard is the operator's alone.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use serde::{Deserialize, Serialize};
+use siphon_pbx_core::instances::{self, Instance};
+use siphon_pbx_core::live_calls::LiveCallsSnapshot;
+use siphon_pbx_core::migrate::latest_version;
+use siphon_pbx_core::system::engine::{EngineState, SHOWN_SERIES};
+use siphon_pbx_core::system::logs::Recent;
+use siphon_pbx_core::system::prometheus::{Range, Series};
+use siphon_pbx_core::system::sip_admin::{
+    ADMIN_LOG_NOTE, Bans, Binding, Done, Health, LiveCall, RecentWarnings, SipAdminError,
+};
+use siphon_pbx_core::{counts, siphon_sip};
+
+use crate::AppState;
+use crate::error::{ApiError, ApiResult};
+use crate::session::{ApiJson, CurrentOperator};
+
+/// The longest window a graph may ask for, in hours.
+///
+/// A week, which is what the capture and the call log already offer, and well inside Prometheus's 30 days
+/// of retention. It is a ceiling rather than a list so the picker can change without the API changing,
+/// and it exists because the window is what decides how much Prometheus is asked to read.
+const MAX_WINDOW_HOURS: u32 = 24 * 7;
+
+/// One reading of one component, in the only three states it can be in.
+///
+/// `configured` false means siphon-pbx was given no address for it, so nothing was asked and nothing is
+/// missing. `unavailable` carries the reason it could not be read. `value` is present only when it was
+/// read. The three are deliberately separate fields rather than an enum with a tag, because a view that
+/// forgets to handle one of them then shows an empty panel rather than a plausible zero.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Reading<T> {
+    pub configured: bool,
+    pub unavailable: Option<String>,
+    pub value: Option<T>,
+}
+
+impl<T> Reading<T> {
+    /// Nothing is configured for this component.
+    fn not_configured() -> Self {
+        Self {
+            configured: false,
+            unavailable: None,
+            value: None,
+        }
+    }
+
+    /// It is configured and could not be read.
+    fn unavailable(reason: impl std::fmt::Display) -> Self {
+        Self {
+            configured: true,
+            unavailable: Some(reason.to_string()),
+            value: None,
+        }
+    }
+
+    /// It was read.
+    fn read(value: T) -> Self {
+        Self {
+            configured: true,
+            unavailable: None,
+            value: Some(value),
+        }
+    }
+
+    /// A `Result` from one of the clients, as a reading of a configured component.
+    fn from<E: std::fmt::Display>(result: Result<T, E>) -> Self {
+        match result {
+            Ok(value) => Self::read(value),
+            Err(error) => Self::unavailable(error),
+        }
+    }
+}
+
+/// What siphon-sip says about itself.
+#[derive(Debug, Clone, Serialize)]
+pub struct SipSystem {
+    /// Liveness and uptime. Always 200 while the process is alive, so this says only that it is running.
+    pub health: Reading<Health>,
+    /// Whether siphon-sip is refusing new work. Read from `/admin/ready`'s own 503.
+    pub draining: Reading<bool>,
+    /// siphon-sip's curated snapshot, passed through exactly as it arrived.
+    ///
+    /// **Its nulls are the point.** A subsystem this deployment does not run serialises as `null` rather
+    /// than as a zero — upstream has tests named for that — so it is handed on as JSON rather than parsed
+    /// into a struct whose defaults would replace every one of them with the zero it exists to avoid.
+    pub metrics: Reading<serde_json::Value>,
+}
+
+/// What the media engine says about itself, and what it has no way of saying.
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaSystem {
+    pub state: Reading<EngineState>,
+    /// The series the view draws, with the label each goes under. A name absent from
+    /// [`EngineState::series`] has no value, which the view shows as no data rather than as zero.
+    pub shown: Vec<ShownSeries>,
+    /// Stated rather than implied: the engine exposes no packet counters and no media-window gauge at all,
+    /// so those tiles have no source and the view says so instead of drawing a zero.
+    pub no_packet_counters: bool,
+    /// Stated for the same reason: the engine has no log surface of any kind, only stdout.
+    pub no_log_surface: bool,
+}
+
+/// One series the media panel draws.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShownSeries {
+    pub name: &'static str,
+    pub label: &'static str,
+}
+
+/// What siphon-pbx says about itself, read in-process rather than over a socket.
+#[derive(Debug, Clone, Serialize)]
+pub struct PbxSystem {
+    pub release: &'static str,
+    /// The schema this build expects.
+    pub schema_version: i32,
+    /// Every siphon-pbx running against this database. Unavailable rather than empty when the registry
+    /// could not be read: an empty list would say nothing is running, which cannot be true of the process
+    /// answering the request.
+    pub instances: Reading<Vec<Instance>>,
+    /// What is in the database. Unavailable rather than zeros when it could not be counted.
+    pub counts: Reading<counts::Counts>,
+    /// What the live adapter is doing. Always present: it is this process's own memory.
+    pub live_calls: LiveCallsSnapshot,
+}
+
+/// A log, and what kind of log it is.
+#[derive(Debug, Clone, Serialize)]
+pub struct SipLog {
+    pub records: Reading<RecentWarnings>,
+    /// What this log is and is not, so nothing has to imply it: siphon-sip's `GET /admin/logs` is a
+    /// warnings-and-above ring of a fixed size that takes no parameters. It is not scrollback.
+    pub note: &'static str,
+    /// The ring's size upstream, so the view can say "the last 512 warnings" rather than guessing.
+    pub capacity: usize,
+}
+
+/// Which levels siphon-pbx's own log may be filtered to on the way out.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LogQuery {
+    /// `error` / `warn` / `info` / `debug` / `trace`. Absent means every level the process's own `RUST_LOG`
+    /// admitted. An unrecognised value admits everything rather than nothing, which is the same rounding
+    /// siphon-sip makes and the safe direction: the other way silently shows an empty log.
+    #[serde(default)]
+    pub level: Option<String>,
+}
+
+/// How far back a graph looks.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WindowQuery {
+    #[serde(default = "default_window_hours")]
+    pub hours: u32,
+}
+
+fn default_window_hours() -> u32 {
+    1
+}
+
+/// Which registration to drop.
+///
+/// The address of record travels in a body rather than in the path. It holds `sip:` and `@`, and it can
+/// hold a port; a path segment would work, but it would mean every hop between the browser and here
+/// agreeing about `%2F`, and a body has no such question. siphon-pbx percent-encodes it on the way to
+/// siphon-sip, where the encoding is settled.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DropRegistration {
+    pub aor: String,
+}
+
+/// Which call to end. The SIP Call-ID, in a body for the same reason.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HangUpCall {
+    pub call_id: String,
+}
+
+/// What siphon-sip says about itself: liveness, drain and its curated snapshot.
+pub async fn sip(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+) -> ApiResult<Json<SipSystem>> {
+    let Some(admin) = &state.sip_admin else {
+        return Ok(Json(SipSystem {
+            health: Reading::not_configured(),
+            draining: Reading::not_configured(),
+            metrics: Reading::not_configured(),
+        }));
+    };
+    // Asked one after another rather than concurrently: the hop is loopback and three sequential requests
+    // are a few milliseconds, while three at once against a siphon-sip that is struggling is three
+    // connections it has to find capacity for.
+    Ok(Json(SipSystem {
+        health: Reading::from(admin.health().await),
+        draining: Reading::from(admin.is_draining().await),
+        metrics: Reading::from(admin.metrics().await),
+    }))
+}
+
+/// What the media engine says about itself.
+pub async fn media(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+) -> ApiResult<Json<MediaSystem>> {
+    let shown = SHOWN_SERIES
+        .iter()
+        .map(|(name, label)| ShownSeries { name, label })
+        .collect();
+    let Some(engine) = &state.media_engine else {
+        return Ok(Json(MediaSystem {
+            state: Reading::not_configured(),
+            shown,
+            no_packet_counters: true,
+            no_log_surface: true,
+        }));
+    };
+    Ok(Json(MediaSystem {
+        state: Reading::from(engine.state().await),
+        shown,
+        no_packet_counters: true,
+        no_log_surface: true,
+    }))
+}
+
+/// What siphon-pbx says about itself.
+pub async fn pbx(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+) -> ApiResult<Json<PbxSystem>> {
+    Ok(Json(PbxSystem {
+        release: state.release,
+        schema_version: latest_version(),
+        // Not `?`-propagated: a registry that cannot be read is one panel saying so, not a System view
+        // that fails whole. The existing `/operator/system` endpoint keeps its own behaviour.
+        instances: Reading::from(instances::running(&state.database).await),
+        counts: Reading::from(counts::system(&state.database).await),
+        live_calls: state.live_calls.snapshot(),
+    }))
+}
+
+/// siphon-sip's retained warnings.
+pub async fn sip_log(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+) -> ApiResult<Json<SipLog>> {
+    let records = match &state.sip_admin {
+        Some(admin) => Reading::from(admin.recent_warnings().await),
+        None => Reading::not_configured(),
+    };
+    Ok(Json(SipLog {
+        records,
+        note: ADMIN_LOG_NOTE,
+        capacity: siphon_sip::ADMIN_LOG_RING,
+    }))
+}
+
+/// siphon-pbx's own log ring.
+pub async fn pbx_log(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+    Query(query): Query<LogQuery>,
+) -> ApiResult<Json<Recent>> {
+    Ok(Json(state.log_ring.recent(query.level.as_deref())))
+}
+
+/// The sources siphon-sip is currently holding banned.
+pub async fn bans(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+) -> ApiResult<Json<Reading<Bans>>> {
+    Ok(Json(match &state.sip_admin {
+        Some(admin) => Reading::from(admin.bans().await),
+        None => Reading::not_configured(),
+    }))
+}
+
+/// Lift one ban.
+pub async fn unban(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(address): Path<String>,
+) -> ApiResult<Json<Done>> {
+    // Parsed here as well as by siphon-sip, so a value that is not an address is refused by siphon-pbx
+    // with its own message rather than becoming siphon-sip's 400 wrapped in ours.
+    let address: IpAddr = address.trim().parse().map_err(|_| {
+        ApiError::invalid(
+            "that is not an IP address. A ban is held against one address, never a range",
+        )
+    })?;
+    let admin = admin_or_refuse(&state)?;
+    tracing::info!(
+        operator = %operator.operator_id,
+        %address,
+        "an operator is lifting a ban on siphon-sip"
+    );
+    Ok(Json(admin.unban(address).await.map_err(refusal)?))
+}
+
+/// Every registered binding siphon-sip holds.
+pub async fn registrations(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+) -> ApiResult<Json<Reading<Vec<Binding>>>> {
+    Ok(Json(match &state.sip_admin {
+        Some(admin) => Reading::from(admin.registrations().await),
+        None => Reading::not_configured(),
+    }))
+}
+
+/// Remove every contact of one address of record.
+///
+/// Nothing is sent to the phone: it finds out at its next REGISTER, which is the whole of what siphon-sip's
+/// route does and is worth the view saying.
+pub async fn drop_registration(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ApiJson(body): ApiJson<DropRegistration>,
+) -> ApiResult<Json<Done>> {
+    let aor = body.aor.trim();
+    if aor.is_empty() {
+        return Err(ApiError::invalid("name the address of record to drop"));
+    }
+    let admin = admin_or_refuse(&state)?;
+    tracing::info!(
+        operator = %operator.operator_id,
+        %aor,
+        "an operator is dropping a registration on siphon-sip"
+    );
+    Ok(Json(admin.drop_registration(aor).await.map_err(refusal)?))
+}
+
+/// The live calls siphon-sip is carrying, each with its branches.
+pub async fn calls(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+) -> ApiResult<Json<Reading<Vec<LiveCall>>>> {
+    Ok(Json(match &state.sip_admin {
+        Some(admin) => Reading::from(admin.calls().await),
+        None => Reading::not_configured(),
+    }))
+}
+
+/// End one live call.
+pub async fn hang_up(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ApiJson(body): ApiJson<HangUpCall>,
+) -> ApiResult<Json<Done>> {
+    let call_id = body.call_id.trim();
+    if call_id.is_empty() {
+        return Err(ApiError::invalid("name the call to end by its Call-ID"));
+    }
+    let admin = admin_or_refuse(&state)?;
+    tracing::info!(
+        operator = %operator.operator_id,
+        %call_id,
+        "an operator is ending a live call on siphon-sip"
+    );
+    Ok(Json(admin.hang_up(call_id).await.map_err(refusal)?))
+}
+
+/// One series over a window, for a graph.
+pub async fn series(
+    State(state): State<AppState>,
+    CurrentOperator(_): CurrentOperator,
+    Path(name): Path<String>,
+    Query(window): Query<WindowQuery>,
+) -> ApiResult<Json<Reading<Range>>> {
+    // The name is resolved to one of a fixed list, which is the whole of the input handling: nothing a
+    // request carries ever reaches Prometheus as an expression, so this endpoint cannot be used to ask it
+    // about anything else it has scraped.
+    let series = Series::from_name(&name).ok_or_else(|| {
+        ApiError::invalid(format!(
+            "no series is called {name:?}; the ones there are: {}",
+            Series::ALL
+                .iter()
+                .map(|series| series.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    })?;
+    if window.hours == 0 || window.hours > MAX_WINDOW_HOURS {
+        return Err(ApiError::invalid(format!(
+            "a graph looks back between 1 and {MAX_WINDOW_HOURS} hours"
+        )));
+    }
+    let Some(prometheus) = &state.prometheus else {
+        return Ok(Json(Reading::not_configured()));
+    };
+    Ok(Json(Reading::from(
+        prometheus
+            .range(series, Duration::from_secs(u64::from(window.hours) * 3_600))
+            .await,
+    )))
+}
+
+/// The admin client, or the reason an action cannot be carried out.
+///
+/// An action is not a reading: an operator pressed a button, so this answers with a refusal they can act
+/// on rather than with a panel that says nothing is configured.
+fn admin_or_refuse(
+    state: &AppState,
+) -> Result<&siphon_pbx_core::system::sip_admin::SipAdmin, ApiError> {
+    state.sip_admin.as_deref().ok_or_else(|| {
+        ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "sip_admin_not_configured",
+            "this siphon-pbx is not configured to reach siphon-sip's admin API, so it cannot change \
+             anything on siphon-sip",
+        )
+    })
+}
+
+/// One of siphon-sip's refusals, as an API error that keeps its own reason and its own status.
+///
+/// siphon-sip's codes are carried through rather than flattened, because each says a different thing an
+/// operator can act on: 404 is a target that is not there any more, 409 is a call that ended between the
+/// list and the button, and 501 is a node with no B2BUA, which is a deployment fact and not a mistake.
+fn refusal(error: SipAdminError) -> ApiError {
+    let status = match &error {
+        SipAdminError::Refused { status, .. } => match status {
+            404 => axum::http::StatusCode::NOT_FOUND,
+            409 => axum::http::StatusCode::CONFLICT,
+            400 => axum::http::StatusCode::BAD_REQUEST,
+            501 => axum::http::StatusCode::NOT_IMPLEMENTED,
+            _ => axum::http::StatusCode::BAD_GATEWAY,
+        },
+        // A token siphon-sip refuses, or a siphon-sip that did not answer, is this deployment's problem
+        // rather than the operator's request being wrong.
+        SipAdminError::Unauthorized | SipAdminError::Unreachable(_) => {
+            axum::http::StatusCode::BAD_GATEWAY
+        }
+        SipAdminError::LogTailOff { .. } | SipAdminError::Malformed { .. } => {
+            axum::http::StatusCode::BAD_GATEWAY
+        }
+    };
+    let code = match &error {
+        SipAdminError::Refused { status: 404, .. } => "not_found",
+        SipAdminError::Refused { status: 409, .. } => "gone",
+        SipAdminError::Unauthorized => "sip_admin_token_refused",
+        _ => "sip_admin",
+    };
+    ApiError::new(status, code, error.to_string())
+}

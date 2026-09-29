@@ -15,11 +15,14 @@ import type {
   AiVoiceSettings,
   ApiToken,
   AssertionCredentialJSON,
+  Bans,
+  Binding,
   CallRecord,
   CallTranscript,
   CreationOptionsJSON,
   CredentialState,
   DiallingPlanState,
+  Done,
   Enrolment,
   ExchangeKind,
   ExchangeSummary,
@@ -31,36 +34,42 @@ import type {
   FlowSummary,
   FlowVersion,
   Invitation,
+  InviteDetails,
   IssuedApiToken,
   IssuedCredential,
   IssuedProvisioningLink,
-  InviteDetails,
+  LiveCall,
   Mailbox,
   MailboxSettings,
   MakeLiveOutcome,
   Me,
+  MediaSystem,
   NewApiToken,
   NewExtension,
   NumberPlan,
   OperatorInviteDetails,
   OperatorMe,
   OperatorRecord,
-  OutboundFlowState,
   Organisation,
-  OrganisationUser,
-  People,
-  Role,
   OrganisationRecord,
   OrganisationSystem,
+  OrganisationUser,
+  OutboundFlowState,
   OverrideReset,
   Passkey,
+  PbxLog,
+  PbxSystem,
+  People,
   Prompt,
   PublishOutcome,
   QueueRecord,
   QueueSettings,
+  Range,
+  Reading,
   RecoveryCodes,
   RegistrationCredentialJSON,
   RequestOptionsJSON,
+  Role,
   Schedule,
   ScheduleOutcome,
   ScheduleRecord,
@@ -68,8 +77,11 @@ import type {
   SecondFactorAsked,
   SecondFactorStatus,
   SecondStep,
+  SeriesName,
   SimulateRequest,
   Simulation,
+  SipLog,
+  SipSystem,
   Status,
   SystemInfo,
   Toggle,
@@ -266,7 +278,43 @@ export const api = {
 
   /** The operator address only. */
   operator: {
-    system: () => get<SystemInfo>("/operator/system"),
+    /** The System view: the live state of each component of the stack, the logs each one genuinely has,
+     *  and the three actions an operator may take.
+     *
+     *  Every read answers a `Reading`, so a component nobody configured, one that did not answer and a real
+     *  value are three different answers rather than one shape with zeros in it. The three actions are the
+     *  only ones: siphon-sip's admin API can also drain the node, reload its script and mark a carrier
+     *  down, and none of those is reachable from here. */
+    system: {
+      /** This build, the running instances and the state of live calls. The oldest of these endpoints,
+       *  kept because it is public API; the panels below supersede what it says. */
+      overview: () => get<SystemInfo>("/operator/system"),
+      sip: () => get<SipSystem>("/operator/system/sip"),
+      /** siphon-sip's retained warnings. Not scrollback: warnings and errors only, at a fixed size. */
+      sipLog: () => get<SipLog>("/operator/system/sip/log"),
+      media: () => get<MediaSystem>("/operator/system/media"),
+      pbx: () => get<PbxSystem>("/operator/system/pbx"),
+      /** siphon-pbx's own ring, optionally only at `level` or above. */
+      pbxLog: (level?: string) =>
+        get<PbxLog>(`/operator/system/pbx/log${level ? `?level=${segment(level)}` : ""}`),
+      registrations: () => get<Reading<Binding[]>>("/operator/system/registrations"),
+      /** Remove every contact of one address of record. Hand it the string the list printed: it is
+       *  siphon-sip's own normalised key, and nothing is sent to the phone — it finds out at its next
+       *  REGISTER. It travels in a body, not the path, so no hop has to agree about `%2F`. */
+      dropRegistration: (aor: string) =>
+        request<Done>("DELETE", "/operator/system/registrations", { body: { aor } }),
+      bans: () => get<Reading<Bans>>("/operator/system/bans"),
+      /** Lift one ban, by the address the list printed. */
+      unban: (address: string) => request<Done>("DELETE", `/operator/system/bans/${segment(address)}`),
+      calls: () => get<Reading<LiveCall[]>>("/operator/system/calls"),
+      /** End one live call, by its SIP Call-ID. siphon-sip chooses BYE, CANCEL or 603 from the call's own
+       *  state, so this is a real teardown and not a status change. */
+      hangUp: (callId: string) =>
+        post<Done>("/operator/system/calls/hangup", { call_id: callId }),
+      /** One series over the last `hours`, for a graph. The name is one of a fixed list. */
+      series: (name: SeriesName, hours: number) =>
+        get<Reading<Range>>(`/operator/system/series/${segment(name)}?hours=${hours}`),
+    },
     /** Every captured exchange, traffic no organisation was attributed included; `captures`' shape. */
     captures: {
       list: (hours: number, limit: number, kind: ExchangeKind | null) =>

@@ -12,8 +12,21 @@
 # in the clear. SIPHON_PBX_CERTIFICATE_ISSUER=internal issues from Caddy's own authority instead, for a
 # closed network and for deploy/e2e/tls.sh.
 
+# Every container's log is bounded. Nothing bounded them before, on a disk that also holds Postgres and
+# the capture: a `json-file` log grows without limit by default, and siphon-sip alone writes a line per
+# REGISTER. 10 MiB across 3 files per service is enough to read back a morning's worth and cannot fill a
+# disk. Note what this does NOT do: the daemon still chooses where those files live, under a root-owned
+# directory, and `log_opt` takes no path — which is why the operator console reads each component's log
+# from the component itself rather than from a shared volume.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   caddy:
+    logging: *logging
     # Stock Caddy plus the layer4 (caddy-l4) app, so the same process that terminates HTTPS on 443 also
     # terminates SIP over TLS on 5061 and forwards it to siphon-sip (caddy/Caddyfile). Built and published
     # from siphon-project/caddy-siphon; pinned by digest like every other image here.

@@ -19,6 +19,7 @@
 //! is configured it also takes the calls siphon-sip hands over.
 
 mod capture;
+mod log_ring;
 mod probe;
 mod reset;
 mod secrets;
@@ -47,6 +48,7 @@ use siphon_pbx_core::{
 };
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 const RELEASE: &str = env!("CARGO_PKG_VERSION");
 /// How long to keep trying to reach Postgres at start: a minute.
@@ -272,11 +274,20 @@ fn main() -> ExitCode {
             }
         }
         Command::Serve { config } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-                )
-                .init();
+            // The ring the operator console's System view reads this process's own log from. Installed
+            // BESIDE the formatting layer, never instead of it, so `docker logs` is unchanged: the whole
+            // reason this exists is that a container's log file is not readable from inside the container
+            // (the daemon chooses its path, under a root-owned directory, and `log_opt` takes no path),
+            // while siphon-pbx runs as uid 10001. It sees only what the filter below admits.
+            let log_ring = Arc::new(siphon_pbx_core::system::logs::LogRing::default());
+            let subscriber = tracing_subscriber::registry()
+                .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+                .with(tracing_subscriber::fmt::layer())
+                .with(log_ring::LogRingLayer::new(Arc::clone(&log_ring)));
+            if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
+                eprintln!("cannot install the log subscriber: {error}");
+                return ExitCode::FAILURE;
+            }
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -287,7 +298,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match runtime.block_on(serve(config)) {
+            match runtime.block_on(serve(config, log_ring)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(message) => {
                     tracing::error!("{message}");
@@ -298,7 +309,10 @@ fn main() -> ExitCode {
     }
 }
 
-async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
+async fn serve(
+    config_file: Option<PathBuf>,
+    log_ring: Arc<siphon_pbx_core::system::logs::LogRing>,
+) -> Result<(), String> {
     let config_file =
         config_file.or_else(|| std::env::var_os("SIPHON_PBX_CONFIG").map(PathBuf::from));
     let config = Config::load(config_file.as_deref(), |name| std::env::var(name).ok())
@@ -489,6 +503,43 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         }
     };
 
+    // The three surfaces the System view reads the running stack through. Each is optional, built once
+    // here so a misconfigured address is reported at startup rather than on the first page an operator
+    // opens, and `None` means the view says that component is not configured rather than that it is down.
+    let admin_token = config.admin_token().map_err(|error| error.to_string())?;
+    let sip_admin = match (&config.sip_admin_url, admin_token) {
+        (Some(url), Some(token)) => {
+            let admin = siphon_pbx_core::system::sip_admin::SipAdmin::new(url, &token).map_err(
+                |error| format!("cannot reach siphon-sip's admin API at {url}: {error}"),
+            )?;
+            tracing::info!(url = %url, "reading siphon-sip's own state through its admin API");
+            Some(Arc::new(admin))
+        }
+        // `Config::check` refuses one without the other, so this is genuinely neither.
+        _ => {
+            tracing::info!(
+                "siphon-sip's admin API is not configured, so the System view shows nothing about siphon-sip"
+            );
+            None
+        }
+    };
+    let media_engine = match &config.media_metrics_url {
+        Some(url) => {
+            let engine = siphon_pbx_core::system::engine::Engine::new(url)
+                .map_err(|error| format!("cannot reach the media engine at {url}: {error}"))?;
+            Some(Arc::new(engine))
+        }
+        None => None,
+    };
+    let prometheus = match &config.prometheus_url {
+        Some(url) => {
+            let prometheus = siphon_pbx_core::system::prometheus::Prometheus::new(url)
+                .map_err(|error| format!("cannot reach Prometheus at {url}: {error}"))?;
+            Some(Arc::new(prometheus))
+        }
+        None => None,
+    };
+
     let state = AppState {
         database: database.clone(),
         setup: Arc::new(setup_gate),
@@ -510,6 +561,10 @@ async fn serve(config_file: Option<PathBuf>) -> Result<(), String> {
         sip_notifier,
         trunk_hosts,
         voice_sessions,
+        sip_admin,
+        media_engine,
+        prometheus,
+        log_ring,
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),

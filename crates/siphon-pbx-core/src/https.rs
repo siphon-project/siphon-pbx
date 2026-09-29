@@ -1,15 +1,22 @@
-//! One outbound HTTP request to an endpoint an organisation configured, over TLS.
+//! One outbound HTTP request, over TLS to anything that is not a loopback address.
+//!
+//! Two callers want the same three properties for different reasons. A speech provider an organisation
+//! configured ([`crate::ai::speech`]) is a name to resolve, a certificate to verify and a credential to
+//! carry. siphon-sip's admin API, siphon-rtp's metrics and the stack's Prometheus ([`crate::system`]) are
+//! addresses in this container's own network namespace, one of them carrying a bearer token — which the
+//! loopback rule below admits for the same reason the control token already travels unencrypted over
+//! `ws://127.0.0.1`.
 //!
 //! This is not a second copy of [`crate::message_waiting::Notifier`], which says in its own comment why
 //! it is hand-written: that one is a single POST to a fixed loopback address in the same network
-//! namespace, resolving no names, speaking no TLS and reading only the status line. A provider call is
-//! the opposite of every one of those — a name to resolve, a certificate to verify, a response body to
-//! read and a provider's own error text to surface — so it is built on hyper, which axum already
-//! compiled into this binary, rather than by growing the notifier into something it is not.
+//! namespace, resolving no names, speaking no TLS and reading only the status line. Everything here needs
+//! more than that — a name to resolve, a certificate to verify, a response body to read and the
+//! endpoint's own error text to surface — so it is built on hyper, which axum already compiled into this
+//! binary, rather than by growing the notifier into something it is not.
 //!
-//! What is deliberately absent: a connection pool, redirects, retries and HTTP/2. A generation is one
+//! What is deliberately absent: a connection pool, redirects, retries and HTTP/2. A request is one
 //! request on one connection that is then dropped. Redirects are not followed because a redirect would
-//! send the organisation's credential to a host it did not configure.
+//! send a credential to a host nobody configured.
 //!
 //! Three properties matter more than throughput here, and each is enforced rather than hoped for:
 //!
@@ -124,6 +131,34 @@ impl fmt::Debug for Request {
 impl Request {
     /// A POST of `body` to `url`, which must be an absolute http or https URL.
     pub fn post(url: &str, content_type: &'static str, body: Vec<u8>) -> Result<Self, HttpError> {
+        let mut request = Self::empty("POST", url)?;
+        request.headers.push((
+            hyper::header::CONTENT_TYPE,
+            HeaderValue::from_static(content_type),
+        ));
+        request.body = body;
+        Ok(request)
+    }
+
+    /// A GET of `url`.
+    pub fn get(url: &str) -> Result<Self, HttpError> {
+        Self::empty("GET", url)
+    }
+
+    /// A DELETE of `url`, with no body. Both of siphon-sip's admin actions that remove something are
+    /// DELETEs, and neither takes one.
+    pub fn delete(url: &str) -> Result<Self, HttpError> {
+        Self::empty("DELETE", url)
+    }
+
+    /// A POST of `url` with no body and no content type, which is the shape siphon-sip's admin actions
+    /// take: the whole request is its path.
+    pub fn post_empty(url: &str) -> Result<Self, HttpError> {
+        Self::empty("POST", url)
+    }
+
+    /// A request with `method` and no body, once `url` has been checked.
+    fn empty(method: &'static str, url: &str) -> Result<Self, HttpError> {
         let uri: Uri = url
             .parse()
             .map_err(|error| HttpError::Url(format!("{url} is not a URL: {error}")))?;
@@ -139,15 +174,17 @@ impl Request {
             return Err(HttpError::Url(format!("{url} names no host")));
         }
         Ok(Self {
-            method: "POST",
+            method,
             uri,
-            headers: vec![(
-                hyper::header::CONTENT_TYPE,
-                HeaderValue::from_static(content_type),
-            )],
+            headers: Vec::new(),
             secret_headers: Vec::new(),
-            body,
+            body: Vec::new(),
         })
+    }
+
+    /// The method this request will be sent with, for a message that says what was attempted.
+    pub fn method(&self) -> &'static str {
+        self.method
     }
 
     /// Add a header whose value is safe to log.
@@ -488,6 +525,37 @@ mod tests {
             "{seen}"
         );
         assert!(seen.ends_with("{\"text\":\"hello\"}"), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn a_get_and_a_delete_reach_the_endpoint_with_their_method_and_no_body() {
+        for (build, expected) in [
+            (
+                Request::get as fn(&str) -> Result<Request, HttpError>,
+                "GET /admin/bans HTTP/1.1\r\n",
+            ),
+            (Request::delete, "DELETE /admin/bans HTTP/1.1\r\n"),
+            (Request::post_empty, "POST /admin/bans HTTP/1.1\r\n"),
+        ] {
+            let (address, request) = serving(answer("200 OK", "application/json", b"[]")).await;
+            let sent = build(&format!("http://{address}/admin/bans"))
+                .expect("a request")
+                .secret_header("authorization", &format!("Bearer {KEY}"))
+                .expect("a secret header");
+            let response = send(sent, limits()).await.expect("an answer");
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, b"[]");
+            let seen = request.await.expect("the request the stub read");
+            assert!(seen.starts_with(expected), "{seen}");
+            // The token reaches a loopback endpoint over plain HTTP, which is the whole reason the
+            // admin API needs no TLS inside one network namespace.
+            assert!(
+                seen.contains(&format!("authorization: Bearer {KEY}")),
+                "{seen}"
+            );
+            // Nothing is sent after the head: none of these carries a body.
+            assert!(seen.ends_with("\r\n\r\n"), "{seen:?}");
+        }
     }
 
     #[tokio::test]

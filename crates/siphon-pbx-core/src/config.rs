@@ -100,6 +100,31 @@ pub struct Config {
     /// stack sets it; the default is the loopback address the stack's script listens on.
     #[serde(default = "default_sip_notify_url")]
     pub sip_notify_url: String,
+    /// Where siphon-sip serves its admin HTTP API, as `http://<address>:<port>`, which is what the
+    /// operator console's System view reads siphon-sip's own state through: its registrations, its live
+    /// calls with per-branch outcomes, its bans and its recent warnings.
+    ///
+    /// Needs [`Config::admin_token_file`] beside it, and one without the other is refused rather than
+    /// half-applied: the API answers 401 to an unauthenticated read, and siphon-sip scores every refusal
+    /// toward an auto-ban of this address, so a URL without a token is a configuration that would make
+    /// siphon-pbx attack itself. Unset means the System view says siphon-sip is not configured for it,
+    /// which is a different thing from siphon-sip being down and is shown differently.
+    #[serde(default)]
+    pub sip_admin_url: Option<String>,
+    /// A file holding the bearer token siphon-sip's admin API requires; `init-secrets` creates one, and
+    /// `init-telephony` renders the same secret into siphon-sip's own configuration.
+    #[serde(default)]
+    pub admin_token_file: Option<PathBuf>,
+    /// Where siphon-rtp serves `--metrics-addr`, as `http://<address>:<port>`. It is the whole of the
+    /// media engine's HTTP surface: `/metrics`, `/healthz` and `/readyz`, and no log and no per-call
+    /// listing. Unset means the System view says so.
+    #[serde(default)]
+    pub media_metrics_url: Option<String>,
+    /// Where the stack's Prometheus is, as `http://<host>:<port>`. Rates come from it, because every
+    /// number the three components expose is a gauge or a counter and a counter is not a rate. Unset means
+    /// the System view shows its graphs as unavailable rather than as flat lines at zero.
+    #[serde(default)]
+    pub prometheus_url: Option<String>,
 }
 
 /// Where siphon-sip's script listens for a message-summary push in the shipped stack: loopback in the
@@ -160,6 +185,10 @@ impl Default for Config {
             sip_auth_password_file: None,
             registration_token_file: None,
             sip_notify_url: default_sip_notify_url(),
+            sip_admin_url: None,
+            admin_token_file: None,
+            media_metrics_url: None,
+            prometheus_url: None,
         }
     }
 }
@@ -201,6 +230,10 @@ pub mod environment {
     pub const CONTROL_URL: &str = "SIPHON_PBX_CONTROL_URL";
     pub const CONTROL_APP: &str = "SIPHON_PBX_CONTROL_APP";
     pub const CONTROL_TOKEN_FILE: &str = "SIPHON_PBX_CONTROL_TOKEN_FILE";
+    pub const SIP_ADMIN_URL: &str = "SIPHON_PBX_SIP_ADMIN_URL";
+    pub const ADMIN_TOKEN_FILE: &str = "SIPHON_PBX_ADMIN_TOKEN_FILE";
+    pub const MEDIA_METRICS_URL: &str = "SIPHON_PBX_MEDIA_METRICS_URL";
+    pub const PROMETHEUS_URL: &str = "SIPHON_PBX_PROMETHEUS_URL";
 }
 
 impl Config {
@@ -273,6 +306,18 @@ impl Config {
         if let Some(url) = lookup(environment::SIP_NOTIFY_URL) {
             config.sip_notify_url = url;
         }
+        if let Some(url) = lookup(environment::SIP_ADMIN_URL) {
+            config.sip_admin_url = Some(url);
+        }
+        if let Some(path) = lookup(environment::ADMIN_TOKEN_FILE) {
+            config.admin_token_file = Some(PathBuf::from(path));
+        }
+        if let Some(url) = lookup(environment::MEDIA_METRICS_URL) {
+            config.media_metrics_url = Some(url);
+        }
+        if let Some(url) = lookup(environment::PROMETHEUS_URL) {
+            config.prometheus_url = Some(url);
+        }
         config.control = control_from(
             config.control.take(),
             lookup(environment::CONTROL_URL),
@@ -318,7 +363,68 @@ impl Config {
                 ));
             }
         }
+        // A URL without a token would present nothing to an API that answers 401 and scores every
+        // refusal toward an auto-ban of this address, so it is refused rather than half-applied. A token
+        // without a URL is refused too: it names a secret nothing reads, which is the shape a renamed
+        // variable takes and the one worth catching.
+        match (&self.sip_admin_url, &self.admin_token_file) {
+            (Some(_), Some(_)) | (None, None) => {}
+            (Some(_), None) => {
+                return Err(ConfigError::Invalid(format!(
+                    "{} needs {} beside it: siphon-sip's admin API requires a bearer token on every request, including the reads",
+                    environment::SIP_ADMIN_URL,
+                    environment::ADMIN_TOKEN_FILE
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(ConfigError::Invalid(format!(
+                    "{} is set but {} is not, so nothing reads that token",
+                    environment::ADMIN_TOKEN_FILE,
+                    environment::SIP_ADMIN_URL
+                )));
+            }
+        }
+        for (variable, value) in [
+            (environment::SIP_ADMIN_URL, self.sip_admin_url.as_deref()),
+            (
+                environment::MEDIA_METRICS_URL,
+                self.media_metrics_url.as_deref(),
+            ),
+            (environment::PROMETHEUS_URL, self.prometheus_url.as_deref()),
+        ] {
+            if let Some(url) = value
+                && !(url.starts_with("http://") || url.starts_with("https://"))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "{variable} must start with http:// or https://, not {url:?}"
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// The bearer token siphon-sip's admin API requires, read from `admin_token_file` without surrounding
+    /// whitespace; `None` when no file is configured, so the System view reads nothing from siphon-sip.
+    ///
+    /// Refused unless it is hexadecimal, as `init-secrets` writes it. An empty file is refused outright:
+    /// siphon-sip treats an empty token as no authentication at all, so presenting one would produce 401s
+    /// that read as a mismatch while the real fault is a secret that was never written.
+    pub fn admin_token(&self) -> Result<Option<String>, ConfigError> {
+        let Some(path) = &self.admin_token_file else {
+            return Ok(None);
+        };
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        let token = text.trim();
+        if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ConfigError::Invalid(format!(
+                "{} does not hold an admin token: it must be hexadecimal, as init-secrets writes it",
+                path.display()
+            )));
+        }
+        Ok(Some(token.to_owned()))
     }
 
     /// Whether the session cookie may only travel over HTTPS.

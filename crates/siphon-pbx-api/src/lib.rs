@@ -138,6 +138,18 @@ pub struct AppState {
     /// brief and reports its outcome here, naming the call by the session token the adapter minted, so
     /// this is the seam between a media peer and the call it is serving.
     pub voice_sessions: Arc<siphon_pbx_core::voice_sessions::VoiceSessions>,
+    /// siphon-sip's admin API, when this deployment configured one, which is how the operator console's
+    /// System view reads siphon-sip's registrations, live calls, bans and recent warnings. `None` means
+    /// the System view says siphon-sip is not configured for it rather than that siphon-sip is down.
+    pub sip_admin: Option<Arc<siphon_pbx_core::system::sip_admin::SipAdmin>>,
+    /// siphon-rtp's metrics listener, which is the whole of the media engine's HTTP surface.
+    pub media_engine: Option<Arc<siphon_pbx_core::system::engine::Engine>>,
+    /// The stack's Prometheus, which is where every rate in the System view comes from: the three
+    /// components expose gauges and counters, and a counter is not a rate.
+    pub prometheus: Option<Arc<siphon_pbx_core::system::prometheus::Prometheus>>,
+    /// siphon-pbx's own log, in a bounded ring filled by a `tracing` layer. Always present: it is this
+    /// process's own memory and needs nothing configured.
+    pub log_ring: Arc<siphon_pbx_core::system::logs::LogRing>,
 }
 
 /// The whole application: API, UI and the middleware around them.
@@ -297,6 +309,44 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/operator/mail/test", post(routes::mail::operator_test))
         .route("/operator/system", get(routes::system::operator_system))
+        // The System view. Mounted per component rather than as one endpoint, so a siphon-sip that is
+        // struggling shows as one panel saying so instead of delaying the whole page.
+        .route("/operator/system/sip", get(routes::operator_system::sip))
+        .route(
+            "/operator/system/sip/log",
+            get(routes::operator_system::sip_log),
+        )
+        .route(
+            "/operator/system/media",
+            get(routes::operator_system::media),
+        )
+        .route("/operator/system/pbx", get(routes::operator_system::pbx))
+        .route(
+            "/operator/system/pbx/log",
+            get(routes::operator_system::pbx_log),
+        )
+        .route(
+            "/operator/system/registrations",
+            get(routes::operator_system::registrations)
+                .delete(routes::operator_system::drop_registration),
+        )
+        .route("/operator/system/bans", get(routes::operator_system::bans))
+        .route(
+            "/operator/system/bans/{address}",
+            delete(routes::operator_system::unban),
+        )
+        .route(
+            "/operator/system/calls",
+            get(routes::operator_system::calls),
+        )
+        .route(
+            "/operator/system/calls/hangup",
+            post(routes::operator_system::hang_up),
+        )
+        .route(
+            "/operator/system/series/{name}",
+            get(routes::operator_system::series),
+        )
         .route("/operator/audit", get(routes::audit::operator_list))
         .route("/operator/captures", get(routes::captures::operator_list))
         .route(

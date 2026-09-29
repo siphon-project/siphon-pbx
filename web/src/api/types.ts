@@ -291,6 +291,226 @@ export interface SystemInfo {
   live_calls: LiveCalls;
 }
 
+/** One reading of one component of the stack, in the only three states it can be in.
+ *
+ *  `configured` false means siphon-pbx was given no address for that component, so nothing was asked and
+ *  nothing is missing. `unavailable` carries the reason it could not be read. `value` is there only when
+ *  it was read. A view must draw all three differently: a component nobody configured is not down, one
+ *  that did not answer is not idle, and neither of them is a zero. */
+export interface Reading<T> {
+  configured: boolean;
+  unavailable: string | null;
+  value: T | null;
+}
+
+/** siphon-sip's liveness and how long it has been up. Always 200 while the process is alive, so this says
+ *  only that it is running: `draining` is the one that says whether it is taking work. */
+export interface SipHealth {
+  status: string;
+  uptime_seconds: number;
+}
+
+/** What siphon-sip says about itself.
+ *
+ *  `metrics` is siphon-sip's own curated snapshot, handed through untouched. **Its nulls are the point:** a
+ *  subsystem this deployment does not run serialises as null rather than as a zero, so a reader shows "no
+ *  data" for a null key and never coalesces it. */
+export interface SipSystem {
+  health: Reading<SipHealth>;
+  draining: Reading<boolean>;
+  metrics: Reading<Record<string, unknown>>;
+}
+
+/** Everything the media engine emitted at one scrape, by series name. A name that is absent is absent, not
+ *  zero: the engine withholds its CPU gauge until it has a sample, deliberately, so that it never reports a
+ *  misleading zero. */
+export interface EngineState {
+  alive: boolean;
+  ready: boolean;
+  draining: boolean;
+  series: Record<string, number>;
+}
+
+/** One series the media panel draws, named by the API so a rename upstream is one absent tile. */
+export interface ShownSeries {
+  name: string;
+  label: string;
+}
+
+/** What the media engine says about itself, and the two things it has no way of saying. */
+export interface MediaSystem {
+  state: Reading<EngineState>;
+  shown: ShownSeries[];
+  /** The engine exposes no packet counters at all, so that tile has no source on any deployment. */
+  no_packet_counters: boolean;
+  /** And no log surface of any kind, only stdout. */
+  no_log_surface: boolean;
+}
+
+/** How big the configuration is, from the database. */
+export interface SystemCounts {
+  extensions: number;
+  flows: number;
+  flows_live: number;
+  flow_numbers: number;
+  queues: number;
+  prompts: number;
+  schedules: number;
+  mailboxes: number;
+  sessions: number;
+  schema_version: number;
+}
+
+/** What the live adapter is doing, read from this process's own memory rather than over a socket. */
+export interface LiveCallCounters {
+  configured: boolean;
+  connected: boolean;
+  connect_failures: number;
+  started: number;
+  in_progress: number;
+  /** Every outcome, including the zeros, so a reader shows zero rather than a gap. */
+  ended: [string, number][];
+  responses: [string, number][];
+  unsupported: [string, number][];
+}
+
+/** What siphon-pbx says about itself. */
+export interface PbxSystem {
+  release: string;
+  schema_version: number;
+  instances: Reading<Instance[]>;
+  counts: Reading<SystemCounts>;
+  live_calls: LiveCallCounters;
+}
+
+/** One line of a log, from siphon-sip's ring or from siphon-pbx's own.
+ *
+ *  `call_id` and `fields` are absent keys rather than nulls when there is nothing for them, and `fields` is
+ *  a list of pairs rather than an object so duplicate names survive. */
+export interface LogRecord {
+  timestamp_ms: number;
+  level: string;
+  target: string;
+  message: string;
+  call_id?: string;
+  fields?: [string, string][];
+}
+
+/** siphon-sip's retained warnings. Not scrollback: the ring holds warnings and errors only, at a fixed
+ *  size, and takes no parameters. */
+export interface RecentWarnings {
+  retained: number;
+  streams: number;
+  records: LogRecord[];
+  truncated: boolean;
+}
+
+export interface SipLog {
+  records: Reading<RecentWarnings>;
+  /** What this log is and is not, carried by the API so no view has to invent a description. */
+  note: string;
+  capacity: number;
+}
+
+/** siphon-pbx's own log ring. */
+export interface PbxLog {
+  records: LogRecord[];
+  capacity: number;
+  /** How many records have been dropped to make room since this process started. */
+  dropped: number;
+}
+
+/** One source siphon-sip is holding banned, and for how much longer. */
+export interface Ban {
+  ip: string;
+  expires_remaining: number;
+}
+
+/** The bans siphon-sip holds.
+ *
+ *  An empty list does not prove the ban store exists and is idle: siphon-sip answers `[]` both when nothing
+ *  is banned and when the store is not configured, and nothing on the read side of its admin API tells the
+ *  two apart. siphon-pbx always configures the store, which is what lets the view say "nothing is banned"
+ *  on a stack it rendered. */
+export interface Bans {
+  banned: Ban[];
+}
+
+/** One registered binding siphon-sip holds: a contact of an address of record. */
+export interface Binding {
+  aor: string;
+  uri: string;
+  expires_remaining: number;
+  transport: string | null;
+  source_addr: string | null;
+  /** siphon-sip's own reading: the contact names a different host or port than the REGISTER came from. */
+  nated: boolean;
+  node: string | null;
+  call_id: string | null;
+}
+
+/** One rung leg of a live call. `code` is non-null only when `status` is `failed`: it is not a code that is
+ *  missing, it is a branch that has not ended. */
+export interface Branch {
+  target: string | null;
+  status: string;
+  code: number | null;
+  transport: string | null;
+  remote_addr: string | null;
+  winner: boolean;
+}
+
+/** One live call siphon-sip is carrying. `call_id` is the SIP Call-ID, which is what a hangup takes and
+ *  what the capture correlates by. */
+export interface LiveCall {
+  id: string;
+  call_id: string;
+  state: string;
+  a_party: string | null;
+  b_party: string | null;
+  b_legs: number;
+  originated: boolean;
+  ringing_secs: number;
+  /** Absent until the call is answered, which is why it is not a zero. */
+  talk_secs: number | null;
+  a_transport: string | null;
+  a_remote_addr: string | null;
+  control_app: string | null;
+  branches: Branch[];
+}
+
+/** What one of the three actions did. */
+export type Done =
+  | { outcome: "registration_dropped"; aor: string }
+  | { outcome: "unbanned"; ip: string }
+  | { outcome: "call_ended"; call_id: string };
+
+/** One point of a graph. `value` is null where Prometheus reported a gap, which is drawn as a gap and never
+ *  as a zero. */
+export interface Point {
+  at: number;
+  value: number | null;
+}
+
+/** One series over a window. */
+export interface Range {
+  series: string;
+  unit: string;
+  step_secs: number;
+  points: Point[];
+  truncated: boolean;
+}
+
+/** The series the System view may ask for. A fixed list because the API resolves a name to an expression it
+ *  holds itself: nothing a request carries reaches Prometheus as PromQL. */
+export type SeriesName =
+  | "calls_started"
+  | "flow_errors"
+  | "calls_in_progress"
+  | "media_sessions"
+  | "sip_requests"
+  | "registrations";
+
 export interface Extension {
   number: string;
   name: string;

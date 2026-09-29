@@ -185,6 +185,25 @@ every other rule above keeps, so it is built to be bounded, attributable and vis
   secrets in plain text.
 - **No key, no sealed secrets.** siphon-pbx starts without a master key and says so in its log; what
   would be sealed is refused rather than stored in the clear.
+- **Six secrets, created once and never changed.** `init-secrets` writes the database password, the control
+  token siphon-pbx presents to siphon-sip, the secret siphon-sip presents to the media engine, the password
+  of the read-only login role siphon-sip's credential backend connects as, the token siphon-sip's REGISTER
+  script pushes registration state with, and the bearer token siphon-pbx presents on siphon-sip's admin API.
+  Running it again keeps every one of them.
+- **siphon-sip's configuration file is written 0600 and holds three secrets in the clear**, because
+  siphon-sip reads a secret only as a literal or from its environment: the control token, the media engine
+  secret and the admin token. It is written to a volume only siphon-sip mounts, owned by root, and an
+  operator never opens it.
+
+  **The admin token is deliberately a literal and not a `${VAR}` reference.** siphon-sip does expand
+  environment variables in its configuration, and using that here would be worse than a literal: an unset or
+  misspelled variable expands to the **empty string**, an empty token is treated as no authentication at all,
+  and the admin API would silently revert to fully open — every registration, every live call and every
+  blocked source readable by anything that can reach the port. There is no `token_file` option to use
+  instead, and siphon-pbx's renderer refuses any value containing `${`.
+- **The admin API is bound to loopback and published nowhere**, reachable only by the containers that share
+  siphon-sip's network namespace, and `auth.protect_reads` is set. Without that one field a token gates only
+  the mutating routes: siphon-sip's default is that reads stay open.
 
 ## Passkeys
 

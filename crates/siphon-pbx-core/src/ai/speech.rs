@@ -23,9 +23,9 @@
 
 use std::time::Duration;
 
-use crate::ai::https::{self, HttpError, Limits, Request};
 use crate::ai::providers::{ApiKey, ConfiguredVoice, ProviderKind};
 use crate::error::{Error, Result};
+use crate::https::{self, HttpError, Limits, Request};
 
 /// The most text one generation may carry. A prompt is an announcement, a menu or a greeting, not an
 /// audiobook, and the ceiling below is sized from this.

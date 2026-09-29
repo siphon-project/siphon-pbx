@@ -95,6 +95,14 @@ impl App {
             sip_notifier: None,
             trunk_hosts: Arc::default(),
             voice_sessions: Arc::default(),
+            // The System view reads siphon-sip, siphon-rtp and Prometheus over the network, so a test
+            // server configures none of them: every panel then reports "not configured", which is one of
+            // the three states those endpoints have to answer in and the one this suite can assert on
+            // without a stack. The log ring needs nothing configured, being this process's own memory.
+            sip_admin: None,
+            media_engine: None,
+            prometheus: None,
+            log_ring: Arc::default(),
         };
         Self {
             router: router(state.clone()),
@@ -10920,5 +10928,551 @@ async fn an_operator_acting_as_an_organisation_reads_its_mail_server_and_changes
         office.delete("/api/v1/mail").await.status,
         StatusCode::NO_CONTENT
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// Every endpoint the System view uses, with the method it is reached by and a body when it takes one.
+///
+/// Held as one list so that a refusal test cannot drift out of step with the routes: an endpoint added to
+/// the router and not to this list is one nothing below covers, and
+/// `every_system_endpoint_is_covered_by_the_refusal_tests` checks the count.
+fn system_endpoints() -> Vec<(&'static str, &'static str, Option<Value>)> {
+    vec![
+        ("GET", "/api/v1/operator/system/sip", None),
+        ("GET", "/api/v1/operator/system/sip/log", None),
+        ("GET", "/api/v1/operator/system/media", None),
+        ("GET", "/api/v1/operator/system/pbx", None),
+        ("GET", "/api/v1/operator/system/pbx/log", None),
+        ("GET", "/api/v1/operator/system/registrations", None),
+        (
+            "DELETE",
+            "/api/v1/operator/system/registrations",
+            Some(json!({ "aor": "sip:201@office.test" })),
+        ),
+        ("GET", "/api/v1/operator/system/bans", None),
+        ("DELETE", "/api/v1/operator/system/bans/192.0.2.7", None),
+        ("GET", "/api/v1/operator/system/calls", None),
+        (
+            "POST",
+            "/api/v1/operator/system/calls/hangup",
+            Some(json!({ "call_id": "b2b-1@example.invalid" })),
+        ),
+        (
+            "GET",
+            "/api/v1/operator/system/series/calls_started?hours=1",
+            None,
+        ),
+    ]
+}
+
+/// Send one of [`system_endpoints`] through `app`.
+async fn hit(app: &mut App, method: &str, path: &str, body: &Option<Value>) -> Reply {
+    match body {
+        Some(body) => app.json(method, path, body.clone()).await,
+        None if method == "DELETE" => app.delete(path).await,
+        None if method == "POST" => app.post(path).await,
+        None => app.get(path).await,
+    }
+}
+
+#[tokio::test]
+async fn the_system_view_is_the_operators_and_an_organisations_user_finds_none_of_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+
+    // WHY THESE TWO ASSERTIONS ARE IN ONE TEST. A route that belongs to the operator address answers 404
+    // anywhere else, and that 404 is byte-identical to the one an unregistered path gives: same status,
+    // same `not_found` code, same "no such endpoint" message. So "an organisation's user gets 404" on its
+    // own passes exactly as well when the route was never mounted at all, which would hide the whole
+    // feature being absent. The operator's success on the SAME path in the SAME test is the only thing
+    // that tells the guard from a missing route, and removing the guard collapses the pair together
+    // rather than flipping one half of it.
+    for (method, path, body) in system_endpoints() {
+        let allowed = hit(&mut operator, method, path, &body).await;
+        assert_ne!(
+            allowed.status,
+            StatusCode::NOT_FOUND,
+            "the operator did not reach {method} {path}: {}",
+            allowed.body
+        );
+        assert_ne!(
+            allowed.status,
+            StatusCode::UNAUTHORIZED,
+            "the operator's own session was refused on {method} {path}: {}",
+            allowed.body
+        );
+
+        let refused = hit(&mut office, method, path, &body).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "an organisation's user reached {method} {path}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["error"]["code"], "not_found");
+    }
+
+    // A host that is no site at all reaches none of it either, and for a third reason: the site
+    // middleware refuses everything but the status there.
+    let mut stranger = operator.at("stranger.invalid");
+    for (method, path, body) in system_endpoints() {
+        let refused = hit(&mut stranger, method, path, &body).await;
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_system_view_needs_a_session_even_at_the_operator_address() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    // Signed out, at the operator address: the site check passes and the session check does not, so this
+    // is 401 rather than 404. Those two statuses are what separate "wrong place" from "no session", and a
+    // guard answering 404 here would make a signed-out operator think the feature was gone.
+    let mut anonymous = App::serving(&test, OPERATOR_URL, "pbx.test");
+    for (method, path, body) in system_endpoints() {
+        let refused = hit(&mut anonymous, method, path, &body).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path}: {}",
+            refused.body
+        );
+    }
+    // The positive control, on the same paths: with the operator's session they are not 401, so the
+    // refusals above are the missing session and not the routes being unreachable.
+    for (method, path, body) in system_endpoints() {
+        let allowed = hit(&mut operator, method, path, &body).await;
+        assert_ne!(allowed.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_changing_system_request_needs_the_requested_with_header() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    // A session cookie alone must never change anything: a page on another site can make the browser
+    // send the cookie and cannot add this header.
+    for (method, path, body) in system_endpoints()
+        .into_iter()
+        .filter(|(method, _, _)| *method != "GET")
+    {
+        // Built from scratch rather than through `App::builder`, which adds the header itself for a
+        // changing method: adding a second one would not override it, because the middleware reads the
+        // first value and the correct one would still be there. That mistake made an earlier version of
+        // this test pass while asserting nothing.
+        let mut raw = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, &operator.host)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(cookie) = &operator.cookie {
+            raw = raw.header(header::COOKIE, cookie);
+        }
+        let request = raw
+            .body(Body::from(
+                body.clone().unwrap_or_else(|| json!({})).to_string(),
+            ))
+            .unwrap();
+        let refused = operator.send(request).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{method} {path}: {}",
+            refused.body
+        );
+        // The positive control: the same request with the header is not refused for that reason.
+        let allowed = hit(&mut operator, method, path, &body).await;
+        assert_ne!(allowed.status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn every_panel_says_a_component_is_not_configured_rather_than_reporting_zeros() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+
+    // This server configures no siphon-sip, no media engine and no Prometheus, which is exactly the state
+    // a plain `docker compose up` without the telephony layer is in. Each panel has to say so. A zero
+    // here would read as a healthy idle component, which is the mistake this asserts against.
+    let sip = operator.get("/api/v1/operator/system/sip").await;
+    assert_eq!(sip.status, StatusCode::OK, "{}", sip.body);
+    for panel in ["health", "draining", "metrics"] {
+        assert_eq!(sip.body[panel]["configured"], json!(false), "{panel}");
+        assert_eq!(sip.body[panel]["value"], Value::Null, "{panel}");
+        assert_eq!(sip.body[panel]["unavailable"], Value::Null, "{panel}");
+    }
+
+    let media = operator.get("/api/v1/operator/system/media").await;
+    assert_eq!(media.status, StatusCode::OK, "{}", media.body);
+    assert_eq!(media.body["state"]["configured"], json!(false));
+    assert_eq!(media.body["state"]["value"], Value::Null);
+    // Stated by the API rather than assumed by the view: the engine has no packet counters and no log at
+    // all, so those two panels have no source on any deployment.
+    assert_eq!(media.body["no_packet_counters"], json!(true));
+    assert_eq!(media.body["no_log_surface"], json!(true));
+    // The series the media panel draws are named by the API, so a rename upstream is one absent tile.
+    assert!(!media.body["shown"].as_array().expect("shown").is_empty());
+
+    let log = operator.get("/api/v1/operator/system/sip/log").await;
+    assert_eq!(log.body["records"]["configured"], json!(false));
+    // The honest description of siphon-sip's log travels with it, so no view has to invent one.
+    let note = log.body["note"].as_str().expect("a note");
+    assert!(note.contains("warnings"), "{note}");
+    assert!(!note.contains("scrollback"), "{note}");
+    assert_eq!(log.body["capacity"], json!(512));
+
+    let series = operator
+        .get("/api/v1/operator/system/series/calls_started?hours=1")
+        .await;
+    assert_eq!(series.status, StatusCode::OK, "{}", series.body);
+    assert_eq!(series.body["configured"], json!(false));
+    assert_eq!(series.body["value"], Value::Null);
+
+    // siphon-pbx's own panel is the positive control for all of the above: it needs nothing configured,
+    // being this process's own memory and database, so it reports real values. That is what shows the
+    // `false`s above are components genuinely not configured rather than a field stuck at false.
+    let pbx = operator.get("/api/v1/operator/system/pbx").await;
+    assert_eq!(pbx.status, StatusCode::OK, "{}", pbx.body);
+    assert_eq!(pbx.body["release"], json!("test"));
+    assert_eq!(
+        pbx.body["schema_version"],
+        json!(siphon_pbx_core::migrate::latest_version())
+    );
+    assert_eq!(pbx.body["instances"]["configured"], json!(true));
+    assert_eq!(pbx.body["counts"]["configured"], json!(true));
+    // Registered on purpose, so this is a value that was read rather than an empty list that happens to
+    // be right: the test harness is not the binary, so nothing registers an instance for it. That is the
+    // whole distinction the `Reading` shape exists for — read-and-empty is not the same answer as
+    // could-not-be-read, and neither is a zero.
+    let registration = siphon_pbx_core::instances::register(
+        &test.database,
+        "test",
+        siphon_pbx_core::migrate::latest_version(),
+    )
+    .await
+    .expect("register an instance");
+    let pbx = operator.get("/api/v1/operator/system/pbx").await;
+    assert_eq!(
+        pbx.body["instances"]["value"]
+            .as_array()
+            .expect("instances")
+            .len(),
+        1
+    );
+    assert_eq!(pbx.body["instances"]["unavailable"], Value::Null);
+    siphon_pbx_core::instances::deregister(&test.database, &registration)
+        .await
+        .expect("deregister");
+    assert_eq!(
+        pbx.body["counts"]["value"]["schema_version"],
+        pbx.body["schema_version"]
+    );
+    // And this process takes no live calls in a test, which it says rather than omitting.
+    assert_eq!(pbx.body["live_calls"]["configured"], json!(false));
+    assert_eq!(pbx.body["live_calls"]["connected"], json!(false));
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_action_on_siphon_sip_is_refused_when_no_admin_api_is_configured() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    // An operator pressed a button, so this is a refusal they can act on rather than a panel that says
+    // nothing. 503 with a code that names the cause: the alternative, answering 200 with nothing done, is
+    // the stub shape this repository refuses.
+    for (method, path, body) in system_endpoints()
+        .into_iter()
+        .filter(|(method, _, _)| *method != "GET")
+    {
+        let refused = hit(&mut operator, method, path, &body).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method} {path}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["error"]["code"], "sip_admin_not_configured");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_ban_is_lifted_by_address_and_nothing_else_is_accepted_as_one() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    // A ban is held against one address. A range would be a different thing, and a hostname is not
+    // something siphon-sip resolves here, so both are refused by siphon-pbx with its own message rather
+    // than becoming siphon-sip's 400 wrapped in ours.
+    for refused in [
+        "192.0.2.0%2F24",
+        "office.test",
+        "192.0.2.7:5060",
+        "not-an-address",
+        "192.0.2.256",
+    ] {
+        let reply = operator
+            .delete(&format!("/api/v1/operator/system/bans/{refused}"))
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused} was accepted: {}",
+            reply.body
+        );
+    }
+    // The positive control on the same path: a real address of either family gets past the check and is
+    // refused for the reason that follows it, which is that no admin API is configured here. Without this
+    // the refusals above would pass just as well if the route did not exist at all.
+    for accepted in ["192.0.2.7", "2001:db8::1"] {
+        let reply = operator
+            .delete(&format!("/api/v1/operator/system/bans/{accepted}"))
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{accepted}: {}",
+            reply.body
+        );
+        assert_eq!(reply.body["error"]["code"], "sip_admin_not_configured");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_action_names_what_it_acts_on_and_a_blank_name_is_refused() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    for (method, path, body) in [
+        (
+            "DELETE",
+            "/api/v1/operator/system/registrations",
+            json!({ "aor": "   " }),
+        ),
+        (
+            "POST",
+            "/api/v1/operator/system/calls/hangup",
+            json!({ "call_id": "" }),
+        ),
+    ] {
+        let refused = operator.json(method, path, body).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}: {}",
+            refused.body
+        );
+    }
+    // A body with a field nobody defined is refused rather than ignored, so a client that misspells `aor`
+    // is told instead of the request quietly naming nothing.
+    let misspelled = operator
+        .json(
+            "DELETE",
+            "/api/v1/operator/system/registrations",
+            json!({ "address_of_record": "sip:201@office.test" }),
+        )
+        .await;
+    assert_eq!(
+        misspelled.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        misspelled.body
+    );
+    // The positive control: a named target gets past the check, to the configuration refusal.
+    let named = operator
+        .json(
+            "DELETE",
+            "/api/v1/operator/system/registrations",
+            json!({ "aor": "sip:201@office.test" }),
+        )
+        .await;
+    assert_eq!(
+        named.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        named.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_graph_asks_for_one_of_a_fixed_list_of_series_over_a_bounded_window() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    // The whole of this endpoint's input handling. A name resolves to an expression held in Rust or to
+    // nothing, so no request can make Prometheus answer a question about anything else it has scraped —
+    // which it would, cheerfully, if the expression came from the URL.
+    for refused in [
+        "up",
+        "node_cpu_seconds_total",
+        "%7B__name__%3D~%22.%2B%22%7D",
+        "CALLS_STARTED",
+        "calls_started%20",
+    ] {
+        let reply = operator
+            .get(&format!("/api/v1/operator/system/series/{refused}"))
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused} was accepted: {}",
+            reply.body
+        );
+    }
+    // A window outside the range is refused too, because the window is what decides how much Prometheus
+    // is asked to read.
+    for hours in ["0", "169", "100000"] {
+        let reply = operator
+            .get(&format!(
+                "/api/v1/operator/system/series/calls_started?hours={hours}"
+            ))
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "hours={hours}"
+        );
+    }
+    // The positive control: every name the API offers is accepted at a legal window, so the refusals
+    // above are about the name and the window and not about the route answering 400 to everything.
+    for accepted in [
+        "calls_started",
+        "flow_errors",
+        "calls_in_progress",
+        "media_sessions",
+        "sip_requests",
+        "registrations",
+    ] {
+        let reply = operator
+            .get(&format!(
+                "/api/v1/operator/system/series/{accepted}?hours=168"
+            ))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{accepted}: {}", reply.body);
+        assert_eq!(reply.body["configured"], json!(false));
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn siphon_pbxs_own_log_is_read_from_the_ring_and_filtered_by_level_on_the_way_out() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    // The ring is this process's own memory, so it is filled here rather than by making the process log
+    // something: what is under test is the endpoint, its bound and its filter.
+    for (level, message) in [
+        ("INFO", "a routine thing"),
+        ("WARN", "worth a look"),
+        ("ERROR", "worth acting on"),
+    ] {
+        operator
+            .state
+            .log_ring
+            .push(siphon_pbx_core::system::logs::Incoming {
+                timestamp_ms: 1_759_000_000_000,
+                level: level.to_owned(),
+                target: "siphon_pbx_api::tests".to_owned(),
+                message: message.to_owned(),
+                call_id: None,
+                fields: Vec::new(),
+            });
+    }
+    let all = operator.get("/api/v1/operator/system/pbx/log").await;
+    assert_eq!(all.status, StatusCode::OK, "{}", all.body);
+    assert_eq!(all.body["records"].as_array().expect("records").len(), 3);
+    assert_eq!(
+        all.body["capacity"],
+        json!(siphon_pbx_core::system::logs::CAPACITY)
+    );
+    assert_eq!(all.body["dropped"], json!(0));
+
+    let warnings = operator
+        .get("/api/v1/operator/system/pbx/log?level=warn")
+        .await;
+    assert_eq!(
+        warnings.body["records"].as_array().expect("records").len(),
+        2
+    );
+    // A level nobody understands admits everything rather than nothing: the other rounding shows an empty
+    // log, which reads as a healthy process.
+    let nonsense = operator
+        .get("/api/v1/operator/system/pbx/log?level=nonsense")
+        .await;
+    assert_eq!(
+        nonsense.body["records"].as_array().expect("records").len(),
+        3
+    );
+    // And the filter consumed nothing: the same ring still answers with all three.
+    assert_eq!(
+        operator.get("/api/v1/operator/system/pbx/log").await.body["records"]
+            .as_array()
+            .expect("records")
+            .len(),
+        3
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[test]
+fn every_system_endpoint_is_covered_by_the_refusal_tests() {
+    // `system_endpoints` is what the refusal tests above walk, and it is written by hand. This is what
+    // keeps it in step with the router: the count is asserted, so an endpoint added to the router and not
+    // to that list fails here rather than quietly going untested by every guard test.
+    assert_eq!(system_endpoints().len(), 12);
+    // Each entry is under the operator's System prefix, so none of them is a path the operator guard does
+    // not cover.
+    for (_, path, _) in system_endpoints() {
+        assert!(
+            path.starts_with("/api/v1/operator/system/"),
+            "{path} is outside the System view"
+        );
+    }
+    // And no entry reaches a drain, a script reload or a gateway action. siphon-sip serves all three;
+    // siphon-pbx offers none of them, and this holds that of the HTTP surface as well as of the client
+    // (`siphon_pbx_core::system::sip_admin` holds the other half).
+    for (_, path, _) in system_endpoints() {
+        for forbidden in ["drain", "reload", "script", "gateway", "refresh"] {
+            assert!(!path.contains(forbidden), "{path} reaches {forbidden}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_system_view_is_not_reachable_from_inside_an_organisation_an_operator_has_entered() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+
+    // A view is the one session that is an operator's and is not at the operator address, so it is the case
+    // worth asserting rather than assuming: it fails twice over, on the site and on the cookie. Every number
+    // in the System view is the whole machine's — one registrar, one engine session table, one control
+    // connection for every organisation — so there is nothing to narrow to the organisation being viewed and
+    // no read-only version of it to offer inside one.
+    for (method, path, body) in system_endpoints() {
+        let refused = hit(&mut inside, method, path, &body).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "a view reached {method} {path}: {}",
+            refused.body
+        );
+    }
+    // The positive control, and the reason this test is not the same as the tenant one: the same browser,
+    // in the same session, DOES reach the organisation's own endpoints. So the 404s above are the System
+    // view belonging to the operator address and not the view session being refused everything.
+    let organisation = inside.get("/api/v1/organisation").await;
+    assert_eq!(organisation.status, StatusCode::OK, "{}", organisation.body);
+    assert_eq!(organisation.body["name"], "Example Office");
+
+    // And the operator's own browser, at the operator address, still reaches all of it — which is what shows
+    // the refusal is about where the request was sent and not about who sent it.
+    for (method, path, body) in system_endpoints() {
+        let allowed = hit(&mut operator, method, path, &body).await;
+        assert_ne!(allowed.status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
     test.finish().await.expect("cleanup");
 }

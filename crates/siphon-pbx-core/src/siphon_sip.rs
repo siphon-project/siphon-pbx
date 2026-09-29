@@ -164,6 +164,18 @@ pub struct Telephony {
     pub hep_endpoint: String,
     /// Where siphon-sip serves Prometheus metrics.
     pub metrics_listen: String,
+    /// Where siphon-sip serves its admin HTTP API, which is what the operator console's System view reads
+    /// siphon-sip through. A listener of its own, separate from
+    /// [`Telephony::metrics_listen`]: the private `Admin` type in this module carries the whole reasoning.
+    ///
+    /// Must be an address and a port siphon-sip can parse as a `SocketAddr`, or nothing is rendered — an
+    /// unparseable value makes siphon-sip start no listener at all while reporting itself healthy, so it
+    /// is refused here rather than there. Loopback, like [`Telephony::control_listen`]: siphon-pbx is its
+    /// one client and they share a network namespace.
+    pub admin_listen: String,
+    /// The bearer token siphon-pbx presents on that API. It both protects the reads and **enables** the
+    /// log tail, which siphon-sip refuses to serve without one. The private `AdminAuth` type in this module says why it is written in as a literal rather than as an environment variable.
+    pub admin_token: String,
     /// Where siphon-sip takes the proxy's re-encrypted SIP/TLS. The proxy re-encrypts onto this
     /// listener rather than forwarding plain TCP because only an inbound TLS connection is registered
     /// for reuse, which is what lets siphon-sip ring a phone that registered through the proxy; an
@@ -264,6 +276,14 @@ pub enum RenderError {
         "the advertised address \"{value}\" is not one siphon-sip will start with: {reason}. Give it the host alone — the port a phone or a carrier reaches is the one the listener binds, and siphon-sip fills it in itself"
     )]
     AdvertisedAddress { value: String, reason: &'static str },
+    #[error(
+        "the admin API address \"{value}\" is not one siphon-sip will bind: {reason}. siphon-sip would log it and start no admin listener while reporting itself healthy, so the operator console would show nothing about siphon-sip and nothing would say why"
+    )]
+    AdminListen { value: String, reason: &'static str },
+    #[error(
+        "the admin API needs a token: siphon-sip treats an empty one as no authentication at all, which would leave every registration, live call and ban readable by anything that can reach the port, and would make it refuse to serve the log tail"
+    )]
+    NoAdminToken,
 }
 
 /// Why siphon-sip would refuse `value` as its `advertised_address`, or `None` if it would take it.
@@ -349,6 +369,66 @@ const HTTP_EXTENSION_CONFIG: &str = "/etc/siphon/http.yaml";
 /// `tls.private_key`).
 const TLS_CERTIFICATE: &str = "/etc/siphon/tls/tls.crt";
 const TLS_PRIVATE_KEY: &str = "/etc/siphon/tls/tls.key";
+
+/// How many live log-tail streams siphon-sip serves at once, and what a fifth one is refused with.
+///
+/// siphon-sip's own default, restated in the rendered file because it is the bound that matters rather
+/// than a preference: each stream pins a queue of [`ADMIN_LOG_STREAM_QUEUE`] records, so this is the
+/// memory one reader can hold on a listener that has no connection limiting of its own. Beyond it
+/// siphon-sip answers 429.
+pub const ADMIN_LOG_MAX_STREAMS: usize = 4;
+
+/// How many records siphon-sip queues per log-tail stream before dropping the oldest, which it then
+/// reports to the reader as a `dropped` event carrying the count lost.
+///
+/// Not configurable upstream; recorded here because it is what makes a follow bounded, and because a
+/// reader that ignores those events silently loses lines.
+pub const ADMIN_LOG_STREAM_QUEUE: usize = 2_048;
+
+/// How many records `GET /admin/logs` can ever return: siphon-sip's WARN-and-above ring, which is fixed
+/// at this size and takes no query parameters.
+///
+/// **This is not scrollback and must never be presented as any.** It is the retained warnings and errors
+/// only — nothing at `info` or below is in it at all — so a quiet node answers with an empty list while
+/// being perfectly healthy, and a noisy one has lost everything older than the last 512 warnings.
+pub const ADMIN_LOG_RING: usize = 512;
+
+/// Why siphon-sip would start no admin listener for `value`, or `None` if it would bind it.
+///
+/// **A startup gate that fails open upstream, which is why it is checked here.** siphon-sip parses
+/// `admin.listen` with `str::parse::<SocketAddr>()` and, on an error, logs `invalid admin.listen address`
+/// and spawns nothing while every other part of the process comes up (`server/mod.rs:2427-2518` at
+/// v1.11.1). Nothing else reports it: the stack is healthy, calls work, and the System view is blank for
+/// a reason no operator can see, because they never see this file. So the shapes a `SocketAddr` does not
+/// accept are refused here, where the message reaches whoever set the value.
+///
+/// A `SocketAddr` is an address **and** a port, of either family, with an IPv6 literal bracketed. A bare
+/// port (`:9093`), a bare address (`127.0.0.1`) and a hostname (`localhost:9093`) are each refused by
+/// siphon-sip, and each is the mistake somebody makes.
+fn admin_listen_fault(value: &str) -> Option<&'static str> {
+    if value.parse::<std::net::SocketAddr>().is_ok() {
+        return None;
+    }
+    if value.rsplit_once(':').is_none() {
+        return Some("it names no port, and siphon-sip binds an address and a port together");
+    }
+    if value.starts_with(':') {
+        return Some(
+            "it names a port with no address; write the address out, as \"127.0.0.1:9093\"",
+        );
+    }
+    if value.contains(':')
+        && value
+            .rsplit_once(':')
+            .is_some_and(|(host, _)| !host.is_empty())
+    {
+        return Some(
+            "the part before the port is not an IP address; siphon-sip resolves no name here, so write \
+             the address out (and bracket an IPv6 literal)",
+        );
+    }
+    Some("it is not an address and a port")
+}
 
 /// Whether `value` is a CIDR siphon-sip will accept, and narrow enough to mean something. It parses the
 /// same shapes `ipnet::IpNet` does, which is what siphon-sip reads a CIDR with: an address, a `/`, and a
@@ -548,6 +628,7 @@ struct Document<'a> {
     session_timer: SessionTimer,
     tracing: Tracing<'a>,
     metrics: Metrics<'a>,
+    admin: Admin<'a>,
     security: Security<'a>,
     extensions: Extensions,
 }
@@ -1247,6 +1328,90 @@ struct Prometheus<'a> {
     path: &'static str,
 }
 
+/// siphon-sip's admin HTTP API, which is what the operator console's System view reads it through.
+///
+/// It is a block of its own with a listener of its own: the `metrics.prometheus.listen` already rendered
+/// above serves the scrape and nothing else, so before this block nothing siphon-sip knows about itself
+/// — its dialogs, its connections, its bans, its registrations, its live calls, its recent warnings —
+/// was reachable at all.
+///
+/// Every field below is set for a reason that changes behaviour rather than for completeness:
+///
+///   * **`listen` has no default and a bad value is not an error.** siphon-sip parses it at startup and,
+///     on anything that is not a `SocketAddr` literal, logs `invalid admin.listen address` and starts
+///     **no listener** while the rest of the process comes up healthy (`server/mod.rs:2516` at v1.11.1).
+///     So a typo here is not a stack that fails to start but a System view that is permanently blank.
+///     [`admin_listen_fault`] refuses such a value here instead, where an operator can be told.
+///   * **`auth.protect_reads` is not optional.** It defaults to **false**, and a token alone gates only
+///     the mutating routes — every `GET` under `/admin`, and the `/metrics` this listener also serves,
+///     would stay open to anything that can reach the port. That includes the registration list, which
+///     is every extension's number, contact address and expiry.
+///   * **The token turns capabilities on rather than merely protecting them.** `log_tail` and `capture`
+///     are refused at startup when no token is configured, and `/admin/logs`, `/admin/capture` and
+///     `/admin/search` answer 403 without one whatever `protect_reads` says. So this is not a case of
+///     locking a door that was open.
+///   * **`ui.enabled` is rendered `false` explicitly.** The release image is built with the `ui` cargo
+///     feature, so the stock image this stack runs *can* serve siphon-sip's own dashboard from this
+///     listener. That would be a second console on the same machine, authenticated by this bearer token
+///     rather than by an operator's session, and an absent key reads as undecided rather than as off.
+///   * **`capture.enabled` is rendered `false` explicitly, for the same reason.** siphon-pbx already
+///     captures every SIP message over HEP into Postgres with a retention window; a second in-memory
+///     copy of the same signalling, readable over this port, adds exposure and no information.
+///
+/// Two fields are deliberately absent. `cors` stays unset so the listener emits no CORS headers: the
+/// console reads this through siphon-pbx's own API on its own origin, never from the browser. `tls` stays
+/// unset because the hop is loopback inside one network namespace, which is where the control token
+/// already travels in the clear for the same reason; a token on a listener reachable from anywhere else
+/// would need it.
+#[derive(Serialize)]
+struct Admin<'a> {
+    listen: &'a str,
+    auth: AdminAuth<'a>,
+    ui: AdminUi,
+    log_tail: AdminLogTail,
+    capture: AdminCapture,
+}
+
+/// The bearer token siphon-pbx presents, and the one setting that makes it cover reads.
+///
+/// The token is written in as a literal. siphon-sip does expand `${VAR}` in its configuration
+/// (`config/mod.rs:417` at v1.11.1), and using it here would be actively worse than a literal: an unset
+/// or misspelled variable expands to the **empty string**, the server treats an empty token as no token
+/// at all (`auth.token.filter(|token| !token.is_empty())`), and the admin API silently reverts to fully
+/// open. There is no `token_file` option. The rendered file is written `0o600` on a volume only
+/// siphon-sip mounts, which is already what the control token and the engine secret beside it rely on,
+/// and this renderer refuses any value containing `${` outright.
+#[derive(Serialize)]
+struct AdminAuth<'a> {
+    token: &'a str,
+    protect_reads: bool,
+}
+
+/// siphon-sip's own embedded dashboard. Off: see [`Admin`].
+#[derive(Serialize)]
+struct AdminUi {
+    enabled: bool,
+}
+
+/// The live log tail. On, because it is the only log surface siphon-sip has — there is no file and no
+/// syslog sink — and because siphon-pbx runs as a uid that cannot read the daemon's container logs.
+///
+/// `max_streams` is siphon-sip's own default, restated because it is the bound that matters: each stream
+/// holds a queue of [`ADMIN_LOG_STREAM_QUEUE`] records and a fifth concurrent reader is refused 429.
+/// siphon-pbx allows fewer of its own followers than this, so a stream is always left for an operator
+/// asking siphon-sip directly.
+#[derive(Serialize)]
+struct AdminLogTail {
+    enabled: bool,
+    max_streams: usize,
+}
+
+/// siphon-sip's in-memory SIP capture. Off: see [`Admin`].
+#[derive(Serialize)]
+struct AdminCapture {
+    enabled: bool,
+}
+
 /// Render siphon-sip's configuration.
 pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     let mut fields: Vec<(&'static str, &str)> = vec![
@@ -1261,6 +1426,8 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         ("media engine secret", &telephony.engine_secret),
         ("HEP endpoint", &telephony.hep_endpoint),
         ("metrics listen address", &telephony.metrics_listen),
+        ("admin API listen address", &telephony.admin_listen),
+        ("admin API token", &telephony.admin_token),
         ("TLS listen address", &telephony.tls_listen),
     ];
     for domain in &telephony.local_domains {
@@ -1303,6 +1470,17 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             value: telephony.advertised_address.clone(),
             reason,
         });
+    }
+    if let Some(reason) = admin_listen_fault(&telephony.admin_listen) {
+        return Err(RenderError::AdminListen {
+            value: telephony.admin_listen.clone(),
+            reason,
+        });
+    }
+    // Empty is not "no authentication" here the way it is in siphon-sip: it is a configuration this
+    // refuses to write, because the file it would write reads as deliberate and is not.
+    if telephony.admin_token.trim().is_empty() {
+        return Err(RenderError::NoAdminToken);
     }
     if telephony.sip_tls_proxy_cidrs.is_empty() {
         return Err(RenderError::NoProxyNetworks);
@@ -1490,6 +1668,23 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 path: "/metrics",
             },
         },
+        admin: Admin {
+            listen: &telephony.admin_listen,
+            auth: AdminAuth {
+                token: telephony.admin_token.trim(),
+                // Without this a token gates the DELETEs alone and every read stays open. See `Admin`.
+                protect_reads: true,
+            },
+            // siphon-sip's own dashboard, which the release image can serve. Off, said outright.
+            ui: AdminUi { enabled: false },
+            // The only log surface siphon-sip has, and the token above is what lets it start.
+            log_tail: AdminLogTail {
+                enabled: true,
+                max_streams: ADMIN_LOG_MAX_STREAMS,
+            },
+            // siphon-pbx already captures this signalling over HEP, with retention. Off, said outright.
+            capture: AdminCapture { enabled: false },
+        },
         security: Security {
             trusted_cidrs: exempt_networks,
             rate_limit: RateLimit {
@@ -1538,6 +1733,8 @@ mod tests {
             engine_secret: "a1b2c3d4e5f6".to_owned(),
             hep_endpoint: "127.0.0.1:9060".to_owned(),
             metrics_listen: "0.0.0.0:8888".to_owned(),
+            admin_listen: "127.0.0.1:9093".to_owned(),
+            admin_token: "9f8e7d6c5b4a".to_owned(),
             tls_listen: "0.0.0.0:5061".to_owned(),
             gateway_url: Some("http://127.0.0.1:8080/internal/gateways".to_owned()),
             gateway_auth_header: "Bearer test-token".to_owned(),
@@ -1594,6 +1791,137 @@ mod tests {
     fn the_http_extension_is_configured_so_the_register_script_can_push_state() {
         let config = rendered();
         assert_eq!(text(&config["extensions"]["http"]), "/etc/siphon/http.yaml");
+    }
+
+    #[test]
+    fn the_admin_api_listens_on_loopback_with_a_token_that_also_covers_the_reads() {
+        let config = rendered();
+        let admin = &config["admin"];
+        assert_eq!(text(&admin["listen"]), "127.0.0.1:9093");
+        // Not the metrics listener: that one is every interface, for the stack's Prometheus, and it
+        // serves the scrape alone. Rendering one where the other was meant would either publish the
+        // admin API or take the scrape behind a bearer token.
+        assert_ne!(
+            text(&admin["listen"]),
+            text(&config["metrics"]["prometheus"]["listen"])
+        );
+        assert_eq!(text(&admin["auth"]["token"]), "9f8e7d6c5b4a");
+        // The whole point: `protect_reads` defaults to false upstream, so a token without it gates the
+        // DELETEs and leaves every registration, live call and ban readable.
+        assert_eq!(
+            admin["auth"]["protect_reads"].as_bool(),
+            Some(true),
+            "without protect_reads every GET under /admin stays open"
+        );
+    }
+
+    #[test]
+    fn the_admin_token_is_a_literal_and_never_an_environment_variable() {
+        // siphon-sip expands `${VAR}` before parsing the YAML, an unset variable expands to the empty
+        // string, and an empty token is treated as no authentication at all — so the one shape that
+        // silently disables the admin API's auth is a variable reference.
+        let text = render(&telephony()).unwrap_or_else(|error| panic!("render: {error}"));
+        let admin = text
+            .split("\nadmin:\n")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no admin block in\n{text}"));
+        assert!(
+            !admin.contains("${"),
+            "the admin block expands a variable:\n{admin}"
+        );
+        assert_eq!(
+            render(&Telephony {
+                admin_token: "${ADMIN_TOKEN}".to_owned(),
+                ..telephony()
+            }),
+            Err(RenderError::Expansion {
+                field: "admin API token"
+            })
+        );
+    }
+
+    #[test]
+    fn the_log_tail_is_on_and_siphon_sips_own_dashboard_and_capture_are_off() {
+        let config = rendered();
+        let admin = &config["admin"];
+        // On, and only servable because a token is configured: siphon-sip refuses the log stream
+        // outright when `admin.auth.token` is unset.
+        assert_eq!(admin["log_tail"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            admin["log_tail"]["max_streams"].as_u64(),
+            Some(ADMIN_LOG_MAX_STREAMS as u64)
+        );
+        // Off, and said outright rather than left absent: the release image is built with the `ui`
+        // feature, so an undecided key would let the stock image serve a second console.
+        assert_eq!(admin["ui"]["enabled"].as_bool(), Some(false));
+        assert_eq!(admin["capture"]["enabled"].as_bool(), Some(false));
+        // Neither of the two blocks that would change how the listener is reached.
+        assert!(
+            admin.get("cors").is_none(),
+            "CORS would let a browser read it cross-origin"
+        );
+        assert!(admin.get("tls").is_none());
+    }
+
+    #[test]
+    fn an_admin_address_siphon_sip_would_not_bind_is_refused_here_instead() {
+        // Each of these makes siphon-sip log `invalid admin.listen address` and start no listener while
+        // the rest of the process comes up healthy, so the failure would be a blank System view with
+        // nothing anywhere saying why.
+        for refused in [
+            "localhost:9093",
+            "siphon-sip:9093",
+            ":9093",
+            "127.0.0.1",
+            "9093",
+            "",
+            "::1:9093",
+        ] {
+            let error = render(&Telephony {
+                admin_listen: refused.to_owned(),
+                ..telephony()
+            })
+            .expect_err(&format!("{refused:?} was accepted"));
+            assert!(
+                matches!(error, RenderError::AdminListen { ref value, .. } if value == refused),
+                "{refused:?} gave {error}"
+            );
+        }
+        // The positive control: the shapes a `SocketAddr` does accept are rendered, so the refusals
+        // above are about the value and not about the check being unreachable.
+        for accepted in [
+            "127.0.0.1:9093",
+            "0.0.0.0:1",
+            "[::1]:9093",
+            "192.0.2.10:65535",
+        ] {
+            let rendered = render(&Telephony {
+                admin_listen: accepted.to_owned(),
+                ..telephony()
+            })
+            .unwrap_or_else(|error| panic!("{accepted:?} was refused: {error}"));
+            let config: Value = serde_yaml_ng::from_str(&rendered)
+                .unwrap_or_else(|error| panic!("not YAML: {error}"));
+            assert_eq!(text(&config["admin"]["listen"]), accepted);
+        }
+    }
+
+    #[test]
+    fn an_admin_api_with_no_token_is_refused_rather_than_written_unauthenticated() {
+        for blank in ["", "   ", "\n"] {
+            assert_eq!(
+                render(&Telephony {
+                    admin_token: blank.to_owned(),
+                    ..telephony()
+                }),
+                Err(RenderError::NoAdminToken),
+                "{blank:?} was accepted as a token"
+            );
+        }
+        // The positive control, on the same path: a token renders, so the refusals are the blank value
+        // and not the admin block being unreachable.
+        let config = rendered();
+        assert_eq!(text(&config["admin"]["auth"]["token"]), "9f8e7d6c5b4a");
     }
 
     #[test]
@@ -1727,6 +2055,7 @@ mod tests {
         assert_eq!(
             keys,
             vec![
+                "admin",
                 "advertised_address",
                 "auth",
                 "b2bua",

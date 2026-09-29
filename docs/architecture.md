@@ -231,6 +231,70 @@ continuously, filed under its call. Nothing has to be turned on before a call go
   siphon-pbx, siphon-sip and siphon-rtp, so call volume, media quality and system health share one
   set of graphs.
 
+#### The System view, and what each component can actually be asked
+
+Capture answers "what happened on that call". The operator console's System view answers "what is this
+machine doing now", and the three processes do not answer it equally. The view is shaped around that rather
+than around a uniform set of tiles, because a tile drawn for a component that cannot report it would have to
+invent the number.
+
+| | what it exposes | its log |
+|---|---|---|
+| siphon-sip | an admin HTTP API: dialogs, B2BUA calls, transactions, connections by transport, requests by method, registrations, live calls with **per-branch outcomes**, and security counters | a fixed-size ring of its own warnings and errors, over the same API |
+| siphon-rtp | `GET /metrics`, `/healthz`, `/readyz` and nothing else — label-free numbers, **no packet counters**, no media port-window gauge, no per-call listing | **none**: it writes to its own output and serves no log at all |
+| siphon-pbx | its own exporter, its instance registry and its control-plane state, all already in-process | the last 500 lines in a bounded ring in memory |
+
+- **siphon-sip's admin API is a block of its own and nothing exposed it before.** It is separate from
+  `metrics.prometheus.listen`, which serves the scrape and nothing else, so none of the state above was
+  reachable until siphon-pbx began rendering `admin:`. See **Security defaults** for how it is bound and
+  gated.
+- **Per-branch outcomes are the ring-group diagnosis nothing else provides.** `dial` tells a controller that
+  a dial failed and never which of the rung phones answered or what each one replied. `/admin/calls` carries
+  a `branches` list with each target, its status and, on a branch that failed, the code it failed with.
+- **Three actions, and only three:** drop a registration, lift a blocked source, end a live call. The same
+  API also drains the node, reloads siphon-sip's script and marks a carrier up or down. None of those is
+  reachable from siphon-pbx: the client models every request it can make as one value of a closed list, that
+  list is the only way a request is built, and a test walks it to prove no drain-shaped path is in it.
+  Draining siphon-sip would stop it admitting every inbound call, quietly, which is not something an
+  operator console should be one click away from.
+- **Rates come from the Prometheus the stack already scrapes.** Every number above is an instantaneous gauge
+  or a monotonic counter, and a counter is not a rate; keeping the previous scrape in siphon-pbx to divide
+  would be a second, worse copy of what Prometheus is for. The graphs ask for one of six named series whose
+  expressions are held in Rust, so nothing a request carries reaches Prometheus as a query.
+- **A number nothing measured is drawn as an em dash and never as a zero.** Both upstreams make this
+  distinction deliberately — siphon-sip serialises a subsystem this deployment does not run as `null`, and
+  the media engine withholds its CPU gauge until it has a sample so that the gauge never reports a
+  misleading 0 — and coalescing either into a zero would erase it. Every panel therefore has three states:
+  not configured, unreadable with the reason siphon-pbx gave, or a value.
+- **The bans list has one ambiguity that is stated rather than guessed at.** siphon-sip answers an empty list
+  both when nothing is banned and when its ban store is not configured, and nothing on the read side of the
+  API tells the two apart. siphon-pbx always renders `security.failed_auth_ban`, so on a stack it configured
+  an empty list means nothing is banned, and the view says that rather than inferring it from a zero.
+
+#### Logs are read per component, because a shared log volume cannot be built
+
+The obvious arrangement — one volume every container writes its log to — is not implementable. Docker's
+`json-file` driver chooses the path itself, under a root-owned directory, and `log_opt` accepts `max-size`,
+`max-file`, `labels`, `env` and `compress` and **no path**. Making those files readable means bind-mounting
+the daemon's own container directory, which exposes every container on the host and needs root to read, while
+siphon-pbx runs as uid 10001 — close enough to handing it the docker socket to be the same decision.
+
+So each component is read where it genuinely has a surface:
+
+- **siphon-sip:** its admin log tail, which the admin token is what *enables* — siphon-sip refuses to serve
+  it unauthenticated at all. `GET /admin/logs` is a fixed-size ring of **warnings and errors only**: nothing
+  at `info` or below has ever been in it, it takes no parameters, and it drops the oldest as new ones
+  arrive. The view labels it as that and never as scrollback.
+- **siphon-pbx:** a `tracing` layer beside the formatting one, so `docker logs` is unchanged, filling a ring
+  bounded by construction. It holds whatever the process's own `RUST_LOG` admits, which is more than
+  siphon-sip's ring gives, and a restart empties it. Every string in a record is bounded before it is
+  stored, because a log line carries text a peer influenced — a `User-Agent`, a URI, a header value.
+- **siphon-rtp:** nothing, and the view says so. The only way to change that without a docker socket is a
+  logging driver shipping the output off the machine, which is an operator's decision.
+
+Separately, **every container's log is now bounded** (10 MiB across 3 files). Nothing bounded them before, on
+a disk that also holds Postgres and the capture.
+
 ### Media
 
 siphon-pbx never opens its own control connection to siphon-rtp. An engine call belongs to the
@@ -521,6 +585,20 @@ and its own hostnames.
   30-minute session tied to the operator session it was made in, every change in the organisation's own
   audit log under the operator's name, a banner with the way out on every screen, and three carve-outs
   refused server-side.
+- **siphon-sip's admin API is bound to loopback, published nowhere, and gated on a token with
+  `auth.protect_reads` set.** The default is that a token gates only the mutating routes and every `GET`
+  stays open, which on that API means the registration list — every extension's number, contact address and
+  expiry — readable by anything that can reach the port. The token is a sixth secret `init-secrets` creates,
+  written into siphon-sip's 0600 configuration as a literal rather than as an environment variable for the
+  reason `SECURITY.md` gives, and the same token is what enables siphon-sip's log tail.
+- **A refused admin token latches instead of being retried.** siphon-sip scores every failed admin
+  authentication into the same auto-ban store `failed_auth_ban` uses, so a console polling every 30 seconds
+  with a stale token would steadily score siphon-pbx toward banning its own address. The first refusal logs
+  what is wrong and stops siphon-pbx presenting the token until it is restarted.
+- **The System view is the operator's alone and there is no read-only version of it inside an organisation.**
+  Every number in it is the whole machine's — one registrar, one engine session table, one control connection
+  for every organisation — so there is nothing to narrow to one tenant, and a route that belongs to the
+  operator address answers 404 anywhere else.
 
 ## Crates
 

@@ -106,6 +106,51 @@ All notable changes to siphon-pbx are documented here. The format follows
   nothing and is still dropped in silence; a carrier address two organisations share settles nothing and
   the call is refused as before, rather than being handed to whichever of them sorts first.
 
+- **The operator console shows what the running stack is doing, and can act on three things.** Diagnosing a
+  live PBX meant `docker logs` and `docker exec` on the machine. A System view now reads each of the three
+  processes where it genuinely has a surface, and says so where it does not.
+
+  **siphon-sip is read through its admin HTTP API, which nothing exposed before.** Its dialogs, B2BUA calls,
+  transactions, connections by transport, requests by method, registrations, live calls and security counters
+  are none of them on the Prometheus scrape. siphon-pbx now renders that API onto a loopback listener with a
+  bearer token of its own (`admin_token`, a sixth secret `init-secrets` creates) and `auth.protect_reads` on,
+  because without that field a token gates only the mutating routes and every read — the registration list
+  included — stays open to anything that can reach the port. The same token is what *enables* siphon-sip's
+  log tail, which it refuses to serve unauthenticated at all.
+
+  **Live calls carry their branches**, each with its target, its status and the code it failed with. That is
+  the per-branch outcome a ring group needs and the one thing `dial` never reports: a controller is told the
+  dial failed and never which phone answered.
+
+  **Three actions, and only three:** drop a registration, lift a blocked source, end a live call. siphon-sip's
+  admin API also drains the node, reloads its script and marks a carrier up or down; none of those is
+  reachable from the console, and a test walks the client's whole route list to keep it that way.
+
+  **Rates come from the Prometheus the stack already scrapes**, because every number the three components
+  expose is a gauge or a counter and a counter is not a rate. The graphs ask for one of six named series, and
+  a gap in the data is drawn as a gap rather than as a measured zero.
+
+  **A number nothing measured shows an em dash, never a zero.** siphon-sip writes null for a subsystem this
+  deployment does not run, and the media engine withholds its CPU gauge until it has a sample, both
+  deliberately — so a zero there would erase the difference between idle and absent. Each panel has three
+  states and not two: not configured, unreadable with the reason, or a value.
+
+- **Logs, where each component actually has one.** siphon-sip's own retained warnings, labelled as what they
+  are: a fixed-size ring of warnings and errors, no `info`, no search, not scrollback. siphon-pbx keeps the
+  last 500 lines of its own log in a bounded ring in memory, filtered by level on the way out. **The media
+  engine has no log surface at all** — it writes to its own output and serves only metrics and health — so the
+  view says that instead of showing an empty pane.
+
+  A shared log volume, which would have been the obvious arrangement, is not implementable: docker's
+  `json-file` driver chooses the path itself under a root-owned directory and `log_opt` takes no path, so
+  reading those files means bind-mounting the daemon's container directory as root — close enough to the
+  docker socket to be the same decision.
+
+### Changed
+
+- **Every container's log is bounded.** Nothing bounded them before: a `json-file` log grows without limit,
+  on a disk that also holds Postgres and the capture. Each service is now held to 10 MiB across 3 files.
+
 ### Fixed
 
 - **An operator acting as an organisation can no longer redirect a stored secret.** The carve-out stopped

@@ -24,6 +24,7 @@ pub mod error;
 pub mod extensions;
 pub mod flows;
 pub mod hostnames;
+pub mod https;
 pub mod instances;
 pub mod invites;
 pub mod linphone;
@@ -50,6 +51,7 @@ pub mod sip_credentials;
 pub mod siphon_sip;
 #[cfg(any(test, feature = "postgres-tests"))]
 pub mod smtp_sink;
+pub mod system;
 pub mod tenants;
 #[cfg(feature = "postgres-tests")]
 pub mod testing;

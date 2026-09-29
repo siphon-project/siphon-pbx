@@ -25,8 +25,21 @@
 # publishes the ports, so any of the three can restart, however it stopped, and come back into it.
 # Needs Docker Compose 2.24 or newer, for `!reset`.
 
+# Every container's log is bounded. Nothing bounded them before, on a disk that also holds Postgres and
+# the capture: a `json-file` log grows without limit by default, and siphon-sip alone writes a line per
+# REGISTER. 10 MiB across 3 files per service is enough to read back a morning's worth and cannot fill a
+# disk. Note what this does NOT do: the daemon still chooses where those files live, under a root-owned
+# directory, and `log_opt` takes no path — which is why the operator console reads each component's log
+# from the component itself rather than from a shared volume.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   init-recordings:
+    logging: *logging
     build:
       context: ..
       dockerfile: Dockerfile
@@ -46,6 +59,7 @@ services:
   # seconds at 44.1 kHz) is refused and the call ends as a flow error. Filed upstream as siphon-rtp R4.
   # Both containers mount it at the same path on purpose: siphon-pbx writes the path into the play verb.
   init-prompts:
+    logging: *logging
     build:
       context: ..
       dockerfile: Dockerfile
@@ -61,6 +75,7 @@ services:
   # literally or from its environment). Running it again rewrites the file only when
   # SIPHON_PBX_SIP_ADDRESS has changed, and siphon-sip is then restarted to read it.
   init-telephony:
+    logging: *logging
     build:
       context: ..
       dockerfile: Dockerfile
@@ -107,6 +122,7 @@ services:
   # It never faces a phone (Caddy terminates the phone's own TLS) and secures only the loopback-
   # equivalent internal hop, so a long-lived self-signed pair is enough and Caddy skips verifying it.
   init-sip-tls:
+    logging: *logging
     build:
       context: ..
       dockerfile: Dockerfile
@@ -125,6 +141,7 @@ services:
   # with a new one and strands everything that had joined. This one only waits, so it has nothing to
   # restart for.
   telephony-net:
+    logging: *logging
     image: registry.k8s.io/pause:3.10.1@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c
     # siphon-pbx answers at this container's address, so that address goes by siphon-pbx's name too:
     # the name the TLS proxy (docker-compose.tls.yml) reaches it by in either stack.
@@ -143,6 +160,7 @@ services:
     restart: unless-stopped
 
   siphon-sip:
+    logging: *logging
     image: ghcr.io/siphon-project/siphon-sip:1.11.1@sha256:c3ef2819f1264913062a6bf2f592b61eecf8af29e5f36e00daa5e74c151d621a
     network_mode: "service:telephony-net"
     command: ["--config", "/etc/siphon/pbx/siphon.yaml"]
@@ -187,6 +205,7 @@ services:
     restart: unless-stopped
 
   siphon-rtp:
+    logging: *logging
     image: ghcr.io/siphon-project/siphon-rtp:0.9.1@sha256:2c18a27f3d2ac3dc96b5863d21dd679c72219b23b54960f0d10842d731301d20
     network_mode: "service:telephony-net"
     # The control listener stays on loopback: siphon-sip is its one client. Its own default port is
@@ -253,6 +272,21 @@ services:
       # siphon-sip expands the same variable inside ./siphon-sip/http.yaml when it binds the listener.
       # So the address cannot be changed on one side only.
       SIPHON_PBX_SIP_NOTIFY_URL: http://${SIPHON_PBX_SIP_HTTP_LISTEN:-127.0.0.1:8090}
+      # What the operator console's System view reads siphon-sip's own state through: its registrations,
+      # its live calls with per-branch outcomes, its bans and its retained warnings. None of that is on
+      # the Prometheus scrape, so before this block nothing siphon-sip knows about itself was reachable.
+      #
+      # Loopback in the shared namespace, like the control plane above and for the same reason: siphon-pbx
+      # is its one client, and the port is published nowhere. The token is the one init-telephony rendered
+      # into siphon-sip's own configuration, so the two cannot disagree — and it is not optional, because
+      # siphon-sip's auth.protect_reads gates every read on it and it refuses to serve its log at all
+      # without one. A URL without the token file is refused at startup rather than half-applied.
+      SIPHON_PBX_SIP_ADMIN_URL: http://127.0.0.1:9093
+      SIPHON_PBX_ADMIN_TOKEN_FILE: /secrets/admin_token
+      # The media engine's --metrics-addr, which is the whole of its HTTP surface: /metrics, /healthz and
+      # /readyz. It has no admin API, no per-call listing and no log surface at all, so the System view
+      # says so for that component rather than showing an empty pane.
+      SIPHON_PBX_MEDIA_METRICS_URL: http://127.0.0.1:9091
     depends_on:
       telephony-net:
         condition: service_started
@@ -264,6 +298,7 @@ services:
   # One-shot: exits once siphon-sip, siphon-rtp and siphon-pbx all answer on their metrics listeners.
   # The engine's image has no shell to run a health check with, so siphon-pbx's image does the asking.
   telephony-ready:
+    logging: *logging
     build:
       context: ..
       dockerfile: Dockerfile

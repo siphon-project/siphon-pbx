@@ -11,6 +11,18 @@
 
 name: siphon-pbx
 
+# Every container's log is bounded. Nothing bounded them before, on a disk that also holds Postgres and
+# the capture: a `json-file` log grows without limit by default, and siphon-sip alone writes a line per
+# REGISTER. 10 MiB across 3 files per service is enough to read back a morning's worth and cannot fill a
+# disk. Note what this does NOT do: the daemon still chooses where those files live, under a root-owned
+# directory, and `log_opt` takes no path — which is why the operator console reads each component's log
+# from the component itself rather than from a shared volume.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   # One-shot: creates the stack's secrets (the database password, the control token and engine secret
   # the telephony stack uses, and the master key siphon-pbx seals stored secrets under) if they do not
@@ -20,6 +32,7 @@ services:
   # and by nothing else: no other container mounts this volume, and nothing publishes it. The master
   # key is the exception: it is readable by siphon-pbx's user alone (uid 10001, the image's user).
   init:
+    logging: *logging
     build:
       context: ..
       dockerfile: Dockerfile
@@ -31,6 +44,7 @@ services:
     restart: "no"
 
   postgres:
+    logging: *logging
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: siphon_pbx
@@ -50,6 +64,7 @@ services:
     restart: unless-stopped
 
   siphon-pbx:
+    logging: *logging
     build:
       context: ..
       dockerfile: Dockerfile
@@ -71,6 +86,10 @@ services:
       # The address people open in a browser. Set it to the machine's address or its name; an
       # https:// address also marks the session cookie secure.
       SIPHON_PBX_PUBLIC_URL: ${SIPHON_PBX_PUBLIC_URL:-http://localhost:8080}
+      # Where the operator console's System view reads its rates from. Every number the components
+      # expose is a gauge or a counter, and a counter is not a rate, so the graphs are Prometheus
+      # queries rather than a second copy of what Prometheus is for. Unset, the graphs say so.
+      SIPHON_PBX_PROMETHEUS_URL: http://prometheus:9090
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "${SIPHON_PBX_PORT:-8080}:8080"
@@ -87,6 +106,7 @@ services:
   # What the stack graphs: siphon-pbx here, and siphon-sip and siphon-rtp too in the telephony stack
   # (prometheus.telephony.yml).
   prometheus:
+    logging: *logging
     image: prom/prometheus:v3.7.3
     command:
       - --config.file=/etc/prometheus/prometheus.yml

@@ -1195,6 +1195,195 @@ api_call GET /extensions/registrations |
   jq -e 'any(.[]; .number == "201" and (.contacts | length) >= 1)' >/dev/null ||
   fail "extension 201's registration reached siphon-pbx with no contact"
 
+step "the operator console's System view reads the rendered admin API, and it is the rendered file that says so"
+# Read the block back off the volume siphon-sip actually loads, rather than trusting the renderer's own
+# tests: the file is written by init-telephony into a volume only siphon-sip mounts, so the only honest
+# check is to open the file that is there. The siphon-sip image has no shell, so siphon-pbx's image reads
+# the volume instead — it is the same one init-telephony writes with.
+rendered_admin="$(compose run --rm --no-deps -T --entrypoint sh init-telephony \
+  -c 'sed -n "/^admin:/,/^[a-z]/p" /siphon-sip/siphon.yaml')" ||
+  fail "siphon-sip's rendered configuration could not be read back"
+printf '%s\n' "$rendered_admin" >"$work/rendered-admin.yaml"
+grep -q 'listen: 127.0.0.1:9093' <<<"$rendered_admin" ||
+  fail "the rendered admin block does not listen where siphon-pbx looks: $rendered_admin"
+# The one field whose absence would leave every read open. It defaults to false upstream, so a token
+# without it gates the DELETEs alone and hands the registration list to anything in the namespace.
+grep -q 'protect_reads: true' <<<"$rendered_admin" ||
+  fail "the rendered admin block does not protect its reads: $rendered_admin"
+grep -qE '^\s+enabled: true' <<<"$rendered_admin" ||
+  fail "the rendered admin block does not enable the log tail: $rendered_admin"
+# siphon-sip's own dashboard stays off: the release image is built with the `ui` feature, so this is a real
+# decision rather than a default. Read into a variable rather than piped into `grep -q`, for the SIGPIPE
+# reason spelled out below.
+rendered_ui="$(grep -A 1 '^  ui:' <<<"$rendered_admin")"
+grep -q 'enabled: false' <<<"$rendered_ui" ||
+  fail "siphon-sip's own dashboard is not turned off: $rendered_admin"
+# And the token is a literal, never a `${VAR}`: an unset variable expands to the empty string there, and
+# siphon-sip treats an empty token as no authentication at all.
+if grep -q '\${' <<<"$rendered_admin"; then
+  fail "the rendered admin block expands an environment variable: $rendered_admin"
+fi
+
+# siphon-sip says it started the tail, which it refuses to do without a token — so these two lines are
+# proof the token reached it, not merely that the field was written. Counted with `logged` rather than
+# matched with `grep -q`: that closes the pipe as soon as it matches, the producer dies of SIGPIPE, and
+# `set -o pipefail` then fails the check at exactly the moment it should have passed.
+[ "$(logged siphon-sip 'admin log tail enabled')" -ge 1 ] ||
+  fail "siphon-sip did not enable its log tail; it refuses to without admin.auth.token"
+# And it bound the listener. An admin.listen siphon-sip cannot parse makes it log and start nothing while
+# the rest of the process comes up healthy, so this is the line that separates a working admin API from a
+# System view that is blank for a reason nobody can see.
+[ "$(logged siphon-sip 'Admin API listening')" -ge 1 ] ||
+  fail "siphon-sip started no admin listener"
+
+# protect_reads, proven on the wire rather than read off the file: an unauthenticated GET of a read route
+# is refused. siphon-pbx's own
+# image carries no HTTP client, so the python image the rest of this script already uses does the asking.
+# admin_probe <method> <path> [bearer token]: the status siphon-sip's admin API answers with.
+admin_probe() {
+  docker run --rm $(sipp_network) \
+    --volume "$here/admin_probe.py:/admin_probe.py:ro" "$python_image" \
+    python3 /admin_probe.py "$1" "$2" "${3:-}"
+}
+unauthenticated="$(admin_probe GET /admin/registrations)"
+[ "$unauthenticated" = 401 ] ||
+  fail "siphon-sip's admin API answered $unauthenticated to an unauthenticated read; protect_reads is not in effect"
+# The positive control on the same path: with the token it is 200. Without this the 401 above would pass
+# just as well if the admin API were not running, or if the path did not exist.
+admin_token="$(compose run --rm --no-deps -T --entrypoint sh init-telephony -c 'cat /secrets/admin_token' | tr -d '\r\n ')"
+[ -n "$admin_token" ] || fail "init-secrets created no admin token"
+authenticated="$(admin_probe GET /admin/registrations "$admin_token")"
+[ "$authenticated" = 200 ] ||
+  fail "siphon-sip's admin API answered $authenticated to a read carrying the token"
+
+step "the System view reports each component's real state, and says so where a component has nothing to report"
+sip_system="$(operator_call GET /operator/system/sip)"
+jq -e '.health.configured == true and .health.value.status == "ok"' <<<"$sip_system" >/dev/null ||
+  fail "siphon-sip's health did not come back: $sip_system"
+jq -e '.draining.value == false' <<<"$sip_system" >/dev/null ||
+  fail "siphon-sip reports itself draining: $sip_system"
+# The curated snapshot, with its nulls intact. `version` is siphon-sip's own, which is the one value that
+# proves this came from the running image rather than from anything siphon-pbx holds.
+jq -e '.metrics.value.version | type == "string"' <<<"$sip_system" >/dev/null ||
+  fail "siphon-sip's metrics did not come back: $sip_system"
+# An unconfigured subsystem is null and not zero. This deployment runs no Diameter, so that key is the
+# one to read: a zero here would be indistinguishable from a configured and idle subsystem.
+jq -e '.metrics.value.diameter == null' <<<"$sip_system" >/dev/null ||
+  fail "an unconfigured subsystem is not null: $sip_system"
+# And a subsystem this deployment DOES run is an object rather than null, which is what shows the null
+# above is the subsystem being absent and not every key being dropped.
+jq -e '.metrics.value.control | type == "object"' <<<"$sip_system" >/dev/null ||
+  fail "the control plane is not reported although it is configured: $sip_system"
+jq -e '.metrics.value.sip.dialogs_active | type == "number"' <<<"$sip_system" >/dev/null ||
+  fail "siphon-sip reports no dialog count: $sip_system"
+
+media_system="$(operator_call GET /operator/system/media)"
+jq -e '.state.configured == true and .state.value.alive == true' <<<"$media_system" >/dev/null ||
+  fail "the media engine's state did not come back: $media_system"
+jq -e '.state.value.ready == true and .state.value.draining == false' <<<"$media_system" >/dev/null ||
+  fail "the media engine is not ready: $media_system"
+jq -e '.state.value.series["siphon_rtp_sessions"] | type == "number"' <<<"$media_system" >/dev/null ||
+  fail "the media engine reports no session gauge: $media_system"
+# The engine emits no packet counter and no port-window gauge at all, so the API says so rather than any
+# tile drawing a zero. Asserted live, because the tempting mistake is to read the WS-tee frame counters as
+# packets: those are zero on every call that has no bot attached.
+jq -e '.no_packet_counters == true and .no_log_surface == true' <<<"$media_system" >/dev/null ||
+  fail "the media engine's gaps are not reported: $media_system"
+jq -e '[.state.value.series | keys[] | select(test("packet|port"))] | length == 0' <<<"$media_system" >/dev/null ||
+  fail "the media engine emitted something packet-shaped after all: $media_system"
+
+pbx_system="$(operator_call GET /operator/system/pbx)"
+jq -e '.instances.value | length >= 1' <<<"$pbx_system" >/dev/null ||
+  fail "siphon-pbx reports none of its own instances: $pbx_system"
+jq -e '.live_calls.configured == true and .live_calls.connected == true' <<<"$pbx_system" >/dev/null ||
+  fail "siphon-pbx does not report itself connected to the control plane: $pbx_system"
+jq -e '.counts.value.schema_version == .schema_version' <<<"$pbx_system" >/dev/null ||
+  fail "the schema siphon-pbx expects and the one in the database disagree: $pbx_system"
+
+step "siphon-sip's retained warnings and siphon-pbx's own log both reach the console"
+sip_log="$(operator_call GET /operator/system/sip/log)"
+jq -e '.records.configured == true and (.records.value.records | type == "array")' <<<"$sip_log" >/dev/null ||
+  fail "siphon-sip's warnings did not come back: $sip_log"
+# Every record in it is a warning or an error, because that is the whole of what the ring holds. A view
+# that called this scrollback would be wrong, and the note the API carries says so.
+jq -e '[.records.value.records[] | select(.level != "WARN" and .level != "ERROR")] | length == 0' <<<"$sip_log" >/dev/null ||
+  fail "siphon-sip's warning ring carried something that is not a warning: $sip_log"
+jq -e '.capacity == 512 and (.note | test("warnings"))' <<<"$sip_log" >/dev/null ||
+  fail "siphon-sip's log is not described as the ring it is: $sip_log"
+
+pbx_log="$(operator_call GET /operator/system/pbx/log)"
+# This process has certainly logged at `info` by now: it printed its setup link and its handshake.
+jq -e '.records | length >= 1' <<<"$pbx_log" >/dev/null ||
+  fail "siphon-pbx's own log ring is empty: $pbx_log"
+jq -e 'any(.records[]; .level == "INFO")' <<<"$pbx_log" >/dev/null ||
+  fail "siphon-pbx's own ring holds no info record, so it is not carrying more than warnings: $pbx_log"
+# Bounded by construction, and it says what the bound is rather than leaving a reader to guess.
+jq -e '.capacity == 500 and (.records | length) <= 500' <<<"$pbx_log" >/dev/null ||
+  fail "siphon-pbx's log ring is not bounded: $pbx_log"
+# Filtered on the way out, so asking for warnings cannot lose the rest.
+jq -e '[.records[] | select(.level == "INFO")] | length == 0' \
+  <<<"$(operator_call GET '/operator/system/pbx/log?level=warn')" >/dev/null ||
+  fail "a level filter let an info record through"
+jq -e 'any(.records[]; .level == "INFO")' <<<"$(operator_call GET /operator/system/pbx/log)" >/dev/null ||
+  fail "filtering the log consumed the records it filtered out"
+
+step "the registration extension 201 holds is listed through siphon-sip, and an operator can drop it"
+listed_aor="$(operator_call GET /operator/system/registrations |
+  jq -r 'first(.value[] | select(.aor | test("201")) | .aor) // empty')"
+[ -n "$listed_aor" ] || fail "extension 201's binding is not in siphon-sip's registration list"
+# Take the address of record verbatim from the list: it is siphon-sip's own normalised key, and the drop
+# route matches on that.
+dropped="$(operator_call DELETE /operator/system/registrations \
+  "$(jq -cn --arg aor "$listed_aor" '{aor: $aor}')")"
+jq -e '.outcome == "registration_dropped"' <<<"$dropped" >/dev/null ||
+  fail "the registration was not dropped: $dropped"
+# Gone from siphon-sip, which is the side effect rather than the answer: an endpoint that returned this
+# and removed nothing would be the stub shape.
+operator_call GET /operator/system/registrations |
+  jq -e --arg aor "$listed_aor" 'all(.value[]; .aor != $aor)' >/dev/null ||
+  fail "the binding is still registered after it was dropped"
+# Dropping it again says siphon-sip's own reason, with its own status, rather than claiming success.
+again="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --cookie "$operator_cookies" --resolve "pbx.test:$port:127.0.0.1" \
+  --request DELETE --header 'x-requested-with: siphon-pbx' --header 'content-type: application/json' \
+  --data "$(jq -cn --arg aor "$listed_aor" '{aor: $aor}')" \
+  "http://pbx.test:$port/api/v1/operator/system/registrations")"
+[ "$again" = 404 ] || fail "dropping a binding nobody holds answered $again"
+
+step "the three actions are the only ones, and nothing in the console can drain siphon-sip"
+# siphon-sip really serves POST and DELETE /admin/drain: a drain stops it admitting new calls, which is
+# every inbound call for as long as nobody notices. Proven reachable with the token here, so that the
+# absence from siphon-pbx's own surface below is a decision and not an accident of the API being smaller
+# than it looks. Read with GET, which that route does not serve, so nothing is drained: a 405 is the
+# route answering.
+drain_direct="$(admin_probe GET /admin/drain "$admin_token")"
+[ "$drain_direct" = 405 ] ||
+  fail "siphon-sip's drain route answered $drain_direct to a GET; the premise of the next check has changed"
+# And siphon-pbx offers no path that reaches it, under any spelling.
+for path in /operator/system/drain /operator/system/sip/drain /operator/system/script/reload \
+  /operator/system/gateways/refresh; do
+  status="$(operator_status "$path")"
+  [ "$status" = 404 ] || fail "siphon-pbx serves $path, answering $status"
+done
+# The positive control for those four: the three actions the view does offer are NOT 404 for the operator,
+# so the 404s above are routes that do not exist rather than the operator being refused everything.
+for path in /operator/system/registrations /operator/system/bans /operator/system/calls; do
+  status="$(operator_status "$path")"
+  [ "$status" = 200 ] || fail "$path answered $status for the operator"
+done
+# Nothing above drained siphon-sip, read from siphon-sip rather than assumed.
+jq -e '.draining.value == false' <<<"$(operator_call GET /operator/system/sip)" >/dev/null ||
+  fail "siphon-sip is draining after the System view was exercised"
+
+step "a graph comes from Prometheus, and a series nobody defined is refused"
+window="$(operator_call GET '/operator/system/series/calls_started?hours=1')"
+jq -e '.configured == true and (.value.points | type == "array")' <<<"$window" >/dev/null ||
+  fail "a graph did not come back from Prometheus: $window"
+jq -e '.value.series == "calls_started" and .value.step_secs >= 15' <<<"$window" >/dev/null ||
+  fail "the graph does not describe itself: $window"
+refused="$(operator_status '/operator/system/series/up')"
+[ "$refused" = 422 ] || fail "a series nobody defined answered $refused"
+
 step "a call out from a phone behind NAT: its media arrives from an address its SDP never named, and the relay carries it both ways"
 # The one property no other scenario here has, and the whole of a week's one-way audio: the caller's
 # media arrives from a source address its own SDP does not name. A desk phone signals its LAN address in

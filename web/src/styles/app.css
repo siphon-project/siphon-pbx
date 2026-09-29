@@ -1798,3 +1798,128 @@ button.chip:hover {
   border: 1px solid var(--border-soft);
   border-radius: 10px;
 }
+
+/* The System view. Numbers on a row, a line with its gaps in it, and a log.
+   Deliberately NOT built on `.tile`, which is the 24px icon square a block family is drawn with: reusing
+   it for a metric would give a number the visual weight of a flow block. */
+.metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.metric {
+  flex: 1 1 120px;
+  min-width: 108px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.metric-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  letter-spacing: 0.01em;
+}
+
+.metric-value {
+  font-size: 19px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+
+.metric-note {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.graphs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+.graph {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+}
+
+.graph-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* A height rather than an aspect ratio: every line in the row has to be the same height whatever its
+   panel's width, or they cannot be compared by eye. */
+.graph-line {
+  width: 100%;
+  height: 48px;
+  display: block;
+}
+
+.graph-empty {
+  height: 48px;
+  display: flex;
+  align-items: center;
+  font-size: 12.5px;
+}
+
+.by-label {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.by-label .chip b {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.branches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.log {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 460px;
+  overflow-y: auto;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  padding: 8px;
+}
+
+.log-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  font-size: 12.5px;
+}
+
+.log-line:nth-child(odd) {
+  background: var(--surface-2);
+}
+
+/* A log line is text a peer influenced: a User-Agent, a URI, a header value. It is bounded before it ever
+   reaches here, and wrapped rather than clipped so nothing is hidden from a reader. */
+.log-message {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

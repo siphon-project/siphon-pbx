@@ -43,6 +43,17 @@ const ENGINE_ADDRESS: &str = "127.0.0.1:8081";
 const HEP_ENDPOINT: &str = "127.0.0.1:9060";
 /// siphon-sip's Prometheus listener, for the stack's Prometheus (the compose file publishes it nowhere).
 const METRICS_LISTEN: &str = "0.0.0.0:8888";
+/// siphon-sip's admin HTTP API, on loopback only, like the control plane above and for the same reason:
+/// siphon-pbx is its one client and the two share a network namespace. It is what the operator console's
+/// System view reads siphon-sip's own state through, and it carries a bearer token, so it is bound where
+/// only the three containers of that namespace can reach it and published nowhere.
+///
+/// The port is free of every other listener in the shared namespace: SIP 5060, the TLS hop 5061,
+/// siphon-pbx 8080, the engine's control 8081, the register script's route 8090, siphon-sip's metrics
+/// 8888, HEP 9060, the engine's metrics 9091, siphon-sip's control 9092, siphon-pbx's metrics 9109, and
+/// the media window from 30000 up. siphon-sip's own documentation suggests 9091 for this, which is the
+/// engine's metrics port here, so it is deliberately not that.
+const ADMIN_LISTEN: &str = "127.0.0.1:9093";
 /// Where siphon-sip takes the proxy's re-encrypted SIP/TLS when nothing says otherwise: every
 /// interface of the compose network, on the same port a phone dials, which is how the proxy reaches it
 /// from its own container.
@@ -139,6 +150,11 @@ pub fn init(
         engine_secret: secret(secrets, "media_engine_secret")?,
         hep_endpoint: HEP_ENDPOINT.to_owned(),
         metrics_listen: METRICS_LISTEN.to_owned(),
+        admin_listen: ADMIN_LISTEN.to_owned(),
+        // Not best-effort, unlike the gateway token above: without it siphon-sip would leave every
+        // registration, live call and ban readable by anything in the namespace and refuse to serve the
+        // log tail at all, so a missing secret file stops the render rather than degrading it.
+        admin_token: secret(secrets, "admin_token")?,
         tls_listen: std::env::var(TLS_LISTEN_VARIABLE)
             .ok()
             .map(|listen| listen.trim().to_owned())
@@ -336,6 +352,8 @@ mod tests {
                 .expect("engine secret");
             std::fs::write(self.secrets().join("sip_auth_password"), "9e8d7c6b5a4f\n")
                 .expect("sip auth password");
+            std::fs::write(self.secrets().join("admin_token"), "5c4b3a2f1e0d\n")
+                .expect("admin token");
             self
         }
 
@@ -400,6 +418,8 @@ mod tests {
             engine_secret: "a1b2c3d4e5f6".to_owned(),
             hep_endpoint: "127.0.0.1:9060".to_owned(),
             metrics_listen: "0.0.0.0:8888".to_owned(),
+            admin_listen: ADMIN_LISTEN.to_owned(),
+            admin_token: "5c4b3a2f1e0d".to_owned(),
             tls_listen: TLS_LISTEN.to_owned(),
             // This scratch writes no registration token, so no carriers are served and no gateway
             // block is rendered.

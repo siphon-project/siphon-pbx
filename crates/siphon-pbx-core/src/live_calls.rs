@@ -114,7 +114,10 @@ pub struct LiveCalls {
 }
 
 /// The counters at one moment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serialised for the operator console's System view as well as rendered into the Prometheus exposition,
+/// from the same snapshot, so the page and the scrape cannot disagree about a number.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LiveCallsSnapshot {
     /// Whether this process is set up to take live calls at all.
     pub configured: bool,

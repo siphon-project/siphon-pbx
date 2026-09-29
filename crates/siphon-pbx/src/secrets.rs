@@ -14,14 +14,20 @@ use siphon_pbx_core::seal::KEY_LEN;
 /// Secrets the stack reads, by file name: the database password, the token siphon-pbx presents to
 /// siphon-sip's control plane, the secret siphon-sip presents to siphon-rtp (siphon-sip is configured
 /// with the same token and secret; see `telephony.rs`), the password of the login role siphon-sip's
-/// credential backend connects as (siphon-pbx sets it on the role at start), and the token
-/// siphon-sip's REGISTER script presents when it pushes registration state back to siphon-pbx.
-const SECRETS: [&str; 5] = [
+/// credential backend connects as (siphon-pbx sets it on the role at start), the token siphon-sip's
+/// REGISTER script presents when it pushes registration state back to siphon-pbx, and the token
+/// siphon-pbx presents to siphon-sip's admin API.
+///
+/// The admin token is not optional the way an unused secret would be: siphon-sip's `auth.protect_reads`
+/// gates every read on it, and its log tail refuses to start without a token at all, so the token is
+/// what turns those capabilities on rather than merely what protects them.
+const SECRETS: [&str; 6] = [
     "postgres_password",
     "control_token",
     "media_engine_secret",
     "sip_auth_password",
     "registration_token",
+    "admin_token",
 ];
 
 /// The file holding the master key, which siphon-pbx seals the secrets it keeps in the database
@@ -158,6 +164,7 @@ mod tests {
                 "media_engine_secret",
                 "sip_auth_password",
                 "registration_token",
+                "admin_token",
                 "master_key"
             ]
         );

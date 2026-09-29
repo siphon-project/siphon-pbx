@@ -17,7 +17,7 @@
 //!     summarising happen outside this process, in the transcription service the media engine streams a
 //!     copy of a call's audio to; what is here is what may be stored as a transcript, treated as untrusted
 //!     input because that is exactly what it is.
-//!   * [`https`] is the outbound client the speech calls go over: one request, one connection, a deadline
+//!   * `crate::https` is the outbound client the speech calls go over: one request, one connection, a deadline
 //!     and a response ceiling, and a credential that is never logged.
 //!
 //! **What leaves the machine is not one sentence, and this is where it is written down.** Each capability
@@ -43,7 +43,6 @@
 //! internet. A PBX with no provider records and uploads prompts exactly as it did before, and a prompt that
 //! was written rather than recorded is an ordinary prompt afterwards, so it plays with no network at all.
 
-pub mod https;
 pub mod providers;
 pub mod speech;
 pub mod transcript;
