@@ -14211,6 +14211,100 @@ async fn a_prompt_spoken_from_text_is_stored_and_read_back_like_any_other_prompt
     test.finish().await.expect("cleanup");
 }
 
+/// The 78 bytes an encoder wrote in front of 0.72 s of 24 kHz 16-bit mono when its output was a PIPE,
+/// followed by `frames` of audio. Both the RIFF length and the `data` length are the 0xFFFFFFFF
+/// placeholder a writer leaves when it cannot seek back to patch a length it has not finished
+/// producing, and a LIST/INFO chunk sits between the format and the audio.
+///
+/// Captured from the encoder, not composed here, and for that exact reason: `pcm_wav` above writes
+/// every length correctly, which is the assumption this header breaks. The same bytes anchor the unit
+/// tests beside the parser in the `wav` module.
+fn streamed_wav(frames: usize) -> Vec<u8> {
+    const HEADER: &str = "52494646ffffffff57415645666d74201000000001000100c05d000080bb0000020010004c4953541a000000494e464f495346540d0000004c61766636322e332e313030000064617461ffffffff";
+    let mut bytes: Vec<u8> = (0..HEADER.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&HEADER[index..index + 2], 16).expect("hex"))
+        .collect();
+    assert_eq!(bytes.len(), 78);
+    // A rising ramp rather than silence, so "the samples that arrived were stored" is an assertion
+    // about the audio and not about a run of zeroes.
+    bytes.extend((0..frames).flat_map(|frame| (frame as i16).to_le_bytes()));
+    bytes
+}
+
+/// A provider that streams its synthesis sends its header before it knows how much audio will follow,
+/// so the length in that header is a placeholder. The whole path has to carry one: speak the text,
+/// convert it, store it, and read back the bytes a browser then plays.
+///
+/// This is the live fault the sibling test above could not see. It feeds the stub a WAV file this test
+/// file builds, with every length correct, so it passed throughout while every real generation was
+/// refused with "the WAV file is cut short".
+#[tokio::test]
+async fn a_prompt_spoken_by_a_provider_that_streams_its_answer_keeps_the_audio_that_arrived() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x3c; 32]);
+    const FRAMES: usize = 17_280;
+    let answered = streamed_wav(FRAMES);
+    let (base_url, _requests) =
+        stub_endpoint(http_answer("200 OK", "audio/wav", &answered), 1).await;
+
+    let provider = providers::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &provider_settings(
+            "Speech",
+            ProviderKind::OpenAiCompatible,
+            Hosting::Local,
+            &base_url,
+            Some("sk-the-key"),
+        ),
+    )
+    .await
+    .expect("the provider");
+    let voice = providers::create_voice(
+        database,
+        by,
+        &tenant,
+        &voice_settings(
+            "Receptionist",
+            &provider.id,
+            "a-speech-model",
+            Some("a-voice"),
+        ),
+    )
+    .await
+    .expect("a voice");
+
+    let spoken = speech::generate(database, Some(&key), &tenant, &voice.id, "Hello.")
+        .await
+        .expect("speak the text");
+    // The body arrived whole. The refusal was never about a short download.
+    assert_eq!(spoken, answered);
+
+    let prompt = prompts::create_generated(database, by, &tenant, "Greeting", &spoken)
+        .await
+        .expect("store the prompt");
+    assert_eq!(prompt.duration_ms, 720);
+    assert_eq!(prompt.sample_rate, 24_000);
+    assert_eq!(prompt.channels, 1);
+
+    // What a browser is served: the canonical 44-byte header and every sample that arrived, with the
+    // placeholder length replaced by the real one and nothing invented to fill it.
+    let stored = prompts::audio(database, &tenant, &prompt.id)
+        .await
+        .expect("the stored audio");
+    assert_eq!(stored.wav.len(), 44 + FRAMES * 2);
+    assert_eq!(stored.wav[40..44], (FRAMES as u32 * 2).to_le_bytes());
+    assert_eq!(stored.wav[44..], answered[78..]);
+
+    test.finish().await.expect("cleanup");
+}
+
 /// A generation that fails surfaces the provider's own reason and leaves nothing behind.
 #[tokio::test]
 async fn a_failed_generation_says_why_and_adds_no_prompt() {

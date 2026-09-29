@@ -314,11 +314,28 @@ fn chunks(bytes: &[u8]) -> Result<(Format, &[u8]), WavError> {
         let body_end = body_start.checked_add(size).ok_or(WavError::Truncated)?;
         match id {
             b"fmt " => {
+                // Deliberately NOT clamped, unlike the audio below. This chunk is fixed-length
+                // metadata a writer knows in full before it emits its first byte, so one that is
+                // short is corruption rather than a stream still in progress, and reading a sample
+                // rate or a bit depth out of bytes that are not there would mis-decode every sample
+                // after it. A wrong answer about the format is worse than a refusal.
                 let body = bytes.get(body_start..body_end).ok_or(WavError::Truncated)?;
                 format = Some(parse_format(body)?);
             }
             b"data" => {
-                data = Some(bytes.get(body_start..body_end).ok_or(WavError::Truncated)?);
+                // Clamped to the bytes actually present, because a writer that streams cannot seek
+                // back to patch a length it had not finished producing and so leaves a placeholder
+                // there: 0xFFFFFFFF is the usual one, but any size that overshoots says the same
+                // thing. Nothing is lost by clamping — a declared size can only exceed what is
+                // present when this chunk is the last thing in the file, so there is no following
+                // chunk for those bytes to have belonged to. Established readers do the same.
+                //
+                // A declared size of *zero* is a different thing and is left alone: it is exact, so it
+                // yields an empty slice and `Empty` rather than this refusal. That is the discriminator
+                // if one of these is ever diagnosed from a log line: "holds no audio" is a writer that
+                // produced none, "cut short" is a length nobody went back to patch.
+                let end = body_end.min(bytes.len());
+                data = Some(bytes.get(body_start..end).ok_or(WavError::Truncated)?);
                 // Audio comes after the format; nothing past it matters here.
                 break;
             }
@@ -330,6 +347,68 @@ fn chunks(bytes: &[u8]) -> Result<(Format, &[u8]), WavError> {
     let format = format.ok_or(WavError::MissingChunk("fmt"))?;
     let data = data.ok_or(WavError::MissingChunk("data"))?;
     Ok((format, data))
+}
+
+/// How much of a file's head [`head_as_hex`] writes out.
+const DIAGNOSTIC_HEAD_BYTES: usize = 64;
+/// The most chunks [`chunk_map`] describes, so that a garbled file cannot write an unbounded log line.
+const DIAGNOSTIC_CHUNKS: usize = 8;
+
+/// The first bytes of a file as lower-case hex, for a log line about audio that would not parse.
+///
+/// The head only. The RIFF size, the whole `fmt ` chunk and, in the plain layout, the `data` header
+/// live there, while the samples after them say nothing about why a file was refused.
+pub fn head_as_hex(bytes: &[u8]) -> String {
+    crate::password::to_hex(bytes.get(..DIAGNOSTIC_HEAD_BYTES).unwrap_or(bytes))
+}
+
+/// What a file's chunk table declares, beside how many bytes actually follow each header:
+/// `RIFF declared=4294967295 present=34626; fmt  declared=16 present=34618; …`.
+///
+/// This is the diagnosis [`head_as_hex`] cannot give on its own, because a single `LIST` chunk between
+/// the format and the audio pushes the `data` header past the `DIAGNOSTIC_HEAD_BYTES` head — and that is
+/// exactly the layout a streaming writer emits. A declared size larger than the bytes present is the
+/// placeholder case, which the chunk walk clamps; sizes that all agree mean the refusal was about the
+/// format or about a chunk table that does not walk, and says to read the hex instead.
+pub fn chunk_map(bytes: &[u8]) -> String {
+    let mut description = String::new();
+    let mut offset: usize = 0;
+    for described in 0..DIAGNOSTIC_CHUNKS {
+        let Some(header_end) = offset.checked_add(8).filter(|end| *end <= bytes.len()) else {
+            break;
+        };
+        let (Some(id), Some(size)) = (bytes.get(offset..offset + 4), u32_at(bytes, offset + 4))
+        else {
+            break;
+        };
+        if described > 0 {
+            description.push_str("; ");
+        }
+        // A chunk identifier is four bytes out of the file, so it is not necessarily text; anything
+        // that is not printable is written as a question mark rather than reaching a log line raw.
+        description.extend(id.iter().map(|&byte| {
+            let character = char::from(byte);
+            if character.is_ascii_graphic() || character == ' ' {
+                character
+            } else {
+                '?'
+            }
+        }));
+        description.push_str(" declared=");
+        description.push_str(&size.to_string());
+        description.push_str(" present=");
+        description.push_str(&(bytes.len() - header_end).to_string());
+        // The RIFF chunk holds the form type and then every other chunk, so walk into it rather than
+        // over it. The rest are walked over, padded to an even length as the format requires.
+        offset = if id == b"RIFF" {
+            header_end.saturating_add(4)
+        } else {
+            header_end
+                .saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
+                .saturating_add(usize::from(size & 1 == 1))
+        };
+    }
+    description
 }
 
 /// Convert a WAV file to 16-bit PCM at its own sample rate and channel count, and work out how long
@@ -501,6 +580,18 @@ mod tests {
     // ffmpeg's A-law output for 1.5 s at 8 kHz: format tag 6, an 18-byte fmt chunk, then fact and
     // LIST chunks before the 12000 bytes of data.
     const FFMPEG_ALAW: &str = "52494646342f000057415645666d74201200000006000100401f0000401f00000100080000006661637404000000e02e00004c4953541a000000494e464f495346540d0000004c61766636322e332e313030000064617461e02e0000";
+    // The 78 bytes ffmpeg 8.0.1 wrote in front of 0.72 s of 24 kHz 16-bit mono when its output was a
+    // PIPE, so it could not seek back to patch a length it had not finished producing. Both the RIFF
+    // size and the `data` size are the 0xFFFFFFFF placeholder that leaves behind, and a LIST/INFO
+    // chunk sits between the format and the audio, which puts the `data` header 78 bytes in.
+    //
+    // That is the shape of any writer that streams its output, which is how a speech endpoint answers,
+    // and this file is what the parser used to refuse as cut short although every sample was present.
+    // Captured from the encoder rather than built here: the declared lengths are the whole bug, so a
+    // header written to our own assumptions would have proved nothing.
+    const FFMPEG_STREAMED_24K_MONO: &str = "52494646ffffffff57415645666d74201000000001000100c05d000080bb0000020010004c4953541a000000494e464f495346540d0000004c61766636322e332e313030000064617461ffffffff";
+    /// How many frames followed that header in the captured file.
+    const FFMPEG_STREAMED_FRAMES: usize = 17_280;
 
     #[test]
     fn a_plain_pcm_header_gives_rate_channels_and_length() {
@@ -569,10 +660,8 @@ mod tests {
     #[test]
     fn what_is_not_a_complete_wav_is_refused() {
         assert_eq!(info(b"ID3\x04 an mp3 file"), Err(WavError::NotWav));
-        assert_eq!(
-            info(&with_audio(PYTHON_8K_MONO, 100)),
-            Err(WavError::Truncated)
-        );
+        // A data chunk declaring more than is present is NOT here: that is a streaming writer's
+        // placeholder and is clamped, in the four tests below.
         assert_eq!(
             info(&with_audio(PYTHON_8K_MONO, 0)[..20]),
             Err(WavError::Truncated)
@@ -584,6 +673,130 @@ mod tests {
         let data_size = empty.len() - 4;
         empty[data_size..].copy_from_slice(&[0, 0, 0, 0]);
         assert_eq!(info(&empty), Err(WavError::Empty));
+    }
+
+    #[test]
+    fn a_streaming_writers_placeholder_length_is_clamped_to_the_audio_that_is_there() {
+        let audio_len = FFMPEG_STREAMED_FRAMES * 2;
+        let file = with_audio(FFMPEG_STREAMED_24K_MONO, audio_len);
+        // Both lengths in the captured header are the placeholder. The RIFF one has never been read,
+        // which is why only the data chunk needed clamping.
+        assert_eq!(file[4..8], [0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(file[74..78], [0xFF, 0xFF, 0xFF, 0xFF]);
+        let (audio, info) = normalise(&file).expect("a streamed wav file");
+        assert_eq!(
+            info,
+            WavInfo {
+                sample_rate: 24_000,
+                channels: 1,
+                duration_ms: 720,
+            }
+        );
+        // Every sample that arrived is kept and none is invented: the clamp takes the bytes present,
+        // not some guess at the declared length.
+        assert_eq!(audio.len(), PCM_HEADER_LEN + audio_len);
+        assert_eq!(audio[PCM_HEADER_LEN..], file[file.len() - audio_len..]);
+    }
+
+    #[test]
+    fn a_data_size_that_overshoots_by_a_little_is_clamped_as_well() {
+        // Not every writer reaches for 0xFFFFFFFF; an overshoot of a few frames says the same thing.
+        let frames = 1234 - 4;
+        let (audio, info) = normalise(&with_audio(PYTHON_8K_MONO, frames * 2)).expect("clamped");
+        assert_eq!(info.duration_ms, 153);
+        assert_eq!(audio.len(), PCM_HEADER_LEN + frames * 2);
+    }
+
+    #[test]
+    fn the_other_placeholder_lengths_in_circulation_are_clamped_too() {
+        // 0xFFFFFFFF is the usual placeholder and 0x7FFFFFFF the other, being the largest length a
+        // signed 32-bit field can carry. The data size sits at 40 in the plain 44-byte header.
+        for placeholder in [0xFFFF_FFFFu32, 0x7FFF_FFFF] {
+            let mut file = with_audio(PYTHON_8K_MONO, 1234 * 2);
+            file[40..44].copy_from_slice(&placeholder.to_le_bytes());
+            assert_eq!(
+                info(&file).expect("clamped").duration_ms,
+                154,
+                "{placeholder:#010x} was not clamped"
+            );
+        }
+    }
+
+    #[test]
+    fn a_data_size_that_is_exactly_right_is_left_exactly_alone() {
+        // The control beside the three clamps above: a correct file has to come through untouched, so
+        // this assertion holds whether the clamp is present or not, and the three above do not.
+        let file = with_audio(PYTHON_8K_MONO, 1234 * 2);
+        let (audio, info) = normalise(&file).expect("valid");
+        assert_eq!(audio, file);
+        assert_eq!(info.duration_ms, 154);
+    }
+
+    #[test]
+    fn a_file_that_ends_inside_its_fmt_chunk_is_still_refused() {
+        // The clamp is for the audio and for the audio alone. A fmt chunk is fixed-length metadata a
+        // writer holds in full before it emits a byte, so one that runs off the end of the file is
+        // corruption rather than a stream in progress. Clamping it would answer MalformedFormat here
+        // and, where bytes did follow, would read a sample rate out of whatever they were: a wrong
+        // answer about the format mis-decodes every sample after it, which a refusal does not.
+        let whole = with_audio(PYTHON_8K_MONO, 0);
+        for present in [20, 23, 35] {
+            assert_eq!(
+                info(&whole[..present]),
+                Err(WavError::Truncated),
+                "{present} bytes of a 36-byte format was not refused"
+            );
+        }
+    }
+
+    #[test]
+    fn the_diagnostic_names_each_declared_size_beside_the_bytes_that_follow_it() {
+        // What a log line has to show to diagnose this without the file in hand: for the captured
+        // streamed header, that data declares 4294967295 bytes with 34560 present.
+        let file = with_audio(FFMPEG_STREAMED_24K_MONO, FFMPEG_STREAMED_FRAMES * 2);
+        assert_eq!(
+            chunk_map(&file),
+            "RIFF declared=4294967295 present=34630; fmt  declared=16 present=34618; \
+             LIST declared=26 present=34594; data declared=4294967295 present=34560"
+        );
+        // And on a sound file every declared size fits inside what follows it, which is what tells an
+        // administrator to look at the format rather than at the lengths.
+        assert_eq!(
+            chunk_map(&with_audio(PYTHON_8K_MONO, 1234 * 2)),
+            "RIFF declared=2504 present=2504; fmt  declared=16 present=2492; \
+             data declared=2468 present=2468"
+        );
+        assert_eq!(chunk_map(b"RIFF"), "");
+    }
+
+    #[test]
+    fn the_diagnostic_head_is_bounded_and_stops_before_the_samples() {
+        let file = with_audio(FFMPEG_STREAMED_24K_MONO, FFMPEG_STREAMED_FRAMES * 2);
+        let head = head_as_hex(&file);
+        assert_eq!(head, FFMPEG_STREAMED_24K_MONO[..DIAGNOSTIC_HEAD_BYTES * 2]);
+        assert_eq!(head.len(), DIAGNOSTIC_HEAD_BYTES * 2);
+        // The head reaches the RIFF size and the whole format, but not this layout's `data` header,
+        // which sits 70 bytes in. That is the reason `chunk_map` exists beside it.
+        assert_eq!(file[70..74], *b"data");
+        assert!(!head.contains("64617461"), "{head}");
+        // A file shorter than the head gives what there is, rather than nothing.
+        assert_eq!(head_as_hex(b"RIFF"), "52494646");
+        assert_eq!(head_as_hex(b""), "");
+    }
+
+    #[test]
+    fn the_diagnostic_holds_a_garbled_chunk_table_to_printable_text() {
+        // A chunk identifier is four bytes out of a file, so a garbled table must not put raw bytes
+        // into a log line, and must not run away either.
+        let mut file = with_audio(PYTHON_8K_MONO, 32);
+        file[36..40].copy_from_slice(&[0x00, 0x01, 0xFF, b'x']);
+        let map = chunk_map(&file);
+        assert!(map.contains("???x declared="), "{map}");
+        assert!(
+            map.chars()
+                .all(|character| character.is_ascii_graphic() || character == ' '),
+            "{map}"
+        );
     }
 
     #[test]

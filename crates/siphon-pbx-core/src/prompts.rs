@@ -97,9 +97,22 @@ struct StoredAudio {
     channels: i16,
 }
 
+/// Where a prompt's audio came from, which decides only whether a WAV file it refuses is diagnosed in
+/// the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// A WAV file somebody uploaded. What it holds is the administrator's own, so the error message
+    /// they are shown is the whole of what is written about it.
+    Uploaded,
+    /// Audio a configured voice spoke from text. These are bytes an endpoint we asked answered with,
+    /// so a file that will not parse is a fault in the endpoint's output or in the parser, and neither
+    /// can be found from "the WAV file is cut short" alone.
+    Generated,
+}
+
 /// Check an upload's size and convert it to 16-bit PCM. A new prompt and a replacement both come
 /// through here.
-fn stored_audio(upload: &[u8]) -> Result<StoredAudio> {
+fn stored_audio(upload: &[u8], origin: Origin) -> Result<StoredAudio> {
     let megabytes = |bytes: usize| bytes.div_ceil(1024 * 1024);
     if upload.len() > MAX_PROMPT_BYTES {
         return Err(Error::Invalid(format!(
@@ -107,8 +120,21 @@ fn stored_audio(upload: &[u8]) -> Result<StoredAudio> {
             megabytes(MAX_PROMPT_BYTES)
         )));
     }
-    let (audio, info) =
-        wav::normalise(upload).map_err(|error| Error::Invalid(error.to_string()))?;
+    let (audio, info) = wav::normalise(upload).map_err(|error| {
+        if origin == Origin::Generated {
+            // The header and the chunk table of our own generated audio, which is the one thing that
+            // makes a refusal like this diagnosable after the fact. Bounded to the head deliberately:
+            // the declared lengths and the format are what a refusal turns on, and the samples say
+            // nothing. Not an upload, so there is nobody's content in it.
+            tracing::warn!(
+                bytes = upload.len(),
+                head = %wav::head_as_hex(upload),
+                chunks = %wav::chunk_map(upload),
+                "audio spoken from text was refused: {error}"
+            );
+        }
+        Error::Invalid(error.to_string())
+    })?;
     // 8-bit PCM, A-law and µ-law double in size on the way.
     if audio.len() > MAX_PROMPT_BYTES {
         return Err(Error::Invalid(format!(
@@ -136,7 +162,16 @@ pub async fn create(
     name: &str,
     upload: &[u8],
 ) -> Result<Prompt> {
-    insert(database, by, tenant, name, upload, "prompt.created").await
+    insert(
+        database,
+        by,
+        tenant,
+        name,
+        upload,
+        Origin::Uploaded,
+        "prompt.created",
+    )
+    .await
 }
 
 /// Add a prompt whose audio was spoken from text by a configured voice rather than recorded.
@@ -151,7 +186,16 @@ pub async fn create_generated(
     name: &str,
     audio: &[u8],
 ) -> Result<Prompt> {
-    insert(database, by, tenant, name, audio, "prompt.generated").await
+    insert(
+        database,
+        by,
+        tenant,
+        name,
+        audio,
+        Origin::Generated,
+        "prompt.generated",
+    )
+    .await
 }
 
 async fn insert(
@@ -160,10 +204,11 @@ async fn insert(
     tenant: &TenantId,
     name: &str,
     upload: &[u8],
+    origin: Origin,
     action: &'static str,
 ) -> Result<Prompt> {
     let name = clean_name("prompt", name)?;
-    let stored = stored_audio(upload)?;
+    let stored = stored_audio(upload, origin)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let row = transaction
@@ -321,7 +366,16 @@ pub async fn replace_audio(
     id: &PromptId,
     upload: &[u8],
 ) -> Result<Prompt> {
-    replace(database, by, tenant, id, upload, "prompt.audio_replaced").await
+    replace(
+        database,
+        by,
+        tenant,
+        id,
+        upload,
+        Origin::Uploaded,
+        "prompt.audio_replaced",
+    )
+    .await
 }
 
 /// Replace a prompt's audio with audio spoken from text, keeping its id and name. As with a new
@@ -333,7 +387,16 @@ pub async fn replace_audio_generated(
     id: &PromptId,
     audio: &[u8],
 ) -> Result<Prompt> {
-    replace(database, by, tenant, id, audio, "prompt.audio_generated").await
+    replace(
+        database,
+        by,
+        tenant,
+        id,
+        audio,
+        Origin::Generated,
+        "prompt.audio_generated",
+    )
+    .await
 }
 
 async fn replace(
@@ -342,10 +405,11 @@ async fn replace(
     tenant: &TenantId,
     id: &PromptId,
     upload: &[u8],
+    origin: Origin,
     action: &'static str,
 ) -> Result<Prompt> {
     check_id(id)?;
-    let stored = stored_audio(upload)?;
+    let stored = stored_audio(upload, origin)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let row = transaction
