@@ -56,8 +56,10 @@ every other rule above keeps, so it is built to be bounded, attributable and vis
 - **Bounded in time, twice.** The link lasts five minutes and works once; only a hash of it is kept, and
   spending it removes it. The session lasts 30 minutes.
 - **It cannot outlive the way in that made it.** Both the link and the session are tied by foreign key to
-  the operator session they were made in, so signing out of the console, or a password change or reset that
-  ends the operator's sessions, ends them too.
+  the operator session they were made in, so signing out of the console, that session expiring, or a
+  password reset (which ends every session of the account) ends them too. A password change ends every
+  *other* session and keeps the one it was made in, so a session opened from that one survives it, which is
+  deliberate: changing your own password should not throw you out of what you were doing.
 - **Every change is in the organisation's own audit log as the operator**, with the operator's own account
   id and name (`actor_kind = 'operator'`), never against one of the organisation's users. An organisation
   reading its own log can tell a change it did not make from one it did.

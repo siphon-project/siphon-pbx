@@ -40,8 +40,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
   **The session is time-boxed and visible.** The link lasts five minutes and works once; the session it
   becomes lasts 30 minutes, is held in a cookie of its own so it can neither overwrite nor be mistaken for
-  a real session in the same browser, and ends when the operator signs out of the console, when their
-  password is changed or reset, or when they leave. A banner on every screen names whose organisation it
+  a real session in the same browser, and ends when the operator signs out of the console, when that
+  operator session expires or is reset away, or when they leave. A banner on every screen names whose organisation it
   is, counts the time down and carries the way out.
 
   **The organisation is not notified**, by decision, and entering leaves no audit entry: one server-side

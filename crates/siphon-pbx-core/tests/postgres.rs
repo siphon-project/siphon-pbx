@@ -14547,6 +14547,75 @@ async fn an_operator_enters_an_organisation_through_a_one_time_link() {
 }
 
 #[tokio::test]
+async fn resetting_an_operators_password_ends_their_session_inside_an_organisation() {
+    // The claim SECURITY.md makes, and the one somebody will rely on in an incident: an operator whose
+    // password is reset is out of every organisation they were in. A reset ends every session of the
+    // account, and the foreign key takes the sessions inside organisations with them.
+    //
+    // A password *change* is deliberately not the same: it keeps the session it was made in, so a session
+    // opened from that one survives, which is asserted here too so the difference is not mistaken for a
+    // hole in the reset.
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = operators::sign_in(database, "operator@example.com", PASSWORD, now())
+        .await
+        .expect("sign in")
+        .map(session_of)
+        .expect("signed in");
+    let acting = operators::session_operator(database, &operator.token)
+        .await
+        .expect("session")
+        .expect("an operator");
+
+    // Changing the password keeps the session it was made in, and the session inside the organisation
+    // opened from it: the positive control that the reset below is about the reset.
+    let kept = views::issue(database, &tenant, &operator.token)
+        .await
+        .expect("issued");
+    let kept = views::exchange(database, &tenant, &kept.token)
+        .await
+        .expect("exchange")
+        .expect("a session");
+    accounts::change_password(
+        database,
+        Actor::Operator(&acting),
+        &operator.token,
+        &PasswordChange {
+            current_password: PASSWORD.to_owned(),
+            new_password: "another correct horse battery".to_owned(),
+        },
+    )
+    .await
+    .expect("change the password");
+    assert!(
+        views::viewer(database, &tenant, &kept.token)
+            .await
+            .expect("viewer")
+            .is_some(),
+        "changing a password threw the operator out of the session they were in"
+    );
+
+    // Resetting it ends every session of the account, so the one inside the organisation goes too.
+    accounts::reset_password(
+        database,
+        ResetFor::Operator {
+            email: "operator@example.com",
+        },
+    )
+    .await
+    .expect("reset")
+    .expect("an operator to reset");
+    assert!(
+        views::viewer(database, &tenant, &kept.token)
+            .await
+            .expect("viewer")
+            .is_none(),
+        "the operator's password was reset and their session inside the organisation lived on"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_one_time_link_and_a_session_inside_an_organisation_both_stop_at_their_expiry() {
     let (test, tenant, _user) = set_up().await;
     let database = &test.database;

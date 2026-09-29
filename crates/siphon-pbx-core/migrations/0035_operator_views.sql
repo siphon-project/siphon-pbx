@@ -7,9 +7,10 @@
 -- nothing here touches that table.
 --
 -- Both a link and a session are tied to the operator session they were made in: only a hash of each
--- token is kept, as for every other session, and when the operator signs out (or their sessions are
--- ended by a password change or reset) the link and the session go with it. That is what keeps a
--- session inside someone else's organisation from outliving the way in that made it.
+-- token is kept, as for every other session, and the foreign key cascades, so signing out or a password
+-- reset (which ends every session of the account) takes them with it. A password change keeps the session
+-- it was made in, so a session opened from that one survives it, deliberately. Either way an operator
+-- cannot leave a session inside someone else's organisation behind them.
 
 -- A one-time link, made at the operator address and opened once on the organisation's hostname, where
 -- it is exchanged for a session. It works once and before it expires.

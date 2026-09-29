@@ -10,9 +10,11 @@
 //! user. So the organisation can tell a change it did not make from one it did.
 //!
 //! Only a hash of each token is kept, as for every other session. Both the link and the session are tied
-//! to the operator session they were made in, so signing out (or a password change or reset, which ends
-//! the operator's sessions) ends the session inside the organisation with it. That is what keeps a way
-//! into someone else's organisation from outliving the way in that made it.
+//! by foreign key to the operator session they were made in, so whatever ends that operator session ends
+//! this one with it: signing out, its own expiry, or a password reset, which ends every session of the
+//! account. A password *change* keeps the session it was made in and ends the others, so a session inside
+//! an organisation opened from the surviving one lives on, which is the point of keeping it. Either way an
+//! operator cannot leave a way into someone else's organisation behind them.
 //!
 //! The organisation is not told a session was opened, by decision. What is written is one server-side
 //! line where the link is issued, so the box's own logs show it.

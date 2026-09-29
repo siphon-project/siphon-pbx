@@ -8623,14 +8623,20 @@ async fn an_operator_enters_an_organisation_from_the_console_and_leaves_it_again
     let token = link.rsplit_once("token=").expect("a token").1.to_owned();
     // And it opens only on the organisation it was made for: another organisation's hostname refuses it,
     // which is the control that makes the second refusal below about the link being spent.
+    //
+    // The code is asserted, not only the status: an endpoint that was never registered is also a 404, so a
+    // status alone would pass with this route missing entirely. `view_link` can only come from the handler.
+    let elsewhere = operator
+        .at("other.test")
+        .json("POST", "/api/v1/view", json!({ "token": token.clone() }))
+        .await;
     assert_eq!(
-        operator
-            .at("other.test")
-            .json("POST", "/api/v1/view", json!({ "token": token.clone() }))
-            .await
-            .status,
-        StatusCode::NOT_FOUND
+        elsewhere.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        elsewhere.body
     );
+    assert_eq!(error_code(&elsewhere), "view_link");
     let mut inside = operator.at("office.test");
     assert_eq!(
         inside
