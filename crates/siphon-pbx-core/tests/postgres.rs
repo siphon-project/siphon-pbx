@@ -16473,7 +16473,7 @@ async fn a_hosted_bot_cannot_name_a_model_set_up_for_another_job_or_another_orga
 
 #[tokio::test]
 async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in_another() {
-    use siphon_pbx_core::voice_bots::{self, VoiceBotSettings};
+    use siphon_pbx_core::voice_bots;
 
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -16560,7 +16560,7 @@ async fn deleting_a_bot_a_flow_names_is_refused_and_the_refusal_says_which_flow(
     // refused. A published version is immutable, so a bot taken out from under one could never be put
     // back, and every call reaching that block would take its unavailable port with nothing on the canvas
     // saying why. Resolving it to a different bot is the answer that is not on the table.
-    use siphon_pbx_core::voice_bots::{self, VoiceBotSettings};
+    use siphon_pbx_core::voice_bots;
 
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -16653,7 +16653,7 @@ async fn a_second_bot_is_refused_while_a_live_flow_leaves_a_voice_block_unnamed(
     // there is one bot to mean; adding a second would take every call reaching it to the unavailable port,
     // and the operator adding the bot is not watching those calls. So the refusal happens where somebody
     // is looking, and says what to do about it.
-    use siphon_pbx_core::voice_bots::{self, VoiceBotSettings};
+    use siphon_pbx_core::voice_bots;
 
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -16771,7 +16771,7 @@ async fn a_second_bot_is_refused_while_a_live_flow_leaves_a_voice_block_unnamed(
 
 #[tokio::test]
 async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
-    use siphon_pbx_core::voice_bots::{self, BotSecret, VoiceBotSettings};
+    use siphon_pbx_core::voice_bots;
 
     let (test, tenant, _) = set_up().await;
     let database = &test.database;

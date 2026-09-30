@@ -10428,8 +10428,7 @@ async fn a_hosted_bots_brief_carries_its_own_organisations_key_and_never_another
     // bot naming it. One runtime serves both, so nothing but the session token says which call is whose.
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, office) = onboard(&test).await;
-    let (mut other, other_id) =
-        onboard_other(&mut operator, "other.test", "them@example.com").await;
+    let (other, other_id) = onboard_other(&mut operator, "other.test", "them@example.com").await;
     let office_id = organisation_id(&mut operator, "office.test").await;
 
     let runtime_token = "0123456789abcdef0123";

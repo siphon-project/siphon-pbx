@@ -253,6 +253,207 @@ async fn a_directly_dialled_extension_resolves_to_a_synthesised_ring_flow() {
 }
 
 #[tokio::test]
+async fn a_bot_this_deployment_runs_is_reached_at_its_runtime_and_one_somebody_else_runs_at_its_address()
+ {
+    // **The one place the two kinds of voice bot become one thing.** Whichever kind a flow names, the
+    // adapter asks for an address and hands it to the media engine, so there is no second way to attach a
+    // bot to a call and a flow cannot tell them apart. That is the claim, and it is worth a test of its own
+    // because the two answers come from different columns: an endpoint bot's own `endpoint`, and the
+    // deployment's runtime for a hosted one.
+    use siphon_pbx_core::voice_bots;
+
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let by = Actor::Operator(&operator);
+    let key = MasterKey::new([0x5a; 32]);
+    let runtime = "ws://127.0.0.1:9111/voice";
+
+    let theirs = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &endpoint_bot("Theirs", "wss://bot.example.com/stream", None),
+    )
+    .await
+    .expect("an endpoint bot");
+    let (language_model, recogniser, voice) = providers_of(database, by, &tenant, &key).await;
+    let ours = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_bot("Ours", &language_model, &recogniser, &voice),
+    )
+    .await
+    .expect("a hosted bot");
+
+    let resolver = resolver_running_voice_bots(database, runtime);
+    // A bot somebody else runs is reached where the administrator said, and the deployment's own runtime
+    // has nothing to do with it.
+    let at_an_endpoint = resolver
+        .voice_bot(&tenant, theirs.id.as_str())
+        .await
+        .expect("looked up")
+        .expect("an address");
+    assert_eq!(at_an_endpoint.as_str(), "wss://bot.example.com/stream");
+    // A bot this deployment runs is reached at the runtime, with no address of its own anywhere.
+    let hosted = resolver
+        .voice_bot(&tenant, ours.id.as_str())
+        .await
+        .expect("looked up")
+        .expect("an address");
+    assert_eq!(hosted.as_str(), runtime);
+    // A bot nobody has is `None`, which is the narrow race the adapter reads as "deleted mid-call" and
+    // answers with the block's unavailable port.
+    assert!(
+        resolver
+            .voice_bot(&tenant, "aaaaaaaa-0000-4000-8000-000000000009")
+            .await
+            .expect("looked up")
+            .is_none()
+    );
+
+    // **And on a deployment that runs no bots, a hosted one is an error rather than a `None`.** The two
+    // mean different things to whoever reads the log: `None` is a bot somebody deleted mid-call, this is a
+    // bot that cannot run here at all, and only one of them names something to fix. Both take the block's
+    // unavailable port.
+    let without = resolver_for(database);
+    match without.voice_bot(&tenant, ours.id.as_str()).await {
+        Err(error) => {
+            let said = error.to_string();
+            assert!(said.contains("this PBX runs"), "{said}");
+            assert!(said.contains("voice runtime is not configured"), "{said}");
+        }
+        other => panic!("a hosted bot was reachable with no runtime configured: {other:?}"),
+    }
+    // THE POSITIVE CONTROL on the same resolver: a bot somebody else runs is unaffected by whether this
+    // deployment runs any, which is the whole of "the overlay not deployed behaves exactly as before".
+    assert_eq!(
+        without
+            .voice_bot(&tenant, theirs.id.as_str())
+            .await
+            .expect("looked up")
+            .expect("an address")
+            .as_str(),
+        "wss://bot.example.com/stream"
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// Settings for a voice bot somebody else runs. Every field a hosted bot uses stays off.
+fn endpoint_bot(
+    name: &str,
+    endpoint: &str,
+    secret: Option<&str>,
+) -> siphon_pbx_core::voice_bots::VoiceBotSettings {
+    siphon_pbx_core::voice_bots::VoiceBotSettings {
+        name: name.to_owned(),
+        kind: None,
+        endpoint: Some(endpoint.to_owned()),
+        secret: secret.map(siphon_pbx_core::voice_bots::BotSecret::new),
+        language_model: None,
+        speech_to_text: None,
+        local_speech_to_text: None,
+        voice: None,
+        local_voice: None,
+    }
+}
+
+/// Settings for a voice bot this PBX runs, naming one of the organisation's models for each job.
+fn hosted_bot(
+    name: &str,
+    language_model: &str,
+    speech_to_text: &str,
+    voice: &str,
+) -> siphon_pbx_core::voice_bots::VoiceBotSettings {
+    siphon_pbx_core::voice_bots::VoiceBotSettings {
+        name: name.to_owned(),
+        kind: Some(siphon_pbx_core::voice_bots::BotKind::Hosted),
+        endpoint: None,
+        secret: None,
+        language_model: Some(siphon_pbx_core::AiModelId::new(language_model)),
+        speech_to_text: Some(siphon_pbx_core::AiModelId::new(speech_to_text)),
+        local_speech_to_text: None,
+        voice: Some(siphon_pbx_core::AiVoiceId::new(voice)),
+        local_voice: None,
+    }
+}
+
+/// An AI provider with a language model, a recogniser and a voice on it, for a hosted bot to name.
+async fn providers_of(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    key: &MasterKey,
+) -> (String, String, String) {
+    use siphon_pbx_core::ai::providers::{
+        self, ApiKey, Capability, Hosting, ModelSettings, ProviderKind, ProviderSettings,
+        VoiceSettings,
+    };
+
+    let provider = providers::create(
+        database,
+        by,
+        tenant,
+        Some(key),
+        &ProviderSettings {
+            name: "Own endpoint".to_owned(),
+            kind: ProviderKind::OpenAiCompatible,
+            hosting: Hosting::Local,
+            base_url: "http://127.0.0.1:9112".to_owned(),
+            api_key: Some(ApiKey::new("the-organisations-key")),
+        },
+    )
+    .await
+    .expect("a provider");
+    let model = |name: &str, capability: Capability| ModelSettings {
+        name: name.to_owned(),
+        capability,
+        provider_id: provider.id.clone(),
+        model: "a-model".to_owned(),
+        language: None,
+    };
+    let language_model = providers::create_model(
+        database,
+        by,
+        tenant,
+        &model("Own model", Capability::LanguageModel),
+    )
+    .await
+    .expect("a language model");
+    let recogniser = providers::create_model(
+        database,
+        by,
+        tenant,
+        &model("Own recogniser", Capability::SpeechToText),
+    )
+    .await
+    .expect("a recogniser");
+    let voice = providers::create_voice(
+        database,
+        by,
+        tenant,
+        &VoiceSettings {
+            name: "Own voice".to_owned(),
+            provider_id: provider.id.clone(),
+            model: "a-voice-model".to_owned(),
+            voice: Some("alloy".to_owned()),
+        },
+    )
+    .await
+    .expect("a voice");
+    (
+        language_model.id.as_str().to_owned(),
+        recogniser.id.as_str().to_owned(),
+        voice.id.as_str().to_owned(),
+    )
+}
+
+#[tokio::test]
 async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
     let (test, _tenant, _operator) = set_up().await;
     let resolver = resolver_for(&test.database);
