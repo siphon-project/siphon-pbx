@@ -934,6 +934,14 @@ fn message_in(body: &[u8]) -> Option<String> {
 /// Defaulted throughout for the same reason [`Binding`] is: siphon-sip builds this with `serde_json::json!`,
 /// so a field it stops sending must not stop the page from being read. `retained_level` defaults to what
 /// siphon-sip reports when nothing below WARN is retained, which is the conservative reading of silence.
+///
+/// **Those defaults are what make a siphon-sip rollback safe, and it was checked rather than hoped for.**
+/// Before v1.12.0 this body carried neither `retained_level` nor `truncated`, and `retained` was the length
+/// of the answer rather than a count of what was held; the query parameters did not exist and were ignored.
+/// So an older siphon-sip under this client yields `WARN` (which is exactly what such a node retains), a
+/// page bounded by this client's own ceiling, and a pane that says warnings — correct on every count, with
+/// nothing to special-case. The older release also does not refuse the `retain_level` siphon-pbx renders:
+/// its `admin.log_tail` config is not `deny_unknown_fields`, so the keys it does not know are ignored.
 #[derive(Deserialize)]
 struct LogsBody {
     #[serde(default)]
