@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# The telephony stack end to end, on siphon-sip 1.8.7 and siphon-rtp 0.7.0, with nothing mocked.
+# The telephony stack end to end, with nothing mocked.
+#
+# The siphon-sip and siphon-rtp versions are NOT named here. They were, and the line said 1.8.7 and 0.7.0
+# long after the stack had moved five releases past both: a version restated in prose is a version nobody
+# updates. `deploy/docker-compose.telephony.yml` pins them by digest and is the only place that says which.
 #
 # Brings up docker-compose.yml with docker-compose.telephony.yml under a project name of its own,
 # creates the first operator at the operator address, an organisation on its own hostname and that
 # organisation's administrator through an invite, all through the API, publishes two flows as the
-# administrator and places calls with SIPp from inside siphon-sip's network namespace. It asserts what
-# siphon-sip 1.8.7 can carry:
+# administrator and places calls with SIPp from inside siphon-sip's network namespace. It asserts:
 #
 #   a number no flow owns, from a    no final response at all, and no CANCEL. The only status line
 #     source nothing here knows        against it in the operator's capture is siphon-sip's automatic
@@ -139,9 +142,10 @@
 # not registered, so siphon-sip answers "no contact"); the ring group above is the case where a registered
 # phone actually answers and the legs of that call are read back.
 #
-# Not covered, because siphon-sip 1.8.7 cannot do it: a call arriving while siphon-pbx is away.
-# siphon-sip means to answer it 503, but the response never leaves, its script executor stalls, and
-# siphon-sip stops itself 30 seconds later. That case joins this test when siphon-sip answers it.
+# Not covered: a call arriving while siphon-pbx is away. It was written off against the release this script
+# was first written for, where siphon-sip meant to answer 503, the response never left, its script executor
+# stalled and siphon-sip stopped itself 30 seconds later. **That reason has not been re-checked against the
+# pinned release**, so treat this as a gap in the script rather than as something the stack cannot do.
 #
 # Needs Docker with Compose 2.24 or newer, curl and jq. Everything the stack publishes goes to
 # loopback, at a free port except for the media window, which has to keep its own numbers (see
@@ -1026,8 +1030,9 @@ wait_until_connected
 place_call +15550100 480 "e2e-480-again-$run@example.invalid"
 
 # The way it would stop after a crash: restarted by Docker, not through compose, so nothing else is
-# restarted along with it. The call waits for siphon-pbx's handshake, because siphon-sip 1.8.7 does not
-# survive a call that arrives before it.
+# restarted along with it. The call waits for siphon-pbx's handshake rather than racing it — written when the
+# release under test did not survive a call arriving before that handshake, and kept because waiting is what
+# makes this step about the restart instead of about the race.
 step "siphon-sip restarted on its own: it reaches siphon-rtp again, siphon-pbx reconnects, calls get through"
 engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
 handshakes="$(logged siphon-pbx "control: handshake complete")"
