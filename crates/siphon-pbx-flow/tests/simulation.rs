@@ -39,7 +39,7 @@ use siphon_pbx_flow::sim::TranscriptionAnswer;
 use siphon_pbx_flow::sim::{
     BEEP_MS, BotAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, Scenario, Simulation, simulate,
 };
-use siphon_pbx_flow::validate::{Issue, IssueCode, MAX_VOICE_SECS, Severity, validate};
+use siphon_pbx_flow::validate::{IssueCode, MAX_VOICE_SECS, Severity, validate};
 
 // ── fixtures ────────────────────────────────────────────────────────────────────────────────────────
 
