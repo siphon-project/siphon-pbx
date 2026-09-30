@@ -537,9 +537,13 @@ fn anchor_profile(caller: CallerOrigin) -> &'static str {
 /// it would be a guess.
 ///
 /// **One rule for both ways a bot can be given a leg**, whether it answers the call or is attached to one
-/// already answered, so the two cannot drift apart. On the attach path the source hint is the one part of the
-/// profile the engine does not read — the gate is already installed on the existing leg — so the split costs
-/// nothing there and picking a different profile would be a second rule to keep in step with this one.
+/// already answered, so the two cannot drift apart.
+///
+/// On the attach path the split makes no difference to the wire, and that is worth stating rather than
+/// leaving as a coincidence: the source hint is the only field these two profiles differ in, and an attach
+/// reads none of the gating fields at all (the gate is already installed on the leg the bot is given). The
+/// same name is sent anyway, because a second rule for choosing a bot's profile is a second rule to keep in
+/// step with this one.
 fn bot_profile(caller: CallerOrigin) -> &'static str {
     match caller {
         CallerOrigin::RegisteredPhone => PHONE_VOICE_BOT_PROFILE,
