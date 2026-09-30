@@ -8,6 +8,41 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Several voice bots per organisation, each with a name, and a flow says which one it wants.** There was
+  one bot per organisation, on the reasoning that a bot is a service beside the PBX and so there is one of
+  it the way there is one dialling plan. That is what has changed: a bot is a record now, not a setting. An
+  organisation can run a receptionist and an out-of-hours assistant and one per language, and the voice and
+  spoken-menu blocks each name the bot they hand the caller to. They live on a Voice bots page of their own
+  beside AI providers, because a list to choose from is not a setting.
+
+  A flow names a bot by its **id**, never by its name, so renaming one leaves every published flow pointing
+  at the same bot.
+
+  **A version published before a flow could say which bot keeps working, and the rule is written down
+  rather than incidental:** a voice block that names no bot resolves to the organisation's bot while it has
+  **exactly one**, and resolves to nothing once there are several. The validator and the executor ask one
+  function for that, so a flow the editor accepts is a flow the executor runs the same way. Two things
+  follow, both refusals rather than surprises: adding a **second** bot is refused while a live flow version
+  leaves a voice block unnamed, naming the flows to publish first — otherwise every call reaching that block
+  would start taking its unavailable port with nobody watching; and **deleting a bot a flow names is
+  refused**, naming the flow, because a published version is immutable and could never be pointed somewhere
+  else. A block that names no bot holds no such reference, so removing an organisation's last bot still
+  leaves those blocks taking the unavailable port, which is what having no bot has always meant.
+
+  **A session belongs to one bot, not to an organisation.** The per-call brief a bot reads, and the report
+  it makes, are authenticated against the secret of the bot the session was minted for — so one bot's
+  secret opens neither a sibling's session nor another organisation's, and both are refused exactly as an
+  unknown token is. Secrets stay write-only and sealed, now bound to the bot's own row.
+
+  `list_directory` on `/mcp` gained the organisation's bots, as id and name only: a document that names a
+  bot is unwritable without them, and where a bot is reached is no part of writing a flow.
+
+  Migration 41 gives the bots an id and a name and is **contracting**: a release that knows nothing of
+  several bots writes one with `ON CONFLICT (tenant_id)`, which no longer matches a constraint, so every
+  running instance must be on this release before it is applied. The one bot an organisation already had is
+  carried over as a named bot, keeping an id equal to the organisation's — which is what its sealed secret
+  is bound to, so it opens afterwards with nothing to re-enter.
+
 - **A trunk change applies the moment it is saved.** siphon-sip re-read the trunks it registers to and the
   carriers a call goes out through on a poll, so saving a trunk meant watching the Trunks page say nothing
   for most of an interval before the change took. siphon-pbx now asks siphon-sip to re-read both the moment

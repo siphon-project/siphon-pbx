@@ -18,6 +18,7 @@ const directory: Directory = {
   mailboxes: [],
   queues: [],
   trunks: [],
+  voiceBots: [],
 };
 
 function inbound(claim: Partial<Extract<Block, { type: "inbound" }>>): Extract<Block, { type: "inbound" }> {

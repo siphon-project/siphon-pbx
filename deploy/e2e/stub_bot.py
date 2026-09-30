@@ -24,6 +24,12 @@ it is the difference between a live test and no live test.
 The decision is `--report <option>` for a spoken menu, `--finish` for a conversation that just ends, or
 `--fail` for a bot that cannot serve the call. `--result` is a file this writes a summary into, so the
 harness can assert on what the bot actually saw rather than only on what the PBX recorded.
+
+`--other-secret` is for the one thing only a real bot on a real session can show: an organisation may have
+several bots, each with a secret of its own, and one bot's secret must not open another's session. Given
+another bot's secret, this re-reads its **own** live session with it and records the status under
+`other_secret_status`. That needs a token nothing outside the call knows, which is why it is done here and
+not by the harness with a token it made up.
 """
 
 from __future__ import annotations
@@ -232,6 +238,15 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
         status, brief = call_pbx(arguments.pbx, f"/voice/sessions/{token}", arguments.secret, None)
         seen["brief_status"] = status
         seen["brief"] = brief
+        # The same live session, read with a sibling bot's own secret. The session was minted for *this*
+        # bot, so it must be refused — and refused the way an unknown token is, since telling the two apart
+        # would let a bot find out which sessions exist. Recorded beside `brief_status`, so the refusal and
+        # its positive control are one pair of numbers from one call.
+        if arguments.other_secret:
+            other, _ = call_pbx(
+                arguments.pbx, f"/voice/sessions/{token}", arguments.other_secret, None
+            )
+            seen["other_secret_status"] = other
 
     # `start` is always the engine's first text frame, and its media format is authoritative: never assume
     # 8000, because this profile asks the engine to run the wire at 16 kHz over an 8 kHz call.
@@ -321,7 +336,13 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9001)
     parser.add_argument("--pbx", default="", help="siphon-pbx's base URL, for the brief and the report")
-    parser.add_argument("--secret", default="", help="the organisation's bot secret")
+    parser.add_argument("--secret", default="", help="this bot's own secret")
+    parser.add_argument(
+        "--other-secret",
+        default="",
+        help="another bot's secret, tried against this bot's own live session; the status goes in the "
+        "summary as other_secret_status",
+    )
     parser.add_argument("--report", default="sales", help="the option to report")
     parser.add_argument("--finish", action="store_true", help="finish without naming an option")
     parser.add_argument("--fail", action="store_true", help="report that the call cannot be served")

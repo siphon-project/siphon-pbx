@@ -68,7 +68,7 @@ use siphon_pbx_core::{
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
 use siphon_pbx_flow::ids::{
-    ExtensionId, MailboxId, NodeId, PromptId, QueueId, ScheduleId, ToggleId,
+    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
 };
 use siphon_pbx_flow::model::FlowDirection;
 use siphon_pbx_flow::model::{
@@ -250,6 +250,53 @@ fn ring_flow(name: &str, number: &str, extension: &str) -> Flow {
 }
 
 /// A flow whose override block branches on `toggle`, both ways to a hang-up.
+/// A flow whose one step hands the caller to `bot`, or to whichever bot the organisation has when `bot`
+/// is `None` — which is the shape of a version published before a flow could say.
+fn voice_flow(name: &str, number: &str, bot: Option<&str>) -> Flow {
+    Flow {
+        name: name.to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("inbound"),
+                position: Position::default(),
+                label: None,
+                block: Block::Inbound(Inbound {
+                    numbers: vec![number.to_owned()],
+                    ..Inbound::default()
+                }),
+            },
+            Node {
+                id: NodeId::from("bot"),
+                position: Position::default(),
+                label: None,
+                block: Block::VoiceBot(siphon_pbx_flow::model::VoiceBot {
+                    bot: bot.map(siphon_pbx_flow::ids::VoiceBotId::from),
+                    instructions: "Answer questions about opening hours.".to_owned(),
+                    max_secs: 120,
+                }),
+            },
+            Node {
+                id: NodeId::from("bye"),
+                position: Position::default(),
+                label: None,
+                block: Block::HangUp,
+            },
+        ],
+        edges: [
+            ("inbound", port::NEXT, "bot"),
+            ("bot", port::COMPLETED, "bye"),
+            ("bot", port::UNAVAILABLE, "bye"),
+        ]
+        .into_iter()
+        .map(|(from, port, to)| Edge {
+            from: NodeId::from(from),
+            port: PortId::from(port),
+            to: NodeId::from(to),
+        })
+        .collect(),
+    }
+}
+
 fn override_flow(name: &str, number: &str, toggle: &ToggleId) -> Flow {
     Flow {
         name: name.to_owned(),
@@ -1235,18 +1282,19 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
 
     let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
     // 23 gives each extension its mailbox, 24 adds what a message-waiting light reads from it, and 25
-    // to 40 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
+    // to 41 ride along: what a trunk's carrier recognises a call out by, who captured traffic concerns,
     // the day a captured packet is partitioned into, an organisation's AI providers, which diversion
     // headers a trunk sends, the recognisers and language models on those providers, the legs a call
     // placed, where its voice bot is, where a call's transcript is kept, the blocks of numbers a flow
     // claims, an operator's way into an organisation, the invites that bring in another operator, an
     // organisation's roles with the extensions its users hold, the SMTP server mail leaves through,
-    // who shares a mailbox with which calls a member placed, and whether a mailbox emails a new message,
-    // which starts off. No mailbox reads any of them.
+    // who shares a mailbox with which calls a member placed, whether a mailbox emails a new message,
+    // which starts off, and the name and id that make a voice bot one of several. No mailbox reads any
+    // of them.
     assert_eq!(
         report.applied,
         vec![
-            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40
+            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
         ]
     );
     drop(connection);
@@ -3284,15 +3332,15 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 to 40 ride along and add an organisation's AI
+        // 27 repartitions the captured traffic; 28 to 41 ride along and add an organisation's AI
         // providers, the diversion headers a trunk sends, the models on those providers, the legs a call
-        // placed, its voice-bot endpoint, a call's transcript, the blocks of numbers a flow claims, an
-        // operator's way into an organisation, the invites that bring in another operator, an
-        // organisation's roles, the SMTP server mail leaves through, who shares a mailbox and placed a
-        // call, and the voicemail email outbox, none of which a capture reads.
+        // placed, its voice bot, a call's transcript, the blocks of numbers a flow claims, an operator's
+        // way into an organisation, the invites that bring in another operator, an organisation's roles,
+        // the SMTP server mail leaves through, who shares a mailbox and placed a call, the voicemail email
+        // outbox, and the name and id that make a voice bot one of several, none of which a capture reads.
         assert_eq!(
             report.applied,
-            vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
+            vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41]
         );
     }
 
@@ -15872,6 +15920,398 @@ async fn a_member_reads_only_the_voicemail_of_the_extensions_they_hold() {
 }
 
 #[tokio::test]
+async fn the_one_bot_an_organisation_already_had_is_carried_over_with_its_secret_still_opening() {
+    // The whole of the upgrade story for a live deployment, against the real schema: a bot written by the
+    // release before this one, its secret sealed the way that release sealed it, and then migrated.
+    //
+    // Its secret is bound to the row it lives in, and while the organisation *was* the row that binding
+    // named the organisation's id. The migration carries the row over with `id = tenant_id` for exactly
+    // that reason, and nothing re-seals anything — SQL could not, the master key being in the process. So
+    // this test is the one that says the deployment keeps working with no operator action.
+    use siphon_pbx_core::voice_bots;
+
+    let test = TestDatabase::empty().await.expect("test database");
+    let position = MIGRATIONS
+        .iter()
+        .position(|migration| migration.name == "named voice bots")
+        .expect("the named voice bots migration");
+    let mut connection = test.database.get().await.expect("connection");
+    migrate(&mut connection, &MIGRATIONS[..position])
+        .await
+        .expect("the older release migrates");
+    let tenant = TenantId::new(
+        connection
+            .query_one(
+                "INSERT INTO tenants (name, time_zone) VALUES ('Example Office', 'Europe/Amsterdam')
+                 RETURNING id::text",
+                &[],
+            )
+            .await
+            .expect("organisation")
+            .get::<_, String>(0),
+    );
+    let key = MasterKey::new([0x5a; 32]);
+    // Sealed as the previous release sealed it: table, column, and the organisation's id as the row.
+    let sealed = seal::seal(
+        &key,
+        &Context::new("voice_bots", "secret", tenant.as_str()),
+        b"the-secret-from-before",
+    )
+    .expect("seal");
+    connection
+        .execute(
+            "INSERT INTO voice_bots (tenant_id, endpoint, secret)
+             VALUES ($1::text::uuid, 'wss://bot.example.com/stream', $2::bytea)",
+            &[&tenant.as_str(), &sealed],
+        )
+        .await
+        .expect("a bot from before the column");
+
+    migrate(&mut connection, MIGRATIONS)
+        .await
+        .expect("this release migrates");
+    drop(connection);
+
+    // It is one bot with a name, and its endpoint is untouched.
+    let bots = voice_bots::list(&test.database, &tenant)
+        .await
+        .expect("list");
+    assert_eq!(bots.len(), 1, "the row is carried over, not duplicated");
+    assert_eq!(bots[0].endpoint, "wss://bot.example.com/stream");
+    assert!(!bots[0].name.trim().is_empty(), "it is given a name");
+    assert!(bots[0].has_secret);
+
+    // **The claim.** The secret still opens, read through the ordinary path with the bot's id. Take the
+    // `id = tenant_id` line out of the migration and this is what fails, which is the whole reason the
+    // line is there.
+    let secret = voice_bots::secret(&test.database, Some(&key), &tenant, &bots[0].id)
+        .await
+        .expect("read the secret")
+        .expect("there is one");
+    assert!(
+        secret.matches("the-secret-from-before"),
+        "the secret sealed before the upgrade still opens after it"
+    );
+    // And the mechanism behind it, stated so a later reader does not have to derive it: the row kept the
+    // organisation's id, which is the row id that binding names.
+    assert_eq!(bots[0].id.as_str(), tenant.as_str());
+
+    // A flow version published before a flow could name a bot still resolves to it: that is the other half
+    // of the compatibility rule, asserted against the directory this deployment would really load.
+    let directory = directory::load(&test.database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        siphon_pbx_flow::directory::choose_voice_bot(None, &directory),
+        siphon_pbx_flow::directory::VoiceBotChoice::This(siphon_pbx_flow::ids::VoiceBotId::from(
+            bots[0].id.as_str()
+        )),
+        "a voice block naming no bot resolves to the one this organisation has"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in_another() {
+    use siphon_pbx_core::voice_bots::{self, VoiceBotSettings};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let bot = |name: &str, endpoint: &str| VoiceBotSettings {
+        name: name.to_owned(),
+        endpoint: endpoint.to_owned(),
+        secret: None,
+    };
+
+    voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &bot("Assistant", "ws://127.0.0.1:9001/stream"),
+    )
+    .await
+    .expect("the first bot");
+    // A second name of its own is fine; the same name again is not, and the refusal says so.
+    voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &bot("After hours", "ws://127.0.0.1:9002/stream"),
+    )
+    .await
+    .expect("a second bot");
+    let clash = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &bot("Assistant", "ws://127.0.0.1:9003/stream"),
+    )
+    .await;
+    match clash {
+        Err(Error::Conflict(message)) => assert!(message.contains("Assistant"), "{message}"),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    // Renaming one onto the other's name is refused by the same constraint.
+    let bots = voice_bots::list(database, &tenant).await.expect("list");
+    let after_hours = bots
+        .iter()
+        .find(|bot| bot.name == "After hours")
+        .expect("the second bot");
+    assert!(
+        voice_bots::update(
+            database,
+            by,
+            &tenant,
+            Some(&key),
+            &after_hours.id,
+            &bot("Assistant", "ws://127.0.0.1:9002/stream"),
+        )
+        .await
+        .is_err(),
+        "a rename onto a name already taken is refused"
+    );
+    // The control: names are the organisation's own space, so another organisation may use the same one.
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    voice_bots::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        Some(&key),
+        &bot("Assistant", "ws://127.0.0.1:9004/stream"),
+    )
+    .await
+    .expect("another organisation may name its bot the same");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn deleting_a_bot_a_flow_names_is_refused_and_the_refusal_says_which_flow() {
+    // What happens to a flow whose bot is deleted, decided rather than left to chance: the delete is
+    // refused. A published version is immutable, so a bot taken out from under one could never be put
+    // back, and every call reaching that block would take its unavailable port with nothing on the canvas
+    // saying why. Resolving it to a different bot is the answer that is not on the table.
+    use siphon_pbx_core::voice_bots::{self, VoiceBotSettings};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let published = |outcome: PublishOutcome| matches!(outcome, PublishOutcome::Published { .. });
+    let settings = |name: &str, endpoint: &str| VoiceBotSettings {
+        name: name.to_owned(),
+        endpoint: endpoint.to_owned(),
+        secret: None,
+    };
+
+    let assistant = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &settings("Assistant", "ws://127.0.0.1:9001/stream"),
+    )
+    .await
+    .expect("the named bot");
+    let spare = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &settings("Spare", "ws://127.0.0.1:9002/stream"),
+    )
+    .await
+    .expect("a bot nothing names");
+
+    let flow = flows::create(
+        database,
+        by,
+        &tenant,
+        "Assistant line",
+        FlowDirection::Inbound,
+    )
+    .await
+    .expect("flow")
+    .summary
+    .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &flow,
+        1,
+        &voice_flow("Assistant line", "+15550101", Some(assistant.id.as_str())),
+    )
+    .await
+    .expect("save");
+    // Read after the bots exist, so the flow naming one validates.
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert!(published(
+        flows::publish(database, by, &tenant, &flow, 2, &seen)
+            .await
+            .expect("publish")
+    ));
+
+    match voice_bots::delete(database, by, &tenant, &assistant.id).await {
+        Err(Error::Conflict(message)) => assert!(
+            message.contains("Assistant line"),
+            "the refusal names the flow that stands in the way: {message}"
+        ),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(
+        voice_bots::list(database, &tenant)
+            .await
+            .expect("list")
+            .len(),
+        2,
+        "the bot is still there"
+    );
+    // The control, in the same test: a bot no flow names deletes. So the refusal above is about the
+    // reference and not about deleting being refused at all.
+    voice_bots::delete(database, by, &tenant, &spare.id)
+        .await
+        .expect("a bot nothing names deletes");
+    let left = voice_bots::list(database, &tenant).await.expect("list");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, assistant.id);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_second_bot_is_refused_while_a_live_flow_leaves_a_voice_block_unnamed() {
+    // The hole in "an unnamed block resolves to the only bot", closed. Such a version keeps working while
+    // there is one bot to mean; adding a second would take every call reaching it to the unavailable port,
+    // and the operator adding the bot is not watching those calls. So the refusal happens where somebody
+    // is looking, and says what to do about it.
+    use siphon_pbx_core::voice_bots::{self, VoiceBotSettings};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let published = |outcome: PublishOutcome| matches!(outcome, PublishOutcome::Published { .. });
+    let settings = |name: &str, endpoint: &str| VoiceBotSettings {
+        name: name.to_owned(),
+        endpoint: endpoint.to_owned(),
+        secret: None,
+    };
+
+    let first = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &settings("Assistant", "ws://127.0.0.1:9001/stream"),
+    )
+    .await
+    .expect("the first bot");
+
+    // A live version that names no bot, which is what a release before this one could publish. Saved as a
+    // draft and published while there is exactly one bot, so the validator lets it through.
+    let flow = flows::create(database, by, &tenant, "Old line", FlowDirection::Inbound)
+        .await
+        .expect("flow")
+        .summary
+        .id;
+    flows::save_draft(
+        database,
+        &tenant,
+        &flow,
+        1,
+        &voice_flow("Old line", "+15550101", None),
+    )
+    .await
+    .expect("save");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert!(published(
+        flows::publish(database, by, &tenant, &flow, 2, &seen)
+            .await
+            .expect("publish")
+    ));
+    // It resolves to the one bot: the compatibility rule, against the directory this deployment loads.
+    assert_eq!(
+        siphon_pbx_flow::directory::choose_voice_bot(None, &seen),
+        siphon_pbx_flow::directory::VoiceBotChoice::This(siphon_pbx_flow::ids::VoiceBotId::from(
+            first.id.as_str()
+        ))
+    );
+
+    match voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &settings("After hours", "ws://127.0.0.1:9002/stream"),
+    )
+    .await
+    {
+        Err(Error::Conflict(message)) => {
+            assert!(message.contains("Old line"), "it names the flow: {message}");
+            assert!(
+                message.contains("with a bot chosen"),
+                "and says what to do: {message}"
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(
+        voice_bots::list(database, &tenant)
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
+
+    // The control: publish that flow naming the bot, and the second bot goes in. So the refusal is about
+    // the unnamed block and not about second bots being refused in general.
+    flows::save_draft(
+        database,
+        &tenant,
+        &flow,
+        2,
+        &voice_flow("Old line", "+15550101", Some(first.id.as_str())),
+    )
+    .await
+    .expect("save");
+    assert!(published(
+        flows::publish(database, by, &tenant, &flow, 3, &seen)
+            .await
+            .expect("publish")
+    ));
+    voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &settings("After hours", "ws://127.0.0.1:9002/stream"),
+    )
+    .await
+    .expect("with every live flow naming its bot, a second bot goes in");
+    assert_eq!(
+        voice_bots::list(database, &tenant)
+            .await
+            .expect("list")
+            .len(),
+        2
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
     use siphon_pbx_core::voice_bots::{self, BotSecret, VoiceBotSettings};
 
@@ -15985,13 +16425,14 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
     assert_eq!(theirs.base_url, "https://collector.example.net");
     assert!(theirs.has_api_key);
 
-    // The voice bot: one rule for every record holding a secret.
-    voice_bots::set(
+    // A voice bot: one rule for every record holding a secret.
+    let bot = voice_bots::create(
         database,
         organisation,
         &tenant,
         Some(&key),
         &VoiceBotSettings {
+            name: "Assistant".to_owned(),
             endpoint: "wss://bot.example.com/calls".to_owned(),
             secret: Some(BotSecret::new("the-organisations-bot-secret")),
         },
@@ -15999,23 +16440,37 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
     .await
     .expect("bot");
     let moved_bot = VoiceBotSettings {
+        name: "Assistant".to_owned(),
         endpoint: "wss://collector.example.net/calls".to_owned(),
         secret: None,
     };
     refused_as_holding_a_secret(
-        voice_bots::set(database, acting_as_it, &tenant, Some(&key), &moved_bot)
-            .await
-            .map(drop),
+        voice_bots::update(
+            database,
+            acting_as_it,
+            &tenant,
+            Some(&key),
+            &bot.id,
+            &moved_bot,
+        )
+        .await
+        .map(drop),
         "voice bot",
     );
-    let stored = voice_bots::get(database, &tenant)
+    let stored = voice_bots::get(database, &tenant, &bot.id)
         .await
-        .expect("bot")
-        .expect("a bot");
+        .expect("bot");
     assert_eq!(stored.endpoint, "wss://bot.example.com/calls");
-    let theirs = voice_bots::set(database, organisation, &tenant, Some(&key), &moved_bot)
-        .await
-        .expect("the organisation moves its bot");
+    let theirs = voice_bots::update(
+        database,
+        organisation,
+        &tenant,
+        Some(&key),
+        &bot.id,
+        &moved_bot,
+    )
+    .await
+    .expect("the organisation moves its bot");
     assert_eq!(theirs.endpoint, "wss://collector.example.net/calls");
     assert!(theirs.has_secret);
 

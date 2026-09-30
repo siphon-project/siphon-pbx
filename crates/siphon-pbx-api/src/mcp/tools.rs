@@ -17,7 +17,8 @@ use siphon_pbx_core::prompts::{self, Prompt};
 use siphon_pbx_core::queues::{self, QueueRecord};
 use siphon_pbx_core::schedules::{self, ScheduleRecord};
 use siphon_pbx_core::toggles::{self, Toggle};
-use siphon_pbx_core::{Error, FlowId, TenantId};
+use siphon_pbx_core::voice_bots;
+use siphon_pbx_core::{Error, FlowId, TenantId, VoiceBotId};
 use siphon_pbx_flow::model::Flow;
 use siphon_pbx_flow::schema::FLOW_SCHEMA;
 use siphon_pbx_flow::validate::Validation;
@@ -128,7 +129,7 @@ const TOOLS: [Tool; 7] = [
         kind: Kind::ListDirectory,
         name: "list_directory",
         title: "List what a flow can name",
-        description: "The organisation's extensions, prompts, voicemail boxes, schedules, toggles and queues: what a flow's blocks refer to by number or id.",
+        description: "The organisation's extensions, prompts, voicemail boxes, schedules, toggles, queues and voice bots: what a flow's blocks refer to by number or id.",
         scope: Scope::FlowsRead,
         input: Input::Arguments(&[]),
     },
@@ -174,9 +175,22 @@ enum Content {
         schedules: Vec<ScheduleRecord>,
         toggles: Vec<Toggle>,
         queues: Vec<QueueRecord>,
+        voice_bots: Vec<NamedVoiceBot>,
     },
     Validation(Validation),
     Simulation(SimulateResponse),
+}
+
+/// A voice bot as a flow author needs to name one: which bot, and what it is called.
+///
+/// **Its endpoint is deliberately not here.** This tool answers "what may a flow name", and where a bot is
+/// reached is no part of writing a flow — while a token holding only `flows:read` would be reading an
+/// address the organisation configured for its own services. A block names the id; the name is what makes
+/// the ids tellable apart.
+#[derive(Serialize)]
+pub struct NamedVoiceBot {
+    id: VoiceBotId,
+    name: String,
 }
 
 /// Why a call ended without content.
@@ -477,6 +491,14 @@ async fn run(
             schedules: schedules::list(database, tenant, jiff::Timestamp::now()).await?,
             toggles: toggles::list(database, tenant).await?,
             queues: queues::list(database, tenant).await?,
+            voice_bots: voice_bots::list(database, tenant)
+                .await?
+                .into_iter()
+                .map(|bot| NamedVoiceBot {
+                    id: bot.id,
+                    name: bot.name,
+                })
+                .collect(),
         }),
         Kind::ValidateFlow => {
             let document = arguments.get("flow").cloned().unwrap_or(Value::Null);

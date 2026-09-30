@@ -134,6 +134,12 @@ uuid_id!(
     AiProviderId
 );
 uuid_id!(
+    /// A voice bot of an organisation. An organisation may have several, and a flow's voice block names
+    /// the one it wants by this rather than by name, so renaming a bot leaves every published flow
+    /// pointing at the same bot.
+    VoiceBotId
+);
+uuid_id!(
     /// A voice an organisation has set up on one of its AI providers.
     AiVoiceId
 );

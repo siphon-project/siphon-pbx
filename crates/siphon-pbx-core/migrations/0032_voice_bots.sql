@@ -1,8 +1,12 @@
--- The voice-bot endpoint an organisation configures, and the secret a bot proves itself with.
+-- The voice bot an organisation configures, and the secret it proves itself with.
 --
--- One row per organisation: a bot is a service the organisation runs beside the PBX, so there is one
--- of it the way there is one dialling plan, not a list to choose from per call. A flow's voice block
--- names no endpoint for that reason — it says what the bot is for, and where the bot is is a setting.
+-- **SUPERSEDED BY 0041, and the argument this table was created with is the thing that changed.** It was
+-- one row per organisation, on the reasoning that a bot is a service beside the PBX and so there is one
+-- of it the way there is one dialling plan, and a flow's voice block named none for that reason. That was
+-- sound for a single remote bot. An organisation may now have several, each with a name a flow author
+-- picks from, reached either at an endpoint somebody else runs or later by one this PBX runs itself; 0041
+-- gives this table an id of its own and a name, and carries the row below over as the first such bot.
+-- Read 0041 before concluding anything about the shape of this table from what follows.
 --
 -- **What this does not hold.** No speech, language-model or synthesis provider, and no key for one.
 -- The bot runs recognition, the model and synthesis itself and holds its own credentials, so copying
@@ -21,7 +25,7 @@
 -- organisation with no row is the normal state and every voice block then takes its unavailable port.
 
 CREATE TABLE voice_bots (
-    -- The organisation, and the primary key: one endpoint each.
+    -- The organisation, and the primary key: one bot each, until 0041 makes it an ordinary column.
     tenant_id uuid PRIMARY KEY REFERENCES tenants (id) ON DELETE CASCADE,
     -- Where the media engine dials the bot: an absolute ws or wss URL, no query, no fragment, no
     -- trailing slash, no credentials in the authority. The engine appends the call's own parameters.

@@ -20,7 +20,7 @@ use siphon_pbx_flow::executor::{
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
-    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
+    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId, VoiceBotId,
 };
 use siphon_pbx_flow::model::{
     Announcement, Block, CallerId, DialOut, Divert, DivertReason, DivertTarget, DivertToExtension,
@@ -90,6 +90,19 @@ fn office_hours() -> Schedule {
 }
 
 fn directory() -> StaticDirectory {
+    directory_with_bots(&[ASSISTANT, AFTER_HOURS])
+}
+
+/// The shared directory with exactly `bots` as the organisation's voice bots, so a test can say how
+/// many there are — which is what the rule for a block naming none turns on.
+fn directory_with_bots(bots: &[&str]) -> StaticDirectory {
+    bots.iter()
+        .fold(directory_without_bots(), |directory, bot| {
+            directory.with_voice_bot(*bot)
+        })
+}
+
+fn directory_without_bots() -> StaticDirectory {
     StaticDirectory::new()
         .with_trunk("carrier")
         .with_trunk("backup")
@@ -128,8 +141,13 @@ fn directory() -> StaticDirectory {
         .with_queue("sales_q", queue_settings(QueueStrategy::Linear, true))
         .with_queue("all_q", queue_settings(QueueStrategy::RingAll, true))
         .with_queue("strict_q", queue_settings(QueueStrategy::Linear, false))
-        .with_voice_bot()
 }
+
+/// The organisation's bots. Two of them, so a block naming one is proved to reach that one and not
+/// simply the only one there is — and so that a block naming none is ambiguous by default, which is the
+/// case the compatibility rule turns on.
+const ASSISTANT: &str = "assistant";
+const AFTER_HOURS: &str = "after-hours";
 
 /// 201 and 202 at priority 1, 203 a dynamic member at priority 2. Waits at most 60 s; each agent
 /// rings for 10 s.
@@ -219,6 +237,28 @@ impl Build {
     /// Plug every still-unconnected port of every node into a hang-up of its own, named after it,
     /// so a test only wires what it cares about and the flow still validates.
     fn finish(&mut self) -> Arc<Flow> {
+        let flow = self.finish_without_validating();
+        let validation = validate(&flow, &directory());
+        assert!(
+            validation.is_publishable(),
+            "test flow must validate: {:#?}",
+            validation.issues
+        );
+        Arc::new(flow)
+    }
+
+    /// Finish **without** asking the validator, for a flow that stands for a version already published.
+    ///
+    /// A published version is immutable and a live call pins the one it entered on, so a rule added
+    /// after it was published cannot un-publish it: the executor has to run it whatever today's
+    /// validator says about it. Every other test uses [`Build::finish`] and should — this one exists so
+    /// the executor's own answer to such a version can be asserted rather than assumed.
+    fn finish_as_stored(&mut self) -> Arc<Flow> {
+        Arc::new(self.finish_without_validating())
+    }
+
+    /// The graph [`Build::finish`] builds, up to but not including the validation.
+    fn finish_without_validating(&mut self) -> Flow {
         let mut extra = Vec::new();
         for node in &self.nodes {
             for port in node.block.ports() {
@@ -245,18 +285,11 @@ impl Build {
                 to: NodeId::from(end.as_str()),
             });
         }
-        let flow = Flow {
+        Flow {
             name: "test".to_owned(),
             nodes: self.nodes.clone(),
             edges: self.edges.clone(),
-        };
-        let validation = validate(&flow, &directory());
-        assert!(
-            validation.is_publishable(),
-            "test flow must validate: {:#?}",
-            validation.issues
-        );
-        Arc::new(flow)
+        }
     }
 }
 
@@ -3895,7 +3928,13 @@ fn a_divert_with_nothing_to_forward_through_is_refused() {
 
 /// A spoken menu offering `options`, each with a description, waiting `max_secs`.
 fn spoken_menu(options: &[&str], max_secs: u16) -> Block {
+    spoken_menu_of(ASSISTANT, options, max_secs)
+}
+
+/// A spoken menu naming one bot in particular.
+fn spoken_menu_of(bot: &str, options: &[&str], max_secs: u16) -> Block {
     Block::VoiceMenu(VoiceMenu {
+        bot: Some(VoiceBotId::from(bot)),
         instructions: "Ask what the caller is calling about.".to_owned(),
         options: options
             .iter()
@@ -4115,7 +4154,14 @@ fn a_bot_on_the_transcribe_steps_failed_port_is_allowed_because_no_transcript_is
 }
 
 fn voice_bot(max_secs: u16) -> Block {
+    voice_bot_of(Some(ASSISTANT), max_secs)
+}
+
+/// A conversation block naming one bot in particular, or none — which is the shape of a version
+/// published before a flow could say which.
+fn voice_bot_of(bot: Option<&str>, max_secs: u16) -> Block {
     Block::VoiceBot(VoiceBot {
+        bot: bot.map(VoiceBotId::from),
         instructions: "Answer questions about opening hours.".to_owned(),
         max_secs,
     })
@@ -4290,15 +4336,112 @@ fn a_report_that_lands_after_the_deadline_changes_nothing() {
 }
 
 #[test]
-fn a_voice_block_takes_unavailable_when_the_organisation_has_no_bot_endpoint() {
-    // No endpoint is the ordinary state of a PBX that does not use this, and nothing about it should
-    // leave a caller waiting out a deadline: the port is taken at once.
-    let flow = spoken_menu_flow(&["sales"]);
+fn a_voice_block_takes_unavailable_when_the_organisation_has_no_bot_at_all() {
+    // No bot is the ordinary state of a PBX that does not use this, and nothing about it should leave a
+    // caller waiting out a deadline: the port is taken at once, before anything is attached.
+    //
+    // The block here names none, which is the only shape that can reach this arm — a block that names a
+    // bot the organisation does not have is a different refusal, tested below, because resolving it to
+    // whatever bot happens to exist is the thing this rule forbids.
+    let mut build = Build::new();
+    build.node("bot", voice_bot_of(None, 300));
+    build.wire("in", port::NEXT, "bot");
+    let flow = build.finish_as_stored();
     let scenario = scenario(WEDNESDAY_1728);
-    assert!(scenario.bot.is_none());
-    let simulation = run(flow, &scenario);
-    assert_eq!(ended_at_node(&simulation), "end:ask:unavailable");
+    let simulation = run_with(flow, &directory_with_bots(&[]), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:bot:unavailable");
     assert_eq!(elapsed_ms(&simulation, &scenario), 0);
+    assert!(
+        left_by(&simulation, port::UNAVAILABLE).contains("no voice bot is configured"),
+        "{}",
+        left_by(&simulation, port::UNAVAILABLE)
+    );
+}
+
+#[test]
+fn a_block_naming_no_bot_reaches_the_only_one_and_reaches_none_once_there_are_two() {
+    // The compatibility rule, end to end through the executor rather than only through the resolver.
+    // A version published before a flow could name a bot keeps working while there is exactly one to
+    // mean, and resolves to nothing once there are two — never to whichever was made first.
+    let mut build = Build::new();
+    build.node("bot", voice_bot_of(None, 300));
+    build.wire("in", port::NEXT, "bot");
+    let flow = build.finish_as_stored();
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 5_000 });
+
+    let one = directory_with_bots(&[ASSISTANT]);
+    let resolved = run_with(flow.clone(), &one, &scenario);
+    assert_eq!(ended_at_node(&resolved), "end:bot:completed");
+    assert_eq!(started_bot(&resolved), VoiceBotId::from(ASSISTANT));
+
+    // Two bots: the same stored version now has nothing to resolve to, and says so.
+    let ambiguous = run_with(flow, &directory(), &scenario);
+    assert_eq!(ended_at_node(&ambiguous), "end:bot:unavailable");
+    assert!(
+        left_by(&ambiguous, port::UNAVAILABLE).contains("does not say which voice bot"),
+        "{}",
+        left_by(&ambiguous, port::UNAVAILABLE)
+    );
+}
+
+#[test]
+fn a_block_naming_a_bot_that_is_gone_reaches_no_bot_rather_than_a_different_one() {
+    // The refusal that matters most: two bots exist, and the one the flow names is not among them. A
+    // call that reached a bot the flow does not name would be worse than one that reached none.
+    let mut build = Build::new();
+    build.node("bot", voice_bot_of(Some("retired"), 300));
+    build.wire("in", port::NEXT, "bot");
+    let flow = build.finish_as_stored();
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 5_000 });
+    let simulation = run_with(flow, &directory(), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:bot:unavailable");
+    assert!(
+        left_by(&simulation, port::UNAVAILABLE).contains("retired is no longer configured"),
+        "{}",
+        left_by(&simulation, port::UNAVAILABLE)
+    );
+    // The control, on the same two-bot directory: a block that names a bot that is there reaches it,
+    // so the refusal above is about the name and not about a directory nothing resolves against.
+    let mut build = Build::new();
+    build.node("bot", voice_bot_of(Some(AFTER_HOURS), 300));
+    build.wire("in", port::NEXT, "bot");
+    let present = run_with(build.finish(), &directory(), &scenario);
+    assert_eq!(ended_at_node(&present), "end:bot:completed");
+    assert_eq!(started_bot(&present), VoiceBotId::from(AFTER_HOURS));
+}
+
+#[test]
+fn a_block_hands_the_call_to_the_bot_it_names_and_not_to_the_other_one() {
+    // Routing by name, proved by asking for each of two bots in turn against the same directory. With
+    // one bot configured this test would pass with the name ignored altogether.
+    for bot in [ASSISTANT, AFTER_HOURS] {
+        let mut build = Build::new();
+        build.node("ask", spoken_menu_of(bot, &["sales"], 60));
+        build.wire("in", port::NEXT, "ask");
+        let mut scenario = scenario(WEDNESDAY_1728);
+        scenario.bot = bot_says("sales", 2_000);
+        let simulation = run(build.finish(), &scenario);
+        assert_eq!(
+            started_bot(&simulation),
+            VoiceBotId::from(bot),
+            "the block naming {bot} should reach {bot}"
+        );
+        assert_eq!(ended_at_node(&simulation), "end:ask:sales");
+    }
+}
+
+/// Which bot the call was handed to, read off the command the executor emitted.
+fn started_bot(simulation: &Simulation) -> VoiceBotId {
+    simulation
+        .commands
+        .iter()
+        .find_map(|timed| match &timed.command {
+            Command::StartVoiceBot { bot, .. } => Some(bot.clone()),
+            _ => None,
+        })
+        .expect("a bot was started")
 }
 
 #[test]
@@ -4403,18 +4546,25 @@ fn a_spoken_menu_hands_the_bot_its_instructions_and_exactly_the_options_it_decla
         .iter()
         .find_map(|timed| match &timed.command {
             Command::StartVoiceBot {
+                bot,
                 instructions,
                 options,
                 timeout_ms,
-            } => Some((instructions.clone(), options.clone(), *timeout_ms)),
+            } => Some((
+                bot.clone(),
+                instructions.clone(),
+                options.clone(),
+                *timeout_ms,
+            )),
             _ => None,
         })
         .expect("the menu starts a bot");
-    assert_eq!(started.0, "Ask what the caller is calling about.");
+    assert_eq!(started.0, VoiceBotId::from(ASSISTANT));
+    assert_eq!(started.1, "Ask what the caller is calling about.");
     // Both halves reach the bot: the word it reports to choose an option, and what that option covers.
     // Passing the word alone was a bug — the description was stored, validated, and dropped on the way out.
     assert_eq!(
-        started.1,
+        started.2,
         vec![
             VoiceOption {
                 port: PortId::from("sales"),
@@ -4427,7 +4577,7 @@ fn a_spoken_menu_hands_the_bot_its_instructions_and_exactly_the_options_it_decla
         ],
         "the bot is told the options the flow draws, with their descriptions, in order, and no others"
     );
-    assert_eq!(started.2, 60_000);
+    assert_eq!(started.3, 60_000);
     // An open conversation declares none, so the bot is told there is nothing to choose.
     let mut build = Build::new();
     build.node("bot", voice_bot(120));
@@ -4676,6 +4826,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
     };
 
     let no_instructions = Block::VoiceMenu(VoiceMenu {
+        bot: Some(VoiceBotId::from(ASSISTANT)),
         instructions: "   ".to_owned(),
         options: vec![SpokenOption {
             port: PortId::from("sales"),
@@ -4690,6 +4841,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
     );
 
     let no_options = Block::VoiceMenu(VoiceMenu {
+        bot: Some(VoiceBotId::from(ASSISTANT)),
         instructions: "Ask.".to_owned(),
         options: Vec::new(),
         max_secs: 60,
@@ -4702,6 +4854,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
 
     for max_secs in [0, MAX_VOICE_SECS + 1] {
         let out_of_range = Block::VoiceBot(VoiceBot {
+            bot: Some(VoiceBotId::from(ASSISTANT)),
             instructions: "Answer.".to_owned(),
             max_secs,
         });
@@ -4714,6 +4867,7 @@ fn a_voice_block_needs_instructions_options_and_a_sane_deadline() {
     }
     // The control: the same block inside the range raises neither.
     let fine = Block::VoiceBot(VoiceBot {
+        bot: Some(VoiceBotId::from(ASSISTANT)),
         instructions: "Answer.".to_owned(),
         max_secs: MAX_VOICE_SECS,
     });
@@ -4752,22 +4906,64 @@ fn a_spoken_menus_option_may_not_take_one_of_the_menus_own_port_names() {
 }
 
 #[test]
-fn a_voice_block_warns_while_the_organisation_has_no_bot_endpoint() {
-    let validation = validate(&spoken_menu_flow(&["sales"]), &StaticDirectory::new());
+fn a_voice_block_warns_while_the_organisation_has_no_bot_at_all() {
+    let mut build = Build::new();
+    build.node("ask", voice_bot_of(None, 300));
+    build.wire("in", port::NEXT, "ask");
+    let flow = build.finish_as_stored();
+    let validation = validate(&flow, &directory_with_bots(&[]));
     assert_eq!(validation.with_code(IssueCode::NoVoiceBot).count(), 1);
-    // A warning, not an error: the flow itself is right and the endpoint can be set afterwards.
+    // A warning, not an error: the flow itself is right and a bot can be set up afterwards.
     assert!(
         validation
             .with_code(IssueCode::NoVoiceBot)
             .all(|issue| issue.severity == Severity::Warning)
     );
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
     // The control: with one configured there is nothing to say.
     assert_eq!(
-        validate(&spoken_menu_flow(&["sales"]), &directory())
+        validate(&flow, &directory_with_bots(&[ASSISTANT]))
             .with_code(IssueCode::NoVoiceBot)
             .count(),
         0
     );
+}
+
+#[test]
+fn publishing_is_refused_for_a_voice_block_that_cannot_be_resolved_to_one_bot() {
+    // The validator and the executor ask the same function, so each error here is a call that would
+    // take the block's unavailable port. Both are errors rather than warnings because neither is fixed
+    // by configuring something later: the block itself has to say which bot.
+    let flow = |block: Block| {
+        let mut build = Build::new();
+        build.node("ask", block);
+        build.wire("in", port::NEXT, "ask");
+        build.finish_as_stored()
+    };
+    // Naming none while the organisation has two.
+    let ambiguous = validate(&flow(voice_bot_of(None, 300)), &directory());
+    assert_eq!(
+        ambiguous.with_code(IssueCode::AmbiguousVoiceBot).count(),
+        1,
+        "{:#?}",
+        ambiguous.issues
+    );
+    assert!(!ambiguous.is_publishable());
+    // Naming a bot that is not one of them.
+    let gone = validate(&flow(voice_bot_of(Some("retired"), 300)), &directory());
+    assert_eq!(
+        gone.with_code(IssueCode::UnknownVoiceBot).count(),
+        1,
+        "{:#?}",
+        gone.issues
+    );
+    assert!(!gone.is_publishable());
+    // The control, on the same directory: naming one of the two publishes, so the two refusals are
+    // about what the block names and not about a flow that could never be published.
+    let named = validate(&flow(voice_bot_of(Some(AFTER_HOURS), 300)), &directory());
+    assert!(named.is_publishable(), "{:#?}", named.issues);
+    assert_eq!(named.with_code(IssueCode::AmbiguousVoiceBot).count(), 0);
+    assert_eq!(named.with_code(IssueCode::UnknownVoiceBot).count(), 0);
 }
 
 #[test]

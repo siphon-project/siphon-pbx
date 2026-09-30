@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { newBlock } from "./catalogue";
 import fixture from "./ports.fixture.json";
 import {
   type Block,
@@ -28,6 +29,46 @@ describe("port rules", () => {
     if (menu) {
       expect(portLabel(menu.block, "sales")).toBe("1 · sales");
       expect(portLabel(menu.block, "no_input")).toBe("no input");
+    }
+  });
+});
+
+describe("a voice block's bot", () => {
+  const voice = (fixture as { block: Block }[])
+    .map((entry) => entry.block)
+    .filter((block) => block.type === "voice_bot" || block.type === "voice_menu");
+
+  const named = voice.map((block) => (block.type === "voice_bot" || block.type === "voice_menu" ? block.bot : "?"));
+
+  /**
+   * The field is read here through `Block`, so taking `bot` off the model in model.ts stops this file
+   * compiling — which is what `tsc --noEmit` is for. What the assertions add is the part a type cannot say:
+   * the Rust model writes the field on every voice block, so a block naming none is distinguishable from
+   * one written before a flow could say, and both spellings are in the fixture rather than only one.
+   */
+  it("comes both named and unnamed in the shared fixture, and is never simply absent", () => {
+    expect(voice.length).toBeGreaterThan(1);
+    expect(named).toContain(null);
+    expect(named.some((bot) => typeof bot === "string" && bot !== "")).toBe(true);
+    expect(named).not.toContain(undefined);
+  });
+
+  it("leaves the block's ports alone, whichever bot it names", () => {
+    for (const block of voice) {
+      const withoutABot: Block = { ...block, bot: null };
+      expect(ports(withoutABot)).toEqual(ports(block));
+    }
+  });
+
+  /**
+   * The agreement a type cannot check, because the fixture is JSON: every field the Rust model writes on a
+   * voice block is a field a block made here carries, and none is left over. A field added upstream and not
+   * added to `newBlock` fails here, and so does `bot` dropped from `newBlock` — which is the way a block
+   * would start out saying nothing at all rather than saying "no bot".
+   */
+  it("carries exactly the fields a voice block made here carries", () => {
+    for (const block of voice) {
+      expect(Object.keys(block).sort(), block.type).toEqual(Object.keys(newBlock(block.type, {})).sort());
     }
   });
 });

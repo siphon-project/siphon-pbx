@@ -13,13 +13,13 @@ use siphon_pbx_core::TenantId;
 use siphon_pbx_core::calls::CallRecord;
 use siphon_pbx_core::trunks::{DiversionHeaders, Identification};
 use siphon_pbx_core::voice_sessions::{
-    BriefOption, SessionBrief, SessionToken, VoiceReport, VoiceSessions,
+    BriefOption, SessionBrief, SessionOwner, SessionToken, VoiceReport, VoiceSessions,
 };
 use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::executor::{
     CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId, VoiceOption,
 };
-use siphon_pbx_flow::ids::{ExtensionId, TrunkId};
+use siphon_pbx_flow::ids::{ExtensionId, TrunkId, VoiceBotId};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -1327,11 +1327,13 @@ impl Calling<'_> {
                 }
             },
             Action::StartVoiceBot {
+                bot,
                 instructions,
                 options,
                 timeout_ms,
             } => {
                 self.start_voice_bot(
+                    bot,
                     instructions,
                     options,
                     timeout_ms,
@@ -1432,8 +1434,10 @@ impl Calling<'_> {
     /// Every failure here takes the block's `unavailable` port rather than ending the call as a flow
     /// error: a bot that cannot be reached is a thing flows are drawn to cope with, and an organisation
     /// that has configured none is the ordinary case.
+    #[allow(clippy::too_many_arguments)]
     async fn start_voice_bot(
         &mut self,
+        bot: VoiceBotId,
         instructions: String,
         options: Vec<VoiceOption>,
         timeout_ms: u64,
@@ -1442,16 +1446,20 @@ impl Calling<'_> {
         directory: &StaticDirectory,
         tenant: &TenantId,
     ) -> Step {
-        let endpoint = match services.resolver.voice_bot(tenant).await {
+        let endpoint = match services.resolver.voice_bot(tenant, bot.as_str()).await {
             Ok(Some(endpoint)) => endpoint,
+            // The executor resolved this bot against the same snapshot the call started on, so an
+            // organisation with no bot, a block naming none of several, and a block naming one that is
+            // gone were all answered there and never reach this. What is left is the narrow race: the bot
+            // deleted while this call was between its start and this block.
             Ok(None) => {
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
-                    "this organisation has no voice-bot endpoint, so the voice block takes its \
-                     unavailable port"
+                    %bot,
+                    "the voice bot this block names is gone, so the block takes its unavailable port"
                 );
                 return self.bot_unavailable(
-                    "no voice bot is configured for this organisation",
+                    "the voice bot is no longer configured",
                     executor,
                     services,
                     directory,
@@ -1460,11 +1468,12 @@ impl Calling<'_> {
             Err(error) => {
                 tracing::error!(
                     sip_call_id = self.sip_call_id,
+                    %bot,
                     %error,
-                    "the organisation's voice-bot endpoint could not be read"
+                    "the voice bot's endpoint could not be read"
                 );
                 return self.bot_unavailable(
-                    "the voice-bot endpoint could not be read",
+                    "the voice bot's endpoint could not be read",
                     executor,
                     services,
                     directory,
@@ -1511,9 +1520,15 @@ impl Calling<'_> {
         // apart itself, from whether the call already holds a bridge.
         let attaching_to_the_engines_own_leg = self.answered && !self.bot_attached;
         self.release_voice(services);
+        // The session is minted for this bot, not for the organisation: that is what makes a sibling
+        // bot's secret unable to open it.
+        let owner = SessionOwner {
+            tenant: tenant.clone(),
+            bot: siphon_pbx_core::VoiceBotId::new(bot.as_str()),
+        };
         let reports = services
             .voice_sessions
-            .open(token.clone(), tenant, brief.clone());
+            .open(token.clone(), &owner, brief.clone());
         let forwarding = tokio::spawn(forward_reports(reports, self.inputs.clone()));
         self.voice = Some(ActiveVoice {
             token: token.clone(),
@@ -1541,6 +1556,7 @@ impl Calling<'_> {
                 self.final_code = Some(200);
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
+                    %bot,
                     endpoint = endpoint.host(),
                     options = brief.options.len(),
                     repointed = repointing,
@@ -1553,6 +1569,7 @@ impl Calling<'_> {
                 self.release_voice(services);
                 tracing::error!(
                     sip_call_id = self.sip_call_id,
+                    %bot,
                     endpoint = endpoint.host(),
                     %error,
                     "the caller could not be handed to the voice bot"
@@ -2490,8 +2507,8 @@ mod tests {
         after_play: Vec<Vec<CallInput>>,
         /// Events already in the mailbox before the call runs (a caller who has already gone).
         preload: Vec<CallInput>,
-        /// Where the organisation's voice bot is. `None` is an organisation with none configured.
-        voice_bot: Option<&'static str>,
+        /// Where each of the organisation's bots is, by id. Empty is an organisation with none.
+        voice_bots: Vec<(&'static str, &'static str)>,
         answer_with_bot: Option<VerbError>,
         attach_bot: Option<VerbError>,
         detach_bot: Option<VerbError>,
@@ -2949,8 +2966,10 @@ mod tests {
         caller: CallerOrigin,
         /// The organisation's own extension whose phone placed the call, as the resolver settled it.
         caller_extension: Option<ExtensionId>,
-        /// Where the organisation's voice bot is. `None` is an organisation that has configured none.
-        voice_bot: Option<&'static str>,
+        /// Where each of the organisation's bots is, by id. The lookup answers for these ids and for no
+        /// others, exactly as the store does — a fake that answered for any id could not catch a call
+        /// handed to a bot the flow did not name.
+        voice_bots: Vec<(&'static str, &'static str)>,
     }
 
     impl FakeResolver {
@@ -2967,7 +2986,7 @@ mod tests {
                 // the origin every dial-out test runs with unless it says otherwise.
                 caller: CallerOrigin::RegisteredPhone,
                 caller_extension: None,
-                voice_bot: None,
+                voice_bots: Vec::new(),
             }
         }
 
@@ -3035,10 +3054,16 @@ mod tests {
     }
 
     impl FlowResolver for FakeResolver {
-        fn voice_bot<'a>(&'a self, _tenant: &'a TenantId) -> crate::resolve::VoiceBotFuture<'a> {
+        fn voice_bot<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            bot: &'a str,
+        ) -> crate::resolve::VoiceBotFuture<'a> {
             Box::pin(async move {
-                self.voice_bot
-                    .map(|endpoint| {
+                self.voice_bots
+                    .iter()
+                    .find(|(id, _)| *id == bot)
+                    .map(|(_, endpoint)| {
                         siphon_pbx_core::voice_bots::Endpoint::parse(endpoint)
                             .expect("the fixture's endpoint is one the store would accept")
                     })
@@ -3248,6 +3273,11 @@ mod tests {
             )
             .with_extension_mailbox("201", "vm-201")
             .with_extension("201", true)
+            // Two bots, so a flow naming one is shown to reach that one rather than the only one there
+            // is. Which bot a voice block resolves to is settled against this snapshot, before the
+            // adapter looks an endpoint up.
+            .with_voice_bot(BOT_ID)
+            .with_voice_bot(OTHER_BOT_ID)
             .with_prompt("welcome", 3_000)
             .with_prompt("menu", 3_000)
             // A dial out reads the number against the organisation's plan, so without one no branch is
@@ -4653,10 +4683,10 @@ mod tests {
         plan: Plan,
         history: FakeHistory,
     ) -> Finished {
-        // Where the bot is belongs to the organisation rather than to the call, but a test says it once
-        // in its plan beside what the bot then does.
-        if plan.voice_bot.is_some() {
-            resolver.voice_bot = plan.voice_bot;
+        // Where the bots are belongs to the organisation rather than to the call, but a test says it once
+        // in its plan beside what a bot then does.
+        if !plan.voice_bots.is_empty() {
+            resolver.voice_bots = plan.voice_bots.clone();
         }
         let history = Arc::new(history);
         let prompts = Arc::new(FakePrompts::default());
@@ -5522,6 +5552,12 @@ mod tests {
     /// Where the fixtures' bot is. Loopback, so the store's own rule about a caller's voice crossing a
     /// network in the clear is satisfied by the fixture rather than waived for it.
     const BOT: &str = "ws://127.0.0.1:9001/stream";
+    /// A second bot of the same organisation, at an address of its own so which one the engine was told
+    /// to dial is visible in the verb rather than inferred.
+    const OTHER_BOT: &str = "ws://127.0.0.1:9002/stream";
+    /// The two bots as the organisation stores them. Ids, because that is what a flow names.
+    const BOT_ID: &str = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
+    const OTHER_BOT_ID: &str = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6c";
 
     /// A flow whose one step is a spoken menu offering `sales` and `support`; every port hangs up.
     fn spoken_menu_flow() -> Flow {
@@ -5541,6 +5577,7 @@ mod tests {
                 position: Position::default(),
                 label: None,
                 block: Block::VoiceMenu(VoiceMenu {
+                    bot: Some(VoiceBotId::from(BOT_ID)),
                     instructions: "Ask what the caller is calling about.".to_owned(),
                     options: vec![
                         SpokenOption {
@@ -5584,7 +5621,7 @@ mod tests {
     /// A plan whose bot is configured and reports `option` once the engine has its socket.
     fn bot_reporting(option: &str) -> Plan {
         Plan {
-            voice_bot: Some(BOT),
+            voice_bots: vec![(BOT_ID, BOT)],
             after_bot: vec![CallInput::VoiceReported {
                 report: VoiceReport::Chose {
                     option: option.to_owned(),
@@ -5887,11 +5924,14 @@ mod tests {
         // disclosure change and should not be possible to make quietly.
         let sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::default());
         let brief = {
-            let tenant = TenantId::new(TENANT);
+            let owner = SessionOwner {
+                tenant: TenantId::new(TENANT),
+                bot: siphon_pbx_core::VoiceBotId::new(BOT_ID),
+            };
             let token = SessionToken::new("t");
             let _reports = sessions.open(
                 token.clone(),
-                &tenant,
+                &owner,
                 SessionBrief {
                     call_id: "e2e-1@example.invalid".to_owned(),
                     instructions: "Ask what the caller is calling about.".to_owned(),
@@ -5902,7 +5942,7 @@ mod tests {
                     deadline_secs: 60,
                 },
             );
-            sessions.brief(&token, &tenant).expect("the brief")
+            sessions.brief(&token, &owner).expect("the brief")
         };
         assert_eq!(brief.call_id, "e2e-1@example.invalid");
         assert_eq!(brief.options.len(), 1);
@@ -5910,9 +5950,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_organisation_with_no_bot_endpoint_takes_the_blocks_unavailable_port() {
-        // The ordinary state of a PBX that does not use this. Nothing is answered with a bot, and the
-        // call does not wait out the block's deadline to find that out.
+    async fn a_bot_deleted_before_the_block_runs_takes_its_unavailable_port() {
+        // The flow names a bot the snapshot has, so the executor resolves it and asks for its endpoint —
+        // and the store no longer holds it, which is the bot deleted while this call was on its way to the
+        // block. Nothing is answered with a bot, and the call does not wait out the block's deadline to
+        // find that out. (An organisation with no bot at all never reaches this: the executor answers that
+        // itself, which the simulator tests cover.)
         let finished = call(Lookup::Live(spoken_menu_flow()), handover(Some(NUMBER))).await;
         assert!(
             !finished
@@ -5932,7 +5975,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_bot_the_engine_will_not_dial_takes_the_unavailable_port_and_closes_its_session() {
         let plan = Plan {
-            voice_bot: Some(BOT),
+            voice_bots: vec![(BOT_ID, BOT)],
             answer_with_bot: Some(VerbError::Refused {
                 code: "Unavailable".to_owned(),
                 message: "dial ws://127.0.0.1:9001/stream: connection refused".to_owned(),
@@ -5971,7 +6014,7 @@ mod tests {
         // A takeover bridge is the caller's only far side, so a bot that goes away leaves a live call
         // with nobody on it. Better to hear it at once than to wait out the block's whole deadline.
         let plan = Plan {
-            voice_bot: Some(BOT),
+            voice_bots: vec![(BOT_ID, BOT)],
             after_bot: vec![CallInput::VoiceBotGone {
                 reason: "the bot closed its connection".to_owned(),
             }],
@@ -6001,6 +6044,9 @@ mod tests {
             position: Position::default(),
             label: None,
             block: Block::VoiceBot(VoiceBot {
+                // The second bot, on purpose: a re-point that went to the first would be a call handed to
+                // a bot the flow does not name, and the address in the verb is what shows the difference.
+                bot: Some(VoiceBotId::from(OTHER_BOT_ID)),
                 instructions: "Take the order.".to_owned(),
                 max_secs: 120,
             }),
@@ -6022,7 +6068,7 @@ mod tests {
         });
         // The first bot reports `sales`; the second, on a block that declares no options, finishes.
         let plan = Plan {
-            voice_bot: Some(BOT),
+            voice_bots: vec![(BOT_ID, BOT), (OTHER_BOT_ID, OTHER_BOT)],
             after_bot: vec![CallInput::VoiceReported {
                 report: VoiceReport::Chose {
                     option: "sales".to_owned(),
@@ -6049,6 +6095,27 @@ mod tests {
             .count();
         assert_eq!(answers, 1, "answered once: {:?}", finished.verbs);
         assert_eq!(repoints, 1, "and re-pointed once: {:?}", finished.verbs);
+        // **Each block reached the bot it named, and the addresses are how that is visible.** The menu
+        // names the first bot and the block behind its `sales` port names the second, so the engine is
+        // told to dial one and then the other. With both blocks on one bot this assertion would hold with
+        // the name ignored entirely, which is why the fixture has two bots at two addresses.
+        let addresses: Vec<&String> = finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::AnswerWithBot(_, uri) | Verb::AttachBot(uri) => Some(uri),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(addresses.len(), 2, "{addresses:?}");
+        assert!(
+            addresses[0].starts_with(BOT),
+            "the menu goes to the bot it names: {addresses:?}"
+        );
+        assert!(
+            addresses[1].starts_with(OTHER_BOT),
+            "and the block behind it goes to the bot *it* names: {addresses:?}"
+        );
         // And never handed back in between: a re-point moves the bridge in place, keeping the wire rate,
         // the gate and the keying it was carrying. A detach here would throw all of that away and come
         // back on the engine's defaults, which is the whole reason the two are separate commands.
@@ -6069,7 +6136,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_caller_who_hangs_up_on_the_bot_closes_the_session() {
         let plan = Plan {
-            voice_bot: Some(BOT),
+            voice_bots: vec![(BOT_ID, BOT)],
             after_bot: vec![CallInput::Ended {
                 reason: "bye".to_owned(),
             }],

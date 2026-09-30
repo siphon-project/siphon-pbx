@@ -1,9 +1,16 @@
-//! The voice-bot endpoint an organisation configures, and the secret a bot proves itself with.
+//! An organisation's voice bots, and the secret each proves itself with.
 //!
-//! A voice bot is a service the organisation runs beside the PBX: the media engine dials its WebSocket
-//! and becomes the bot's client, so the bot hears the caller as linear PCM and speaks back the same way
-//! without ever touching RTP, a codec or SIP. What is stored here is where to dial it and how to tell
-//! its reports apart from a stranger's — nothing else.
+//! A voice bot is the thing that talks to the caller. It has a name of its own because a flow's voice
+//! block says which bot it wants, and an organisation may have several: a receptionist, an out-of-hours
+//! assistant, one per language. A bot is reached at an endpoint — the media engine dials its WebSocket and
+//! becomes its client, so the bot hears the caller as linear PCM and speaks back the same way without ever
+//! touching RTP, a codec or SIP. What is stored here is a bot's name, where to dial it, and how to tell its
+//! reports apart from a stranger's — nothing else.
+//!
+//! **A flow names a bot by [`crate::VoiceBotId`], never by its name**, so renaming one leaves every
+//! published flow version pointing at the same bot. The rule for a version published before a flow could
+//! name one lives in the flow crate, in `siphon_pbx_flow::directory::choose_voice_bot`, because the
+//! validator and the executor both have to give it the same answer.
 //!
 //! **Deliberately not stored here: anything about recognition, language models or synthesis.** The bot
 //! runs all three itself and holds its own credentials for them. Copying an organisation's provider keys
@@ -21,7 +28,8 @@
 //!     same host. A caller's voice crossing a network in clear is worse than no feature at all, and so
 //!     is a URL from which a bot's reply could be forged;
 //!   * the secret goes in and never comes back out, sealed under the master key with the table, the
-//!     column and the organisation bound to it.
+//!     column and **the bot's own row** bound to it, so a sealed value lifted into another bot's row does
+//!     not open there either.
 //!
 //! **The secret never travels in a URL.** It goes from the bot to us, in an `Authorization` header over
 //! HTTPS. What does travel in the URL the engine dials is the call's own session token, and that is not
@@ -32,14 +40,17 @@ use std::fmt;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
-use tokio_postgres::Row;
+use tokio_postgres::{GenericClient, Row};
 
-use crate::TenantId;
+use siphon_pbx_flow::model::Reference;
+
 use crate::audit::{self, Actor};
 use crate::config::environment;
 use crate::db::Database;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, conflict_on_duplicate};
+use crate::references::ensure_unused;
 use crate::seal::{self, Context, MasterKey, SealError};
+use crate::{TenantId, VoiceBotId, clean_name, is_uuid};
 
 /// The longest endpoint accepted, matching the column.
 const MAX_ENDPOINT: usize = 512;
@@ -200,9 +211,12 @@ fn is_loopback(host: &str) -> bool {
         .is_ok_and(|address| address.is_loopback())
 }
 
-/// The organisation's bot as read back: whether it has a secret, never the secret.
+/// One of the organisation's bots as read back: whether it has a secret, never the secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VoiceBot {
+    pub id: VoiceBotId,
+    /// What an author picks it out by. Unique within the organisation, and never what a flow stores.
+    pub name: String,
     pub endpoint: String,
     /// The host of `endpoint`: where a caller's voice goes, said as a fact rather than a setting.
     pub endpoint_host: String,
@@ -214,30 +228,49 @@ pub struct VoiceBot {
     pub updated_at: jiff::Timestamp,
 }
 
-/// The organisation's bot as configured.
+/// A bot as configured.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceBotSettings {
+    pub name: String,
     pub endpoint: String,
     /// Write-only. On a change, none (or an empty one) keeps the stored secret.
     #[serde(default)]
     pub secret: Option<BotSecret>,
 }
 
-const COLUMNS: &str = "endpoint, secret IS NOT NULL, created_at, updated_at";
+const COLUMNS: &str = "id::text, name, endpoint, secret IS NOT NULL, created_at, updated_at";
 
 fn from_row(row: &Row) -> Result<VoiceBot> {
-    let endpoint: String = row.get(0);
+    let endpoint: String = row.get(2);
     let parsed = Endpoint::parse(&endpoint);
     Ok(VoiceBot {
+        id: VoiceBotId::new(row.get::<_, String>(0)),
+        name: row.get(1),
         endpoint_host: parsed
             .as_ref()
             .map_or_else(|_| endpoint.clone(), |parsed| parsed.host().to_owned()),
         is_protected: parsed.as_ref().is_ok_and(Endpoint::is_protected),
         endpoint,
-        has_secret: row.get(1),
-        created_at: crate::time::timestamp(row.get::<_, SystemTime>(2))?,
-        updated_at: crate::time::timestamp(row.get::<_, SystemTime>(3))?,
+        has_secret: row.get(3),
+        created_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
+        updated_at: crate::time::timestamp(row.get::<_, SystemTime>(5))?,
+    })
+}
+
+/// A bot's id as it arrives from a URL: anything but a UUID names no bot of anybody's.
+fn check_id(id: &VoiceBotId) -> Result<()> {
+    if is_uuid(id.as_str()) {
+        Ok(())
+    } else {
+        Err(Error::NotFound("voice bot"))
+    }
+}
+
+fn name_taken(name: &str) -> impl FnOnce(tokio_postgres::Error) -> Error {
+    let name = name.to_owned();
+    conflict_on_duplicate(move || {
+        format!("a voice bot named \u{201c}{name}\u{201d} already exists")
     })
 }
 
@@ -251,10 +284,15 @@ fn sealing_key(key: Option<&MasterKey>) -> Result<&MasterKey> {
     })
 }
 
-fn seal_secret(key: &MasterKey, tenant: &TenantId, secret: &BotSecret) -> Result<Vec<u8>> {
+/// Seal a bot's secret to the row it is stored in.
+///
+/// **The row, not the organisation** — the binding `Context` is documented to take. It was the
+/// organisation's id while the organisation *was* the row, and the one bot each organisation already had
+/// keeps an id equal to it (migration 0041), so that bot's stored secret still opens under this.
+fn seal_secret(key: &MasterKey, id: &VoiceBotId, secret: &BotSecret) -> Result<Vec<u8>> {
     seal::seal(
         key,
-        &Context::new(SEALED_TABLE, SEALED_COLUMN, tenant.as_str()),
+        &Context::new(SEALED_TABLE, SEALED_COLUMN, id.as_str()),
         secret.0.as_bytes(),
     )
     .map_err(|error| match error {
@@ -294,8 +332,17 @@ fn checked_secret(secret: Option<&BotSecret>) -> Result<Option<BotSecret>> {
     Ok(Some(BotSecret::new(trimmed)))
 }
 
-/// Check the endpoint and the secret on their own, then that they fit together.
-fn checked(settings: &VoiceBotSettings) -> Result<(Endpoint, Option<BotSecret>)> {
+/// Settings that passed every check. Its `Debug` is safe: [`BotSecret`]'s shows nothing of the secret.
+#[derive(Debug)]
+struct Checked {
+    name: String,
+    endpoint: Endpoint,
+    secret: Option<BotSecret>,
+}
+
+/// Check the name, the endpoint and the secret on their own, then that they fit together.
+fn checked(settings: &VoiceBotSettings) -> Result<Checked> {
+    let name = clean_name("voice bot", &settings.name)?;
     let endpoint = Endpoint::parse(&settings.endpoint)?;
     let secret = checked_secret(settings.secret.as_ref())?;
     if !endpoint.is_protected() {
@@ -304,125 +351,324 @@ fn checked(settings: &VoiceBotSettings) -> Result<(Endpoint, Option<BotSecret>)>
             endpoint.as_str()
         )));
     }
-    Ok((endpoint, secret))
+    Ok(Checked {
+        name,
+        endpoint,
+        secret,
+    })
 }
 
-/// The organisation's bot, or `None` while it has none.
-pub async fn get(database: &Database, tenant: &TenantId) -> Result<Option<VoiceBot>> {
+/// The organisation's bots, by name.
+pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<VoiceBot>> {
     let connection = database.get().await?;
-    let row = connection
-        .query_opt(
-            &format!("SELECT {COLUMNS} FROM voice_bots WHERE tenant_id = $1::text::uuid"),
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT {COLUMNS} FROM voice_bots WHERE tenant_id = $1::text::uuid ORDER BY name"
+            ),
             &[&tenant.as_str()],
         )
         .await?;
-    row.as_ref().map(from_row).transpose()
+    rows.iter().map(from_row).collect()
 }
 
-/// Whether the organisation has an endpoint at all: what the flow validator asks so the editor can say
-/// on the canvas that a voice block has nowhere to send the call.
-pub async fn configured(database: &Database, tenant: &TenantId) -> Result<bool> {
+/// One of the organisation's bots.
+pub async fn get(database: &Database, tenant: &TenantId, id: &VoiceBotId) -> Result<VoiceBot> {
+    check_id(id)?;
+    let connection = database.get().await?;
+    fetch(&*connection, tenant, id).await
+}
+
+async fn fetch(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &VoiceBotId,
+) -> Result<VoiceBot> {
+    let row = client
+        .query_opt(
+            &format!(
+                "SELECT {COLUMNS} FROM voice_bots
+                 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid"
+            ),
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("voice bot"))?;
+    from_row(&row)
+}
+
+/// Every bot the organisation has, as the flow directory names them: which bots exist, and nothing about
+/// where any of them is. That is all the validator and the executor need to decide which bot a voice block
+/// resolves to, so the endpoint stays out of the snapshot a simulation runs against.
+pub async fn ids(database: &Database, tenant: &TenantId) -> Result<Vec<VoiceBotId>> {
     let connection = database.get().await?;
     Ok(connection
-        .query_opt(
-            "SELECT 1 FROM voice_bots WHERE tenant_id = $1::text::uuid",
+        .query(
+            "SELECT id::text FROM voice_bots WHERE tenant_id = $1::text::uuid ORDER BY name",
             &[&tenant.as_str()],
         )
         .await?
-        .is_some())
+        .iter()
+        .map(|row| VoiceBotId::new(row.get::<_, String>(0)))
+        .collect())
 }
 
-/// Configure the organisation's bot, or change it. Given no secret it keeps the one stored.
-pub async fn set(
+/// Add a bot. A secret needs the master key to seal it under.
+///
+/// **Refused while a live flow version leaves a voice block unnamed and this would be the second bot.**
+/// Such a version resolves to the organisation's bot only while there is exactly one, so adding a second
+/// would take every call reaching that block to the block's unavailable port, with nothing having said so.
+/// Publishing those flows with a bot chosen is one action and it is the author's to take; breaking calls
+/// they are not watching is not something to do on their behalf.
+pub async fn create(
     database: &Database,
     by: Actor<'_>,
     tenant: &TenantId,
     key: Option<&MasterKey>,
     settings: &VoiceBotSettings,
 ) -> Result<VoiceBot> {
-    let (endpoint, secret) = checked(settings)?;
+    let checked = checked(settings)?;
+    let sealing = match checked.secret.as_ref() {
+        Some(secret) => Some((sealing_key(key)?, secret)),
+        None => None,
+    };
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    let stored: Option<bool> = transaction
-        .query_opt(
-            "SELECT secret IS NOT NULL FROM voice_bots
-             WHERE tenant_id = $1::text::uuid FOR UPDATE",
+    // Serialised per organisation before the count is read. The count is the whole of the second-bot guard,
+    // and a guard decided on a count read outside a lock holds only while nobody is racing it: two
+    // administrators adding a bot at the same moment would both see "none" and both insert, and a live flow
+    // that named no bot would quietly stop resolving to one. The organisation's own row is the thing both
+    // transactions have in common, so it is what they queue on.
+    transaction
+        .execute(
+            "SELECT 1 FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    let existing: i64 = transaction
+        .query_one(
+            "SELECT count(*) FROM voice_bots WHERE tenant_id = $1::text::uuid",
             &[&tenant.as_str()],
         )
         .await?
-        .map(|row| row.get(0));
-    // The secret travels the other way, from the bot to us, so moving the endpoint hands it to nobody.
-    // But the endpoint is where the audio of every call the bot serves is streamed, and one rule for every
-    // record holding a secret is one rule nobody has to reason about per record: a bot holding one is the
-    // organisation's alone to change.
-    by.may_change_what_holds_a_secret("the voice bot", stored == Some(true))?;
-    // Whether the stored secret stays, and what replaces it otherwise.
-    let (keep, sealed) = match (secret.as_ref(), stored) {
-        (Some(secret), _) => (false, Some(seal_secret(sealing_key(key)?, tenant, secret)?)),
-        (None, Some(true)) => (true, None),
-        (None, _) => (false, None),
-    };
+        .get(0);
+    if existing == 1 {
+        refuse_a_second_bot_while_a_live_flow_names_none(&transaction, tenant).await?;
+    }
+    // The id comes first: the secret is sealed to the row it is stored in.
+    let id = VoiceBotId::new(
+        transaction
+            .query_one("SELECT gen_random_uuid()::text", &[])
+            .await?
+            .get::<_, String>(0),
+    );
+    let sealed = sealing
+        .map(|(master, secret)| seal_secret(master, &id, secret))
+        .transpose()?;
     transaction
         .execute(
-            "INSERT INTO voice_bots (tenant_id, endpoint, secret)
-             VALUES ($1::text::uuid, $2, $4::bytea)
-             ON CONFLICT (tenant_id) DO UPDATE SET endpoint = $2,
-                 secret = CASE WHEN $3::boolean THEN voice_bots.secret ELSE $4::bytea END,
-                 updated_at = now()",
-            &[&tenant.as_str(), &endpoint.as_str(), &keep, &sealed],
+            "INSERT INTO voice_bots (id, tenant_id, name, endpoint, secret)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5::bytea)",
+            &[
+                &id.as_str(),
+                &tenant.as_str(),
+                &checked.name,
+                &checked.endpoint.as_str(),
+                &sealed,
+            ],
         )
-        .await?;
-    let bot = from_row(
-        &transaction
-            .query_one(
-                &format!("SELECT {COLUMNS} FROM voice_bots WHERE tenant_id = $1::text::uuid"),
-                &[&tenant.as_str()],
-            )
-            .await?,
-    )?;
+        .await
+        .map_err(name_taken(&checked.name))?;
+    let bot = fetch(&transaction, tenant, &id).await?;
     audit::record(
         &transaction,
         Some(tenant),
         by,
-        "voice_bot.set",
-        &bot.endpoint_host,
+        "voice_bot.created",
+        &bot.name,
     )
     .await?;
     transaction.commit().await?;
     Ok(bot)
 }
 
-/// Remove the organisation's bot and its secret. Flows that name a voice block keep it: they take the
-/// block's unavailable port, which is what an endpoint that is not there means.
-pub async fn delete(database: &Database, by: Actor<'_>, tenant: &TenantId) -> Result<()> {
+/// The live flow versions whose voice blocks name no bot, refused as a conflict naming them.
+///
+/// Read off the stored documents rather than remembered anywhere: a published version is immutable, so
+/// what it says is the only thing that can answer this.
+async fn refuse_a_second_bot_while_a_live_flow_names_none(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+) -> Result<()> {
+    let flows = client
+        .query(
+            "SELECT flows.name, flow_versions.document::text
+             FROM flows JOIN flow_versions
+               ON flow_versions.flow_id = flows.id AND flow_versions.version = flows.live_version
+             WHERE flows.tenant_id = $1::text::uuid
+             ORDER BY flows.name",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    let mut unnamed = Vec::new();
+    for row in &flows {
+        let flow: siphon_pbx_flow::model::Flow =
+            crate::error::parse_stored("flow version", row.get(1))?;
+        if flow
+            .nodes
+            .iter()
+            .any(|node| voice_block_naming_no_bot(&node.block))
+        {
+            unnamed.push(format!("\u{201c}{}\u{201d}", row.get::<_, String>(0)));
+        }
+    }
+    if unnamed.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Conflict(format!(
+        "the live version of flow {} has a voice block that does not say which bot, which works only \
+         while there is one bot to mean: publish {} with a bot chosen first, then add this one",
+        unnamed.join(", "),
+        if unnamed.len() == 1 { "it" } else { "them" }
+    )))
+}
+
+/// Whether this block hands the caller to a bot without saying which.
+fn voice_block_naming_no_bot(block: &siphon_pbx_flow::model::Block) -> bool {
+    use siphon_pbx_flow::model::Block;
+    match block {
+        Block::VoiceBot(block) => block.bot.is_none(),
+        Block::VoiceMenu(block) => block.bot.is_none(),
+        _ => false,
+    }
+}
+
+/// Change a bot. Given no secret it keeps the one stored.
+pub async fn update(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    key: Option<&MasterKey>,
+    id: &VoiceBotId,
+    settings: &VoiceBotSettings,
+) -> Result<VoiceBot> {
+    check_id(id)?;
+    let checked = checked(settings)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    let endpoint: String = transaction
+    let has_secret: bool = transaction
         .query_opt(
-            "DELETE FROM voice_bots WHERE tenant_id = $1::text::uuid RETURNING endpoint",
-            &[&tenant.as_str()],
+            "SELECT secret IS NOT NULL FROM voice_bots
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
+            &[&tenant.as_str(), &id.as_str()],
         )
         .await?
         .ok_or(Error::NotFound("voice bot"))?
         .get(0);
-    let host = Endpoint::parse(&endpoint).map_or(endpoint, |parsed| parsed.host().to_owned());
-    audit::record(&transaction, Some(tenant), by, "voice_bot.deleted", &host).await?;
+    // The secret travels the other way, from the bot to us, so moving the endpoint hands it to nobody.
+    // But the endpoint is where the audio of every call the bot serves is streamed, and one rule for every
+    // record holding a secret is one rule nobody has to reason about per record: a bot holding one is the
+    // organisation's alone to change.
+    by.may_change_what_holds_a_secret("the voice bot", has_secret)?;
+    // Whether the stored secret stays, and what replaces it otherwise.
+    let (keep, sealed) = match (checked.secret.as_ref(), has_secret) {
+        (Some(secret), _) => (false, Some(seal_secret(sealing_key(key)?, id, secret)?)),
+        (None, true) => (true, None),
+        (None, false) => (false, None),
+    };
+    transaction
+        .execute(
+            "UPDATE voice_bots SET name = $3, endpoint = $4,
+                 secret = CASE WHEN $5::boolean THEN secret ELSE $6::bytea END,
+                 updated_at = now()
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[
+                &tenant.as_str(),
+                &id.as_str(),
+                &checked.name,
+                &checked.endpoint.as_str(),
+                &keep,
+                &sealed,
+            ],
+        )
+        .await
+        .map_err(name_taken(&checked.name))?;
+    let bot = fetch(&transaction, tenant, id).await?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        by,
+        "voice_bot.updated",
+        &bot.name,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(bot)
+}
+
+/// Remove a bot and its secret.
+///
+/// **Refused while any flow names it**, draft or live version, and the refusal says which — the same guard a
+/// prompt, a queue and a schedule have. A published version is immutable, so a bot deleted out from under
+/// one could never be put back into it, and every call reaching that block would take its unavailable port
+/// with nothing on the canvas saying why. Resolving it to another bot instead is the one answer that is not
+/// defensible: the flow says which bot, and a call that reached a different one would be worse than a call
+/// that reached none.
+///
+/// A voice block that names **no** bot holds no reference, so it does not stand in the way. Deleting the
+/// last bot an organisation has therefore leaves such a block taking its unavailable port, which is exactly
+/// what removing the bot has always meant and what the validator warns about.
+pub async fn delete(
+    database: &Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    id: &VoiceBotId,
+) -> Result<()> {
+    check_id(id)?;
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    ensure_unused(
+        &transaction,
+        tenant,
+        Reference::VoiceBot(&siphon_pbx_flow::ids::VoiceBotId::from(id.as_str())),
+        "voice bot",
+    )
+    .await?;
+    let name: String = transaction
+        .query_opt(
+            "DELETE FROM voice_bots WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             RETURNING name",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("voice bot"))?
+        .get(0);
+    audit::record(&transaction, Some(tenant), by, "voice_bot.deleted", &name).await?;
     transaction.commit().await?;
     Ok(())
 }
 
-/// Where the organisation's bot is, for the handover that dials it. On the call's path, so it is one
-/// query and no more.
+/// Where one of the organisation's bots is, for the handover that dials it. On the call's path, so it is
+/// one query and no more.
 ///
 /// The secret is deliberately **not** read here. Only [`secret`] opens it, and its only caller is the
 /// route a bot's own report arrives on — so the master key is touched where a credential is being
 /// checked and nowhere near the code that answers a call.
-pub async fn endpoint(database: &Database, tenant: &TenantId) -> Result<Option<Endpoint>> {
+///
+/// `None` where the organisation has no such bot. Which bot to ask for is settled before this is called,
+/// by `siphon_pbx_flow::directory::choose_voice_bot`, so a `None` here is a bot deleted between the call
+/// starting and reaching its voice block rather than a question this function answers.
+pub async fn endpoint(
+    database: &Database,
+    tenant: &TenantId,
+    id: &VoiceBotId,
+) -> Result<Option<Endpoint>> {
     let connection = database.get().await?;
     let Some(row) = connection
         .query_opt(
-            "SELECT endpoint FROM voice_bots WHERE tenant_id = $1::text::uuid",
-            &[&tenant.as_str()],
+            "SELECT endpoint FROM voice_bots
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &id.as_str()],
         )
         .await?
     else {
@@ -431,19 +677,26 @@ pub async fn endpoint(database: &Database, tenant: &TenantId) -> Result<Option<E
     Endpoint::parse(&row.get::<_, String>(0)).map(Some)
 }
 
-/// The secret the organisation's bot proves itself with, opened under the master key. `None` where the
-/// organisation has no bot, or its bot has no secret — which the caller must read as "nothing
-/// authenticates a report", never as "every report is authentic".
+/// The secret one bot proves itself with, opened under the master key.
+///
+/// **Which bot is asked for is the whole of the cross-bot refusal.** A session is minted for one bot, and
+/// this is called with that bot's id, so another bot's secret is compared against a value it does not
+/// equal and the report is refused. Nothing widens to "any secret of this organisation".
+///
+/// `None` where the organisation has no such bot, or that bot has no secret — which the caller must read
+/// as "nothing authenticates a report", never as "every report is authentic".
 pub async fn secret(
     database: &Database,
     key: Option<&MasterKey>,
     tenant: &TenantId,
+    id: &VoiceBotId,
 ) -> Result<Option<BotSecret>> {
     let connection = database.get().await?;
     let Some(sealed) = connection
         .query_opt(
-            "SELECT secret FROM voice_bots WHERE tenant_id = $1::text::uuid",
-            &[&tenant.as_str()],
+            "SELECT secret FROM voice_bots
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &id.as_str()],
         )
         .await?
         .and_then(|row| row.get::<_, Option<Vec<u8>>>(0))
@@ -452,7 +705,7 @@ pub async fn secret(
     };
     let opened = seal::open(
         sealing_key(key)?,
-        &Context::new(SEALED_TABLE, SEALED_COLUMN, tenant.as_str()),
+        &Context::new(SEALED_TABLE, SEALED_COLUMN, id.as_str()),
         &sealed,
     )
     .map_err(|error| Error::Corrupt {
@@ -480,6 +733,7 @@ mod tests {
 
     fn settings(endpoint: &str, secret: Option<&str>) -> VoiceBotSettings {
         VoiceBotSettings {
+            name: "Assistant".to_owned(),
             endpoint: endpoint.to_owned(),
             secret: secret.map(BotSecret::new),
         }

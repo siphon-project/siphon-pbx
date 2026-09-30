@@ -166,9 +166,15 @@ sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe8
 # debian-slim with ca-certificates and openssl, and siphon-rtp's has no shell at all. Digest-pinned like
 # every other image here. The bot script itself is standard library only — no pip install, ever.
 python_image="python:3.13-alpine@sha256:79e7a9b9ff1cbceff819f856fb374477792a5967759d94df266de7b7b4120e6f"
-# Where the stub voice bot listens, inside the shared namespace. Free in both compose shapes, and clear of
+# Where the stub voice bots listen, inside the shared namespace. Free in both compose shapes, and clear of
 # every port the stack binds there (5060, 5061, 8080, 8081, 8090, 8888, 9060, 9091, 9092, 9109).
+#
+# Two of them, because an organisation may have several bots and a flow names which one it wants. One bot
+# cannot show that: a harness with a single bot passes identically with the name ignored. So both listen at
+# once, at addresses of their own, each reporting a different option — and the port the call leaves by is
+# what says which bot was dialled.
 BOT_PORT=9101
+SECOND_BOT_PORT=9102
 # Where the fake carrier's registrar listens, inside the same namespace: clear of every port the stack
 # binds, of the SIPp signalling ports (5070-5086) and of the loopback carrier's 5090.
 REGISTRAR_PORT=5092
@@ -315,6 +321,12 @@ finish() {
   # `teardown.sh` (which sweeps by compose label) would ever find it.
   if [ -n "${bot_container:-}" ]; then
     docker rm --force "$bot_container" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${first_bot_container:-}" ]; then
+    docker rm --force "$first_bot_container" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${second_bot_container:-}" ]; then
+    docker rm --force "$second_bot_container" >/dev/null 2>&1 || true
   fi
   # The ringing caller, for the same reason: detached and outside the project, so nothing else finds it.
   if [ -n "${ringing_container:-}" ]; then
@@ -610,6 +622,19 @@ captured() {
 office_status() {
   curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$office_cookies" \
     --resolve "office.test:$port:$stack_address" "http://office.test:$port/api/v1$1"
+}
+
+# office_status_for <method> <path> [body]: the status the organisation gets for a write. `office_status`
+# is GET-only, and a refusal this asserts on is a DELETE or a POST.
+office_status_for() {
+  local method="$1" path="$2" body="${3:-}"
+  local arguments=(--silent --output /dev/null --write-out '%{http_code}' --cookie "$office_cookies"
+    --resolve "office.test:$port:$stack_address" --request "$method"
+    --header "x-requested-with: siphon-pbx")
+  if [ -n "$body" ]; then
+    arguments+=(--header "content-type: application/json" --data "$body")
+  fi
+  curl "${arguments[@]}" "http://office.test:$port/api/v1$path"
 }
 
 # operator_status <path>: the HTTP status the operator gets for a GET of the path.
@@ -1106,36 +1131,71 @@ step "a spoken menu hands the caller's audio to a bot and routes on what the bot
 # engine has to be able to dial *it*, and the endpoint it is reached at has to be loopback, because a
 # caller's voice may only cross a network in the clear to a written-out loopback address. A host process
 # would satisfy neither in the published-port shape.
+#
+# Two bots, each with a secret of its own. The second is not a spare: it is what makes "the flow reached the
+# bot it names" a claim rather than a coincidence, and its own secret is what makes "one bot's secret does
+# not open another bot's session" testable on the wire.
 bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://$stack_address:$BOT_PORT/stream" --arg secret "$bot_secret" \
-  '{endpoint: $endpoint, secret: $secret}')" |
-  jq -e --arg host "$stack_address" '.endpoint_host == $host and .has_secret == true and .is_protected == true' >/dev/null ||
-  fail "the organisation's voice bot was not configured"
+second_bot_secret="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+bot_id=""
+second_bot_id=""
+
+# Point the organisation's two voice bots at the two stubs, and check siphon-pbx took them. Idempotent, and
+# called by every step that needs a bot rather than once: one step deletes them on purpose, so a step that
+# assumed an earlier one had configured them would fail for a reason that has nothing to do with what it
+# tests. Sets `bot_id` and `second_bot_id`, which is what a flow's voice block names.
+configure_stub_bots() {
+  bot_id="$(upsert_stub_bot Assistant "$BOT_PORT" "$bot_secret")"
+  second_bot_id="$(upsert_stub_bot "After hours" "$SECOND_BOT_PORT" "$second_bot_secret")"
+  [ -n "$bot_id" ] && [ -n "$second_bot_id" ] || fail "a voice bot was configured without an id"
+}
+
+# Create the bot named $1 at port $2 with secret $3, or move the one already named that, and print its id.
+# A name is unique within an organisation, so finding one already named that is what says it is there.
+upsert_stub_bot() {
+  # NOT `local port`: `request` reads the global $port for the stack's own API, and a local of that name
+  # would mask it for every call made from here. Cost half an e2e run to find.
+  local name="$1" listening_on="$2" secret="$3" body existing stored
+  body="$(jq -cn --arg name "$name" --arg endpoint "ws://$stack_address:$listening_on/stream" \
+    --arg secret "$secret" '{name: $name, endpoint: $endpoint, secret: $secret}')"
+  existing="$(api_call GET /voice-bots | jq -r --arg name "$name" '.[] | select(.name == $name) | .id')"
+  if [ -n "$existing" ]; then
+    stored="$(api_call PUT "/voice-bots/$existing" "$body")"
+  else
+    stored="$(api_call POST /voice-bots "$body")"
+  fi
+  jq -e --arg host "$stack_address" --arg name "$name" \
+    '.name == $name and .endpoint_host == $host and .has_secret == true and .is_protected == true' \
+    <<<"$stored" >/dev/null || fail "the voice bot $name was not configured: $stored"
+  jq -r .id <<<"$stored"
+}
+
+configure_stub_bots
 
 # Every port its own hang-up, so the path trace says which one the call took rather than only that it
 # ended. `unavailable` is wired like the rest: a bot that cannot be reached is a thing flows cope with.
-voice_flow="$(publish_flow '{
-  "name": "Spoken menu line",
-  "nodes": [
-    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550106"]}},
-    {"id": "ask", "position": {"x": 200, "y": 0}, "block": {"type": "voice_menu",
-      "instructions": "Ask what the caller is calling about, and report which option fits.",
-      "max_secs": 30,
-      "options": [{"port": "sales", "description": "buying something new"},
-                  {"port": "support", "description": "a problem with something they already have"}]}},
-    {"id": "chose-sales", "position": {"x": 400, "y": 0}, "block": {"type": "hang_up"}},
-    {"id": "chose-support", "position": {"x": 400, "y": 100}, "block": {"type": "hang_up"}},
-    {"id": "not-offered", "position": {"x": 400, "y": 200}, "block": {"type": "hang_up"}},
-    {"id": "no-bot", "position": {"x": 400, "y": 300}, "block": {"type": "hang_up"}}
+voice_flow="$(publish_flow "$(jq -cn --arg bot "$bot_id" '{
+  name: "Spoken menu line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550106"]}},
+    {id: "ask", position: {x: 200, y: 0}, block: {type: "voice_menu", bot: $bot,
+      instructions: "Ask what the caller is calling about, and report which option fits.",
+      max_secs: 30,
+      options: [{port: "sales", description: "buying something new"},
+                {port: "support", description: "a problem with something they already have"}]}},
+    {id: "chose-sales", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "chose-support", position: {x: 400, y: 100}, block: {type: "hang_up"}},
+    {id: "not-offered", position: {x: 400, y: 200}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 300}, block: {type: "hang_up"}}
   ],
-  "edges": [
-    {"from": "inbound", "port": "next", "to": "ask"},
-    {"from": "ask", "port": "sales", "to": "chose-sales"},
-    {"from": "ask", "port": "support", "to": "chose-support"},
-    {"from": "ask", "port": "no_match", "to": "not-offered"},
-    {"from": "ask", "port": "unavailable", "to": "no-bot"}
+  edges: [
+    {from: "inbound", port: "next", to: "ask"},
+    {from: "ask", port: "sales", to: "chose-sales"},
+    {from: "ask", port: "support", to: "chose-support"},
+    {from: "ask", port: "no_match", to: "not-offered"},
+    {from: "ask", port: "unavailable", to: "no-bot"}
   ]
-}')"
+}')")"
 
 cp "$here/stub_bot.py" "$work/scenarios/stub_bot.py"
 cp "$here/invite_voice_bot_uac.xml" "$work/scenarios/invite_voice_bot_uac.xml"
@@ -1144,30 +1204,23 @@ cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 # Serve one call with the stub bot reporting `$1`, place a call to the menu, and print the bot's own
 # summary of what it saw. The bot container is detached and outside the compose project, so `finish`
 # removes it; it is not `--rm`, because its log is read after it exits.
-# Point the organisation's voice bot at the stub, and check siphon-pbx took it. Idempotent, and called by
-# every step that needs a bot rather than once: one step deletes the bot on purpose, so a step that assumed
-# an earlier one had configured it would fail for a reason that has nothing to do with what it tests.
-configure_stub_bot() {
-  api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://$stack_address:$BOT_PORT/stream" \
-    --arg secret "$bot_secret" '{endpoint: $endpoint, secret: $secret}')" |
-    jq -e --arg host "$stack_address" '.endpoint_host == $host and .has_secret == true' >/dev/null ||
-    fail "the organisation's voice bot was not configured"
-}
-
 serve_one_bot_call() {
   local reported="$1" call_id="$2" flags="$3" scenario="${4:-invite_voice_bot_uac.xml}"
-  # Each of the three bot flows claims a number of its own, and the scenario names which one the call is
-  # for: the scenarios differ in what the caller signals and how long it waits, so the two travel together.
+  # Each of the bot flows claims a number of its own, and the scenario names which one the call is for: the
+  # scenarios differ in what the caller signals and how long it waits, so the two travel together.
   local number
   case "$scenario" in
     invite_greeting_then_bot_uac.xml) number="+15550107" ;;
     invite_bot_then_mailbox_uac.xml) number="+15550108" ;;
     *) number="+15550106" ;;
   esac
+  # The sibling bot's secret travels with it, and the stub tries it against its own live session. That is
+  # the cross-bot refusal on the wire, on a token only a served call ever knows.
   bot_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$python_image" \
     python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
     --pbx "http://$stack_address:8080" --secret "$bot_secret" \
+    --other-secret "$second_bot_secret" \
     --report "$reported" $flags --listen-secs 4 --linger-secs 1 --calls 1)"
   local listening=""
   for _ in $(seq 40); do
@@ -1251,6 +1304,122 @@ printf '   (the bot heard %s frames and spoke %s, at %s Hz; the call left by %s)
   "$(jq -r '.start.media.sampleRate' <<<"$seen")" \
   "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
 
+step "a flow naming one of two configured bots reaches that bot and not the other"
+# **The assertion that routing is by name rather than by luck.** Both bots listen at once, at ports of their
+# own, and each reports a different option; the option the call routes on is which bot was dialled. With one
+# bot configured this step would pass with the name ignored altogether, which is why there are two.
+#
+# A second flow, identical to the first but for its number and the bot it names, so the only difference
+# between the two calls below is that name.
+second_voice_flow="$(publish_flow "$(jq -cn --arg bot "$second_bot_id" '{
+  name: "After hours line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550109"]}},
+    {id: "ask", position: {x: 200, y: 0}, block: {type: "voice_menu", bot: $bot,
+      instructions: "Ask what the caller is calling about, and report which option fits.",
+      max_secs: 30,
+      options: [{port: "sales", description: "buying something new"},
+                {port: "support", description: "a problem with something they already have"}]}},
+    {id: "chose-sales", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "chose-support", position: {x: 400, y: 100}, block: {type: "hang_up"}},
+    {id: "not-offered", position: {x: 400, y: 200}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 300}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "ask"},
+    {from: "ask", port: "sales", to: "chose-sales"},
+    {from: "ask", port: "support", to: "chose-support"},
+    {from: "ask", port: "no_match", to: "not-offered"},
+    {from: "ask", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+
+# Both bots up together, one saying `sales` and the other `support`, each also trying its sibling's secret
+# on its own live session. Each stub serves one call and writes what it saw, so both halves of this step are
+# read from the same two files.
+first_bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$bot_secret" --other-secret "$second_bot_secret" \
+  --report sales --listen-secs 4 --linger-secs 1 --calls 1 --result /out/bot-one.json)"
+second_bot_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+  python /scenarios/stub_bot.py --host "$stack_address" --port "$SECOND_BOT_PORT" \
+  --pbx "http://$stack_address:8080" --secret "$second_bot_secret" --other-secret "$bot_secret" \
+  --report support --listen-secs 4 --linger-secs 1 --calls 1 --result /out/bot-two.json)"
+for container in "$first_bot_container" "$second_bot_container"; do
+  listening=""
+  for _ in $(seq 40); do
+    if docker logs "$container" 2>&1 | grep "is listening on" >/dev/null; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$listening" ] || {
+    docker logs "$container" 2>&1 | tail -n 20 >&2
+    fail "one of the two stub bots did not start listening"
+  }
+done
+
+# One call to each flow, each expecting its own bot's option. They run one after the other, because each
+# stub serves exactly one call.
+for which in first second; do
+  case "$which" in
+    first)
+      number="+15550106"
+      expected_port=sales
+      expected_node=chose-sales
+      expected_flow="$voice_flow"
+      ;;
+    *)
+      number="+15550109"
+      expected_port=support
+      expected_node=chose-support
+      expected_flow="$second_voice_flow"
+      ;;
+  esac
+  call_id="e2e-voice-by-name-$which-$run@example.invalid"
+  docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5084 -mi "$stack_address" -mp 6084 \
+    -s "$number" -cid_str "$call_id" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || {
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    fail "the call to the $which bot's flow did not complete"
+  }
+  record="$(call_record "$call_id")"
+  jq -e --arg flow "$expected_flow" --arg port "$expected_port" --arg node "$expected_node" \
+    '.final_code == 200 and .flow_id == $flow and .outcome.node == $node
+     and (.trace | any(.node == "ask" and .step == "left" and .port == $port))' \
+    <<<"$record" >/dev/null ||
+    fail "the flow naming the $which bot did not reach it: $record"
+done
+for container in "$first_bot_container" "$second_bot_container"; do
+  timeout 30 docker wait "$container" >/dev/null 2>&1 || true
+  docker logs "$container" >"$work/bot-two-bots-$container.log" 2>&1 || true
+  docker rm --force "$container" >/dev/null 2>&1 || true
+done
+first_bot_container=""
+second_bot_container=""
+# Each bot really served a call, so neither assertion above passed because a bot was never dialled at all.
+for result in "$work/bot-one.json" "$work/bot-two.json"; do
+  [ -s "$result" ] || fail "a stub bot wrote no summary: $result"
+  jq -e 'length == 1 and .[0].brief_status == 200 and .[0].report_status == 204' <"$result" >/dev/null ||
+    fail "a stub bot did not serve its call: $(cat "$result")"
+done
+printf '   (the flow naming Assistant routed on sales; the one naming After hours routed on support)\n'
+
+# **And one bot's secret does not open another bot's session.** Read off those same two calls: each stub
+# also re-read its own live session with the *other* bot's secret. Both bots belong to this one
+# organisation, so a check that asked only which organisation a token belongs to would have let it through.
+# The 200 beside it is the positive control, on the same session and the same URL with the bot's own secret.
+for result in "$work/bot-one.json" "$work/bot-two.json"; do
+  jq -e '.[0].brief_status == 200 and .[0].other_secret_status == 404' <"$result" >/dev/null ||
+    fail "a sibling bot's secret was not refused on this bot's session: $(cat "$result")"
+done
+printf '   (each bot read its own session with its own secret, and got 404 with its sibling secret)\n'
+
 step "an option the menu does not declare cannot route a live call, and takes its no-match port"
 # THE POINT OF THE BLOCK, on the wire: the bot answers with a department that exists in the world and not
 # in this flow. The PBX checks the answer against the ports the block draws, so the call leaves by
@@ -1282,43 +1451,19 @@ jq -e --arg flow "$voice_flow" '.final_code == 200 and .flow_id == $flow
   and (.trace | any(.node == "ask" and .step == "left" and .port == "unavailable"))' \
   <<<"$record" >/dev/null || fail "a bot that refused the call was kept as $record"
 
-step "a call to the menu with no bot configured takes the unavailable port without waiting for one"
-# The ordinary state of a PBX that does not use this. Nothing is dialled, and the caller is not left
-# through the block's whole deadline to find out.
-api_call DELETE /voice-bot >/dev/null
-call_id="e2e-voice-none-$run@example.invalid"
-# 480, not 200: with nowhere to send the audio the block takes its unavailable port without answering, so
-# the flow's hang-up is a final response rather than a BYE. That the caller is never answered is the point
-# — an organisation with no bot should not be billing for calls a bot never took.
-place_call +15550106 480 "$call_id"
-record="$(call_record "$call_id")"
-jq -e --arg flow "$voice_flow" '.final_code == 480 and .flow_id == $flow
-  and .outcome.outcome == "hung_up" and .outcome.node == "no-bot"' \
-  <<<"$record" >/dev/null || fail "a menu with no bot configured was kept as $record"
-# It took the port because there is no endpoint, and said so, rather than sitting out the block's
-# 30 seconds and reporting a bot that did not answer. Both halves are asserted: the reason, and that the
-# call really was over at once. `fromdateiso8601` cannot read the fractional seconds these timestamps
-# carry, so they are truncated to the second first.
-jq -e '.trace | any(.step == "left" and .port == "unavailable"
-  and (.reason | contains("no voice bot is configured")))' <<<"$record" >/dev/null ||
-  fail "a menu with no bot configured did not say so: $record"
-seconds() { jq -r "$1 | sub(\"[.][0-9]+\"; \"\") | fromdateiso8601" <<<"$record"; }
-[ "$(( $(seconds .ended_at) - $(seconds .started_at) ))" -lt 20 ] ||
-  fail "a menu with no bot configured waited for one: $record"
-
 step "a greeting plays and then the bot is given the leg the media engine already holds"
 # siphon-rtp 0.10.0's `attach_ws_bridge`, live. Before it, the engine refused a takeover of any leg it had
 # answered itself (`ws-takeover-not-answered`), so a voice block had to be the block that answered the
 # call and the commonest flow anybody draws — greet the caller, then let the assistant take over — could
 # not be served at all. There is one `200` on the wire, the announcement's, and the bot gets that leg.
 cp "$here/invite_greeting_then_bot_uac.xml" "$work/scenarios/invite_greeting_then_bot_uac.xml"
-configure_stub_bot
-greeting_bot_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
+configure_stub_bots
+greeting_bot_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg bot "$bot_id" '{
   name: "Greeted, then the assistant",
   nodes: [
     {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550107"]}},
     {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
-    {id: "ask", position: {x: 400, y: 0}, block: {type: "voice_menu",
+    {id: "ask", position: {x: 400, y: 0}, block: {type: "voice_menu", bot: $bot,
       instructions: "Ask what the caller is calling about, and report which option fits.",
       max_secs: 30,
       options: [{port: "sales", description: "buying something new"}]}},
@@ -1371,16 +1516,17 @@ step "the bot hands the caller back, and the flow plays and then records on the 
 # bot here are chosen because they cannot pass without the hand-back: a prompt has to play to something,
 # and a recording has to have audio in it. The stored message is the assertion that cannot be faked.
 cp "$here/invite_bot_then_mailbox_uac.xml" "$work/scenarios/invite_bot_then_mailbox_uac.xml"
-configure_stub_bot
+configure_stub_bots
 # Ten seconds is the shortest a message may be (`mailboxes::MESSAGE_SECS`), and the caller's audio runs
 # well past the point the recording opens, so the limit is what ends the call.
 handback_mailbox="$(api_call POST /mailboxes '{"name":"After the assistant","max_message_secs":10}' |
   jq -r .id)"
-handback_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg mailbox "$handback_mailbox" '{
+handback_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg mailbox "$handback_mailbox" \
+  --arg bot "$bot_id" '{
   name: "The assistant, then a message",
   nodes: [
     {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550108"]}},
-    {id: "ask", position: {x: 200, y: 0}, block: {type: "voice_menu",
+    {id: "ask", position: {x: 200, y: 0}, block: {type: "voice_menu", bot: $bot,
       instructions: "Ask what the caller is calling about, and report which option fits.",
       max_secs: 30,
       options: [{port: "sales", description: "buying something new"}]}},
@@ -1418,12 +1564,12 @@ jq -e 'length == 1 and (.[0].duration_ms > 500)' <<<"$messages" >/dev/null ||
 printf '   (the bot let go; the prompt played and %s ms of the caller was recorded)\n' \
   "$(jq -r '.[0].duration_ms' <<<"$messages")"
 
-step "a bot cannot read or report on a call without the organisation's secret"
+step "a bot cannot read or report on a call without its own secret"
 # The session token in the address names a call and grants nothing; the secret is the credential. Both
 # halves are checked here, and a wrong one is answered exactly as an unknown token is — otherwise a bot
-# could tell which tokens exist.
-api_call PUT /voice-bot "$(jq -cn --arg endpoint "ws://$stack_address:$BOT_PORT/stream" --arg secret "$bot_secret" \
-  '{endpoint: $endpoint, secret: $secret}')" >/dev/null
+# could tell which tokens exist. That a *sibling* bot's real secret is refused too is asserted on a live
+# session in the two-bot step above, which is the only place a real token exists to try it on.
+configure_stub_bots
 for attempt in "no-secret" "wrong-secret"; do
   case "$attempt" in
     no-secret) authorization="" ;;
@@ -1434,6 +1580,86 @@ for attempt in "no-secret" "wrong-secret"; do
     "http://office.test:$port/voice/sessions/0123456789abcdef0123456789abcdef")"
   [ "$status" = 404 ] || fail "a brief read with $attempt answered $status, not 404"
 done
+
+step "a bot a flow names cannot be deleted, and a bot nothing names can"
+# What happens to a flow whose bot is deleted, on the wire: it does not happen. A published version is
+# immutable, so a bot taken out from under one could never be put back into it, and every call reaching that
+# block would take its unavailable port with nothing on the canvas saying why.
+refused="$(office_status_for DELETE "/voice-bots/$bot_id")"
+[ "$refused" = 409 ] || fail "deleting a bot a flow names answered $refused, not 409"
+api_call GET "/voice-bots/$bot_id" >/dev/null || fail "the bot a flow names was removed anyway"
+# THE POSITIVE CONTROL, on the same route: a bot nothing names deletes. Without it this step would pass
+# against a DELETE that refused everything.
+spare_bot_id="$(upsert_stub_bot Spare 9103 "$bot_secret")"
+api_call DELETE "/voice-bots/$spare_bot_id" >/dev/null ||
+  fail "a voice bot nothing names could not be deleted"
+
+step "with no bot at all, a voice block that names none takes the unavailable port without waiting"
+# The ordinary state of a PBX that does not use this. Nothing is dialled, and the caller is not left through
+# the block's whole deadline to find out.
+#
+# The flows that name a bot go first, because the step above is the reason they have to: a named bot cannot
+# be deleted while one of them is live. Then both bots go, and the flow published here names none — which is
+# the shape of a version published before a flow could say which bot, and the case the compatibility rule is
+# about. It publishes with a warning rather than an error, because a bot can still be set up afterwards.
+for named in "$voice_flow" "$second_voice_flow" "$greeting_bot_flow" "$handback_flow"; do
+  api_call DELETE "/flows/$named" >/dev/null
+done
+for bot in $(api_call GET /voice-bots | jq -r '.[].id'); do
+  api_call DELETE "/voice-bots/$bot" >/dev/null
+done
+api_call GET /voice-bots | jq -e 'length == 0' >/dev/null || fail "a voice bot was left configured"
+unnamed_voice_flow="$(publish_flow '{
+  "name": "Unnamed assistant line",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550110"]}},
+    {"id": "ask", "position": {"x": 200, "y": 0}, "block": {"type": "voice_bot",
+      "instructions": "Answer questions about opening hours.", "max_secs": 30}},
+    {"id": "done", "position": {"x": 400, "y": 0}, "block": {"type": "hang_up"}},
+    {"id": "no-bot", "position": {"x": 400, "y": 100}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [
+    {"from": "inbound", "port": "next", "to": "ask"},
+    {"from": "ask", "port": "completed", "to": "done"},
+    {"from": "ask", "port": "unavailable", "to": "no-bot"}
+  ]
+}' no_voice_bot)"
+call_id="e2e-voice-none-$run@example.invalid"
+# 480, not 200: with nowhere to send the audio the block takes its unavailable port without answering, so
+# the flow's hang-up is a final response rather than a BYE. That the caller is never answered is the point
+# — an organisation with no bot should not be billing for calls a bot never took.
+place_call +15550110 480 "$call_id"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$unnamed_voice_flow" '.final_code == 480 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "no-bot"' \
+  <<<"$record" >/dev/null || fail "a voice block with no bot configured was kept as $record"
+# It took the port because there is no bot, and said so, rather than sitting out the block's 30 seconds and
+# reporting a bot that did not answer. Both halves are asserted: the reason, and that the call really was
+# over at once. `fromdateiso8601` cannot read the fractional seconds these timestamps carry, so they are
+# truncated to the second first.
+jq -e '.trace | any(.step == "left" and .port == "unavailable"
+  and (.reason | contains("no voice bot is configured")))' <<<"$record" >/dev/null ||
+  fail "a voice block with no bot configured did not say so: $record"
+seconds() { jq -r "$1 | sub(\"[.][0-9]+\"; \"\") | fromdateiso8601" <<<"$record"; }
+[ "$(( $(seconds .ended_at) - $(seconds .started_at) ))" -lt 20 ] ||
+  fail "a voice block with no bot configured waited for one: $record"
+
+step "a second bot is refused while a live flow leaves a voice block unnamed"
+# The other half of the compatibility rule. That flow resolves to the organisation's bot while there is
+# exactly one to mean; adding a second would send every call reaching it to the unavailable port, and the
+# operator adding the bot is not watching those calls. So it is refused where somebody is looking.
+one_again="$(upsert_stub_bot Assistant "$BOT_PORT" "$bot_secret")"
+[ -n "$one_again" ] || fail "the first bot could not be configured again"
+ambiguous="$(office_status_for POST /voice-bots \
+  "$(jq -cn --arg endpoint "ws://$stack_address:$SECOND_BOT_PORT/stream" --arg secret "$second_bot_secret" \
+    '{name: "After hours", endpoint: $endpoint, secret: $secret}')")"
+[ "$ambiguous" = 409 ] || fail "a second bot beside an unnamed voice block answered $ambiguous, not 409"
+# THE POSITIVE CONTROL: with that flow gone, the identical request goes through. So the refusal is about the
+# unnamed block and not about second bots being refused in general.
+api_call DELETE "/flows/$unnamed_voice_flow" >/dev/null
+upsert_stub_bot "After hours" "$SECOND_BOT_PORT" "$second_bot_secret" >/dev/null ||
+  fail "with no unnamed voice block left, a second bot was still refused"
+api_call GET /voice-bots | jq -e 'length == 2' >/dev/null || fail "the second bot was not stored"
 
 step "a phone registers with digest auth against the sip_credentials view; a wrong password is refused"
 password_201="$(api_call POST /extensions/201/credential | jq -r .password)"

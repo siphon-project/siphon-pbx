@@ -28,9 +28,10 @@ use axum::http::header::{AUTHORIZATION, CACHE_CONTROL};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use siphon_pbx_core::VoiceBotId;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::voice_bots::{self, VoiceBot, VoiceBotSettings};
-use siphon_pbx_core::voice_sessions::{SessionToken, VoiceReport};
+use siphon_pbx_core::voice_sessions::{SessionOwner, SessionToken, VoiceReport};
 
 use crate::AppState;
 use crate::error::ApiResult;
@@ -54,27 +55,36 @@ fn no_store() -> [(HeaderName, HeaderValue); 1] {
     [(CACHE_CONTROL, HeaderValue::from_static("no-store"))]
 }
 
-// ── the organisation's settings ──────────────────────────────────────────────────────────────────────
+// ── the organisation's bots ──────────────────────────────────────────────────────────────────────
 
-/// Where the organisation's bot is, or `null` while it has none.
-pub async fn get(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
-    let bot = voice_bots::get(&state.database, acting.organisation()).await?;
-    Ok((no_store(), Json::<Option<VoiceBot>>(bot)))
+/// The organisation's bots, by name.
+pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
+    let bots = voice_bots::list(&state.database, acting.organisation()).await?;
+    Ok((no_store(), Json::<Vec<VoiceBot>>(bots)))
 }
 
-/// Configure the organisation's bot, or change it. Sent without a secret, or with an empty one, it keeps
-/// the secret it has.
-pub async fn set(
+/// One of the organisation's bots.
+pub async fn get(
+    State(state): State<AppState>,
+    acting: Acting,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let bot = voice_bots::get(&state.database, acting.organisation(), &VoiceBotId::new(id)).await?;
+    Ok((no_store(), Json(bot)))
+}
+
+/// Add a bot. Refused as the second one while a live flow version leaves a voice block unnamed, because
+/// such a block resolves to the organisation's bot only while there is exactly one to mean.
+pub async fn create(
     State(state): State<AppState>,
     acting: Acting,
     ApiJson(body): ApiJson<VoiceBotSettings>,
 ) -> ApiResult<impl IntoResponse> {
-    // As for a provider's key: an operator may not set the secret, and a bot that already holds one is
-    // refused to them as a whole by the core write. A bot holding no secret may still be moved.
+    // As for a provider's key: an operator may not set the secret.
     if body.secret.is_some() {
         acting.may_set_a_secret()?;
     }
-    let bot = voice_bots::set(
+    let bot = voice_bots::create(
         &state.database,
         acting.audit_actor(),
         acting.organisation(),
@@ -85,13 +95,45 @@ pub async fn set(
     Ok((no_store(), Json(bot)))
 }
 
-/// Remove the organisation's bot. Flows that name a voice block keep it and take its unavailable port,
-/// which is what an endpoint that is not there means.
+/// Change a bot. Sent without a secret, or with an empty one, it keeps the secret it has.
+pub async fn update(
+    State(state): State<AppState>,
+    acting: Acting,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<VoiceBotSettings>,
+) -> ApiResult<impl IntoResponse> {
+    // As for a provider's key: an operator may not set the secret, and a bot that already holds one is
+    // refused to them as a whole by the core write. A bot holding no secret may still be moved.
+    if body.secret.is_some() {
+        acting.may_set_a_secret()?;
+    }
+    let bot = voice_bots::update(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        state.master_key.as_deref(),
+        &VoiceBotId::new(id),
+        &body,
+    )
+    .await?;
+    Ok((no_store(), Json(bot)))
+}
+
+/// Remove a bot. Refused while a flow names it, and the refusal says which flows do; a voice block that
+/// names no bot holds no reference, so removing the last bot leaves such a block taking its unavailable
+/// port, which is what having no bot has always meant.
 pub async fn delete(
     State(state): State<AppState>,
     Destroying(user): Destroying,
+    Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    voice_bots::delete(&state.database, Actor::User(&user), &user.tenant_id).await?;
+    voice_bots::delete(
+        &state.database,
+        Actor::User(&user),
+        &user.tenant_id,
+        &VoiceBotId::new(id),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -142,40 +184,56 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-/// Which organisation a session belongs to, once its bot's secret has been presented for it.
+/// Who a session was minted for, once **that bot's** secret has been presented for it.
 ///
-/// The order matters and is the whole of the authentication: the token says which organisation to ask
-/// about, that organisation's own secret is opened, and the presented credential is compared against it
-/// in constant time. A token whose organisation has no secret stored authenticates nothing, so it is
-/// refused — the alternative would be an endpoint anybody can report to as soon as a token leaks.
+/// The order matters and is the whole of the authentication: the token says which bot to ask about, that
+/// bot's own secret is opened, and the presented credential is compared against it in constant time. A
+/// token whose bot has no secret stored authenticates nothing, so it is refused — the alternative would be
+/// an endpoint anybody can report to as soon as a token leaks.
+///
+/// **This is where one bot's secret stops opening another bot's session**, and it is one line of it: the
+/// secret fetched belongs to the bot the session names, so a sibling bot presenting its own secret is
+/// compared against a value it does not equal. Nothing here widens to "any secret of this organisation",
+/// which is what it would have had to be while an organisation had one bot.
 async fn authorised(
     state: &AppState,
     headers: &HeaderMap,
     token: &SessionToken,
-) -> Option<siphon_pbx_core::TenantId> {
+) -> Option<SessionOwner> {
     if from_a_browser(headers) {
         return None;
     }
     let presented = bearer(headers)?;
-    let tenant = state.voice_sessions.tenant(token)?;
-    let secret = match voice_bots::secret(&state.database, state.master_key.as_deref(), &tenant)
-        .await
+    let owner = state.voice_sessions.owner(token)?;
+    let secret = match voice_bots::secret(
+        &state.database,
+        state.master_key.as_deref(),
+        &owner.tenant,
+        &owner.bot,
+    )
+    .await
     {
         Ok(Some(secret)) => secret,
         Ok(None) => {
             tracing::warn!(
-                organisation = %tenant,
-                "a voice bot reported on a call, but this organisation's bot has no secret stored, so \
-                 nothing can tell its reports from a stranger's; refusing it"
+                organisation = %owner.tenant,
+                bot = %owner.bot,
+                "a voice bot reported on a call, but that bot has no secret stored, so nothing can tell \
+                 its reports from a stranger's; refusing it"
             );
             return None;
         }
         Err(error) => {
-            tracing::error!(organisation = %tenant, %error, "a voice bot's secret could not be read");
+            tracing::error!(
+                organisation = %owner.tenant,
+                bot = %owner.bot,
+                %error,
+                "a voice bot's secret could not be read"
+            );
             return None;
         }
     };
-    secret.matches(presented).then_some(tenant)
+    secret.matches(presented).then_some(owner)
 }
 
 /// What the bot holding this session is for: the block's instructions, the options it may report, and the
@@ -186,10 +244,10 @@ pub async fn brief(
     Path(token): Path<String>,
 ) -> Response {
     let token = SessionToken::new(token);
-    let Some(tenant) = authorised(&state, &headers, &token).await else {
+    let Some(owner) = authorised(&state, &headers, &token).await else {
         return nothing();
     };
-    match state.voice_sessions.brief(&token, &tenant) {
+    match state.voice_sessions.brief(&token, &owner) {
         Ok(brief) => (no_store(), Json(brief)).into_response(),
         Err(_) => nothing(),
     }
@@ -207,7 +265,7 @@ pub async fn report(
     body: Bytes,
 ) -> Response {
     let token = SessionToken::new(token);
-    let Some(tenant) = authorised(&state, &headers, &token).await else {
+    let Some(owner) = authorised(&state, &headers, &token).await else {
         return nothing();
     };
     let Ok(report) = serde_json::from_slice::<Report>(&body) else {
@@ -216,7 +274,8 @@ pub async fn report(
     let report = match report {
         Report::Chose { option } if option.chars().count() > MAX_REPORTED_OPTION => {
             tracing::info!(
-                organisation = %tenant,
+                organisation = %owner.tenant,
+                bot = %owner.bot,
                 characters = option.chars().count(),
                 "a voice bot reported an option longer than any option name, so it is not one; the \
                  call takes its no-match port"
@@ -238,10 +297,15 @@ pub async fn report(
             },
         },
     };
-    match state.voice_sessions.report(&token, &tenant, report) {
+    match state.voice_sessions.report(&token, &owner, report) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
-            tracing::debug!(organisation = %tenant, %error, "a voice bot's report was not delivered");
+            tracing::debug!(
+                organisation = %owner.tenant,
+                bot = %owner.bot,
+                %error,
+                "a voice bot's report was not delivered"
+            );
             nothing()
         }
     }

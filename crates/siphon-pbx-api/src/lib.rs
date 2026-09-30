@@ -569,11 +569,15 @@ pub fn router(state: AppState) -> Router {
                 .delete(routes::mail::delete),
         )
         .route("/mail/test", post(routes::mail::test))
-        // Where the organisation's voice bot is. Its secret goes in and never comes back out.
+        // The organisation's voice bots. A secret goes in and never comes back out.
         .route(
-            "/voice-bot",
+            "/voice-bots",
+            get(routes::voice::list).post(routes::voice::create),
+        )
+        .route(
+            "/voice-bots/{id}",
             get(routes::voice::get)
-                .put(routes::voice::set)
+                .put(routes::voice::update)
                 .delete(routes::voice::delete),
         )
         .route("/calls", get(routes::calls::list))

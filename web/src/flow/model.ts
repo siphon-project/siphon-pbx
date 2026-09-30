@@ -145,8 +145,12 @@ export type Block =
       invalid_prompt: string | null;
       options: IvrOption[];
     }
-  | { type: "voice_bot"; instructions: string; max_secs: number }
-  | { type: "voice_menu"; instructions: string; options: SpokenOption[]; max_secs: number }
+  // `bot` is the id of one of the organisation's bots, and null is a version that does not say which.
+  // It is always written out, never left off: that is what tells a block saying "none" from one written
+  // before a flow could say. Null goes to the organisation's bot while it has exactly one, and to none
+  // once it has several, which the validator refuses at publish and the executor sends out `unavailable`.
+  | { type: "voice_bot"; bot: string | null; instructions: string; max_secs: number }
+  | { type: "voice_menu"; bot: string | null; instructions: string; options: SpokenOption[]; max_secs: number }
   | { type: "ring_extension"; extension: string; timeout_secs: number }
   | { type: "ring_group"; extensions: string[]; strategy: RingStrategy; timeout_secs: number }
   | { type: "queue"; queue: string; breakout_key: string | null }

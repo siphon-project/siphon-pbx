@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{
     ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId,
+    VoiceBotId,
 };
 use crate::numbers::NumberForm;
 
@@ -727,6 +728,13 @@ pub struct IvrMenu {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceBot {
+    /// Which of the organisation's bots takes the call.
+    ///
+    /// `None` is a version published before a flow could say, and it resolves to the organisation's bot
+    /// while it has exactly one. See [`crate::directory::choose_voice_bot`], which is the whole of that
+    /// rule and is what both the validator and the executor ask.
+    #[serde(default)]
+    pub bot: Option<VoiceBotId>,
     /// What the bot is told to do, in words. It reaches the bot as the conversation's system prompt,
     /// and it is the only thing about this call that leaves the machine besides the caller's audio.
     pub instructions: String,
@@ -758,6 +766,10 @@ pub struct SpokenOption {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceMenu {
+    /// Which of the organisation's bots asks the question. `None` resolves the same way a conversation
+    /// block's does; see [`VoiceBot::bot`].
+    #[serde(default)]
+    pub bot: Option<VoiceBotId>,
     /// What the bot is told: what to ask the caller, and how to behave while asking. The options are
     /// passed separately, so an instruction that forgets to list them still works.
     pub instructions: String,
@@ -1146,6 +1158,7 @@ pub enum Reference<'a> {
     Toggle(&'a ToggleId),
     Queue(&'a QueueId),
     Trunk(&'a TrunkId),
+    VoiceBot(&'a VoiceBotId),
 }
 
 impl Block {
@@ -1155,18 +1168,34 @@ impl Block {
             // A Transcribe step names nothing: which recogniser and which language model to use are the
             // organisation's own settings rather than the flow's, so there is no id here to go stale when
             // one is changed. That is deliberate — a published flow version is immutable, and pinning a
-            // provider into one would outlive the key it was configured with. A voice block is the same
-            // shape for the same reason: what it needs is the organisation's own bot endpoint.
+            // provider into one would outlive the key it was configured with.
+            //
+            // **A voice block used to be listed here for that reason, and is not any more.** Once an
+            // organisation may have several bots, "the organisation's bot" is not a thing a flow can mean,
+            // so the block names which one — the way a dial-out names which trunk, and a trunk holds a
+            // sealed password too. What keeps that reference from going stale is the same thing that keeps
+            // the others from it: deleting a bot is refused while a flow names it. A block that names none
+            // contributes no reference, because there is no id in it to go stale.
             Self::Inbound(_)
             | Self::Outbound
             | Self::Destination
             | Self::SetVariable(_)
             | Self::MatchVariable(_)
             | Self::Transcribe(_)
-            | Self::VoiceBot(_)
-            | Self::VoiceMenu(_)
             | Self::Reject(_)
             | Self::HangUp => Vec::new(),
+            Self::VoiceBot(block) => block
+                .bot
+                .as_ref()
+                .map(Reference::VoiceBot)
+                .into_iter()
+                .collect(),
+            Self::VoiceMenu(block) => block
+                .bot
+                .as_ref()
+                .map(Reference::VoiceBot)
+                .into_iter()
+                .collect(),
             Self::TimeSchedule(block) => vec![Reference::Schedule(&block.schedule)],
             Self::Override(block) => vec![Reference::Toggle(&block.toggle)],
             Self::ExtensionStatus(block) => {

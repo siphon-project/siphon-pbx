@@ -477,14 +477,20 @@ answer "what happens if" questions exactly.
   AI-originated changes are recorded in the audit log.
 - **Questions answered by running the flow.** "What happens when this number calls on Sunday at 18:05?"
   is answered by the simulator, not by the model's guess.
-- **Voice blocks.** A voice-bot block hands the caller's audio to a bot the organisation runs (a pipecat
+- **Voice blocks.** A voice-bot block hands the caller's audio to one of the organisation's bots (a pipecat
   bot, or the local GPU agent) over siphon-rtp's WebSocket bridge: the engine decodes the leg to linear
   PCM going up and encodes the bot's speech back into RTP coming down, so the bot never touches RTP, a
-  codec or a jitter buffer. **The bot is a media peer and nothing else.** It never joins siphon-sip's
+  codec or a jitter buffer. **An organisation may have several bots**, each with a name, and the block says
+  which one it wants — by the bot's id, so renaming one leaves every published flow pointing at the same
+  bot. A block that names none, which is every version published before it could, resolves to the
+  organisation's bot while it has exactly one; the validator and the executor ask one function for that, so
+  what the editor accepts is what the executor runs. **The bot is a media peer and nothing else.** It never joins siphon-sip's
   control plane — control-plane calls are owned per application, one application cannot touch another's
   call, and a media peer holding the authority to hang up or divert anything on the node is not a trade
   worth making. It reports what it made of the conversation to siphon-pbx over siphon-pbx's own API,
-  naming the call by a per-call session token, and the flow acts on that report.
+  naming the call by a per-call session token, and the flow acts on that report. **A session belongs to one
+  bot**, so the secret that authorises a report is that bot's, and one bot's secret opens neither a
+  sibling's session nor another organisation's.
 - **A spoken menu is policed by the PBX, not by the prompt.** The block declares its options, one output
   port each; the bot is told what they are, and when it answers, the answer is checked against the ports
   the block draws. Anything else takes `no_match`. So an option a model invents, or one a caller talks it
@@ -600,7 +606,7 @@ and its own hostnames.
   `Destroying`, `HandlingASecret` and `ReachingCallContent` resolve the organisation's own administrator
   only. An operator acting as the organisation is never taken for a member: it reads what an
   administrator reads, and the carve-outs still apply on the routes a member is let into. A trunk, an AI
-  provider and the voice bot are not carved out whole, because only part of each is a secret; those
+  provider and a voice bot are not carved out whole, because only part of each is a secret; those
   handlers take `Acting` and call `Acting::may_set_a_secret` when the body they were sent really changes
   one. Link and session are both tied by foreign key to the operator session they were made in, so signing
   out of the console ends them. `SECURITY.md` has the rest.

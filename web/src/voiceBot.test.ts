@@ -3,11 +3,16 @@ import {
   endpointHost,
   isLoopback,
   isProtected,
+  MAX_NAME_LENGTH,
   MIN_SECRET_LENGTH,
+  blankVoiceBotForm,
   voiceBotForm,
   voiceBotProblems,
   voiceBotSettings,
 } from "./voiceBot";
+
+/** A form that raises nothing, so a case can spoil one field at a time and the rest stay out of the way. */
+const good = { name: "Assistant", endpoint: "wss://bot.example.com/stream", secret: "a-long-enough-secret" };
 
 describe("a voice-bot endpoint", () => {
   it("reads the host out of every address shape the server accepts", () => {
@@ -41,54 +46,41 @@ describe("a voice-bot endpoint", () => {
   it("refuses a plain address that is not loopback, and says why in terms of the caller", () => {
     // The same rule the server holds in Rust and in a database constraint. Said here so an
     // administrator reads it while typing rather than after submitting.
-    const problems = voiceBotProblems({ endpoint: "ws://bot.example.com/s", secret: "a-long-enough-secret" }, false);
+    const problems = voiceBotProblems({ ...good, endpoint: "ws://bot.example.com/s" }, false);
     expect(problems.join(" ")).toContain("clear text");
     // The control: the same address over TLS raises nothing.
-    expect(voiceBotProblems({ endpoint: "wss://bot.example.com/s", secret: "a-long-enough-secret" }, false)).toEqual(
-      [],
-    );
+    expect(voiceBotProblems({ ...good, endpoint: "wss://bot.example.com/s" }, false)).toEqual([]);
   });
 
   it("refuses what the media engine would choke on", () => {
-    const withBraces = voiceBotProblems(
-      { endpoint: "ws://127.0.0.1:9001/{callid}", secret: "a-long-enough-secret" },
-      false,
-    );
+    const withBraces = voiceBotProblems({ ...good, endpoint: "ws://127.0.0.1:9001/{callid}" }, false);
     expect(withBraces.join(" ")).toContain("placeholder");
-    const withQuery = voiceBotProblems(
-      { endpoint: "ws://127.0.0.1:9001/s?call=1", secret: "a-long-enough-secret" },
-      false,
-    );
+    const withQuery = voiceBotProblems({ ...good, endpoint: "ws://127.0.0.1:9001/s?call=1" }, false);
     expect(withQuery.join(" ")).toContain("query string");
-    const withCredentials = voiceBotProblems(
-      { endpoint: "ws://user:pass@127.0.0.1:9001/s", secret: "a-long-enough-secret" },
-      false,
-    );
+    const withCredentials = voiceBotProblems({ ...good, endpoint: "ws://user:pass@127.0.0.1:9001/s" }, false);
     expect(withCredentials.join(" ")).toContain("no user name");
   });
 
   it("needs a secret the first time and keeps the stored one afterwards", () => {
-    const endpoint = "wss://bot.example.com/stream";
     // Nothing stored and none given: a report could then come from anybody.
-    expect(voiceBotProblems({ endpoint, secret: "" }, false).join(" ")).toContain("the secret the bot will present");
+    expect(voiceBotProblems({ ...good, secret: "" }, false).join(" ")).toContain("the secret the bot will present");
     // One already stored: a blank field leaves it alone.
-    expect(voiceBotProblems({ endpoint, secret: "" }, true)).toEqual([]);
-    expect(voiceBotSettings({ endpoint, secret: "" }).secret).toBeNull();
-    expect(voiceBotSettings({ endpoint, secret: "  a-long-enough-secret  " }).secret).toBe("a-long-enough-secret");
+    expect(voiceBotProblems({ ...good, secret: "" }, true)).toEqual([]);
+    expect(voiceBotSettings({ ...good, secret: "" }).secret).toBeNull();
+    expect(voiceBotSettings({ ...good, secret: "  a-long-enough-secret  " }).secret).toBe("a-long-enough-secret");
   });
 
   it("refuses a secret too short to be worth checking, and one with a space in it", () => {
-    const endpoint = "wss://bot.example.com/stream";
-    expect(voiceBotProblems({ endpoint, secret: "short" }, false).join(" ")).toContain(
-      `at least ${MIN_SECRET_LENGTH}`,
-    );
-    expect(voiceBotProblems({ endpoint, secret: "two secrets pasted together" }, false).join(" ")).toContain(
+    expect(voiceBotProblems({ ...good, secret: "short" }, false).join(" ")).toContain(`at least ${MIN_SECRET_LENGTH}`);
+    expect(voiceBotProblems({ ...good, secret: "two secrets pasted together" }, false).join(" ")).toContain(
       "cannot hold spaces",
     );
   });
 
-  it("starts from the stored endpoint with the secret blank, because it never comes back", () => {
+  it("starts from the stored name and endpoint with the secret blank, because it never comes back", () => {
     const form = voiceBotForm({
+      id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
+      name: "Assistant",
       endpoint: "wss://bot.example.com/stream",
       endpoint_host: "bot.example.com",
       is_protected: true,
@@ -96,8 +88,47 @@ describe("a voice-bot endpoint", () => {
       created_at: "2026-09-28T00:00:00Z",
       updated_at: "2026-09-28T00:00:00Z",
     });
+    expect(form.name).toBe("Assistant");
     expect(form.endpoint).toBe("wss://bot.example.com/stream");
     expect(form.secret).toBe("");
-    expect(voiceBotForm(null)).toEqual({ endpoint: "", secret: "" });
+    expect(voiceBotForm(null)).toEqual(blankVoiceBotForm());
+    expect(blankVoiceBotForm()).toEqual({ name: "", endpoint: "", secret: "" });
+  });
+});
+
+describe("a voice bot's name", () => {
+  /** The name is what an author picks a bot out by in a flow's voice block, so an unnamed one is useless
+   *  even when everything else about it is right. The server's `clean_name` refuses it too; this is so the
+   *  refusal is read while typing. */
+  it("is asked for before anything is sent, and asked for first", () => {
+    const problems = voiceBotProblems({ ...good, name: "" }, false);
+    expect(problems[0]).toContain("Give the bot a name");
+    // The control that makes the refusal mean something: the same form with a name raises nothing at all,
+    // so the message is about the name and not about some other field this form happens to get wrong.
+    expect(voiceBotProblems(good, false)).toEqual([]);
+  });
+
+  it("is refused when it is only whitespace, which is not a name anybody can read", () => {
+    expect(voiceBotProblems({ ...good, name: "   " }, false)[0]).toContain("Give the bot a name");
+  });
+
+  it("is sent trimmed, so a name pasted with a line ending is not a different name", () => {
+    expect(voiceBotSettings({ ...good, name: "  After hours \n" }).name).toBe("After hours");
+  });
+
+  it("is refused past the ceiling the server holds, and accepted at it", () => {
+    const atTheCeiling = "a".repeat(MAX_NAME_LENGTH);
+    expect(voiceBotProblems({ ...good, name: atTheCeiling }, false)).toEqual([]);
+    const overIt = voiceBotProblems({ ...good, name: `${atTheCeiling}a` }, false);
+    expect(overIt.join(" ")).toContain(`at most ${MAX_NAME_LENGTH} characters`);
+  });
+
+  /** The server counts `chars()`, which is code points. Counting UTF-16 units instead would refuse a name
+   *  of 80 astral characters that the server takes, and the administrator would have no way to tell why. */
+  it("is counted the way the server counts it, so an astral character is one character", () => {
+    const eighty = "🙂".repeat(MAX_NAME_LENGTH);
+    expect([...eighty].length).toBe(MAX_NAME_LENGTH);
+    expect(eighty.length).toBe(MAX_NAME_LENGTH * 2);
+    expect(voiceBotProblems({ ...good, name: eighty }, false)).toEqual([]);
   });
 });

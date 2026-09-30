@@ -435,9 +435,6 @@ export const api = {
       put<Prompt>(`/prompts/${segment(id)}/audio/from-text`, { voice_id: voiceId, text }),
   },
 
-  /** The AI providers an organisation configures for itself, and the voices on them. A provider's key
-   *  goes in and never comes back out. */
-  /** Where the organisation's voice bot is. Its secret goes in and never comes back out. */
   /** The organisation's own mail server, and the instance default it overrides. */
   mail: {
     get: () => get<OrganisationMail>("/mail"),
@@ -446,11 +443,19 @@ export const api = {
     /** Sends a fixed test message through whichever server applies. */
     test: (to: string) => post<MailTestSent>("/mail/test", { to }),
   },
-  voiceBot: {
-    get: () => get<VoiceBot | null>("/voice-bot"),
-    set: (settings: VoiceBotSettings) => put<VoiceBot>("/voice-bot", settings),
-    remove: () => remove("/voice-bot"),
+
+  /** The organisation's voice bots, by name. A bot's secret goes in and never comes back out, and
+   *  `create` answers 200 with the bot rather than 201. */
+  voiceBots: {
+    list: () => get<VoiceBot[]>("/voice-bots"),
+    get: (id: string) => get<VoiceBot>(`/voice-bots/${segment(id)}`),
+    create: (settings: VoiceBotSettings) => post<VoiceBot>("/voice-bots", settings),
+    update: (id: string, settings: VoiceBotSettings) => put<VoiceBot>(`/voice-bots/${segment(id)}`, settings),
+    remove: (id: string) => remove(`/voice-bots/${segment(id)}`),
   },
+
+  /** The AI providers an organisation configures for itself, and the voices on them. A provider's key
+   *  goes in and never comes back out. */
   ai: {
     /** What this build can speak to, and what each kind's form needs. */
     kinds: () => get<AiProviderKindDescription[]>("/ai/provider-kinds"),

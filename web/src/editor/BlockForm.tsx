@@ -3,7 +3,7 @@
 
 import { useId, useState } from "react";
 import { api } from "../api/client";
-import type { Toggle } from "../api/types";
+import type { Toggle, VoiceBot } from "../api/types";
 import { Field, NumberInput, Switch, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { OverrideState, stateName } from "../components/OverrideState";
@@ -28,6 +28,7 @@ import {
 } from "../flow/model";
 import { flipOverride, makeOverride } from "../overrides";
 import { Link } from "../router";
+import { noBotNamedLabel } from "../voiceBot";
 import { type OpenedResource, type ResourceField, resourceKind } from "./drawer";
 import { ResourceDrawer } from "./ResourceDrawer";
 
@@ -119,6 +120,61 @@ function Missing({ what, to }: { what: string; to: string }) {
     <span className="hint">
       No {what} yet. <Link to={to}>Make one</Link> and it appears here.
     </span>
+  );
+}
+
+/**
+ * Which of the organisation's bots a voice block hands the caller to.
+ *
+ * The names are offered and the id is stored, so renaming a bot leaves this block pointing at the same one.
+ *
+ * Two states this has to show honestly rather than tidy away:
+ *   * **no bot named.** A version drawn before a flow could say which has none, and so does a block just
+ *     added. It goes to the organisation's bot while there is exactly one to mean, and to nothing once
+ *     there are several — so the option says which of those it is instead of reading like a default. The
+ *     picker never fills it in on its own: a bot chosen for the author is a bot they never read.
+ *   * **a bot the organisation no longer has.** It stays chosen rather than being quietly repointed at
+ *     another, and its id is the option's value but never its text: a UUID on screen tells nobody
+ *     anything. The validator raises the error; this is so the picker does not contradict it.
+ */
+function VoiceBotPicker({
+  bots,
+  value,
+  onChange,
+}: {
+  bots: VoiceBot[];
+  value: string | null;
+  onChange: (bot: string | null) => void;
+}) {
+  const select = useId();
+  const known = value === null || bots.some((bot) => bot.id === value);
+  return (
+    <div className="field">
+      <label className="label" htmlFor={select}>
+        Voice bot
+      </label>
+      {bots.length || !known ? (
+        <select
+          id={select}
+          className="select"
+          value={value ?? ""}
+          onChange={(event) => onChange(event.target.value === "" ? null : event.target.value)}
+        >
+          <option value="">{noBotNamedLabel(bots.length)}</option>
+          {bots.map((bot) => (
+            <option key={bot.id} value={bot.id}>
+              {bot.name}
+            </option>
+          ))}
+          {known ? null : <option value={value ?? ""}>a bot this organisation no longer has</option>}
+        </select>
+      ) : null}
+      {bots.length ? null : <Missing what="voice bots" to="/voice-bots" />}
+      <span className="hint">
+        The bot this block hands the caller to. It is stored as the bot itself rather than its name, so
+        renaming one on the Voice bots page leaves every flow that names it running unchanged.
+      </span>
+    </div>
   );
 }
 
@@ -1044,6 +1100,11 @@ function Settings({
     case "voice_bot":
       return (
         <>
+          <VoiceBotPicker
+            bots={directory.voiceBots}
+            value={block.bot}
+            onChange={(bot) => onChange({ ...block, bot })}
+          />
           <Field
             label="What the bot is for"
             hint="Reaches the bot as its instructions for this call. With the caller's audio, it is the only thing about the call that leaves this machine."
@@ -1082,6 +1143,11 @@ function Settings({
         });
       return (
         <>
+          <VoiceBotPicker
+            bots={directory.voiceBots}
+            value={block.bot}
+            onChange={(bot) => onChange({ ...block, bot })}
+          />
           <Field
             label="What to ask"
             hint="The options are sent separately, so this need not list them. Say how to handle a caller who is unclear."

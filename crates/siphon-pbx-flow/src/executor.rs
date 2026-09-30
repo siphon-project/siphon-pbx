@@ -16,8 +16,8 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use serde::Serialize;
 
-use crate::directory::Directory;
-use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, TrunkId};
+use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
+use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, TrunkId, VoiceBotId};
 use crate::model::{
     Block, BlockKind, CallerId, DivertReason, DivertTarget, Flow, IvrMenu, MailboxOwner,
     OwnMailbox, RejectCause, RingStrategy, Ringing, ValueSource, VoicemailTarget, port, variable,
@@ -224,16 +224,24 @@ pub enum Command {
     Record { mailbox: MailboxId, max_secs: u32 },
     /// Stop the recording early; [`Event::RecordingFinished`] follows.
     StopRecording,
-    /// Hand the caller's audio to the organisation's voice bot and wait for it to report.
+    /// Hand the caller's audio to one of the organisation's voice bots and wait for it to report.
     ///
     /// The adapter does three things with this: mint the opaque session the bot names this call by,
     /// make the bot the caller's media far side, and tell the bot what it is for. `instructions` is
     /// what the bot is told to do; `options` is what it may report, empty for an open conversation.
     ///
+    /// **Which bot is already decided.** A block may name none — every version published before it
+    /// could — and resolving that is [`choose_voice_bot`], which the validator asks too. A call that
+    /// cannot be resolved to one bot never reaches this command: it takes the block's `unavailable`
+    /// port without anything being attached or answered.
+    ///
     /// **`options` is carried here, and again checked here.** The adapter passes it to the bot so the
     /// bot knows what to choose from, and [`CallExecutor`] checks the report against the block's own
     /// list before routing. The bot is told the list as a courtesy; it is refused the list as a rule.
     StartVoiceBot {
+        /// Which of the organisation's bots takes the call. Resolved here, from the block and the
+        /// directory together, so the adapter looks a bot up by id and never decides which one.
+        bot: VoiceBotId,
         instructions: String,
         options: Vec<VoiceOption>,
         timeout_ms: u64,
@@ -1020,9 +1028,12 @@ impl CallExecutor {
                 Block::VoiceBot(block) => {
                     self.start_voice(
                         node.id.clone(),
+                        block.bot.as_ref(),
                         block.instructions.clone(),
                         Vec::new(),
                         block.max_secs,
+                        now,
+                        directory,
                         out,
                     );
                     return;
@@ -1038,9 +1049,12 @@ impl CallExecutor {
                         .collect();
                     self.start_voice(
                         node.id.clone(),
+                        block.bot.as_ref(),
                         block.instructions.clone(),
                         options,
                         block.max_secs,
+                        now,
+                        directory,
                         out,
                     );
                     return;
@@ -1921,16 +1935,70 @@ impl CallExecutor {
     /// The call is marked answered because the adapter answers it in the act of attaching the bot —
     /// making the bot the caller's far side *is* the answer, which is why there is no `Command::Answer`
     /// beside this one.
+    #[allow(clippy::too_many_arguments)]
     fn start_voice(
         &mut self,
         node: NodeId,
+        named: Option<&VoiceBotId>,
         instructions: String,
         options: Vec<VoiceOption>,
         max_secs: u16,
+        now: Timestamp,
+        directory: &dyn Directory,
         out: &mut Vec<Command>,
     ) {
+        // Which bot, decided from the block and the organisation's bots together. The three ways it can
+        // fail all mean the same thing to the call — there is no bot to hand it to — so they all take the
+        // block's unavailable port, each saying which of the three it was. Nothing is attached and the
+        // call is **not** marked answered, because nothing answered it: a prompt after this one still
+        // answers the call, and a ring after it still rings.
+        //
+        // Left through `exit`, which is the same way a bot's own report leaves this block, so there is one
+        // way out of a voice block rather than two. It drives the rest of the flow itself and the caller
+        // returns straight after, and the step budget it is bounded by lives on `self`, so following the
+        // path from here counts against the same ceiling the loop does.
+        let bot = match choose_voice_bot(named, directory) {
+            VoiceBotChoice::This(bot) => bot,
+            VoiceBotChoice::NothingConfigured => {
+                self.exit(
+                    &node,
+                    port::UNAVAILABLE,
+                    "no voice bot is configured for this organisation".to_owned(),
+                    now,
+                    directory,
+                    out,
+                );
+                return;
+            }
+            VoiceBotChoice::Gone(bot) => {
+                self.exit(
+                    &node,
+                    port::UNAVAILABLE,
+                    format!("voice bot {bot} is no longer configured"),
+                    now,
+                    directory,
+                    out,
+                );
+                return;
+            }
+            VoiceBotChoice::Ambiguous(bots) => {
+                self.exit(
+                    &node,
+                    port::UNAVAILABLE,
+                    format!(
+                        "this block does not say which voice bot to use and this organisation has \
+                         {bots}, so there is nothing to resolve it to"
+                    ),
+                    now,
+                    directory,
+                    out,
+                );
+                return;
+            }
+        };
         let timeout_ms = u64::from(max_secs) * 1000;
         out.push(Command::StartVoiceBot {
+            bot,
             instructions,
             options,
             timeout_ms,

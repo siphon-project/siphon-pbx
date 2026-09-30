@@ -116,8 +116,11 @@ pub struct Scenario {
     #[serde(default)]
     pub outside: Option<OutsideAnswer>,
     /// What the voice bot does when a voice block hands it the caller. Nothing said means no bot
-    /// answers at all, the way an extension not in `phones` cannot be reached — which is the shape of
-    /// an organisation with no endpoint configured, so it is the right default.
+    /// answers at all, the way an extension not in `phones` cannot be reached.
+    ///
+    /// It answers for whichever bot the block resolved to, because a simulated world has one bot
+    /// behaviour: *which* bot a block reaches is read off the command log, where
+    /// [`crate::executor::Command::StartVoiceBot`] names it.
     #[serde(default)]
     pub bot: Option<BotAnswer>,
     #[serde(default = "default_max_call_ms")]
@@ -448,15 +451,19 @@ impl<'scenario> World<'scenario> {
                 Command::StartVoiceBot { timeout_ms, .. } => {
                     self.bot += 1;
                     let generation = self.bot;
-                    // Nothing said about a bot is an organisation with no endpoint: the block takes
-                    // its unavailable port at once rather than waiting out its whole deadline, which
-                    // is what the live adapter does when there is nowhere to send the audio.
+                    // Nothing said about a bot is a bot that cannot be reached: the block takes its
+                    // unavailable port at once rather than waiting out its whole deadline, which is
+                    // what the live adapter does when the socket will not open.
+                    //
+                    // **Note what this is no longer.** An organisation with no bot at all never gets
+                    // here: the executor resolves which bot before it asks for one, and a call it
+                    // cannot resolve takes the unavailable port itself. So a scenario that wants that
+                    // case leaves the bot out of the *directory*, not out of the scenario.
                     let (after_ms, event) = match &self.scenario.bot {
                         None => (
                             0,
                             Event::VoiceUnavailable {
-                                reason: "no voice bot is configured for this organisation"
-                                    .to_owned(),
+                                reason: "the voice bot could not be reached".to_owned(),
                             },
                         ),
                         Some(BotAnswer::Unavailable { reason }) => (
@@ -887,8 +894,8 @@ impl Directory for ScenarioDirectory<'_> {
         self.inner.number_plan()
     }
 
-    fn voice_bot_configured(&self) -> bool {
-        self.inner.voice_bot_configured()
+    fn voice_bots(&self) -> &std::collections::BTreeSet<crate::ids::VoiceBotId> {
+        self.inner.voice_bots()
     }
 
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {

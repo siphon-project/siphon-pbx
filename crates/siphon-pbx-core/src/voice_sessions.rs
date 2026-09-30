@@ -13,12 +13,19 @@
 //! bot presents when it reads the call's brief and when it reports, and it is:
 //!
 //!   * **not a credential.** It names one live call and grants nothing beyond it — read this call's
-//!     brief, report this call's outcome — which is why it may travel in a URL at all while the
-//!     organisation's bot secret may not. The secret goes in an `Authorization` header over HTTPS, and
-//!     is what tells this organisation's bot from anyone else who has seen a token;
+//!     brief, report this call's outcome — which is why it may travel in a URL at all while a bot's secret
+//!     may not. The secret goes in an `Authorization` header over HTTPS, and is what tells the bot this
+//!     session was minted for from anyone else who has seen a token;
 //!   * **as long as the call, and no longer.** It is registered when the block hands the audio over and
 //!     removed when the call leaves the block, so a token from a finished call names nothing. That is
 //!     also the leak test: a store that does not drain to its baseline after a run is a bug.
+//!
+//! **A session belongs to one bot, not to an organisation.** An organisation may have several, and the
+//! bot a session was minted for is recorded with it: [`VoiceSessions::owner`] answers which, so the route a
+//! report arrives on opens *that* bot's secret and compares against that. A bot holding its own secret
+//! therefore cannot read or report on a session minted for another bot, whether that bot belongs to the same
+//! organisation or to a different one — and the refusal is worded identically to an unknown token either
+//! way, so nothing can be learnt by guessing.
 //!
 //! The registry is shared between the HTTP API, where a bot's report arrives, and each call's actor,
 //! which is waiting for it — the same shape [`crate::live_calls`] has, and the reason both live in this
@@ -29,7 +36,7 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 
-use crate::TenantId;
+use crate::{TenantId, VoiceBotId};
 
 /// How many reports may wait for one call's actor. One is the honest number — a block waits for one
 /// report and then leaves — but a bot that says something twice must not block on the second, so the
@@ -101,11 +108,20 @@ pub enum VoiceReport {
     Failed { reason: String },
 }
 
-/// One live session: which organisation's call it is, what the bot is told, and where a report goes.
+/// One live session: whose call it is, which bot it was minted for, what that bot is told, and where a
+/// report goes.
 struct Session {
     tenant: TenantId,
+    bot: VoiceBotId,
     brief: SessionBrief,
     reports: tokio::sync::mpsc::Sender<VoiceReport>,
+}
+
+/// Who a session was minted for: the organisation whose call it is, and which of its bots is serving it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOwner {
+    pub tenant: TenantId,
+    pub bot: VoiceBotId,
 }
 
 /// Why a report was not delivered.
@@ -114,10 +130,11 @@ pub enum ReportError {
     /// No live call answers to that token: it was never minted, or its call has moved on.
     #[error("no live call is waiting on that session")]
     NoSuchSession,
-    /// The token names a call of another organisation. Answered exactly as an unknown one is, so a bot
-    /// cannot learn that a token exists by being told it belongs to somebody else.
+    /// The token names a call another bot is serving — one of this organisation's, or one of somebody
+    /// else's. Answered exactly as an unknown one is, so a bot cannot learn that a token exists by being
+    /// told it belongs to someone else.
     #[error("no live call is waiting on that session")]
-    WrongOrganisation,
+    WrongBot,
     /// The call's actor is not taking reports: it has already left the block, or said everything it
     /// had to say.
     #[error("that call is no longer waiting for a report")]
@@ -139,6 +156,14 @@ impl std::fmt::Debug for VoiceSessions {
     }
 }
 
+impl Session {
+    /// Whether this session was minted for `owner`. Both halves: an organisation cannot report on another
+    /// organisation's call, and within one organisation a bot cannot report on another bot's.
+    fn belongs_to(&self, owner: &SessionOwner) -> bool {
+        self.tenant == owner.tenant && self.bot == owner.bot
+    }
+}
+
 impl VoiceSessions {
     /// Open a session for one call, and the receiver its reports arrive on.
     ///
@@ -147,7 +172,7 @@ impl VoiceSessions {
     pub fn open(
         &self,
         token: SessionToken,
-        tenant: &TenantId,
+        owner: &SessionOwner,
         brief: SessionBrief,
     ) -> tokio::sync::mpsc::Receiver<VoiceReport> {
         let (sender, receiver) = tokio::sync::mpsc::channel(REPORTS);
@@ -158,7 +183,8 @@ impl VoiceSessions {
         sessions.insert(
             token,
             Session {
-                tenant: tenant.clone(),
+                tenant: owner.tenant.clone(),
+                bot: owner.bot.clone(),
                 brief,
                 reports: sender,
             },
@@ -175,42 +201,46 @@ impl VoiceSessions {
             .remove(token);
     }
 
-    /// What the bot holding `token` is to be told, if that session is live and belongs to `tenant`.
+    /// What the bot holding `token` is to be told, if that session is live and was minted for `owner`.
     pub fn brief(
         &self,
         token: &SessionToken,
-        tenant: &TenantId,
+        owner: &SessionOwner,
     ) -> Result<SessionBrief, ReportError> {
         let sessions = self
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let session = sessions.get(token).ok_or(ReportError::NoSuchSession)?;
-        if &session.tenant != tenant {
-            return Err(ReportError::WrongOrganisation);
+        if !session.belongs_to(owner) {
+            return Err(ReportError::WrongBot);
         }
         Ok(session.brief.clone())
     }
 
-    /// Which organisation's call a token names, so the request can be authenticated against that
-    /// organisation's own bot secret before anything else is read.
-    pub fn tenant(&self, token: &SessionToken) -> Option<TenantId> {
+    /// Whose call a token names and which of their bots is serving it, so the request can be
+    /// authenticated against **that bot's** secret before anything else is read.
+    pub fn owner(&self, token: &SessionToken) -> Option<SessionOwner> {
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(token)
-            .map(|session| session.tenant.clone())
+            .map(|session| SessionOwner {
+                tenant: session.tenant.clone(),
+                bot: session.bot.clone(),
+            })
     }
 
     /// Deliver a bot's report to the call it names.
     ///
-    /// `tenant` is checked rather than trusted: a token is a name, and the organisation it belongs to
-    /// decides whose secret authorises a report about it. A token of another organisation is answered
-    /// exactly as an unknown one, so nothing can be learnt by guessing.
+    /// `owner` is checked rather than trusted: a token is a name, and the bot it was minted for decides
+    /// whose secret authorises a report about it. A token minted for a different bot — another
+    /// organisation's, or another of the same organisation's — is answered exactly as an unknown one, so
+    /// nothing can be learnt by guessing.
     pub fn report(
         &self,
         token: &SessionToken,
-        tenant: &TenantId,
+        owner: &SessionOwner,
         report: VoiceReport,
     ) -> Result<(), ReportError> {
         let reports = {
@@ -219,8 +249,8 @@ impl VoiceSessions {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let session = sessions.get(token).ok_or(ReportError::NoSuchSession)?;
-            if &session.tenant != tenant {
-                return Err(ReportError::WrongOrganisation);
+            if !session.belongs_to(owner) {
+                return Err(ReportError::WrongBot);
             }
             session.reports.clone()
         };
@@ -257,6 +287,7 @@ mod tests {
         }
     }
 
+    /// The office and somebody else's organisation.
     fn tenants() -> (TenantId, TenantId) {
         (
             TenantId::new("11111111-1111-1111-1111-111111111111"),
@@ -264,16 +295,33 @@ mod tests {
         )
     }
 
+    /// Two bots of the office, and one of the other organisation.
+    fn bots() -> (VoiceBotId, VoiceBotId, VoiceBotId) {
+        (
+            VoiceBotId::new("aaaaaaaa-0000-4000-8000-000000000001"),
+            VoiceBotId::new("aaaaaaaa-0000-4000-8000-000000000002"),
+            VoiceBotId::new("bbbbbbbb-0000-4000-8000-000000000001"),
+        )
+    }
+
+    fn owner(tenant: &TenantId, bot: &VoiceBotId) -> SessionOwner {
+        SessionOwner {
+            tenant: tenant.clone(),
+            bot: bot.clone(),
+        }
+    }
+
     #[tokio::test]
     async fn a_report_reaches_the_call_that_opened_the_session() {
         let sessions = VoiceSessions::default();
         let (office, _) = tenants();
+        let (assistant, _, _) = bots();
         let token = SessionToken::new("abc123");
-        let mut reports = sessions.open(token.clone(), &office, brief());
+        let mut reports = sessions.open(token.clone(), &owner(&office, &assistant), brief());
         sessions
             .report(
                 &token,
-                &office,
+                &owner(&office, &assistant),
                 VoiceReport::Chose {
                     option: "sales".to_owned(),
                 },
@@ -288,54 +336,169 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_token_of_another_organisation_is_refused_exactly_as_an_unknown_one() {
-        // Answered the same way on purpose: a bot that could tell "wrong organisation" from "no such
+    async fn a_session_of_another_organisation_is_refused_exactly_as_an_unknown_one() {
+        // Answered the same way on purpose: a bot that could tell "somebody else's session" from "no such
         // session" could enumerate live calls across the whole instance by guessing.
         let sessions = VoiceSessions::default();
         let (office, elsewhere) = tenants();
+        let (assistant, _, theirs) = bots();
         let token = SessionToken::new("abc123");
-        let _reports = sessions.open(token.clone(), &office, brief());
-        let wrong = sessions.report(&token, &elsewhere, VoiceReport::Finished);
+        let _reports = sessions.open(token.clone(), &owner(&office, &assistant), brief());
+        let wrong = sessions.report(&token, &owner(&elsewhere, &theirs), VoiceReport::Finished);
         let unknown = sessions.report(
             &SessionToken::new("nothing"),
-            &elsewhere,
+            &owner(&elsewhere, &theirs),
             VoiceReport::Finished,
         );
         assert_eq!(
             wrong.expect_err("refused").to_string(),
             unknown.expect_err("refused").to_string()
         );
-        assert!(sessions.brief(&token, &elsewhere).is_err());
-        // The control: the organisation it belongs to reads it.
-        assert_eq!(sessions.brief(&token, &office).expect("the brief"), brief());
+        assert!(sessions.brief(&token, &owner(&elsewhere, &theirs)).is_err());
+        // The control, in the same test: the bot it was minted for reads it. Without this the refusal
+        // above would pass just as well against a registry in which nothing resolves.
+        assert_eq!(
+            sessions
+                .brief(&token, &owner(&office, &assistant))
+                .expect("the brief"),
+            brief()
+        );
+    }
+
+    #[tokio::test]
+    async fn one_bot_cannot_read_or_report_on_another_bots_session_in_its_own_organisation() {
+        // The refusal the plural bots make possible, and the one an organisation-wide check would miss:
+        // both bots are the office's, and the second still gets nothing.
+        let sessions = VoiceSessions::default();
+        let (office, elsewhere) = tenants();
+        let (assistant, after_hours, theirs) = bots();
+        let token = SessionToken::new("abc123");
+        let _reports = sessions.open(token.clone(), &owner(&office, &assistant), brief());
+
+        let sibling = sessions.report(&token, &owner(&office, &after_hours), VoiceReport::Finished);
+        let stranger = sessions.report(&token, &owner(&elsewhere, &theirs), VoiceReport::Finished);
+        let unknown = sessions.report(
+            &SessionToken::new("nothing"),
+            &owner(&office, &assistant),
+            VoiceReport::Finished,
+        );
+        // All three say the same thing, so a bot learns nothing from which refusal it got.
+        assert_eq!(
+            sibling.expect_err("refused").to_string(),
+            unknown.expect_err("refused").to_string()
+        );
+        assert_eq!(
+            stranger.expect_err("refused").to_string(),
+            unknown.expect_err("refused").to_string()
+        );
+        assert!(
+            sessions
+                .brief(&token, &owner(&office, &after_hours))
+                .is_err()
+        );
+
+        // The controls, on the same session: the bot it was minted for reads it and reports on it. So the
+        // sibling's refusal is about which bot, not about a session nobody can reach.
+        assert_eq!(
+            sessions
+                .brief(&token, &owner(&office, &assistant))
+                .expect("the brief"),
+            brief()
+        );
+        sessions
+            .report(&token, &owner(&office, &assistant), VoiceReport::Finished)
+            .expect("its own bot reports");
+        // And the other way round: a session of the office's second bot is read by that bot and not by
+        // the first, so neither is privileged over the other.
+        let theirs_token = SessionToken::new("def456");
+        let _theirs = sessions.open(theirs_token.clone(), &owner(&office, &after_hours), brief());
+        assert!(
+            sessions
+                .brief(&theirs_token, &owner(&office, &assistant))
+                .is_err()
+        );
+        assert!(
+            sessions
+                .brief(&theirs_token, &owner(&office, &after_hours))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_does_not_cross_organisations_even_if_two_of_them_named_a_bot_the_same() {
+        // The organisation half of the check, exercised by the one state it is there for: the same bot id
+        // under two organisations. The database cannot produce that — a bot id is a primary key, unique
+        // across the instance — but this registry is a map keyed on a token and gets to assume nothing
+        // about ids it is handed, so it holds the organisation as well. Without this test the organisation
+        // half would be decorative: every other case here is already refused by the bot id alone.
+        let sessions = VoiceSessions::default();
+        let (office, elsewhere) = tenants();
+        let (assistant, _, _) = bots();
+        let token = SessionToken::new("abc123");
+        let _reports = sessions.open(token.clone(), &owner(&office, &assistant), brief());
+        assert_eq!(
+            sessions.report(
+                &token,
+                &owner(&elsewhere, &assistant),
+                VoiceReport::Finished
+            ),
+            Err(ReportError::WrongBot)
+        );
+        assert!(
+            sessions
+                .brief(&token, &owner(&elsewhere, &assistant))
+                .is_err()
+        );
+        // The control: the organisation it was minted for, with the same bot, reads it.
+        assert!(sessions.brief(&token, &owner(&office, &assistant)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_session_names_the_bot_it_was_minted_for() {
+        let sessions = VoiceSessions::default();
+        let (office, _) = tenants();
+        let (assistant, after_hours, _) = bots();
+        let token = SessionToken::new("abc123");
+        let _reports = sessions.open(token.clone(), &owner(&office, &after_hours), brief());
+        // What the route reads to decide whose secret authorises a report: the bot, not the organisation.
+        assert_eq!(
+            sessions.owner(&token),
+            Some(owner(&office, &after_hours)),
+            "the session names the bot it was opened for"
+        );
+        assert_ne!(sessions.owner(&token), Some(owner(&office, &assistant)));
     }
 
     #[tokio::test]
     async fn a_closed_session_names_nothing() {
         let sessions = VoiceSessions::default();
         let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let holder = owner(&office, &assistant);
         let token = SessionToken::new("abc123");
-        let _reports = sessions.open(token.clone(), &office, brief());
+        let _reports = sessions.open(token.clone(), &holder, brief());
         assert_eq!(sessions.live(), 1);
         sessions.close(&token);
         assert_eq!(sessions.live(), 0);
         assert_eq!(
-            sessions.report(&token, &office, VoiceReport::Finished),
+            sessions.report(&token, &holder, VoiceReport::Finished),
             Err(ReportError::NoSuchSession)
         );
-        assert!(sessions.brief(&token, &office).is_err());
-        assert_eq!(sessions.tenant(&token), None);
+        assert!(sessions.brief(&token, &holder).is_err());
+        assert_eq!(sessions.owner(&token), None);
     }
 
     #[tokio::test]
     async fn a_call_that_is_no_longer_listening_is_told_so_rather_than_holding_the_request_open() {
         let sessions = VoiceSessions::default();
         let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let holder = owner(&office, &assistant);
         let token = SessionToken::new("abc123");
-        let reports = sessions.open(token.clone(), &office, brief());
+        let reports = sessions.open(token.clone(), &holder, brief());
         drop(reports);
         assert_eq!(
-            sessions.report(&token, &office, VoiceReport::Finished),
+            sessions.report(&token, &holder, VoiceReport::Finished),
             Err(ReportError::NotWaiting)
         );
     }
@@ -346,17 +509,19 @@ mod tests {
         // a call that has already made up its mind.
         let sessions = VoiceSessions::default();
         let (office, _) = tenants();
+        let (assistant, _, _) = bots();
+        let holder = owner(&office, &assistant);
         let token = SessionToken::new("abc123");
-        let _reports = sessions.open(token.clone(), &office, brief());
+        let _reports = sessions.open(token.clone(), &holder, brief());
         for _ in 0..REPORTS {
             assert!(
                 sessions
-                    .report(&token, &office, VoiceReport::Finished)
+                    .report(&token, &holder, VoiceReport::Finished)
                     .is_ok()
             );
         }
         assert_eq!(
-            sessions.report(&token, &office, VoiceReport::Finished),
+            sessions.report(&token, &holder, VoiceReport::Finished),
             Err(ReportError::NotWaiting)
         );
     }
@@ -370,9 +535,11 @@ mod tests {
         let tokens: Vec<SessionToken> = (0..64)
             .map(|index| SessionToken::new(format!("token-{index}")))
             .collect();
+        let (assistant, _, _) = bots();
+        let holder = owner(&office, &assistant);
         let held: Vec<_> = tokens
             .iter()
-            .map(|token| sessions.open(token.clone(), &office, brief()))
+            .map(|token| sessions.open(token.clone(), &holder, brief()))
             .collect();
         assert_eq!(sessions.live(), 64);
         drop(held);

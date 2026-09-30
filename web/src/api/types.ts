@@ -835,13 +835,19 @@ export interface PromptFromText {
 }
 
 /**
- * Where the organisation's voice bot is. Its secret is write-only, so this says only whether it has one.
+ * One of the organisation's voice bots. Its secret is write-only, so this says only whether it has one.
+ *
+ * A bot has a `name` of its own because a flow's voice block picks one out, and it is picked out by `id`
+ * and never by name: renaming a bot leaves every published flow that names it running unchanged.
  *
  * `endpoint_host` and `is_protected` are facts the server reads off the address rather than settings: the
  * host is where a caller's voice goes, and protected means TLS or loopback — the two shapes an
  * unprotected address is refused in favour of.
  */
 export interface VoiceBot {
+  id: string;
+  /** What an author picks it out by. Unique within the organisation, and never what a flow stores. */
+  name: string;
   endpoint: string;
   endpoint_host: string;
   is_protected: boolean;
@@ -850,8 +856,9 @@ export interface VoiceBot {
   updated_at: string;
 }
 
-/** The bot as configured. A null secret keeps the stored one. */
+/** A bot as created or changed. A null secret keeps the stored one. */
 export interface VoiceBotSettings {
+  name: string;
   endpoint: string;
   secret: string | null;
 }

@@ -1,0 +1,197 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type { VoiceBot } from "../api/types";
+import type { Directory } from "../directory";
+import { newBlock } from "../flow/catalogue";
+import type { Block, Flow, FlowNode } from "../flow/model";
+import { noBotNamedLabel } from "../voiceBot";
+import { BlockForm } from "./BlockForm";
+import { blockParams, blockTitle } from "./summary";
+
+function bot(id: string, name: string): VoiceBot {
+  return {
+    id,
+    name,
+    endpoint: `wss://${id}.example.com/stream`,
+    endpoint_host: `${id}.example.com`,
+    is_protected: true,
+    has_secret: true,
+    created_at: "2026-09-29T00:00:00Z",
+    updated_at: "2026-09-29T00:00:00Z",
+  };
+}
+
+const ASSISTANT = bot("0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b", "Assistant");
+const AFTER_HOURS = bot("1c7d4a6f-3b5e-4f10-8b5c-2d3e4f5a6b7c", "After hours");
+
+function directoryWith(bots: VoiceBot[]): Directory {
+  return {
+    loaded: true,
+    extensions: [],
+    prompts: [],
+    mailboxes: [],
+    schedules: [],
+    toggles: [],
+    queues: [],
+    trunks: [],
+    voiceBots: bots,
+  };
+}
+
+const conversation = (chosen: string | null): Extract<Block, { type: "voice_bot" }> => ({
+  type: "voice_bot",
+  bot: chosen,
+  instructions: "Answer questions about opening hours.",
+  max_secs: 300,
+});
+
+const spokenMenu = (chosen: string | null): Extract<Block, { type: "voice_menu" }> => ({
+  type: "voice_menu",
+  bot: chosen,
+  instructions: "Ask what the caller is calling about.",
+  options: [{ port: "sales", description: "buying something new" }],
+  max_secs: 120,
+});
+
+/** The inspector's form for one block, as static markup. */
+function inspector(block: Block, bots: VoiceBot[]): string {
+  const node: FlowNode = { id: "voice", position: { x: 0, y: 0 }, block };
+  const flow: Flow = { name: "Main line", nodes: [node], edges: [] };
+  return renderToStaticMarkup(
+    createElement(BlockForm, {
+      node,
+      flow,
+      directory: directoryWith(bots),
+      onChange: () => {},
+      onPick: () => {},
+    }),
+  );
+}
+
+describe("a new voice block", () => {
+  /**
+   * Naming the first bot here would send calls to whichever bot was created first, with nothing on the
+   * canvas having said so. None named is a state the rule already has an answer for: with one bot it is
+   * the bot, and with several the validator asks which rather than guessing.
+   */
+  it("names no bot, rather than whichever bot happens to come first", () => {
+    expect(newBlock("voice_bot", {})).toEqual({ type: "voice_bot", bot: null, instructions: "", max_secs: 300 });
+    expect(newBlock("voice_menu", {})).toEqual({
+      type: "voice_menu",
+      bot: null,
+      instructions: "",
+      options: [{ port: "option_1", description: "" }],
+      max_secs: 120,
+    });
+  });
+});
+
+describe("what the picker's empty option says", () => {
+  it("says what naming no bot does, which turns on how many bots there are", () => {
+    expect(noBotNamedLabel(1)).toBe("Not set — the call goes to the one bot there is");
+    expect(noBotNamedLabel(2)).toBe("Not set — will not publish while there are 2 bots");
+    expect(noBotNamedLabel(5)).toBe("Not set — will not publish while there are 5 bots");
+    expect(noBotNamedLabel(0)).toBe("Not set — there is no bot to go to");
+  });
+
+  /** The user's rule: the empty option must not read as a default worth leaving alone. */
+  it("never reads as a recommendation, at any number of bots", () => {
+    for (const count of [0, 1, 2, 7]) {
+      const label = noBotNamedLabel(count).toLowerCase();
+      expect(label).not.toContain("recommended");
+      expect(label).not.toContain("default");
+      expect(label).not.toContain("any bot");
+      // The positive control: it does say something about what happens, so the absences above are about
+      // the wording rather than about an empty string.
+      expect(label.length).toBeGreaterThan(20);
+    }
+  });
+});
+
+describe("the bot picker in the inspector", () => {
+  it("offers the organisation's bots by name and never by id", () => {
+    const form = inspector(conversation(null), [ASSISTANT, AFTER_HOURS]);
+    expect(form).toContain("Assistant");
+    expect(form).toContain("After hours");
+    // The id is the option's value, which is how a rename leaves a flow alone — but it is never the text.
+    expect(form).toContain(`value="${ASSISTANT.id}"`);
+    expect(form).not.toContain(`>${ASSISTANT.id}<`);
+  });
+
+  /**
+   * The state to get right: a block naming no bot shows as naming no bot. Preselect a bot here and the
+   * author reads a choice they never made, and the flow stops matching what the canvas shows.
+   */
+  it("leaves the empty option chosen for a block that names no bot, with several bots to choose from", () => {
+    const form = inspector(conversation(null), [ASSISTANT, AFTER_HOURS]);
+    expect(form).toContain(`<option value="" selected="">${noBotNamedLabel(2)}</option>`);
+    expect(form).not.toContain(`<option value="${ASSISTANT.id}" selected="">`);
+    expect(form).not.toContain(`<option value="${AFTER_HOURS.id}" selected="">`);
+  });
+
+  it("chooses the bot a block does name, which is the control for the case above", () => {
+    const form = inspector(conversation(AFTER_HOURS.id), [ASSISTANT, AFTER_HOURS]);
+    expect(form).toContain(`<option value="${AFTER_HOURS.id}" selected="">After hours</option>`);
+    expect(form).not.toContain('<option value="" selected="">');
+  });
+
+  /** A bot that is gone stays chosen rather than being quietly repointed at a bot the flow does not name. */
+  it("keeps a bot the organisation no longer has chosen, and does not spell its id out", () => {
+    const form = inspector(conversation("00000000-0000-4000-8000-000000000000"), [ASSISTANT]);
+    expect(form).toContain('<option value="00000000-0000-4000-8000-000000000000" selected="">');
+    expect(form).toContain("a bot this organisation no longer has");
+    expect(form).not.toContain(">00000000-0000-4000-8000-000000000000<");
+  });
+
+  it("sends an author to the voice bots page while the organisation has none", () => {
+    const form = inspector(conversation(null), []);
+    expect(form).toContain("No voice bots yet.");
+    expect(form).toContain('href="/voice-bots"');
+  });
+
+  it("is on the spoken menu as well as the conversation, because both hand the caller to a bot", () => {
+    const form = inspector(spokenMenu(null), [ASSISTANT, AFTER_HOURS]);
+    expect(form).toContain("Voice bot");
+    expect(form).toContain(`<option value="" selected="">${noBotNamedLabel(2)}</option>`);
+  });
+
+  /**
+   * R14, which is the validator's `bot_behind_an_answer` warning and this paragraph's subject: a bot given
+   * a leg the media engine is already holding gets no barge-in, no VAD, no echo cancellation and the
+   * line's own sample rate. Naming a specific bot changes none of that, so the paragraph stays as it is —
+   * it is said once per block, and the warning itself comes from the server.
+   */
+  it("still says the bot answers the call, whichever bot is named", () => {
+    for (const chosen of [null, ASSISTANT.id]) {
+      const form = inspector(conversation(chosen), [ASSISTANT]);
+      expect(form).toContain("The bot answers the call");
+      expect(form).toContain("nothing can be played to the caller before it");
+    }
+  });
+});
+
+describe("a voice block on the canvas", () => {
+  it("is titled by the bot's name, because an id tells an author nothing", () => {
+    const directory = directoryWith([ASSISTANT, AFTER_HOURS]);
+    expect(blockTitle(conversation(AFTER_HOURS.id), directory)).toBe("After hours");
+    expect(blockTitle(spokenMenu(ASSISTANT.id), directory)).toBe("Assistant");
+    expect(blockTitle(conversation(ASSISTANT.id), directory)).not.toContain(ASSISTANT.id);
+  });
+
+  it("says when no bot is named, and when the bot named is gone", () => {
+    const directory = directoryWith([ASSISTANT]);
+    expect(blockTitle(conversation(null), directory)).toBe("no bot named");
+    expect(blockTitle(conversation("00000000-0000-4000-8000-000000000000"), directory)).toBe("a bot that is gone");
+  });
+
+  it("still says on its lines when there are no instructions, which the title used to carry", () => {
+    const directory = directoryWith([ASSISTANT]);
+    expect(blockParams({ ...conversation(ASSISTANT.id), instructions: "  " }, directory)).toEqual([
+      "no instructions",
+      "up to 300 s",
+    ]);
+    expect(blockParams(conversation(ASSISTANT.id), directory)).toEqual(["up to 300 s"]);
+    expect(blockParams(spokenMenu(ASSISTANT.id), directory)).toEqual(["1 spoken options", "up to 120 s"]);
+  });
+});

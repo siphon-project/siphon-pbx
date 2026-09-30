@@ -135,12 +135,15 @@ export function newBlock(
       // A summary is off to begin with: it sends the transcript to a second provider, which is a
       // separate thing to have agreed to, so it is never on by default.
       return { type, summarise: false };
+    // No bot named, which is not the same as picking one and not a placeholder either: with one bot it is
+    // the bot, and with several the validator asks which rather than guessing. Naming the first bot here
+    // would send calls to whichever was created first, and nothing on the canvas would have said so.
     case "voice_bot":
-      return { type, instructions: "", max_secs: 300 };
+      return { type, bot: null, instructions: "", max_secs: 300 };
     // One option out of the box, as a fresh IVR menu gets one: a menu with none can only ever take its
     // no-match port, and a new block ought to have somewhere to go.
     case "voice_menu":
-      return { type, instructions: "", options: [{ port: "option_1", description: "" }], max_secs: 120 };
+      return { type, bot: null, instructions: "", options: [{ port: "option_1", description: "" }], max_secs: 120 };
     case "voicemail":
       return { type, mailbox: first.mailbox ?? "" };
     case "reject":

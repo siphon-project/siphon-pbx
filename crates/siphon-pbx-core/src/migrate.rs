@@ -298,9 +298,9 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 27,
         sql: include_str!("../migrations/0031_call_legs.sql"),
     },
-    // Expanding: it only adds the one table an organisation's voice-bot endpoint lives in. A release
-    // that knows nothing of it configures none, which is the state every organisation is in until
-    // somebody configures one.
+    // Expanding: it only adds the one table an organisation's voice bot lives in. A release that knows
+    // nothing of it configures none, which is the state every organisation is in until somebody
+    // configures one. (One bot each here; 41 makes it several.)
     Migration {
         version: 32,
         name: "voice bots",
@@ -376,6 +376,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "voicemail email",
         compatible_from: 37,
         sql: include_str!("../migrations/0040_voicemail_email.sql"),
+    },
+    // Contracting: an organisation may have several voice bots, so `voice_bots.tenant_id` stops being
+    // unique. A release that knows nothing of that writes a bot with `ON CONFLICT (tenant_id)`, which
+    // then matches no constraint and fails, and reads one with `query_opt` by organisation, which errors
+    // on a second row. So every running instance must be at schema 41 or newer first.
+    Migration {
+        version: 41,
+        name: "named voice bots",
+        compatible_from: 41,
+        sql: include_str!("../migrations/0041_named_voice_bots.sql"),
     },
 ];
 

@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId};
+use crate::ids::{
+    ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId, VoiceBotId,
+};
 use crate::numbers::NumberPlan;
 use crate::queue::QueueSettings;
 use crate::schedule::{Schedule, ScheduleOverride};
@@ -79,14 +81,70 @@ pub trait Directory {
     /// Required rather than defaulted: a wrapper that forwards the other methods and forgets this one
     /// would quietly answer `None`, and every call would leave by the same port.
     fn number_plan(&self) -> Option<&NumberPlan>;
-    /// Whether the organisation has somewhere to send a caller's audio: a voice-bot endpoint. Without
-    /// one a voice block has nothing to hand the call to, so the editor says so while the flow is
-    /// being drawn rather than leaving every such call to take `unavailable` live.
+    /// Every voice bot the organisation has.
     ///
-    /// Required rather than defaulted for the same reason as [`Directory::number_plan`]: defaulted to
-    /// `true` it would claim an endpoint nobody configured, and defaulted to `false` it would warn
-    /// about every flow on a deployment that has one.
-    fn voice_bot_configured(&self) -> bool;
+    /// Enumerated rather than only checked for existence, which is how the other references work, because
+    /// the rule for a block that names no bot turns on *how many* there are rather than on whether one
+    /// exists. [`choose_voice_bot`] is that rule; nothing else should count this set itself.
+    ///
+    /// Required rather than defaulted for the same reason as [`Directory::number_plan`]: a wrapper that
+    /// forwards the other methods and forgets this one would answer "none", and every call reaching a
+    /// voice block would take its unavailable port.
+    fn voice_bots(&self) -> &BTreeSet<VoiceBotId>;
+    /// Whether the organisation has this voice bot.
+    fn has_voice_bot(&self, bot: &VoiceBotId) -> bool {
+        self.voice_bots().contains(bot)
+    }
+}
+
+/// Which bot a voice block hands the caller to, or why it hands them to none.
+///
+/// **This is the whole of the rule, and it has exactly one implementation on purpose.** The validator
+/// turns the three refusals into issues on the canvas and the executor turns them into the block's
+/// `unavailable` port, so a flow the editor accepts is a flow the executor can run and the two cannot
+/// drift apart. Two validators giving opposite answers to one question is a fault this codebase has
+/// already paid for once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceBotChoice {
+    /// Hand the caller to this bot.
+    This(VoiceBotId),
+    /// The block names a bot the organisation does not have.
+    ///
+    /// Deleting a bot a flow names is refused, so this is the narrow case of a delete racing a call
+    /// already under way rather than the ordinary one — but it is answered rather than assumed away.
+    Gone(VoiceBotId),
+    /// The block names no bot and the organisation has none. The ordinary state of an organisation that
+    /// has not set one up.
+    NothingConfigured,
+    /// The block names no bot and the organisation has several, so which one is not a question the flow
+    /// answers. Carries how many there are, because that is what the author needs to be told.
+    Ambiguous(usize),
+}
+
+/// Which bot a voice block's `bot` field names.
+///
+/// A block that names one gets that bot, and nothing else: a named bot that is gone resolves to
+/// [`VoiceBotChoice::Gone`] and never quietly to another, because a call that reached a different bot
+/// than the flow says would be worse than a call that reached none.
+///
+/// A block that names none — every voice block published before a flow could say which — resolves to the
+/// organisation's bot **while it has exactly one**. That is what keeps those versions working unchanged,
+/// and it stops meaning anything the moment there are two, which is the point: an organisation cannot end
+/// up with calls going to whichever bot happened to be created first.
+pub fn choose_voice_bot(named: Option<&VoiceBotId>, directory: &dyn Directory) -> VoiceBotChoice {
+    match named {
+        Some(bot) if directory.has_voice_bot(bot) => VoiceBotChoice::This(bot.clone()),
+        Some(bot) => VoiceBotChoice::Gone(bot.clone()),
+        None => {
+            let bots = directory.voice_bots();
+            let mut found = bots.iter();
+            match (found.next(), found.next()) {
+                (Some(only), None) => VoiceBotChoice::This(only.clone()),
+                (None, _) => VoiceBotChoice::NothingConfigured,
+                (Some(_), Some(_)) => VoiceBotChoice::Ambiguous(bots.len()),
+            }
+        }
+    }
 }
 
 /// A mailbox as the flow sees it.
@@ -110,7 +168,7 @@ pub struct StaticDirectory {
     queue_logins: BTreeSet<(QueueId, ExtensionId)>,
     trunks: BTreeSet<TrunkId>,
     number_plan: Option<NumberPlan>,
-    voice_bot: bool,
+    voice_bots: BTreeSet<VoiceBotId>,
 }
 
 impl StaticDirectory {
@@ -217,9 +275,9 @@ impl StaticDirectory {
         self
     }
 
-    /// Say that the organisation has a voice-bot endpoint configured.
-    pub fn with_voice_bot(mut self) -> Self {
-        self.voice_bot = true;
+    /// Add a voice bot the organisation has.
+    pub fn with_voice_bot(mut self, bot: impl Into<VoiceBotId>) -> Self {
+        self.voice_bots.insert(bot.into());
         self
     }
 }
@@ -294,8 +352,8 @@ impl Directory for StaticDirectory {
         self.number_plan.as_ref()
     }
 
-    fn voice_bot_configured(&self) -> bool {
-        self.voice_bot
+    fn voice_bots(&self) -> &BTreeSet<VoiceBotId> {
+        &self.voice_bots
     }
 }
 
@@ -411,5 +469,49 @@ mod tests {
         assert!(directory.toggle_on(&ToggleId::from("night")));
         assert!(directory.has_toggle(&ToggleId::from("lunch")));
         assert!(!directory.toggle_on(&ToggleId::from("lunch")));
+    }
+
+    #[test]
+    fn a_block_naming_a_bot_gets_that_bot_and_never_another() {
+        let directory = StaticDirectory::new()
+            .with_voice_bot("assistant")
+            .with_voice_bot("after-hours");
+        assert_eq!(
+            choose_voice_bot(Some(&VoiceBotId::from("after-hours")), &directory),
+            VoiceBotChoice::This(VoiceBotId::from("after-hours"))
+        );
+        // The bot named is gone: the call takes no bot rather than the other one, which is the whole
+        // point of the arm. A block naming a bot never resolves to a bot it does not name.
+        assert_eq!(
+            choose_voice_bot(Some(&VoiceBotId::from("retired")), &directory),
+            VoiceBotChoice::Gone(VoiceBotId::from("retired"))
+        );
+    }
+
+    #[test]
+    fn a_block_naming_no_bot_takes_the_only_one_and_refuses_to_guess_between_two() {
+        // A version published before a flow could name a bot. It keeps working while there is one bot,
+        // and stops meaning anything the moment there are two.
+        let none = StaticDirectory::new();
+        assert_eq!(
+            choose_voice_bot(None, &none),
+            VoiceBotChoice::NothingConfigured
+        );
+        let one = StaticDirectory::new().with_voice_bot("assistant");
+        assert_eq!(
+            choose_voice_bot(None, &one),
+            VoiceBotChoice::This(VoiceBotId::from("assistant"))
+        );
+        let several = one.clone().with_voice_bot("after-hours");
+        assert_eq!(
+            choose_voice_bot(None, &several),
+            VoiceBotChoice::Ambiguous(2)
+        );
+        // And the control that makes the refusal mean something: the same directory answers a block
+        // that does name one, so "several bots" is not simply a directory nothing resolves against.
+        assert_eq!(
+            choose_voice_bot(Some(&VoiceBotId::from("assistant")), &several),
+            VoiceBotChoice::This(VoiceBotId::from("assistant"))
+        );
     }
 }

@@ -15,6 +15,24 @@ function extensionLabel(directory: Directory, number: string): string {
   return extension ? `${extension.number} ${extension.name}` : number || "no extension";
 }
 
+/**
+ * Which bot a voice block hands the caller to, as a line on its card.
+ *
+ * Never the id: a card reading `0b6c3f5e-…` tells an author nothing, so a bot the organisation no longer
+ * has is said as that rather than spelt out. A block naming none says so too — with one bot that is the
+ * bot, and with several the flow cannot publish, so this is not a state to leave looking blank.
+ */
+function voiceBotLabel(directory: Directory, bot: string | null): string {
+  if (bot === null) return "no bot named";
+  return directory.voiceBots.find((candidate) => candidate.id === bot)?.name ?? "a bot that is gone";
+}
+
+/** A voice block's lines, with the missing instructions said first when there are none: the title names
+ *  the bot now, so this is the only place left that says it. */
+function voiceLines(instructions: string, lines: string[]): string[] {
+  return instructions.trim() ? lines : ["no instructions", ...lines];
+}
+
 /** The name a block goes by when it has no label of its own. */
 export function blockTitle(block: Block, directory: Directory): string {
   switch (block.type) {
@@ -57,10 +75,12 @@ export function blockTitle(block: Block, directory: Directory): string {
       // The title carries the summary, because that is the setting an operator scanning a canvas wants
       // to see: a transcript stays here, a summary goes to a second provider.
       return block.summarise ? "Transcribe and summarise" : "Transcribe";
+    // The title names the bot, the way a queue block names its queue and a dial-out names its trunk: which
+    // bot takes the call is the setting an author scanning a canvas wants to read. That an instruction is
+    // missing moved down to the lines under it, where it is still said.
     case "voice_bot":
-      return block.instructions.trim() ? "Voice bot" : "no instructions";
     case "voice_menu":
-      return block.instructions.trim() ? "Spoken menu" : "no instructions";
+      return voiceBotLabel(directory, block.bot);
     case "voicemail":
       if (isOwnMailbox(block.mailbox)) return MAILBOX_OWNER_LABELS[block.mailbox.of];
       return directory.mailboxes.find((mailbox) => mailbox.id === block.mailbox)?.name ?? "no mailbox";
@@ -110,9 +130,12 @@ export function blockParams(block: Block, directory: Directory): string[] {
         `wait ${Math.round(block.response_timeout_ms / 1000)} s`,
       ];
     case "voice_bot":
-      return [`up to ${block.max_secs} s`];
+      return voiceLines(block.instructions, [`up to ${block.max_secs} s`]);
     case "voice_menu":
-      return [`${block.options.length} spoken options`, `up to ${block.max_secs} s`];
+      return voiceLines(block.instructions, [
+        `${block.options.length} spoken options`,
+        `up to ${block.max_secs} s`,
+      ]);
     case "ring_extension":
       return [`${block.timeout_secs} s`];
     case "ring_group":

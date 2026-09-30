@@ -318,7 +318,17 @@ describe("the directory with nothing loaded", () => {
     const empty = emptyDirectory();
     expect(empty.loaded).toBe(false);
     expect(Object.keys(empty).sort()).toEqual(
-      ["extensions", "loaded", "mailboxes", "prompts", "queues", "schedules", "toggles", "trunks"].sort(),
+      [
+        "extensions",
+        "loaded",
+        "mailboxes",
+        "prompts",
+        "queues",
+        "schedules",
+        "toggles",
+        "trunks",
+        "voiceBots",
+      ].sort(),
     );
     for (const [kind, value] of Object.entries(empty)) {
       if (kind !== "loaded") expect(value, kind).toEqual([]);

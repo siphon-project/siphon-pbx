@@ -98,10 +98,11 @@ pub async fn load(
     if let Some(plan) = organisation::dialling_plan(database, tenant).await? {
         directory = directory.with_number_plan(plan);
     }
-    // Only whether there is one, never where it is: a flow names no endpoint, so all the validator has
-    // to say is whether a voice block has somewhere to send the call.
-    if voice_bots::configured(database, tenant).await? {
-        directory = directory.with_voice_bot();
+    // Which bots exist, never where any of them is: a flow names a bot, and what the validator and the
+    // executor have to settle is which bot a voice block resolves to. The endpoint is read on the call's
+    // own path, by the adapter, once that is settled.
+    for bot in voice_bots::ids(database, tenant).await? {
+        directory = directory.with_voice_bot(bot.as_str());
     }
     Ok(directory)
 }

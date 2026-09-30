@@ -83,6 +83,12 @@ string_id!(
     TrunkId
 );
 
+string_id!(
+    /// A voice bot of the organisation, as its storage knows it. The flow names which bot it wants;
+    /// where that bot is, and what it proves itself with, is the adapter's business.
+    VoiceBotId
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

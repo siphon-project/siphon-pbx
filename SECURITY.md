@@ -118,11 +118,11 @@ every other rule above keeps, so it is built to be bounded, attributable and vis
   fail:
   - `destructive_in_a_view` — deleting anything. A deletion is what nobody can undo afterwards.
   - `secret_in_a_view` — issuing, rotating or revoking a credential or a secret: a phone's SIP password, a
-    provisioning link, an API token, a trunk's password, an AI provider's key, the voice bot's secret.
+    provisioning link, an API token, a trunk's password, an AI provider's key, a voice bot's secret.
     These are the ones that would let an operator act as the organisation **after** the session ended,
     outside all of this.
 
-    **A trunk, an AI provider or the voice bot that holds a stored secret cannot be changed at all**, and
+    **A trunk, an AI provider or a voice bot that holds a stored secret cannot be changed at all**, and
     answers the same code. Its host, port, transport, base URL or kind decide where that secret is sent
     next, so keeping the secret while moving the record would hand it to a host the operator chose at the
     next registration or generation. The whole record is closed rather than a list of the fields that move

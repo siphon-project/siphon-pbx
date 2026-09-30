@@ -3,7 +3,7 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import { api } from "./api/client";
-import type { Extension, Mailbox, Prompt, QueueRecord, ScheduleRecord, Toggle, Trunk } from "./api/types";
+import type { Extension, Mailbox, Prompt, QueueRecord, ScheduleRecord, Toggle, Trunk, VoiceBot } from "./api/types";
 import { toastError } from "./components/Toasts";
 
 export interface Directory {
@@ -15,6 +15,7 @@ export interface Directory {
   toggles: Toggle[];
   queues: QueueRecord[];
   trunks: Trunk[];
+  voiceBots: VoiceBot[];
 }
 
 type Part = Exclude<keyof Directory, "loaded">;
@@ -30,6 +31,7 @@ const loaders: Record<Part, () => Promise<Directory[Part]>> = {
   toggles: api.toggles.list,
   queues: api.queues.list,
   trunks: api.trunks.list,
+  voiceBots: api.voiceBots.list,
 };
 
 /**
@@ -88,6 +90,9 @@ export function withRecord<T extends { id: string }>(list: T[], record: T): T[] 
 }
 
 /** The parts of the directory whose entries have an id. */
+// Not `voiceBots`, though a bot has an id: nothing calls `remember` for one. A bot is made on its own page
+// rather than in the editor's drawer, so there is no save whose answer has to reach a picker before the
+// reload does — the same reason `trunks` is not here either.
 type Keyed = "prompts" | "mailboxes" | "schedules" | "toggles" | "queues";
 
 /**

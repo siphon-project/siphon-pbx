@@ -1,5 +1,8 @@
-// The voice-bot endpoint an organisation configures, as a form: the pure half, so it can be tested
-// without rendering anything.
+// One of an organisation's voice bots, as a form: the pure half, so it can be tested without rendering
+// anything.
+//
+// A bot is a record with a name of its own, which is what a flow's voice block picks it out by on screen;
+// the block stores the id, so renaming one changes nothing about a published flow.
 //
 // The one rule worth restating in the browser rather than only in the server: a caller's voice may cross
 // a network in the clear only to a loopback address written out. The server refuses anything else in Rust
@@ -8,8 +11,9 @@
 
 import type { VoiceBot, VoiceBotSettings } from "./api/types";
 
-/** The endpoint and secret as the form holds them. */
+/** The name, endpoint and secret as the form holds them. */
 export interface VoiceBotForm {
+  name: string;
   endpoint: string;
   /** Write-only: blank leaves the stored one alone. */
   secret: string;
@@ -18,13 +22,33 @@ export interface VoiceBotForm {
 /** The shortest secret the server will take. Restated so the browser can say so first. */
 export const MIN_SECRET_LENGTH = 16;
 
+/** The longest name the server will take. The same ceiling as every other record an administrator names. */
+export const MAX_NAME_LENGTH = 80;
+
 export function blankVoiceBotForm(): VoiceBotForm {
-  return { endpoint: "", secret: "" };
+  return { name: "", endpoint: "", secret: "" };
 }
 
-/** The form for an endpoint already configured. The secret is never sent back, so it starts blank. */
+/** The form for a bot that exists. The secret is never sent back, so it starts blank. */
 export function voiceBotForm(bot: VoiceBot | null): VoiceBotForm {
-  return { endpoint: bot?.endpoint ?? "", secret: "" };
+  return { name: bot?.name ?? "", endpoint: bot?.endpoint ?? "", secret: "" };
+}
+
+/**
+ * What the flow editor's empty bot option says, given how many bots the organisation has.
+ *
+ * It says what a voice block naming no bot actually does, and that turns on the number of bots rather than
+ * on anything in the flow: with one there is a bot to mean, with several there is not and the flow will not
+ * publish, with none the block has nothing to hand the caller to at all.
+ *
+ * Deliberately not worded as a default worth leaving alone. Leaving it unset is a real state a published
+ * version can be in — it is how every voice block drawn before a flow could name one reads — but it is a
+ * state that stops working the moment a second bot is added, and the option has to say so.
+ */
+export function noBotNamedLabel(bots: number): string {
+  if (bots === 0) return "Not set — there is no bot to go to";
+  if (bots === 1) return "Not set — the call goes to the one bot there is";
+  return `Not set — will not publish while there are ${bots} bots`;
 }
 
 /** The host part of a `ws://` or `wss://` address, or null when it names none. */
@@ -66,6 +90,15 @@ export function isProtected(endpoint: string): boolean {
 /** What is wrong with the form, in the order an administrator would fix it. Empty when it may be saved. */
 export function voiceBotProblems(form: VoiceBotForm, hasStoredSecret: boolean): string[] {
   const problems: string[] = [];
+  const name = form.name.trim();
+  if (!name) {
+    problems.push("Give the bot a name, so a flow's voice block can tell it from the others.");
+  } else if ([...name].length > MAX_NAME_LENGTH) {
+    // Counted in code points, the way the server counts it (`chars().count()`), not in UTF-16 units: a
+    // name of emoji or of anything outside the basic plane would otherwise be refused here at half the
+    // length the server takes.
+    problems.push(`A name may have at most ${MAX_NAME_LENGTH} characters.`);
+  }
   const endpoint = form.endpoint.trim();
   if (!endpoint) {
     problems.push("Give the address the media engine should dial, such as wss://bot.example.com/stream.");
@@ -106,6 +139,7 @@ export function voiceBotProblems(form: VoiceBotForm, hasStoredSecret: boolean): 
 export function voiceBotSettings(form: VoiceBotForm): VoiceBotSettings {
   const secret = form.secret.trim();
   return {
+    name: form.name.trim(),
     endpoint: form.endpoint.trim(),
     secret: secret ? secret : null,
   };

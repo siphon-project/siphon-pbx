@@ -285,11 +285,15 @@
     },
     "VoiceBot": {
       "type": "object",
-      "description": "Hand the caller's audio to the organisation's voice bot and let them talk to it. The bot is a media peer: it hears the caller and speaks back, and reports when it is done. Output ports: completed, unavailable.",
+      "description": "Hand the caller's audio to one of the organisation's voice bots and let them talk to it. The bot is a media peer: it hears the caller and speaks back, and reports when it is done. Output ports: completed, unavailable.",
       "required": ["type", "instructions", "max_secs"],
       "additionalProperties": false,
       "properties": {
         "type": { "const": "voice_bot" },
+        "bot": {
+          "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }],
+          "description": "Which of the organisation's voice bots takes the call. Omitted or null resolves to the organisation's bot while it has exactly one, which is what keeps a version published before this field could be written working; with several bots it resolves to none and the call takes the unavailable port, so name one."
+        },
         "instructions": {
           "type": "string",
           "minLength": 1,
@@ -311,6 +315,10 @@
       "additionalProperties": false,
       "properties": {
         "type": { "const": "voice_menu" },
+        "bot": {
+          "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }],
+          "description": "Which of the organisation's voice bots takes the call. Omitted or null resolves to the organisation's bot while it has exactly one, which is what keeps a version published before this field could be written working; with several bots it resolves to none and the call takes the unavailable port, so name one."
+        },
         "instructions": {
           "type": "string",
           "minLength": 1,

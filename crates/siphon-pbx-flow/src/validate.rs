@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::directory::Directory;
-use crate::ids::{ExtensionId, NodeId, PortId};
+use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
+use crate::ids::{ExtensionId, NodeId, PortId, VoiceBotId};
 use crate::model::{
     Block, BlockKind, DivertTarget, Flow, Inbound, IvrMenu, MatchVariable, Node, NumberRange,
     NumericNumber, Ringing, ValueSource, VoicemailTarget, port, variable,
@@ -83,6 +83,8 @@ pub enum IssueCode {
     NoInstructions,
     NoOptions,
     NoVoiceBot,
+    UnknownVoiceBot,
+    AmbiguousVoiceBot,
     BotUnderATranscript,
     BotBehindAnAnswer,
 }
@@ -756,12 +758,12 @@ fn check_block(
         Block::Announcement(block) => check_prompt(node, &block.prompt, directory, validation),
         Block::IvrMenu(menu) => check_menu(node, menu, directory, validation),
         Block::VoiceBot(block) => {
-            check_voice_endpoint(node, directory, validation);
+            check_voice_bot(node, block.bot.as_ref(), directory, validation);
             check_instructions(node, &block.instructions, validation);
             check_voice_timeout(node, block.max_secs, validation);
         }
         Block::VoiceMenu(block) => {
-            check_voice_endpoint(node, directory, validation);
+            check_voice_bot(node, block.bot.as_ref(), directory, validation);
             check_instructions(node, &block.instructions, validation);
             check_voice_timeout(node, block.max_secs, validation);
             if block.options.is_empty() {
@@ -1017,19 +1019,53 @@ fn is_dialable(number: &str) -> bool {
     !digits.is_empty() && digits.len() <= 32 && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// A voice block needs somewhere to send the audio, and only the organisation's settings say whether
-/// there is one. A warning rather than an error: the flow itself is right, and the endpoint can be
-/// configured after it is drawn — but nothing about the canvas would otherwise say why every such call
-/// takes the unavailable port.
-fn check_voice_endpoint(node: &NodeId, directory: &dyn Directory, validation: &mut Validation) {
-    if !directory.voice_bot_configured() {
-        validation.warning(
+/// A voice block needs a bot to hand the caller to, and which bot that is comes from the block and the
+/// organisation's bots together: [`choose_voice_bot`] decides it, and the executor asks the same
+/// function, so every issue raised here is a call that would take the block's `unavailable` port.
+///
+/// The three refusals are not equally the author's fault, so they are not equally severe:
+///
+///   * **no bot at all** is a warning. The flow is right and the bot can be set up after it is drawn;
+///     what the canvas owes the author is a note saying why such a call would take `unavailable`.
+///   * **a bot that is gone** is an error. Something was named and is not there, which no amount of
+///     configuring later makes right — the block has to name a bot that exists.
+///   * **naming none while there are several** is an error, and it is the one this rule exists for. A
+///     version drawn before a flow could say which bot keeps working while there is one to mean; once
+///     there are two, guessing would send calls to whichever bot was made first. Publishing forces the
+///     choice instead.
+fn check_voice_bot(
+    node: &NodeId,
+    named: Option<&VoiceBotId>,
+    directory: &dyn Directory,
+    validation: &mut Validation,
+) {
+    match choose_voice_bot(named, directory) {
+        VoiceBotChoice::This(_) => {}
+        VoiceBotChoice::NothingConfigured => validation.warning(
             IssueCode::NoVoiceBot,
             Some(node),
-            "this organisation has no voice-bot endpoint configured, so a call reaching this block \
-             takes its unavailable port; set one in Settings"
+            "this organisation has no voice bot, so a call reaching this block takes its unavailable \
+             port; add one on the Voice bots page"
                 .to_owned(),
-        );
+        ),
+        VoiceBotChoice::Gone(bot) => validation.error(
+            IssueCode::UnknownVoiceBot,
+            Some(node),
+            None,
+            format!(
+                "voice bot {bot} does not exist, so a call reaching this block takes its unavailable \
+                 port; choose one of this organisation's bots"
+            ),
+        ),
+        VoiceBotChoice::Ambiguous(bots) => validation.error(
+            IssueCode::AmbiguousVoiceBot,
+            Some(node),
+            None,
+            format!(
+                "this block does not say which voice bot to use and this organisation has {bots}, so \
+                 there is nothing to resolve it to: choose one"
+            ),
+        ),
     }
 }
 

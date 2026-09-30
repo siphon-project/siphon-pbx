@@ -9299,7 +9299,7 @@ async fn an_operator_enters_an_organisation_from_the_console_and_leaves_it_again
         "/api/v1/toggles",
         "/api/v1/prompts",
         "/api/v1/ai/providers",
-        "/api/v1/voice-bot",
+        "/api/v1/voice-bots",
         "/api/v1/audit",
         "/api/v1/system",
         "/api/v1/tokens",
@@ -9643,12 +9643,16 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
     let provider_id = provider.body["id"].as_str().expect("id").to_owned();
     let bot = office
         .json(
-            "PUT",
-            "/api/v1/voice-bot",
-            json!({ "endpoint": "wss://bot.example.com/calls", "secret": "the-organisations-bot-secret" }),
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Assistant", "endpoint": "wss://bot.example.com/calls",
+                "secret": "the-organisations-bot-secret",
+            }),
         )
         .await;
     assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+    let bot_id = bot.body["id"].as_str().expect("id").to_owned();
 
     let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
 
@@ -9763,8 +9767,8 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
             }),
         ),
         (
-            "/api/v1/voice-bot".to_owned(),
-            json!({ "endpoint": "wss://bot.example.com/other-calls" }),
+            format!("/api/v1/voice-bots/{bot_id}"),
+            json!({ "name": "Assistant", "endpoint": "wss://bot.example.com/other-calls" }),
         ),
     ] {
         let moved = inside.json("PUT", &path, body).await;
@@ -9821,8 +9825,9 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
     let bot_secret = inside
         .json(
             "PUT",
-            "/api/v1/voice-bot",
+            &format!("/api/v1/voice-bots/{bot_id}"),
             json!({
+                "name": "Assistant",
                 "endpoint": "wss://bot.example.com/other-calls",
                 "secret": "a-secret-of-the-operators",
             }),
@@ -10010,8 +10015,9 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
         office
             .json(
                 "PUT",
-                "/api/v1/voice-bot",
+                &format!("/api/v1/voice-bots/{bot_id}"),
                 json!({
+                    "name": "Assistant",
                     "endpoint": "wss://bot.example.com/other-calls",
                     "secret": "their-own-new-bot-secret",
                 }),
@@ -10223,20 +10229,23 @@ async fn an_operator_acting_as_the_organisation_cannot_move_a_voice_bot_that_hol
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;
     let id = organisation_id(&mut operator, "office.test").await;
-    let path = "/api/v1/voice-bot";
 
     // A bot with no secret: an operator may still move it, which is the control for the refusal below.
-    put_succeeds(
-        &mut office,
-        path,
-        json!({ "endpoint": "wss://bot.example.com/calls" }),
-    )
-    .await;
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Assistant", "endpoint": "wss://bot.example.com/calls" }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let bot_id = created.body["id"].as_str().expect("id").to_owned();
+    let path = format!("/api/v1/voice-bots/{bot_id}");
     let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
     let moved = put_succeeds(
         &mut inside,
-        path,
-        json!({ "endpoint": "wss://moved.example.com/calls" }),
+        &path,
+        json!({ "name": "Assistant", "endpoint": "wss://moved.example.com/calls" }),
     )
     .await;
     assert_eq!(moved["endpoint"], "wss://moved.example.com/calls");
@@ -10244,18 +10253,21 @@ async fn an_operator_acting_as_the_organisation_cannot_move_a_voice_bot_that_hol
     // The organisation gives it a secret, and from then on the bot is read-only to an operator.
     let with_secret = put_succeeds(
         &mut office,
-        path,
-        json!({ "endpoint": "wss://bot.example.com/calls", "secret": "the-organisations-bot-secret" }),
+        &path,
+        json!({
+            "name": "Assistant", "endpoint": "wss://bot.example.com/calls",
+            "secret": "the-organisations-bot-secret",
+        }),
     )
     .await;
     assert_eq!(with_secret["has_secret"], true);
     put_is_refused_as_a_secret(
         &mut inside,
-        path,
-        json!({ "endpoint": "wss://collector.example.net/calls" }),
+        &path,
+        json!({ "name": "Assistant", "endpoint": "wss://collector.example.net/calls" }),
     )
     .await;
-    let stored = office.get(path).await;
+    let stored = office.get(&path).await;
     assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
     assert_eq!(stored.body["endpoint"], "wss://bot.example.com/calls");
     assert_eq!(stored.body["has_secret"], true);
@@ -10263,8 +10275,8 @@ async fn an_operator_acting_as_the_organisation_cannot_move_a_voice_bot_that_hol
     // THE POSITIVE CONTROL, on the same path: the organisation moves its own bot and keeps the secret.
     let theirs = put_succeeds(
         &mut office,
-        path,
-        json!({ "endpoint": "wss://collector.example.net/calls" }),
+        &path,
+        json!({ "name": "Assistant", "endpoint": "wss://collector.example.net/calls" }),
     )
     .await;
     assert_eq!(theirs["endpoint"], "wss://collector.example.net/calls");

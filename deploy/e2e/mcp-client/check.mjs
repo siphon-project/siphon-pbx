@@ -101,6 +101,10 @@ for (const { mode, era } of generations) {
       ['201', '202', '203'],
       label,
     );
+    // A voice block names a bot by id, so the ids have to be discoverable by whoever writes the document.
+    // This organisation has no bot, which is what an empty list says; what matters here is that the key is
+    // served at all, and that it carries no endpoint — a flows:read token has no business with one.
+    assert.deepEqual(directory.voice_bots, [], label);
 
     assert.deepEqual(await call(client, label, 'validate_flow', { flow: closedLine }), { issues: [] }, label);
 
