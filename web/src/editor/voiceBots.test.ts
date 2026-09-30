@@ -157,16 +157,19 @@ describe("the bot picker in the inspector", () => {
   });
 
   /**
-   * R14, which is the validator's `bot_behind_an_answer` warning and this paragraph's subject: a bot given
-   * a leg the media engine is already holding gets no barge-in, no VAD, no echo cancellation and the
-   * line's own sample rate. Naming a specific bot changes none of that, so the paragraph stays as it is —
-   * it is said once per block, and the warning itself comes from the server.
+   * The paragraph is a property of the block, not of the bot, so naming one must not change it. What it says
+   * changed with siphon-sip 1.12.0 and siphon-rtp 0.10.0: it used to claim nothing could precede the bot and
+   * nothing needing the audio back could follow it, and both of those are ordinary flows now. R14 — the bot
+   * behind a greeting getting no barge-in, no VAD, no echo cancellation and the line's own sample rate — is
+   * closed, and the server-side warning that said so is deleted, so this paragraph must not imply it either.
    */
-  it("still says the bot answers the call, whichever bot is named", () => {
+  it("says the call is answered from here on, whichever bot is named", () => {
     for (const chosen of [null, ASSISTANT.id]) {
       const form = inspector(conversation(chosen), [ASSISTANT]);
-      expect(form).toContain("The bot answers the call");
-      expect(form).toContain("nothing can be played to the caller before it");
+      expect(form).toContain("The bot answers the call if nothing already has");
+      expect(form).toContain("A greeting may play before it");
+      // The two claims that are no longer true are gone rather than softened.
+      expect(form).not.toContain("nothing can be played to the caller before it");
     }
   });
 });

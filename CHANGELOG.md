@@ -6,6 +6,65 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **siphon-sip 1.12.0 and siphon-rtp 0.11.0, and a bot reached behind a greeting now hears the call exactly
+  as one that answered it does.** The two versions go together: 1.12.0 speaks the 0.11 engine protocol.
+
+  **A voice bot the flow attaches to a call it already answered used to run on the engine's bare defaults.**
+  A takeover negotiated in the `200` is configured by the media profile the answer names, but a runtime
+  attach carried no profile at all — so a bot behind a greeting got the line's own narrowband rate with noise
+  suppression, echo cancellation, voice-activity detection and **barge-in** all off, while the same bot named
+  at answer time got every one of them. Barge-in and the detector are how a bot knows the caller has stopped
+  talking and how it stops when the caller starts, so this was a measurably worse conversation and not a
+  detail. It was measured rather than inferred: 8 kHz on the attach path against 16 kHz on the answering one.
+
+  `stream_start {mode: "bridge"}` takes a media profile now, and siphon-pbx names the same one it names when
+  a bot answers, chosen by the same rule from where the caller is. siphon-sip resolves it to that profile's
+  **answer half** — the flags the answering path hands the engine — and the engine reads the bridge's wire
+  rate and uplink processing off it through the same function either way. The live end-to-end test asserts
+  the attached bot's media **equals what the answering path reported**, rather than checking each against a
+  number of its own, so the two drifting apart together cannot pass.
+
+  One difference remains, and it belongs to the leg rather than to the bot: a call that was already answered
+  keeps the ingress source gate its anchor profile set, since the leg was built before the bot was named.
+  That is the gate the greeting was already heard through.
+
+- **The warning about a bot behind a greeting is deleted, not reworded.** Every clause of it was about the
+  missing profile, so it is now false rather than merely pessimistic. Such a flow validates clean and
+  publishes with nothing said about it. `bot_behind_an_answer` no longer appears in a flow's validation.
+
+- **The voice block's own description in the editor was a lie on two counts and has been rewritten.** It said
+  nothing could be played to the caller before the bot and nothing needing the audio back could follow it.
+  Both stopped being true with siphon-rtp 0.10.0, which let the engine hand a leg to a bot and take it back.
+  It now says what an author actually has to know: the call is answered from here on, a greeting may precede
+  the bot, and a prompt, a recording or ringing somebody may follow it.
+
+- **The System view's siphon-sip log holds the ordinary lines of a call, not only its warnings.** That ring
+  was WARN-and-above with no way to widen it and no query parameters, so a call that went perfectly left
+  nothing behind at all and an empty pane could not be told from a node that had logged nothing. siphon-pbx
+  now configures a second ring down to `info`, siphon-sip reports **which level it retained** beside the
+  records, and the pane says so — so an empty list reads as the absence of anything at that level rather than
+  as an absence of information. Both logs on that page share one level filter, and siphon-sip's half of it is
+  passed to siphon-sip, so a page of warnings is the newest warnings rather than the newest of everything
+  with the warnings filtered out of it.
+
+  **The reader stays bounded, deliberately:** the retained set upstream is nine times what an unparameterised
+  read could return, so the request now carries a `limit` and the same ceiling is applied again to what
+  arrives. The byte ceiling, the record cap and the per-field caps are unchanged.
+
+- **siphon-sip's list of blocked sources now says when it is not watching at all.** `GET /admin/bans`
+  answered an empty list both when nothing was banned and when the ban store was not configured, and nothing
+  on the read side of that API told the two apart. It answers 404 for the second case now, which siphon-pbx
+  reads as "not watching" — not as a failure and not as a missing endpoint. An empty list therefore means
+  what the console has always drawn it as, and now means it as a fact rather than as an inference from
+  siphon-pbx having rendered the store itself.
+
+- **An unusable admin listen address now stops siphon-sip rather than quietly costing it a listener**, so the
+  rendering guard that refuses one is load-bearing for calls and not only for the console. Nothing about the
+  rendered value changed; what changed is the cost of getting it wrong, and that is written where the guard
+  is.
+
 ### Added
 
 - **Several voice bots per organisation, each with a name, and a flow says which one it wants.** There was

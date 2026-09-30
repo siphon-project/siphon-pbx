@@ -1128,10 +1128,14 @@ function Settings({
               onChange={(value) => onChange({ ...block, max_secs: value ?? 300 })}
             />
           </Field>
+          {/* Both of the limits this paragraph used to state are gone, and saying them anyway was a lie
+              about the product: a greeting may precede the bot, and a prompt, a recording or a ring may
+              follow it. What is left is the one thing an author still has to know — the call is answered
+              from here on, so the caller is connected and being billed. */}
           <p className="faint" style={{ fontSize: 12, margin: 0 }}>
-            The bot answers the call, so nothing can be played to the caller before it, and nothing that
-            needs the audio back — a prompt, a recording, ringing somebody — can follow it. Send its
-            outputs to a hang up, a refusal, or another voice block.
+            The bot answers the call if nothing already has, so the caller is connected from here on. A
+            greeting may play before it, and a prompt, a recording or ringing somebody may follow it: the
+            bot hands the audio back when the call leaves this block.
           </p>
         </>
       );

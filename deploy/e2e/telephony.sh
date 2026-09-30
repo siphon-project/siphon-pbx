@@ -126,9 +126,10 @@
 #   a greeting and then a bot        one 200 — the announcement's — and the bot is then given that
 #                                      answered leg rather than answering again, with the caller's audio
 #                                      crossing both ways on it. Refused outright before siphon-rtp
-#                                      0.10.0, and the wire rate it comes up at (the line's own, not the
-#                                      profile's 16 kHz) is asserted, because a runtime attach carries no
-#                                      media profile and that is what it costs
+#                                      0.10.0, and its media is asserted to equal what the answering path
+#                                      reported, not a literal of its own: the attach carries a media
+#                                      profile since siphon-sip 1.12.0, and before it the same bot came up
+#                                      at the line's own 8 kHz with the canceller and barge-in off
 #   a bot that hands the call back   the flow leaves the bot by an option's port, takes the audio back and
 #                                      then plays a prompt to the caller and records a message from it.
 #                                      A stored message with real audio in it can only come from the
@@ -1287,6 +1288,10 @@ jq -e '.audio_frames_in > 25 and .audio_frames_out > 25' <<<"$seen" >/dev/null |
 # The wire ran at the rate the rendered profile asks for, over a narrowband call.
 jq -e '.start.media.sampleRate == 16000 and .start.media.encoding == "L16"' <<<"$seen" >/dev/null ||
   fail "the bot's wire was not the 16 kHz L16 the profile asks for: $seen"
+# Kept, because the greeting-then-bot step below is asserted against THIS number rather than against a
+# literal of its own. The two paths giving the same bot the same media is the claim; comparing each to 16000
+# separately would still pass if both drifted together, and would say nothing about them agreeing.
+answering_path_media="$(jq -c '.start.media' <<<"$seen")"
 # And the address carried the call's real SIP Call-ID, expanded by siphon-sip, not the literal placeholder.
 jq -e --arg id "$call_id" '.call_id == $id' <<<"$seen" >/dev/null ||
   fail "the engine did not expand the call id into the bot's address: $seen"
@@ -1478,7 +1483,7 @@ greeting_bot_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg bot 
     {from: "ask", port: "no_match", to: "not-offered"},
     {from: "ask", port: "unavailable", to: "no-bot"}
   ]
-}')" bot_behind_an_answer)"
+}')")"
 call_id="e2e-greeting-then-bot-$run@example.invalid"
 seen="$(serve_one_bot_call sales "$call_id" "" invite_greeting_then_bot_uac.xml)"
 [ -n "$seen" ] || {
@@ -1501,13 +1506,23 @@ jq -e --arg flow "$greeting_bot_flow" '.final_code == 200 and .flow_id == $flow
 # has to show the prompt was entered and left before the bot was given anything.
 jq -e '[.trace[] | select(.step == "entered") | .node] | index("greeting") < index("ask")' \
   <<<"$record" >/dev/null || fail "the bot was not behind the greeting: $record"
-# THE MEASURED COST OF THE ATTACH, asserted rather than described. A runtime attach carries no profile, so
-# the bot's wire falls back to the leg's own PCM rate instead of the 16 kHz the voice-bot profile asks for,
-# and noise suppression, echo cancellation, VAD and barge-in come up off. The step above this one asserts
-# 16000 on the answering path, so the pair is what says the difference is real and where it comes from.
-jq -e '.start.media.sampleRate == 8000' <<<"$seen" >/dev/null ||
-  fail "a bot given the engine's own leg should run at the line's own rate, not the profile's: $seen"
-printf '   (greeted, then attached: the bot heard %s frames at %s Hz, where the answering path gets 16000)\n' \
+# **THE POINT OF THE UPGRADE, asserted on the wire: the attached bot gets the media the answering one gets.**
+# Until siphon-sip 1.12.0 and siphon-rtp 0.11.0 a runtime attach carried no media profile at all, so this
+# same bot came up at the leg's own 8 kHz with noise suppression, echo cancellation, VAD and barge-in off,
+# while the step above got all of them — measured, 8000 here against 16000 there. `stream_start` now takes a
+# `profile`, siphon-sip resolves it to the named profile's answer half and the engine reads the bridge's wire
+# rate and uplink processing off it exactly as `answer_local` does, so naming the same profile on both paths
+# is what closes it.
+#
+# Compared against what the answering path actually reported rather than against 16000, so this fails if the
+# two ever diverge — including the case a pair of separate literals would miss, both changing together.
+[ -n "$answering_path_media" ] || fail "the answering path's media was not captured"
+jq -e --argjson answering "$answering_path_media" '.start.media == $answering' <<<"$seen" >/dev/null ||
+  fail "a bot behind a greeting got $(jq -c '.start.media' <<<"$seen") where the answering path got $answering_path_media"
+# And named, so a reader of the log sees the number rather than only that two things matched.
+jq -e '.start.media.sampleRate == 16000 and .start.media.encoding == "L16"' <<<"$seen" >/dev/null ||
+  fail "the attached bot's wire was not the 16 kHz L16 the profile asks for: $seen"
+printf '   (greeted, then attached: the bot heard %s frames at %s Hz — the same media as the answering path)\n' \
   "$(jq -r '.audio_frames_in' <<<"$seen")" "$(jq -r '.start.media.sampleRate' <<<"$seen")"
 
 step "the bot hands the caller back, and the flow plays and then records on the leg it gets"
@@ -1793,16 +1808,41 @@ jq -e '.live_calls.configured == true and .live_calls.connected == true' <<<"$pb
 jq -e '.counts.value.schema_version == .schema_version' <<<"$pbx_system" >/dev/null ||
   fail "the schema siphon-pbx expects and the one in the database disagree: $pbx_system"
 
-step "siphon-sip's retained warnings and siphon-pbx's own log both reach the console"
+step "siphon-sip's retained log and siphon-pbx's own both reach the console, filtered"
 sip_log="$(operator_call GET /operator/system/sip/log)"
 jq -e '.records.configured == true and (.records.value.records | type == "array")' <<<"$sip_log" >/dev/null ||
-  fail "siphon-sip's warnings did not come back: $sip_log"
-# Every record in it is a warning or an error, because that is the whole of what the ring holds. A view
-# that called this scrollback would be wrong, and the note the API carries says so.
-jq -e '[.records.value.records[] | select(.level != "WARN" and .level != "ERROR")] | length == 0' <<<"$sip_log" >/dev/null ||
-  fail "siphon-sip's warning ring carried something that is not a warning: $sip_log"
-jq -e '.capacity == 512 and (.note | test("warnings"))' <<<"$sip_log" >/dev/null ||
-  fail "siphon-sip's log is not described as the ring it is: $sip_log"
+  fail "siphon-sip's log did not come back: $sip_log"
+# **It holds more than warnings now, and that is the whole of what `retain_level: info` buys.** Until
+# siphon-sip 1.12.0 this ring was WARN-and-above with no way to widen it, so a call that went perfectly left
+# nothing behind at all. A node this far into the run has certainly logged at info — the handover of every
+# call in it is an info line.
+jq -e 'any(.records.value.records[]; .level == "INFO")' <<<"$sip_log" >/dev/null ||
+  fail "siphon-sip's log holds nothing at info, so retain_level did not reach it: $sip_log"
+# And it says which level it kept, which is what makes an EMPTY answer readable rather than ambiguous: there
+# is nothing at that level, as against nothing having been retained at all.
+jq -e '.records.value.retained_level == "INFO"' <<<"$sip_log" >/dev/null ||
+  fail "siphon-sip did not report the level it retained: $sip_log"
+# The ceiling is both rings, and the count it reports is its own rather than the length of the page.
+jq -e '.capacity == 4608 and (.records.value.retained | type == "number")' <<<"$sip_log" >/dev/null ||
+  fail "siphon-sip's log is not described as the rings it is: $sip_log"
+jq -e '(.records.value.records | length) <= 512' <<<"$sip_log" >/dev/null ||
+  fail "siphon-pbx handed on more of siphon-sip's log than one page: $sip_log"
+# The filter reaches siphon-sip, so the warnings can still be read on their own — without this the info
+# lines above would be a regression rather than a feature, because a busy node's warnings would sit under
+# them with no way to isolate them.
+sip_warnings="$(operator_call GET '/operator/system/sip/log?level=warn')"
+jq -e '[.records.value.records[] | select(.level != "WARN" and .level != "ERROR")] | length == 0' \
+  <<<"$sip_warnings" >/dev/null ||
+  fail "a level filter on siphon-sip's log let an info record through: $sip_warnings"
+# The positive control for that: the same request unfiltered still has the info lines, so the filter selected
+# rather than emptied, and there was something for it to exclude.
+jq -e 'any(.records.value.records[]; .level == "INFO")' \
+  <<<"$(operator_call GET /operator/system/sip/log)" >/dev/null ||
+  fail "filtering siphon-sip's log consumed the records it filtered out"
+# A warning really is in there, so "no info records" above is a filter working and not an empty ring: this
+# stack logs the TLS-certificate warning at start-up, every run.
+jq -e 'any(.records.value.records[]; .level == "WARN" or .level == "ERROR")' <<<"$sip_warnings" >/dev/null ||
+  fail "siphon-sip's filtered log is empty, so the filter proves nothing: $sip_warnings"
 
 pbx_log="$(operator_call GET /operator/system/pbx/log)"
 # This process has certainly logged at `info` by now: it printed its setup link and its handshake.

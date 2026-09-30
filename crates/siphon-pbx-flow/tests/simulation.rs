@@ -4967,16 +4967,16 @@ fn publishing_is_refused_for_a_voice_block_that_cannot_be_resolved_to_one_bot() 
 }
 
 #[test]
-fn a_bot_behind_a_greeting_publishes_now_and_is_warned_about() {
-    // The commonest flow anybody will draw: greet the caller, then let the assistant take over. It could
-    // not be drawn at all until siphon-rtp 0.10.0, because the engine refused to take over a leg it had
-    // answered itself (`ws-takeover-not-answered`) and the takeover had to be negotiated in the `200`.
-    // `attach_ws_bridge` now takes the leg off the engine's own pipeline, so the flow publishes.
+fn a_bot_behind_a_greeting_publishes_with_nothing_said_about_it() {
+    // The commonest flow anybody will draw: greet the caller, then let the assistant take over.
     //
-    // It is a warning and not silence because the hand-over carries no profile: the bot gets the leg's own
-    // sample rate and no barge-in, noise suppression or echo cancellation
-    // (`engine/takeover/anchor.rs`: "a runtime attach carries no profile; the uplink processing stays
-    // off"). That is a worse conversation, not a broken one, so the author is told and left to decide.
+    // **It carried a warning until siphon-sip 1.12.0, and the warning is deleted rather than reworded.** It
+    // could not be drawn at all until siphon-rtp 0.10.0, which let the engine take over a leg it had answered
+    // itself; then it published but warned, because the runtime attach carried no media profile and the bot
+    // got the leg's own sample rate with no barge-in, noise suppression or echo cancellation. `stream_start`
+    // takes a `profile` now and the adapter sends the same one the answering path names, so every clause of
+    // what that warning said is false. Proven on the wire rather than read off a changelog: the live e2e
+    // asserts this exact shape's media equals what the answering path reported.
     let answering = [
         (
             "an announcement",
@@ -5017,43 +5017,57 @@ fn a_bot_behind_a_greeting_publishes_now_and_is_warned_about() {
         }
         let flow = end_every_port(&build, &spare, "answered first");
         let validation = validate(&flow, &directory());
-        let warned: Vec<&Issue> = validation.with_code(IssueCode::BotBehindAnAnswer).collect();
-        assert_eq!(
-            warned
-                .iter()
-                .filter_map(|issue| issue.node.as_ref())
-                .collect::<Vec<_>>(),
-            vec![&NodeId::from("ask")],
-            "{what} before a voice block should be warned about: {:#?}",
-            validation.issues
-        );
-        assert_eq!(
-            warned[0].severity,
-            Severity::Warning,
-            "{what}: it works, so it must not block publishing"
-        );
-        // What the warning is for. Naming the answer alone would read as the old refusal and send the
-        // author looking for a fault; what they need is the cost and the one thing they can do about it.
         assert!(
-            warned[0].message.contains("barge-in"),
-            "{what}: {}",
-            warned[0].message
+            validation.issues.is_empty(),
+            "{what} before a voice block is an ordinary flow now: {:#?}",
+            validation.issues
         );
         assert!(
             validation.is_publishable(),
-            "{what} before a voice block is served now: {:#?}",
+            "{what} before a voice block is served: {:#?}",
             validation.issues
         );
     }
+
+    // **The positive control for that emptiness, because "no issues" is otherwise indistinguishable from a
+    // validator that has stopped looking at voice blocks.** The same shape with the voice block naming no
+    // option is still refused, on that node, so the assertions above are the absence of one particular
+    // complaint rather than of all of them.
+    let mut build = Build::new();
+    build.node(
+        "first",
+        Block::Announcement(Announcement {
+            prompt: PromptId::from("closed"),
+        }),
+    );
+    build.node("ask", spoken_menu(&[], 60));
+    build.wire("in", port::NEXT, "first");
+    build.wire("first", port::NEXT, "ask");
+    let flow = end_every_port(
+        &build,
+        &[("ask", port::NO_MATCH), ("ask", port::UNAVAILABLE)],
+        "answered first",
+    );
+    let validation = validate(&flow, &directory());
+    assert_eq!(
+        validation
+            .with_code(IssueCode::NoOptions)
+            .filter_map(|issue| issue.node.as_ref())
+            .collect::<Vec<_>>(),
+        vec![&NodeId::from("ask")],
+        "{:#?}",
+        validation.issues
+    );
 }
 
 #[test]
 fn a_voice_block_after_a_ring_that_nobody_answered_is_allowed() {
-    // The positive control, and a flow worth having: ring the team, and if nobody picks up let the
-    // assistant take it. A ring rings while the caller waits and an answered one ends the flow, so a call
-    // leaving by a failure port was never answered and the bot can still be the thing that answers it.
-    // Without this case the rule above could have been written as "nothing may precede a voice block",
-    // which would have refused the most useful shape there is.
+    // A flow worth having: ring the team, and if nobody picks up let the assistant take it. A ring rings
+    // while the caller waits and an answered one ends the flow, so a call leaving by a failure port was
+    // never answered and the bot is still the thing that answers it.
+    //
+    // It was the positive control for the deleted bot-behind-an-answer warning, and it is kept for what it
+    // still proves on its own: that this shape publishes AND runs, with the bot answering and reporting.
     let mut build = Build::new();
     build.node(
         "team",
@@ -5070,9 +5084,8 @@ fn a_voice_block_after_a_ring_that_nobody_answered_is_allowed() {
     }
     let flow = build.finish();
     let validation = validate(&flow, &directory());
-    assert_eq!(
-        validation.with_code(IssueCode::BotBehindAnAnswer).count(),
-        0,
+    assert!(
+        validation.issues.is_empty(),
         "nothing answered the caller, so the bot still answers it: {:#?}",
         validation.issues
     );
@@ -5089,7 +5102,7 @@ fn a_voice_block_after_a_ring_that_nobody_answered_is_allowed() {
 fn one_voice_block_may_follow_another_because_the_takeover_is_re_pointed() {
     // A voice block answers too, so a naive "has anything answered?" rule would refuse this — and it is
     // exactly the shape that does work, because the engine re-points a takeover at another server without
-    // renegotiating. The rule has to tell "answered with a bot" from "answered without one".
+    // renegotiating, carrying the bridge's whole wire shape across with no renegotiation at all.
     let mut build = Build::new();
     build.node("ask", spoken_menu(&["sales"], 60));
     build.node("sales_bot", voice_bot(120));
@@ -5097,10 +5110,9 @@ fn one_voice_block_may_follow_another_because_the_takeover_is_re_pointed() {
     build.wire("ask", "sales", "sales_bot");
     let flow = build.finish();
     let validation = validate(&flow, &directory());
-    assert_eq!(
-        validation.with_code(IssueCode::BotBehindAnAnswer).count(),
-        0,
-        "a re-point carries the bridge's wire shape across, so there is nothing to warn about: {:#?}",
+    assert!(
+        validation.issues.is_empty(),
+        "a re-point carries the bridge's wire shape across, so there is nothing to say: {:#?}",
         validation.issues
     );
     assert!(validation.is_publishable(), "{:#?}", validation.issues);

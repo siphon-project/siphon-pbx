@@ -34,7 +34,7 @@ use siphon_pbx_core::system::engine::{EngineState, SHOWN_SERIES};
 use siphon_pbx_core::system::logs::Recent;
 use siphon_pbx_core::system::prometheus::{Range, Series};
 use siphon_pbx_core::system::sip_admin::{
-    ADMIN_LOG_NOTE, Bans, Binding, Done, Health, LiveCall, RecentWarnings, SipAdminError,
+    ADMIN_LOG_NOTE, Bans, Binding, Done, Health, LiveCall, RetainedLog, SipAdminError,
 };
 use siphon_pbx_core::{counts, siphon_sip};
 
@@ -154,11 +154,13 @@ pub struct PbxSystem {
 /// A log, and what kind of log it is.
 #[derive(Debug, Clone, Serialize)]
 pub struct SipLog {
-    pub records: Reading<RecentWarnings>,
-    /// What this log is and is not, so nothing has to imply it: siphon-sip's `GET /admin/logs` is a
-    /// warnings-and-above ring of a fixed size that takes no parameters. It is not scrollback.
+    pub records: Reading<RetainedLog>,
+    /// What this log is and is not, so nothing has to imply it: two bounded rings in siphon-sip's own
+    /// memory, emptied by a restart. It is not scrollback.
     pub note: &'static str,
-    /// The ring's size upstream, so the view can say "the last 512 warnings" rather than guessing.
+    /// How many records siphon-sip is configured to retain across both rings, so the view can say what the
+    /// ceiling is rather than guessing. Not the page size: [`RetainedLog::retained`] is what it holds now and
+    /// the page is bounded below both.
     pub capacity: usize,
 }
 
@@ -265,19 +267,25 @@ pub async fn pbx(
     }))
 }
 
-/// siphon-sip's retained warnings.
+/// One page of siphon-sip's retained log.
+///
+/// Takes the same `level` as [`pbx_log`], and for the same reason: siphon-pbx renders `retain_level: info`,
+/// so this log holds the ordinary lines of a call as well as its warnings, and without a filter a busy node's
+/// warnings would sit under them. The filter is passed to siphon-sip rather than applied here, so the page is
+/// the newest records that match.
 pub async fn sip_log(
     State(state): State<AppState>,
     CurrentOperator(_): CurrentOperator,
+    Query(query): Query<LogQuery>,
 ) -> ApiResult<Json<SipLog>> {
     let records = match &state.sip_admin {
-        Some(admin) => Reading::from(admin.recent_warnings().await),
+        Some(admin) => Reading::from(admin.retained_log(query.level.as_deref()).await),
         None => Reading::not_configured(),
     };
     Ok(Json(SipLog {
         records,
         note: ADMIN_LOG_NOTE,
-        capacity: siphon_sip::ADMIN_LOG_RING,
+        capacity: siphon_sip::ADMIN_LOG_WARN_RING + siphon_sip::ADMIN_LOG_RETAIN_RING,
     }))
 }
 
@@ -489,9 +497,11 @@ fn refusal(error: SipAdminError) -> ApiError {
         SipAdminError::Unauthorized | SipAdminError::Unreachable(_) => {
             axum::http::StatusCode::BAD_GATEWAY
         }
-        SipAdminError::LogTailOff { .. } | SipAdminError::Malformed { .. } => {
-            axum::http::StatusCode::BAD_GATEWAY
-        }
+        // Both are siphon-sip saying a feature siphon-pbx always renders is not configured on the process
+        // that answered, which is this deployment's disagreement with itself rather than a bad request.
+        SipAdminError::LogTailOff { .. }
+        | SipAdminError::AutoBanOff { .. }
+        | SipAdminError::Malformed { .. } => axum::http::StatusCode::BAD_GATEWAY,
         // Neither can reach this function today: the System view reads siphon-sip and ends live calls,
         // and nothing it offers refreshes a provisioning source. Mapped rather than left to a catch-all
         // so that exposing a refresh here later cannot answer something misleading by default. Both are

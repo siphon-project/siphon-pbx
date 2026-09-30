@@ -8,7 +8,7 @@
 //!
 //! # The reach of this client is an enumerated list, on purpose
 //!
-//! siphon-sip's admin API at v1.11.1 serves 24 routes. Several of them are things an operator console
+//! siphon-sip's admin API at v1.12.0 registers 23 routes. Several of them are things an operator console
 //! must never be one click away from: `POST /admin/drain` stops siphon-sip admitting new calls,
 //! `POST /admin/script/reload` recompiles the REGISTER script under a running process, and
 //! `POST /admin/gateways/{group}/{destination}/{action}` marks a carrier up or down behind the
@@ -46,19 +46,23 @@ const DEADLINE: Duration = Duration::from_secs(5);
 
 /// The largest answer read from the admin API, after which the read fails rather than truncating.
 ///
-/// Sized from the largest answer that is legitimate. `GET /admin/logs` is at most
-/// [`crate::siphon_sip::ADMIN_LOG_RING`] records; the registration list is one entry per contact, and
-/// siphon-sip's registrar is bounded by `max_contacts` per extension. 2 MiB covers both several times
-/// over and is small enough that a broken endpoint cannot make siphon-pbx hold a page of memory per poll.
+/// Sized from the largest answer that is legitimate. A log read is bounded to [`MAX_LOG_RECORDS`] by the
+/// `limit` it asks for rather than by what siphon-sip happens to retain; the registration list is one entry
+/// per contact, and siphon-sip's registrar is bounded by `max_contacts` per extension. 2 MiB covers both
+/// several times over and is small enough that a broken endpoint cannot make siphon-pbx hold a page of
+/// memory per poll.
 const MAX_ANSWER_BYTES: usize = 2 * 1024 * 1024;
 
-/// The most records this hands on from `GET /admin/logs`, whatever siphon-sip sends.
+/// The page this asks `GET /admin/logs` for, and the ceiling it then applies to what comes back.
 ///
-/// siphon-sip's own ring is [`crate::siphon_sip::ADMIN_LOG_RING`] and it is not configurable, so this
-/// equals it today. It is applied anyway rather than trusted, because the ceiling that matters is the one
-/// on the reading side: a future siphon-sip with a larger ring must not silently become a larger response
-/// for every operator poll.
-pub const MAX_LOG_RECORDS: usize = crate::siphon_sip::ADMIN_LOG_RING;
+/// **This is what keeps a bigger ring upstream from becoming a bigger answer here.** siphon-pbx renders
+/// `retain_level: info`, so siphon-sip retains [`crate::siphon_sip::ADMIN_LOG_WARN_RING`] warnings *plus*
+/// [`crate::siphon_sip::ADMIN_LOG_RETAIN_RING`] lines below them — nine times what an unparameterised read
+/// used to be able to return. So the request carries `limit`, which siphon-sip honours exactly (it keeps the
+/// newest N matching and says `truncated`), and the same number is enforced again on arrival rather than
+/// trusted. Deliberately equal to the warning ring: a page the console draws at once, unchanged from what
+/// this client has always handed on, with the answer-size ceiling above sized for it.
+pub const MAX_LOG_RECORDS: usize = crate::siphon_sip::ADMIN_LOG_WARN_RING;
 
 /// The longest log message, target or field value handed on, in characters.
 ///
@@ -74,12 +78,12 @@ const MAX_LOG_FIELDS: usize = 32;
 /// What siphon-sip's log endpoint is, in the words the console shows.
 ///
 /// Held next to the client rather than written in the view, so the one place that knows the endpoint's
-/// shape is the one place that describes it. It matters because the honest description is unflattering:
-/// there is no way to ask siphon-sip for the rest of its log.
-pub const ADMIN_LOG_NOTE: &str = "siphon-sip keeps its warnings and errors in a ring of a fixed size and \
-     serves no other log. Nothing at info level or below has ever been in it, it cannot be searched or \
-     filtered, and the oldest entries are dropped as new ones arrive. An empty list means siphon-sip has \
-     logged no warning it still holds.";
+/// shape is the one place that describes it. Still unflattering where it should be: this is a bounded ring
+/// in siphon-sip's own memory, not scrollback, and a restart empties it.
+pub const ADMIN_LOG_NOTE: &str = "siphon-sip keeps its recent log in memory and serves no other. It holds \
+     its warnings and errors, and the lines at info level beneath them, dropping the oldest as new ones \
+     arrive; a restart empties it. The level it is retaining is shown beside the lines, so an empty list is \
+     the absence of anything at that level rather than an absence of information.";
 
 /// Why siphon-sip's admin API could not answer, or answered something this does not understand.
 #[derive(Debug, thiserror::Error)]
@@ -108,6 +112,14 @@ pub enum SipAdminError {
     /// siphon-sip's log tail is off, which means its configuration was not rendered by this siphon-pbx.
     #[error("siphon-sip is not serving its log tail: {detail}")]
     LogTailOff { detail: String },
+    /// siphon-sip has no auto-ban store, so there is no list of blocked sources to hold. Not a failure and
+    /// not a missing endpoint: the route answered, and what it said was that the feature is off. Since
+    /// [`crate::siphon_sip::render`] always writes `security.failed_auth_ban`, this means the running
+    /// siphon-sip is not configured by this siphon-pbx.
+    #[error(
+        "siphon-sip is not watching for repeated authentication failures, so it is blocking nothing and holding no list: {detail}"
+    )]
+    AutoBanOff { detail: String },
     /// siphon-sip answered, and said no.
     #[error("siphon-sip answered {status} to {method} {path}: {message}")]
     Refused {
@@ -145,8 +157,8 @@ pub enum AdminRoute {
     Ready,
     /// The curated JSON snapshot: dialogs, transactions, connections, traffic, security counters.
     MetricsJson,
-    /// The retained WARN-and-above ring. Not scrollback: see [`RecentWarnings`].
-    RecentWarnings,
+    /// The retained log rings, filtered and paged. Not scrollback: see [`RetainedLog`].
+    Logs,
     /// Every registered binding, one entry per contact.
     Registrations,
     /// Remove every contact of one address of record.
@@ -172,7 +184,7 @@ impl AdminRoute {
         Self::Health,
         Self::Ready,
         Self::MetricsJson,
-        Self::RecentWarnings,
+        Self::Logs,
         Self::Registrations,
         Self::DropRegistration,
         Self::Bans,
@@ -189,7 +201,7 @@ impl AdminRoute {
             Self::Health
             | Self::Ready
             | Self::MetricsJson
-            | Self::RecentWarnings
+            | Self::Logs
             | Self::Registrations
             | Self::Bans
             | Self::Calls => "GET",
@@ -205,7 +217,7 @@ impl AdminRoute {
             Self::Health => "/admin/health",
             Self::Ready => "/admin/ready",
             Self::MetricsJson => "/admin/metrics.json",
-            Self::RecentWarnings => "/admin/logs",
+            Self::Logs => "/admin/logs",
             Self::Registrations => "/admin/registrations",
             Self::DropRegistration => "/admin/registrations/{aor}",
             Self::Bans => "/admin/bans",
@@ -229,7 +241,7 @@ impl AdminRoute {
             Self::Health
             | Self::Ready
             | Self::MetricsJson
-            | Self::RecentWarnings
+            | Self::Logs
             | Self::Registrations
             | Self::Bans
             | Self::Calls => false,
@@ -243,7 +255,13 @@ enum AdminRequest {
     Health,
     Ready,
     MetricsJson,
-    RecentWarnings,
+    /// The lowest level to return, or every level siphon-sip retained. Carried as a request rather than
+    /// applied after reading, so the page siphon-sip cuts to [`MAX_LOG_RECORDS`] is the newest N records
+    /// that actually match — filtering afterwards would cut to the newest N of everything and then throw
+    /// most of them away, which is how a warning scrolls off a page of `info`.
+    Logs {
+        level: Option<String>,
+    },
     Registrations,
     /// The address of record as siphon-sip printed it in the registration list.
     DropRegistration(String),
@@ -262,7 +280,7 @@ impl AdminRequest {
             Self::Health => AdminRoute::Health,
             Self::Ready => AdminRoute::Ready,
             Self::MetricsJson => AdminRoute::MetricsJson,
-            Self::RecentWarnings => AdminRoute::RecentWarnings,
+            Self::Logs { .. } => AdminRoute::Logs,
             Self::Registrations => AdminRoute::Registrations,
             Self::DropRegistration(_) => AdminRoute::DropRegistration,
             Self::Bans => AdminRoute::Bans,
@@ -285,7 +303,17 @@ impl AdminRequest {
             Self::Health => "/admin/health".to_owned(),
             Self::Ready => "/admin/ready".to_owned(),
             Self::MetricsJson => "/admin/metrics.json".to_owned(),
-            Self::RecentWarnings => "/admin/logs".to_owned(),
+            // `limit` is always sent: it is what bounds the answer, and siphon-sip retains several times
+            // more than this. A level the operator did not choose is left off rather than sent as a word
+            // siphon-sip might not recognise — it rounds an unknown one up to every level, which is the
+            // safe direction but not one to rely on.
+            Self::Logs { level } => match level {
+                Some(level) => format!(
+                    "/admin/logs?limit={MAX_LOG_RECORDS}&level={}",
+                    query_value(level)
+                ),
+                None => format!("/admin/logs?limit={MAX_LOG_RECORDS}"),
+            },
             Self::Registrations => "/admin/registrations".to_owned(),
             Self::DropRegistration(aor) => {
                 format!("/admin/registrations/{}", path_segment(aor))
@@ -322,6 +350,15 @@ fn path_segment(value: &str) -> String {
     out
 }
 
+/// Percent-encode one query-string value.
+///
+/// The same encoding as [`path_segment`] and for the same reason, kept separate because the hazard is a
+/// different one: `&` and `=` in a value would add a parameter rather than break a route, so a word that
+/// reached here unencoded could set a filter nobody asked for.
+fn query_value(value: &str) -> String {
+    path_segment(value)
+}
+
 /// One source `failed_auth_ban` is currently holding, and for how much longer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Ban {
@@ -333,17 +370,17 @@ pub struct Ban {
 
 /// What siphon-sip returned for the bans list.
 ///
-/// **An empty list does not mean the ban store exists and is idle.** siphon-sip answers `[]` both when
-/// nothing is banned and when `failed_auth_ban` is not configured at all, and there is nothing on the
-/// read side of the admin API that tells the two apart — `security.banned_ips` in `metrics.json` is a
-/// plain gauge, so it is `0` in both cases as well. The one thing that does discriminate is the unban
-/// route's own 404 body (`"auto-ban not enabled"` rather than `"not banned"`), which cannot be asked
-/// without picking an address to unban.
+/// **An empty list here means the store exists and nothing is banned, and that is now a fact rather than an
+/// inference.** At v1.12.0 `GET /admin/bans` answers **404** with `auto-ban not enabled` when
+/// `failed_auth_ban` is not configured, which [`SipAdmin::bans`] reads as
+/// [`SipAdminError::AutoBanOff`] — so the two cases never arrive in the same shape and this type only ever
+/// carries the one that is a list. `security.banned_ips` in `metrics.json` discriminates too, as `null`
+/// rather than `0`.
 ///
-/// So this carries the list and says nothing it cannot know. What siphon-pbx *does* know is separate and
-/// local: [`crate::siphon_sip::render`] always writes `security.failed_auth_ban`, so on a siphon-sip this
-/// siphon-pbx configured the store exists and an empty list means nothing is banned. That is stated where
-/// it is true rather than inferred from a zero.
+/// Until 1.12.0 both cases were `[]` and nothing on the read side told them apart, so this type carried the
+/// list and said nothing it could not know, and "nothing is blocked" rested on siphon-pbx having rendered
+/// `security.failed_auth_ban` itself. It still renders it, which is why a live box answers 200; the 404 is
+/// what a siphon-sip somebody else configured now says for itself.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Bans {
     pub banned: Vec<Ban>,
@@ -495,21 +532,31 @@ fn clamp(value: String, limit: usize) -> String {
     out
 }
 
-/// siphon-sip's retained warnings, and what they are not.
+/// One page of siphon-sip's retained log, and what it is not.
 ///
-/// **This is not scrollback and must not be shown as any.** `GET /admin/logs` returns the WARN-and-above
-/// ring only — nothing at `info` or below has ever been in it — it takes no query parameters, and it holds
-/// at most [`MAX_LOG_RECORDS`] records, dropping the oldest. A healthy node answers with an empty list.
+/// **This is not scrollback and must not be shown as any.** siphon-sip holds two bounded rings in its own
+/// memory — the warnings, and the levels beneath them down to the `retain_level` siphon-pbx renders — drops
+/// the oldest as new ones arrive, and starts empty on every restart. This carries the newest
+/// [`MAX_LOG_RECORDS`] of them that matched.
+///
+/// **[`Self::retained_level`] is what makes an empty page readable.** Without it, nothing distinguishes "no
+/// warnings, which is health" from "nothing was kept at all".
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RecentWarnings {
-    /// How many records siphon-sip is holding, before this client's own ceiling.
+pub struct RetainedLog {
+    /// How many records siphon-sip holds across both rings, which is not how many are below: this page is
+    /// bounded and may be filtered. siphon-sip's own count, not a length of what arrived.
     pub retained: usize,
+    /// The lowest level siphon-sip kept, as it reports it: `WARN` when no `retain_level` is configured,
+    /// otherwise that level. Upper case, siphon-sip's own spelling.
+    pub retained_level: String,
     /// How many log-tail streams are attached to siphon-sip right now, out of
     /// [`crate::siphon_sip::ADMIN_LOG_MAX_STREAMS`].
     pub streams: usize,
     /// Oldest first, as siphon-sip orders them.
     pub records: Vec<LogRecord>,
-    /// True when this client cut the list, so the view can say so rather than implying it is everything.
+    /// True when there are older matching records this page does not hold — siphon-sip's own answer, or this
+    /// client's own cut if siphon-sip ever sent more than it was asked for. Either way the view can say the
+    /// page is not all of it.
     pub truncated: bool,
 }
 
@@ -622,10 +669,25 @@ impl SipAdmin {
         })
     }
 
-    /// The sources currently banned. Read [`Bans`] before drawing a zero.
+    /// The sources currently banned, or [`SipAdminError::AutoBanOff`] when siphon-sip is not watching.
     pub async fn bans(&self) -> Result<Bans, SipAdminError> {
+        let request = AdminRequest::Bans;
+        let response = self.send(request.clone()).await?;
+        // 404 here is the ban store not existing, which is a configuration this siphon-pbx did not render —
+        // said as itself rather than as "not found", which would read as a missing endpoint on a siphon-sip
+        // too old to have it. Before v1.12.0 both cases were `[]` and nothing told them apart; see `Bans`.
+        if response.status == 404 {
+            return Err(SipAdminError::AutoBanOff {
+                detail: message_in(&response.body).unwrap_or_else(|| {
+                    "set security.failed_auth_ban in siphon-sip's configuration".to_owned()
+                }),
+            });
+        }
+        if response.status != 200 {
+            return Err(self.refusal(&request, &response));
+        }
         Ok(Bans {
-            banned: self.json(AdminRequest::Bans).await?,
+            banned: self.decode(&request, &response)?,
         })
     }
 
@@ -703,9 +765,16 @@ impl SipAdmin {
         }
     }
 
-    /// siphon-sip's retained warnings, bounded by this client rather than by what siphon-sip sends.
-    pub async fn recent_warnings(&self) -> Result<RecentWarnings, SipAdminError> {
-        let request = AdminRequest::RecentWarnings;
+    /// One page of siphon-sip's retained log, bounded by what this client asks for as well as by what it
+    /// accepts.
+    ///
+    /// `level` is the lowest severity to return; `None` is every level siphon-sip retained. It is passed to
+    /// siphon-sip rather than applied here, so the bounded page is the newest matching records rather than
+    /// the newest records that then mostly get discarded.
+    pub async fn retained_log(&self, level: Option<&str>) -> Result<RetainedLog, SipAdminError> {
+        let request = AdminRequest::Logs {
+            level: level.map(str::to_owned),
+        };
         let response = self.send(request.clone()).await?;
         // 404 here is the log tail being off, which is a configuration this siphon-pbx did not render —
         // said as itself rather than as "not found", which would read as a missing endpoint.
@@ -718,22 +787,25 @@ impl SipAdmin {
             });
         }
         let body: LogsBody = self.decode(&request, &response)?;
-        let retained = body.records.len();
-        let truncated = retained > MAX_LOG_RECORDS;
-        // siphon-sip orders its ring oldest first, so the newest records are at the END. Cutting from the
-        // front would keep the oldest and drop exactly the ones a reader opened the page for. It cannot
-        // happen against siphon-sip 1.11.1, whose ring is this size, which is the reason to get it right
-        // now rather than when a later release makes its ring bigger.
+        // siphon-sip orders its rings oldest first, so the newest records are at the END. Cutting from the
+        // front would keep the oldest and drop exactly the ones a reader opened the page for. The request
+        // carries `limit`, so siphon-sip has already cut the same way; this is the ceiling applied again to
+        // what actually arrived rather than trusted, because the ring upstream is now several times larger
+        // than the page.
         let mut records = body.records;
-        if truncated {
-            records.drain(..retained - MAX_LOG_RECORDS);
+        let over = records.len().saturating_sub(MAX_LOG_RECORDS);
+        if over > 0 {
+            records.drain(..over);
         }
         let records = records.into_iter().map(LogRecord::bounded).collect();
-        Ok(RecentWarnings {
-            retained,
+        Ok(RetainedLog {
+            // siphon-sip's own count of what it holds, not the length of this page: with a filter and a
+            // limit those are different numbers, and the one worth showing is how much there is.
+            retained: body.retained,
+            retained_level: body.retained_level,
             streams: body.streams,
             records,
-            truncated,
+            truncated: body.truncated || over > 0,
         })
     }
 
@@ -801,7 +873,7 @@ impl SipAdmin {
         }
         // 403 on a log route means the same misconfiguration from the other side: siphon-sip has no
         // token at all, so it refuses the sensitive routes outright whatever `protect_reads` says.
-        if response.status == 403 && route == AdminRoute::RecentWarnings {
+        if response.status == 403 && route == AdminRoute::Logs {
             return Err(SipAdminError::LogTailOff {
                 detail: message_in(&response.body).unwrap_or_else(|| {
                     "siphon-sip has no admin.auth.token, so it refuses to serve its log".to_owned()
@@ -826,6 +898,11 @@ impl SipAdmin {
 
     /// siphon-sip's own reason, carried through rather than replaced: `not found`, `not banned`,
     /// `auto-ban not enabled`, `no such call`, `call is gone`, `no B2BUA on this node`.
+    ///
+    /// `auto-ban not enabled` reaches here from lifting a ban, which is an operator's own action and reads
+    /// correctly as a refusal of it. The same words on a *read* of the ban list are a statement about the
+    /// deployment rather than about the request, so they are lifted out before this is reached — see
+    /// [`SipAdmin::bans`].
     fn refusal(&self, request: &AdminRequest, response: &https::Response) -> SipAdminError {
         SipAdminError::Refused {
             status: response.status,
@@ -853,12 +930,28 @@ fn message_in(body: &[u8]) -> Option<String> {
 }
 
 /// What `GET /admin/logs` answers with.
+///
+/// Defaulted throughout for the same reason [`Binding`] is: siphon-sip builds this with `serde_json::json!`,
+/// so a field it stops sending must not stop the page from being read. `retained_level` defaults to what
+/// siphon-sip reports when nothing below WARN is retained, which is the conservative reading of silence.
 #[derive(Deserialize)]
 struct LogsBody {
+    #[serde(default)]
+    retained: usize,
+    #[serde(default = "warn_level")]
+    retained_level: String,
     #[serde(default)]
     streams: usize,
     #[serde(default)]
     records: Vec<LogRecord>,
+    /// siphon-sip's own answer to "is there more before this page".
+    #[serde(default)]
+    truncated: bool,
+}
+
+/// The level siphon-sip retains with no `retain_level` configured, in its own spelling.
+fn warn_level() -> String {
+    "WARN".to_owned()
 }
 
 #[cfg(test)]
@@ -1044,7 +1137,7 @@ mod tests {
             AdminRoute::Health => 0,
             AdminRoute::Ready => 1,
             AdminRoute::MetricsJson => 2,
-            AdminRoute::RecentWarnings => 3,
+            AdminRoute::Logs => 3,
             AdminRoute::Registrations => 4,
             AdminRoute::DropRegistration => 5,
             AdminRoute::Bans => 6,
@@ -1157,7 +1250,7 @@ mod tests {
             (AdminRoute::Unban, "DELETE"),
             (AdminRoute::Calls, "GET"),
             (AdminRoute::HangUpCall, "POST"),
-            (AdminRoute::RecentWarnings, "GET"),
+            (AdminRoute::Logs, "GET"),
             (AdminRoute::MetricsJson, "GET"),
             (AdminRoute::Health, "GET"),
             (AdminRoute::Ready, "GET"),
@@ -1199,6 +1292,182 @@ mod tests {
             AdminRequest::Unban("2001:db8::1".parse().expect("address")).path(),
             "/admin/bans/2001:db8::1"
         );
+    }
+
+    /// A stub siphon-sip: one plain HTTP/1.1 request, answered with `status` and `body`, and a client
+    /// pointed at it plus the request line it read.
+    ///
+    /// Written here rather than reached for from `https`'s own tests because the two want different things:
+    /// that one asserts how a request is framed, this one drives [`SipAdmin`] against answers a real
+    /// siphon-sip gives — a 404 where this client must not say "not found", and the query string it is
+    /// supposed to be sending. Neither is reachable without a socket to answer on.
+    async fn stub_siphon_sip(
+        status: &str,
+        body: impl Into<String>,
+    ) -> (SipAdmin, tokio::sync::oneshot::Receiver<String>) {
+        let body: String = body.into();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the stub");
+        let address = listener
+            .local_addr()
+            .expect("the stub's address")
+            .to_string();
+        let answer = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            // A GET has no body, so the head is the whole request: read until the blank line.
+            let mut seen = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !String::from_utf8_lossy(&seen).contains("\r\n\r\n") {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => seen.extend_from_slice(&buffer[..count]),
+                }
+            }
+            let _ = stream.write_all(&answer).await;
+            let _ = stream.flush().await;
+            let _ = sender.send(String::from_utf8_lossy(&seen).into_owned());
+        });
+        let client =
+            SipAdmin::new(&format!("http://{address}"), "a-token").expect("a client for the stub");
+        (client, receiver)
+    }
+
+    #[tokio::test]
+    async fn a_ban_store_siphon_sip_does_not_have_reads_as_not_watching_rather_than_as_nothing_banned()
+     {
+        // **The behaviour change in siphon-sip 1.12.0, absorbed.** `GET /admin/bans` answers 404 when
+        // `failed_auth_ban` is not configured, where it used to answer `[]` — indistinguishable from the
+        // healthy empty list, which is why the old `Bans` documentation said the two could not be told
+        // apart. Read as a plain refusal this would surface as "siphon-sip answered 404 to GET
+        // /admin/bans", which reads as an endpoint that is not there.
+        let (client, request) = stub_siphon_sip(
+            "404 Not Found",
+            r#"{"error":"auto-ban not enabled","detail":"set security.failed_auth_ban in siphon.yaml"}"#,
+        )
+        .await;
+        let error = client.bans().await.expect_err("404 is not a list of bans");
+        assert!(
+            matches!(&error, SipAdminError::AutoBanOff { detail } if detail.contains("auto-ban not enabled")),
+            "{error}"
+        );
+        // siphon-sip's own words reach the operator, rather than being replaced by ours.
+        assert!(error.to_string().contains("failed_auth_ban"), "{error}");
+        // Not one of the two that mean siphon-sip cannot be reached: it answered, and what it said was that
+        // the feature is off.
+        assert!(!error.is_unreachable(), "{error}");
+        let seen = request.await.expect("the request the stub read");
+        assert!(seen.starts_with("GET /admin/bans HTTP/1.1\r\n"), "{seen}");
+
+        // **The positive control, without which the assertion above proves nothing.** The same call against
+        // a siphon-sip that IS watching has to come back as a list, or "404 becomes AutoBanOff" would pass
+        // just as well for a client that had stopped reading bans at all.
+        let (client, _) = stub_siphon_sip("200 OK", "[]").await;
+        let bans = client.bans().await.expect("an empty list is a reading");
+        assert_eq!(bans, Bans { banned: Vec::new() });
+        let (client, _) =
+            stub_siphon_sip("200 OK", r#"[{"ip":"192.0.2.7","expires_remaining":1740}]"#).await;
+        let bans = client.bans().await.expect("a ban is a reading");
+        assert_eq!(
+            bans.banned,
+            vec![Ban {
+                ip: "192.0.2.7".to_owned(),
+                expires_remaining: 1_740,
+            }]
+        );
+        // And a refusal that is not the 404 is still carried through as one, so widening the 404 arm did not
+        // swallow the rest.
+        let (client, _) = stub_siphon_sip("500 Internal Server Error", r#"{"error":"boom"}"#).await;
+        let error = client.bans().await.expect_err("a 500 is not a list");
+        assert!(
+            matches!(&error, SipAdminError::Refused { status: 500, .. }),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_log_read_asks_for_a_bounded_page_and_hands_the_level_to_siphon_sip() {
+        // The `limit` is what keeps a ring nine times larger than it used to be from becoming a nine-times
+        // larger answer on every operator poll, and the `level` has to travel to siphon-sip rather than be
+        // applied here: filtering after the cut would page the newest records of everything and then discard
+        // most of them, which is how a warning scrolls off a page of `info`.
+        let body = r#"{"retained":3,"retained_level":"INFO","returned":0,"truncated":false,"streams":0,"records":[]}"#;
+        let (client, request) = stub_siphon_sip("200 OK", body).await;
+        client.retained_log(None).await.expect("a page");
+        let seen = request.await.expect("the request the stub read");
+        assert!(
+            seen.starts_with(&format!(
+                "GET /admin/logs?limit={MAX_LOG_RECORDS} HTTP/1.1\r\n"
+            )),
+            "{seen}"
+        );
+
+        let (client, request) = stub_siphon_sip("200 OK", body).await;
+        client.retained_log(Some("warn")).await.expect("a page");
+        let seen = request.await.expect("the request the stub read");
+        assert!(
+            seen.starts_with(&format!(
+                "GET /admin/logs?limit={MAX_LOG_RECORDS}&level=warn HTTP/1.1\r\n"
+            )),
+            "{seen}"
+        );
+
+        // A level is encoded on the way out. Nothing in the console can send this, which is the point: the
+        // encoding is what stops a value from adding a parameter nobody asked for if one ever could.
+        let (client, request) = stub_siphon_sip("200 OK", body).await;
+        client
+            .retained_log(Some("warn&limit=99999"))
+            .await
+            .expect("a page");
+        let seen = request.await.expect("the request the stub read");
+        assert!(seen.contains("&level=warn%26limit%3D99999 "), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn a_log_page_reports_the_level_siphon_sip_retained_and_how_much_it_holds() {
+        // **An empty page is only readable next to the level it is empty of.** This is the field that tells
+        // "no warnings, which is health" from "nothing was retained at all", and `retained` is siphon-sip's
+        // own count rather than the length of the page, which a filter and a limit both make smaller.
+        let (client, _) = stub_siphon_sip(
+            "200 OK",
+            r#"{"retained":812,"retained_level":"INFO","returned":0,"truncated":true,"streams":2,"records":[]}"#,
+        )
+        .await;
+        let page = client.retained_log(Some("warn")).await.expect("a page");
+        assert_eq!(page.retained_level, "INFO");
+        assert_eq!(page.retained, 812);
+        assert_eq!(page.streams, 2);
+        assert!(page.records.is_empty());
+        // siphon-sip's own `truncated`, carried rather than recomputed from the page's length: with a filter
+        // a short page can still have older matching records behind it.
+        assert!(page.truncated);
+
+        // A siphon-sip retaining nothing below WARN says so, and that is the case the field exists to
+        // distinguish — so the two answers must not read the same.
+        let (client, _) = stub_siphon_sip(
+            "200 OK",
+            r#"{"retained":0,"retained_level":"WARN","returned":0,"truncated":false,"streams":0,"records":[]}"#,
+        )
+        .await;
+        let page = client.retained_log(None).await.expect("a page");
+        assert_eq!(page.retained_level, "WARN");
+        assert!(!page.truncated);
+
+        // And a body missing the field is read as the conservative answer rather than as an empty string,
+        // because siphon-sip builds this with `json!` and a field it stopped sending must not make the page
+        // unreadable.
+        let (client, _) = stub_siphon_sip("200 OK", r#"{"records":[]}"#).await;
+        let page = client.retained_log(None).await.expect("a page");
+        assert_eq!(page.retained_level, "WARN");
     }
 
     #[test]
@@ -1337,14 +1606,19 @@ mod tests {
                 snapshot[present]
             );
         }
-        // The one value that shows this came from siphon-sip and not from anything here.
+        // The one value that shows this came from siphon-sip and not from anything here. **This fixture is a
+        // v1.11.1 capture and has not been re-taken**, which is why the number below is a number: the shape
+        // it is here to hold is unchanged, and re-capturing it needs a stack to capture from.
         assert_eq!(snapshot["version"], "1.11.1");
         assert!(snapshot["sip"]["dialogs_active"].is_number());
         // An empty by-label map is a third answer again: no connections, rather than no such gauge. A
         // reader that treated `{}` as absent would report a healthy idle node as unmeasured.
         assert!(snapshot["sip"]["connections"].is_object());
-        // And `security.banned_ips` is a plain number here, which is exactly why it cannot be used to tell
-        // an empty ban list from an unconfigured ban store: it is 0 in both cases. See `Bans`.
+        // `security.banned_ips` is a number here because the stack this was captured from had the ban store
+        // configured, as every stack siphon-pbx renders does. **It is no longer the ungated gauge it was:**
+        // at v1.12.0 it is `auto_ban().is_some().then(…)`, so an unconfigured store serialises `null` like
+        // any other absent subsystem. Nothing reads it to decide whether the store exists — `GET /admin/bans`
+        // answers that for itself now, with a 404; see `Bans`.
         assert!(snapshot["security"]["banned_ips"].is_number());
     }
 
@@ -1383,45 +1657,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_ring_larger_than_this_reads_keeps_the_newest_records_and_says_it_cut_the_list() {
-        // siphon-sip orders its ring oldest first, so cutting from the front would keep the oldest records
-        // and drop exactly the ones a reader opened the page for. Its ring is this size today, so this
-        // guards a later release with a bigger one — the cheap moment to get it right.
-        let mut records = Vec::new();
-        for index in 0..MAX_LOG_RECORDS + 20 {
-            records.push(LogRecord {
-                timestamp_ms: 1_759_000_000_000 + index as u64,
-                level: "WARN".to_owned(),
-                target: "siphon::transport".to_owned(),
-                message: format!("line {index}"),
-                call_id: None,
-                fields: Vec::new(),
-            });
-        }
-        let retained = records.len();
-        let truncated = retained > MAX_LOG_RECORDS;
-        assert!(truncated);
-        records.drain(..retained - MAX_LOG_RECORDS);
-        assert_eq!(records.len(), MAX_LOG_RECORDS);
+    /// A `GET /admin/logs` body carrying `count` records numbered from the oldest, as siphon-sip orders them.
+    fn logs_body_of(count: usize) -> String {
+        let records: Vec<serde_json::Value> = (0..count)
+            .map(|index| {
+                serde_json::json!({
+                    "timestamp_ms": 1_759_000_000_000u64 + index as u64,
+                    "level": "WARN",
+                    "target": "siphon::transport",
+                    "message": format!("line {index}"),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "retained": count,
+            "retained_level": "INFO",
+            "returned": count,
+            "truncated": false,
+            "streams": 0,
+            "records": records,
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn more_records_than_this_reads_keeps_the_newest_and_says_the_page_was_cut() {
+        // **Driven through the real reader, not a copy of its arithmetic.** siphon-sip orders its rings oldest
+        // first, so cutting from the front would keep the oldest records and drop exactly the ones a reader
+        // opened the page for. The request carries `limit`, so siphon-sip has already cut the same way; this
+        // is the ceiling being applied again to what actually arrived, which is what stops a retain ring
+        // several times larger than the page from reaching an operator's browser whole.
+        let (client, _) = stub_siphon_sip("200 OK", logs_body_of(MAX_LOG_RECORDS + 20)).await;
+        let page = client.retained_log(None).await.expect("a page");
+        assert_eq!(page.records.len(), MAX_LOG_RECORDS);
         // The newest survived and the oldest went.
         assert_eq!(
-            records.last().map(|record| record.message.clone()),
+            page.records.last().map(|record| record.message.clone()),
             Some(format!("line {}", MAX_LOG_RECORDS + 19))
         );
         assert_eq!(
-            records.first().map(|record| record.message.clone()),
+            page.records.first().map(|record| record.message.clone()),
             Some("line 20".to_owned())
         );
-        // And a list that fits is not touched at all, so the cut above is the bound and not something
-        // every answer pays.
-        let mut fits: Vec<LogRecord> = records.drain(..3).collect();
-        let before = fits.clone();
-        let retained = fits.len();
-        if retained > MAX_LOG_RECORDS {
-            fits.drain(..retained - MAX_LOG_RECORDS);
-        }
-        assert_eq!(fits, before);
+        // Said, even though siphon-sip's own `truncated` was false in that body: this client cut it, so the
+        // view must not present the page as everything.
+        assert!(page.truncated);
+
+        // And a page that fits is handed on whole and NOT marked cut, or "it truncates" would pass for a
+        // client that always did.
+        let (client, _) = stub_siphon_sip("200 OK", logs_body_of(3)).await;
+        let page = client.retained_log(None).await.expect("a page");
+        assert_eq!(page.records.len(), 3);
+        assert!(!page.truncated);
+        assert_eq!(
+            page.records.first().map(|record| record.message.clone()),
+            Some("line 0".to_owned())
+        );
     }
 
     #[test]

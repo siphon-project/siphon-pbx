@@ -291,7 +291,10 @@ export const api = {
       overview: () => get<SystemInfo>("/operator/system"),
       sip: () => get<SipSystem>("/operator/system/sip"),
       /** siphon-sip's retained warnings. Not scrollback: warnings and errors only, at a fixed size. */
-      sipLog: () => get<SipLog>("/operator/system/sip/log"),
+      /** One page of siphon-sip's retained log, optionally only at `level` or above. The filter is passed on
+       *  to siphon-sip, so the page is the newest records that match rather than the newest of everything. */
+      sipLog: (level?: string) =>
+        get<SipLog>(`/operator/system/sip/log${level ? `?level=${segment(level)}` : ""}`),
       media: () => get<MediaSystem>("/operator/system/media"),
       pbx: () => get<PbxSystem>("/operator/system/pbx"),
       /** siphon-pbx's own ring, optionally only at `level` or above. */

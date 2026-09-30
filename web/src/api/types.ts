@@ -396,19 +396,26 @@ export interface LogRecord {
   fields?: [string, string][];
 }
 
-/** siphon-sip's retained warnings. Not scrollback: the ring holds warnings and errors only, at a fixed
- *  size, and takes no parameters. */
-export interface RecentWarnings {
+/** One page of siphon-sip's retained log. Not scrollback: two bounded rings in siphon-sip's own memory,
+ *  dropping the oldest as new ones arrive and emptied by a restart. */
+export interface RetainedLog {
+  /** How many records siphon-sip holds across both rings, which is not the length of this page: the page is
+   *  bounded and may be filtered. */
   retained: number;
+  /** The lowest level siphon-sip kept, in its own upper-case spelling. **Without this an empty page is
+   *  unreadable**: it is what tells "no warnings, which is health" from "nothing was kept". */
+  retained_level: string;
   streams: number;
   records: LogRecord[];
+  /** There are older matching records this page does not hold. */
   truncated: boolean;
 }
 
 export interface SipLog {
-  records: Reading<RecentWarnings>;
+  records: Reading<RetainedLog>;
   /** What this log is and is not, carried by the API so no view has to invent a description. */
   note: string;
+  /** How many records siphon-sip is configured to retain across both rings. Not the page size. */
   capacity: number;
 }
 
@@ -428,10 +435,9 @@ export interface Ban {
 
 /** The bans siphon-sip holds.
  *
- *  An empty list does not prove the ban store exists and is idle: siphon-sip answers `[]` both when nothing
- *  is banned and when the store is not configured, and nothing on the read side of its admin API tells the
- *  two apart. siphon-pbx always configures the store, which is what lets the view say "nothing is banned"
- *  on a stack it rendered. */
+ *  An empty list here does mean the store exists and nothing is banned. siphon-sip answers 404 when the store
+ *  is not configured at all, which arrives as the reading being unavailable with that reason rather than as an
+ *  empty list — so the two cases never reach this type in the same shape. */
 export interface Bans {
   banned: Ban[];
 }

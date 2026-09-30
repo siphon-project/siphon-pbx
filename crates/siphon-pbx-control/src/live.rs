@@ -155,13 +155,10 @@ impl CallControl for LiveCall {
         })
     }
 
-    fn attach_bot(&self, ws_uri: String) -> VerbFuture<'_> {
+    fn attach_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
-                .command(
-                    "stream_start",
-                    serde_json::json!({ "ws_uri": ws_uri, "mode": "bridge" }),
-                )
+                .command("stream_start", bot_bridge_arguments(caller, &ws_uri))
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -535,14 +532,39 @@ fn anchor_profile(caller: CallerOrigin) -> &'static str {
     }
 }
 
-/// Which bot profile a leg handed to a voice bot is answered with — the same split, for the same reason:
-/// one of our phones signals a LAN address and needs the hint, a carrier signals one its media really
-/// leaves and hinting it would be a guess.
+/// Which bot profile a leg handed to a voice bot carries — the same split, for the same reason: one of our
+/// phones signals a LAN address and needs the hint, a carrier signals one its media really leaves and hinting
+/// it would be a guess.
+///
+/// **One rule for both ways a bot can be given a leg**, whether it answers the call or is attached to one
+/// already answered, so the two cannot drift apart. On the attach path the source hint is the one part of the
+/// profile the engine does not read — the gate is already installed on the existing leg — so the split costs
+/// nothing there and picking a different profile would be a second rule to keep in step with this one.
 fn bot_profile(caller: CallerOrigin) -> &'static str {
     match caller {
         CallerOrigin::RegisteredPhone => PHONE_VOICE_BOT_PROFILE,
         CallerOrigin::Elsewhere => VOICE_BOT_PROFILE,
     }
+}
+
+/// The `stream_start` arguments that hand an already-answered leg to the bot at `ws_uri`.
+///
+/// **`profile` is the whole reason this is a function rather than a literal at the call site.** It names the
+/// same media profile [`bot_profile`] gives the answer path, which is what makes a bot behind a greeting hear
+/// the call exactly as one that answered it does; siphon-sip reads the named profile's answer half and the
+/// engine takes the wire rate and the uplink processing off it. A frame without it leaves the bot on the
+/// engine's defaults: the leg's own narrowband rate, and the canceller, the detector and barge-in all off.
+///
+/// Built by hand rather than through the SDK's `StreamOptions` because the pinned 0.5.0 has no `profile`
+/// field. On the wire it is one JSON key, so carrying it needs no dependency bump.
+fn bot_bridge_arguments(caller: CallerOrigin, ws_uri: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ws_uri": ws_uri,
+        // Named rather than inferred: the same verb serves a tee, and siphon-sip refuses one that names
+        // neither mode.
+        "mode": "bridge",
+        "profile": bot_profile(caller),
+    })
 }
 
 /// The `dial` arguments for ringing `aors` as B-legs, for at most `timeout_ms`.
@@ -697,6 +719,43 @@ mod tests {
         assert_eq!(target["from"], "sip:account@carrier.test");
         assert_eq!(target["p_asserted_identity"], "sip:+15550123@carrier.test");
         assert_eq!(arguments["strategy"], "sequential");
+    }
+
+    #[test]
+    fn a_bot_given_an_already_answered_leg_is_handed_the_same_profile_as_one_that_answers() {
+        // R14, from our side. A runtime attach used to carry no profile at all, so a bot reached behind a
+        // greeting ran at the leg's own narrowband rate with the canceller, the detector and barge-in off,
+        // while the same bot named at answer time got all of them. The whole fix is this one key, so this
+        // test exists to fail the moment it stops being sent.
+        for caller in [CallerOrigin::RegisteredPhone, CallerOrigin::Elsewhere] {
+            let arguments = bot_bridge_arguments(caller, "wss://bot.test/call/abc");
+            assert_eq!(arguments["ws_uri"], "wss://bot.test/call/abc");
+            assert_eq!(arguments["mode"], "bridge");
+            // The point of the test: the attach names exactly what the answer path names, by the same rule.
+            // Compared against `bot_profile` rather than against a literal, so the two cannot be changed
+            // apart — which is the failure this guards, not a particular spelling.
+            assert_eq!(
+                arguments["profile"],
+                serde_json::json!(bot_profile(caller)),
+                "the attach named a different profile from the answer for {caller:?}"
+            );
+        }
+        // And the split itself is real rather than one name twice, so the assertion above is not vacuous.
+        assert_ne!(
+            bot_bridge_arguments(CallerOrigin::RegisteredPhone, "wss://bot.test/x")["profile"],
+            bot_bridge_arguments(CallerOrigin::Elsewhere, "wss://bot.test/x")["profile"]
+        );
+        // Named against the rendered constants as well, because that is the link siphon-sip checks: it
+        // refuses a `profile` no rendered profile has, so a name that drifted from the renderer's would fail
+        // every attach on the wire rather than quietly falling back.
+        assert_eq!(
+            bot_bridge_arguments(CallerOrigin::RegisteredPhone, "wss://bot.test/x")["profile"],
+            serde_json::json!(PHONE_VOICE_BOT_PROFILE)
+        );
+        assert_eq!(
+            bot_bridge_arguments(CallerOrigin::Elsewhere, "wss://bot.test/x")["profile"],
+            serde_json::json!(VOICE_BOT_PROFILE)
+        );
     }
 
     #[test]

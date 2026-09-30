@@ -11485,7 +11485,21 @@ async fn every_panel_says_a_component_is_not_configured_rather_than_reporting_ze
     let note = log.body["note"].as_str().expect("a note");
     assert!(note.contains("warnings"), "{note}");
     assert!(!note.contains("scrollback"), "{note}");
-    assert_eq!(log.body["capacity"], json!(512));
+    // Both rings: the warnings, and the levels beneath them that `retain_level: info` keeps.
+    assert_eq!(
+        log.body["capacity"],
+        json!(
+            siphon_pbx_core::siphon_sip::ADMIN_LOG_WARN_RING
+                + siphon_pbx_core::siphon_sip::ADMIN_LOG_RETAIN_RING
+        )
+    );
+    // A filter is accepted on the way in even with nothing to read, so the parameter is wired rather than
+    // silently dropped by an extractor that does not take one.
+    let filtered = operator
+        .get("/api/v1/operator/system/sip/log?level=warn")
+        .await;
+    assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.body);
+    assert_eq!(filtered.body["records"]["configured"], json!(false));
 
     let series = operator
         .get("/api/v1/operator/system/series/calls_started?hours=1")

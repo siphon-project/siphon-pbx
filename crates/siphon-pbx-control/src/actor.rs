@@ -1426,10 +1426,12 @@ impl Calling<'_> {
     ///     which is why a voice block used to have to be the block that answered, and why a flow that
     ///     greeted the caller first could not be drawn at all.
     ///
-    /// **The third shape is not as good as the first, and the difference is not cosmetic.** A runtime
-    /// attach carries no profile, so the bot's wire falls back to the leg's own PCM rate and noise
-    /// suppression, echo cancellation, voice-activity detection and barge-in are all off. The validator
-    /// warns where a flow can reach one; see [`CallControl::attach_bot`].
+    /// **All three shapes give the bot the same media**, because all three name a media profile chosen from
+    /// the caller's origin by the one rule. That was not true before siphon-sip 1.12.0 and siphon-rtp 0.11.0:
+    /// a runtime attach took no profile, so the third shape ran at the leg's own narrowband rate with noise
+    /// suppression, echo cancellation, voice-activity detection and barge-in all off, and the validator
+    /// warned wherever a flow could reach it. See [`CallControl::attach_bot`] for what it does and does not
+    /// carry across now.
     ///
     /// Every failure here takes the block's `unavailable` port rather than ending the call as a flow
     /// error: a bot that cannot be reached is a thing flows are drawn to cope with, and an organisation
@@ -1535,7 +1537,9 @@ impl Calling<'_> {
             forwarding,
         });
         let outcome = if repointing || attaching_to_the_engines_own_leg {
-            self.control.attach_bot(ws_uri).await
+            // The caller's origin goes to both shapes, because both name a media profile with it: the
+            // answer builds the leg from that profile, the attach reads its bridge settings off it.
+            self.control.attach_bot(self.caller_origin, ws_uri).await
         } else {
             self.control
                 .answer_with_bot(self.caller_origin, ws_uri)
@@ -2452,8 +2456,10 @@ mod tests {
         /// Answered with a bot as the caller's far side: where the caller was (which names the media
         /// profile), and the address the engine was told to dial.
         AnswerWithBot(CallerOrigin, String),
-        /// The takeover moved to another bot, without renegotiating.
-        AttachBot(String),
+        /// A bot given a leg the engine already holds, or a takeover moved to another bot without
+        /// renegotiating. Carries the caller's origin for the same reason `AnswerWithBot` does: it is what
+        /// names the media profile, and since siphon-sip 1.12.0 the attach names one too.
+        AttachBot(CallerOrigin, String),
         DetachBot,
     }
 
@@ -2792,17 +2798,19 @@ mod tests {
             })
         }
 
-        fn attach_bot(&self, ws_uri: String) -> VerbFuture<'_> {
-            self.record(Verb::AttachBot(ws_uri));
+        fn attach_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_> {
+            self.record(Verb::AttachBot(caller, ws_uri));
             let result = self.attach_bot.clone();
-            // **The rate is 8000 here and 16000 on the answering path, deliberately.** A runtime attach
-            // carries no profile, so the engine falls back to the leg's own PCM rate rather than the
-            // 16 kHz wire the voice-bot profile asks for. A fake that reported 16000 on both would be
-            // more generous than the wire and would hide the one thing that distinguishes the two paths.
+            // **The rate is the answering path's, because the attach now carries the same profile.** It was
+            // 8000 here while a runtime attach took no profile and the engine fell back to the leg's own PCM
+            // rate; siphon-sip 1.12.0 and siphon-rtp 0.11.0 read the named profile's answer half on both
+            // paths, so a fake that still said 8000 would be modelling a defect that is fixed. The live e2e
+            // is what proves the rate rather than this, for exactly the reason the old comment gave: a fake
+            // can only ever agree with whoever wrote it.
             let follow = if result.is_ok() {
                 let mut events = vec![CallInput::VoiceBotAttached {
                     stream_id: "ws-test-2".to_owned(),
-                    sample_rate: 8_000,
+                    sample_rate: 16_000,
                 }];
                 events.extend(self.bot_events());
                 events
@@ -3046,7 +3054,7 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::AnswerWithBot(_, uri) | Verb::AttachBot(uri) => Some(uri),
+                    Verb::AnswerWithBot(_, uri) | Verb::AttachBot(_, uri) => Some(uri),
                     _ => None,
                 })
                 .collect()
@@ -5680,16 +5688,23 @@ mod tests {
             "the call is already answered, so nothing may answer it again: {:?}",
             finished.verbs
         );
-        assert_eq!(
-            finished
-                .verbs
-                .iter()
-                .filter(|verb| matches!(verb, Verb::AttachBot(_)))
-                .count(),
-            1,
-            "the bot is given the engine's own leg, once: {:?}",
-            finished.verbs
-        );
+        let attaches: Vec<&Verb> = finished
+            .verbs
+            .iter()
+            .filter(|verb| matches!(verb, Verb::AttachBot(_, _)))
+            .collect();
+        let [Verb::AttachBot(caller, _)] = attaches.as_slice() else {
+            panic!(
+                "the bot is given the engine's own leg, once: {:?}",
+                finished.verbs
+            );
+        };
+        // **The caller's origin travels with the attach too, and that is R14's fix from our side.** It is
+        // what names the media profile, and the profile is what gives a bot behind a greeting the same wire
+        // rate, canceller, detector and barge-in as one that answered. The answering path asserts the same
+        // value in `a_spoken_menu_answers_with_the_bot_as_the_callers_far_side_and_routes_on_its_report`, so
+        // the pair is what says the two paths agree rather than each being plausible alone.
+        assert_eq!(*caller, CallerOrigin::RegisteredPhone);
         // And the greeting really played first, so this is the shape it claims to be rather than a flow
         // that skipped the prompt.
         let played = finished
@@ -5700,7 +5715,7 @@ mod tests {
         let attached = finished
             .verbs
             .iter()
-            .position(|verb| matches!(verb, Verb::AttachBot(_)))
+            .position(|verb| matches!(verb, Verb::AttachBot(_, _)))
             .expect("the bot is attached");
         assert!(played < attached, "{:?}", finished.verbs);
         let [record] = finished.records.as_slice() else {
@@ -6091,7 +6106,7 @@ mod tests {
         let repoints = finished
             .verbs
             .iter()
-            .filter(|verb| matches!(verb, Verb::AttachBot(_)))
+            .filter(|verb| matches!(verb, Verb::AttachBot(_, _)))
             .count();
         assert_eq!(answers, 1, "answered once: {:?}", finished.verbs);
         assert_eq!(repoints, 1, "and re-pointed once: {:?}", finished.verbs);
@@ -6103,7 +6118,7 @@ mod tests {
             .verbs
             .iter()
             .filter_map(|verb| match verb {
-                Verb::AnswerWithBot(_, uri) | Verb::AttachBot(uri) => Some(uri),
+                Verb::AnswerWithBot(_, uri) | Verb::AttachBot(_, uri) => Some(uri),
                 _ => None,
             })
             .collect();

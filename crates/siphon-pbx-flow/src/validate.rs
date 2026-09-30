@@ -86,7 +86,6 @@ pub enum IssueCode {
     UnknownVoiceBot,
     AmbiguousVoiceBot,
     BotUnderATranscript,
-    BotBehindAnAnswer,
 }
 
 /// One problem found in a flow.
@@ -165,7 +164,6 @@ pub fn validate(flow: &Flow, directory: &dyn Directory) -> Validation {
         check_block(&node.id, &node.block, directory, &mut validation);
     }
     check_own_mailboxes(flow, &nodes, &reached, directory, &mut validation);
-    warn_about_a_bot_behind_an_answer(flow, &nodes, &reached, &mut validation);
     check_no_voice_block_under_a_transcript(flow, &nodes, &reached, &mut validation);
     validation
 }
@@ -533,95 +531,9 @@ fn check_no_voice_block_under_a_transcript(
     }
 }
 
-/// Whether a call arriving from this block reaches a voice block on the engine's own leg rather than
-/// unanswered, which is what makes the bot behind it a runtime attach.
-///
-/// Derived from [`BlockKind::answers_the_call`] rather than listed again beside it, and a voice block is
-/// excluded deliberately: bot-to-bot is a *re-point*, which carries the bridge's whole wire shape across,
-/// so it costs nothing and is not what this warns about. Keeping it as a derivation means a new block that
-/// answers is classified once, in the model.
-fn answered_by_something_that_is_not_a_bot(kind: BlockKind) -> bool {
-    kind.answers_the_call() && !is_a_voice_block(kind)
-}
-
 /// Whether this block hands the caller to a bot.
 fn is_a_voice_block(kind: BlockKind) -> bool {
     matches!(kind, BlockKind::VoiceBot | BlockKind::VoiceMenu)
-}
-
-/// Warn where a call can reach a voice block with the caller already answered by something that is not a
-/// bot, because the bot there runs on the media engine's bare defaults.
-///
-/// **This was an error until siphon-rtp 0.10.0, and it is a warning now rather than nothing at all.** The
-/// engine used to refuse a takeover of a leg it had answered itself (`ws-takeover-not-answered`), so a
-/// voice block had to be the block that answered the call and the commonest flow anybody would draw —
-/// greet the caller, then let the assistant take over — could not be drawn. `attach_ws_bridge` now takes
-/// the leg off the engine's own pipeline, so it works.
-///
-/// What it does not do is carry a profile. A takeover negotiated on the answer is configured by the media
-/// profile the answer names; a runtime attach takes none, and the engine says so where it builds one:
-///
-/// > a runtime attach carries no profile; the uplink processing stays off, as on a relay takeover
-///
-/// So a bot behind a greeting gets the leg's own PCM rate instead of the wire rate the voice-bot profile
-/// asks for, and no noise suppression, echo cancellation, voice-activity detection or barge-in. Barge-in
-/// and the detector are how a bot knows the caller has stopped talking and how it stops when the caller
-/// starts, so this is a worse conversation and not a cosmetic difference — but it is a working call, and
-/// refusing to publish a flow that works would be the wrong answer. The author is told, on the canvas,
-/// with the one thing they can do about it.
-///
-/// A forward walk to a fixed point over the reachable graph, the same shape as [`ringing_extensions`]: each
-/// node starts at "not answered" and only ever gains the possibility, so a loop settles.
-fn warn_about_a_bot_behind_an_answer(
-    flow: &Flow,
-    nodes: &BTreeMap<&NodeId, &Block>,
-    reached: &BTreeSet<&NodeId>,
-    validation: &mut Validation,
-) {
-    let entries: BTreeSet<&NodeId> = flow.entries().map(|node| &node.id).collect();
-    // Per node: may a call arrive here already answered by a block that is not a voice block?
-    let mut answered: BTreeMap<&NodeId, bool> =
-        flow.nodes.iter().map(|node| (&node.id, false)).collect();
-    loop {
-        let mut changed = false;
-        for node in &flow.nodes {
-            if entries.contains(&node.id) || !reached.contains(&node.id) {
-                continue;
-            }
-            let arriving = flow.edges.iter().any(|edge| {
-                edge.to == node.id
-                    && reached.contains(&edge.from)
-                    && nodes.get(&edge.from).is_some_and(|block| {
-                        answered_by_something_that_is_not_a_bot(block.kind())
-                            || answered.get(&edge.from).copied().unwrap_or(false)
-                    })
-            });
-            if answered.get(&node.id) != Some(&arriving) {
-                answered.insert(&node.id, arriving);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    for node in &flow.nodes {
-        if !is_a_voice_block(node.block.kind()) || !reached.contains(&node.id) {
-            continue;
-        }
-        if answered.get(&node.id).copied().unwrap_or(false) {
-            validation.warning(
-                IssueCode::BotBehindAnAnswer,
-                Some(&node.id),
-                "a call can reach this block with the caller already answered, so the bot is given a leg \
-                 the media engine is already holding. That works, but such a hand-over carries no media \
-                 settings: the bot hears the call at the line's own sample rate, with no noise \
-                 suppression, no echo cancellation and no barge-in, so it cannot tell when the caller has \
-                 stopped talking or stop when they start. Let the bot say the greeting itself to avoid it"
-                    .to_owned(),
-            );
-        }
-    }
 }
 
 /// A cycle made only of instant blocks would loop without ever waiting for the caller. Find one with

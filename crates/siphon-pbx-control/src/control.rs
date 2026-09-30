@@ -181,21 +181,30 @@ pub trait CallControl: Send + Sync + 'static {
     /// engine's own pipeline has its leg taken off that pipeline, keeping its transport and its keys, and
     /// [`Self::detach_bot`] gives it back.
     ///
-    /// **A bot attached this way runs on the engine's defaults, not on our voice-bot profile, and that is
-    /// a real difference rather than a detail.** A runtime attach carries no profile — neither
-    /// `stream_start {mode: "bridge"}` nor the engine's `attach_ws_bridge` takes one
-    /// (`engine/takeover/anchor.rs`, "a runtime attach carries no profile; the uplink processing stays
-    /// off") — so the wire falls back to the leg's own PCM rate and noise suppression, echo cancellation,
-    /// voice activity detection and barge-in are all off. Barge-in and the detector are how a bot knows
-    /// when the caller stopped and how it stops when the caller starts, so a bot behind a greeting holds
-    /// a measurably worse conversation than one that answered. The validator warns where a flow can
-    /// reach one; the fix is upstream, and until it lands the way to avoid it is to let the bot speak the
-    /// greeting itself.
+    /// **The bot gets the same media it would have got by answering, and `caller` is what makes that true.**
+    /// `stream_start {mode: "bridge"}` takes a `profile` since siphon-sip 1.12.0, resolved to the named
+    /// profile's **answer half** — literally the flags [`Self::answer_with_bot`] hands `answer_local` — and
+    /// the engine reads the same four things off it either way: the wire sample rate, noise suppression, the
+    /// echo settings and the voice-activity / barge-in configuration
+    /// (`WsBridgeProcessing::from_profile`, siphon-rtp 0.11.0, "nothing else in the profile is read"). So the
+    /// same profile is named here as there, by the same rule, and a bot behind a greeting holds the same
+    /// conversation as one that answered the call.
+    ///
+    /// Until those releases a runtime attach carried no profile at all, so the wire fell back to the leg's
+    /// own PCM rate with noise suppression, echo cancellation, the detector and barge-in all off. That was
+    /// measured live rather than inferred — 8 kHz on this path against 16 kHz on the answer's — and it is
+    /// what the e2e still asserts, now for the two paths agreeing.
+    ///
+    /// **One difference does remain, and it is the leg's rather than the bot's.** A call the flow already
+    /// answered keeps the ingress source gate its anchor profile set, not the `symmetric` one the voice-bot
+    /// profile carries, because the leg was built before the bot was named and the attach does not rebuild
+    /// it. That gate is the one the greeting was already heard through, so it is not a new failure mode, and
+    /// an unknown profile name is refused before anything is sent rather than silently ignored.
     ///
     /// Refused while a recording, a WebSocket tee, a SIPREC subscription, a DTMF block, echo or an
     /// interception runs on the pipeline (`ws-takeover-anchor-busy`), because handing the leg away would
     /// stop it silently.
-    fn attach_bot(&self, ws_uri: String) -> VerbFuture<'_>;
+    fn attach_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_>;
     /// Take the bot off the call and put the caller back on the media engine's own pipeline, so prompts,
     /// keypresses, recording and a dial work on it again.
     ///

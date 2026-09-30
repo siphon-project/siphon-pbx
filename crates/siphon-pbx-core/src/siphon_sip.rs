@@ -382,22 +382,42 @@ pub const ADMIN_LOG_MAX_STREAMS: usize = 4;
 /// reader that ignores those events silently loses lines.
 pub const ADMIN_LOG_STREAM_QUEUE: usize = 2_048;
 
-/// How many records `GET /admin/logs` can ever return: siphon-sip's WARN-and-above ring, which is fixed
-/// at this size and takes no query parameters.
+/// How many WARN-and-above records siphon-sip retains for `GET /admin/logs`.
 ///
-/// **This is not scrollback and must never be presented as any.** It is the retained warnings and errors
-/// only — nothing at `info` or below is in it at all — so a quiet node answers with an empty list while
-/// being perfectly healthy, and a noisy one has lost everything older than the last 512 warnings.
-pub const ADMIN_LOG_RING: usize = 512;
+/// siphon-sip's own default, rendered explicitly so this constant states what the node is configured with
+/// rather than mirroring a default that could change under us. It is a ring of its own, which is the point:
+/// a busy `info` stream fills [`ADMIN_LOG_RETAIN_RING`] and cannot evict a single warning.
+pub const ADMIN_LOG_WARN_RING: usize = 512;
 
-/// Why siphon-sip would start no admin listener for `value`, or `None` if it would bind it.
+/// The lowest level siphon-sip retains below WARN, so `GET /admin/logs` can answer what happened on a call
+/// after it ended rather than only what went wrong.
 ///
-/// **A startup gate that fails open upstream, which is why it is checked here.** siphon-sip parses
-/// `admin.listen` with `str::parse::<SocketAddr>()` and, on an error, logs `invalid admin.listen address`
-/// and spawns nothing while every other part of the process comes up (`server/mod.rs:2427-2518` at
-/// v1.11.1). Nothing else reports it: the stack is healthy, calls work, and the System view is blank for
-/// a reason no operator can see, because they never see this file. So the shapes a `SocketAddr` does not
-/// accept are refused here, where the message reaches whoever set the value.
+/// **`info` and no lower, deliberately.** Setting this moves log formatting onto every admitted event, and
+/// `debug` would both cost far more and need the node itself running at debug to produce anything. `info` is
+/// the level the interesting lines of a call are logged at — the handover, the dial, the registrations.
+pub const ADMIN_LOG_RETAIN_LEVEL: &str = "info";
+
+/// How many below-WARN records siphon-sip retains, in a ring of its own.
+///
+/// siphon-sip's own default, rendered explicitly for the same reason as [`ADMIN_LOG_WARN_RING`]. **It is
+/// not what any one read returns:** the client asks for a bounded page
+/// (`crate::system::sip_admin`'s own record ceiling), so a larger ring here does not become a larger answer
+/// for every operator poll.
+pub const ADMIN_LOG_RETAIN_RING: usize = 4_096;
+
+/// Why siphon-sip would not start an admin listener for `value`, or `None` if it would bind it.
+///
+/// **This guard is load-bearing for calls, not merely for the console, and must not be relaxed.** At
+/// v1.12.0 siphon-sip refuses an `admin.listen` that is not a `SocketAddr` at configuration load, and a
+/// listener that cannot bind ends the process (`server/admin_start.rs:118-146`: `std::process::exit(1)` on
+/// both the invalid value and a `serve` that stops). So a value this function would have let through is not
+/// a blank System view any more — it is a siphon-sip container that exits on start, which means no
+/// registrations, no trunks and no calls at all. Refusing it here is the only place the reason reaches
+/// whoever set the value, because nobody reads the rendered file.
+///
+/// It was written when the upstream gate failed open: v1.11.1 logged `invalid admin.listen address` and
+/// spawned nothing while the rest of the process came up healthy. Both releases make this check worth
+/// having; the release that ends the process is the one that makes it worth having *more*.
 ///
 /// A `SocketAddr` is an address **and** a port, of either family, with an IPv6 literal bracketed. A bare
 /// port (`:9093`), a bare address (`127.0.0.1`) and a hostname (`localhost:9093`) are each refused by
@@ -1337,11 +1357,11 @@ struct Prometheus<'a> {
 ///
 /// Every field below is set for a reason that changes behaviour rather than for completeness:
 ///
-///   * **`listen` has no default and a bad value is not an error.** siphon-sip parses it at startup and,
-///     on anything that is not a `SocketAddr` literal, logs `invalid admin.listen address` and starts
-///     **no listener** while the rest of the process comes up healthy (`server/mod.rs:2516` at v1.11.1).
-///     So a typo here is not a stack that fails to start but a System view that is permanently blank.
-///     [`admin_listen_fault`] refuses such a value here instead, where an operator can be told.
+///   * **`listen` has no default and a bad value ends siphon-sip.** At v1.12.0 anything that is not a
+///     `SocketAddr` literal is refused at configuration load, and a listener that cannot bind exits the
+///     process (`server/admin_start.rs`). So a typo here is a siphon-sip that does not come up — no
+///     registrations and no calls, not merely a blank System view. [`admin_listen_fault`] refuses such a
+///     value while it is still a rendering error an operator can be shown.
 ///   * **`auth.protect_reads` is not optional.** It defaults to **false**, and a token alone gates only
 ///     the mutating routes — every `GET` under `/admin`, and the `/metrics` this listener also serves,
 ///     would stay open to anything that can reach the port. That includes the registration list, which
@@ -1396,14 +1416,26 @@ struct AdminUi {
 /// The live log tail. On, because it is the only log surface siphon-sip has — there is no file and no
 /// syslog sink — and because siphon-pbx runs as a uid that cannot read the daemon's container logs.
 ///
-/// `max_streams` is siphon-sip's own default, restated because it is the bound that matters: each stream
-/// holds a queue of [`ADMIN_LOG_STREAM_QUEUE`] records and a fifth concurrent reader is refused 429.
-/// siphon-pbx allows fewer of its own followers than this, so a stream is always left for an operator
-/// asking siphon-sip directly.
+/// Every bound is written out rather than left to a default, because each is memory siphon-sip pins and
+/// none of them is a preference:
+///
+///   * `max_streams` — each stream holds a queue of [`ADMIN_LOG_STREAM_QUEUE`] records and a fifth
+///     concurrent reader is refused 429. siphon-pbx allows fewer of its own followers than this, so a
+///     stream is always left for an operator asking siphon-sip directly.
+///   * `warn_capacity` — [`ADMIN_LOG_WARN_RING`], the warnings and errors, in a ring of their own.
+///   * `retain_level` — [`ADMIN_LOG_RETAIN_LEVEL`]. **Without it the tail is warnings-only**, and a call
+///     that went perfectly leaves nothing behind at all, so an empty answer cannot be told from a node that
+///     logged nothing. siphon-sip reports the level it retained beside the records, which is what lets the
+///     console say which of the two it is showing.
+///   * `retain_capacity` — [`ADMIN_LOG_RETAIN_RING`], sized apart from the warning ring so that turning
+///     `info` on cannot cost a single warning.
 #[derive(Serialize)]
 struct AdminLogTail {
     enabled: bool,
     max_streams: usize,
+    warn_capacity: usize,
+    retain_level: &'static str,
+    retain_capacity: usize,
 }
 
 /// siphon-sip's in-memory SIP capture. Off: see [`Admin`].
@@ -1669,6 +1701,9 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             log_tail: AdminLogTail {
                 enabled: true,
                 max_streams: ADMIN_LOG_MAX_STREAMS,
+                warn_capacity: ADMIN_LOG_WARN_RING,
+                retain_level: ADMIN_LOG_RETAIN_LEVEL,
+                retain_capacity: ADMIN_LOG_RETAIN_RING,
             },
             // siphon-pbx already captures this signalling over HEP, with retention. Off, said outright.
             capture: AdminCapture { enabled: false },
@@ -1843,6 +1878,23 @@ mod tests {
             admin["log_tail"]["max_streams"].as_u64(),
             Some(ADMIN_LOG_MAX_STREAMS as u64)
         );
+        // The retain ring is what makes this a log rather than a list of complaints. Without
+        // `retain_level` siphon-sip formats nothing below WARN at all while nobody is tailing, so an empty
+        // answer could not be told from a node that had logged nothing.
+        assert_eq!(
+            admin["log_tail"]["retain_level"].as_str(),
+            Some(ADMIN_LOG_RETAIN_LEVEL)
+        );
+        // Both capacities written out, because each is memory siphon-sip pins, and in separate rings so
+        // that turning `info` on cannot evict a warning.
+        assert_eq!(
+            admin["log_tail"]["warn_capacity"].as_u64(),
+            Some(ADMIN_LOG_WARN_RING as u64)
+        );
+        assert_eq!(
+            admin["log_tail"]["retain_capacity"].as_u64(),
+            Some(ADMIN_LOG_RETAIN_RING as u64)
+        );
         // Off, and said outright rather than left absent: the release image is built with the `ui`
         // feature, so an undecided key would let the stock image serve a second console.
         assert_eq!(admin["ui"]["enabled"].as_bool(), Some(false));
@@ -1857,9 +1909,8 @@ mod tests {
 
     #[test]
     fn an_admin_address_siphon_sip_would_not_bind_is_refused_here_instead() {
-        // Each of these makes siphon-sip log `invalid admin.listen address` and start no listener while
-        // the rest of the process comes up healthy, so the failure would be a blank System view with
-        // nothing anywhere saying why.
+        // Each of these makes siphon-sip refuse its own configuration and exit, so the failure would be a
+        // stack that never takes a call, with the reason only in a container log nobody is reading.
         for refused in [
             "localhost:9093",
             "siphon-sip:9093",

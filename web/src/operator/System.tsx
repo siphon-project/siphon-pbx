@@ -5,7 +5,7 @@
 // rather than drawing the same set for each:
 //
 //   * siphon-sip has an admin API — registrations, live calls with per-branch outcomes, bans, dialogs,
-//     connections, traffic and security counters — and a ring of its own warnings.
+//     connections, traffic and security counters — and bounded rings of its own recent log.
 //   * siphon-rtp has `/metrics`, `/healthz` and `/readyz` and nothing else. No packet counters, no media
 //     port-window gauge, and no log surface at all. Those three absences are shown as absences.
 //   * siphon-pbx is this process, so its own numbers and its own log need nothing configured.
@@ -118,7 +118,10 @@ export function SystemPage() {
     api.operator.system.registrations().then(keep(setRegistrations), () => {});
     api.operator.system.calls().then(keep(setCalls), () => {});
     api.operator.system.bans().then(keep(setBans), () => {});
-    api.operator.system.sipLog().then(keep(setSipLog), () => {});
+    // One level for both logs, because the two panes sit above one another and reading a call means reading
+    // them together. siphon-sip retains info as well as its warnings, so without the filter a busy node's
+    // warnings sit under its ordinary lines.
+    api.operator.system.sipLog(level || undefined).then(keep(setSipLog), () => {});
     api.operator.system.pbxLog(level || undefined).then(keep(setPbxLog), () => {});
     for (const graph of GRAPHS) {
       api.operator.system.series(graph.series, hours).then(
@@ -375,9 +378,9 @@ export function SystemPage() {
               {(held) =>
                 held.banned.length === 0 ? (
                   <Empty title="Nothing is blocked">
-                    No source has failed authentication often enough to be blocked. siphon-pbx always
-                    configures siphon-sip's ban store, so this is nothing blocked rather than nothing
-                    watching.
+                    No source has failed authentication often enough to be blocked. siphon-sip is watching:
+                    it says so for itself, and a siphon-sip with no ban store at all reads as unavailable
+                    here rather than as an empty list.
                   </Empty>
                 ) : (
                   <div className="stack-tight">
@@ -414,25 +417,30 @@ export function SystemPage() {
 
         {section === "logs" ? (
           <div className="stack">
+            {/* One control for both logs. Reading a call means reading them next to each other, and both
+                sides take the same filter, so two of these would only ever be set to the same thing. */}
+            <div className="panel-head">
+              <h2>Logs</h2>
+              <div className="seg" style={{ width: 260, marginLeft: "auto" }}>
+                {[
+                  { value: "", label: "Everything" },
+                  { value: "warn", label: "Warnings" },
+                  { value: "error", label: "Errors" },
+                ].map((choice) => (
+                  <button
+                    key={choice.value}
+                    type="button"
+                    className={level === choice.value ? "on" : ""}
+                    onClick={() => setLevel(choice.value)}
+                  >
+                    {choice.label}
+                  </button>
+                ))}
+              </div>
+            </div>
             <div className="card panel stack">
               <div className="panel-head">
                 <h2>siphon-pbx</h2>
-                <div className="seg" style={{ width: 260, marginLeft: "auto" }}>
-                  {[
-                    { value: "", label: "Everything" },
-                    { value: "warn", label: "Warnings" },
-                    { value: "error", label: "Errors" },
-                  ].map((choice) => (
-                    <button
-                      key={choice.value}
-                      type="button"
-                      className={level === choice.value ? "on" : ""}
-                      onClick={() => setLevel(choice.value)}
-                    >
-                      {choice.label}
-                    </button>
-                  ))}
-                </div>
               </div>
               {pbxLog ? (
                 <>
@@ -460,27 +468,31 @@ export function SystemPage() {
                   </p>
                   <Reads
                     reading={sipLog.records}
-                    notConfigured="siphon-sip's admin API is not configured, so its warnings cannot be read."
+                    notConfigured="siphon-sip's admin API is not configured, so its log cannot be read."
                   >
-                    {(warnings) => (
+                    {(log) => (
                       <>
-                        {/* Said outright: siphon-pbx cut the list, so what is below is not all of it. */}
-                        {warnings.truncated ? (
+                        {/* Said outright: there are older matching lines this page does not hold. */}
+                        {log.truncated ? (
                           <div className="notice warn">
                             <Icon name="warning" />
                             <span>
-                              siphon-sip sent more than the {sipLog.capacity} lines siphon-pbx reads, so
-                              the oldest of them are not shown.
+                              siphon-sip is holding {log.retained.toLocaleString("en-GB")} lines, more than
+                              siphon-pbx reads in one page, so the oldest of them are not shown.
                             </span>
                           </div>
                         ) : null}
-                        {warnings.streams > 0 ? (
-                          <span className="faint" style={{ fontSize: 11.5 }}>
-                            {warnings.streams} live tail{warnings.streams === 1 ? "" : "s"} attached to
-                            siphon-sip right now.
-                          </span>
-                        ) : null}
-                        <Log records={warnings.records} />
+                        {/* **The level siphon-sip actually retained, not the one asked for.** An empty pane
+                            says nothing on its own; with this beside it, it says there is nothing at that
+                            level rather than that nothing happened. */}
+                        <span className="faint" style={{ fontSize: 11.5 }}>
+                          siphon-sip is keeping {log.retained_level} and above, up to {sipLog.capacity}{" "}
+                          lines; it holds {log.retained.toLocaleString("en-GB")} now.
+                          {log.streams > 0
+                            ? ` ${log.streams} live tail${log.streams === 1 ? "" : "s"} attached to it right now.`
+                            : ""}
+                        </span>
+                        <Log records={log.records} />
                       </>
                     )}
                   </Reads>
@@ -540,7 +552,7 @@ function SipPanel({ sip }: { sip: SipSystem | null }) {
       </div>
       <Reads
         reading={sip.health}
-        notConfigured="siphon-sip's admin API is not configured for this siphon-pbx, so nothing about siphon-sip can be read. Its state, its registrations, its live calls and its warnings all come from that API."
+        notConfigured="siphon-sip's admin API is not configured for this siphon-pbx, so nothing about siphon-sip can be read. Its state, its registrations, its live calls and its recent log all come from that API."
       >
         {(health) => (
           <Metrics>
