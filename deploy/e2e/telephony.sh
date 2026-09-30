@@ -137,6 +137,24 @@
 #                                      then plays a prompt to the caller and records a message from it.
 #                                      A stored message with real audio in it can only come from the
 #                                      engine reading the caller's media off a leg it holds again
+#   a bot this PBX runs itself       the flow reaches the deployment's own voice runtime, whose brief
+#                                      carries the organisation's provider configuration and its key; the
+#                                      runtime builds a pipeline from it, the model is asked with the
+#                                      operator's own instructions and the flow's option list, the
+#                                      synthesiser's audio reaches the caller (the engine's own
+#                                      packets_out, not a socket that opened), and the tool call the model
+#                                      makes becomes the report the flow routes on. No API key and no
+#                                      request off this machine: the provider is a fake OpenAI-compatible
+#                                      endpoint in the harness, which works because "any OpenAI-compatible
+#                                      base URL" is a provider kind the product already offers
+#   the same bot, reporting nothing  unavailable, although the model talked. The flow's option list
+#                                      decides and the words do not — and it is the control showing the
+#                                      step above did not pass because every hosted call reaches `sales`
+#   a bot naming a local model       unavailable, with the runtime saying it was built without the models
+#                                      that run in its own process, and the provider never reached at all.
+#                                      Those models are shipped and configurable and have run on no host
+#                                      this project has; the refusal is the half that is provable
+#   a model a hosted bot uses        409 on deleting it, and 204 on deleting one nothing names
 #
 # The offline-ring case proves the dial verb is wired end to end against the real stack (the extension is
 # not registered, so siphon-sip answers "no contact"); the ring group above is the case where a registered
@@ -180,6 +198,15 @@ python_image="python:3.13-alpine@sha256:79e7a9b9ff1cbceff819f856fb374477792a5967
 # what says which bot was dialled.
 BOT_PORT=9101
 SECOND_BOT_PORT=9102
+# Where the deployment's own voice runtime listens, and where the fake AI provider its briefs point at
+# does. Both inside the same shared namespace, clear of the stub bots above (9101-9103) and of every port
+# the stack binds (5060, 5061, 8080, 8081, 8090, 8888, 9060, 9091, 9092, 9109).
+#
+# The runtime is a container of the compose project rather than one started per step, because it is what
+# the voice overlay actually deploys and the point of running it here is to run the deployed thing. The
+# provider is started per step, so what it was asked for is read from a file of that step's own.
+VOICE_RUNTIME_PORT=9111
+PROVIDER_PORT=9112
 # Where the fake carrier's registrar listens, inside the same namespace: clear of every port the stack
 # binds, of the SIPp signalling ports (5070-5086) and of the loopback carrier's 5090.
 REGISTRAR_PORT=5092
@@ -262,6 +289,11 @@ export SIPHON_PBX_MEDIA_BIND="$stack_address:"
 export SIPHON_PBX_MEDIA_PORT_MIN=$media_base
 export SIPHON_PBX_MEDIA_PORT_MAX=$((media_base + 15))
 export PROMETHEUS_PORT="$stack_address:"
+# The voice overlay's own settings. The runtime is built WITHOUT the models that run in its own process:
+# they are gigabytes of wheels, they need a host that can run them, and what this run proves about them is
+# that a runtime built without them refuses a brief asking for one rather than half-serving the call.
+export SIPHON_PBX_VOICE_RUNTIME_PORT="$VOICE_RUNTIME_PORT"
+export SIPHON_PBX_VOICE_LOCAL_MODELS=0
 # The operator address. The organisation answers on office.test; curl sends both names to the port
 # the stack is published on, so no name has to resolve.
 export SIPHON_PBX_PUBLIC_URL=http://pbx.test:8080
@@ -290,12 +322,23 @@ $carrier_mapping
     image: $image
   telephony-ready:
     image: $image
+  voice-runtime:
+    image: siphon-pbx-voice-runtime:$project
 EOF
 operator_cookies="$work/operator-cookies"
 office_cookies="$work/office-cookies"
 
 compose() {
   local layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml")
+  # The voice overlay, in every run. A bot this PBX runs is the one feature here whose whole point is the
+  # container the overlay adds, so testing it without the overlay would test something else. It costs one
+  # image build, cached between runs on its pinned requirements.
+  #
+  # **Before the host-namespace layer, and that order is load-bearing.** `network_mode` is a scalar, so the
+  # last layer naming it wins: with these the other way round the runtime would keep
+  # `service:telephony-net` in the host shape, sit alone in the pause container's namespace, and every call
+  # to a bot this PBX runs would take the flow's unavailable port with the engine's dial reaching nothing.
+  layers+=(-f "$deploy/docker-compose.voice.yml")
   [ "$host_network" = 1 ] && layers+=(-f "$deploy/docker-compose.host.yml")
   docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
 }
@@ -332,6 +375,9 @@ finish() {
   fi
   if [ -n "${second_bot_container:-}" ]; then
     docker rm --force "$second_bot_container" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${provider_container:-}" ]; then
+    docker rm --force "$provider_container" >/dev/null 2>&1 || true
   fi
   # The ringing caller, for the same reason: detached and outside the project, so nothing else finds it.
   if [ -n "${ringing_container:-}" ]; then
@@ -1680,6 +1726,351 @@ api_call DELETE "/flows/$unnamed_voice_flow" >/dev/null
 upsert_stub_bot "After hours" "$SECOND_BOT_PORT" "$second_bot_secret" >/dev/null ||
   fail "with no unnamed voice block left, a second bot was still refused"
 api_call GET /voice-bots | jq -e 'length == 2' >/dev/null || fail "the second bot was not stored"
+
+step "a voice bot this PBX runs itself: the brief carries the organisation's own providers and their key"
+# **The whole vertical slice of a hosted bot, with no API key and no call off this machine.**
+#
+# It is provable because one of the provider kinds the PBX offers is *any* OpenAI-compatible base URL — that
+# is what lets an organisation point a role at its own hardware — so the harness stands one up and points
+# all three jobs of a conversation at it. What that shows, in one call: the flow reaches a bot the
+# deployment runs, the brief carries the organisation's provider configuration **and its credential**, the
+# runtime builds a pipeline from it, the caller's audio crosses the engine's WebSocket, the model decides
+# what to say, the synthesiser's audio reaches the caller, and the tool call the model makes becomes a
+# report the flow routes on.
+#
+# The credential half is a test rather than a hope because the fake provider is started with
+# `--expect-key` and answers 401 to anything else: take the key out of the brief and every request it makes
+# is refused, the pipeline errors, the runtime reports `failed` and the call takes the unavailable port.
+provider_key="e2e-provider-key-$run"
+cp "$here/fake_provider.py" "$work/scenarios/fake_provider.py"
+cp "$here/invite_voice_bot_quick_uac.xml" "$work/scenarios/invite_voice_bot_quick_uac.xml"
+start_fake_provider() {
+  local result="$1"
+  shift
+  provider_container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" "$python_image" \
+    python /scenarios/fake_provider.py --host "$stack_address" --port "$PROVIDER_PORT" \
+    --expect-key "$provider_key" --sample-rate 16000 --result "/out/$result" "$@")"
+  local listening=""
+  for _ in $(seq 40); do
+    if docker logs "$provider_container" 2>&1 | grep "is listening on" >/dev/null; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$listening" ] || {
+    docker logs "$provider_container" 2>&1 | tail -n 20 >&2
+    fail "the fake AI provider did not start listening"
+  }
+}
+stop_fake_provider() {
+  docker logs "$provider_container" >"$work/provider-$1.log" 2>&1 || true
+  docker rm --force "$provider_container" >/dev/null 2>&1 || true
+  provider_container=""
+}
+
+# `--tool-delay` because the flow hangs the call up the moment the report lands: a model that decides in a
+# millisecond leaves the synthesiser no time to be heard, and the assertion below that the caller heard the
+# bot would then be measuring the gap rather than the audio.
+start_fake_provider provider-menu.json --choose sales --tool-delay 3 \
+  --transcript "I want to buy something"
+
+# The organisation's own AI provider, as an administrator would set one up: a base URL and one key, sealed
+# on the way in and never readable again. `local` hosting, because this endpoint is on this machine — which
+# is also what lets the key travel to it at all, since a key may only cross TLS or loopback.
+ai_provider="$(api_call POST /ai/providers "$(jq -cn \
+  --arg url "http://$stack_address:$PROVIDER_PORT" --arg key "$provider_key" '{
+    name: "Own endpoint", kind: "openai-compatible", hosting: "local",
+    base_url: $url, api_key: $key
+  }')" | jq -r .id)"
+[ -n "$ai_provider" ] && [ "$ai_provider" != null ] || fail "the AI provider was not created"
+api_call GET /ai/providers | jq -e --arg id "$ai_provider" \
+  '[.[] | select(.id == $id)] | length == 1 and .[0].has_api_key == true' >/dev/null ||
+  fail "the AI provider did not keep its key"
+
+# One row per job, which is what a hosted bot names: a language model, a recogniser and a voice, all on the
+# one account and the one key. That is the shape the whole feature rests on — a bot gets no credential of
+# its own and no copy of anything.
+ai_model="$(api_call POST /ai/models "$(jq -cn --arg provider "$ai_provider" '{
+  name: "Own model", capability: "language-model", provider_id: $provider, model: "a-small-model"
+}')" | jq -r .id)"
+ai_recogniser="$(api_call POST /ai/models "$(jq -cn --arg provider "$ai_provider" '{
+  name: "Own recogniser", capability: "speech-to-text", provider_id: $provider,
+  model: "whisper-1", language: "en"
+}')" | jq -r .id)"
+# `alloy` rather than a name of the harness's own, and that is a real constraint rather than a detail:
+# pipecat's `v1`-shaped synthesiser checks the voice against the hosted vendor's own list and refuses
+# anything else outright, so a self-hosted endpoint serving a voice of its own cannot be reached through
+# that dialect at all. Cartesia and Deepgram take whatever identifier the account has.
+ai_voice="$(api_call POST /ai/voices "$(jq -cn --arg provider "$ai_provider" '{
+  name: "Own voice", provider_id: $provider, model: "a-voice-model", voice: "alloy"
+}')" | jq -r .id)"
+for identifier in "$ai_model" "$ai_recogniser" "$ai_voice"; do
+  [ -n "$identifier" ] && [ "$identifier" != null ] || fail "an AI model or voice was not created"
+done
+
+# The deployment says it runs bots, which is what makes the hosted kind offerable at all. Without the
+# overlay this answers false and creating one is refused — the air-gap half of the feature.
+api_call GET /voice-runtime | jq -e '.runs_bots == true
+  and (.roles | length == 3)
+  and (.roles | map(select(.role == "speech_to_text")) | .[0].sends | contains("continuously"))
+  and (.roles | map(select(.role == "language_model")) | .[0].can_be_local == false)' >/dev/null ||
+  fail "the deployment does not say it runs voice bots: $(api_call GET /voice-runtime)"
+
+hosted_bot="$(api_call POST /voice-bots "$(jq -cn \
+  --arg model "$ai_model" --arg recogniser "$ai_recogniser" --arg voice "$ai_voice" '{
+    name: "Hosted assistant", kind: "hosted",
+    language_model: $model, speech_to_text: $recogniser, voice: $voice
+  }')" | jq -r .id)"
+[ -n "$hosted_bot" ] && [ "$hosted_bot" != null ] || fail "the hosted voice bot was not created"
+# What the console reads back: no address of its own, no secret of its own, and one role per job naming
+# where that job's audio or text goes. The disclosure sentence comes from the API, so the browser cannot
+# drift from what the code sends.
+api_call GET "/voice-bots/$hosted_bot" | jq -e --arg host "$stack_address" '
+  .kind == "hosted" and (has("endpoint") | not) and .has_secret == false and .is_protected == true
+  and (.roles | length == 3)
+  and (.roles | map(select(.role == "speech_to_text")) | .[0] |
+       .name == "Own recogniser" and .is_local == false and .endpoint_host == $host
+       and (.sends | contains("caller’s voice as audio")))
+  and (.roles | map(select(.role == "text_to_speech")) | .[0].name == "Own voice")' >/dev/null ||
+  fail "the hosted bot did not read back as one: $(api_call GET "/voice-bots/$hosted_bot")"
+
+# The same flow shape the stub bots are tested with, naming the hosted bot instead. One test definition,
+# two kinds of bot: a flow cannot tell them apart, and this is where that claim is paid for.
+hosted_voice_flow="$(publish_flow "$(jq -cn --arg bot "$hosted_bot" '{
+  name: "Hosted spoken menu",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550120"]}},
+    {id: "ask", position: {x: 200, y: 0}, block: {type: "voice_menu", bot: $bot,
+      instructions: "Ask the caller whether this is about buying or about a problem, and report which.",
+      max_secs: 30,
+      options: [{port: "sales", description: "buying something new"},
+                {port: "support", description: "a problem with something they already have"}]}},
+    {id: "chose-sales", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "chose-support", position: {x: 400, y: 100}, block: {type: "hang_up"}},
+    {id: "not-offered", position: {x: 400, y: 200}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 300}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "ask"},
+    {from: "ask", port: "sales", to: "chose-sales"},
+    {from: "ask", port: "support", to: "chose-support"},
+    {from: "ask", port: "no_match", to: "not-offered"},
+    {from: "ask", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+
+engine_lines_before="$(engine_log | wc -l)"
+call_id="e2e-hosted-bot-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5087 -mi "$stack_address" -mp 6087 \
+  -s "+15550120" -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  compose logs --no-color voice-runtime | tail -n 60 >&2
+  fail "the call to the hosted bot's flow did not complete"
+fi
+
+step "the caller heard the hosted bot, and the bot's audio came from the organisation's own provider"
+# **The assertion that this is a working bot and not a socket that opened.** The engine's own per-leg
+# summary counts what it sent to the caller, and on this leg the bot is the only thing that can produce a
+# byte: there is no prompt, no tone and no ringback on a leg a voice block answered with a bot. So
+# `packets_out` is audio the runtime wrote to the WebSocket, and the only source of that is the
+# synthesiser — whose every request is at the fake provider below, with the organisation's key on it.
+hosted_leg=""
+for _ in $(seq 30); do
+  hosted_leg="$(engine_log | tail -n +"$((engine_lines_before + 1))" | grep -E 'leg="near"' || true)"
+  [ -n "$hosted_leg" ] && break
+  sleep 1
+done
+[ -n "$hosted_leg" ] || {
+  compose logs --no-color voice-runtime | tail -n 60 >&2
+  fail "siphon-rtp reported no leg summary for the hosted bot's call"
+}
+hosted_field() { printf '%s\n' "$hosted_leg" | grep -o "$1=[0-9]\+" | cut -d= -f2 | tail -n 1; }
+hosted_in="$(hosted_field packets_in)"
+hosted_out="$(hosted_field packets_out)"
+[ -n "$hosted_in" ] && [ -n "$hosted_out" ] ||
+  fail "siphon-rtp's leg summary is missing the counters this step reads: $hosted_leg"
+[ "$hosted_in" -gt 25 ] ||
+  fail "the caller's audio did not reach the bot at all, so nothing below means anything: $hosted_leg"
+# One spoken turn is over a second of audio at a 20 ms ptime, so a working bot is dozens of packets and a
+# bot that produced nothing is zero. The floor is well under one turn and far above nothing.
+[ "$hosted_out" -gt 25 ] ||
+  fail "the caller heard nothing from the hosted bot: siphon-rtp sent $hosted_out packets to it. A socket \
+that opens and carries no audio is exactly the failure this asserts against: $hosted_leg"
+
+stop_fake_provider menu
+[ -s "$work/provider-menu.json" ] || {
+  compose logs --no-color voice-runtime | tail -n 60 >&2
+  fail "the hosted bot never reached the organisation's AI provider at all"
+}
+provider_seen="$(cat "$work/provider-menu.json")"
+# **Every request carried the key the organisation configured.** This is what makes "credentials reach the
+# bot" proven rather than assumed: the provider was started expecting exactly this key and answers 401 to
+# anything else, so a brief that carried no key, a stale key or somebody else's would show as a 401 here
+# and as silence on the call.
+jq -e --arg key "$provider_key" 'length > 0
+  and all(.[]; .key_presented == $key and .answered != 401)' <<<"$provider_seen" >/dev/null ||
+  fail "the organisation's own key did not reach its provider: $provider_seen"
+# The model was asked, and asked with the operator's own instructions and the flow's own option list. The
+# instructions are the prompt an operator writes, so a bot that ran on a default persona would show here.
+jq -e '[.[] | select(.path == "/v1/chat/completions")] | length > 0
+  and (.[0].model == "a-small-model")
+  and (.[0].system | contains("whether this is about buying or about a problem"))
+  and (.[0].system | contains("buying something new"))
+  and (.[0].tools | index("choose_option") != null)' <<<"$provider_seen" >/dev/null ||
+  fail "the language model was not asked with the block's instructions and options: $provider_seen"
+# And the synthesiser was asked, with the voice the organisation set up, for the words the model chose.
+jq -e '[.[] | select(.path == "/v1/audio/speech")] | length > 0
+  and all(.[]; .voice == "alloy" and .model == "a-voice-model")' <<<"$provider_seen" >/dev/null ||
+  fail "the voice the organisation set up was not the one used: $provider_seen"
+
+step "the hosted bot's report routes the call, and it is the report the flow acts on rather than the words"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$hosted_voice_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "chose-sales"
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "sales"))' \
+  <<<"$record" >/dev/null || fail "the hosted bot's call was kept as $record"
+wait_for_logged siphon-pbx "the caller's audio is on its way to the voice bot" 1
+printf '   (the caller sent %s packets and heard %s; the bot asked its provider %s times and the call left by %s)\n' \
+  "$hosted_in" "$hosted_out" "$(jq -r 'length' <<<"$provider_seen")" \
+  "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
+
+step "a hosted bot whose model names no option leaves by no-match, not by whichever port ran first"
+# The other half of "the flow's option list decides, not the model". The provider is told to answer in
+# words and call nothing, so the model has plenty to say and reports nothing: the deadline passes and the
+# block takes its unavailable port rather than a port the conversation happened to be about.
+#
+# It is also the control for the step above: with a tool call the same flow reached `sales`, so that step
+# did not pass because every hosted call reaches `sales`.
+start_fake_provider provider-silent.json --no-tool-call --say "Certainly, sales can help with that."
+silent_flow="$(publish_flow "$(jq -cn --arg bot "$hosted_bot" '{
+  name: "Hosted menu with a short deadline",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550121"]}},
+    {id: "ask", position: {x: 200, y: 0}, block: {type: "voice_menu", bot: $bot,
+      instructions: "Ask the caller whether this is about buying or about a problem, and report which.",
+      max_secs: 5,
+      options: [{port: "sales", description: "buying something new"},
+                {port: "support", description: "a problem with something they already have"}]}},
+    {id: "chose-sales", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "chose-support", position: {x: 400, y: 100}, block: {type: "hang_up"}},
+    {id: "not-offered", position: {x: 400, y: 200}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 300}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "ask"},
+    {from: "ask", port: "sales", to: "chose-sales"},
+    {from: "ask", port: "support", to: "chose-support"},
+    {from: "ask", port: "no_match", to: "not-offered"},
+    {from: "ask", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+call_id="e2e-hosted-no-report-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_uac.xml -i "$stack_address" -p 5088 -mi "$stack_address" -mp 6088 \
+  -s "+15550121" -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "the call to the silent hosted bot did not complete"
+}
+stop_fake_provider silent
+record="$(call_record "$call_id")"
+jq -e --arg flow "$silent_flow" '.flow_id == $flow and .outcome.node == "no-bot"
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "unavailable"))' \
+  <<<"$record" >/dev/null ||
+  fail "a hosted bot that reported nothing did not take the unavailable port: $record"
+# It really talked: the model was asked and the synthesiser spoke, so this is a bot that said something and
+# chose nothing rather than a bot that never ran.
+jq -e '[.[] | select(.path == "/v1/chat/completions")] | length > 0' \
+  <"$work/provider-silent.json" >/dev/null ||
+  fail "the silent hosted bot never asked its model: $(cat "$work/provider-silent.json")"
+
+step "the local models are not in this image, and a bot asking for one says so instead of half-serving the call"
+# **The honest half of the local-model story, live.** The models that run inside the runtime's own process
+# are shipped and configurable and have never held a call on any host this project has. What is provable
+# without one is the refusal: this image is built without them, so a bot whose voice is a local model is
+# refused by name, the block takes its unavailable port, and nobody gets a call that sounds half-working.
+#
+# The positive control is the step above: the same bot with a configured voice reached `sales` on the same
+# flow shape, so this does not pass because every hosted call fails.
+local_bot="$(api_call POST /voice-bots "$(jq -cn \
+  --arg model "$ai_model" --arg recogniser "$ai_recogniser" '{
+    name: "Hosted assistant with a local voice", kind: "hosted",
+    language_model: $model, speech_to_text: $recogniser, local_voice: "af_heart"
+  }')" | jq -r .id)"
+[ -n "$local_bot" ] && [ "$local_bot" != null ] || fail "a bot with a local voice was not created"
+api_call GET "/voice-bots/$local_bot" | jq -e '
+  (.roles | map(select(.role == "text_to_speech")) | .[0] |
+    .is_local == true and .name == "af_heart" and (has("endpoint_host") | not)
+    and (.sends | contains("leave this machine")))' >/dev/null ||
+  fail "a local voice did not read back as one that sends nothing: $(api_call GET "/voice-bots/$local_bot")"
+start_fake_provider provider-local.json --choose sales
+local_flow="$(publish_flow "$(jq -cn --arg bot "$local_bot" '{
+  name: "Hosted menu with a local voice",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550122"]}},
+    {id: "ask", position: {x: 200, y: 0}, block: {type: "voice_menu", bot: $bot,
+      instructions: "Ask the caller whether this is about buying or about a problem, and report which.",
+      max_secs: 10,
+      options: [{port: "sales", description: "buying something new"},
+                {port: "support", description: "a problem with something they already have"}]}},
+    {id: "chose-sales", position: {x: 400, y: 0}, block: {type: "hang_up"}},
+    {id: "chose-support", position: {x: 400, y: 100}, block: {type: "hang_up"}},
+    {id: "not-offered", position: {x: 400, y: 200}, block: {type: "hang_up"}},
+    {id: "no-bot", position: {x: 400, y: 300}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "ask"},
+    {from: "ask", port: "sales", to: "chose-sales"},
+    {from: "ask", port: "support", to: "chose-support"},
+    {from: "ask", port: "no_match", to: "not-offered"},
+    {from: "ask", port: "unavailable", to: "no-bot"}
+  ]
+}')")"
+call_id="e2e-hosted-local-$run@example.invalid"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_voice_bot_quick_uac.xml -i "$stack_address" -p 5089 -mi "$stack_address" -mp 6089 \
+  -s "+15550122" -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "the call to the hosted bot with a local voice did not complete"
+}
+stop_fake_provider local
+record="$(call_record "$call_id")"
+jq -e --arg flow "$local_flow" '.flow_id == $flow and .outcome.node == "no-bot"
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "unavailable"))' \
+  <<<"$record" >/dev/null ||
+  fail "a bot asking for a model this image does not carry did not take the unavailable port: $record"
+compose logs --no-color voice-runtime | grep -q "built without the models that run in its own process" ||
+  fail "the runtime did not say why it could not serve a local model"
+# And it refused before reaching the provider for anything, which is what "instead of half-serving" means.
+[ ! -s "$work/provider-local.json" ] ||
+  jq -e 'length == 0' <"$work/provider-local.json" >/dev/null ||
+  fail "a call the runtime refused still reached the provider: $(cat "$work/provider-local.json")"
+api_call DELETE "/voice-bots/$local_bot" >/dev/null 2>&1 || true
+api_call DELETE "/flows/$local_flow" >/dev/null 2>&1 || true
+
+step "a model a hosted bot uses cannot be deleted out from under it, and one nothing uses can"
+# The reference guard, with its control. A bot whose recogniser vanished would be a bot with nothing to
+# hear the caller with, and the refusal names the bots rather than surfacing a constraint.
+used="$(office_status_for DELETE "/ai/models/$ai_recogniser" "")"
+[ "$used" = 409 ] || fail "deleting a recogniser a hosted bot uses answered $used, not 409"
+api_call GET "/ai/models" | jq -e --arg id "$ai_recogniser" \
+  '[.[] | select(.id == $id)] | length == 1' >/dev/null ||
+  fail "the recogniser was removed despite the refusal"
+# THE POSITIVE CONTROL: a model nothing names is deleted. So the refusal is about the reference.
+spare_model="$(api_call POST /ai/models "$(jq -cn --arg provider "$ai_provider" '{
+  name: "Spare recogniser", capability: "speech-to-text", provider_id: $provider, model: "whisper-1"
+}')" | jq -r .id)"
+spare_status="$(office_status_for DELETE "/ai/models/$spare_model" "")"
+[ "$spare_status" = 204 ] ||
+  fail "a model no bot uses answered $spare_status rather than being deleted"
 
 step "a phone registers with digest auth against the sip_credentials view; a wrong password is refused"
 password_201="$(api_call POST /extensions/201/credential | jq -r .password)"

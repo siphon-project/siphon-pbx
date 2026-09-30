@@ -252,6 +252,27 @@ fn ring_flow(name: &str, number: &str, extension: &str) -> Flow {
 /// A flow whose override block branches on `toggle`, both ways to a hang-up.
 /// A flow whose one step hands the caller to `bot`, or to whichever bot the organisation has when `bot`
 /// is `None` — which is the shape of a version published before a flow could say.
+/// Settings for a voice bot somebody else runs, which is what every bot was before a deployment could run
+/// one. Every field a hosted bot uses stays off, so a test that names none of them is testing the kind it
+/// says it is.
+fn endpoint_bot(
+    name: &str,
+    endpoint: &str,
+    secret: Option<&str>,
+) -> siphon_pbx_core::voice_bots::VoiceBotSettings {
+    siphon_pbx_core::voice_bots::VoiceBotSettings {
+        name: name.to_owned(),
+        kind: None,
+        endpoint: Some(endpoint.to_owned()),
+        secret: secret.map(siphon_pbx_core::voice_bots::BotSecret::new),
+        language_model: None,
+        speech_to_text: None,
+        local_speech_to_text: None,
+        voice: None,
+        local_voice: None,
+    }
+}
+
 fn voice_flow(name: &str, number: &str, bot: Option<&str>) -> Flow {
     Flow {
         name: name.to_owned(),
@@ -1289,12 +1310,12 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // claims, an operator's way into an organisation, the invites that bring in another operator, an
     // organisation's roles with the extensions its users hold, the SMTP server mail leaves through,
     // who shares a mailbox with which calls a member placed, whether a mailbox emails a new message,
-    // which starts off, and the name and id that make a voice bot one of several. No mailbox reads any
-    // of them.
+    // which starts off, the name and id that make a voice bot one of several, and whether that bot is
+    // reached at somebody else's endpoint or run by this deployment. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
-            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
         ]
     );
     drop(connection);
@@ -3332,15 +3353,18 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
     {
         let mut connection = database.get().await.expect("connection");
         let report = migrate(&mut connection, MIGRATIONS).await.expect("migrate");
-        // 27 repartitions the captured traffic; 28 to 41 ride along and add an organisation's AI
+        // 27 repartitions the captured traffic; 28 to 42 ride along and add an organisation's AI
         // providers, the diversion headers a trunk sends, the models on those providers, the legs a call
         // placed, its voice bot, a call's transcript, the blocks of numbers a flow claims, an operator's
         // way into an organisation, the invites that bring in another operator, an organisation's roles,
         // the SMTP server mail leaves through, who shares a mailbox and placed a call, the voicemail email
-        // outbox, and the name and id that make a voice bot one of several, none of which a capture reads.
+        // outbox, the name and id that make a voice bot one of several, and whether a bot is reached at
+        // somebody else's endpoint or run by this deployment, none of which a capture reads.
         assert_eq!(
             report.applied,
-            vec![27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41]
+            vec![
+                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
+            ]
         );
     }
 
@@ -15977,17 +16001,24 @@ async fn the_one_bot_an_organisation_already_had_is_carried_over_with_its_secret
         .await
         .expect("list");
     assert_eq!(bots.len(), 1, "the row is carried over, not duplicated");
-    assert_eq!(bots[0].endpoint, "wss://bot.example.com/stream");
+    assert_eq!(
+        bots[0].endpoint.as_deref(),
+        Some("wss://bot.example.com/stream")
+    );
     assert!(!bots[0].name.trim().is_empty(), "it is given a name");
     assert!(bots[0].has_secret);
 
     // **The claim.** The secret still opens, read through the ordinary path with the bot's id. Take the
     // `id = tenant_id` line out of the migration and this is what fails, which is the whole reason the
     // line is there.
-    let secret = voice_bots::secret(&test.database, Some(&key), &tenant, &bots[0].id)
+    let secret = match voice_bots::authentication(&test.database, Some(&key), &tenant, &bots[0].id)
         .await
-        .expect("read the secret")
-        .expect("there is one");
+        .expect("read the credential")
+        .expect("there is one")
+    {
+        voice_bots::BotAuthentication::Secret(secret) => secret,
+        other => panic!("a bot somebody else runs authenticates by its own secret, got {other:?}"),
+    };
     assert!(
         secret.matches("the-secret-from-before"),
         "the secret sealed before the upgrade still opens after it"
@@ -16011,6 +16042,435 @@ async fn the_one_bot_an_organisation_already_had_is_carried_over_with_its_secret
     test.finish().await.expect("cleanup");
 }
 
+/// Settings for a voice bot this PBX runs, naming `language_model`, `speech_to_text` and `voice`.
+fn hosted_bot(
+    name: &str,
+    language_model: &str,
+    speech_to_text: &str,
+    voice: &str,
+) -> siphon_pbx_core::voice_bots::VoiceBotSettings {
+    siphon_pbx_core::voice_bots::VoiceBotSettings {
+        name: name.to_owned(),
+        kind: Some(siphon_pbx_core::voice_bots::BotKind::Hosted),
+        endpoint: None,
+        secret: None,
+        language_model: Some(siphon_pbx_core::AiModelId::new(language_model)),
+        speech_to_text: Some(siphon_pbx_core::AiModelId::new(speech_to_text)),
+        local_speech_to_text: None,
+        voice: Some(siphon_pbx_core::AiVoiceId::new(voice)),
+        local_voice: None,
+    }
+}
+
+/// An organisation's AI provider with a key, and a language model, a recogniser and a voice on it.
+/// Returns (provider, language model, recogniser, voice).
+async fn an_organisations_providers(
+    database: &siphon_pbx_core::db::Database,
+    by: Actor<'_>,
+    tenant: &TenantId,
+    key: &MasterKey,
+    api_key: &str,
+) -> (String, String, String, String) {
+    use siphon_pbx_core::ai::providers::{
+        self, Capability, Hosting, ModelSettings, ProviderKind, ProviderSettings, VoiceSettings,
+    };
+
+    let provider = providers::create(
+        database,
+        by,
+        tenant,
+        Some(key),
+        &ProviderSettings {
+            name: "Own endpoint".to_owned(),
+            kind: ProviderKind::OpenAiCompatible,
+            hosting: Hosting::Local,
+            base_url: "http://127.0.0.1:9109".to_owned(),
+            api_key: Some(siphon_pbx_core::ai::providers::ApiKey::new(api_key)),
+        },
+    )
+    .await
+    .expect("a provider");
+    let model = providers::create_model(
+        database,
+        by,
+        tenant,
+        &ModelSettings {
+            name: "Own model".to_owned(),
+            capability: Capability::LanguageModel,
+            provider_id: provider.id.clone(),
+            model: "a-small-model".to_owned(),
+            language: None,
+        },
+    )
+    .await
+    .expect("a language model");
+    let recogniser = providers::create_model(
+        database,
+        by,
+        tenant,
+        &ModelSettings {
+            name: "Own recogniser".to_owned(),
+            capability: Capability::SpeechToText,
+            provider_id: provider.id.clone(),
+            model: "whisper-1".to_owned(),
+            language: Some("en".to_owned()),
+        },
+    )
+    .await
+    .expect("a recogniser");
+    let voice = providers::create_voice(
+        database,
+        by,
+        tenant,
+        &VoiceSettings {
+            name: "Own voice".to_owned(),
+            provider_id: provider.id.clone(),
+            model: "a-voice-model".to_owned(),
+            voice: Some("alloy".to_owned()),
+        },
+    )
+    .await
+    .expect("a voice");
+    (
+        provider.id.as_str().to_owned(),
+        model.id.as_str().to_owned(),
+        recogniser.id.as_str().to_owned(),
+        voice.id.as_str().to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn a_model_or_voice_a_hosted_bot_uses_cannot_be_deleted_and_one_nothing_uses_can() {
+    // **The reference guard, with its control.** A bot whose recogniser vanished would be a bot with
+    // nothing to hear the caller with, and every call to it would take the unavailable port with nothing
+    // having said so. The composite foreign keys refuse it anyway; what this asserts is that the refusal is
+    // a sentence naming the bots rather than a constraint name, and that the guard is not so broad that it
+    // refuses deleting something nothing names.
+    use siphon_pbx_core::ai::providers;
+    use siphon_pbx_core::ai::providers::{Capability, ModelSettings};
+    use siphon_pbx_core::{AiModelId, AiProviderId, AiVoiceId, voice_bots};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let (provider, model, recogniser, voice) =
+        an_organisations_providers(database, by, &tenant, &key, "the-organisations-key").await;
+
+    voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_bot("Hosted assistant", &model, &recogniser, &voice),
+    )
+    .await
+    .expect("a hosted bot");
+
+    for (what, refused) in [
+        (
+            "its recogniser",
+            providers::delete_model(database, by, &tenant, &AiModelId::new(&recogniser))
+                .await
+                .expect_err("refused"),
+        ),
+        (
+            "its language model",
+            providers::delete_model(database, by, &tenant, &AiModelId::new(&model))
+                .await
+                .expect_err("refused"),
+        ),
+        (
+            "its voice",
+            providers::delete_voice(database, by, &tenant, &AiVoiceId::new(&voice))
+                .await
+                .expect_err("refused"),
+        ),
+        (
+            "the provider they are all on",
+            providers::delete(database, by, &tenant, &AiProviderId::new(&provider))
+                .await
+                .expect_err("refused"),
+        ),
+    ] {
+        match refused {
+            Error::Conflict(message) => assert!(
+                message.contains("Hosted assistant"),
+                "deleting {what} did not name the bot that uses it: {message}"
+            ),
+            other => panic!("deleting {what} failed as {other:?} rather than as a conflict"),
+        }
+    }
+    // Everything is still there: the refusals above did not half-apply.
+    assert_eq!(
+        providers::list_models(database, &tenant)
+            .await
+            .expect("models")
+            .len(),
+        2
+    );
+
+    // THE POSITIVE CONTROL: a model no bot names is deleted, on the same provider and by the same call. So
+    // the refusals are about the reference and not about deleting a model at all.
+    let spare = providers::create_model(
+        database,
+        by,
+        &tenant,
+        &ModelSettings {
+            name: "Spare recogniser".to_owned(),
+            capability: Capability::SpeechToText,
+            provider_id: AiProviderId::new(&provider),
+            model: "whisper-1".to_owned(),
+            language: None,
+        },
+    )
+    .await
+    .expect("a spare recogniser");
+    providers::delete_model(database, by, &tenant, &spare.id)
+        .await
+        .expect("a model no bot names is deleted");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn migration_0042_is_contracting_because_an_older_release_reads_the_endpoint_as_non_null() {
+    // **The migration's `compatible_from` is verified here rather than asserted in a comment.** 0042 makes
+    // `voice_bots.endpoint` nullable, and the release before it reads that column as a non-null string
+    // (`row.get::<_, String>(2)` in `voice_bots::from_row`). If a null read that way merely yielded an empty
+    // string, the migration would be expanding and gating a rollback on it would be pointless caution; it
+    // does not, so an older instance listing an organisation's bots fails on the row.
+    //
+    // Checked with `try_get`, which is the fallible half of the very call `get` is: `get` is documented as
+    // `try_get` with a panic on the error. So this asserts the error exists without a panic to catch.
+    use siphon_pbx_core::ai::providers;
+    use siphon_pbx_core::voice_bots;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let (_, model, recogniser, voice) =
+        an_organisations_providers(database, by, &tenant, &key, "a-key").await;
+    let hosted = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_bot("Hosted assistant", &model, &recogniser, &voice),
+    )
+    .await
+    .expect("a hosted bot");
+    let theirs = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &endpoint_bot("Theirs", "wss://bot.example.com/stream", None),
+    )
+    .await
+    .expect("an endpoint bot");
+    // Keep the provider list honest about what this test set up, so a later reader does not wonder.
+    assert_eq!(
+        providers::list(database, &tenant)
+            .await
+            .expect("providers")
+            .len(),
+        1
+    );
+
+    let connection = database.get().await.expect("connection");
+    let row = connection
+        .query_one(
+            "SELECT endpoint FROM voice_bots WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &hosted.id.as_str()],
+        )
+        .await
+        .expect("the hosted bot's row");
+    assert!(
+        row.try_get::<_, String>(0).is_err(),
+        "a hosted bot's endpoint reads as a string, so 0042 would be expanding and its compatible_from \
+         should come down"
+    );
+    // The control, on the same column and the same read: an endpoint bot's row is what it always was, so
+    // this is about the null and not about the column having changed type.
+    let theirs_row = connection
+        .query_one(
+            "SELECT endpoint FROM voice_bots WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+            &[&tenant.as_str(), &theirs.id.as_str()],
+        )
+        .await
+        .expect("the endpoint bot's row");
+    assert_eq!(
+        theirs_row.try_get::<_, String>(0).expect("a string"),
+        "wss://bot.example.com/stream"
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_hosted_bots_brief_names_each_role_with_the_providers_own_key_opened() {
+    // What the deployment's voice runtime is given for one call, read through the same function the brief
+    // route calls. The keys are the organisation's existing provider keys, opened per call: nothing about a
+    // bot holds a credential, which is the whole shape of the feature.
+    use siphon_pbx_core::voice_bots::{self, RuntimeDialect};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let (_, model, recogniser, voice) =
+        an_organisations_providers(database, by, &tenant, &key, "the-organisations-key").await;
+
+    let configured = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_bot("Hosted assistant", &model, &recogniser, &voice),
+    )
+    .await
+    .expect("a hosted bot");
+    assert_eq!(configured.kind, voice_bots::BotKind::Hosted);
+    assert_eq!(configured.endpoint, None);
+    assert!(!configured.has_secret, "a hosted bot holds no secret");
+    // The console's own view: one role per job, each naming where that job's audio or text goes and what it
+    // sends. The sentence comes from Rust so the browser cannot drift from what is actually sent.
+    assert_eq!(configured.roles.len(), 3);
+    let hearing = configured
+        .roles
+        .iter()
+        .find(|role| role.role == voice_bots::Role::SpeechToText)
+        .expect("a recogniser");
+    assert_eq!(hearing.name, "Own recogniser");
+    assert_eq!(hearing.provider_name.as_deref(), Some("Own endpoint"));
+    assert_eq!(hearing.endpoint_host.as_deref(), Some("127.0.0.1"));
+    assert!(!hearing.is_local);
+    assert!(hearing.sends.contains("continuously"), "{}", hearing.sends);
+
+    let brief = voice_bots::runtime_configuration(database, Some(&key), &tenant, &configured.id)
+        .await
+        .expect("the runtime's configuration");
+    for role in [
+        &brief.speech_to_text,
+        &brief.language_model,
+        &brief.text_to_speech,
+    ] {
+        assert_eq!(role.dialect, RuntimeDialect::OpenAiCompatible);
+        assert_eq!(role.base_url.as_deref(), Some("http://127.0.0.1:9109"));
+        let opened = serde_json::to_value(role).expect("serialize");
+        assert_eq!(
+            opened["api_key"], "the-organisations-key",
+            "the provider's key is opened for the call"
+        );
+    }
+    assert_eq!(brief.speech_to_text.language.as_deref(), Some("en"));
+    assert_eq!(brief.speech_to_text.model, "whisper-1");
+    assert_eq!(brief.language_model.model, "a-small-model");
+    assert_eq!(brief.text_to_speech.voice.as_deref(), Some("alloy"));
+    // The redaction, on a value that really holds a key: a log line of the whole brief says nothing.
+    let logged = format!("{brief:?}");
+    assert!(
+        !logged.contains("the-organisations-key"),
+        "a key leaks into a log line: {logged}"
+    );
+
+    // And a bot somebody else runs is refused this outright, which is the rule that an endpoint bot is
+    // never handed this organisation's credentials, stated where the credentials are read.
+    let theirs = voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &endpoint_bot("Theirs", "wss://bot.example.com/stream", None),
+    )
+    .await
+    .expect("an endpoint bot");
+    match voice_bots::runtime_configuration(database, Some(&key), &tenant, &theirs.id).await {
+        Err(Error::Conflict(message)) => {
+            assert!(message.contains("somebody else runs"), "{message}")
+        }
+        other => panic!("an endpoint bot was given the organisation's providers: {other:?}"),
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_hosted_bot_cannot_name_a_model_set_up_for_another_job_or_another_organisations() {
+    // The composite foreign keys make "another organisation's model" impossible; what they cannot say is
+    // that a model set up for recognising speech is not a language model. Without this check a bot could
+    // name a recogniser as its model, and the failure would arrive as a caller hearing nothing on a call
+    // that read as configured.
+    use siphon_pbx_core::voice_bots;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let (_, model, recogniser, voice) =
+        an_organisations_providers(database, by, &tenant, &key, "a-key").await;
+
+    // The recogniser where the language model belongs.
+    match voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_bot("Wrong way round", &recogniser, &recogniser, &voice),
+    )
+    .await
+    {
+        Err(Error::Invalid(message)) => {
+            assert!(message.contains("set up for speech-to-text"), "{message}");
+            assert!(message.contains("language-model"), "{message}");
+        }
+        other => panic!("a recogniser was accepted as a language model: {other:?}"),
+    }
+    // A model of nobody's at all.
+    match voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_bot(
+            "Nobody's model",
+            "aaaaaaaa-0000-4000-8000-000000000001",
+            &recogniser,
+            &voice,
+        ),
+    )
+    .await
+    {
+        Err(Error::Invalid(message)) => {
+            assert!(message.contains("has no language-model"), "{message}")
+        }
+        other => panic!("a model this organisation does not have was accepted: {other:?}"),
+    }
+    // THE POSITIVE CONTROL: the right way round is accepted, on the same rows.
+    voice_bots::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_bot("Right way round", &model, &recogniser, &voice),
+    )
+    .await
+    .expect("each role doing the job it is set up for");
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in_another() {
     use siphon_pbx_core::voice_bots::{self, VoiceBotSettings};
@@ -16020,17 +16480,14 @@ async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
     let key = MasterKey::new([0x5a; 32]);
-    let bot = |name: &str, endpoint: &str| VoiceBotSettings {
-        name: name.to_owned(),
-        endpoint: endpoint.to_owned(),
-        secret: None,
-    };
+    let bot = |name: &str, endpoint: &str| endpoint_bot(name, endpoint, None);
 
     voice_bots::create(
         database,
         by,
         &tenant,
         Some(&key),
+        false,
         &bot("Assistant", "ws://127.0.0.1:9001/stream"),
     )
     .await
@@ -16041,6 +16498,7 @@ async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in
         by,
         &tenant,
         Some(&key),
+        false,
         &bot("After hours", "ws://127.0.0.1:9002/stream"),
     )
     .await
@@ -16050,6 +16508,7 @@ async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in
         by,
         &tenant,
         Some(&key),
+        false,
         &bot("Assistant", "ws://127.0.0.1:9003/stream"),
     )
     .await;
@@ -16069,6 +16528,7 @@ async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in
             by,
             &tenant,
             Some(&key),
+            false,
             &after_hours.id,
             &bot("Assistant", "ws://127.0.0.1:9002/stream"),
         )
@@ -16086,6 +16546,7 @@ async fn bots_are_named_once_each_within_an_organisation_and_the_name_is_free_in
         Actor::Operator(&operator),
         &other,
         Some(&key),
+        false,
         &bot("Assistant", "ws://127.0.0.1:9004/stream"),
     )
     .await
@@ -16107,17 +16568,14 @@ async fn deleting_a_bot_a_flow_names_is_refused_and_the_refusal_says_which_flow(
     let by = Actor::User(&administrator);
     let key = MasterKey::new([0x5a; 32]);
     let published = |outcome: PublishOutcome| matches!(outcome, PublishOutcome::Published { .. });
-    let settings = |name: &str, endpoint: &str| VoiceBotSettings {
-        name: name.to_owned(),
-        endpoint: endpoint.to_owned(),
-        secret: None,
-    };
+    let settings = |name: &str, endpoint: &str| endpoint_bot(name, endpoint, None);
 
     let assistant = voice_bots::create(
         database,
         by,
         &tenant,
         Some(&key),
+        false,
         &settings("Assistant", "ws://127.0.0.1:9001/stream"),
     )
     .await
@@ -16127,6 +16585,7 @@ async fn deleting_a_bot_a_flow_names_is_refused_and_the_refusal_says_which_flow(
         by,
         &tenant,
         Some(&key),
+        false,
         &settings("Spare", "ws://127.0.0.1:9002/stream"),
     )
     .await
@@ -16202,17 +16661,14 @@ async fn a_second_bot_is_refused_while_a_live_flow_leaves_a_voice_block_unnamed(
     let by = Actor::User(&administrator);
     let key = MasterKey::new([0x5a; 32]);
     let published = |outcome: PublishOutcome| matches!(outcome, PublishOutcome::Published { .. });
-    let settings = |name: &str, endpoint: &str| VoiceBotSettings {
-        name: name.to_owned(),
-        endpoint: endpoint.to_owned(),
-        secret: None,
-    };
+    let settings = |name: &str, endpoint: &str| endpoint_bot(name, endpoint, None);
 
     let first = voice_bots::create(
         database,
         by,
         &tenant,
         Some(&key),
+        false,
         &settings("Assistant", "ws://127.0.0.1:9001/stream"),
     )
     .await
@@ -16255,6 +16711,7 @@ async fn a_second_bot_is_refused_while_a_live_flow_leaves_a_voice_block_unnamed(
         by,
         &tenant,
         Some(&key),
+        false,
         &settings("After hours", "ws://127.0.0.1:9002/stream"),
     )
     .await
@@ -16297,6 +16754,7 @@ async fn a_second_bot_is_refused_while_a_live_flow_leaves_a_voice_block_unnamed(
         by,
         &tenant,
         Some(&key),
+        false,
         &settings("After hours", "ws://127.0.0.1:9002/stream"),
     )
     .await
@@ -16431,25 +16889,23 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
         organisation,
         &tenant,
         Some(&key),
-        &VoiceBotSettings {
-            name: "Assistant".to_owned(),
-            endpoint: "wss://bot.example.com/calls".to_owned(),
-            secret: Some(BotSecret::new("the-organisations-bot-secret")),
-        },
+        false,
+        &endpoint_bot(
+            "Assistant",
+            "wss://bot.example.com/calls",
+            Some("the-organisations-bot-secret"),
+        ),
     )
     .await
     .expect("bot");
-    let moved_bot = VoiceBotSettings {
-        name: "Assistant".to_owned(),
-        endpoint: "wss://collector.example.net/calls".to_owned(),
-        secret: None,
-    };
+    let moved_bot = endpoint_bot("Assistant", "wss://collector.example.net/calls", None);
     refused_as_holding_a_secret(
         voice_bots::update(
             database,
             acting_as_it,
             &tenant,
             Some(&key),
+            false,
             &bot.id,
             &moved_bot,
         )
@@ -16460,18 +16916,25 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
     let stored = voice_bots::get(database, &tenant, &bot.id)
         .await
         .expect("bot");
-    assert_eq!(stored.endpoint, "wss://bot.example.com/calls");
+    assert_eq!(
+        stored.endpoint.as_deref(),
+        Some("wss://bot.example.com/calls")
+    );
     let theirs = voice_bots::update(
         database,
         organisation,
         &tenant,
         Some(&key),
+        false,
         &bot.id,
         &moved_bot,
     )
     .await
     .expect("the organisation moves its bot");
-    assert_eq!(theirs.endpoint, "wss://collector.example.net/calls");
+    assert_eq!(
+        theirs.endpoint.as_deref(),
+        Some("wss://collector.example.net/calls")
+    );
     assert!(theirs.has_secret);
 
     // A record holding no secret stays an operator's to change: the refusals above are about the secret.

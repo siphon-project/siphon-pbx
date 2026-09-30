@@ -1,0 +1,378 @@
+"""An OpenAI-compatible AI provider that needs no account, no key and no network beyond this machine.
+
+A voice bot this PBX runs cannot be proven against a real provider: it would need somebody's key in CI,
+and it would bill them per run. It does not have to be. One of the provider kinds the PBX already offers
+is *any* OpenAI-compatible base URL — that is what lets an organisation point a role at its own hardware —
+so a harness can stand one up and point all three of a bot's jobs at it. What that proves is the whole
+vertical slice: the flow reaches the bot, the brief carries the configuration *and the credential*, the
+runtime builds a pipeline from it, audio crosses the engine's WebSocket both ways, and the caller hears a
+reply the model decided on.
+
+    /v1/chat/completions      the language model. Streams one reply, and — when the request carries the
+                              tools the runtime built from the flow's options — a tool call choosing one,
+                              which is what makes the routing half deterministic instead of hoping a model
+                              picks the right word.
+    /v1/audio/transcriptions  the recogniser. Answers with a fixed transcript.
+    /v1/audio/speech          the voice. Answers with linear PCM at the requested rate, so the caller is
+                              audibly spoken to rather than merely connected.
+    /seen                     what this endpoint was asked for, including the credential each request
+                              presented. **This is the assertion that "credentials reach the bot" is
+                              proven rather than assumed.**
+
+Standard library only, on purpose: nothing in this repo pip-installs anything into the harness, no
+container in the stack has Python, and the runtime image is the only place pipecat exists. So this is
+`http.server` and a few handlers.
+
+    python3 fake_provider.py --host 127.0.0.1 --port 9109 --expect-key <the key> \
+        --transcript "I want to buy something" --choose sales --result /tmp/provider.json
+
+`--choose` is the option the tool call names. `--no-tool-call` makes the model answer in words only, which
+is how the harness shows that the PBX routes on a *report* and not on anything the model says out loud.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import struct
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TONE_HZ = 330.0
+"""A steady tone stands in for speech. What matters is that samples arrive and reach the caller; a
+synthesiser that said real words would prove nothing this does not."""
+
+TONE_AMPLITUDE = 0.3
+
+SPEECH_MILLISECONDS = 1200
+"""How much audio one answer is worth. Long enough that the engine's counters are unambiguous, short
+enough that a call does not wait on it."""
+
+
+def tone(milliseconds: int, sample_rate: int) -> bytes:
+    """`milliseconds` of a sine at [`TONE_HZ`], little-endian signed 16-bit mono."""
+    count = max(1, sample_rate * milliseconds // 1000)
+    step = 2.0 * math.pi * TONE_HZ / sample_rate
+    values = [
+        int(TONE_AMPLITUDE * 32767 * math.sin(index * step)) for index in range(count)
+    ]
+    return struct.pack(f"<{count}h", *values)
+
+
+class Provider(ThreadingHTTPServer):
+    """The endpoint, with what it has been asked for."""
+
+    daemon_threads = True
+
+    def __init__(self, address: tuple[str, int], arguments: argparse.Namespace) -> None:
+        super().__init__(address, Handler)
+        self.arguments = arguments
+        self.lock = threading.Lock()
+        self.seen: list[dict[str, object]] = []
+
+    def record(self, entry: dict[str, object]) -> None:
+        with self.lock:
+            self.seen.append(entry)
+            if self.arguments.result:
+                # Written after every request, so a harness that gives up early still has what happened.
+                temporary = self.arguments.result + ".partial"
+                with open(temporary, "w", encoding="utf-8") as file:
+                    json.dump(self.seen, file)
+                os.replace(temporary, self.arguments.result)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    @property
+    def provider(self) -> Provider:
+        assert isinstance(self.server, Provider)
+        return self.server
+
+    def log_message(self, format: str, *args: object) -> None:
+        # One line per request on stdout, so a container log reads as a transcript of the call.
+        sys.stdout.write(f"{self.address_string()} {format % args}\n")
+        sys.stdout.flush()
+
+    def _body(self) -> bytes:
+        length = int(self.headers.get("content-length") or 0)
+        return self.rfile.read(length) if length else b""
+
+    def _presented(self) -> str:
+        """The credential this request carried, however it carried it.
+
+        Both spellings are read rather than only the bearer one: the point of recording this is to show
+        what actually arrived, and a provider client that sent a key some other way would otherwise look
+        like a client that sent none.
+        """
+        authorization = self.headers.get("authorization") or ""
+        if authorization.lower().startswith("bearer "):
+            return authorization[7:].strip()
+        return self.headers.get("x-api-key") or authorization
+
+    def _answer(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("content-type", content_type)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, status: int, body: object) -> None:
+        self._answer(status, json.dumps(body).encode("utf-8"), "application/json")
+
+    def _refuse_a_wrong_key(self, path: str, presented: str) -> bool:
+        """Answer 401 unless the key is the one the organisation configured.
+
+        **This is what makes the credential leg a test rather than a hope.** Take the key out of the brief
+        and every one of these answers 401, the pipeline pushes an error frame, the runtime reports
+        `failed` and the call takes the flow's unavailable port — which is a named failure rather than a
+        call that merely sounds wrong.
+        """
+        expected = self.provider.arguments.expect_key
+        if not expected or presented == expected:
+            return False
+        self.log_message("refusing %s: the credential presented is not the configured one", path)
+        self._json(
+            401,
+            {
+                "error": {
+                    "message": "the credential presented is not the one this endpoint expects",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+        return True
+
+    def do_GET(self) -> None:  # noqa: N802 - the base class spells it this way
+        if self.path.startswith("/seen"):
+            with self.provider.lock:
+                self._json(200, self.provider.seen)
+            return
+        if self.path.startswith("/healthz"):
+            self._json(200, {"status": "ok"})
+            return
+        self._json(404, {"error": {"message": f"no route {self.path}"}})
+
+    def do_POST(self) -> None:  # noqa: N802 - the base class spells it this way
+        path = self.path.split("?")[0]
+        presented = self._presented()
+        body = self._body()
+        entry: dict[str, object] = {
+            "path": path,
+            "key_presented": presented,
+            "content_type": self.headers.get("content-type") or "",
+            "bytes": len(body),
+        }
+        if path == "/v1/chat/completions":
+            self._chat(entry, body, presented)
+        elif path == "/v1/audio/transcriptions":
+            self._transcribe(entry, presented)
+        elif path == "/v1/audio/speech":
+            self._speak(entry, body, presented)
+        else:
+            entry["answered"] = 404
+            self.provider.record(entry)
+            self._json(404, {"error": {"message": f"no route {path}"}})
+
+    def _chat(self, entry: dict[str, object], body: bytes, presented: str) -> None:
+        """The language model. One streamed reply, with a tool call when the runtime offered tools."""
+        try:
+            request = json.loads(body or b"{}")
+        except ValueError:
+            request = {}
+        tools = request.get("tools") or []
+        tool_names = [
+            (tool.get("function") or {}).get("name")
+            for tool in tools
+            if isinstance(tool, dict)
+        ]
+        entry["model"] = request.get("model")
+        entry["tools"] = tool_names
+        # Kept whole, so the harness can assert that the operator's own instructions reached the model and
+        # that the flow's options reached it as an enumeration rather than as prose.
+        entry["messages"] = request.get("messages")
+        entry["system"] = _system_of(request)
+        if self._refuse_a_wrong_key("/v1/chat/completions", presented):
+            entry["answered"] = 401
+            self.provider.record(entry)
+            return
+        arguments = self.provider.arguments
+        choosing = (
+            arguments.choose
+            and not arguments.no_tool_call
+            and any(name == "choose_option" for name in tool_names)
+        )
+        entry["answered"] = 200
+        entry["chose"] = arguments.choose if choosing else None
+        self.provider.record(entry)
+
+        chunks: list[dict[str, object]] = [
+            _chunk({"role": "assistant", "content": arguments.say})
+        ]
+        if choosing:
+            chunks.append(
+                _chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_fake_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "choose_option",
+                                    "arguments": json.dumps(
+                                        {"option": arguments.choose}
+                                    ),
+                                },
+                            }
+                        ]
+                    },
+                    finish_reason=None,
+                )
+            )
+            chunks.append(_chunk({}, finish_reason="tool_calls"))
+        else:
+            chunks.append(_chunk({}, finish_reason="stop"))
+
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("cache-control", "no-store")
+        self.send_header("connection", "close")
+        self.end_headers()
+        for index, chunk in enumerate(chunks):
+            # The words leave first and the tool call follows after `--tool-delay`, which is what a model
+            # streaming a sentence and then deciding actually looks like. It matters here for a reason
+            # beyond realism: the flow hangs the call up the moment the report lands, so a model that
+            # decides in a millisecond gives the synthesiser no time to be heard and the assertion that the
+            # caller heard the bot would be measuring nothing.
+            if index and _names_a_tool(chunk) and arguments.tool_delay:
+                self.wfile.flush()
+                time.sleep(arguments.tool_delay)
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+        self.close_connection = True
+
+    def _transcribe(self, entry: dict[str, object], presented: str) -> None:
+        """The recogniser. A fixed transcript: what is under test is that the audio got here."""
+        if self._refuse_a_wrong_key("/v1/audio/transcriptions", presented):
+            entry["answered"] = 401
+            self.provider.record(entry)
+            return
+        entry["answered"] = 200
+        self.provider.record(entry)
+        transcript = self.provider.arguments.transcript
+        # `text` for the plain shape and `segments` beside it for the verbose one, because which is asked
+        # for depends on the model name and on whether the client wants probability metrics. Answering
+        # both costs two keys and saves a recogniser that works until somebody renames a model.
+        self._json(
+            200,
+            {
+                "text": transcript,
+                "duration": SPEECH_MILLISECONDS / 1000,
+                "segments": [
+                    {
+                        "id": 0,
+                        "start": 0.0,
+                        "end": SPEECH_MILLISECONDS / 1000,
+                        "text": transcript,
+                        "no_speech_prob": 0.0,
+                        "avg_logprob": -0.1,
+                    }
+                ],
+            },
+        )
+
+    def _speak(self, entry: dict[str, object], body: bytes, presented: str) -> None:
+        """The voice. Linear PCM at the rate the caller asked for, which is what reaches the handset."""
+        try:
+            request = json.loads(body or b"{}")
+        except ValueError:
+            request = {}
+        entry["voice"] = request.get("voice")
+        entry["model"] = request.get("model")
+        entry["spoken"] = request.get("input")
+        if self._refuse_a_wrong_key("/v1/audio/speech", presented):
+            entry["answered"] = 401
+            self.provider.record(entry)
+            return
+        entry["answered"] = 200
+        self.provider.record(entry)
+        audio = tone(SPEECH_MILLISECONDS, self.provider.arguments.sample_rate)
+        self._answer(200, audio, "audio/pcm")
+
+
+def _names_a_tool(chunk: dict[str, object]) -> bool:
+    """Whether this chunk carries a tool call."""
+    choices = chunk.get("choices") or []
+    if not isinstance(choices, list) or not choices:
+        return False
+    delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+    return bool(isinstance(delta, dict) and delta.get("tool_calls"))
+
+
+def _system_of(request: dict[str, object]) -> str:
+    """The system instruction, wherever this dialect put it."""
+    for message in request.get("messages") or []:
+        if isinstance(message, dict) and message.get("role") in ("system", "developer"):
+            content = message.get("content")
+            if isinstance(content, str):
+                return content
+    instructions = request.get("instructions")
+    return instructions if isinstance(instructions, str) else ""
+
+
+def _chunk(delta: dict[str, object], finish_reason: str | None = None) -> dict[str, object]:
+    return {
+        "id": "chatcmpl-fake",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "fake",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=9109)
+    parser.add_argument(
+        "--expect-key",
+        default="",
+        help="the credential every request must present; empty accepts any",
+    )
+    parser.add_argument("--transcript", default="I would like to buy something")
+    parser.add_argument("--say", default="Of course. Let me put you through.")
+    parser.add_argument("--choose", default="", help="the option the tool call names")
+    parser.add_argument(
+        "--no-tool-call",
+        action="store_true",
+        help="answer in words only, naming no option",
+    )
+    parser.add_argument("--sample-rate", type=int, default=16000)
+    parser.add_argument(
+        "--tool-delay",
+        type=float,
+        default=0.0,
+        help="seconds between the words and the tool call, so the synthesiser has time to be heard",
+    )
+    parser.add_argument("--result", default="", help="a file to write what was asked for into")
+    arguments = parser.parse_args()
+    provider = Provider((arguments.host, arguments.port), arguments)
+    print(
+        f"the fake provider is listening on http://{arguments.host}:{arguments.port}/",
+        flush=True,
+    )
+    try:
+        provider.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

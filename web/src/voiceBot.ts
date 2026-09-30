@@ -9,14 +9,43 @@
 // and again in a database constraint, so this is the third copy — and it is here so an administrator is
 // told while they are typing rather than after they submit.
 
-import type { VoiceBot, VoiceBotSettings } from "./api/types";
+import type { VoiceBot, VoiceBotKind, VoiceBotSettings } from "./api/types";
 
-/** The name, endpoint and secret as the form holds them. */
+/**
+ * The form for either kind of bot.
+ *
+ * One object rather than a tagged pair, because the kind is a control on the form and an administrator
+ * switching it should not lose what they typed for the other. What the *server* is sent is narrowed by
+ * `voiceBotSettings`, which sends only the fields the chosen kind uses — the server refuses the rest, so
+ * sending a leftover would be a refusal an administrator could not explain.
+ */
 export interface VoiceBotForm {
   name: string;
+  kind: VoiceBotKind;
   endpoint: string;
   /** Write-only: blank leaves the stored one alone. */
   secret: string;
+  /** For a bot this PBX runs. The empty string means none chosen. */
+  languageModel: string;
+  /** Either one of the organisation's recognisers, or a model the runtime loads itself. */
+  speechToText: string;
+  localSpeechToText: string;
+  /** Either one of the organisation's voices, or a voice the runtime loads itself. */
+  voice: string;
+  localVoice: string;
+}
+
+/** Whether each of the two swappable roles uses one of the organisation's providers or a local model. */
+export type RoleSource = "configured" | "local";
+
+/** Which source a form's recogniser is set to, read off which of the two fields holds something. */
+export function recogniserSource(form: VoiceBotForm): RoleSource {
+  return form.localSpeechToText.trim() ? "local" : "configured";
+}
+
+/** Which source a form's voice is set to. */
+export function voiceSource(form: VoiceBotForm): RoleSource {
+  return form.localVoice.trim() ? "local" : "configured";
 }
 
 /** The shortest secret the server will take. Restated so the browser can say so first. */
@@ -25,13 +54,39 @@ export const MIN_SECRET_LENGTH = 16;
 /** The longest name the server will take. The same ceiling as every other record an administrator names. */
 export const MAX_NAME_LENGTH = 80;
 
-export function blankVoiceBotForm(): VoiceBotForm {
-  return { name: "", endpoint: "", secret: "" };
+/** A blank form. `kind` says which one it is for, because the two ask for entirely different things. */
+export function blankVoiceBotForm(kind: VoiceBotKind = "endpoint"): VoiceBotForm {
+  return {
+    name: "",
+    kind,
+    endpoint: "",
+    secret: "",
+    languageModel: "",
+    speechToText: "",
+    localSpeechToText: "",
+    voice: "",
+    localVoice: "",
+  };
 }
 
-/** The form for a bot that exists. The secret is never sent back, so it starts blank. */
-export function voiceBotForm(bot: VoiceBot | null): VoiceBotForm {
-  return { name: bot?.name ?? "", endpoint: bot?.endpoint ?? "", secret: "" };
+/**
+ * The form for a bot that exists. The secret is never sent back, so it starts blank.
+ *
+ * The roles come back as a list of descriptions rather than as identifiers, so the caller passes the bot's
+ * own role identifiers separately where it has them; a local role is recoverable from the description,
+ * because a local role's `name` *is* the identifier the runtime loads.
+ */
+export function voiceBotForm(bot: VoiceBot | null, roles: Partial<VoiceBotForm> = {}): VoiceBotForm {
+  const local = (which: "speech_to_text" | "text_to_speech") =>
+    bot?.roles.find((role) => role.role === which && role.is_local)?.name ?? "";
+  return {
+    ...blankVoiceBotForm(bot?.kind ?? "endpoint"),
+    name: bot?.name ?? "",
+    endpoint: bot?.endpoint ?? "",
+    localSpeechToText: local("speech_to_text"),
+    localVoice: local("text_to_speech"),
+    ...roles,
+  };
 }
 
 /**
@@ -87,6 +142,9 @@ export function isProtected(endpoint: string): boolean {
   return host !== null && isLoopback(host);
 }
 
+/** The longest identifier of a model the runtime loads itself. Matches the server and the column. */
+export const MAX_LOCAL_MODEL_LENGTH = 128;
+
 /** What is wrong with the form, in the order an administrator would fix it. Empty when it may be saved. */
 export function voiceBotProblems(form: VoiceBotForm, hasStoredSecret: boolean): string[] {
   const problems: string[] = [];
@@ -99,6 +157,7 @@ export function voiceBotProblems(form: VoiceBotForm, hasStoredSecret: boolean): 
     // length the server takes.
     problems.push(`A name may have at most ${MAX_NAME_LENGTH} characters.`);
   }
+  if (form.kind === "hosted") return problems.concat(hostedProblems(form));
   const endpoint = form.endpoint.trim();
   if (!endpoint) {
     problems.push("Give the address the media engine should dial, such as wss://bot.example.com/stream.");
@@ -135,12 +194,84 @@ export function voiceBotProblems(form: VoiceBotForm, hasStoredSecret: boolean): 
   return problems;
 }
 
-/** The form as the API takes it. A blank secret is sent as none, which keeps the stored one. */
+/**
+ * What is wrong with a bot this PBX runs.
+ *
+ * Every rule here is one the server enforces too; this is so an administrator is told while they are
+ * choosing rather than after they submit. The "exactly one" rules are the ones worth stating: a bot with
+ * both a configured recogniser and a local one would be a call whose audio went somewhere that depended on
+ * which line of code read the row first, so the server refuses it and the form cannot produce it.
+ */
+function hostedProblems(form: VoiceBotForm): string[] {
+  const problems: string[] = [];
+  if (!form.languageModel.trim()) {
+    problems.push(
+      "Choose the language model that decides what the bot says. Set one up under AI providers first if there is none.",
+    );
+  }
+  const localRecogniser = form.localSpeechToText.trim();
+  if (recogniserSource(form) === "local") {
+    problems.push(...localModelProblems(localRecogniser, "recogniser"));
+  } else if (!form.speechToText.trim()) {
+    problems.push("Choose what hears the caller: one of this organisation's recognisers, or a local model.");
+  }
+  const localVoice = form.localVoice.trim();
+  if (voiceSource(form) === "local") {
+    problems.push(...localModelProblems(localVoice, "voice"));
+  } else if (!form.voice.trim()) {
+    problems.push("Choose the voice the bot speaks with: one of this organisation's, or a local one.");
+  }
+  return problems;
+}
+
+/** What is wrong with the identifier a local model is loaded with. */
+function localModelProblems(identifier: string, what: string): string[] {
+  if (!identifier) return [`Name the ${what} the runtime should load.`];
+  if ([...identifier].length > MAX_LOCAL_MODEL_LENGTH) {
+    return [`A model identifier may have at most ${MAX_LOCAL_MODEL_LENGTH} characters.`];
+  }
+  if (/\s/.test(identifier)) {
+    return [`A ${what} identifier holds no spaces; check what was pasted.`];
+  }
+  return [];
+}
+
+/**
+ * The form as the API takes it, narrowed to the chosen kind.
+ *
+ * **Only the fields the kind uses are sent**, and that is not tidiness: the server refuses an endpoint bot
+ * that names a model and a hosted bot that names an address, so a leftover from switching the kind on the
+ * form would come back as a refusal an administrator had no way to explain.
+ *
+ * A blank secret is sent as none, which keeps the stored one.
+ */
 export function voiceBotSettings(form: VoiceBotForm): VoiceBotSettings {
+  const name = form.name.trim();
+  if (form.kind === "hosted") {
+    const local = recogniserSource(form) === "local";
+    const localSpeaking = voiceSource(form) === "local";
+    return {
+      name,
+      kind: "hosted",
+      endpoint: null,
+      secret: null,
+      language_model: form.languageModel.trim() || null,
+      speech_to_text: local ? null : form.speechToText.trim() || null,
+      local_speech_to_text: local ? form.localSpeechToText.trim() : null,
+      voice: localSpeaking ? null : form.voice.trim() || null,
+      local_voice: localSpeaking ? form.localVoice.trim() : null,
+    };
+  }
   const secret = form.secret.trim();
   return {
-    name: form.name.trim(),
+    name,
+    kind: "endpoint",
     endpoint: form.endpoint.trim(),
     secret: secret ? secret : null,
+    language_model: null,
+    speech_to_text: null,
+    local_speech_to_text: null,
+    voice: null,
+    local_voice: null,
   };
 }

@@ -497,6 +497,22 @@ answer "what happens if" questions exactly.
   into naming, cannot route a call somewhere the flow was not drawn to send it. That check is what makes
   it an IVR rather than a conversation, and it lives in the executor because a prompt is advice and a port
   list is not.
+- **Two kinds of bot, and neither is a fallback.** An **endpoint** bot is a WebSocket somebody else serves:
+  an address and a secret, and the recognition, the model and the voice are that bot's own business. A
+  **hosted** bot is one this deployment runs, in the voice runtime the optional `docker-compose.voice.yml`
+  layer adds; it has no address of its own, and names which of the organisation's own AI providers do each of
+  the three jobs a conversation needs. A flow's voice block names a bot and cannot tell them apart, so one
+  test definition covers both.
+- **A hosted bot holds nothing.** It names `ai_models` and `ai_voices` rows that already exist, with the one
+  sealed key per provider that an organisation already rotates, through composite references so a role can
+  never be another organisation's. Those keys are opened in the request that serves one call's brief, handed
+  to the runtime over loopback and dropped when that response is written; nothing new is stored and nothing
+  new has to be rotated. The runtime is stateless by construction: nothing about a tenant is configured in it,
+  and an organisation changing a prompt restarts nothing.
+- **Which credential opens a brief is decided by the bot's kind.** An endpoint bot's session is opened by
+  that bot's own secret; a hosted bot's by the deployment's voice-runtime token, which is the only credential
+  that reaches a brief carrying provider keys. So the runtime's token is not a master key over other people's
+  bots, and a bot secret cannot reach this organisation's keys.
 - **Transcripts.** Voicemail transcription and summaries, locally or through a configured provider.
 - **Keys.** Provider keys are entered in the UI and sealed at rest with AES-256-GCM under a master key
   generated on first start.

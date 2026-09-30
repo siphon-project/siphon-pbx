@@ -138,6 +138,11 @@ pub struct AppState {
     /// brief and reports its outcome here, naming the call by the session token the adapter minted, so
     /// this is the seam between a media peer and the call it is serving.
     pub voice_sessions: Arc<siphon_pbx_core::voice_sessions::VoiceSessions>,
+    /// The deployment's own voice runtime, where every voice bot this PBX runs is reached. `None` means it
+    /// runs none: a hosted bot cannot be created, and the brief route accepts no runtime token because
+    /// there is none to accept. Set by the voice overlay and by nothing else, which is what keeps an
+    /// air-gapped stack exactly as it was.
+    pub voice_runtime: Option<Arc<siphon_pbx_core::voice_bots::VoiceRuntime>>,
     /// siphon-sip's admin API, when this deployment configured one, which is how the operator console's
     /// System view reads siphon-sip's registrations, live calls, bans and recent warnings. `None` means
     /// the System view says siphon-sip is not configured for it rather than that siphon-sip is down.
@@ -570,6 +575,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/mail/test", post(routes::mail::test))
         // The organisation's voice bots. A secret goes in and never comes back out.
+        //
+        // The runtime route is not under `/voice-bots`: it says what this deployment can run and what each
+        // job of a bot sends, which is the same answer whatever bots an organisation has.
+        .route("/voice-runtime", get(routes::voice::hosting))
         .route(
             "/voice-bots",
             get(routes::voice::list).post(routes::voice::create),

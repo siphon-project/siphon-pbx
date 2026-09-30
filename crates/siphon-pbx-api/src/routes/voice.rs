@@ -27,11 +27,13 @@ use axum::extract::{Path, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use siphon_pbx_core::VoiceBotId;
 use siphon_pbx_core::audit::Actor;
-use siphon_pbx_core::voice_bots::{self, VoiceBot, VoiceBotSettings};
-use siphon_pbx_core::voice_sessions::{SessionOwner, SessionToken, VoiceReport};
+use siphon_pbx_core::voice_bots::{
+    self, BotAuthentication, HostedRuntime, Role, VoiceBot, VoiceBotSettings,
+};
+use siphon_pbx_core::voice_sessions::{SessionBrief, SessionOwner, SessionToken, VoiceReport};
 
 use crate::AppState;
 use crate::error::ApiResult;
@@ -56,6 +58,50 @@ fn no_store() -> [(HeaderName, HeaderValue); 1] {
 }
 
 // ── the organisation's bots ──────────────────────────────────────────────────────────────────────
+
+/// One of the three jobs a conversation needs, as the console offers it.
+///
+/// The disclosure sentences come from Rust rather than the browser, for the same reason an AI provider's
+/// do: they describe what the code actually sends, and a copy in the browser is a copy that drifts.
+#[derive(Debug, Serialize)]
+pub struct RoleDescription {
+    role: Role,
+    /// What a call sends to the provider serving this role.
+    sends: &'static str,
+    /// What it sends when the runtime loads the model itself, which is nothing.
+    sends_when_local: &'static str,
+    /// Whether the runtime can do this job with a model of its own at all. False for the language model:
+    /// an open-weight model served over the `v1` shape is an `openai-compatible` provider with a base URL
+    /// on the organisation's own hardware, so there would be two ways to say one thing.
+    can_be_local: bool,
+}
+
+/// Whether this deployment runs voice bots of its own, and what each job of one would send.
+#[derive(Debug, Serialize)]
+pub struct Hosting {
+    /// Whether a bot of the hosted kind can be created here at all.
+    runs_bots: bool,
+    roles: Vec<RoleDescription>,
+}
+
+/// What the console needs to know about the deployment's own voice runtime.
+///
+/// A route rather than a field of `/status`, because it is about one feature and because an organisation's
+/// user reads it: `/status` is the operator console's.
+pub async fn hosting(State(state): State<AppState>, _acting: Acting) -> ApiResult<Json<Hosting>> {
+    Ok(Json(Hosting {
+        runs_bots: state.voice_runtime.is_some(),
+        roles: Role::ALL
+            .into_iter()
+            .map(|role| RoleDescription {
+                role,
+                sends: role.sends(),
+                sends_when_local: role.sends_when_local(),
+                can_be_local: role != Role::LanguageModel,
+            })
+            .collect(),
+    }))
+}
 
 /// The organisation's bots, by name.
 pub async fn list(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
@@ -89,6 +135,7 @@ pub async fn create(
         acting.audit_actor(),
         acting.organisation(),
         state.master_key.as_deref(),
+        state.voice_runtime.is_some(),
         &body,
     )
     .await?;
@@ -112,6 +159,7 @@ pub async fn update(
         acting.audit_actor(),
         acting.organisation(),
         state.master_key.as_deref(),
+        state.voice_runtime.is_some(),
         &VoiceBotId::new(id),
         &body,
     )
@@ -195,17 +243,32 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// secret fetched belongs to the bot the session names, so a sibling bot presenting its own secret is
 /// compared against a value it does not equal. Nothing here widens to "any secret of this organisation",
 /// which is what it would have had to be while an organisation had one bot.
+/// Whose session it is, and whether the thing asking is the deployment's own voice runtime.
+///
+/// **The kind of bot decides which credential is accepted, and it decides it exclusively.** A bot somebody
+/// else runs is authenticated by its own secret; a bot this deployment runs is authenticated by the
+/// deployment's runtime token, which is the only credential that reaches a brief carrying provider keys. So
+/// the runtime's token cannot open a session of somebody else's bot, and no bot secret can open one of the
+/// runtime's — swap the two arms below and both of those become possible, which is what the named tests in
+/// `tests/api.rs` fail on.
+struct Authorised {
+    owner: SessionOwner,
+    /// Whether this session's bot is one this deployment runs, and so is to be given what it needs to run
+    /// the conversation. Never inferred from the credential presented: read from the bot.
+    is_the_runtime: bool,
+}
+
 async fn authorised(
     state: &AppState,
     headers: &HeaderMap,
     token: &SessionToken,
-) -> Option<SessionOwner> {
+) -> Option<Authorised> {
     if from_a_browser(headers) {
         return None;
     }
     let presented = bearer(headers)?;
     let owner = state.voice_sessions.owner(token)?;
-    let secret = match voice_bots::secret(
+    let authentication = match voice_bots::authentication(
         &state.database,
         state.master_key.as_deref(),
         &owner.tenant,
@@ -213,13 +276,12 @@ async fn authorised(
     )
     .await
     {
-        Ok(Some(secret)) => secret,
+        Ok(Some(authentication)) => authentication,
         Ok(None) => {
             tracing::warn!(
                 organisation = %owner.tenant,
                 bot = %owner.bot,
-                "a voice bot reported on a call, but that bot has no secret stored, so nothing can tell \
-                 its reports from a stranger's; refusing it"
+                "a voice bot reported on a call of a bot that no longer exists; refusing it"
             );
             return None;
         }
@@ -228,29 +290,91 @@ async fn authorised(
                 organisation = %owner.tenant,
                 bot = %owner.bot,
                 %error,
-                "a voice bot's secret could not be read"
+                "a voice bot's credential could not be read"
             );
             return None;
         }
     };
-    secret.matches(presented).then_some(owner)
+    match authentication {
+        BotAuthentication::Secret(secret) => secret.matches(presented).then_some(Authorised {
+            owner,
+            is_the_runtime: false,
+        }),
+        BotAuthentication::NoSecret => {
+            tracing::warn!(
+                organisation = %owner.tenant,
+                bot = %owner.bot,
+                "a voice bot reported on a call, but that bot has no secret stored, so nothing can tell \
+                 its reports from a stranger's; refusing it"
+            );
+            None
+        }
+        BotAuthentication::TheRuntime => {
+            let runtime = state.voice_runtime.as_deref()?;
+            runtime.authenticates(presented).then_some(Authorised {
+                owner,
+                is_the_runtime: true,
+            })
+        }
+    }
 }
 
 /// What the bot holding this session is for: the block's instructions, the options it may report, and the
 /// call's own identifier. Nothing about the caller.
+/// A brief as it goes out: the session's own, plus what a bot this deployment runs needs to run the
+/// conversation.
+///
+/// Flattened, so the brief an endpoint bot reads is byte for byte what it was before this existed — a
+/// hosted bot's brief is that same document with one more field, not a second shape.
+#[derive(Debug, Serialize)]
+struct ServedBrief {
+    #[serde(flatten)]
+    brief: SessionBrief,
+    /// Absent for a bot somebody else runs, which holds its own credentials and is never given ours.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime: Option<HostedRuntime>,
+}
+
 pub async fn brief(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
     let token = SessionToken::new(token);
-    let Some(owner) = authorised(&state, &headers, &token).await else {
+    let Some(authorised) = authorised(&state, &headers, &token).await else {
         return nothing();
     };
-    match state.voice_sessions.brief(&token, &owner) {
-        Ok(brief) => (no_store(), Json(brief)).into_response(),
-        Err(_) => nothing(),
-    }
+    let Ok(brief) = state.voice_sessions.brief(&token, &authorised.owner) else {
+        return nothing();
+    };
+    let runtime = if authorised.is_the_runtime {
+        match voice_bots::runtime_configuration(
+            &state.database,
+            state.master_key.as_deref(),
+            &authorised.owner.tenant,
+            &authorised.owner.bot,
+        )
+        .await
+        {
+            Ok(runtime) => Some(runtime),
+            Err(error) => {
+                // Loud, and then nothing: a runtime given a brief with no configuration in it would build
+                // a pipeline out of defaults nobody chose, so it is told this session cannot be served and
+                // the call takes the block's unavailable port. The message names what refused; it cannot
+                // name a key, because `RuntimeKey` has no `Display` and `ApiKey` has no `Debug`.
+                tracing::error!(
+                    organisation = %authorised.owner.tenant,
+                    bot = %authorised.owner.bot,
+                    %error,
+                    "a voice bot this PBX runs asked for its brief and its providers could not be read"
+                );
+                return nothing();
+            }
+        }
+    } else {
+        None
+    };
+    (no_store(), Json(ServedBrief { brief, runtime })).into_response()
 }
 
 /// Take a bot's report and hand it to the call it names.
@@ -265,7 +389,7 @@ pub async fn report(
     body: Bytes,
 ) -> Response {
     let token = SessionToken::new(token);
-    let Some(owner) = authorised(&state, &headers, &token).await else {
+    let Some(owner) = authorised(&state, &headers, &token).await.map(|a| a.owner) else {
         return nothing();
     };
     let Ok(report) = serde_json::from_slice::<Report>(&body) else {

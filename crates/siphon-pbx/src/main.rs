@@ -358,6 +358,22 @@ async fn serve(
     if registration_token.is_some() {
         tracing::info!("registration-state ingest is enabled");
     }
+    // The deployment's own voice runtime, where every voice bot this PBX runs is reached. Set by the voice
+    // overlay and by nothing else, so a stack that did not deploy it behaves exactly as it did: no bot of
+    // that kind can be created, and one restored from a dump takes its block's unavailable port with a line
+    // saying so. A configured but unreadable file, a half-configured pair or an address a caller's voice
+    // would cross in clear text stops the process now rather than at the first call.
+    let voice_runtime: Option<Arc<siphon_pbx_core::voice_bots::VoiceRuntime>> = config
+        .voice_runtime()
+        .map_err(|error| format!("cannot use the voice runtime: {error}"))?
+        .map(Arc::new);
+    match voice_runtime.as_deref() {
+        Some(runtime) => tracing::info!(%runtime, "this deployment runs voice bots of its own"),
+        None => tracing::info!(
+            "no voice runtime is configured ({}), so a voice bot has to be one somebody else runs",
+            environment::VOICE_RUNTIME_URL
+        ),
+    }
     // How a mailbox that changed reaches the phones watching it: the route siphon-sip's script serves to
     // send a NOTIFY, presenting the same shared token. Without the token there is no telephony stack and
     // nothing can have subscribed, so there is nothing to push either. A URL that is not an address and
@@ -500,6 +516,7 @@ async fn serve(
                 resolver: Arc::new(DatabaseResolver::new(
                     database.clone(),
                     Arc::clone(&trunk_hosts),
+                    voice_runtime.clone(),
                 )),
                 history: Arc::new(DatabaseHistory::new(database.clone())),
                 prompts: Arc::new(DatabasePrompts::new(database.clone(), prompt_directory)),
@@ -596,6 +613,7 @@ async fn serve(
         sip_notifier,
         trunk_hosts,
         voice_sessions,
+        voice_runtime,
         sip_admin,
         provisioning_refresh,
         media_engine,

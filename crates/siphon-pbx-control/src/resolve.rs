@@ -15,6 +15,7 @@ use jiff::Timestamp;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::trunk_hosts::TrunkHosts;
+use siphon_pbx_core::voice_bots::VoiceRuntime;
 use siphon_pbx_core::{
     FlowId, TenantId, TrunkId, VoiceBotId, directory, extensions, flows, organisation,
     registrations, tenants, trunks, voice_bots,
@@ -174,9 +175,13 @@ pub trait FlowResolver: Send + Sync + 'static {
     /// deleted between the call starting and reaching its voice block, which takes the block's unavailable
     /// port; an organisation with no bot at all never gets this far.
     ///
-    /// The endpoint only — never the bot's secret. That is read on the route a bot's own report arrives
-    /// on, which is the one place a credential is being checked; nothing on the path that answers a call
-    /// needs it, so nothing on that path opens it.
+    /// The address only — never the bot's secret, and never the provider keys a bot this deployment runs
+    /// will be given. Both are read on the route a bot reads its brief on, which is the one place a
+    /// credential is being checked; nothing on the path that answers a call needs either, so nothing on
+    /// that path opens them.
+    ///
+    /// A bot this deployment runs answers the deployment's own runtime address here, so the caller cannot
+    /// tell the two kinds apart and there is no second way to attach a bot to a call.
     fn voice_bot<'a>(&'a self, tenant: &'a TenantId, bot: &'a str) -> VoiceBotFuture<'a>;
 }
 
@@ -188,13 +193,22 @@ pub struct DatabaseResolver {
     /// own. Read from memory here: the calls that ask who their source is are the enumeration sweep, so
     /// a lookup on this path would be a denial of service we inflict on ourselves.
     trunk_hosts: Arc<TrunkHosts>,
+    /// The deployment's own voice runtime, where every bot it runs is reached. `None` where the voice
+    /// overlay is not deployed, and then a bot of that kind cannot be reached at all — which is a refusal
+    /// naming what is missing rather than a bot that looks configured.
+    voice_runtime: Option<Arc<VoiceRuntime>>,
 }
 
 impl DatabaseResolver {
-    pub fn new(database: Database, trunk_hosts: Arc<TrunkHosts>) -> Self {
+    pub fn new(
+        database: Database,
+        trunk_hosts: Arc<TrunkHosts>,
+        voice_runtime: Option<Arc<VoiceRuntime>>,
+    ) -> Self {
         Self {
             database,
             trunk_hosts,
+            voice_runtime,
         }
     }
 
@@ -411,7 +425,19 @@ impl FlowResolver for DatabaseResolver {
 
     fn voice_bot<'a>(&'a self, tenant: &'a TenantId, bot: &'a str) -> VoiceBotFuture<'a> {
         Box::pin(async move {
-            voice_bots::endpoint(&self.database, tenant, &VoiceBotId::new(bot)).await
+            match voice_bots::reach(&self.database, tenant, &VoiceBotId::new(bot)).await? {
+                None => Ok(None),
+                Some(voice_bots::Reach::At(endpoint)) => Ok(Some(endpoint)),
+                // An error rather than `None`, because the two mean different things to whoever reads the
+                // log: `None` is a bot somebody deleted mid-call, this is a bot that cannot run here at
+                // all. Both take the block's unavailable port; only one of them names what to fix.
+                Some(voice_bots::Reach::HostedRuntime) => match &self.voice_runtime {
+                    Some(runtime) => Ok(Some(runtime.endpoint().clone())),
+                    None => Err(siphon_pbx_core::Error::Conflict(
+                        "that voice bot is one this PBX runs, and this deployment runs none: the voice runtime is not configured".to_owned(),
+                    )),
+                },
+            }
         })
     }
 

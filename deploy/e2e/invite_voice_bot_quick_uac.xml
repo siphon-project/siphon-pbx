@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!-- A caller reaching a voice bot that refuses the call at once, and the flow hanging up on it.
+
+     The sibling of invite_voice_bot_uac.xml, and the difference is the whole reason it exists: that one
+     pauses a second and plays a pcap, because it is testing a conversation that has to be *heard*. This one
+     is for a bot that decides before the caller has said anything — the runtime refusing a brief that asks
+     for a model its image does not carry — so the BYE follows the answer within tens of milliseconds.
+
+     **SIPp aborts a call on a BYE that reaches it before the step that receives one**, so any pause at all
+     between the ACK and `recv BYE` turns a correct, immediate refusal into "the call did not complete".
+     Measured: a 100 ms pause was already too long. So there is nothing between them, and no media either —
+     what this scenario asserts is that the refusal reaches the caller as a hang-up, and the flow's own
+     trace says which port it left by. -->
+<scenario name="A caller reaches a voice bot that refuses the call at once">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP4 [local_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+
+  <!-- A voice block answers the call to give the bot the leg, so there is one 200 and it carries the
+       engine's own SDP — even on the call the runtime then refuses, because the refusal happens after the
+       answer. That is what makes this a hang-up rather than a rejection. -->
+  <recv response="200" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="BYE" timeout="40000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

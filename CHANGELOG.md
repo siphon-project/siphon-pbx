@@ -6,7 +6,66 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The PBX runs voice bots itself, on its own providers, and a bot at somebody else's endpoint stays exactly
+  what it was.** A voice bot is now one of two kinds, and neither is a fallback for the other: an *endpoint*
+  bot is a WebSocket somebody else serves, with an address and a secret, running its own recognition, model
+  and voice; a *hosted* bot is one this deployment runs, with no address of its own, naming which of the
+  organisation's existing AI providers hear the caller, decide what to say and speak. A flow's voice block
+  names a bot and cannot tell the two apart, so every flow, every simulator case and every SIPp scenario
+  written for a bot works for either.
+
+  **A hosted bot holds no credential, and nothing new is stored anywhere.** It names rows in `ai_providers`
+  and `ai_voices` that already exist, each with the one sealed key an organisation already rotates. Those
+  keys are opened per call, in the request that serves that call's brief, handed to the runtime over
+  loopback, and dropped when the response is written. The session store has never held a credential and does
+  not now, so a bot reading its brief twice costs two unsealings rather than one key held for a whole call.
+  A hosted bot has no secret of its own at all: the database refuses to store one, and it authenticates as
+  the deployment's own voice runtime, whose token is a file in the secrets volume.
+
+  **Which credential opens a brief is decided by the kind of bot, exclusively.** An endpoint bot's session is
+  opened by that bot's own secret and by nothing else, as before. A hosted bot's session is opened by the
+  runtime's token and by nothing else. So the runtime's token is not a master key over other people's bots,
+  and a bot secret — which an operator typed and may have written down — cannot reach a brief carrying this
+  organisation's provider keys.
+
+- **The runtime itself, as an opt-in compose layer.** `deploy/docker-compose.voice.yml` adds one container
+  built from `deploy/voice-runtime/`: a pipecat pipeline speaking siphon-rtp's own media wire, stateless, one
+  pipeline per call, nothing about a tenant configured in it and nothing written to disk. It joins the
+  telephony namespace, so the engine dials it on loopback and it reads a brief on loopback. Without the layer
+  the stack is exactly what it was: no hosted bot can be created, the refusal names what to set, and one
+  restored from a dump takes its flow's unavailable port with a line saying why.
+
+- **What a bot sends is said where a bot is configured, and it reads differently from a prompt's
+  disclosure.** Generating a prompt sends the words an administrator typed, once. A bot sends the caller's
+  voice as audio, continuously, from the moment it answers until the call ends, and what they said as text on
+  every turn of the conversation. The console prints a sentence per job that the server wrote, and names the
+  hosts those jobs will reach, so no claim about what leaves the machine exists twice.
+
+- **Models that run inside the runtime's own process are shipped and configurable, and have not been proven.**
+  Building the image with `SIPHON_PBX_VOICE_LOCAL_MODELS=1` adds whisper and kokoro, which brings torch and
+  onnxruntime and takes it from a few hundred megabytes into the gigabytes. The code that loads them is real
+  and the identifier an administrator gives reaches the model, but no call on any host this project has has
+  ever run through one: they cannot run in CI and they will not run on a small instance. What *is* proven, on
+  a live call, is the refusal: a runtime built without them refuses such a brief by name, the flow takes its
+  unavailable port, and the provider is never reached at all. The console labels the option "not yet proven"
+  rather than offering it as a choice like any other.
+
+- **Two limits of the `openai-compatible` voice, both recorded where they bite.** That dialect's synthesiser
+  checks the voice identifier against the hosted vendor's own list and refuses anything else, so a
+  self-hosted endpoint serving a voice of its own cannot be reached through it; and the hosted endpoint's PCM
+  rate is fixed whatever rate is asked for, while the frames are labelled with the rate asked for, so against
+  that one endpoint the voice plays slow and low. Cartesia, Deepgram and a self-hosted endpoint honouring the
+  requested rate are the three that are right today.
+
 ### Changed
+
+- **Removing an AI model or voice a hosted bot uses is refused, naming the bots.** The composite references
+  would refuse it anyway; what changed is that the refusal is a sentence rather than a constraint name, so an
+  administrator is told which bots would go quiet. The same for the provider they sit on, which would take
+  them with it.
+
 
 - **siphon-sip 1.12.0 and siphon-rtp 0.11.0, and a bot reached behind a greeting now hears the call exactly
   as one that answered it does.** The two versions go together: 1.12.0 speaks the 0.11 engine protocol.

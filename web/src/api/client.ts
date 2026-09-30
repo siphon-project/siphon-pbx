@@ -94,6 +94,7 @@ import type {
   ViewLink,
   VoiceBot,
   VoiceBotSettings,
+  VoiceRuntimeHosting,
 } from "./types";
 
 /** An error the API answered with, or a network failure (status 0). */
@@ -445,6 +446,13 @@ export const api = {
     remove: () => remove("/mail"),
     /** Sends a fixed test message through whichever server applies. */
     test: (to: string) => post<MailTestSent>("/mail/test", { to }),
+  },
+
+  /** Whether this deployment runs voice bots of its own, and what each job of one sends off the machine.
+   *  The same answer for every organisation on the instance, so it is its own route rather than a field of
+   *  a bot. */
+  voiceRuntime: {
+    get: () => get<VoiceRuntimeHosting>("/voice-runtime"),
   },
 
   /** The organisation's voice bots, by name. A bot's secret goes in and never comes back out, and

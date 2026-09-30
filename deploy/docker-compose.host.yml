@@ -147,6 +147,15 @@ services:
   telephony-ready:
     network_mode: host
 
+  # The voice runtime, for the same reason as every service above it: it has to be in the same namespace as
+  # the media engine that dials it and as siphon-pbx it reads a brief from, and in this shape that namespace
+  # is the host's. Left at `service:telephony-net` it would sit in the pause container's namespace alone —
+  # the engine's dial would reach nothing and every call to a bot this PBX runs would take the flow's
+  # unavailable port. Harmless where the voice overlay is not added, since this then names a service that
+  # does not exist.
+  voice-runtime:
+    network_mode: host
+
   prometheus:
     network_mode: host
     ports: !reset []

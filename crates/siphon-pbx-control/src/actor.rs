@@ -1472,10 +1472,14 @@ impl Calling<'_> {
                     sip_call_id = self.sip_call_id,
                     %bot,
                     %error,
-                    "the voice bot's endpoint could not be read"
+                    "the voice bot's address could not be read"
                 );
+                // The error is carried into the reason rather than dropped, because the two failures here
+                // read very differently to whoever is looking: a bot deleted mid-call, and a bot this
+                // deployment cannot run because the voice runtime is not configured. Both take the
+                // unavailable port; only one of them names something to fix.
                 return self.bot_unavailable(
-                    "the voice bot's endpoint could not be read",
+                    &format!("the voice bot's address could not be read: {error}"),
                     executor,
                     services,
                     directory,

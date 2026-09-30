@@ -54,12 +54,26 @@ fn now() -> jiff::Timestamp {
 fn resolver_for(database: &Database) -> DatabaseResolver {
     let hosts = Arc::new(TrunkHosts::default());
     hosts.install(trunk_hosts::Resolved::new(now(), [], 0));
-    DatabaseResolver::new(database.clone(), hosts)
+    DatabaseResolver::new(database.clone(), hosts, None)
 }
 
 /// A resolver reading `hosts`, so a test can say what the sweep learned without a resolver in the way.
 fn resolver_with(database: &Database, hosts: &Arc<TrunkHosts>) -> DatabaseResolver {
-    DatabaseResolver::new(database.clone(), Arc::clone(hosts))
+    DatabaseResolver::new(database.clone(), Arc::clone(hosts), None)
+}
+
+/// A resolver on a deployment that runs voice bots of its own, reached at `endpoint`.
+fn resolver_running_voice_bots(database: &Database, endpoint: &str) -> DatabaseResolver {
+    let hosts = Arc::new(TrunkHosts::default());
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 0));
+    DatabaseResolver::new(
+        database.clone(),
+        hosts,
+        Some(Arc::new(
+            siphon_pbx_core::voice_bots::VoiceRuntime::new(endpoint, "0123456789abcdef0123")
+                .expect("a voice runtime"),
+        )),
+    )
 }
 
 /// Where a call came from, the two shapes a handover gives it in: the binding the registrar would have

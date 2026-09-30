@@ -44,16 +44,19 @@ use tokio_postgres::{GenericClient, Row};
 
 use siphon_pbx_flow::model::Reference;
 
+use crate::ai::providers::{BaseUrl, ProviderKind, opened_api_key};
 use crate::audit::{self, Actor};
 use crate::config::environment;
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
 use crate::references::ensure_unused;
 use crate::seal::{self, Context, MasterKey, SealError};
-use crate::{TenantId, VoiceBotId, clean_name, is_uuid};
+use crate::{AiModelId, AiProviderId, AiVoiceId, TenantId, VoiceBotId, clean_name, is_uuid};
 
 /// The longest endpoint accepted, matching the column.
 const MAX_ENDPOINT: usize = 512;
+/// The longest identifier of a model the runtime loads itself, matching the column.
+const MAX_LOCAL_MODEL: usize = 128;
 /// The longest secret accepted, in characters.
 const MAX_SECRET_CHARS: usize = 512;
 /// The shortest secret accepted. It authenticates every report a bot makes, so a short one is worse
@@ -77,15 +80,25 @@ impl BotSecret {
     /// Whether `presented` is this secret. Compared in constant time, so a wrong guess tells a caller
     /// nothing about how much of it was right.
     pub fn matches(&self, presented: &str) -> bool {
-        let stored = self.0.as_bytes();
-        let presented = presented.as_bytes();
-        stored.len() == presented.len()
-            && stored
-                .iter()
-                .zip(presented)
-                .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-                == 0
+        equal_in_constant_time(&self.0, presented)
     }
+}
+
+/// Whether `presented` equals `stored`, compared in constant time so a wrong guess tells a caller
+/// nothing about how much of it was right.
+///
+/// Shared by the two credentials a voice session accepts — an endpoint bot's own secret and the
+/// deployment's voice-runtime token — because a comparison that short-circuits on one of them and not the
+/// other would be a difference nobody meant to make.
+fn equal_in_constant_time(stored: &str, presented: &str) -> bool {
+    let stored = stored.as_bytes();
+    let presented = presented.as_bytes();
+    stored.len() == presented.len()
+        && stored
+            .iter()
+            .zip(presented)
+            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+            == 0
 }
 
 impl fmt::Debug for BotSecret {
@@ -211,48 +224,493 @@ fn is_loopback(host: &str) -> bool {
         .is_ok_and(|address| address.is_loopback())
 }
 
+/// How a bot is reached, which is the one thing 0041 deliberately left unsaid.
+///
+/// Both kinds are ordinary and both are meant to stay. A flow's voice block names a bot and cannot tell
+/// them apart: what a flow chooses is which bot takes the call, not how the deployment gets hold of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotKind {
+    /// A WebSocket somebody else serves. The administrator gives its address and the secret its reports
+    /// are proved with, and everything about the conversation — recognition, the model, the voice — is
+    /// that bot's own business and none of ours.
+    Endpoint,
+    /// One this deployment runs. It has no address of its own, because the address the media engine dials
+    /// is the deployment's voice runtime; what the administrator chooses is which of the organisation's
+    /// models and voices do the three jobs a conversation needs.
+    Hosted,
+}
+
+impl BotKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Endpoint => "endpoint",
+            Self::Hosted => "hosted",
+        }
+    }
+
+    fn from_stored(word: &str) -> Result<Self> {
+        match word {
+            "endpoint" => Ok(Self::Endpoint),
+            "hosted" => Ok(Self::Hosted),
+            other => Err(Error::Corrupt {
+                what: "voice bot",
+                reason: format!("{other:?} is not a kind of voice bot"),
+            }),
+        }
+    }
+}
+
+/// One of the three jobs a spoken conversation needs.
+///
+/// Named as jobs rather than as capabilities because that is how an administrator reads them, and because
+/// what each one *sends* is the disclosure — which is why the sentence lives here, beside the code that
+/// builds the brief, rather than in the browser where it would drift from what is actually sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Hearing the caller.
+    SpeechToText,
+    /// Deciding what to say.
+    LanguageModel,
+    /// Saying it.
+    TextToSpeech,
+}
+
+impl Role {
+    /// Every role, in the order a turn goes through them, which is the order the console asks for them.
+    pub const ALL: [Self; 3] = [Self::SpeechToText, Self::LanguageModel, Self::TextToSpeech];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SpeechToText => "speech_to_text",
+            Self::LanguageModel => "language_model",
+            Self::TextToSpeech => "text_to_speech",
+        }
+    }
+
+    /// What a hosted bot's call sends to the provider serving this role, said in a sentence the console
+    /// prints as it stands.
+    ///
+    /// **This has to read differently from a prompt's disclosure, and it does.** Generating a prompt sends
+    /// a sentence an administrator typed, once, and [`crate::ai::providers::Capability::sends`] says so. A
+    /// bot sends what a caller is saying while they are saying it, for as long as the call lasts. Those
+    /// are not the same thing to agree to, and one wording covering both would be the kind of disclosure
+    /// that is technically true and useless.
+    pub fn sends(self) -> &'static str {
+        match self {
+            Self::SpeechToText => {
+                "the caller\u{2019}s voice as audio, continuously, from the moment the bot takes the call until the call ends."
+            }
+            Self::LanguageModel => {
+                "what the caller said, as text, on every turn of the conversation, together with everything said earlier on the call and the bot\u{2019}s instructions."
+            }
+            Self::TextToSpeech => {
+                "what the bot says back to the caller, as text, on every turn of the conversation."
+            }
+        }
+    }
+
+    /// What a model running inside the voice runtime sends, which is nothing.
+    pub fn sends_when_local(self) -> &'static str {
+        "nothing. This model runs inside the PBX\u{2019}s own voice runtime, so no audio and no text leave this machine for it."
+    }
+
+    /// Which capability of an AI provider serves this role, or none where the role is served by an
+    /// `ai_voices` row rather than an `ai_models` one.
+    fn capability(self) -> Option<crate::ai::providers::Capability> {
+        use crate::ai::providers::Capability;
+        match self {
+            Self::SpeechToText => Some(Capability::SpeechToText),
+            Self::LanguageModel => Some(Capability::LanguageModel),
+            Self::TextToSpeech => None,
+        }
+    }
+}
+
+/// One of a hosted bot's swappable roles: something the organisation configured, or a model the voice
+/// runtime loads into its own process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Chosen<Id> {
+    /// A model or a voice set up under AI providers, with its own sealed key.
+    Configured(Id),
+    /// A model the runtime loads itself, named by the identifier it is loaded with. Nothing leaves the
+    /// machine for it — and a runtime built without the local models refuses such a call outright rather
+    /// than serving half of it, which is what makes this honest rather than optimistic.
+    Local(String),
+}
+
+impl<Id> Chosen<Id> {
+    /// The configured row's identifier, where one is named.
+    pub fn configured(&self) -> Option<&Id> {
+        match self {
+            Self::Configured(id) => Some(id),
+            Self::Local(_) => None,
+        }
+    }
+
+    /// The local model's identifier, where one is named.
+    pub fn local(&self) -> Option<&str> {
+        match self {
+            Self::Configured(_) => None,
+            Self::Local(model) => Some(model),
+        }
+    }
+}
+
+/// Which interface the voice runtime speaks for one role of one call.
+///
+/// A provider dialect, or `local` for a model in the runtime's own process. Not [`ProviderKind`] itself,
+/// because `local` is not a provider: it has no base URL, no key and no account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RuntimeDialect {
+    #[serde(rename = "cartesia")]
+    Cartesia,
+    #[serde(rename = "deepgram")]
+    Deepgram,
+    #[serde(rename = "openai-compatible")]
+    OpenAiCompatible,
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    #[serde(rename = "local")]
+    Local,
+}
+
+impl From<ProviderKind> for RuntimeDialect {
+    fn from(kind: ProviderKind) -> Self {
+        match kind {
+            ProviderKind::Cartesia => Self::Cartesia,
+            ProviderKind::Deepgram => Self::Deepgram,
+            ProviderKind::OpenAiCompatible => Self::OpenAiCompatible,
+            ProviderKind::Anthropic => Self::Anthropic,
+        }
+    }
+}
+
+/// A provider's key on its way to the voice runtime, and the **only** type in this crate that serializes
+/// one.
+///
+/// Deliberately not [`crate::ai::providers::ApiKey`], which cannot be serialized at all: making a key
+/// travel needed a type that says so, in one place, with a `Debug` that shows nothing and a name that
+/// tells a reader what they are looking at. A value of this type exists for the length of one HTTP
+/// response to the voice runtime over loopback, and is never stored, never logged and never in a URL.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RuntimeKey(String);
+
+impl Serialize for RuntimeKey {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl fmt::Debug for RuntimeKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RuntimeKey(..)")
+    }
+}
+
+/// What the voice runtime needs for one role of one call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuntimeRole {
+    pub dialect: RuntimeDialect,
+    /// Where the request goes. Absent for a model in the runtime's own process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// The provider's own model identifier, or the identifier a local model is loaded with.
+    pub model: String,
+    /// The provider's own voice identifier, for a kind whose model does not name the voice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// The language a recogniser should expect. Absent lets the provider decide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// The provider's key, opened. Absent for a local model, and for a provider stored without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<RuntimeKey>,
+}
+
+/// Everything the deployment's voice runtime needs to hold one conversation.
+///
+/// Built per call, in the request that serves the brief, and dropped when that response is written. It is
+/// the one thing in a brief that carries a credential, which is why it is absent altogether for a bot
+/// somebody else runs: an endpoint bot holds its own credentials and is never given ours.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostedRuntime {
+    pub speech_to_text: RuntimeRole,
+    pub language_model: RuntimeRole,
+    pub text_to_speech: RuntimeRole,
+}
+
+/// The deployment's own voice runtime: where the media engine dials it, and the token it authenticates
+/// with when it reads a call's brief.
+///
+/// Configuration, not data: it is the same for every organisation on the instance, so it is read from the
+/// environment at start rather than stored per bot. Absent means this deployment runs no bots, which is
+/// the ordinary state of a stack that did not deploy the overlay — and then a hosted bot cannot be created
+/// and an existing one takes its block's unavailable port.
+#[derive(Debug, Clone)]
+pub struct VoiceRuntime {
+    endpoint: Endpoint,
+    token: String,
+}
+
+impl VoiceRuntime {
+    /// The runtime at `endpoint`, reached with `token`.
+    ///
+    /// The endpoint is held to the same rule a bot's is: a caller's voice may cross TLS or loopback and
+    /// nothing else. In the compose stack the runtime shares the telephony namespace, so it is reached on
+    /// loopback and the brief it reads never leaves the host — which is what makes "credentials travel per
+    /// call over loopback" a fact about the deployment rather than a hope.
+    pub fn new(endpoint: &str, token: &str) -> Result<Self> {
+        let endpoint = Endpoint::parse(endpoint)?;
+        if !endpoint.is_protected() {
+            return Err(Error::Invalid(format!(
+                "{} is plain ws:// to a host that is not loopback, so every caller's voice would cross the network in clear text: serve the voice runtime over wss://, or run it beside the PBX and reach it over loopback",
+                endpoint.as_str()
+            )));
+        }
+        let token = token.trim();
+        if token.chars().count() < MIN_SECRET_CHARS {
+            return Err(Error::Invalid(format!(
+                "the voice runtime's token needs at least {MIN_SECRET_CHARS} characters: it is the whole of what tells the runtime's requests from a stranger's"
+            )));
+        }
+        Ok(Self {
+            endpoint,
+            token: token.to_owned(),
+        })
+    }
+
+    /// Where the media engine dials it.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// Whether `presented` is this runtime's token. Constant time, as a bot secret is.
+    pub fn authenticates(&self, presented: &str) -> bool {
+        equal_in_constant_time(&self.token, presented)
+    }
+}
+
+impl fmt::Display for VoiceRuntime {
+    /// The address only. Never the token.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.endpoint.as_str())
+    }
+}
+
+/// Where a bot is to be reached for one call.
+///
+/// Returned instead of an [`Endpoint`] so core says nothing about the deployment's own configuration: the
+/// adapter knows where the runtime is, and this knows which bots want it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    /// At the address the administrator gave.
+    At(Endpoint),
+    /// At the deployment's voice runtime, which serves every hosted bot on this instance.
+    HostedRuntime,
+}
+
+/// Which credential authorises reading and reporting on one of this bot's sessions.
+///
+/// **This is where one bot's secret stops opening another's session, and where the runtime's token stops
+/// opening a session that is not the runtime's.** A hosted bot has no secret of its own — the database
+/// refuses to store one — so a leaked bot secret has nothing to match, and the runtime token is compared
+/// only for a session the runtime is actually serving.
+#[derive(Debug)]
+pub enum BotAuthentication {
+    /// An endpoint bot with a secret stored: the credential presented must be that secret.
+    Secret(BotSecret),
+    /// An endpoint bot with no secret stored, which authenticates nothing. Refused: the alternative is an
+    /// endpoint anybody can report to as soon as a token leaks.
+    NoSecret,
+    /// A hosted bot: the credential presented must be the deployment's voice-runtime token.
+    TheRuntime,
+}
+
+/// One role of a hosted bot as the console shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BotRole {
+    pub role: Role,
+    /// The organisation's own name for the model or voice, or the identifier a local model is loaded with.
+    pub name: String,
+    /// Whether this role runs inside the voice runtime rather than at a provider.
+    pub is_local: bool,
+    /// The organisation's name for the provider serving it. Absent for a local model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    /// The host a call for this role reaches. Absent for a local model, which reaches nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_host: Option<String>,
+    /// What this role sends off the machine, in a sentence the console prints as it stands.
+    pub sends: &'static str,
+}
+
 /// One of the organisation's bots as read back: whether it has a secret, never the secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VoiceBot {
     pub id: VoiceBotId,
     /// What an author picks it out by. Unique within the organisation, and never what a flow stores.
     pub name: String,
-    pub endpoint: String,
+    /// How this bot is reached. Neither kind is the real one.
+    pub kind: BotKind,
+    /// Where the administrator said the bot is. Absent for a hosted bot, whose address is the
+    /// deployment's own runtime rather than anything anybody typed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     /// The host of `endpoint`: where a caller's voice goes, said as a fact rather than a setting.
-    pub endpoint_host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_host: Option<String>,
     /// Whether a caller's audio crosses a network in the clear to reach this bot. False for `wss` and
     /// for a bot on loopback; there is no third case, because the other addresses are refused.
     pub is_protected: bool,
     pub has_secret: bool,
+    /// What does the three jobs of a conversation, for a hosted bot, and what each one sends off the
+    /// machine. Empty for an endpoint bot, which runs its own and is told nothing about ours.
+    pub roles: Vec<BotRole>,
     pub created_at: jiff::Timestamp,
     pub updated_at: jiff::Timestamp,
 }
 
 /// A bot as configured.
+///
+/// One struct rather than a tagged pair, because a `POST` that names no kind is an endpoint bot — which is
+/// what every bot was and what the harness, the console and any client written before this still send. The
+/// combinations that make no sense are refused when it is checked, which turns it into an internal enum
+/// where they are not representable.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceBotSettings {
     pub name: String,
-    pub endpoint: String,
-    /// Write-only. On a change, none (or an empty one) keeps the stored secret.
+    /// Absent means `endpoint`.
+    #[serde(default)]
+    pub kind: Option<BotKind>,
+    /// Where an endpoint bot is. Refused on a hosted one.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Write-only. On a change, none (or an empty one) keeps the stored secret. Refused on a hosted bot,
+    /// which authenticates as the deployment's runtime and has nothing of its own to prove.
     #[serde(default)]
     pub secret: Option<BotSecret>,
+    /// Which of the organisation's language models decides what the bot says. Required on a hosted bot.
+    #[serde(default)]
+    pub language_model: Option<AiModelId>,
+    /// Which of the organisation's recognisers hears the caller, or a local model instead. Exactly one.
+    #[serde(default)]
+    pub speech_to_text: Option<AiModelId>,
+    #[serde(default)]
+    pub local_speech_to_text: Option<String>,
+    /// Which of the organisation's voices speaks, or a local model instead. Exactly one.
+    #[serde(default)]
+    pub voice: Option<AiVoiceId>,
+    #[serde(default)]
+    pub local_voice: Option<String>,
 }
 
-const COLUMNS: &str = "id::text, name, endpoint, secret IS NOT NULL, created_at, updated_at";
+/// The columns [`from_row`] reads, in its order.
+///
+/// The three roles are joined rather than fetched afterwards, so listing an organisation's bots is one
+/// query however many of them name a provider. Left joins throughout: an endpoint bot names none of them,
+/// and a role is either a configured row or a local identifier.
+const COLUMNS: &str = "voice_bots.id::text, voice_bots.name, voice_bots.endpoint,
+     voice_bots.secret IS NOT NULL, voice_bots.created_at, voice_bots.updated_at, voice_bots.kind,
+     language_model.name, language_model_provider.name, language_model_provider.base_url,
+     speech_to_text.name, speech_to_text_provider.name, speech_to_text_provider.base_url,
+     voice_bots.local_speech_to_text,
+     voice.name, voice_provider.name, voice_provider.base_url, voice_bots.local_voice";
+
+/// The joins [`COLUMNS`] reads. Each role reaches its provider through the composite key, so a join can
+/// never wander into another organisation's row even if an id were somehow wrong.
+const FROM: &str = "FROM voice_bots
+     LEFT JOIN ai_models language_model
+         ON language_model.tenant_id = voice_bots.tenant_id
+        AND language_model.id = voice_bots.language_model_id
+     LEFT JOIN ai_providers language_model_provider
+         ON language_model_provider.tenant_id = language_model.tenant_id
+        AND language_model_provider.id = language_model.provider_id
+     LEFT JOIN ai_models speech_to_text
+         ON speech_to_text.tenant_id = voice_bots.tenant_id
+        AND speech_to_text.id = voice_bots.speech_to_text_id
+     LEFT JOIN ai_providers speech_to_text_provider
+         ON speech_to_text_provider.tenant_id = speech_to_text.tenant_id
+        AND speech_to_text_provider.id = speech_to_text.provider_id
+     LEFT JOIN ai_voices voice
+         ON voice.tenant_id = voice_bots.tenant_id AND voice.id = voice_bots.voice_id
+     LEFT JOIN ai_providers voice_provider
+         ON voice_provider.tenant_id = voice.tenant_id
+        AND voice_provider.id = voice.provider_id";
+
+/// One role as the console shows it, read from the row.
+///
+/// `configured` is where the configured name sits, with the provider's name and base URL in the two
+/// columns after it; `local` is where the local identifier sits, and is `None` for the language model
+/// because there is no local one — an open-weight model served over the `v1` shape is an
+/// `openai-compatible` provider whose base URL is on the organisation's own hardware.
+///
+/// `None` where the bot names neither, which is every role of an endpoint bot.
+fn role_from_row(
+    row: &Row,
+    role: Role,
+    configured: usize,
+    local: Option<usize>,
+) -> Option<BotRole> {
+    if let Some(name) = row.get::<_, Option<String>>(configured) {
+        let base_url: Option<String> = row.get(configured + 2);
+        return Some(BotRole {
+            role,
+            name,
+            is_local: false,
+            provider_name: row.get(configured + 1),
+            endpoint_host: base_url
+                .map(|url| BaseUrl::parse(&url).map_or(url, |parsed| parsed.host().to_owned())),
+            sends: role.sends(),
+        });
+    }
+    local
+        .and_then(|column| row.get::<_, Option<String>>(column))
+        .map(|model| BotRole {
+            role,
+            name: model,
+            is_local: true,
+            provider_name: None,
+            endpoint_host: None,
+            sends: role.sends_when_local(),
+        })
+}
 
 fn from_row(row: &Row) -> Result<VoiceBot> {
-    let endpoint: String = row.get(2);
-    let parsed = Endpoint::parse(&endpoint);
+    let kind = BotKind::from_stored(row.get(6))?;
+    let endpoint: Option<String> = row.get(2);
+    let parsed = endpoint.as_deref().map(Endpoint::parse);
     Ok(VoiceBot {
         id: VoiceBotId::new(row.get::<_, String>(0)),
         name: row.get(1),
-        endpoint_host: parsed
-            .as_ref()
-            .map_or_else(|_| endpoint.clone(), |parsed| parsed.host().to_owned()),
-        is_protected: parsed.as_ref().is_ok_and(Endpoint::is_protected),
+        kind,
+        // Stored and unparseable: shown as it stands rather than hiding a row nobody could then fix.
+        endpoint_host: match (&endpoint, &parsed) {
+            (Some(_), Some(Ok(parsed))) => Some(parsed.host().to_owned()),
+            (Some(endpoint), _) => Some(endpoint.clone()),
+            (None, _) => None,
+        },
+        // A hosted bot's audio goes to the deployment's own runtime, whose address is held to the same
+        // rule at start, so there is nothing in this row that could make it unprotected.
+        is_protected: match &parsed {
+            Some(parsed) => parsed.as_ref().is_ok_and(Endpoint::is_protected),
+            None => kind == BotKind::Hosted,
+        },
         endpoint,
         has_secret: row.get(3),
+        roles: [
+            role_from_row(row, Role::SpeechToText, 10, Some(13)),
+            role_from_row(row, Role::LanguageModel, 7, None),
+            role_from_row(row, Role::TextToSpeech, 14, Some(17)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
         created_at: crate::time::timestamp(row.get::<_, SystemTime>(4))?,
         updated_at: crate::time::timestamp(row.get::<_, SystemTime>(5))?,
     })
@@ -332,30 +790,265 @@ fn checked_secret(secret: Option<&BotSecret>) -> Result<Option<BotSecret>> {
     Ok(Some(BotSecret::new(trimmed)))
 }
 
-/// Settings that passed every check. Its `Debug` is safe: [`BotSecret`]'s shows nothing of the secret.
-#[derive(Debug)]
-struct Checked {
-    name: String,
-    endpoint: Endpoint,
-    secret: Option<BotSecret>,
-}
-
-/// Check the name, the endpoint and the secret on their own, then that they fit together.
-fn checked(settings: &VoiceBotSettings) -> Result<Checked> {
-    let name = clean_name("voice bot", &settings.name)?;
-    let endpoint = Endpoint::parse(&settings.endpoint)?;
-    let secret = checked_secret(settings.secret.as_ref())?;
-    if !endpoint.is_protected() {
+/// An identifier a local model is loaded with, as submitted.
+fn checked_local_model(role: Role, model: &str) -> Result<String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
         return Err(Error::Invalid(format!(
-            "{} is plain ws:// to a host that is not loopback, so every caller's voice would cross the network in clear text: serve the bot over wss://, or run it on this machine and reach it over loopback",
-            endpoint.as_str()
+            "the {} model the runtime loads needs a name, such as the size of the recogniser or the name of the voice",
+            role.as_str()
         )));
     }
-    Ok(Checked {
-        name,
-        endpoint,
-        secret,
-    })
+    if trimmed.chars().count() > MAX_LOCAL_MODEL {
+        return Err(Error::Invalid(format!(
+            "a model identifier may have at most {MAX_LOCAL_MODEL} characters"
+        )));
+    }
+    if !trimmed.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(Error::Invalid(
+            "a model identifier holds no spaces and nothing outside printable ASCII, which is how every one of them is spelled".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// The roles a hosted bot names, each settled to exactly one thing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedRoles {
+    pub language_model: AiModelId,
+    pub speech_to_text: Chosen<AiModelId>,
+    pub text_to_speech: Chosen<AiVoiceId>,
+}
+
+/// Settings that passed every check. Its `Debug` is safe: [`BotSecret`]'s shows nothing of the secret.
+///
+/// An enum rather than a struct of options, so the combinations that make no sense — a hosted bot with an
+/// endpoint, an endpoint bot naming a model, a recogniser that is both configured and local — cannot be
+/// represented past [`checked`] rather than being refused again at each use.
+#[derive(Debug)]
+enum Checked {
+    Endpoint {
+        name: String,
+        endpoint: Endpoint,
+        secret: Option<BotSecret>,
+    },
+    Hosted {
+        name: String,
+        roles: HostedRoles,
+    },
+}
+
+impl Checked {
+    fn name(&self) -> &str {
+        match self {
+            Self::Endpoint { name, .. } | Self::Hosted { name, .. } => name,
+        }
+    }
+
+    fn kind(&self) -> BotKind {
+        match self {
+            Self::Endpoint { .. } => BotKind::Endpoint,
+            Self::Hosted { .. } => BotKind::Hosted,
+        }
+    }
+}
+
+/// Refuse `field` where the kind being configured has no use for it.
+fn not_for_this_kind(kind: BotKind, field: &str, instead: &str) -> Error {
+    Error::Invalid(format!(
+        "a {} voice bot takes no {field}: {instead}",
+        kind.as_str()
+    ))
+}
+
+/// Check each setting on its own, then that they fit together and fit the kind.
+///
+/// `runs_bots` is whether this deployment has a voice runtime at all. A hosted bot on a deployment that
+/// runs none would be a bot whose every call takes the unavailable port, so it is refused at the door
+/// rather than accepted and then silently useless.
+fn checked(settings: &VoiceBotSettings, runs_bots: bool) -> Result<Checked> {
+    let name = clean_name("voice bot", &settings.name)?;
+    match settings.kind.unwrap_or(BotKind::Endpoint) {
+        BotKind::Endpoint => {
+            for (present, field, instead) in [
+                (
+                    settings.language_model.is_some(),
+                    "language model",
+                    "it runs its own, and is never given this organisation's",
+                ),
+                (
+                    settings.speech_to_text.is_some() || settings.local_speech_to_text.is_some(),
+                    "recogniser",
+                    "it runs its own, and is never given this organisation's",
+                ),
+                (
+                    settings.voice.is_some() || settings.local_voice.is_some(),
+                    "voice",
+                    "it runs its own, and is never given this organisation's",
+                ),
+            ] {
+                if present {
+                    return Err(not_for_this_kind(BotKind::Endpoint, field, instead));
+                }
+            }
+            let Some(endpoint) = settings.endpoint.as_deref() else {
+                return Err(Error::Invalid(
+                    "a voice bot somebody else runs needs its address, such as wss://bot.example.com/stream"
+                        .to_owned(),
+                ));
+            };
+            let endpoint = Endpoint::parse(endpoint)?;
+            let secret = checked_secret(settings.secret.as_ref())?;
+            if !endpoint.is_protected() {
+                return Err(Error::Invalid(format!(
+                    "{} is plain ws:// to a host that is not loopback, so every caller's voice would cross the network in clear text: serve the bot over wss://, or run it on this machine and reach it over loopback",
+                    endpoint.as_str()
+                )));
+            }
+            Ok(Checked::Endpoint {
+                name,
+                endpoint,
+                secret,
+            })
+        }
+        BotKind::Hosted => {
+            if !runs_bots {
+                return Err(Error::Conflict(format!(
+                    "this deployment runs no voice bots of its own, so there is nothing for one to run in: deploy the voice runtime ({} and {}), or point a bot at an endpoint somebody else runs",
+                    environment::VOICE_RUNTIME_URL,
+                    environment::VOICE_RUNTIME_TOKEN_FILE
+                )));
+            }
+            if settings.endpoint.is_some() {
+                return Err(not_for_this_kind(
+                    BotKind::Hosted,
+                    "address",
+                    "this deployment runs it, so where the media engine dials it is the deployment's own setting",
+                ));
+            }
+            if settings.secret.is_some() {
+                return Err(not_for_this_kind(
+                    BotKind::Hosted,
+                    "secret",
+                    "it reads a call's brief as this deployment's own voice runtime, which has a token of its own",
+                ));
+            }
+            let Some(language_model) = settings.language_model.clone() else {
+                return Err(Error::Invalid(
+                    "a voice bot this PBX runs needs a language model to decide what to say; set one up under AI providers first".to_owned(),
+                ));
+            };
+            let speech_to_text = match (
+                settings.speech_to_text.clone(),
+                settings.local_speech_to_text.as_deref(),
+            ) {
+                (Some(model), None) => Chosen::Configured(model),
+                (None, Some(model)) => {
+                    Chosen::Local(checked_local_model(Role::SpeechToText, model)?)
+                }
+                (None, None) => {
+                    return Err(Error::Invalid(
+                        "a voice bot this PBX runs needs something to hear the caller with: one of this organisation's recognisers, or a model the runtime loads itself".to_owned(),
+                    ));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(Error::Invalid(
+                        "a voice bot hears the caller with one recogniser, not two: name either one of this organisation's or a model the runtime loads itself".to_owned(),
+                    ));
+                }
+            };
+            let text_to_speech = match (settings.voice.clone(), settings.local_voice.as_deref()) {
+                (Some(voice), None) => Chosen::Configured(voice),
+                (None, Some(voice)) => {
+                    Chosen::Local(checked_local_model(Role::TextToSpeech, voice)?)
+                }
+                (None, None) => {
+                    return Err(Error::Invalid(
+                        "a voice bot this PBX runs needs a voice to speak with: one of this organisation's, or a voice the runtime loads itself".to_owned(),
+                    ));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(Error::Invalid(
+                        "a voice bot speaks with one voice, not two: name either one of this organisation's or a voice the runtime loads itself".to_owned(),
+                    ));
+                }
+            };
+            Ok(Checked::Hosted {
+                name,
+                roles: HostedRoles {
+                    language_model,
+                    speech_to_text,
+                    text_to_speech,
+                },
+            })
+        }
+    }
+}
+
+/// Check that each role a hosted bot names exists, belongs to this organisation and is set up for the job.
+///
+/// The composite foreign keys already make "belongs to this organisation" impossible to get wrong; what
+/// they cannot say is that a model set up for recognising speech is not a language model. Without this a
+/// bot could name a synthesis-only provider as its recogniser, and the failure would arrive as a caller
+/// hearing nothing on a call that looked configured.
+async fn refuse_a_role_that_cannot_do_the_job(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    roles: &HostedRoles,
+) -> Result<()> {
+    for (role, id) in [
+        (Role::LanguageModel, Some(&roles.language_model)),
+        (
+            Role::SpeechToText,
+            match &roles.speech_to_text {
+                Chosen::Configured(id) => Some(id),
+                Chosen::Local(_) => None,
+            },
+        ),
+    ] {
+        let Some(id) = id else { continue };
+        let Some(capability) = role.capability() else {
+            continue;
+        };
+        let stored: Option<String> = client
+            .query_opt(
+                "SELECT capability FROM ai_models
+                 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+                &[&tenant.as_str(), &id.as_str()],
+            )
+            .await?
+            .map(|row| row.get(0));
+        match stored.as_deref() {
+            None => {
+                return Err(Error::Invalid(format!(
+                    "this organisation has no {} set up with that identifier; add one under AI providers",
+                    capability.as_str()
+                )));
+            }
+            Some(stored) if stored != capability.as_str() => {
+                return Err(Error::Invalid(format!(
+                    "that model is set up for {stored}, not for {}, so it cannot do that job on a call",
+                    capability.as_str()
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    if let Chosen::Configured(voice) = &roles.text_to_speech
+        && client
+            .query_opt(
+                "SELECT 1 FROM ai_voices WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+                &[&tenant.as_str(), &voice.as_str()],
+            )
+            .await?
+            .is_none()
+    {
+        return Err(Error::Invalid(
+            "this organisation has no voice set up with that identifier; add one under AI providers"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The organisation's bots, by name.
@@ -364,7 +1057,8 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<VoiceBot
     let rows = connection
         .query(
             &format!(
-                "SELECT {COLUMNS} FROM voice_bots WHERE tenant_id = $1::text::uuid ORDER BY name"
+                "SELECT {COLUMNS} {FROM} WHERE voice_bots.tenant_id = $1::text::uuid
+                 ORDER BY voice_bots.name"
             ),
             &[&tenant.as_str()],
         )
@@ -387,8 +1081,8 @@ async fn fetch(
     let row = client
         .query_opt(
             &format!(
-                "SELECT {COLUMNS} FROM voice_bots
-                 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid"
+                "SELECT {COLUMNS} {FROM}
+                 WHERE voice_bots.tenant_id = $1::text::uuid AND voice_bots.id = $2::text::uuid"
             ),
             &[&tenant.as_str(), &id.as_str()],
         )
@@ -425,12 +1119,16 @@ pub async fn create(
     by: Actor<'_>,
     tenant: &TenantId,
     key: Option<&MasterKey>,
+    runs_bots: bool,
     settings: &VoiceBotSettings,
 ) -> Result<VoiceBot> {
-    let checked = checked(settings)?;
-    let sealing = match checked.secret.as_ref() {
-        Some(secret) => Some((sealing_key(key)?, secret)),
-        None => None,
+    let checked = checked(settings, runs_bots)?;
+    let sealing = match &checked {
+        Checked::Endpoint {
+            secret: Some(secret),
+            ..
+        } => Some((sealing_key(key)?, secret)),
+        Checked::Endpoint { .. } | Checked::Hosted { .. } => None,
     };
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
@@ -465,20 +1163,40 @@ pub async fn create(
     let sealed = sealing
         .map(|(master, secret)| seal_secret(master, &id, secret))
         .transpose()?;
+    let (endpoint, roles) = match &checked {
+        Checked::Endpoint { endpoint, .. } => (Some(endpoint.as_str()), None),
+        Checked::Hosted { roles, .. } => (None, Some(roles)),
+    };
+    if let Some(roles) = roles {
+        refuse_a_role_that_cannot_do_the_job(&transaction, tenant, roles).await?;
+    }
+    let speech_to_text =
+        roles.and_then(|roles| roles.speech_to_text.configured().map(AiModelId::as_str));
+    let local_speech_to_text = roles.and_then(|roles| roles.speech_to_text.local());
+    let voice = roles.and_then(|roles| roles.text_to_speech.configured().map(AiVoiceId::as_str));
+    let local_voice = roles.and_then(|roles| roles.text_to_speech.local());
     transaction
         .execute(
-            "INSERT INTO voice_bots (id, tenant_id, name, endpoint, secret)
-             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5::bytea)",
+            "INSERT INTO voice_bots (id, tenant_id, name, kind, endpoint, secret,
+                 language_model_id, speech_to_text_id, local_speech_to_text, voice_id, local_voice)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6::bytea,
+                 $7::text::uuid, $8::text::uuid, $9, $10::text::uuid, $11)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
-                &checked.name,
-                &checked.endpoint.as_str(),
+                &checked.name(),
+                &checked.kind().as_str(),
+                &endpoint,
                 &sealed,
+                &roles.map(|roles| roles.language_model.as_str()),
+                &speech_to_text,
+                &local_speech_to_text,
+                &voice,
+                &local_voice,
             ],
         )
         .await
-        .map_err(name_taken(&checked.name))?;
+        .map_err(name_taken(checked.name()))?;
     let bot = fetch(&transaction, tenant, &id).await?;
     audit::record(
         &transaction,
@@ -549,11 +1267,12 @@ pub async fn update(
     by: Actor<'_>,
     tenant: &TenantId,
     key: Option<&MasterKey>,
+    runs_bots: bool,
     id: &VoiceBotId,
     settings: &VoiceBotSettings,
 ) -> Result<VoiceBot> {
     check_id(id)?;
-    let checked = checked(settings)?;
+    let checked = checked(settings, runs_bots)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let has_secret: bool = transaction
@@ -570,29 +1289,62 @@ pub async fn update(
     // record holding a secret is one rule nobody has to reason about per record: a bot holding one is the
     // organisation's alone to change.
     by.may_change_what_holds_a_secret("the voice bot", has_secret)?;
-    // Whether the stored secret stays, and what replaces it otherwise.
-    let (keep, sealed) = match (checked.secret.as_ref(), has_secret) {
-        (Some(secret), _) => (false, Some(seal_secret(sealing_key(key)?, id, secret)?)),
-        (None, true) => (true, None),
-        (None, false) => (false, None),
+    let (endpoint, roles) = match &checked {
+        Checked::Endpoint { endpoint, .. } => (Some(endpoint.as_str()), None),
+        Checked::Hosted { roles, .. } => (None, Some(roles)),
     };
+    // Whether the stored secret stays, and what replaces it otherwise.
+    //
+    // **A bot turned from an endpoint one into a hosted one loses its secret**, and has to: a hosted bot
+    // holds none, the database refuses to store one on it, and a secret kept "in case" would be a
+    // credential nobody could see, nobody could rotate and nothing would use. Turning it back needs a new
+    // one, which is right — a secret that was written down somewhere while the bot was not using it is not
+    // a secret any more.
+    let (keep, sealed) = match (&checked, has_secret) {
+        (
+            Checked::Endpoint {
+                secret: Some(secret),
+                ..
+            },
+            _,
+        ) => (false, Some(seal_secret(sealing_key(key)?, id, secret)?)),
+        (Checked::Endpoint { secret: None, .. }, true) => (true, None),
+        (Checked::Endpoint { secret: None, .. }, false) => (false, None),
+        (Checked::Hosted { .. }, _) => (false, None),
+    };
+    if let Some(roles) = roles {
+        refuse_a_role_that_cannot_do_the_job(&transaction, tenant, roles).await?;
+    }
+    let speech_to_text =
+        roles.and_then(|roles| roles.speech_to_text.configured().map(AiModelId::as_str));
+    let local_speech_to_text = roles.and_then(|roles| roles.speech_to_text.local());
+    let voice = roles.and_then(|roles| roles.text_to_speech.configured().map(AiVoiceId::as_str));
+    let local_voice = roles.and_then(|roles| roles.text_to_speech.local());
     transaction
         .execute(
-            "UPDATE voice_bots SET name = $3, endpoint = $4,
-                 secret = CASE WHEN $5::boolean THEN secret ELSE $6::bytea END,
+            "UPDATE voice_bots SET name = $3, kind = $4, endpoint = $5,
+                 secret = CASE WHEN $6::boolean THEN secret ELSE $7::bytea END,
+                 language_model_id = $8::text::uuid, speech_to_text_id = $9::text::uuid,
+                 local_speech_to_text = $10, voice_id = $11::text::uuid, local_voice = $12,
                  updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
                 &id.as_str(),
-                &checked.name,
-                &checked.endpoint.as_str(),
+                &checked.name(),
+                &checked.kind().as_str(),
+                &endpoint,
                 &keep,
                 &sealed,
+                &roles.map(|roles| roles.language_model.as_str()),
+                &speech_to_text,
+                &local_speech_to_text,
+                &voice,
+                &local_voice,
             ],
         )
         .await
-        .map_err(name_taken(&checked.name))?;
+        .map_err(name_taken(checked.name()))?;
     let bot = fetch(&transaction, tenant, id).await?;
     audit::record(
         &transaction,
@@ -648,25 +1400,26 @@ pub async fn delete(
     Ok(())
 }
 
-/// Where one of the organisation's bots is, for the handover that dials it. On the call's path, so it is
-/// one query and no more.
+/// How one of the organisation's bots is to be reached, for the handover that dials it. On the call's
+/// path, so it is one query and no more.
 ///
-/// The secret is deliberately **not** read here. Only [`secret`] opens it, and its only caller is the
-/// route a bot's own report arrives on — so the master key is touched where a credential is being
-/// checked and nowhere near the code that answers a call.
+/// The secret is deliberately **not** read here. Only [`authentication`] opens it, and its only caller is
+/// the route a bot's own report arrives on — so the master key is touched where a credential is being
+/// checked and nowhere near the code that answers a call. The same goes for a hosted bot's provider keys:
+/// this says only *that* the call goes to the runtime, and the runtime asks for the rest itself.
 ///
 /// `None` where the organisation has no such bot. Which bot to ask for is settled before this is called,
 /// by `siphon_pbx_flow::directory::choose_voice_bot`, so a `None` here is a bot deleted between the call
 /// starting and reaching its voice block rather than a question this function answers.
-pub async fn endpoint(
+pub async fn reach(
     database: &Database,
     tenant: &TenantId,
     id: &VoiceBotId,
-) -> Result<Option<Endpoint>> {
+) -> Result<Option<Reach>> {
     let connection = database.get().await?;
     let Some(row) = connection
         .query_opt(
-            "SELECT endpoint FROM voice_bots
+            "SELECT kind, endpoint FROM voice_bots
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[&tenant.as_str(), &id.as_str()],
         )
@@ -674,34 +1427,50 @@ pub async fn endpoint(
     else {
         return Ok(None);
     };
-    Endpoint::parse(&row.get::<_, String>(0)).map(Some)
+    match BotKind::from_stored(row.get(0))? {
+        BotKind::Hosted => Ok(Some(Reach::HostedRuntime)),
+        BotKind::Endpoint => {
+            let endpoint: Option<String> = row.get(1);
+            let endpoint = endpoint.ok_or(Error::Corrupt {
+                what: "voice bot",
+                reason: "it is reached at an endpoint and has none".to_owned(),
+            })?;
+            Endpoint::parse(&endpoint).map(|endpoint| Some(Reach::At(endpoint)))
+        }
+    }
 }
 
-/// The secret one bot proves itself with, opened under the master key.
+/// Which credential authorises reading and reporting on one of this bot's sessions.
 ///
 /// **Which bot is asked for is the whole of the cross-bot refusal.** A session is minted for one bot, and
 /// this is called with that bot's id, so another bot's secret is compared against a value it does not
-/// equal and the report is refused. Nothing widens to "any secret of this organisation".
+/// equal and the report is refused. Nothing widens to "any secret of this organisation", and nothing
+/// widens to "the runtime's token opens anything" either: a hosted bot is the only one that answers
+/// [`BotAuthentication::TheRuntime`].
 ///
-/// `None` where the organisation has no such bot, or that bot has no secret — which the caller must read
-/// as "nothing authenticates a report", never as "every report is authentic".
-pub async fn secret(
+/// `None` where the organisation has no such bot.
+pub async fn authentication(
     database: &Database,
     key: Option<&MasterKey>,
     tenant: &TenantId,
     id: &VoiceBotId,
-) -> Result<Option<BotSecret>> {
+) -> Result<Option<BotAuthentication>> {
     let connection = database.get().await?;
-    let Some(sealed) = connection
+    let Some(row) = connection
         .query_opt(
-            "SELECT secret FROM voice_bots
+            "SELECT kind, secret FROM voice_bots
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[&tenant.as_str(), &id.as_str()],
         )
         .await?
-        .and_then(|row| row.get::<_, Option<Vec<u8>>>(0))
     else {
         return Ok(None);
+    };
+    if BotKind::from_stored(row.get(0))? == BotKind::Hosted {
+        return Ok(Some(BotAuthentication::TheRuntime));
+    }
+    let Some(sealed) = row.get::<_, Option<Vec<u8>>>(1) else {
+        return Ok(Some(BotAuthentication::NoSecret));
     };
     let opened = seal::open(
         sealing_key(key)?,
@@ -712,12 +1481,142 @@ pub async fn secret(
         what: "bot secret",
         reason: format!("it will not open: {error}"),
     })?;
-    Ok(Some(BotSecret::new(String::from_utf8(opened).map_err(
-        |_| Error::Corrupt {
+    Ok(Some(BotAuthentication::Secret(BotSecret::new(
+        String::from_utf8(opened).map_err(|_| Error::Corrupt {
             what: "bot secret",
             reason: "it is not text".to_owned(),
-        },
-    )?)))
+        })?,
+    ))))
+}
+
+/// The columns [`runtime_configuration`] reads, in its order. Every provider's sealed key is in here, so
+/// the only caller is the route that serves a brief to the deployment's own runtime.
+const RUNTIME_COLUMNS: &str = "voice_bots.kind,
+     language_model_provider.id::text, language_model_provider.kind,
+     language_model_provider.base_url, language_model_provider.api_key, language_model.model,
+     speech_to_text_provider.id::text, speech_to_text_provider.kind,
+     speech_to_text_provider.base_url, speech_to_text_provider.api_key, speech_to_text.model,
+     speech_to_text.language, voice_bots.local_speech_to_text,
+     voice_provider.id::text, voice_provider.kind, voice_provider.base_url, voice_provider.api_key,
+     voice.model, voice.voice, voice_bots.local_voice";
+
+/// One role of the brief, from a run of columns starting at `provider`: the provider's id, kind, base URL
+/// and sealed key, then the model.
+fn runtime_role_from_row(
+    row: &Row,
+    key: Option<&MasterKey>,
+    provider: usize,
+) -> Result<RuntimeRole> {
+    let provider_id = AiProviderId::new(row.get::<_, String>(provider));
+    let kind = ProviderKind::from_stored(row.get(provider + 1))?;
+    let sealed: Option<Vec<u8>> = row.get(provider + 3);
+    Ok(RuntimeRole {
+        dialect: RuntimeDialect::from(kind),
+        // The base URL as stored, not rebuilt from the host: rebuilding would drop a port and a path
+        // prefix, and a self-hosted endpoint is usually reached by both.
+        base_url: Some(row.get(provider + 2)),
+        model: row.get(provider + 4),
+        voice: None,
+        language: None,
+        api_key: opened_api_key(key, &provider_id, sealed)?
+            .map(|opened| RuntimeKey(opened.as_str().to_owned())),
+    })
+}
+
+/// A role the runtime loads into its own process: no address, no key, nothing leaving the machine.
+fn local_runtime_role(model: String) -> RuntimeRole {
+    RuntimeRole {
+        dialect: RuntimeDialect::Local,
+        base_url: None,
+        model,
+        voice: None,
+        language: None,
+        api_key: None,
+    }
+}
+
+/// Everything the deployment's voice runtime needs to hold one conversation with this bot, with each
+/// provider's key opened under the master key.
+///
+/// **This is the only place a provider key is put into something that can be serialized, and its lifetime
+/// is one HTTP response.** It is called from the route that serves a call's brief, once the presented
+/// credential has been checked against the runtime's token, and the value is dropped when that response
+/// is written. Nothing stores it: the session store holds the block's instructions and the call's
+/// identifier and has never held a credential.
+///
+/// Refused for a bot somebody else runs. That is not a courtesy — it is the rule that an endpoint bot is
+/// never handed this organisation's credentials, stated where the credentials are read.
+pub async fn runtime_configuration(
+    database: &Database,
+    key: Option<&MasterKey>,
+    tenant: &TenantId,
+    id: &VoiceBotId,
+) -> Result<HostedRuntime> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            &format!(
+                "SELECT {RUNTIME_COLUMNS} {FROM}
+                 WHERE voice_bots.tenant_id = $1::text::uuid AND voice_bots.id = $2::text::uuid"
+            ),
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("voice bot"))?;
+    if BotKind::from_stored(row.get(0))? != BotKind::Hosted {
+        return Err(Error::Conflict(
+            "that voice bot is one somebody else runs, so it holds its own credentials and is not given this organisation's".to_owned(),
+        ));
+    }
+    let language_model = runtime_role_from_row(&row, key, 1)?;
+    let speech_to_text = match row.get::<_, Option<String>>(12) {
+        Some(local) => local_runtime_role(local),
+        None => {
+            let mut role = runtime_role_from_row(&row, key, 6)?;
+            role.language = row.get(11);
+            role
+        }
+    };
+    let text_to_speech = match row.get::<_, Option<String>>(19) {
+        Some(local) => local_runtime_role(local),
+        None => {
+            let mut role = runtime_role_from_row(&row, key, 13)?;
+            role.voice = row.get(18);
+            role
+        }
+    };
+    Ok(HostedRuntime {
+        speech_to_text,
+        language_model,
+        text_to_speech,
+    })
+}
+
+/// The bots of `tenant` whose brief would name the model or voice `id`, by name.
+///
+/// Read before a model or a voice is deleted, so the refusal names the bots that would stop working
+/// instead of surfacing a foreign-key error. The constraints are still there behind this, for two
+/// administrators racing between the check and the delete.
+pub async fn using(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &str,
+) -> Result<Vec<String>> {
+    if !is_uuid(id) {
+        return Ok(Vec::new());
+    }
+    Ok(client
+        .query(
+            "SELECT name FROM voice_bots
+             WHERE tenant_id = $1::text::uuid
+               AND $2::text::uuid IN (language_model_id, speech_to_text_id, voice_id)
+             ORDER BY name",
+            &[&tenant.as_str(), &id],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect())
 }
 
 #[cfg(test)]
@@ -731,12 +1630,49 @@ mod tests {
         }
     }
 
-    fn settings(endpoint: &str, secret: Option<&str>) -> VoiceBotSettings {
+    /// The default: everything off, which is an endpoint bot with no address, so each test says only what
+    /// it is about.
+    fn bare() -> VoiceBotSettings {
         VoiceBotSettings {
             name: "Assistant".to_owned(),
-            endpoint: endpoint.to_owned(),
-            secret: secret.map(BotSecret::new),
+            kind: None,
+            endpoint: None,
+            secret: None,
+            language_model: None,
+            speech_to_text: None,
+            local_speech_to_text: None,
+            voice: None,
+            local_voice: None,
         }
+    }
+
+    fn settings(endpoint: &str, secret: Option<&str>) -> VoiceBotSettings {
+        VoiceBotSettings {
+            endpoint: Some(endpoint.to_owned()),
+            secret: secret.map(BotSecret::new),
+            ..bare()
+        }
+    }
+
+    /// A uuid that is one, so `is_uuid` and the column cast both accept it.
+    fn identifier(last: u8) -> String {
+        format!("aaaaaaaa-0000-4000-8000-0000000000{last:02}")
+    }
+
+    /// A hosted bot with every role configured.
+    fn hosted() -> VoiceBotSettings {
+        VoiceBotSettings {
+            kind: Some(BotKind::Hosted),
+            language_model: Some(AiModelId::new(identifier(1))),
+            speech_to_text: Some(AiModelId::new(identifier(2))),
+            voice: Some(AiVoiceId::new(identifier(3))),
+            ..bare()
+        }
+    }
+
+    /// `checked` on a deployment that runs bots, which is what the hosted tests are about.
+    fn checked_here(settings: &VoiceBotSettings) -> Result<Checked> {
+        checked(settings, true)
     }
 
     #[test]
@@ -802,7 +1738,8 @@ mod tests {
         // The refusal is about the caller's audio, not about the credential: a bot reached in the clear
         // is refused even with no secret at all, which is what tells this rule from the provider one.
         for secret in [None, Some("a-long-enough-secret")] {
-            let message = invalid_message(checked(&settings("ws://bot.example.com/s", secret)));
+            let message =
+                invalid_message(checked_here(&settings("ws://bot.example.com/s", secret)));
             assert!(message.contains("clear text"), "{message}");
             assert!(
                 !message.contains("a-long-enough-secret"),
@@ -811,20 +1748,20 @@ mod tests {
         }
         // The control: the same shapes that are allowed.
         assert!(
-            checked(&settings(
+            checked_here(&settings(
                 "wss://bot.example.com/s",
                 Some("a-long-enough-secret")
             ))
             .is_ok()
         );
         assert!(
-            checked(&settings(
+            checked_here(&settings(
                 "ws://127.0.0.1:9001/s",
                 Some("a-long-enough-secret")
             ))
             .is_ok()
         );
-        assert!(checked(&settings("ws://127.0.0.1:9001/s", None)).is_ok());
+        assert!(checked_here(&settings("ws://127.0.0.1:9001/s", None)).is_ok());
     }
 
     #[test]
@@ -881,5 +1818,263 @@ mod tests {
         // `{call_id}` is left for siphon-sip: it expands it against the A-leg's SIP Call-ID, which is
         // what every call record and capture is keyed on, so the two sides join with nothing agreed.
         assert!(dialled.contains("{call_id}"));
+    }
+
+    #[test]
+    fn a_bot_naming_no_kind_is_one_somebody_else_runs_which_is_what_every_bot_was() {
+        let stored: VoiceBotSettings = serde_json::from_str(
+            r#"{"name":"Assistant","endpoint":"wss://bot.example.com/stream"}"#,
+        )
+        .expect("the shape every client sent before this existed");
+        assert_eq!(stored.kind, None);
+        let checked = checked_here(&stored).expect("accepted");
+        assert_eq!(checked.kind(), BotKind::Endpoint);
+    }
+
+    #[test]
+    fn a_hosted_bot_takes_no_address_and_no_secret_of_its_own() {
+        let with_address = VoiceBotSettings {
+            endpoint: Some("wss://bot.example.com/stream".to_owned()),
+            ..hosted()
+        };
+        let message = invalid_message(checked_here(&with_address));
+        assert!(message.contains("no address"), "{message}");
+        let with_secret = VoiceBotSettings {
+            secret: Some(BotSecret::new("a-long-enough-secret")),
+            ..hosted()
+        };
+        let message = invalid_message(checked_here(&with_secret));
+        assert!(message.contains("no secret"), "{message}");
+        assert!(
+            !message.contains("a-long-enough-secret"),
+            "the secret leaks into {message}"
+        );
+        // The control: the same bot with neither is accepted.
+        assert!(checked_here(&hosted()).is_ok());
+    }
+
+    #[test]
+    fn a_bot_somebody_else_runs_is_never_given_one_of_this_organisations_models() {
+        for (settings, field) in [
+            (
+                VoiceBotSettings {
+                    language_model: Some(AiModelId::new(identifier(1))),
+                    ..settings("wss://bot.example.com/s", None)
+                },
+                "language model",
+            ),
+            (
+                VoiceBotSettings {
+                    speech_to_text: Some(AiModelId::new(identifier(2))),
+                    ..settings("wss://bot.example.com/s", None)
+                },
+                "recogniser",
+            ),
+            (
+                VoiceBotSettings {
+                    local_voice: Some("af_heart".to_owned()),
+                    ..settings("wss://bot.example.com/s", None)
+                },
+                "voice",
+            ),
+        ] {
+            let message = invalid_message(checked_here(&settings));
+            assert!(message.contains(field), "{message}");
+            assert!(message.contains("runs its own"), "{message}");
+        }
+        // The control: without any of them the same address is accepted.
+        assert!(checked_here(&settings("wss://bot.example.com/s", None)).is_ok());
+    }
+
+    #[test]
+    fn a_hosted_bot_hears_and_speaks_with_exactly_one_thing_each() {
+        let both_recognisers = VoiceBotSettings {
+            local_speech_to_text: Some("small".to_owned()),
+            ..hosted()
+        };
+        assert!(
+            invalid_message(checked_here(&both_recognisers)).contains("not two"),
+            "two recognisers were accepted"
+        );
+        let no_recogniser = VoiceBotSettings {
+            speech_to_text: None,
+            ..hosted()
+        };
+        assert!(
+            invalid_message(checked_here(&no_recogniser)).contains("hear the caller"),
+            "no recogniser was accepted"
+        );
+        let both_voices = VoiceBotSettings {
+            local_voice: Some("af_heart".to_owned()),
+            ..hosted()
+        };
+        assert!(
+            invalid_message(checked_here(&both_voices)).contains("not two"),
+            "two voices were accepted"
+        );
+        let no_voice = VoiceBotSettings {
+            voice: None,
+            ..hosted()
+        };
+        assert!(
+            invalid_message(checked_here(&no_voice)).contains("a voice to speak with"),
+            "no voice was accepted"
+        );
+        let no_model = VoiceBotSettings {
+            language_model: None,
+            ..hosted()
+        };
+        assert!(
+            invalid_message(checked_here(&no_model)).contains("language model"),
+            "no language model was accepted"
+        );
+        // The controls: one of each, configured or local, in either combination.
+        assert!(checked_here(&hosted()).is_ok());
+        assert!(
+            checked_here(&VoiceBotSettings {
+                speech_to_text: None,
+                local_speech_to_text: Some("small".to_owned()),
+                voice: None,
+                local_voice: Some("af_heart".to_owned()),
+                ..hosted()
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_hosted_bot_is_refused_where_the_deployment_runs_none_and_accepted_where_it_does() {
+        // The positive control matters here more than usual: the refusal is about the deployment and not
+        // about the settings, so the same settings have to be accepted with the runtime configured or this
+        // test would pass against a `checked` that refused every hosted bot.
+        match checked(&hosted(), false) {
+            Err(Error::Conflict(message)) => {
+                assert!(message.contains("runs no voice bots"), "{message}");
+                assert!(
+                    message.contains(environment::VOICE_RUNTIME_URL),
+                    "the refusal does not name what to set: {message}"
+                );
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+        assert!(checked(&hosted(), true).is_ok());
+        // And an endpoint bot is unaffected by the deployment's own configuration, which is the whole of
+        // "the overlay not deployed behaves exactly as before".
+        assert!(checked(&settings("wss://bot.example.com/s", None), false).is_ok());
+    }
+
+    #[test]
+    fn a_local_models_identifier_is_one_word_of_printable_ascii() {
+        assert_eq!(
+            checked_local_model(Role::TextToSpeech, "  af_heart\n").expect("accepted"),
+            "af_heart"
+        );
+        assert!(
+            invalid_message(checked_local_model(Role::SpeechToText, "   "))
+                .contains("needs a name")
+        );
+        assert!(
+            invalid_message(checked_local_model(Role::SpeechToText, "two words"))
+                .contains("no spaces")
+        );
+        assert!(checked_local_model(Role::SpeechToText, &"s".repeat(MAX_LOCAL_MODEL + 1)).is_err());
+    }
+
+    #[test]
+    fn a_brief_serializes_a_providers_key_and_no_debug_anywhere_shows_it() {
+        let runtime = HostedRuntime {
+            speech_to_text: RuntimeRole {
+                dialect: RuntimeDialect::Local,
+                base_url: None,
+                model: "small".to_owned(),
+                voice: None,
+                language: None,
+                api_key: None,
+            },
+            language_model: RuntimeRole {
+                dialect: RuntimeDialect::OpenAiCompatible,
+                base_url: Some("https://models.example.com".to_owned()),
+                model: "a-model".to_owned(),
+                voice: None,
+                language: None,
+                api_key: Some(RuntimeKey("do-not-log-me".to_owned())),
+            },
+            text_to_speech: RuntimeRole {
+                dialect: RuntimeDialect::Cartesia,
+                base_url: Some("https://voices.example.com".to_owned()),
+                model: "a-voice-model".to_owned(),
+                voice: Some("a-voice".to_owned()),
+                language: None,
+                api_key: Some(RuntimeKey("do-not-log-me-either".to_owned())),
+            },
+        };
+        // The point of the type: the key *does* travel, because the runtime cannot call a provider without
+        // it, and it travels here and nowhere else.
+        let json = serde_json::to_value(&runtime).expect("serialize");
+        assert_eq!(json["language_model"]["api_key"], "do-not-log-me");
+        assert_eq!(json["language_model"]["dialect"], "openai-compatible");
+        assert_eq!(json["text_to_speech"]["voice"], "a-voice");
+        // A local role carries no address and no key at all, rather than an empty one: the runtime reads
+        // the absence as "load it yourself", and a null there would be a third state nobody wrote down.
+        assert!(json["speech_to_text"].get("base_url").is_none());
+        assert!(json["speech_to_text"].get("api_key").is_none());
+        assert_eq!(json["speech_to_text"]["dialect"], "local");
+        // And the half that has bitten before: a log line carrying the whole thing says nothing.
+        let debug = format!("{runtime:?}");
+        assert!(!debug.contains("do-not-log-me"), "a key leaks into {debug}");
+        assert!(
+            debug.contains("RuntimeKey(..)"),
+            "the redaction should still say a key is there: {debug}"
+        );
+    }
+
+    #[test]
+    fn the_runtimes_token_is_checked_in_constant_time_and_its_address_obeys_the_audio_rule() {
+        let runtime = VoiceRuntime::new("ws://127.0.0.1:9101/voice", "0123456789abcdef0123")
+            .expect("a runtime");
+        assert!(runtime.authenticates("0123456789abcdef0123"));
+        assert!(!runtime.authenticates("0123456789abcdef012"));
+        assert!(!runtime.authenticates(""));
+        assert_eq!(runtime.endpoint().as_str(), "ws://127.0.0.1:9101/voice");
+        // Its `Display` is the address, so a log line naming the runtime never names the token, and its
+        // `Debug` is derived — which is why the token is checked for here as well.
+        assert_eq!(format!("{runtime}"), "ws://127.0.0.1:9101/voice");
+        assert!(VoiceRuntime::new("wss://voice.example.com/voice", "0123456789abcdef0123").is_ok());
+        // The same rule a bot's address obeys: a caller's voice crosses TLS or loopback and nothing else.
+        let message = invalid_message(VoiceRuntime::new(
+            "ws://voice.example.com/voice",
+            "0123456789abcdef0123",
+        ));
+        assert!(message.contains("clear text"), "{message}");
+        let short = invalid_message(VoiceRuntime::new("ws://127.0.0.1:9101/voice", "tooshort"));
+        assert!(short.contains("at least"), "{short}");
+        assert!(!short.contains("tooshort"), "the token leaks into {short}");
+    }
+
+    #[test]
+    fn what_a_bot_sends_reads_differently_from_what_a_prompt_sends() {
+        use crate::ai::providers::Capability;
+        // The disclosure requirement, as a test rather than as a comment. Generating a prompt sends text an
+        // administrator typed; a bot sends the caller's own voice for the whole call. A wording that
+        // covered both would pass a spellcheck and mislead an administrator.
+        let prompt = Capability::TextToSpeech.sends();
+        assert!(prompt.contains("text you write"), "{prompt}");
+        assert!(prompt.contains("No caller"), "{prompt}");
+        let hearing = Role::SpeechToText.sends();
+        assert!(
+            hearing.contains("caller\u{2019}s voice as audio"),
+            "{hearing}"
+        );
+        assert!(hearing.contains("continuously"), "{hearing}");
+        assert!(hearing.contains("until the call ends"), "{hearing}");
+        assert_ne!(prompt, hearing);
+        for role in Role::ALL {
+            assert_ne!(role.sends(), prompt, "{role:?} reuses the prompt wording");
+            assert!(
+                role.sends_when_local().contains("leave this machine"),
+                "a local model claims to send something: {}",
+                role.sends_when_local()
+            );
+        }
     }
 }

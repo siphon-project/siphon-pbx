@@ -387,6 +387,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 41,
         sql: include_str!("../migrations/0041_named_voice_bots.sql"),
     },
+    Migration {
+        version: 42,
+        name: "hosted voice bots",
+        // Contracting: `endpoint` becomes nullable, and an older release reads it as a non-null string.
+        compatible_from: 42,
+        sql: include_str!("../migrations/0042_hosted_voice_bots.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

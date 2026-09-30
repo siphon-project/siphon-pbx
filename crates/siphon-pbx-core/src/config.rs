@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::hostnames::PublicAddress;
 use crate::seal::MasterKey;
+use crate::voice_bots::VoiceRuntime;
 
 /// Where siphon-pbx listens when nothing says otherwise: loopback, so a bare binary is not reachable
 /// from the network until someone decides it should be.
@@ -125,6 +126,20 @@ pub struct Config {
     /// the System view shows its graphs as unavailable rather than as flat lines at zero.
     #[serde(default)]
     pub prometheus_url: Option<String>,
+    /// Where the deployment's own voice runtime serves the media WebSocket, as `ws://<host>:<port>/<path>`
+    /// or `wss://`. Set by the voice overlay and by nothing else, which is what makes running bots opt in:
+    /// unset, no bot of this kind can be created and one restored from a dump takes its block's
+    /// unavailable port.
+    ///
+    /// Needs [`Config::voice_runtime_token_file`] beside it, and one without the other is refused rather
+    /// than half-applied: the brief a bot reads carries this organisation's provider keys, so an address
+    /// with no token would be an address nothing could authenticate to.
+    #[serde(default)]
+    pub voice_runtime_url: Option<String>,
+    /// A file holding the token the voice runtime presents when it reads a call's brief; `init-secrets`
+    /// creates one, and the overlay hands the same file to the runtime.
+    #[serde(default)]
+    pub voice_runtime_token_file: Option<PathBuf>,
 }
 
 /// Where siphon-sip's script listens for a message-summary push in the shipped stack: loopback in the
@@ -184,6 +199,8 @@ impl Default for Config {
             master_key_file: None,
             sip_auth_password_file: None,
             registration_token_file: None,
+            voice_runtime_url: None,
+            voice_runtime_token_file: None,
             sip_notify_url: default_sip_notify_url(),
             sip_admin_url: None,
             admin_token_file: None,
@@ -234,6 +251,8 @@ pub mod environment {
     pub const ADMIN_TOKEN_FILE: &str = "SIPHON_PBX_ADMIN_TOKEN_FILE";
     pub const MEDIA_METRICS_URL: &str = "SIPHON_PBX_MEDIA_METRICS_URL";
     pub const PROMETHEUS_URL: &str = "SIPHON_PBX_PROMETHEUS_URL";
+    pub const VOICE_RUNTIME_URL: &str = "SIPHON_PBX_VOICE_RUNTIME_URL";
+    pub const VOICE_RUNTIME_TOKEN_FILE: &str = "SIPHON_PBX_VOICE_RUNTIME_TOKEN_FILE";
 }
 
 impl Config {
@@ -317,6 +336,12 @@ impl Config {
         }
         if let Some(url) = lookup(environment::PROMETHEUS_URL) {
             config.prometheus_url = Some(url);
+        }
+        if let Some(url) = lookup(environment::VOICE_RUNTIME_URL) {
+            config.voice_runtime_url = Some(url);
+        }
+        if let Some(path) = lookup(environment::VOICE_RUNTIME_TOKEN_FILE) {
+            config.voice_runtime_token_file = Some(PathBuf::from(path));
         }
         config.control = control_from(
             config.control.take(),
@@ -512,6 +537,43 @@ impl Config {
             )));
         }
         Ok(Some(token.to_owned()))
+    }
+
+    /// The deployment's own voice runtime, or `None` where it runs no bots of its own.
+    ///
+    /// Both halves or neither. An address with no token is refused outright rather than serving briefs
+    /// nothing can authenticate to, and a token with no address is refused too: it would be a credential
+    /// live on an endpoint no call ever reaches, which is the kind of configuration that reads as working.
+    pub fn voice_runtime(&self) -> Result<Option<VoiceRuntime>, ConfigError> {
+        match (&self.voice_runtime_url, &self.voice_runtime_token_file) {
+            (None, None) => Ok(None),
+            (Some(_), None) => Err(ConfigError::Invalid(format!(
+                "{} is set without {}: a call's brief carries the organisation's provider keys, so the runtime has to authenticate for it",
+                environment::VOICE_RUNTIME_URL,
+                environment::VOICE_RUNTIME_TOKEN_FILE
+            ))),
+            (None, Some(_)) => Err(ConfigError::Invalid(format!(
+                "{} is set without {}: nothing would dial the runtime, so the token would sit on an endpoint no call reaches",
+                environment::VOICE_RUNTIME_TOKEN_FILE,
+                environment::VOICE_RUNTIME_URL
+            ))),
+            (Some(url), Some(path)) => {
+                let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                    path: path.clone(),
+                    source,
+                })?;
+                let token = text.trim();
+                if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(ConfigError::Invalid(format!(
+                        "{} does not hold a voice runtime token: it must be hexadecimal, as init-secrets writes it",
+                        path.display()
+                    )));
+                }
+                VoiceRuntime::new(url, token)
+                    .map(Some)
+                    .map_err(|error| ConfigError::Invalid(error.to_string()))
+            }
+        }
     }
 }
 

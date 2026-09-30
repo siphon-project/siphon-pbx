@@ -13,10 +13,14 @@ function bot(id: string, name: string): VoiceBot {
   return {
     id,
     name,
+    // One somebody else runs, which is what the picker has always shown. Which kind a bot is decides
+    // nothing here: a flow names a bot and cannot tell them apart, and that is what these tests are about.
+    kind: "endpoint",
     endpoint: `wss://${id}.example.com/stream`,
     endpoint_host: `${id}.example.com`,
     is_protected: true,
     has_secret: true,
+    roles: [],
     created_at: "2026-09-29T00:00:00Z",
     updated_at: "2026-09-29T00:00:00Z",
   };

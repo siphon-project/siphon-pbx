@@ -12,7 +12,12 @@ import {
 } from "./voiceBot";
 
 /** A form that raises nothing, so a case can spoil one field at a time and the rest stay out of the way. */
-const good = { name: "Assistant", endpoint: "wss://bot.example.com/stream", secret: "a-long-enough-secret" };
+const good = {
+  ...blankVoiceBotForm(),
+  name: "Assistant",
+  endpoint: "wss://bot.example.com/stream",
+  secret: "a-long-enough-secret",
+};
 
 describe("a voice-bot endpoint", () => {
   it("reads the host out of every address shape the server accepts", () => {
@@ -81,10 +86,12 @@ describe("a voice-bot endpoint", () => {
     const form = voiceBotForm({
       id: "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b",
       name: "Assistant",
+      kind: "endpoint",
       endpoint: "wss://bot.example.com/stream",
       endpoint_host: "bot.example.com",
       is_protected: true,
       has_secret: true,
+      roles: [],
       created_at: "2026-09-28T00:00:00Z",
       updated_at: "2026-09-28T00:00:00Z",
     });
@@ -92,7 +99,18 @@ describe("a voice-bot endpoint", () => {
     expect(form.endpoint).toBe("wss://bot.example.com/stream");
     expect(form.secret).toBe("");
     expect(voiceBotForm(null)).toEqual(blankVoiceBotForm());
-    expect(blankVoiceBotForm()).toEqual({ name: "", endpoint: "", secret: "" });
+    // Blank means blank for both kinds, and `endpoint` is the kind a body naming none is.
+    expect(blankVoiceBotForm()).toEqual({
+      name: "",
+      kind: "endpoint",
+      endpoint: "",
+      secret: "",
+      languageModel: "",
+      speechToText: "",
+      localSpeechToText: "",
+      voice: "",
+      localVoice: "",
+    });
   });
 });
 

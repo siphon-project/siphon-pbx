@@ -21,13 +21,20 @@ use siphon_pbx_core::seal::KEY_LEN;
 /// The admin token is not optional the way an unused secret would be: siphon-sip's `auth.protect_reads`
 /// gates every read on it, and its log tail refuses to start without a token at all, so the token is
 /// what turns those capabilities on rather than merely what protects them.
-const SECRETS: [&str; 6] = [
+///
+/// The voice runtime's token is created here although the runtime itself is an opt-in overlay. A secret
+/// is a file, and creating one costs nothing; what turns running bots on is the overlay setting
+/// `SIPHON_PBX_VOICE_RUNTIME_URL` and pointing both sides at this file. Making the overlay create it
+/// instead would mean a stack that deployed the overlay after `init-secrets` had a volume missing one
+/// secret, and the whole point of this step is that there is one place they come from.
+const SECRETS: [&str; 7] = [
     "postgres_password",
     "control_token",
     "media_engine_secret",
     "sip_auth_password",
     "registration_token",
     "admin_token",
+    "voice_runtime_token",
 ];
 
 /// The file holding the master key, which siphon-pbx seals the secrets it keeps in the database
@@ -165,6 +172,7 @@ mod tests {
                 "sip_auth_password",
                 "registration_token",
                 "admin_token",
+                "voice_runtime_token",
                 "master_key"
             ]
         );

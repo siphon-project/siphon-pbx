@@ -854,19 +854,76 @@ export interface VoiceBot {
   id: string;
   /** What an author picks it out by. Unique within the organisation, and never what a flow stores. */
   name: string;
-  endpoint: string;
-  endpoint_host: string;
+  /** How this bot is reached. Neither kind is the real one and a flow cannot tell them apart. */
+  kind: VoiceBotKind;
+  /** Absent for a bot this PBX runs, whose address is the deployment's own rather than anybody's setting. */
+  endpoint?: string;
+  endpoint_host?: string;
   is_protected: boolean;
   has_secret: boolean;
+  /** What does the three jobs of a conversation, for a bot this PBX runs. Empty for one somebody else
+   *  runs, which runs its own and is told nothing about this organisation's. */
+  roles: VoiceBotRole[];
   created_at: string;
   updated_at: string;
 }
 
-/** A bot as created or changed. A null secret keeps the stored one. */
+/** How a voice bot is reached: at an endpoint somebody else serves, or by this deployment itself. */
+export type VoiceBotKind = "endpoint" | "hosted";
+
+/** One of the three jobs a spoken conversation needs. */
+export type VoiceBotRoleName = "speech_to_text" | "language_model" | "text_to_speech";
+
+/** One role of a bot this PBX runs, as the server describes it. `sends` comes from the server, so no claim
+ *  about what leaves the machine is written out a second time in the browser. */
+export interface VoiceBotRole {
+  role: VoiceBotRoleName;
+  /** The organisation's own name for the model or voice, or the identifier a local model is loaded with. */
+  name: string;
+  /** Whether this role runs inside the voice runtime rather than at a provider. */
+  is_local: boolean;
+  provider_name?: string;
+  /** The host a call for this role reaches. Absent for a local model, which reaches nothing. */
+  endpoint_host?: string;
+  /** What this role sends off the machine, in a sentence to print as it stands. */
+  sends: string;
+}
+
+/** One job of a bot this PBX runs, as the console offers it. */
+export interface VoiceBotRoleDescription {
+  role: VoiceBotRoleName;
+  /** What a call sends to the provider serving this role. */
+  sends: string;
+  /** What it sends when the runtime loads the model itself, which is nothing. */
+  sends_when_local: string;
+  /** Whether the runtime can do this job with a model of its own at all. */
+  can_be_local: boolean;
+}
+
+/** Whether this deployment runs voice bots of its own, and what each job of one would send. */
+export interface VoiceRuntimeHosting {
+  /** False where the voice overlay is not deployed: a bot then has to be one somebody else runs. */
+  runs_bots: boolean;
+  roles: VoiceBotRoleDescription[];
+}
+
+/** A bot as created or changed.
+ *
+ * One shape for both kinds, as the server takes it: a body naming no `kind` is a bot somebody else runs,
+ * which is what every bot was. The fields that do not apply to the kind are refused rather than ignored. */
 export interface VoiceBotSettings {
   name: string;
-  endpoint: string;
+  kind: VoiceBotKind;
+  /** For a bot somebody else runs. Null on one this PBX runs. */
+  endpoint: string | null;
+  /** Write-only, and null on a bot this PBX runs: it reads a brief as the deployment's own runtime. */
   secret: string | null;
+  /** For a bot this PBX runs: which of the organisation's models and voices do each job. */
+  language_model: string | null;
+  speech_to_text: string | null;
+  local_speech_to_text: string | null;
+  voice: string | null;
+  local_voice: string | null;
 }
 
 /** How the connection to a mail server is protected. `plain` is refused to anything but loopback. */

@@ -1,0 +1,13 @@
+# The models that run inside the voice runtime's own process, added when `WITH_LOCAL_MODELS=1`.
+#
+# **This is the multi-gigabyte half, and it is separate for that reason.** `whisper` pulls faster-whisper
+# and, through it, torch and the CUDA runtime libraries; `kokoro` pulls kokoro-onnx and onnxruntime and
+# downloads its model and voice files on first use. A deployment that points every role at a provider
+# never needs any of it, and a CI job proving the path never could run it.
+#
+# **Status, stated rather than implied: shipped and configurable, not proven.** Nothing here has held a
+# call on any host this project has. They cannot run in CI and they will not run on a small instance. A
+# runtime built without them refuses a brief that asks for one, by name, rather than serving half a call —
+# see `_local_models_available` in `runtime.py`, and `the_local_models_are_not_in_this_image` in the
+# telephony harness, which is the half of this that *is* proven.
+pipecat-ai[kokoro,whisper]==1.12.0

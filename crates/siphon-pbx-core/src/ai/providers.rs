@@ -65,7 +65,7 @@ macro_rules! word_setting {
                 }
             }
 
-            fn from_stored(word: &str) -> Result<Self> {
+            pub(crate) fn from_stored(word: &str) -> Result<Self> {
                 match word {
                     $($word => Ok(Self::$variant),)+
                     other => Err(Error::Corrupt {
@@ -248,7 +248,9 @@ impl ApiKey {
         Self(key.into())
     }
 
-    /// The key as a header value is formed from. Only [`crate::ai::speech`] calls this.
+    /// The key as a header value is formed from. Two callers: [`crate::ai::speech`], which puts it in a
+    /// request header, and [`crate::voice_bots::runtime_configuration`], which puts it in one brief served
+    /// to the deployment's own voice runtime over loopback.
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
@@ -915,13 +917,37 @@ pub async fn delete(
     check_provider_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    // A provider takes its models and voices with it (`ON DELETE CASCADE`), so a bot naming one of them
+    // would be left with a role pointing at nothing. The references from `voice_bots` take no action, so
+    // the cascade fails on them and the whole delete is refused — correctly, but as a constraint name.
+    // Asked first so the refusal is a sentence that says which bots.
+    for row in transaction
+        .query(
+            "SELECT id::text FROM ai_models WHERE tenant_id = $1::text::uuid
+                 AND provider_id = $2::text::uuid
+             UNION ALL
+             SELECT id::text FROM ai_voices WHERE tenant_id = $1::text::uuid
+                 AND provider_id = $2::text::uuid",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+    {
+        refuse_while_a_voice_bot_uses_it(
+            &transaction,
+            tenant,
+            row.get(0),
+            "uses something set up on it",
+        )
+        .await?;
+    }
     let name: String = transaction
         .query_opt(
             "DELETE FROM ai_providers WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
              RETURNING name",
             &[&tenant.as_str(), &id.as_str()],
         )
-        .await?
+        .await
+        .map_err(still_used_by_a_voice_bot)?
         .ok_or(Error::NotFound("ai provider"))?
         .get(0);
     audit::record(&transaction, Some(tenant), by, "ai_provider.deleted", &name).await?;
@@ -1147,13 +1173,15 @@ pub async fn delete_voice(
     check_voice_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    refuse_while_a_voice_bot_uses_it(&transaction, tenant, id.as_str(), "speaks with it").await?;
     let name: String = transaction
         .query_opt(
             "DELETE FROM ai_voices WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
              RETURNING name",
             &[&tenant.as_str(), &id.as_str()],
         )
-        .await?
+        .await
+        .map_err(still_used_by_a_voice_bot)?
         .ok_or(Error::NotFound("voice"))?
         .get(0);
     audit::record(&transaction, Some(tenant), by, "ai_voice.deleted", &name).await?;
@@ -1400,7 +1428,50 @@ pub async fn update_model(
     Ok(updated)
 }
 
+/// Refuse to remove the model or voice `id` while a voice bot this PBX runs names it, saying which bots.
+///
+/// **The foreign keys behind this would refuse it anyway**, and the point of asking first is that they
+/// refuse it as a constraint name rather than as a sentence: an administrator removing a recogniser wants
+/// to be told which bots go quiet, not shown a SQLSTATE. The constraints stay as the backstop for two
+/// administrators racing between this check and the delete, which is why the refusal below maps a
+/// foreign-key violation to the same conflict.
+async fn refuse_while_a_voice_bot_uses_it(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &str,
+    what: &str,
+) -> Result<()> {
+    let bots = crate::voice_bots::using(client, tenant, id).await?;
+    if bots.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Conflict(format!(
+        "the voice {} {} {what} on every call, so removing it would leave {} with nothing to do that job with: point {} at something else first",
+        if bots.len() == 1 { "bot" } else { "bots" },
+        bots.iter()
+            .map(|name| format!("\u{201c}{name}\u{201d}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        if bots.len() == 1 { "it" } else { "them" },
+        if bots.len() == 1 { "it" } else { "them" },
+    )))
+}
+
+/// Turn a foreign-key violation into the same conflict [`refuse_while_a_voice_bot_uses_it`] raises.
+fn still_used_by_a_voice_bot(error: tokio_postgres::Error) -> Error {
+    if crate::error::is_foreign_key_violation(&error) {
+        Error::Conflict(
+            "a voice bot this PBX runs started using that while it was being removed; try again"
+                .to_owned(),
+        )
+    } else {
+        Error::Database(error)
+    }
+}
+
 /// Delete a model. Transcripts already produced keep their text: it is stored with the call, not here.
+///
+/// Refused while a voice bot this PBX runs uses it, and the refusal names the bots.
 pub async fn delete_model(
     database: &Database,
     by: Actor<'_>,
@@ -1410,13 +1481,15 @@ pub async fn delete_model(
     check_model_id(id)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
+    refuse_while_a_voice_bot_uses_it(&transaction, tenant, id.as_str(), "uses it").await?;
     let name: String = transaction
         .query_opt(
             "DELETE FROM ai_models WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
              RETURNING name",
             &[&tenant.as_str(), &id.as_str()],
         )
-        .await?
+        .await
+        .map_err(still_used_by_a_voice_bot)?
         .ok_or(Error::NotFound("ai model"))?
         .get(0);
     audit::record(&transaction, Some(tenant), by, "ai_model.deleted", &name).await?;
@@ -1425,7 +1498,7 @@ pub async fn delete_model(
 }
 
 /// Open the provider's key for the row `provider_id` under the master key, or say why it will not open.
-fn opened_api_key(
+pub(crate) fn opened_api_key(
     key: Option<&MasterKey>,
     provider_id: &AiProviderId,
     sealed: Option<Vec<u8>>,

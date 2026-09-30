@@ -1,12 +1,24 @@
 // Where an organisation keeps its voice bots. A bot is a record with a name of its own, which is what a
-// flow's voice block picks it out by; where the bot runs is an attribute of it, not what it is.
+// flow's voice block picks it out by; how the bot is reached is an attribute of it, not what it is.
 //
-// Two things this page has to be honest about, because nothing else in the product is:
+// **Two kinds, and neither is the real one.** A bot at an endpoint somebody else runs is what every bot
+// was: an address and a secret, and the recognition, the model and the voice are that bot's own business. A
+// bot this PBX runs has no address of its own — the deployment's voice runtime is where the media engine
+// dials it — and names which of the organisation's own models and voices do the three jobs a conversation
+// needs. A flow's voice block cannot tell them apart, and the copy on this page must not suggest one is a
+// fallback for the other.
+//
+// Three things this page has to be honest about, because nothing else in the product is:
 //   * what leaves the machine — on a call that reaches a voice block, everything the caller says, and the
 //     block's instructions. That is a materially bigger disclosure than a prompt's text, and the host it
-//     goes to is shown as a fact read off the address rather than as a setting;
+//     goes to is shown as a fact read off the address rather than as a setting. For a bot this PBX runs the
+//     sentence per job comes from the server (`/voice-runtime`), so no claim about what is sent is written
+//     out a second time here;
 //   * that none of it is required — an organisation with no bot is the ordinary state, and a flow's voice
-//     blocks then take their unavailable output.
+//     blocks then take their unavailable output;
+//   * that a model the runtime loads itself has run on no host this project has. It is offered because the
+//     runtime really does build the pipeline for it and really does refuse it by name where its image
+//     carries none; it is labelled as unproven because that is what it is.
 //
 // The compatibility rule is said here rather than left for a refusal to explain: a voice block that names
 // no bot goes to the organisation's bot while there is exactly one to mean, and to none once there are
@@ -15,7 +27,14 @@
 
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { VoiceBot } from "../api/types";
+import type {
+  AiModel,
+  AiVoice,
+  VoiceBot,
+  VoiceBotKind,
+  VoiceBotRoleName,
+  VoiceRuntimeHosting,
+} from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm, Modal } from "../components/Modal";
@@ -26,16 +45,33 @@ import { useViewing, whyReadOnly } from "../view";
 import {
   blankVoiceBotForm,
   endpointHost,
+  recogniserSource,
   type VoiceBotForm,
   voiceBotForm,
   voiceBotProblems,
   voiceBotSettings,
+  voiceSource,
 } from "../voiceBot";
+
+/** What each job of a bot this PBX runs is called on screen. */
+const ROLE_LABELS: Record<VoiceBotRoleName, string> = {
+  speech_to_text: "Hears the caller",
+  language_model: "Decides what to say",
+  text_to_speech: "Speaks",
+};
 
 export function VoiceBots() {
   const [bots, setBots] = useState<VoiceBot[] | null>(null);
-  const [editing, setEditing] = useState<{ stored: VoiceBot | null } | null>(null);
+  const [editing, setEditing] = useState<{ stored: VoiceBot | null; kind: VoiceBotKind } | null>(null);
   const [removing, setRemoving] = useState<VoiceBot | null>(null);
+  // Whether this deployment runs bots, and what each job of one sends. Null while it is being read, so the
+  // page never offers a kind it does not yet know is offerable.
+  const [hosting, setHosting] = useState<VoiceRuntimeHosting | null>(null);
+  // The organisation's own models and voices, for the pickers. Read once with the bots: a hosted bot names
+  // rows that already exist, and an organisation with none is told to set one up rather than shown an empty
+  // list with no explanation.
+  const [models, setModels] = useState<AiModel[]>([]);
+  const [voices, setVoices] = useState<AiVoice[]>([]);
 
   const load = useCallback(async () => {
     try {
@@ -43,6 +79,21 @@ export function VoiceBots() {
     } catch (error) {
       setBots([]);
       toastError(error);
+    }
+    // Each of these is a separate concern from the list: a deployment that runs no bots, or an organisation
+    // with no providers, is a normal state and must not stop the bots from being shown.
+    try {
+      setHosting(await api.voiceRuntime.get());
+    } catch {
+      setHosting({ runs_bots: false, roles: [] });
+    }
+    try {
+      const [theirModels, theirVoices] = await Promise.all([api.ai.models(), api.ai.voices()]);
+      setModels(theirModels);
+      setVoices(theirVoices);
+    } catch {
+      setModels([]);
+      setVoices([]);
     }
   }, []);
 
@@ -76,10 +127,28 @@ export function VoiceBots() {
         title="Voice bots"
         note={loaded ? `${bots.length} ${bots.length === 1 ? "bot" : "bots"}` : undefined}
         actions={
-          <button className="btn primary" type="button" onClick={() => setEditing({ stored: null })}>
-            <Icon name="plus" size={14} strokeWidth={1.8} />
-            Add a bot
-          </button>
+          <>
+            {hosting?.runs_bots ? (
+              <button
+                className="btn"
+                type="button"
+                onClick={() => setEditing({ stored: null, kind: "endpoint" })}
+              >
+                <Icon name="plus" size={14} strokeWidth={1.8} />
+                At an endpoint
+              </button>
+            ) : null}
+            <button
+              className="btn primary"
+              type="button"
+              onClick={() =>
+                setEditing({ stored: null, kind: hosting?.runs_bots ? "hosted" : "endpoint" })
+              }
+            >
+              <Icon name="plus" size={14} strokeWidth={1.8} />
+              {hosting?.runs_bots ? "Add a bot" : "Add a bot"}
+            </button>
+          </>
         }
       />
       <div className="page stack">
@@ -87,11 +156,27 @@ export function VoiceBots() {
           <Icon name="bot" />
           <span>
             Nothing here is required. With no bot, a flow&rsquo;s voice blocks take their unavailable output
-            and the rest of the flow runs as it always did. A bot is a name you pick it out by and a
-            WebSocket address the media engine dials; with one set up, a call that reaches a voice block
-            hands that bot <b>everything the caller says</b> and the block&rsquo;s instructions, and nothing
-            else about the call: not their number, not their name. The bot runs the recognition, the model
-            and the voice itself, so no key of yours is sent to it.
+            and the rest of the flow runs as it always did. With one set up, a call that reaches a voice
+            block hands that bot <b>everything the caller says</b> and the block&rsquo;s instructions, and
+            nothing else about the call: not their number, not their name.
+            <br />
+            <br />
+            {hosting?.runs_bots ? (
+              <>
+                There are two kinds and both are ordinary. <b>At an endpoint</b> is a WebSocket somebody else
+                serves: you give its address and a secret, and it runs the recognition, the model and the
+                voice itself, so no key of yours is sent to it. <b>Run here</b> is one this PBX runs: it has
+                no address of its own, and you choose which of your own AI providers hear the caller, decide
+                what to say and speak. Those providers get your key for the length of the call and nothing is
+                stored anywhere new.
+              </>
+            ) : (
+              <>
+                A bot is a name you pick it out by and a WebSocket address the media engine dials. It runs
+                the recognition, the model and the voice itself, so no key of yours is sent to it. This
+                deployment does not run bots of its own; the voice runtime is an optional part of the stack.
+              </>
+            )}
             <br />
             <br />
             A voice block says which bot takes the call. A block that says none goes to the one bot there is
@@ -116,7 +201,7 @@ export function VoiceBots() {
               <thead>
                 <tr>
                   <th>Bot</th>
-                  <th style={{ width: 220 }}>Reached at</th>
+                  <th style={{ width: 300 }}>Reached at</th>
                   <th style={{ width: 150 }}>Caller&rsquo;s audio</th>
                   <th style={{ width: 100 }}>Secret</th>
                   <th />
@@ -126,8 +211,30 @@ export function VoiceBots() {
                 {bots.map((bot) => (
                   <tr key={bot.id}>
                     <td style={{ fontWeight: 500 }}>{bot.name}</td>
-                    <td className="mono faint" style={{ fontSize: 12 }}>
-                      {bot.endpoint_host}
+                    <td style={{ fontSize: 12 }}>
+                      {bot.kind === "hosted" ? (
+                        // A bot this PBX runs has no address to show, so what goes here is the thing an
+                        // administrator actually wants: which job goes where. A local role says so and
+                        // shows no host, because it reaches nothing.
+                        <div className="stack" style={{ gap: 2 }}>
+                          <span className="faint">Run here, on</span>
+                          {bot.roles.map((role) => (
+                            <span key={role.role} title={role.sends}>
+                              <span className="faint">{ROLE_LABELS[role.role]}: </span>
+                              <span className="mono">{role.name}</span>
+                              {role.is_local ? (
+                                <span className="pill" style={{ marginLeft: 6 }}>
+                                  in the runtime
+                                </span>
+                              ) : (
+                                <span className="faint mono"> at {role.endpoint_host}</span>
+                              )}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="mono faint">{bot.endpoint_host}</span>
+                      )}
                     </td>
                     <td>
                       {/* A bot whose address is neither wss:// nor loopback is refused, so this reads as a
@@ -140,14 +247,23 @@ export function VoiceBots() {
                       )}
                     </td>
                     <td>
-                      {bot.has_secret ? (
+                      {bot.kind === "hosted" ? (
+                        // Not "none" as a thing to fix: a bot this PBX runs authenticates as the
+                        // deployment's own runtime, which has a token of its own, and the database refuses
+                        // to store a secret on it at all.
+                        <span className="pill">not needed</span>
+                      ) : bot.has_secret ? (
                         <span className="pill ok">set</span>
                       ) : (
                         <span className="pill warn">none</span>
                       )}
                     </td>
                     <td className="actions">
-                      <button className="link" type="button" onClick={() => setEditing({ stored: bot })}>
+                      <button
+                        className="link"
+                        type="button"
+                        onClick={() => setEditing({ stored: bot, kind: bot.kind })}
+                      >
                         Change
                       </button>
                       <button
@@ -167,7 +283,15 @@ export function VoiceBots() {
         </div>
       </div>
       {editing ? (
-        <BotEditor stored={editing.stored} onClose={() => setEditing(null)} onSaved={() => void saved()} />
+        <BotEditor
+          stored={editing.stored}
+          kind={editing.kind}
+          hosting={hosting}
+          models={models}
+          voices={voices}
+          onClose={() => setEditing(null)}
+          onSaved={() => void saved()}
+        />
       ) : null}
       {removing ? (
         <Confirm
@@ -185,20 +309,37 @@ export function VoiceBots() {
 /** Add a bot, or change `stored`. The secret is typed here and never shown back. */
 function BotEditor({
   stored,
+  kind,
+  hosting,
+  models,
+  voices,
   onClose,
   onSaved,
 }: {
   stored: VoiceBot | null;
+  kind: VoiceBotKind;
+  hosting: VoiceRuntimeHosting | null;
+  models: AiModel[];
+  voices: AiVoice[];
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const [form, setForm] = useState<VoiceBotForm>(() => (stored ? voiceBotForm(stored) : blankVoiceBotForm()));
+  // A bot that exists is read back with its roles described but not with their identifiers, so changing one
+  // starts from what the list can say and the pickers ask again. Deliberate rather than a gap: a role is
+  // what a call is routed through, and re-choosing it is cheaper than a wrong one saved silently.
+  const [form, setForm] = useState<VoiceBotForm>(() =>
+    stored ? voiceBotForm(stored) : blankVoiceBotForm(kind),
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const update = (changes: Partial<VoiceBotForm>) => setForm((current) => ({ ...current, ...changes }));
   const problems = voiceBotProblems(form, stored?.has_secret ?? false);
   const readOnly = whyReadOnly(useViewing(), stored?.has_secret ?? false);
   const host = endpointHost(form.endpoint);
+  const languageModels = models.filter((model) => model.capability === "language-model");
+  const recognisers = models.filter((model) => model.capability === "speech-to-text");
+  const describes = (role: VoiceBotRoleName) => hosting?.roles.find((each) => each.role === role);
+  const canBeLocal = (role: VoiceBotRoleName) => describes(role)?.can_be_local ?? false;
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -236,44 +377,37 @@ function BotEditor({
             autoFocus
           />
         </Field>
-        <Field
-          label="Address"
-          hint={
-            host ? (
-              <>
-                Everything a caller says on a call that reaches this bot goes to{" "}
-                <span className="mono">{host}</span>.
-              </>
-            ) : (
-              "What the media engine dials. wss://, or ws:// only to a loopback address — a caller's voice must not cross a network in clear text."
-            )
-          }
-        >
-          <input
-            className="input mono"
-            placeholder="wss://bot.example.com/stream"
-            value={form.endpoint}
-            onChange={(event) => update({ endpoint: event.target.value })}
-            spellCheck={false}
+        {/* The kind is chosen only on a new bot. Changing an existing one's kind would throw away either its
+            secret or its roles, and doing that behind a radio button is not something to offer: remove the
+            bot and add the other kind, which says what is happening. */}
+        {stored === null && hosting?.runs_bots ? (
+          <Field
+            label="How it is reached"
+            hint="Neither is a fallback for the other, and a flow's voice block cannot tell them apart."
+          >
+            <select
+              className="select"
+              value={form.kind}
+              onChange={(event) => update({ kind: event.target.value as VoiceBotKind })}
+            >
+              <option value="hosted">Run by this PBX, on your own AI providers</option>
+              <option value="endpoint">At an endpoint somebody else runs</option>
+            </select>
+          </Field>
+        ) : null}
+        {form.kind === "hosted" ? (
+          <HostedFields
+            form={form}
+            update={update}
+            hosting={hosting}
+            languageModels={languageModels}
+            recognisers={recognisers}
+            voices={voices}
+            canBeLocal={canBeLocal}
           />
-        </Field>
-        <Field
-          label={stored?.has_secret ? "Replace the secret" : "Secret"}
-          hint={
-            stored?.has_secret
-              ? "Stored. It never comes back out, so leave this blank to keep it."
-              : "This bot presents it when it reads a call's brief and reports what it made of the conversation. Give the same value to the bot. Each bot has its own, and one bot's secret opens nothing of another's."
-          }
-        >
-          <input
-            className="input mono"
-            type="password"
-            autoComplete="new-password"
-            placeholder={stored?.has_secret ? "unchanged" : ""}
-            value={form.secret}
-            onChange={(event) => update({ secret: event.target.value })}
-          />
-        </Field>
+        ) : (
+          <EndpointFields form={form} update={update} host={host} storedHasSecret={stored?.has_secret ?? false} />
+        )}
         {error ? (
           <div className="notice crit">
             <Icon name="warning" />
@@ -298,5 +432,261 @@ function BotEditor({
         </div>
       </form>
     </Modal>
+  );
+}
+
+/** The address and the secret, for a bot somebody else runs. Unchanged by the hosted kind arriving. */
+function EndpointFields({
+  form,
+  update,
+  host,
+  storedHasSecret,
+}: {
+  form: VoiceBotForm;
+  update: (changes: Partial<VoiceBotForm>) => void;
+  host: string | null;
+  storedHasSecret: boolean;
+}) {
+  return (
+    <>
+      <Field
+          label="Address"
+          hint={
+            host ? (
+              <>
+                Everything a caller says on a call that reaches this bot goes to{" "}
+                <span className="mono">{host}</span>.
+              </>
+            ) : (
+              "What the media engine dials. wss://, or ws:// only to a loopback address — a caller's voice must not cross a network in clear text."
+            )
+          }
+        >
+          <input
+            className="input mono"
+            placeholder="wss://bot.example.com/stream"
+            value={form.endpoint}
+            onChange={(event) => update({ endpoint: event.target.value })}
+            spellCheck={false}
+          />
+        </Field>
+      <Field
+        label={storedHasSecret ? "Replace the secret" : "Secret"}
+        hint={
+          storedHasSecret
+            ? "Stored. It never comes back out, so leave this blank to keep it."
+            : "This bot presents it when it reads a call's brief and reports what it made of the conversation. Give the same value to the bot. Each bot has its own, and one bot's secret opens nothing of another's."
+        }
+      >
+        <input
+          className="input mono"
+          type="password"
+          autoComplete="new-password"
+          placeholder={storedHasSecret ? "unchanged" : ""}
+          value={form.secret}
+          onChange={(event) => update({ secret: event.target.value })}
+        />
+      </Field>
+    </>
+  );
+}
+
+/**
+ * The three jobs, for a bot this PBX runs, and what each one sends.
+ *
+ * **The disclosure is the point of this component, not decoration on it.** A bot sends the caller's own
+ * voice, continuously, for as long as the call lasts — which is a different thing to agree to from a prompt's
+ * text, and the wording says so because the server wrote it. Each choice shows the sentence for the role and
+ * the host it will reach, so an administrator reads what a call will do before they save it.
+ */
+function HostedFields({
+  form,
+  update,
+  hosting,
+  languageModels,
+  recognisers,
+  voices,
+  canBeLocal,
+}: {
+  form: VoiceBotForm;
+  update: (changes: Partial<VoiceBotForm>) => void;
+  hosting: VoiceRuntimeHosting | null;
+  languageModels: AiModel[];
+  recognisers: AiModel[];
+  voices: AiVoice[];
+  canBeLocal: (role: VoiceBotRoleName) => boolean;
+}) {
+  const describes = (role: VoiceBotRoleName) => hosting?.roles.find((each) => each.role === role);
+  const sends = (role: VoiceBotRoleName, local: boolean) => {
+    const description = describes(role);
+    return local ? description?.sends_when_local : description?.sends;
+  };
+  const localRecogniser = recogniserSource(form) === "local";
+  const localVoice = voiceSource(form) === "local";
+  const providers = new Set(
+    [
+      ...recognisers.filter((model) => model.id === form.speechToText),
+      ...languageModels.filter((model) => model.id === form.languageModel),
+    ].map((model) => model.endpoint_host),
+  );
+  for (const voice of voices) {
+    if (voice.id === form.voice) providers.add(voice.endpoint_host);
+  }
+  const nothingConfigured = languageModels.length === 0;
+
+  return (
+    <>
+      {nothingConfigured ? (
+        <div className="notice warn">
+          <Icon name="warning" />
+          <span>
+            This organisation has no language model set up, so there is nothing for a bot to decide what to
+            say with. Add one under <b>AI providers</b> first.
+          </span>
+        </div>
+      ) : null}
+      {/* Said once, above the three choices, and naming the hosts the choices resolve to. A caller's voice
+          going continuously to a named third party for a whole call is the thing to be plain about. */}
+      <div className="notice info">
+        <Icon name="warning" />
+        <span>
+          On every call this bot takes, <b>the caller&rsquo;s voice is sent as audio, continuously, from the
+          moment the bot answers until the call ends</b>, and what they said is sent as text on every turn.
+          {providers.size > 0 ? (
+            <>
+              {" "}
+              It goes to{" "}
+              {[...providers].map((provider, index) => (
+                <span key={provider}>
+                  {index > 0 ? ", " : ""}
+                  <span className="mono">{provider}</span>
+                </span>
+              ))}
+              .
+            </>
+          ) : null}{" "}
+          That is a bigger thing to agree to than writing a prompt, which sends only the words you typed.
+        </span>
+      </div>
+      <Field
+        label={ROLE_LABELS.language_model}
+        hint={sends("language_model", false) ?? "Which of this organisation's language models decides what to say."}
+      >
+        <select
+          className="select"
+          value={form.languageModel}
+          onChange={(event) => update({ languageModel: event.target.value })}
+        >
+          <option value="">Choose a language model…</option>
+          {languageModels.map((model) => (
+            <option key={model.id} value={model.id}>
+              {model.name} — {model.model} at {model.endpoint_host}
+            </option>
+          ))}
+        </select>
+      </Field>
+      <Field
+        label={ROLE_LABELS.speech_to_text}
+        hint={sends("speech_to_text", localRecogniser) ?? "What turns the caller's speech into text."}
+      >
+        <div className="stack" style={{ gap: 6 }}>
+          <select
+            className="select"
+            value={localRecogniser ? "local" : form.speechToText}
+            onChange={(event) =>
+              event.target.value === "local"
+                ? update({ speechToText: "", localSpeechToText: "base" })
+                : update({ speechToText: event.target.value, localSpeechToText: "" })
+            }
+          >
+            <option value="">Choose a recogniser…</option>
+            {recognisers.map((model) => (
+              <option key={model.id} value={model.id}>
+                {model.name} — {model.model} at {model.endpoint_host}
+              </option>
+            ))}
+            {canBeLocal("speech_to_text") ? (
+              <option value="local">A model the runtime loads itself (not yet proven)</option>
+            ) : null}
+          </select>
+          {localRecogniser ? (
+            <LocalModel
+              value={form.localSpeechToText}
+              placeholder="base"
+              onChange={(value) => update({ localSpeechToText: value })}
+            />
+          ) : null}
+        </div>
+      </Field>
+      <Field
+        label={ROLE_LABELS.text_to_speech}
+        hint={sends("text_to_speech", localVoice) ?? "What the bot speaks with."}
+      >
+        <div className="stack" style={{ gap: 6 }}>
+          <select
+            className="select"
+            value={localVoice ? "local" : form.voice}
+            onChange={(event) =>
+              event.target.value === "local"
+                ? update({ voice: "", localVoice: "af_heart" })
+                : update({ voice: event.target.value, localVoice: "" })
+            }
+          >
+            <option value="">Choose a voice…</option>
+            {voices.map((voice) => (
+              <option key={voice.id} value={voice.id}>
+                {voice.name} — {voice.model} at {voice.endpoint_host}
+              </option>
+            ))}
+            {canBeLocal("text_to_speech") ? (
+              <option value="local">A voice the runtime loads itself (not yet proven)</option>
+            ) : null}
+          </select>
+          {localVoice ? (
+            <LocalModel
+              value={form.localVoice}
+              placeholder="af_heart"
+              onChange={(value) => update({ localVoice: value })}
+            />
+          ) : null}
+        </div>
+      </Field>
+    </>
+  );
+}
+
+/**
+ * The identifier a model inside the runtime is loaded with, and the warning it comes with.
+ *
+ * **Said plainly because it is true:** these models are built into the runtime's image and the code that
+ * loads them is real, and no call on any host this project has ever run through one. A runtime whose image
+ * was built without them refuses such a call by name rather than half-serving it, so the failure is loud —
+ * but loud is not the same as working, and the label says "not yet proven" rather than implying a choice
+ * like any other.
+ */
+function LocalModel({
+  value,
+  placeholder,
+  onChange,
+}: {
+  value: string;
+  placeholder: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <>
+      <input
+        className="input mono"
+        placeholder={placeholder}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        spellCheck={false}
+      />
+      <span className="faint" style={{ fontSize: 12 }}>
+        Nothing leaves this machine for this one. It is shipped and configurable and has not yet held a real
+        call on any host, and it needs a voice runtime built with the local models and a host that can run
+        them &mdash; one built without them refuses the call and says so.
+      </span>
+    </>
   );
 }

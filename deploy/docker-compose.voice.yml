@@ -1,0 +1,94 @@
+# The voice runtime: an opt-in layer that makes the PBX able to run voice bots itself.
+#
+# Add it after the telephony layer:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.voice.yml
+#
+# **Before `docker-compose.host.yml`, if that layer is used at all.** `network_mode` is a scalar, so the last
+# layer naming it wins, and the host-namespace shape has to be the one that does: left with the
+# `service:telephony-net` below, the runtime would sit alone in the pause container's namespace while the
+# engine and siphon-pbx were on the host's, the engine's dial would reach nothing, and every call to a bot
+# this deployment runs would take its flow's unavailable port.
+#
+# **Opt in, and that is the point.** Without this layer the stack is exactly what it was: no voice runtime
+# is configured, so siphon-pbx will not create a bot of the hosted kind and one restored from a dump takes
+# its flow's unavailable port with a line saying why. A bot at an endpoint somebody else runs is unaffected
+# either way, and an air-gapped install that configures no AI provider at all never reaches any of this.
+# The image is also the largest thing in the stack, so having it always running would be a cost every
+# deployment paid for a feature most of them would not use.
+#
+# **Why it joins the telephony namespace** (`network_mode: service:telephony-net`, as siphon-sip, siphon-rtp
+# and siphon-pbx do): the media engine dials the runtime and the runtime reads a call's brief from
+# siphon-pbx, and both of those hops are then loopback. That brief carries the organisation's provider keys
+# for the length of one response, so "credentials travel per call over loopback" is a property of this file
+# rather than a claim. It publishes nothing: `telephony-net` owns every published port.
+#
+# **A consequence of joining, worth knowing before a deploy:** `telephony-net` owns the namespace, so
+# recreating it recreates every joiner. Adding this layer to a running stack therefore restarts siphon-sip
+# with it, which drops every registration until each phone refreshes. Announce it.
+#
+# **The local models are not built in by default.** `SIPHON_PBX_VOICE_LOCAL_MODELS=1` adds them, which takes
+# the image from a few hundred megabytes into the gigabytes (torch, onnxruntime) and needs a host that can
+# run them. They are shipped and configurable; nothing has proven them on a call. A runtime built without
+# them refuses a brief that asks for one, by name.
+
+services:
+  voice-runtime:
+    build:
+      context: ./voice-runtime
+      dockerfile: Dockerfile
+      args:
+        WITH_LOCAL_MODELS: ${SIPHON_PBX_VOICE_LOCAL_MODELS:-0}
+    image: siphon-pbx-voice-runtime:local
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    network_mode: "service:telephony-net"
+    volumes:
+      # The runtime's own token, which is the whole of what tells its requests for a brief from a
+      # stranger's. Read-only, and from a file rather than an environment variable: a variable is in the
+      # process listing of anything that can read /proc, and this token opens a brief carrying keys.
+      - secrets:/secrets:ro
+    environment:
+      # Loopback in the shared namespace. The address is the same variable every other telephony service
+      # derives its binds from, so a run that moved the stack to another loopback address moves this too.
+      VOICE_RUNTIME_HOST: ${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}
+      VOICE_RUNTIME_PORT: ${SIPHON_PBX_VOICE_RUNTIME_PORT:-9101}
+      VOICE_RUNTIME_PBX_URL: http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8080
+      VOICE_RUNTIME_TOKEN_FILE: /secrets/voice_runtime_token
+      VOICE_RUNTIME_LOG_LEVEL: ${SIPHON_PBX_VOICE_RUNTIME_LOG_LEVEL:-info}
+    depends_on:
+      telephony-net:
+        condition: service_started
+      init:
+        condition: service_completed_successfully
+
+  # siphon-pbx learns two things from this layer and nothing else: where to tell the media engine to dial a
+  # bot it runs, and which token that runtime authenticates with. Both or neither — a URL without the token
+  # is refused at startup, because a brief carrying an organisation's keys must have something to
+  # authenticate.
+  siphon-pbx:
+    environment:
+      SIPHON_PBX_VOICE_RUNTIME_URL: ws://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:${SIPHON_PBX_VOICE_RUNTIME_PORT:-9101}/voice
+      SIPHON_PBX_VOICE_RUNTIME_TOKEN_FILE: /secrets/voice_runtime_token
+    depends_on:
+      voice-runtime:
+        condition: service_started
+
+  # The stack is not ready until the runtime answers too: a call reaching a hosted bot before it is
+  # listening is a caller hearing nothing, and this is the one-shot every deploy already waits on.
+  telephony-ready:
+    command:
+      - probe
+      - --wait
+      - "120"
+      - http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:8888/metrics
+      - http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9091/readyz
+      - http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9109/healthz
+      - http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:${SIPHON_PBX_VOICE_RUNTIME_PORT:-9101}/healthz
+    depends_on:
+      voice-runtime:
+        condition: service_started

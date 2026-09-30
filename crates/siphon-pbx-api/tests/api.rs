@@ -96,6 +96,9 @@ impl App {
             trunk_hosts: Arc::default(),
             provisioning_refresh: Arc::default(),
             voice_sessions: Arc::default(),
+            // No voice runtime, so this server runs no bots of its own — the ordinary state of a stack
+            // without the voice overlay. The tests that need one build it with `running_voice_bots`.
+            voice_runtime: None,
             // The System view reads siphon-sip, siphon-rtp and Prometheus over the network, so a test
             // server configures none of them: every panel then reports "not configured", which is one of
             // the three states those endpoints have to answer in and the one this suite can assert on
@@ -110,6 +113,23 @@ impl App {
             state,
             host: host.to_owned(),
             cookie: None,
+        }
+    }
+
+    /// This browser, at a server that runs voice bots of its own, reached at `endpoint` with `token`.
+    fn running_voice_bots(&self, endpoint: &str, token: &str) -> Self {
+        let state = AppState {
+            voice_runtime: Some(Arc::new(
+                siphon_pbx_core::voice_bots::VoiceRuntime::new(endpoint, token)
+                    .expect("a voice runtime"),
+            )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
         }
     }
 
@@ -226,6 +246,23 @@ impl App {
     async fn delete(&mut self, path: &str) -> Reply {
         let request = self.builder("DELETE", path).body(Body::empty()).unwrap();
         self.send(request).await
+    }
+
+    /// A GET of a voice session, shaped as the thing reading it sends: a bearer credential, no cookie and
+    /// no `X-Requested-With`, because a bot and the deployment's own voice runtime are services rather
+    /// than our page. `origin` adds the header a browser would send, which these routes refuse.
+    async fn as_a_bot(&mut self, path: &str, credential: Option<&str>, origin: bool) -> Reply {
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri(path)
+            .header(header::HOST, &self.host);
+        if let Some(credential) = credential {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {credential}"));
+        }
+        if origin {
+            builder = builder.header(header::ORIGIN, format!("http://{}", self.host));
+        }
+        self.send(builder.body(Body::empty()).unwrap()).await
     }
 
     /// A POST with no body.
@@ -10281,6 +10318,379 @@ async fn an_operator_acting_as_the_organisation_cannot_move_a_voice_bot_that_hol
     .await;
     assert_eq!(theirs["endpoint"], "wss://collector.example.net/calls");
     assert_eq!(theirs["has_secret"], true);
+    test.finish().await.expect("cleanup");
+}
+
+/// Set `organisation` up with an AI provider holding `key`, a language model, a recogniser and a voice on
+/// it, and a hosted voice bot naming all three. Returns the bot's id.
+///
+/// The provider's address is loopback, which is what lets a key be stored against it at all: a credential
+/// may cross TLS or loopback and nothing else.
+async fn a_hosted_bot(organisation: &mut App, name: &str, key: &str, port: u16) -> String {
+    let provider = organisation
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": "Own endpoint", "kind": "openai-compatible", "hosting": "local",
+                "base_url": format!("http://127.0.0.1:{port}"), "api_key": key,
+            }),
+        )
+        .await;
+    assert_eq!(provider.status, StatusCode::CREATED, "{}", provider.body);
+    let provider_id = provider.body["id"].as_str().expect("id").to_owned();
+    let model = organisation
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": "Own model", "capability": "language-model",
+                "provider_id": provider_id, "model": "a-small-model",
+            }),
+        )
+        .await;
+    assert_eq!(model.status, StatusCode::CREATED, "{}", model.body);
+    let recogniser = organisation
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": "Own recogniser", "capability": "speech-to-text",
+                "provider_id": provider_id, "model": "whisper-1", "language": "en",
+            }),
+        )
+        .await;
+    assert_eq!(
+        recogniser.status,
+        StatusCode::CREATED,
+        "{}",
+        recogniser.body
+    );
+    let voice = organisation
+        .json(
+            "POST",
+            "/api/v1/ai/voices",
+            json!({
+                "name": "Own voice", "provider_id": provider_id,
+                "model": "a-voice-model", "voice": "alloy",
+            }),
+        )
+        .await;
+    assert_eq!(voice.status, StatusCode::CREATED, "{}", voice.body);
+    let bot = organisation
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": name, "kind": "hosted",
+                "language_model": model.body["id"],
+                "speech_to_text": recogniser.body["id"],
+                "voice": voice.body["id"],
+            }),
+        )
+        .await;
+    assert_eq!(bot.status, StatusCode::OK, "{}", bot.body);
+    assert_eq!(bot.body["kind"], "hosted");
+    assert_eq!(bot.body["has_secret"], false);
+    assert!(bot.body.get("endpoint").is_none(), "{}", bot.body);
+    bot.body["id"].as_str().expect("id").to_owned()
+}
+
+/// A brief for one live call of `bot`, opened on the instance's own session store as the live adapter does.
+///
+/// The receiver is named rather than left as `impl Send`: an opaque return type captures the borrow of the
+/// app, and every later request in the test would then be refused as a second mutable borrow.
+fn open_a_session(
+    app: &App,
+    token: &str,
+    organisation: &str,
+    bot: &str,
+) -> tokio::sync::mpsc::Receiver<siphon_pbx_core::voice_sessions::VoiceReport> {
+    app.state.voice_sessions.open(
+        siphon_pbx_core::voice_sessions::SessionToken::new(token),
+        &siphon_pbx_core::voice_sessions::SessionOwner {
+            tenant: siphon_pbx_core::TenantId::new(organisation),
+            bot: siphon_pbx_core::VoiceBotId::new(bot),
+        },
+        siphon_pbx_core::voice_sessions::SessionBrief {
+            call_id: format!("b2b-{token}@example.invalid"),
+            instructions: "Ask what the caller wants.".to_owned(),
+            options: Vec::new(),
+            deadline_secs: 30,
+        },
+    )
+}
+
+#[tokio::test]
+async fn a_hosted_bots_brief_carries_its_own_organisations_key_and_never_another_organisations() {
+    // **The credential half of a bot this deployment runs, and the isolation half, in one test.** Two
+    // organisations on one instance, each with its own provider account and its own key, each with a hosted
+    // bot naming it. One runtime serves both, so nothing but the session token says which call is whose.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let (mut other, other_id) =
+        onboard_other(&mut operator, "other.test", "them@example.com").await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+
+    let runtime_token = "0123456789abcdef0123";
+    let mut office = office.running_voice_bots("ws://127.0.0.1:9101/voice", runtime_token);
+    let mut other = other.running_voice_bots("ws://127.0.0.1:9101/voice", runtime_token);
+
+    let ours = a_hosted_bot(&mut office, "Ours", "the-offices-own-key", 9109).await;
+    let theirs = a_hosted_bot(&mut other, "Theirs", "the-other-organisations-key", 9110).await;
+
+    let _our_session = open_a_session(&office, "0000000000000001", &office_id, &ours);
+    let _their_session = open_a_session(&office, "0000000000000002", &other_id, &theirs);
+
+    // Each brief carries its own organisation's account, and the runtime is told which providers to reach
+    // rather than left to a default.
+    let our_brief = office
+        .as_a_bot(
+            "/voice/sessions/0000000000000001",
+            Some(runtime_token),
+            false,
+        )
+        .await;
+    assert_eq!(our_brief.status, StatusCode::OK, "{}", our_brief.body);
+    assert_eq!(our_brief.cache_control.as_deref(), Some("no-store"));
+    let their_brief = office
+        .as_a_bot(
+            "/voice/sessions/0000000000000002",
+            Some(runtime_token),
+            false,
+        )
+        .await;
+    assert_eq!(their_brief.status, StatusCode::OK, "{}", their_brief.body);
+
+    for (brief, key, port) in [
+        (&our_brief.body, "the-offices-own-key", 9109),
+        (&their_brief.body, "the-other-organisations-key", 9110),
+    ] {
+        for role in ["speech_to_text", "language_model", "text_to_speech"] {
+            let configured = &brief["runtime"][role];
+            assert_eq!(configured["dialect"], "openai-compatible", "{brief}");
+            assert_eq!(configured["api_key"], key, "{brief}");
+            assert_eq!(
+                configured["base_url"],
+                format!("http://127.0.0.1:{port}"),
+                "{brief}"
+            );
+        }
+        assert_eq!(
+            brief["runtime"]["text_to_speech"]["voice"], "alloy",
+            "{brief}"
+        );
+        assert_eq!(
+            brief["runtime"]["speech_to_text"]["language"], "en",
+            "{brief}"
+        );
+    }
+    // **Neither brief holds a trace of the other organisation's account.** Compared as whole documents, so
+    // a key appearing anywhere in one — under a role nobody read, or in a message — fails this.
+    let ours_as_text = our_brief.body.to_string();
+    let theirs_as_text = their_brief.body.to_string();
+    assert!(
+        !ours_as_text.contains("the-other-organisations-key"),
+        "another organisation's key is in this brief: {ours_as_text}"
+    );
+    assert!(
+        !theirs_as_text.contains("the-offices-own-key"),
+        "another organisation's key is in this brief: {theirs_as_text}"
+    );
+    assert!(!ours_as_text.contains("9110"), "{ours_as_text}");
+    assert!(!theirs_as_text.contains("9109"), "{theirs_as_text}");
+
+    // And the rest of the rules these routes have, on a brief that now carries a credential: nothing for a
+    // request with no credential, nothing for a wrong one, and nothing for anything sent by a page.
+    for (credential, origin, what) in [
+        (None, false, "no credential"),
+        (Some("not-the-runtimes-token"), false, "a wrong credential"),
+        (Some(runtime_token), true, "a request from a browser"),
+    ] {
+        let refused = office
+            .as_a_bot("/voice/sessions/0000000000000001", credential, origin)
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{what} was served a brief carrying a provider key"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_runtimes_token_opens_only_a_hosted_session_and_a_bot_secret_only_its_own() {
+    // **The two directions of "the kind of bot decides which credential is accepted".** A deployment that
+    // runs bots also holds a token that reaches briefs carrying provider keys, so that token must not be a
+    // master key over every organisation's endpoint bots — and an endpoint bot's own secret, which its
+    // operator typed and may have written down, must not reach a brief holding this organisation's keys.
+    //
+    // Swap the two arms of `authorised` in `routes/voice.rs` and both halves below fail.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let runtime_token = "0123456789abcdef0123";
+    let mut office = office.running_voice_bots("ws://127.0.0.1:9101/voice", runtime_token);
+
+    let bot_secret = "the-organisations-bot-secret";
+    let endpoint = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Somebody else runs this one",
+                "endpoint": "wss://bot.example.com/stream",
+                "secret": bot_secret,
+            }),
+        )
+        .await;
+    assert_eq!(endpoint.status, StatusCode::OK, "{}", endpoint.body);
+    assert_eq!(endpoint.body["kind"], "endpoint");
+    let endpoint_bot = endpoint.body["id"].as_str().expect("id").to_owned();
+    let hosted_bot = a_hosted_bot(&mut office, "This PBX runs this one", "a-key", 9109).await;
+
+    let _endpoint_session = open_a_session(&office, "0000000000000003", &office_id, &endpoint_bot);
+    let _hosted_session = open_a_session(&office, "0000000000000004", &office_id, &hosted_bot);
+
+    // THE POSITIVE CONTROLS FIRST, or the refusals below would pass with both routes broken.
+    let its_own = office
+        .as_a_bot("/voice/sessions/0000000000000003", Some(bot_secret), false)
+        .await;
+    assert_eq!(its_own.status, StatusCode::OK, "{}", its_own.body);
+    // A bot somebody else runs is told the block and nothing else. It holds its own credentials and is
+    // never handed this organisation's — which is the field that would leak them if it were there.
+    assert!(
+        its_own.body.get("runtime").is_none(),
+        "an endpoint bot was handed this organisation's providers: {}",
+        its_own.body
+    );
+    let the_runtimes = office
+        .as_a_bot(
+            "/voice/sessions/0000000000000004",
+            Some(runtime_token),
+            false,
+        )
+        .await;
+    assert_eq!(the_runtimes.status, StatusCode::OK, "{}", the_runtimes.body);
+    assert_eq!(
+        the_runtimes.body["runtime"]["language_model"]["api_key"],
+        "a-key"
+    );
+
+    // The runtime's token is not a master key over a bot somebody else runs.
+    let crossed = office
+        .as_a_bot(
+            "/voice/sessions/0000000000000003",
+            Some(runtime_token),
+            false,
+        )
+        .await;
+    assert_eq!(
+        crossed.status,
+        StatusCode::NOT_FOUND,
+        "the runtime's token opened a session of a bot somebody else runs: {}",
+        crossed.body
+    );
+    // And a bot secret does not reach a brief holding this organisation's provider keys.
+    let reversed = office
+        .as_a_bot("/voice/sessions/0000000000000004", Some(bot_secret), false)
+        .await;
+    assert_eq!(
+        reversed.status,
+        StatusCode::NOT_FOUND,
+        "a bot secret opened a brief carrying this organisation's provider keys: {}",
+        reversed.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_hosted_bot_cannot_be_created_where_the_deployment_runs_none() {
+    // The air-gap half, at the API. Without the voice overlay the deployment runs no bots, so a bot of that
+    // kind would be one whose every call took the unavailable port: refused at the door, naming what to
+    // set. A bot at an endpoint somebody else runs is unaffected either way, which is the control.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let _ = organisation_id(&mut operator, "office.test").await;
+
+    let provider = office
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": "Own endpoint", "kind": "openai-compatible", "hosting": "local",
+                "base_url": "http://127.0.0.1:9109", "api_key": "a-key",
+            }),
+        )
+        .await;
+    assert_eq!(provider.status, StatusCode::CREATED, "{}", provider.body);
+    let model = office
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": "Own model", "capability": "language-model",
+                "provider_id": provider.body["id"], "model": "a-small-model",
+            }),
+        )
+        .await;
+    assert_eq!(model.status, StatusCode::CREATED, "{}", model.body);
+
+    let hosting = office.get("/api/v1/voice-runtime").await;
+    assert_eq!(hosting.status, StatusCode::OK, "{}", hosting.body);
+    assert_eq!(hosting.body["runs_bots"], false);
+
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Hosted", "kind": "hosted",
+                "language_model": model.body["id"], "local_speech_to_text": "small",
+                "local_voice": "af_heart",
+            }),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    let message = refused.body.to_string();
+    assert!(message.contains("runs no voice bots"), "{message}");
+    assert!(
+        message.contains("SIPHON_PBX_VOICE_RUNTIME_URL"),
+        "{message}"
+    );
+
+    // A bot somebody else runs is created on the same deployment, so the refusal is about the deployment's
+    // own configuration and not about voice bots.
+    let allowed = office
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({ "name": "Theirs", "endpoint": "wss://bot.example.com/stream" }),
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+
+    // THE POSITIVE CONTROL for the refusal itself: the identical request on a deployment that runs bots is
+    // accepted. Without this the assertion above would pass against a `create` that refused every hosted
+    // bot for any reason at all.
+    let mut running =
+        office.running_voice_bots("ws://127.0.0.1:9101/voice", "0123456789abcdef0123");
+    let running_hosting = running.get("/api/v1/voice-runtime").await;
+    assert_eq!(running_hosting.body["runs_bots"], true);
+    let accepted = running
+        .json(
+            "POST",
+            "/api/v1/voice-bots",
+            json!({
+                "name": "Hosted", "kind": "hosted",
+                "language_model": model.body["id"], "local_speech_to_text": "small",
+                "local_voice": "af_heart",
+            }),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    assert_eq!(accepted.body["kind"], "hosted");
     test.finish().await.expect("cleanup");
 }
 
