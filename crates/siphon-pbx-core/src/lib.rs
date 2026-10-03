@@ -26,6 +26,7 @@ pub mod flows;
 pub mod hostnames;
 pub mod https;
 pub mod instances;
+pub mod invite_email;
 pub mod invites;
 pub mod linphone;
 pub mod live_calls;

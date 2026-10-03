@@ -10,6 +10,7 @@ import { Confirm } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { day } from "../format";
+import { inviteNotice } from "../invites";
 import { toHostname } from "../hostname";
 import { Link } from "../router";
 import { timeZones } from "../timezones";
@@ -176,6 +177,8 @@ export function OrganisationPage({ id }: { id: string }) {
     }
   };
 
+  const notice = invitation ? inviteNotice(invitation, day(invitation.expires_at)) : null;
+
   return (
     <>
       <Topbar title={record.name} note={<Link to="/organisations">All organisations</Link>} />
@@ -251,16 +254,14 @@ export function OrganisationPage({ id }: { id: string }) {
                 <>
                   <p className="muted" style={{ margin: 0 }}>
                     Invite the person who sets the organisation up. The link opens setup at{" "}
-                    <span className="mono">{record.hostnames[0]}</span>, works once and expires after seven days.
+                    <span className="mono">{record.hostnames[0]}</span>, works once and expires after seven days. It is
+                    emailed to them when the default mail server is set up, and shown here once either way.
                   </p>
-                  {invitation ? (
+                  {invitation && notice ? (
                     <div className="stack-tight">
-                      <div className="notice ok">
-                        <Icon name="check" />
-                        <span>
-                          Send this link to {invitation.email}. It works once, until {day(invitation.expires_at)}, and is not
-                          shown again.
-                        </span>
+                      <div className={`notice ${notice.tone}`} role={notice.tone === "warn" ? "alert" : undefined}>
+                        <Icon name={notice.icon} />
+                        <span>{notice.text}</span>
                       </div>
                       <div className="row">
                         <input className="input mono" readOnly value={invitation.link} onFocus={(event) => event.currentTarget.select()} aria-label="Invite link" />

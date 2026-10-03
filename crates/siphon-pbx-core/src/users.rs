@@ -2,9 +2,9 @@
 //! administrator makes to add somebody.
 //!
 //! The first administrator still comes through the operator's invite ([`crate::invites`]). Everybody
-//! after that is invited from inside the organisation, by a link shown once to copy: there is no e-mail
-//! to send it with. An administrator sets the organisation up; a member sees only what is theirs
-//! ([`crate::access`]).
+//! after that is invited from inside the organisation, by a link shown once to copy, which is also
+//! emailed to them when a mail server is set up ([`crate::invite_email`]). An administrator sets the
+//! organisation up; a member sees only what is theirs ([`crate::access`]).
 //!
 //! An organisation always keeps an administrator. Every change that could take its last one away (a
 //! role change, a removal) takes a lock of the organisation's own first and counts the others under it, so

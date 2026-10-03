@@ -374,7 +374,26 @@ Sending uses `lettre` (SMTP transport, tokio, rustls on ring, MIME builder; no c
 connection per message, each SMTP step bounded at 20 s and the whole send at 60 s. A message is one
 recipient, a subject, a plain-text body and at most one attachment. A failure is logged with where it was
 going and why, never the password, and the server's own reply is carried back so a "send a test" action
-tells an administrator which setting to fix. Invites by email build on this next.
+tells an administrator which setting to fix.
+
+### Invites by email
+
+An invite's one-time link is emailed to the invited address when a server resolves for it
+(`invite_email`): the organisation's own server or the instance default for an invite to join an
+organisation, and the instance default alone for what an operator issues (another operator, an
+organisation's first administrator). The email is plain text: who invited them, to what and as what, the
+link on a line of its own, when it expires on the organisation's clock (UTC for an operator), and that it
+works once. Names that go into the subject are cleaned by the same function a voicemail email's caller
+name goes through.
+
+It is sent inline, in the request that issues the invite, and deliberately not through an outbox like
+voicemail's. Only a hash of the token is stored, so the link exists in clear only while that request runs;
+a queued row would have to hold it, which is what storing the hash is there to avoid. So the send is
+bounded (15 s as a whole, since an administrator is waiting on it) and never retried. The invite is
+committed before the mail server is spoken to, and the answer always carries the link with `emailed`:
+`sent`, `not_configured` or `failed` (with `email_error`, the server's own words). Sending again is
+inviting the address again, which already voids the earlier link and mints a new one; there is no
+endpoint that resends without reissuing. Neither the link nor the token is logged or audited.
 
 ### Voicemail to email
 
@@ -559,7 +578,8 @@ and its own hostnames.
   a hash of it is stored, and issuing another voids it.
 - **An organisation's people.** An organisation has several users, each an **administrator** or a
   **member**. An administrator adds somebody through a one-time link to the organisation's own hostname
-  (`/join?invite=`), shown once, working once for seven days, stored only as a hash; inviting the same
+  (`/join?invite=`), shown once and emailed when a mail server is set up (see Invites by email), working
+  once for seven days, stored only as a hash; inviting the same
   address again voids the earlier link. An administrator sets the organisation up; a member reaches the
   voicemail of the extensions they hold and of the shared mailboxes an administrator gives them, their own
   calls, and their own account, nothing else. An extension has at most

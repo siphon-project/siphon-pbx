@@ -78,6 +78,12 @@ export interface People {
   invites: OpenInvite[];
 }
 
+/**
+ * What became of emailing an invite's link to the invited address: the mail server took it, none is set
+ * up, or it refused or could not be reached. The invite is made and its link shown in every case.
+ */
+export type Emailed = "sent" | "not_configured" | "failed";
+
 /** An invite to join the organisation just made, with the link shown this once. */
 export interface UserInvitation {
   id: string;
@@ -85,6 +91,9 @@ export interface UserInvitation {
   role: Role;
   expires_at: string;
   link: string;
+  emailed: Emailed;
+  /** What went wrong, the mail server's own reply included. Only with `failed`. */
+  email_error?: string;
 }
 
 /** What an invite to join the organisation says, read before it is accepted. */
@@ -254,6 +263,9 @@ export interface Invitation {
   email: string;
   expires_at: string;
   link: string;
+  emailed: Emailed;
+  /** What went wrong, the mail server's own reply included. Only with `failed`. */
+  email_error?: string;
 }
 
 /** What an invite says, read on the organisation's hostname before it is accepted. */

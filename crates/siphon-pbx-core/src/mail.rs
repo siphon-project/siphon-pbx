@@ -292,6 +292,41 @@ pub fn test_message(to: &str, transport: &Transport) -> Message {
     }
 }
 
+/// Text somebody else chose (a caller's display name, a person's or an organisation's name) as it may go
+/// in a subject or on a line of a body: every control character becomes a space, so it cannot start a
+/// header of its own, runs of white space become one, and it is cut at `most_chars`.
+pub(crate) fn one_line(text: &str, most_chars: usize) -> String {
+    let words: String = text
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    words
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(most_chars)
+        .collect()
+}
+
+/// A moment as a message says it: on the clock of `time_zone`, with the zone named, or in UTC when the
+/// zone is not one.
+pub(crate) fn on_the_clock(instant: jiff::Timestamp, time_zone: &str) -> String {
+    match jiff::tz::TimeZone::get(time_zone) {
+        Ok(zone) => format!(
+            "{} ({time_zone})",
+            instant.to_zoned(zone).strftime("%Y-%m-%d %H:%M")
+        ),
+        Err(_) => format!("{} (UTC)", instant.strftime("%Y-%m-%d %H:%M")),
+    }
+}
+
 // ── checking settings ────────────────────────────────────────────────────────────────────────────────
 
 /// Whether `host` is a loopback address written out. A name is not one, however it usually resolves.
@@ -875,8 +910,9 @@ pub async fn send(transport: &Transport, message: &Message) -> std::result::Resu
     send_within(transport, message, SEND_DEADLINE).await
 }
 
-/// [`send`], bounded by `deadline` as a whole.
-async fn send_within(
+/// [`send`], bounded by `deadline` as a whole: for a message somebody is waiting on, such as an invite
+/// sent while the request that made it is still open.
+pub async fn send_within(
     transport: &Transport,
     message: &Message,
     deadline: Duration,

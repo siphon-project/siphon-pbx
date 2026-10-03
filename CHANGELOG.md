@@ -36,6 +36,22 @@ All notable changes to siphon-pbx are documented here. The format follows
   for the caller is applied to the carrier. The profile is per-dial with two halves and a per-trunk choice
   cannot reach that path.
 
+- **An invite's one-time link is emailed to the invited address when a mail server is set up.** All three
+  kinds: somebody an administrator invites to the organisation (through the organisation's own mail server,
+  or the instance default when it has none), another operator, and an organisation's first administrator
+  (both through the instance default, since they are the operator's mail). The email is plain text: who
+  invited them, to which organisation and as what, the link on a line of its own, when it expires on the
+  organisation's clock, and that it works once.
+
+  **The invite never depends on the email.** It is made first, and its link is still shown once to whoever
+  issued it, exactly as before. The answer now says what became of the email in `emailed`: `sent`,
+  `not_configured`, or `failed` with the mail server's own words in `email_error`, and the page says the
+  same in plain words above the link. A server that has stopped answering holds the request for at most
+  15 seconds. Nothing is retried and nothing is queued: only a hash of the token is stored, so the link
+  cannot be written again later, and a queue would have to keep it in clear. Sending it again is inviting
+  the address again, which makes a new link, voids the old one and emails the new one. The link and its
+  token are in neither the audit log nor the server's log. No migration.
+
 - **The PBX runs voice bots itself, on its own providers, and a bot at somebody else's endpoint stays exactly
   what it was.** A voice bot is now one of two kinds, and neither is a fallback for the other: an *endpoint*
   bot is a WebSocket somebody else serves, with an address and a secret, running its own recognition, model

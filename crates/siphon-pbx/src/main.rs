@@ -609,6 +609,7 @@ async fn serve(
             std::time::Duration::from_secs(60),
         )),
         master_key,
+        invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
         registration_token,
         sip_notifier,
         trunk_hosts,

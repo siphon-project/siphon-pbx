@@ -8,6 +8,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::invite_email::{self, Emailed, Invited};
 use siphon_pbx_core::users::{self, Joining, People, Role, User, UserInviteDetails};
 use siphon_pbx_core::{Error, UserId, hostnames, sessions};
 
@@ -31,7 +32,7 @@ pub struct InviteRequest {
     role: Role,
 }
 
-/// An invite just made, with the link that is shown this once.
+/// An invite just made, with the link that is shown this once, and what became of emailing it.
 #[derive(Serialize)]
 pub struct Invitation {
     id: String,
@@ -39,11 +40,18 @@ pub struct Invitation {
     role: Role,
     expires_at: jiff::Timestamp,
     link: String,
+    /// `emailed`, and `email_error` when the mail server did not take it.
+    #[serde(flatten)]
+    emailed: Emailed,
 }
 
 /// Invite somebody to join the organisation as an administrator or a member. The link opens the join
 /// page on the organisation's first hostname and carries a token that is not kept, so this is the only
 /// time it is shown, and the answer must not be cached.
+///
+/// The link is also emailed to the invited address, through the organisation's mail server or the instance
+/// default. The invite is made first: with no server, or one that refuses or does not answer, the answer
+/// is still the invite and its link, and says which of those happened.
 ///
 /// [`HandlingASecret`]: the link is a way in that goes on working after any operator session ends, so an
 /// operator acting as the organisation is refused, as for any other credential.
@@ -72,6 +80,22 @@ pub async fn invite(
     let link = state
         .public_address
         .link(&hostname, &format!("/join?invite={}", issued.token));
+    let emailed = invite_email::send(
+        &state.database,
+        state.master_key.as_deref(),
+        &invite_email::Invitation {
+            to: &issued.email,
+            invited_by: &user.name,
+            invited: Invited::Join {
+                organisation: tenant,
+                role: issued.role,
+            },
+            link: &link,
+            expires_at: issued.expires_at,
+        },
+        state.invite_email_deadline,
+    )
+    .await;
     Ok((
         StatusCode::CREATED,
         [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -81,6 +105,7 @@ pub async fn invite(
             role: issued.role,
             expires_at: issued.expires_at,
             link,
+            emailed,
         }),
     ))
 }

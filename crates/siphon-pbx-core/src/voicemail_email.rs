@@ -499,23 +499,7 @@ pub async fn pending(database: &Database) -> Result<i64> {
 /// A caller's name as it may go in a subject: no control characters, which a SIP display name can carry
 /// and a header must not, and no longer than [`MAX_CALLER_NAME`].
 fn cleaned(text: &str) -> String {
-    let words: String = text
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect();
-    words
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(MAX_CALLER_NAME)
-        .collect()
+    mail::one_line(text, MAX_CALLER_NAME)
 }
 
 /// Who left the message, as a line says it: the name and the number, whichever are known.
@@ -546,13 +530,7 @@ fn received(at: SystemTime, time_zone: &str) -> String {
     let Ok(instant) = jiff::Timestamp::try_from(at) else {
         return "at an unreadable time".to_owned();
     };
-    match jiff::tz::TimeZone::get(time_zone) {
-        Ok(zone) => format!(
-            "{} ({time_zone})",
-            instant.to_zoned(zone).strftime("%Y-%m-%d %H:%M")
-        ),
-        Err(_) => format!("{} (UTC)", instant.strftime("%Y-%m-%d %H:%M")),
-    }
+    mail::on_the_clock(instant, time_zone)
 }
 
 /// The email about a message, with no recipient yet: the same for everybody it goes to.

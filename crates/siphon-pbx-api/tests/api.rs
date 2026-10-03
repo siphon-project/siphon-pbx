@@ -23,7 +23,7 @@ use siphon_pbx_core::base64url;
 use siphon_pbx_core::cose::Algorithm;
 use siphon_pbx_core::hostnames::PublicAddress;
 use siphon_pbx_core::seal::MasterKey;
-use siphon_pbx_core::smtp_sink::{SinkBehaviour, SmtpSink};
+use siphon_pbx_core::smtp_sink::{self, SinkBehaviour, SmtpSink};
 use siphon_pbx_core::testing::{SoftwareAuthenticator, TestDatabase};
 use siphon_pbx_core::totp;
 use tower::ServiceExt;
@@ -91,6 +91,7 @@ impl App {
                 std::time::Duration::from_secs(60),
             )),
             master_key,
+            invite_email_deadline: siphon_pbx_core::invite_email::SEND_DEADLINE,
             registration_token: None,
             sip_notifier: None,
             trunk_hosts: Arc::default(),
@@ -137,6 +138,21 @@ impl App {
     fn with_registration_token(&self, token: &str) -> Self {
         let state = AppState {
             registration_token: Some(Arc::from(token)),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// This browser, with its cookie, at another server on the same database that gives emailing an
+    /// invite at most `deadline`.
+    fn emailing_invites_within(&self, deadline: std::time::Duration) -> Self {
+        let state = AppState {
+            invite_email_deadline: deadline,
             ..self.state.clone()
         };
         Self {
@@ -11111,6 +11127,16 @@ async fn an_operator_acting_as_the_organisation_is_not_taken_for_a_member() {
         "destructive_in_a_view"
     );
     // A link that adds somebody is a way in that outlives the session, and removing somebody destroys.
+    // With a mail server set up the link would also leave by email, so nothing may reach it either.
+    let sink = SmtpSink::start(SinkBehaviour::default()).await;
+    let default = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/mail",
+            sink_mail(&sink, "pbx@example.com", None),
+        )
+        .await;
+    assert_eq!(default.status, StatusCode::OK, "{}", default.body);
     let invited = inside
         .json(
             "POST",
@@ -11118,7 +11144,9 @@ async fn an_operator_acting_as_the_organisation_is_not_taken_for_a_member() {
             json!({ "email": "kim@example.com", "role": "admin" }),
         )
         .await;
+    assert_eq!(invited.status, StatusCode::FORBIDDEN, "{}", invited.body);
     assert_eq!(error_code(&invited), "secret_in_a_view", "{}", invited.body);
+    assert!(sink.sessions().is_empty(), "a refused invite was emailed");
     assert_eq!(
         error_code(&inside.delete(&format!("/api/v1/users/{sam}")).await),
         "destructive_in_a_view"
@@ -11132,6 +11160,8 @@ async fn an_operator_acting_as_the_organisation_is_not_taken_for_a_member() {
         )
         .await;
     assert_eq!(invited.status, StatusCode::CREATED, "{}", invited.body);
+    assert_eq!(invited.body["emailed"], "sent", "{}", invited.body);
+    assert_eq!(invite_mails(&sink, "kim@example.com").len(), 1);
     assert_eq!(
         office.delete(&format!("/api/v1/users/{sam}")).await.status,
         StatusCode::NO_CONTENT
@@ -11700,6 +11730,527 @@ async fn an_operator_acting_as_an_organisation_reads_its_mail_server_and_changes
         office.delete("/api/v1/mail").await.status,
         StatusCode::NO_CONTENT
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ── invites by email ─────────────────────────────────────────────────────────────────────────────────
+
+/// Every mail the sink took for `address`, oldest first: its subject and its text.
+fn invite_mails(sink: &SmtpSink, address: &str) -> Vec<(String, String)> {
+    sink.deliveries()
+        .into_iter()
+        .filter(|delivery| delivery.recipients == vec![address.to_owned()])
+        .map(|delivery| {
+            let parts = smtp_sink::parts(&delivery.data).expect("a decodable message");
+            assert_eq!(parts.len(), 1, "an invite is text and nothing else");
+            assert!(
+                parts[0]
+                    .header("Content-Type")
+                    .expect("a content type")
+                    .starts_with("text/plain")
+            );
+            (
+                smtp_sink::header(&delivery.data, "Subject").expect("a subject"),
+                String::from_utf8(parts[0].body.clone()).expect("text"),
+            )
+        })
+        .collect()
+}
+
+/// The link a mailed invite carries: the one line of it that is a URL.
+fn mailed_link(text: &str) -> String {
+    let links: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("http://") || line.starts_with("https://"))
+        .collect();
+    assert_eq!(links.len(), 1, "one link, on a line of its own: {text}");
+    links[0].to_owned()
+}
+
+/// As a signed-in operator: make `sink` the instance's default mail server.
+async fn instance_mail_through(operator: &mut App, sink_port: u16) {
+    let set = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/mail",
+            json!({
+                "host": "127.0.0.1",
+                "port": sink_port,
+                "security": "plain",
+                "from_address": "pbx@example.com",
+                "from_name": "Example PBX",
+            }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+}
+
+/// An invite that was made and answered: 201, never cached, with its link. The link.
+fn invite_link(invited: &Reply) -> String {
+    assert_eq!(invited.status, StatusCode::CREATED, "{}", invited.body);
+    assert_eq!(invited.cache_control.as_deref(), Some("no-store"));
+    invited.body["link"].as_str().expect("link").to_owned()
+}
+
+#[tokio::test]
+async fn every_kind_of_invite_is_emailed_and_the_emailed_link_is_the_one_that_makes_the_account() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut operator = App::new(&test);
+    let created = operator
+        .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let sink = SmtpSink::start(SinkBehaviour::default()).await;
+    instance_mail_through(&mut operator, sink.port()).await;
+
+    // An organisation's first administrator, invited by the operator.
+    let (id, shown) = create_organisation(
+        &mut operator,
+        "Example Office",
+        "office.test",
+        "admin@example.com",
+    )
+    .await;
+    let mails = invite_mails(&sink, "admin@example.com");
+    assert_eq!(mails.len(), 1, "exactly one mail for one invite");
+    let (subject, text) = &mails[0];
+    assert_eq!(subject, "Robin Hale invited you to set up Example Office");
+    assert!(text.contains("as its first administrator"), "{text}");
+    assert!(text.contains("The link works once, until "), "{text}");
+    assert!(text.contains("(Europe/Amsterdam)"), "{text}");
+    let first_link = mailed_link(text);
+    assert_eq!(first_link, shown, "the mailed link is the one shown");
+    assert!(first_link.starts_with("http://office.test/setup?invite="));
+
+    // Inviting again is how it is sent again: a new link is made and mailed, and the earlier one is void.
+    let again = operator
+        .json(
+            "POST",
+            &format!("/api/v1/operator/organisations/{id}/invite"),
+            json!({ "email": "admin@example.com" }),
+        )
+        .await;
+    let shown = invite_link(&again);
+    assert_eq!(again.body["emailed"], "sent", "{}", again.body);
+    assert!(again.body.get("email_error").is_none(), "{}", again.body);
+    let mails = invite_mails(&sink, "admin@example.com");
+    assert_eq!(mails.len(), 2);
+    let link = mailed_link(&mails[1].1);
+    assert_eq!(link, shown);
+    assert_ne!(link, first_link);
+    let mut office = operator.at("office.test");
+    let void = office
+        .json(
+            "POST",
+            "/api/v1/setup/invite",
+            json!({ "invite": invite_token(&first_link) }),
+        )
+        .await;
+    assert_eq!(void.status, StatusCode::NOT_FOUND, "{}", void.body);
+    // The token out of the mail, and nothing the API answered, sets the organisation up.
+    let accepted = office
+        .json(
+            "POST",
+            "/api/v1/setup",
+            organisation_setup(&invite_token(&link)),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    assert_eq!(accepted.body["user"]["email"], "admin@example.com");
+
+    // Somebody an administrator invites to the organisation, as a member and as an administrator.
+    for (email, role, words) in [
+        ("kim@example.com", "member", "as a member:"),
+        ("lee@example.com", "admin", "as an administrator:"),
+    ] {
+        let invited = office
+            .json(
+                "POST",
+                "/api/v1/users/invites",
+                json!({ "email": email, "role": role }),
+            )
+            .await;
+        let shown = invite_link(&invited);
+        assert_eq!(invited.body["emailed"], "sent", "{}", invited.body);
+        assert!(invited.body.get("email_error").is_none());
+        assert_eq!(
+            invited.body["email"], email,
+            "the address stays where it was"
+        );
+        let mails = invite_mails(&sink, email);
+        assert_eq!(mails.len(), 1);
+        let (subject, text) = &mails[0];
+        assert_eq!(subject, "Alex Morgan invited you to Example Office");
+        assert!(text.contains(words), "{text}");
+        assert!(text.contains("The link works once, until "), "{text}");
+        assert!(text.contains("(Europe/Amsterdam)"), "{text}");
+        let link = mailed_link(text);
+        assert_eq!(link, shown);
+        let joined = office
+            .at("office.test")
+            .json(
+                "POST",
+                "/api/v1/join",
+                json!({ "invite": invite_token(&link), "name": "Kim Lee", "password": PASSWORD }),
+            )
+            .await;
+        assert_eq!(joined.status, StatusCode::CREATED, "{}", joined.body);
+        assert_eq!(joined.body["user"]["email"], email);
+        assert_eq!(joined.body["user"]["role"], role);
+    }
+
+    // Another operator.
+    let invited = operator
+        .json(
+            "POST",
+            "/api/v1/operator/operators/invite",
+            json!({ "email": "sam@example.com" }),
+        )
+        .await;
+    let shown = invite_link(&invited);
+    assert_eq!(invited.body["emailed"], "sent", "{}", invited.body);
+    let mails = invite_mails(&sink, "sam@example.com");
+    assert_eq!(mails.len(), 1);
+    let (subject, text) = &mails[0];
+    assert_eq!(
+        subject,
+        "Robin Hale invited you to be an operator of this PBX"
+    );
+    assert!(text.contains("an operator of this PBX:"), "{text}");
+    assert!(text.contains("The link works once, until "), "{text}");
+    assert!(text.contains("(UTC)"), "{text}");
+    let link = mailed_link(text);
+    assert_eq!(link, shown);
+    assert!(link.starts_with("http://pbx.test/join?invite="));
+    let mut sam = join_as_operator(&operator, &link, "Sam Carter").await;
+    assert_eq!(
+        sam.get("/api/v1/operator/session").await.body["operator"]["email"],
+        "sam@example.com"
+    );
+
+    // Nothing else was sent, each to the one address it was for, from the configured sender.
+    let delivered = sink.deliveries();
+    assert_eq!(delivered.len(), 5);
+    for delivery in &delivered {
+        assert_eq!(delivery.recipients.len(), 1);
+        assert_eq!(delivery.mail_from, "pbx@example.com");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_invite_to_an_organisation_leaves_through_its_own_server_or_the_default_and_never_anothers()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let instance_sink = SmtpSink::start(SinkBehaviour::default()).await;
+    let office_sink = SmtpSink::start(SinkBehaviour::default()).await;
+    instance_mail_through(&mut operator, instance_sink.port()).await;
+    let invite = |email: &str| json!({ "email": email, "role": "member" });
+
+    // With no server of its own, the office's invite leaves through the instance default.
+    let invited = office
+        .json("POST", "/api/v1/users/invites", invite("kim@example.com"))
+        .await;
+    assert_eq!(invited.body["emailed"], "sent", "{}", invited.body);
+    assert_eq!(invite_mails(&instance_sink, "kim@example.com").len(), 1);
+    assert!(office_sink.sessions().is_empty());
+
+    // With one, it leaves through that, and the default is not used.
+    let own = office
+        .json(
+            "PUT",
+            "/api/v1/mail",
+            sink_mail(&office_sink, "office@office.example.com", None),
+        )
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    let invited = office
+        .json("POST", "/api/v1/users/invites", invite("lee@example.com"))
+        .await;
+    assert_eq!(invited.body["emailed"], "sent", "{}", invited.body);
+    let through_own = office_sink.deliveries();
+    assert_eq!(through_own.len(), 1);
+    assert_eq!(through_own[0].recipients, vec!["lee@example.com"]);
+    assert_eq!(through_own[0].mail_from, "office@office.example.com");
+    assert_eq!(instance_sink.deliveries().len(), 1, "the default was used");
+
+    // The other organisation's invite never leaves through the office's server.
+    let invited = other
+        .json("POST", "/api/v1/users/invites", invite("pat@example.com"))
+        .await;
+    assert_eq!(invited.body["emailed"], "sent", "{}", invited.body);
+    assert_eq!(invite_mails(&instance_sink, "pat@example.com").len(), 1);
+    assert_eq!(
+        office_sink.deliveries().len(),
+        1,
+        "the office's server sent another organisation's invite"
+    );
+
+    // What an operator issues is the operator's mail: the instance default.
+    let invited = operator
+        .json(
+            "POST",
+            "/api/v1/operator/operators/invite",
+            json!({ "email": "sam@example.com" }),
+        )
+        .await;
+    assert_eq!(invited.body["emailed"], "sent", "{}", invited.body);
+    assert_eq!(invite_mails(&instance_sink, "sam@example.com").len(), 1);
+    assert_eq!(office_sink.deliveries().len(), 1);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_invite_is_made_and_its_link_answered_whether_or_not_it_could_be_emailed() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    // Onboarding itself runs with no mail server, as a new installation does.
+    let (mut operator, mut office) = onboard(&test).await;
+    let created = operator
+        .json(
+            "POST",
+            "/api/v1/operator/organisations",
+            json!({ "name": "Third Office", "time_zone": "Europe/Amsterdam" }),
+        )
+        .await;
+    let third = created.body["id"].as_str().expect("id").to_owned();
+    let added = operator
+        .json(
+            "POST",
+            &format!("/api/v1/operator/organisations/{third}/hostnames"),
+            json!({ "hostname": "third.test" }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    let first_administrator = format!("/api/v1/operator/organisations/{third}/invite");
+    let mut links = Vec::new();
+
+    // No mail server at all: said as it is, and the invite is there.
+    let user = office
+        .json(
+            "POST",
+            "/api/v1/users/invites",
+            json!({ "email": "kim@example.com", "role": "member" }),
+        )
+        .await;
+    let another_operator = operator
+        .json(
+            "POST",
+            "/api/v1/operator/operators/invite",
+            json!({ "email": "sam@example.com" }),
+        )
+        .await;
+    let administrator = operator
+        .json(
+            "POST",
+            &first_administrator,
+            json!({ "email": "third@example.com" }),
+        )
+        .await;
+    for invited in [&user, &another_operator, &administrator] {
+        links.push(invite_link(invited));
+        assert_eq!(
+            invited.body["emailed"], "not_configured",
+            "{}",
+            invited.body
+        );
+        assert!(
+            invited.body.get("email_error").is_none(),
+            "{}",
+            invited.body
+        );
+    }
+    let read = office
+        .at("office.test")
+        .json(
+            "POST",
+            "/api/v1/join/invite",
+            json!({ "invite": invite_token(&links[0]) }),
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+
+    // A server that refuses every recipient: the same three invites are made all the same, each saying
+    // what the server said, and each link is one that works.
+    let refusing = SmtpSink::start(SinkBehaviour {
+        temporarily_refuse: usize::MAX,
+        ..SinkBehaviour::default()
+    })
+    .await;
+    instance_mail_through(&mut operator, refusing.port()).await;
+    let user = office
+        .json(
+            "POST",
+            "/api/v1/users/invites",
+            json!({ "email": "kim@example.com", "role": "member" }),
+        )
+        .await;
+    let another_operator = operator
+        .json(
+            "POST",
+            "/api/v1/operator/operators/invite",
+            json!({ "email": "sam@example.com" }),
+        )
+        .await;
+    let administrator = operator
+        .json(
+            "POST",
+            &first_administrator,
+            json!({ "email": "third@example.com" }),
+        )
+        .await;
+    for invited in [&user, &another_operator, &administrator] {
+        let link = invite_link(invited);
+        assert_eq!(invited.body["emailed"], "failed", "{}", invited.body);
+        let error = invited.body["email_error"]
+            .as_str()
+            .expect("what went wrong");
+        assert!(error.contains("451"), "{error}");
+        assert!(error.contains("Try again later"), "{error}");
+        assert!(
+            !error.contains(&invite_token(&link)),
+            "the error carries the token"
+        );
+        links.push(link);
+    }
+    assert_eq!(
+        refusing.sessions().len(),
+        3,
+        "the server was asked each time"
+    );
+    assert!(refusing.deliveries().is_empty());
+    let joined = office
+        .at("office.test")
+        .json(
+            "POST",
+            "/api/v1/join",
+            json!({ "invite": invite_token(&links[3]), "name": "Kim Lee", "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(joined.status, StatusCode::CREATED, "{}", joined.body);
+    join_as_operator(&operator, &links[4], "Sam Carter").await;
+    let mut setup = organisation_setup(&invite_token(&links[5]));
+    setup["setup"]["organisation"]["name"] = json!("Third Office");
+    setup["setup"]["extensions"] = Value::Null;
+    let accepted = operator
+        .at("third.test")
+        .json("POST", "/api/v1/setup", setup)
+        .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+
+    // A server that is not there at all.
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        listener.local_addr().expect("its address").port()
+    };
+    instance_mail_through(&mut operator, closed).await;
+    let unreachable = office
+        .json(
+            "POST",
+            "/api/v1/users/invites",
+            json!({ "email": "lee@example.com", "role": "admin" }),
+        )
+        .await;
+    let link = invite_link(&unreachable);
+    assert_eq!(
+        unreachable.body["emailed"], "failed",
+        "{}",
+        unreachable.body
+    );
+    let error = unreachable.body["email_error"].as_str().expect("why");
+    assert!(
+        error.contains(&format!("127.0.0.1:{closed}")),
+        "it names the server: {error}"
+    );
+    let read = office
+        .at("office.test")
+        .json(
+            "POST",
+            "/api/v1/join/invite",
+            json!({ "invite": invite_token(&link) }),
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["email"], "lee@example.com");
+    links.push(link);
+
+    // Each invite is in the audit log, by the address it was for, and no link or token is.
+    let operators_log = operator.get("/api/v1/operator/audit").await;
+    let offices_log = office.get("/api/v1/audit").await;
+    assert_eq!(operators_log.status, StatusCode::OK);
+    assert_eq!(offices_log.status, StatusCode::OK);
+    let logged = format!("{}{}", operators_log.body, offices_log.body);
+    for action in ["user.invited", "operator.invited", "invite.issued"] {
+        assert!(logged.contains(action), "{action} is not in {logged}");
+    }
+    assert!(logged.contains("kim@example.com as member"), "{logged}");
+    for link in &links {
+        assert!(!logged.contains(link.as_str()));
+        assert!(!logged.contains(&invite_token(link)));
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_mail_server_that_has_stopped_answering_does_not_hold_the_invite_past_its_deadline() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let stalled = SmtpSink::start(SinkBehaviour {
+        silent: true,
+        ..SinkBehaviour::default()
+    })
+    .await;
+    instance_mail_through(&mut operator, stalled.port()).await;
+    let deadline = std::time::Duration::from_secs(1);
+    // Far under the 20 s a single step with the server may take and the 60 s of an ordinary send, so a
+    // request that came back in this time was cut off by the invite's own deadline and nothing else.
+    let bound = std::time::Duration::from_secs(8);
+    let mut office = office.emailing_invites_within(deadline);
+    let mut operator = operator.emailing_invites_within(deadline);
+
+    let started = std::time::Instant::now();
+    let invited = office
+        .json(
+            "POST",
+            "/api/v1/users/invites",
+            json!({ "email": "kim@example.com", "role": "member" }),
+        )
+        .await;
+    let took = started.elapsed();
+    let link = invite_link(&invited);
+    assert_eq!(invited.body["emailed"], "failed", "{}", invited.body);
+    let error = invited.body["email_error"].as_str().expect("why");
+    assert!(error.contains("did not answer within"), "{error}");
+    assert!(
+        took >= deadline,
+        "the server was not waited on at all: {took:?}"
+    );
+    assert!(took < bound, "the request waited {took:?}");
+    assert_eq!(stalled.sessions().len(), 1, "the server was never reached");
+
+    let started = std::time::Instant::now();
+    let invited = operator
+        .json(
+            "POST",
+            "/api/v1/operator/operators/invite",
+            json!({ "email": "sam@example.com" }),
+        )
+        .await;
+    assert!(started.elapsed() < bound);
+    assert_eq!(invited.body["emailed"], "failed", "{}", invited.body);
+    join_as_operator(&operator, &invite_link(&invited), "Sam Carter").await;
+
+    let joined = office
+        .at("office.test")
+        .json(
+            "POST",
+            "/api/v1/join",
+            json!({ "invite": invite_token(&link), "name": "Kim Lee", "password": PASSWORD }),
+        )
+        .await;
+    assert_eq!(joined.status, StatusCode::CREATED, "{}", joined.body);
     test.finish().await.expect("cleanup");
 }
 

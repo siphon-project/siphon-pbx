@@ -67,7 +67,8 @@ until the first tagged release.
   is removing yourself. Both, and a check that whoever asks is still an administrator, are made under one
   database lock per organisation, so two administrators demoting each other at the same moment leave one.
 - **An invite is a one-time link, shown once**, valid for seven days on the organisation's own hostnames
-  only. Only a hash of its token is stored, and the token travels in a request body rather than a URL when
+  only, and emailed to the invited address when a mail server is set up (see Outbound email). Only a hash
+  of its token is stored, and the token travels in a request body rather than a URL when
   it is read or accepted. Inviting the same address again makes an earlier link stop working, and an
   administrator can withdraw one.
 - **Removing a user ends every session of theirs at once** and deletes their second factor and passkeys.
@@ -81,8 +82,9 @@ until the first tagged release.
 
 - **Every operator can do everything an operator can**, including inviting and removing other operators.
   There are no operator roles, so invite only people you would trust with every organisation's calls.
-- **An invite is a one-time link, shown once**, valid for 48 hours at the operator address only. Only a
-  hash of its token is stored, and the token travels in a request body rather than a URL when it is read
+- **An invite is a one-time link, shown once**, valid for 48 hours at the operator address only, and
+  emailed to the invited address when the instance's default mail server is set up (see Outbound email).
+  Only a hash of its token is stored, and the token travels in a request body rather than a URL when it is read
   or accepted. Inviting the same address again makes an earlier link stop working, and removing the
   operator who issued a link makes it stop working too.
 - **Nobody removes themselves, so at least one operator always remains**, even when two remove each other
@@ -172,6 +174,22 @@ every other rule above keeps, so it is built to be bounded, attributable and vis
   shared mailbox), never to an address typed into the mailbox, so the setting cannot be used to send
   recordings anywhere else. An operator acting as the organisation may change it like any other ordinary
   setting: it holds no secret and sends nothing to the operator.
+- **An invite's one-time link also travels by email when a mail server is set up.** It goes to the invited
+  address and nowhere else, through the organisation's own server for an invite to that organisation and
+  through the instance default for what an operator issues. What that means: until the link is opened it
+  is as safe as that mailbox and every mail server between here and it, and whoever reads the mail first
+  can take the account. The bounds are the ones a link already had: it works once, expires (seven days, or
+  48 hours for an operator), is good only on the hostname it was made for, and inviting the address again
+  or withdrawing the invite voids it. An opened link shows on the Users or Operators page as an account
+  nobody expected, and the join is in the audit log. Connection protection is the same as for any other
+  mail (required STARTTLS, TLS, or loopback), and with no server set up nothing is sent and the link is
+  only shown, as before. For an operator invite, which opens every organisation's calls, consider reading
+  the link out over another channel and leaving the default server unset if that mailbox is not trusted.
+- **The link is still never stored.** It is emailed inside the request that makes the invite and then
+  forgotten; only the token's hash is kept. There is no queue and no retry holding it, no endpoint that
+  sends it again, and it is written to neither the audit log nor the server's log. A failed or timed-out
+  email (bounded at 15 seconds) never undoes the invite: the answer carries the link and what the mail
+  server said, without the token in it.
 
 ## Forgotten passwords
 

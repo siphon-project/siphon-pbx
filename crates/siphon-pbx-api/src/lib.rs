@@ -124,6 +124,9 @@ pub struct AppState {
     /// configured. Without it no second factor is turned on, an account that has one cannot finish
     /// signing in, and a trunk password is refused rather than stored.
     pub master_key: Option<Arc<MasterKey>>,
+    /// How long emailing an invite may hold the request that issued it. The invite is made first and its
+    /// link is answered whatever the mail server does, so this bounds only the wait.
+    pub invite_email_deadline: std::time::Duration,
     /// The shared token siphon-sip's REGISTER script presents on the internal registration-ingest
     /// routes, when the telephony stack configures one. Without it those routes are not served.
     pub registration_token: Option<Arc<str>>,

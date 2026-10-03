@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::hostnames::{self, Hostname};
+use siphon_pbx_core::invite_email::{self, Emailed, Invited};
 use siphon_pbx_core::operators::{
     self, JoiningOperator, NewOperator, OPERATOR_SESSION_LIFETIME, OperatorInviteDetails,
     OperatorRecord, SessionOperator,
@@ -295,10 +296,38 @@ pub struct Invitation {
     email: String,
     expires_at: jiff::Timestamp,
     link: String,
+    /// `emailed`, and `email_error` when the mail server did not take it.
+    #[serde(flatten)]
+    emailed: Emailed,
+}
+
+/// Email an invite an operator issued, through the instance default. The invite exists already, so this
+/// answers with what happened and never fails the request.
+async fn email_invite(
+    state: &AppState,
+    operator: &SessionOperator,
+    issued: &invites::IssuedInvite,
+    invited: Invited<'_>,
+    link: &str,
+) -> Emailed {
+    invite_email::send(
+        &state.database,
+        state.master_key.as_deref(),
+        &invite_email::Invitation {
+            to: &issued.email,
+            invited_by: &operator.name,
+            invited,
+            link,
+            expires_at: issued.expires_at,
+        },
+        state.invite_email_deadline,
+    )
+    .await
 }
 
 /// Invite an organisation's first administrator. The link opens setup on the organisation's first
-/// hostname, with the operator address's scheme and port; an invite issued before is void.
+/// hostname, with the operator address's scheme and port; an invite issued before is void. The link is
+/// also emailed to the invited address through the instance's default mail server, when there is one.
 pub async fn invite(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
@@ -321,6 +350,16 @@ pub async fn invite(
     let link = state
         .public_address
         .link(&hostname, &format!("/setup?invite={}", issued.token));
+    let emailed = email_invite(
+        &state,
+        &operator,
+        &issued,
+        Invited::SetUp {
+            organisation: &tenant,
+        },
+        &link,
+    )
+    .await;
     Ok((
         StatusCode::CREATED,
         [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -328,6 +367,7 @@ pub async fn invite(
             email: issued.email,
             expires_at: issued.expires_at,
             link,
+            emailed,
         }),
     ))
 }
@@ -342,7 +382,8 @@ pub async fn operators(
 
 /// Invite somebody to become an operator. The link opens the join page at the operator address, and
 /// carries a token that is not kept, so this is the only time it is shown. An open invite for the same
-/// address issued before is void.
+/// address issued before is void. The link is also emailed to the invited address through the instance's
+/// default mail server, when there is one.
 pub async fn invite_operator(
     State(state): State<AppState>,
     CurrentOperator(operator): CurrentOperator,
@@ -354,6 +395,7 @@ pub async fn invite_operator(
         state.public_address.host(),
         &format!("/join?invite={}", issued.token),
     );
+    let emailed = email_invite(&state, &operator, &issued, Invited::Operate, &link).await;
     Ok((
         StatusCode::CREATED,
         [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -361,6 +403,7 @@ pub async fn invite_operator(
             email: issued.email,
             expires_at: issued.expires_at,
             link,
+            emailed,
         }),
     ))
 }

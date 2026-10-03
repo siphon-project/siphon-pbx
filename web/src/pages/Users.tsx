@@ -10,6 +10,7 @@ import { Confirm, Modal } from "../components/Modal";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { avatarTint, day, initials } from "../format";
+import { inviteNotice } from "../invites";
 import { unavailable, useViewing } from "../view";
 
 const EMAIL = /^[^@\s]+@[^@\s]+$/;
@@ -238,16 +239,15 @@ function InviteUser({ onClose }: { onClose: () => void }) {
     }
   };
 
+  const notice = invitation ? inviteNotice(invitation, day(invitation.expires_at)) : null;
+
   return (
     <Modal title="Invite someone" onClose={onClose}>
-      {invitation ? (
+      {invitation && notice ? (
         <div className="stack">
-          <div className="notice ok">
-            <Icon name="check" />
-            <span>
-              Send this link to {invitation.email}. It works once, until {day(invitation.expires_at)}, and is not shown
-              again.
-            </span>
+          <div className={`notice ${notice.tone}`} role={notice.tone === "warn" ? "alert" : undefined}>
+            <Icon name={notice.icon} />
+            <span>{notice.text}</span>
           </div>
           <div className="row">
             <input className="input mono" readOnly value={invitation.link} onFocus={(event) => event.currentTarget.select()} aria-label="Invite link" />
@@ -267,7 +267,8 @@ function InviteUser({ onClose }: { onClose: () => void }) {
         <form className="stack" onSubmit={submit}>
           <p className="muted" style={{ margin: 0 }}>
             The link opens this organisation's address, where they choose their name and password. It works once and
-            expires after a week. Inviting the same address again makes an earlier link stop working.
+            expires after a week. It is emailed to them when a mail server is set up, and shown here once either way.
+            Inviting the same address again makes an earlier link stop working and sends a new one.
           </p>
           <Field label="E-mail address" hint="They sign in with this.">
             <input className="input" type="email" placeholder="name@example.com" value={email} onChange={(event) => setEmail(event.target.value)} autoFocus />
@@ -290,7 +291,7 @@ function InviteUser({ onClose }: { onClose: () => void }) {
               Cancel
             </button>
             <button className="btn primary" type="submit" disabled={busy || !EMAIL.test(email.trim())}>
-              Make invite link
+              Invite
             </button>
           </div>
         </form>
