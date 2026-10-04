@@ -282,6 +282,27 @@ impl App {
         self.send(builder.body(Body::empty()).unwrap()).await
     }
 
+    /// A POST of a transcript, shaped as a transcriber sends it: a bearer credential, a JSON body, no
+    /// cookie and no `X-Requested-With`, because the thing posting is a service the organisation runs
+    /// rather than our own page.
+    async fn as_a_transcriber(
+        &mut self,
+        path: &str,
+        credential: Option<&str>,
+        body: Value,
+    ) -> Reply {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::HOST, &self.host)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(credential) = credential {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {credential}"));
+        }
+        self.send(builder.body(Body::from(body.to_string())).unwrap())
+            .await
+    }
+
     /// A POST with no body.
     async fn post(&mut self, path: &str) -> Reply {
         let request = self.builder("POST", path).body(Body::empty()).unwrap();
@@ -2991,6 +3012,442 @@ async fn tenant_of(test: &TestDatabase, hostname: &str) -> siphon_pbx_core::Tena
         .expect("the organisation")
         .get(0);
     siphon_pbx_core::TenantId::new(id)
+}
+
+/// Open a transcription session on the instance's own store, the way the live adapter does when a flow's
+/// Transcribe step runs.
+async fn open_a_transcription(
+    app: &App,
+    tenant: &siphon_pbx_core::TenantId,
+    sip_call_id: &str,
+    summarise: bool,
+) -> String {
+    siphon_pbx_core::transcribers::open_session(
+        &app.state.database,
+        tenant,
+        sip_call_id,
+        summarise,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .expect("a transcription session")
+}
+
+/// The organisation's transcriber goes in through the API, never comes back out of it, and the answer says
+/// what a transcribed call sends to it.
+///
+/// **The disclosure is asserted, not assumed.** The console prints these sentences as they stand, and they
+/// come from Rust for the same reason an AI provider's do — a copy in the browser is a copy that drifts
+/// from what the code sends. The pair of assertions below is what stops them being quietly reworded into
+/// the text-to-speech wording, which would be technically true and useless: writing a prompt sends one
+/// sentence an administrator typed, and this sends both parties' voices for as long as the call lasts.
+#[tokio::test]
+async fn a_transcriber_goes_in_through_the_api_and_says_what_a_transcribed_call_sends() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut app) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    // Nothing configured is the ordinary state, and the answer still carries the disclosure — so a console
+    // showing the empty form shows what configuring one would mean.
+    let empty = app.get("/api/v1/transcriber").await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert!(
+        empty.body.get("transcriber").is_none() || empty.body["transcriber"].is_null(),
+        "{}",
+        empty.body
+    );
+    let sends = empty.body["sends"].as_str().expect("a sentence").to_owned();
+    assert!(
+        sends.contains("voices as audio") && sends.contains("continuously"),
+        "the disclosure has to say that audio leaves, and that it keeps leaving: {sends}"
+    );
+    assert!(
+        sends.contains("whoever answers"),
+        "both parties' voices leave, not only the caller's: {sends}"
+    );
+    let summary_sends = empty.body["summary_sends"]
+        .as_str()
+        .expect("a sentence")
+        .to_owned();
+    assert!(
+        summary_sends.contains("transcript") && summary_sends.contains("does not imply it"),
+        "asking for a summary is its own decision and the sentence has to say so: {summary_sends}"
+    );
+    assert_ne!(
+        sends, summary_sends,
+        "audio leaving and a transcript leaving are different things to agree to"
+    );
+
+    let stored = app
+        .json(
+            "PUT",
+            "/api/v1/transcriber",
+            json!({
+                "endpoint": "wss://transcribe.example.com/calls",
+                "secret": "a-transcriber-secret-value",
+            }),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        stored.body["transcriber"]["endpoint"],
+        "wss://transcribe.example.com/calls"
+    );
+    assert_eq!(stored.body["transcriber"]["host"], "transcribe.example.com");
+    assert_eq!(stored.body["transcriber"]["protected"], true);
+    assert_eq!(stored.body["transcriber"]["has_secret"], true);
+    let shown = stored.body.to_string();
+    assert!(
+        !shown.contains("a-transcriber-secret-value"),
+        "a secret goes in and never comes back out: {shown}"
+    );
+
+    // Plain ws:// to a host that is not loopback is refused with a reason that says what to do instead.
+    let refused = app
+        .json(
+            "PUT",
+            "/api/v1/transcriber",
+            json!({"endpoint": "ws://transcribe.example.com/calls"}),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused.body.to_string().contains("clear text"),
+        "{}",
+        refused.body
+    );
+
+    // It is the organisation's own: another organisation on the same instance has none.
+    let theirs = other.get("/api/v1/transcriber").await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+    assert!(
+        theirs.body.get("transcriber").is_none() || theirs.body["transcriber"].is_null(),
+        "{}",
+        theirs.body
+    );
+
+    // Removed, and then there is none again — which is what makes a Transcribe step take its failed port.
+    assert_eq!(
+        app.delete("/api/v1/transcriber").await.status,
+        StatusCode::NO_CONTENT
+    );
+    let gone = app.get("/api/v1/transcriber").await;
+    assert!(
+        gone.body.get("transcriber").is_none() || gone.body["transcriber"].is_null(),
+        "{}",
+        gone.body
+    );
+    assert_eq!(
+        app.delete("/api/v1/transcriber").await.status,
+        StatusCode::NOT_FOUND,
+        "removing nothing says so rather than reporting success"
+    );
+}
+
+/// A transcript reaches the call its session names, and only when the organisation's own transcriber
+/// secret is presented for it.
+///
+/// **Every refusal here is paired with its own positive control on the same path in the same test.** A
+/// `/transcription/...` refusal is a bare 404, byte-identical to a route that was never mounted, so "it
+/// was refused" on its own proves nothing at all — the same shape the operator-site rule in this project's
+/// notes is about.
+#[tokio::test]
+async fn a_transcript_is_taken_only_from_the_organisations_own_transcriber() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut app) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let theirs = tenant_of(&test, "other.test").await;
+
+    let our_secret = "the-offices-transcriber-secret";
+    let their_secret = "the-other-organisations-secret";
+    for (organisation, secret) in [(&mut app, our_secret), (&mut other, their_secret)] {
+        let saved = organisation
+            .json(
+                "PUT",
+                "/api/v1/transcriber",
+                json!({"endpoint": "wss://transcribe.example.com/calls", "secret": secret}),
+            )
+            .await;
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    }
+
+    let at: jiff::Timestamp = "2026-10-04T09:00:00Z".parse().expect("timestamp");
+    let sip_call_id = "b2b-conversation@example.invalid";
+    let session = open_a_transcription(&app, &tenant, sip_call_id, false).await;
+
+    // The brief: which call, and whether a summary was asked for. Nothing about the caller.
+    let brief = app
+        .as_a_bot(
+            &format!("/transcription/sessions/{session}"),
+            Some(our_secret),
+            false,
+        )
+        .await;
+    assert_eq!(brief.status, StatusCode::OK, "{}", brief.body);
+    assert_eq!(brief.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(brief.body["call_id"], sip_call_id);
+    assert_eq!(brief.body["summarise"], false);
+    let shown = brief.body.to_string();
+    assert!(
+        !shown.contains("15550142") && !shown.contains("Caller"),
+        "a transcriber is told which call it is on and nothing about who is on it: {shown}"
+    );
+
+    // Each refusal, against that success as its control.
+    for (what, credential, origin) in [
+        ("no credential at all", None, false),
+        ("a wrong secret", Some("not-the-secret-at-all"), false),
+        ("another organisation's secret", Some(their_secret), false),
+        ("a request from a browser", Some(our_secret), true),
+    ] {
+        let refused = app
+            .as_a_bot(
+                &format!("/transcription/sessions/{session}"),
+                credential,
+                origin,
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{what} must not open a session: {}",
+            refused.body
+        );
+    }
+    // And a token nobody minted, so the wording of the refusal says nothing about what exists.
+    assert_eq!(
+        app.as_a_bot(
+            "/transcription/sessions/0000000000000000000000000000000000000000000000000000000000000000",
+            Some(our_secret),
+            false
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+
+    let transcript = json!({
+        "segments": [
+            {"speaker": "caller", "start_ms": 0, "end_ms": 900, "text": "Is this the sales desk?"},
+            {"speaker": "callee", "start_ms": 1000, "end_ms": 1800, "text": "It is, how can I help?"},
+        ],
+        "language": "en",
+    });
+
+    // **The race, and its mechanism.** The engine closes the tee when the call's media is torn down, which
+    // is the same moment this process writes the call's record — and a transcript is stored against that
+    // record. A transcriber that finished promptly can arrive first, and losing a whole call's transcript
+    // to a few milliseconds would be the wrong trade, so it is told to try again.
+    let early = app
+        .as_a_transcriber(
+            &format!("/transcription/sessions/{session}/transcript"),
+            Some(our_secret),
+            transcript.clone(),
+        )
+        .await;
+    assert_eq!(
+        early.status,
+        StatusCode::CONFLICT,
+        "a transcript that beats the call's own record is a retry, not a loss: {}",
+        early.body
+    );
+    assert_eq!(
+        early
+            .headers
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("2"),
+        "and it has to say when to try again"
+    );
+
+    siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::calls::CallRecord {
+            tenant: tenant.clone(),
+            sip_call_id: sip_call_id.to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
+            flow_id: None,
+            flow_version: 0,
+            started_at: at,
+            ended_at: at,
+            final_code: Some(200),
+            outcome: siphon_pbx_flow::executor::Outcome::Answered {
+                by: siphon_pbx_flow::ids::ExtensionId::from("201"),
+            },
+            trace: Vec::new(),
+            legs: Vec::new(),
+        },
+    )
+    .await
+    .expect("record the call");
+
+    // The retry lands.
+    assert_eq!(
+        app.as_a_transcriber(
+            &format!("/transcription/sessions/{session}/transcript"),
+            Some(our_secret),
+            transcript.clone(),
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT
+    );
+
+    // And it is the organisation's own call that has it, with both parties in it.
+    let listed = app
+        .get(&format!("/api/v1/calls?call_id={sip_call_id}"))
+        .await;
+    let call_id = listed.body[0]["id"].as_str().expect("a call id").to_owned();
+    let read = app
+        .get(&format!("/api/v1/calls/{call_id}/transcript"))
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["segments"][0]["speaker"], "caller");
+    assert_eq!(read.body["segments"][1]["speaker"], "callee");
+    assert_eq!(read.body["language"], "en");
+    assert!(
+        read.body["summary"].is_null(),
+        "no summary was asked for and none was invented: {}",
+        read.body
+    );
+
+    // A transcriber that summarises a call whose flow did not ask for one: the transcript is kept and the
+    // summary is dropped, because the flow's step is the only thing that may agree to a second provider.
+    let summarised = json!({
+        "segments": [
+            {"speaker": "caller", "start_ms": 0, "end_ms": 900, "text": "Is this the sales desk?"},
+        ],
+        "summary": "The caller asked for sales.",
+    });
+    assert_eq!(
+        app.as_a_transcriber(
+            &format!("/transcription/sessions/{session}/transcript"),
+            Some(our_secret),
+            summarised,
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT
+    );
+    let again = app
+        .get(&format!("/api/v1/calls/{call_id}/transcript"))
+        .await;
+    assert!(
+        again.body["summary"].is_null(),
+        "a summary nobody asked for is not stored as though it had been: {}",
+        again.body
+    );
+
+    // THE CONTROL FOR THAT: a session whose flow *did* ask keeps the summary. Without this the assertion
+    // above passes just as well against code that drops every summary there is.
+    let asking = open_a_transcription(&app, &tenant, sip_call_id, true).await;
+    let asked = app
+        .as_a_bot(
+            &format!("/transcription/sessions/{asking}"),
+            Some(our_secret),
+            false,
+        )
+        .await;
+    assert_eq!(asked.body["summarise"], true, "{}", asked.body);
+    assert_eq!(
+        app.as_a_transcriber(
+            &format!("/transcription/sessions/{asking}/transcript"),
+            Some(our_secret),
+            json!({
+                "segments": [
+                    {"speaker": "caller", "start_ms": 0, "end_ms": 900, "text": "Sales, please."},
+                ],
+                "summary": "The caller asked for sales.",
+            }),
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT
+    );
+    let kept = app
+        .get(&format!("/api/v1/calls/{call_id}/transcript"))
+        .await;
+    assert_eq!(kept.body["summary"], "The caller asked for sales.");
+
+    // A session of the other organisation cannot be posted for with our secret, and its own secret cannot
+    // reach our call: the token says whose organisation it is, and that organisation's secret is what is
+    // checked against it.
+    let not_ours = open_a_transcription(&app, &theirs, "b2b-theirs@example.invalid", false).await;
+    assert_eq!(
+        app.as_a_transcriber(
+            &format!("/transcription/sessions/{not_ours}/transcript"),
+            Some(our_secret),
+            transcript.clone(),
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND,
+        "one organisation's transcriber may not post for another's call"
+    );
+    // THE CONTROL: that same session is openable by the organisation it belongs to, so the refusal above
+    // is about whose secret it was and not about the session being unusable.
+    assert_eq!(
+        other
+            .as_a_bot(
+                &format!("/transcription/sessions/{not_ours}"),
+                Some(their_secret),
+                false,
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // An organisation whose transcriber has no secret stored authenticates nothing, so a post for one of
+    // its sessions is refused — the alternative is an endpoint anybody may post a call's transcript to as
+    // soon as a token leaks.
+    let keyless = other
+        .json(
+            "PUT",
+            "/api/v1/transcriber",
+            json!({"endpoint": "ws://127.0.0.1:9100/calls"}),
+        )
+        .await;
+    assert_eq!(keyless.status, StatusCode::OK, "{}", keyless.body);
+    assert_eq!(
+        keyless.body["transcriber"]["has_secret"], true,
+        "a save with no secret keeps the one stored"
+    );
+    // So take it away and put one back with nothing stored at all.
+    assert_eq!(
+        other.delete("/api/v1/transcriber").await.status,
+        StatusCode::NO_CONTENT
+    );
+    other
+        .json(
+            "PUT",
+            "/api/v1/transcriber",
+            json!({"endpoint": "ws://127.0.0.1:9100/calls"}),
+        )
+        .await;
+    let bare_session = open_a_transcription(&app, &theirs, "b2b-bare@example.invalid", false).await;
+    assert_eq!(
+        other
+            .as_a_bot(
+                &format!("/transcription/sessions/{bare_session}"),
+                Some(their_secret),
+                false,
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "a transcriber with no secret stored authenticates nothing"
+    );
 }
 
 /// A transcribed call's transcript comes back on the call's own route, ordered, with its summary; a call

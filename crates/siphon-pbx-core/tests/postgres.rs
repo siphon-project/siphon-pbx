@@ -1328,13 +1328,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // organisation's roles with the extensions its users hold, the SMTP server mail leaves through,
     // who shares a mailbox with which calls a member placed, whether a mailbox emails a new message,
     // which starts off, the name and id that make a voice bot one of several, whether that bot is
-    // reached at somebody else's endpoint or run by this deployment, what a call out offers a
-    // carrier for its media, and the feature codes an organisation's own phones may dial. No mailbox
-    // reads any of them.
+    // reached at somebody else's endpoint or run by this deployment, what a call out offers a carrier
+    // for its media, the feature codes an organisation's own phones may dial, and where a call's audio
+    // is sent to be transcribed. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
-            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44
+            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+            44, 45,
         ]
     );
     drop(connection);
@@ -3378,13 +3379,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // way into an organisation, the invites that bring in another operator, an organisation's roles,
         // the SMTP server mail leaves through, who shares a mailbox and placed a call, the voicemail email
         // outbox, the name and id that make a voice bot one of several, and whether a bot is reached at
-        // somebody else's endpoint or run by this deployment, what a call out offers a carrier for
-        // its media, and the feature codes an organisation's own phones may dial, none of which a
-        // capture reads.
+        // somebody else's endpoint or run by this deployment, what a call out offers a carrier for its
+        // media, the feature codes an organisation's own phones may dial, and where a call's audio is
+        // sent to be transcribed, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
-                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44
+                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
             ]
         );
     }
@@ -15051,6 +15052,386 @@ async fn a_recogniser_and_a_language_model_are_set_up_on_the_providers_that_serv
     test.finish().await.expect("cleanup");
 }
 
+/// The transcriber an organisation configures, and the sessions a Transcribe step opens against it.
+///
+/// **Why the session is a row and not a `HashMap`, asserted rather than only argued in a doc comment.**
+/// A voice bot reports during the call and its session dies with it; a transcript arrives after the call
+/// has ended, which is the only moment there is a whole call to transcribe. So the session has to be
+/// resolvable after the call is over, and the last assertion here is exactly that: the call is recorded as
+/// ended, and only then is the transcript posted against the session.
+#[tokio::test]
+async fn a_transcriber_is_configured_and_its_sessions_name_calls_until_they_expire() {
+    use siphon_pbx_core::transcribers::{self, TranscriberSecret, TranscriberSettings};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+
+    // Nothing configured is the ordinary state, and it is not an error.
+    assert!(
+        transcribers::get(database, &tenant)
+            .await
+            .expect("read")
+            .is_none(),
+        "an organisation starts with no transcriber"
+    );
+    assert!(
+        transcribers::endpoint(database, &tenant)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert!(
+        transcribers::authentication(database, Some(&key), &tenant)
+            .await
+            .expect("read")
+            .is_none(),
+        "nothing authenticates for an organisation that has configured nothing"
+    );
+
+    let stored = transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TranscriberSettings {
+            endpoint: "wss://transcribe.example.com/calls".to_owned(),
+            secret: Some(TranscriberSecret::new("a-transcriber-secret-value")),
+        },
+    )
+    .await
+    .expect("set the transcriber");
+    assert_eq!(stored.endpoint, "wss://transcribe.example.com/calls");
+    assert_eq!(stored.host, "transcribe.example.com");
+    assert!(stored.protected, "wss crosses the network safely");
+    assert!(stored.has_secret);
+    // The secret goes in and never comes back out. Held against the serialized form, because that is what
+    // reaches a browser — a field that is merely absent from one struct is not the same as one that cannot
+    // be sent.
+    let shown = serde_json::to_string(&stored).expect("serialize");
+    assert!(
+        !shown.contains("a-transcriber-secret-value"),
+        "a transcriber's secret must never be serialized: {shown}"
+    );
+
+    // Opened under the master key, and only under it: what authenticates a posted transcript.
+    match transcribers::authentication(database, Some(&key), &tenant)
+        .await
+        .expect("read")
+    {
+        Some(transcribers::TranscriberAuthentication::Secret(secret)) => {
+            assert!(secret.matches("a-transcriber-secret-value"));
+            assert!(!secret.matches("a-transcriber-secret-valuf"));
+        }
+        other => panic!("expected the stored secret, got {other:?}"),
+    }
+
+    // A save with no secret changes the address and keeps the credential, so an administrator can correct
+    // a host without retyping something they cannot read back.
+    let moved = transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TranscriberSettings {
+            endpoint: "wss://transcribe.example.com/v2/calls".to_owned(),
+            secret: None,
+        },
+    )
+    .await
+    .expect("move it");
+    assert_eq!(moved.endpoint, "wss://transcribe.example.com/v2/calls");
+    assert!(moved.has_secret, "the stored secret survives a move");
+
+    // A session names the call to the transcriber, and carries the one thing about the call the
+    // transcriber cannot know.
+    let now = jiff::Timestamp::now();
+    let token =
+        transcribers::open_session(database, &tenant, "b2b-conversation@invalid", true, now)
+            .await
+            .expect("open a session");
+    let session = transcribers::session(database, &token, now)
+        .await
+        .expect("read")
+        .expect("a live session");
+    assert_eq!(session.tenant, tenant);
+    assert_eq!(session.brief.call_id, "b2b-conversation@invalid");
+    assert!(session.brief.summarise);
+    assert_eq!(
+        transcribers::open_sessions(database, &tenant)
+            .await
+            .expect("count"),
+        1
+    );
+
+    // A token nobody minted names nothing, and so does one read past its expiry. The same answer for
+    // both, which is what the routes rely on: a service learns nothing about which tokens exist.
+    assert!(
+        transcribers::session(database, "not-a-token-anybody-minted-at-all", now)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    let past_its_expiry = now
+        .checked_add(
+            jiff::SignedDuration::try_from(transcribers::SESSION_LIFETIME).expect("a duration")
+                + jiff::SignedDuration::from_secs(1),
+        )
+        .expect("a later instant");
+    assert!(
+        transcribers::session(database, &token, past_its_expiry)
+            .await
+            .expect("read")
+            .is_none(),
+        "a session stops naming its call once it has expired"
+    );
+
+    // And the row goes with it: the sweep runs when the next session is opened, which is the only moment
+    // this table can have grown. A store that does not drain is a leak, the same rule every per-call store
+    // in this crate carries.
+    let second = transcribers::open_session(
+        database,
+        &tenant,
+        "b2b-later@invalid",
+        false,
+        past_its_expiry,
+    )
+    .await
+    .expect("open a second session");
+    assert_eq!(
+        transcribers::open_sessions(database, &tenant)
+            .await
+            .expect("count"),
+        1,
+        "the expired session was swept when the next one was opened"
+    );
+    assert!(
+        transcribers::session(database, &second, past_its_expiry)
+            .await
+            .expect("read")
+            .is_some(),
+        "and the one that replaced it is live"
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A transcript posted against a session reaches the call the session names — **after that call has
+/// ended**, which is the whole reason a session outlives it.
+#[tokio::test]
+async fn a_transcript_posted_against_a_session_reaches_the_call_after_it_has_ended() {
+    use siphon_pbx_core::ai::transcript::{Segment, Speaker, Transcript};
+    use siphon_pbx_core::transcribers::{self, TranscriberSecret, TranscriberSettings};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+
+    transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TranscriberSettings {
+            endpoint: "wss://transcribe.example.com/calls".to_owned(),
+            secret: Some(TranscriberSecret::new("a-transcriber-secret-value")),
+        },
+    )
+    .await
+    .expect("transcriber");
+
+    let sip_call_id = "b2b-transcribed-conversation@invalid";
+    let now = jiff::Timestamp::now();
+    let token = transcribers::open_session(database, &tenant, sip_call_id, false, now)
+        .await
+        .expect("session");
+
+    // The call ends and its record is written. **In this order on purpose**: the session was opened while
+    // the call was up, and the transcript arrives after it is over.
+    let call = CallRecord {
+        tenant: tenant.clone(),
+        sip_call_id: sip_call_id.to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        caller_extension: None,
+        flow_id: None,
+        flow_version: 0,
+        started_at: now,
+        ended_at: now,
+        final_code: Some(200),
+        outcome: Outcome::Answered {
+            by: siphon_pbx_flow::ids::ExtensionId::from("201"),
+        },
+        trace: Vec::new(),
+        legs: Vec::new(),
+    };
+    calls::record(database, &call).await.expect("record");
+
+    // The session still names the call, which is the property an in-memory session would not have.
+    let session = transcribers::session(database, &token, now)
+        .await
+        .expect("read")
+        .expect("the session outlives the call");
+    let stored = transcripts::store(
+        database,
+        &session.tenant,
+        &session.brief.call_id,
+        Transcript {
+            segments: vec![
+                Segment {
+                    speaker: Speaker::Caller,
+                    start_ms: 0,
+                    end_ms: 900,
+                    text: "Is this the sales desk?".to_owned(),
+                },
+                Segment {
+                    speaker: Speaker::Callee,
+                    start_ms: 1_000,
+                    end_ms: 1_800,
+                    text: "It is, how can I help?".to_owned(),
+                },
+            ],
+            language: Some("en".to_owned()),
+            summary: None,
+            truncated: false,
+        },
+    )
+    .await
+    .expect("store the transcript");
+    // **Both parties, which is what a tee with two channels is for.** A transcript with only the caller in
+    // it is what a tee that was never re-issued after the bridge produces, and it would read as a complete
+    // transcript of the call.
+    assert_eq!(
+        stored
+            .segments
+            .iter()
+            .map(|segment| segment.speaker)
+            .collect::<Vec<_>>(),
+        vec![Speaker::Caller, Speaker::Callee],
+        "a conversation has both parties in it"
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// Removing a transcriber takes its live sessions with it: nothing is left naming a call that nothing may
+/// post for.
+#[tokio::test]
+async fn removing_a_transcriber_takes_its_live_sessions_with_it() {
+    use siphon_pbx_core::transcribers::{self, TranscriberSecret, TranscriberSettings};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+
+    transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &TranscriberSettings {
+            endpoint: "ws://127.0.0.1:9100/calls".to_owned(),
+            secret: Some(TranscriberSecret::new("a-transcriber-secret-value")),
+        },
+    )
+    .await
+    .expect("transcriber");
+    let now = jiff::Timestamp::now();
+    let token = transcribers::open_session(database, &tenant, "b2b-live@invalid", false, now)
+        .await
+        .expect("session");
+    assert!(
+        transcribers::session(database, &token, now)
+            .await
+            .expect("read")
+            .is_some()
+    );
+
+    transcribers::remove(database, by, &tenant)
+        .await
+        .expect("remove it");
+    assert!(
+        transcribers::get(database, &tenant)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert!(
+        transcribers::session(database, &token, now)
+            .await
+            .expect("read")
+            .is_none(),
+        "a session of a transcriber that is gone names nothing: nothing can authenticate a post for it"
+    );
+    // Removing one that is not there is not found rather than silently fine, so a console that thinks it
+    // removed something is told it did not.
+    match transcribers::remove(database, by, &tenant).await {
+        Err(Error::NotFound(_)) => {}
+        other => panic!("removing nothing should be not found, got {other:?}"),
+    }
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A caller's voice may cross TLS or loopback and nothing else, held against the database as well as
+/// against the Rust: a row written by anything but that code path is still refused.
+///
+/// The Rust check and the SQL constraint are deliberately not the same test. The Rust one parses the host
+/// and can tell a loopback address from a name that usually resolves to one; the SQL one cannot, and is
+/// the coarse backstop. Asserting only the Rust one would leave the constraint unexercised, and a
+/// constraint nobody exercises is a constraint that is wrong.
+#[tokio::test]
+async fn a_transcriber_on_plain_ws_to_anywhere_but_loopback_is_refused() {
+    use siphon_pbx_core::transcribers::{self, TranscriberSettings};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let at = |endpoint: &str| TranscriberSettings {
+        endpoint: endpoint.to_owned(),
+        secret: None,
+    };
+
+    for refused in [
+        "ws://transcribe.example.com/calls",
+        "ws://localhost:9100/calls",
+        "https://transcribe.example.com/calls",
+        "transcribe.example.com",
+    ] {
+        match transcribers::set(database, by, &tenant, Some(&key), &at(refused)).await {
+            Err(Error::Invalid(message)) => assert!(
+                !message.is_empty(),
+                "the refusal of {refused} has to say something"
+            ),
+            other => panic!("{refused} should be refused, got {other:?}"),
+        }
+    }
+    // THE POSITIVE CONTROL: both accepted shapes, on the same rows. Without these the loop above passes
+    // on a build that refuses every endpoint there is.
+    for accepted in [
+        "wss://transcribe.example.com/calls",
+        "ws://127.0.0.1:9100/calls",
+    ] {
+        let stored = transcribers::set(database, by, &tenant, Some(&key), &at(accepted))
+            .await
+            .unwrap_or_else(|error| panic!("{accepted} should be accepted: {error}"));
+        assert_eq!(stored.endpoint, accepted);
+        assert!(stored.protected);
+        assert!(!stored.has_secret, "none was given and none was invented");
+    }
+
+    test.finish().await.expect("cleanup");
+}
+
 /// A call's transcript is stored against the call, scoped to the organisation, bounded on the way in, and
 /// replaced rather than doubled when the service that produced it posts twice.
 ///
@@ -17546,6 +17927,60 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
         Some("wss://collector.example.net/calls")
     );
     assert!(theirs.has_secret);
+
+    // A transcriber: its endpoint is where a caller's voice is sent, and its secret is what a posted
+    // transcript is proved with. The same rule, and the reason it is asserted here rather than in a test
+    // of its own: a record holding a secret that was left off this list would be one an operator could
+    // move, and a list is exactly the shape that gets forgotten.
+    siphon_pbx_core::transcribers::set(
+        database,
+        organisation,
+        &tenant,
+        Some(&key),
+        &siphon_pbx_core::transcribers::TranscriberSettings {
+            endpoint: "wss://transcribe.example.com/calls".to_owned(),
+            secret: Some(siphon_pbx_core::transcribers::TranscriberSecret::new(
+                "the-organisations-transcriber-secret",
+            )),
+        },
+    )
+    .await
+    .expect("transcriber");
+    let moved_transcriber = siphon_pbx_core::transcribers::TranscriberSettings {
+        endpoint: "wss://collector.example.net/calls".to_owned(),
+        secret: None,
+    };
+    refused_as_holding_a_secret(
+        siphon_pbx_core::transcribers::set(
+            database,
+            acting_as_it,
+            &tenant,
+            Some(&key),
+            &moved_transcriber,
+        )
+        .await
+        .map(drop),
+        "transcriber",
+    );
+    let stored = siphon_pbx_core::transcribers::get(database, &tenant)
+        .await
+        .expect("read")
+        .expect("a transcriber");
+    assert_eq!(stored.endpoint, "wss://transcribe.example.com/calls");
+    let theirs = siphon_pbx_core::transcribers::set(
+        database,
+        organisation,
+        &tenant,
+        Some(&key),
+        &moved_transcriber,
+    )
+    .await
+    .expect("the organisation moves its transcriber");
+    assert_eq!(theirs.endpoint, "wss://collector.example.net/calls");
+    assert!(
+        theirs.has_secret,
+        "a save with no secret keeps the one stored"
+    );
 
     // A record holding no secret stays an operator's to change: the refusals above are about the secret.
     let bare = providers::create(
