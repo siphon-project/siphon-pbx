@@ -97,6 +97,7 @@ impl App {
             trunk_hosts: Arc::default(),
             provisioning_refresh: Arc::default(),
             voice_sessions: Arc::default(),
+            dialog_presence: Arc::default(),
             // No voice runtime, so this server runs no bots of its own — the ordinary state of a stack
             // without the voice overlay. The tests that need one build it with `running_voice_bots`.
             voice_runtime: None,
@@ -13548,5 +13549,235 @@ async fn whether_a_mailbox_emails_new_messages_starts_off_and_is_an_administrato
     let left_out = office.json("PUT", &path, json!({ "name": "Sales" })).await;
     assert_eq!(left_out.status, StatusCode::OK, "{}", left_out.body);
     assert_eq!(left_out.body["email_delivery"], "off");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_phone_may_watch_an_extension_of_its_own_organisation_and_no_others() {
+    // **The security test for the busy lamp, and the one thing in it that must not be got wrong.**
+    //
+    // Unlike message-waiting, which serves only a phone's own mailbox, a lamp exists to watch somebody
+    // else — so "the subscriber is the target" cannot be the rule and the boundary moves to the
+    // organisation. This deployment really does host more than one organisation, and one organisation's
+    // call activity is not the other's to see.
+    //
+    // Every refusal below is asserted beside a success on the same path in the same test. Asserting
+    // only the refusals would pass just as well for a handler that refused everybody, which is the
+    // placebo shape this project has been caught by before.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+            json!({ "sip_domain": "office.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+
+    // A second organisation, with a SIP domain and an extension of its own. This is the party whose
+    // call activity must stay invisible to the first.
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let other_id = tenant_of(&test, "other.test").await;
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{other_id}/sip-domain"),
+            json!({ "sip_domain": "other.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let theirs = other
+        .json(
+            "POST",
+            "/api/v1/extensions",
+            json!({ "number": "301", "name": "Their desk", "voicemail": false }),
+        )
+        .await;
+    assert_eq!(theirs.status, StatusCode::CREATED, "{}", theirs.body);
+
+    // 202 comes with the organisation's own setup, so one of its phones already has somebody to watch.
+    let ours = office.get("/api/v1/extensions").await;
+    assert!(
+        ours.body
+            .as_array()
+            .expect("extensions")
+            .iter()
+            .any(|extension| extension["number"] == "202"),
+        "the fixture organisation has a second extension: {}",
+        ours.body
+    );
+
+    let mut ingest = office.with_registration_token("t0ken");
+    let ask = |subscriber: &str, target: &str, realm: &str| json!({ "realm": realm, "subscriber": subscriber, "target": target });
+    let path = "/internal/dialog-state";
+
+    // The route is siphon-sip's alone: no token, a wrong one or a browser Origin is refused.
+    for (token, origin) in [(None, false), (Some("nope"), false), (Some("t0ken"), true)] {
+        let refused = ingest
+            .push(path, token, origin, ask("202", "201", "office.test"))
+            .await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    }
+
+    // **The positive control: one extension watching another of its own organisation is allowed.**
+    // Everything below is a refusal, and this is what makes each of them mean something.
+    let allowed = ingest
+        .push(path, Some("t0ken"), false, ask("202", "201", "office.test"))
+        .await;
+    assert_eq!(
+        allowed.status,
+        StatusCode::NO_CONTENT,
+        "an extension may watch another of its own organisation: {}",
+        allowed.body
+    );
+    // Including itself, which is a lamp key a phone may legitimately have for its own line.
+    let itself = ingest
+        .push(path, Some("t0ken"), false, ask("201", "201", "office.test"))
+        .await;
+    assert_eq!(itself.status, StatusCode::NO_CONTENT, "{}", itself.body);
+
+    // **The cross-organisation refusal, both ways round.** A phone of the second organisation reaching
+    // for the first one's extension, and a phone of the first reaching for the second's. Each is
+    // refused because one end is not an extension of the organisation the realm resolved to.
+    let theirs_watching_ours = ingest
+        .push(path, Some("t0ken"), false, ask("301", "201", "office.test"))
+        .await;
+    assert_eq!(
+        theirs_watching_ours.status,
+        StatusCode::FORBIDDEN,
+        "another organisation's extension may not watch this one's"
+    );
+    let ours_watching_theirs = ingest
+        .push(path, Some("t0ken"), false, ask("202", "301", "office.test"))
+        .await;
+    assert_eq!(
+        ours_watching_theirs.status,
+        StatusCode::FORBIDDEN,
+        "this organisation's extension may not watch another's"
+    );
+    // And the same pair in the other organisation's realm, which is the direction a leak would take:
+    // the first organisation's phone presenting itself in the second's domain.
+    let in_their_realm = ingest
+        .push(path, Some("t0ken"), false, ask("202", "301", "other.test"))
+        .await;
+    assert_eq!(
+        in_their_realm.status,
+        StatusCode::FORBIDDEN,
+        "a subscriber that is not an extension of the realm's organisation is refused"
+    );
+    // The control for that one: in their own realm, their own extensions work. So the refusal above is
+    // about who is asking and not about the realm being unusable.
+    let theirs_in_their_realm = ingest
+        .push(path, Some("t0ken"), false, ask("301", "301", "other.test"))
+        .await;
+    assert_eq!(
+        theirs_in_their_realm.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        theirs_in_their_realm.body
+    );
+
+    // An identity that is no extension at all, and a realm no organisation has.
+    let stranger = ingest
+        .push(path, Some("t0ken"), false, ask("777", "201", "office.test"))
+        .await;
+    assert_eq!(stranger.status, StatusCode::FORBIDDEN);
+    let no_such_extension = ingest
+        .push(path, Some("t0ken"), false, ask("202", "777", "office.test"))
+        .await;
+    assert_eq!(no_such_extension.status, StatusCode::FORBIDDEN);
+    let nowhere = ingest
+        .push(path, Some("t0ken"), false, ask("202", "201", "nobody.test"))
+        .await;
+    assert_eq!(nowhere.status, StatusCode::NOT_FOUND);
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_dialog_subscription_is_given_the_extensions_state_and_forgotten_when_it_ends() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let set = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/sip-domain"),
+            json!({ "sip_domain": "office.test" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+
+    let mut ingest = office.with_registration_token("t0ken");
+    let subscribed = "/internal/dialog-state/subscribed";
+    let ended = "/internal/dialog-state/ended";
+    let push = |dialog: &str, expires: i64| {
+        json!({
+            "realm": "office.test",
+            "extension": "201",
+            "dialog": dialog,
+            "expires_secs": expires,
+        })
+    };
+
+    // Recorded, and given the extension's state as it is now — which with nothing happening is an idle
+    // document rather than no document, because that is what puts a lamp out.
+    let first = ingest
+        .push(subscribed, Some("t0ken"), false, push("sub-1", 300))
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["content_type"], "application/dialog-info+xml");
+    let body = first.body["body"].as_str().expect("a body");
+    assert!(
+        body.contains("entity=\"sip:201@office.test\""),
+        "the document names the extension: {body}"
+    );
+    assert!(
+        body.contains("state=\"full\"") && body.contains("version=\"0\""),
+        "{body}"
+    );
+    assert!(
+        !body.contains("<dialog "),
+        "nothing is happening, so no dialog is reported: {body}"
+    );
+
+    // A refresh carries on the version sequence rather than restarting it: a number going backwards
+    // reads to a phone as a notification that arrived out of order.
+    let refreshed = ingest
+        .push(subscribed, Some("t0ken"), false, push("sub-1", 300))
+        .await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+    assert!(
+        refreshed.body["body"]
+            .as_str()
+            .expect("a body")
+            .contains("version=\"1\""),
+        "{}",
+        refreshed.body
+    );
+
+    // A grant of nothing is not a subscription.
+    let nonsense = ingest
+        .push(subscribed, Some("t0ken"), false, push("sub-2", 0))
+        .await;
+    assert_eq!(nonsense.status, StatusCode::BAD_REQUEST);
+
+    // Ended, and ending one twice is not an error: a phone unsubscribing, a lapse and a push that
+    // found the dialog gone all race each other.
+    for _ in 0..2 {
+        let gone = ingest
+            .push(ended, Some("t0ken"), false, push("sub-1", 300))
+            .await;
+        assert_eq!(gone.status, StatusCode::NO_CONTENT);
+    }
+
+    // Both routes are siphon-sip's alone, like the one that authorises.
+    for path in [subscribed, ended] {
+        let refused = ingest.push(path, None, false, push("sub-1", 300)).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+
     test.finish().await.expect("cleanup");
 }

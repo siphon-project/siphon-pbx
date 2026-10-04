@@ -128,6 +128,11 @@ pub struct Services {
     /// bot is a media peer and reports to siphon-pbx over its own API, never to siphon-sip's control
     /// plane, which owns calls per application and would let one bot reach another application's call.
     pub voice_sessions: Arc<VoiceSessions>,
+    /// Which extensions have dialogs and who is watching them, and the hop that tells them. Shared with
+    /// the HTTP API, which accepts the subscriptions this pushes to. It sits here rather than being
+    /// built in the supervisor because the store is one per process and the supervisor is rebuilt on
+    /// every reconnect.
+    pub presence: crate::presence::Presence,
 }
 
 /// How a call ended.
@@ -4860,6 +4865,9 @@ mod tests {
             clock: Arc::new(SteppingClock::new(plan.clock_step_ms)),
             unroutable: Arc::new(UnroutableCalls::default()),
             voice_sessions: Arc::clone(&voice_sessions),
+            // No notifier: a call's actor never touches dialog presence, which is driven by the
+            // control plane's own application-level events and not by anything a call does here.
+            presence: crate::presence::Presence::new(Arc::default(), None),
         };
         let summary = run(handover, &control, mailbox, sender.clone(), &services).await;
         drop(sender);

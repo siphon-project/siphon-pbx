@@ -480,6 +480,10 @@ async fn serve(
     // Shared with the API, which is where a voice bot's report arrives: a bot is a media peer and
     // reports to siphon-pbx over its own HTTP API, never to siphon-sip's control plane.
     let voice_sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::default());
+    // Shared with the API for the same reason, in the other direction: the API accepts a phone's
+    // subscription to an extension's dialog state, and the live adapter is what pushes to it when
+    // siphon-sip reports that state changing.
+    let dialog_presence = Arc::new(siphon_pbx_core::dialog_presence::DialogPresence::default());
     let (stop_live_calls, live_calls_stopping) = watch::channel(false);
     let supervising = match control {
         Some(settings) => {
@@ -523,6 +527,10 @@ async fn serve(
                 clock: Arc::new(SystemClock),
                 unroutable: Arc::new(siphon_pbx_control::unroutable::UnroutableCalls::default()),
                 voice_sessions: Arc::clone(&voice_sessions),
+                presence: siphon_pbx_control::presence::Presence::new(
+                    Arc::clone(&dialog_presence),
+                    sip_notifier.clone(),
+                ),
             };
             Some(tokio::spawn(supervisor::supervise(
                 settings,
@@ -614,6 +622,7 @@ async fn serve(
         sip_notifier,
         trunk_hosts,
         voice_sessions,
+        dialog_presence,
         voice_runtime,
         sip_admin,
         provisioning_refresh,

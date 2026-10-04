@@ -228,14 +228,33 @@ async def register(request):
 # drops the index entry; the phone's next SUBSCRIBE re-establishes both. That is also what makes a light
 # come right after any hiccup: every accepted SUBSCRIBE, refresh included, carries the current summary.
 
-# The one package served, and the body type it carries.
+# The packages served, and the body type each carries.
 MESSAGE_SUMMARY = "message-summary"
 MESSAGE_SUMMARY_TYPE = "application/simple-message-summary"
+
+# The busy lamp (RFC 4235): a phone watches another extension of its own organisation and is told whether
+# it is idle, ringing or in a call. Who may watch whom is siphon-pbx's decision, not this script's — see
+# DIALOG_PATH below. Unlike message-waiting, the subscriber and the resource are normally different
+# extensions, which is the whole point of a lamp.
+DIALOG = "dialog"
+DIALOG_TYPE = "application/dialog-info+xml"
+
+# What an `Allow-Events` on a refusal names, so a phone asking for something else learns what is here
+# rather than only that it guessed wrong. Both packages, in the order they were added.
+SERVED_PACKAGES = f"{MESSAGE_SUMMARY}, {DIALOG}"
 
 # siphon-pbx's internal routes: what a subscriber may watch and what the body says, and the index.
 SUMMARY_PATH = "/internal/message-waiting"
 SUBSCRIBED_PATH = "/internal/message-waiting/subscribed"
 ENDED_PATH = "/internal/message-waiting/ended"
+
+# The busy lamp's three. The first is the only one of the six that decides whether one extension may
+# watch *another*, which is where the boundary between two organisations on one deployment is enforced:
+# this script proves the subscriber holds the organisation's credential, and siphon-pbx decides whether
+# both ends belong to that organisation.
+DIALOG_PATH = "/internal/dialog-state"
+DIALOG_SUBSCRIBED_PATH = "/internal/dialog-state/subscribed"
+DIALOG_ENDED_PATH = "/internal/dialog-state/ended"
 
 # The subscription lengths granted. A phone asking for longer is held to the longest; one asking for less
 # than the shortest is told the minimum. RFC 6665 section 4.2.1 forbids granting longer than asked, so
@@ -243,17 +262,25 @@ ENDED_PATH = "/internal/message-waiting/ended"
 SHORTEST_SUBSCRIPTION_SECS = 60
 LONGEST_SUBSCRIPTION_SECS = 3600
 
+# A dialog subscription is granted far less than a message-waiting one, and the reason is siphon-pbx's,
+# not SIP's: it holds the index of who is watching what in memory, because everything in that index is
+# derived from subscribe dialogs siphon-sip itself loses on restart. So a siphon-pbx restart leaves a
+# lamp stale until each phone's next refresh, and this number is that window. Five minutes of a wrong
+# lamp, not an hour. Do not raise it to match the message-waiting pair.
+DIALOG_LONGEST_SUBSCRIPTION_SECS = 300
+
 # How many subscribe dialogs this node holds before it refuses a new one. The count is siphon-sip's own
 # (`subscribe_state.local_count`), not a tally kept here, so it cannot drift from what is really held. It
 # is a live read of local state and reaches no network, so it stays a property rather than something to
 # await.
 MAX_SUBSCRIPTIONS = 2000
 
-# Serving message summaries needs the http extension in both directions: its client to ask siphon-pbx,
-# its server for the route siphon-pbx pushes to. Without it, or without the shared token, a subscription
-# could be accepted and then left silent, so none is accepted at all: SUBSCRIBE is left to siphon-sip,
-# which answers it 405.
-MWI_ENABLED = PUSH_ENABLED
+# Serving either package needs the http extension in both directions: its client to ask siphon-pbx, its
+# server for the route siphon-pbx pushes to. Without it, or without the shared token, a subscription could
+# be accepted and then left silent, so none is accepted at all: SUBSCRIBE is left to siphon-sip, which
+# answers it 405. The busy lamp needs that client for a second reason — it is what asks who may watch
+# whom, and this script has no way to decide that by itself.
+SUBSCRIPTIONS_ENABLED = PUSH_ENABLED
 
 
 def _bearer(request):
@@ -264,16 +291,6 @@ def _bearer(request):
         return None
     token = token.strip()
     return token or None
-
-
-def _accepts_message_summary(accept_header):
-    # An Accept header that names neither the body type nor a wildcard cannot be answered (RFC 6665
-    # section 4.4.1). No Accept header at all means the package's default type, which is this one.
-    for offered in accept_header.split(","):
-        kind = offered.split(";", 1)[0].strip().lower()
-        if kind in (MESSAGE_SUMMARY_TYPE, "*/*", "application/*"):
-            return True
-    return False
 
 
 async def _ask(path, payload, what):
@@ -297,15 +314,27 @@ async def _ask(path, payload, what):
 
 
 async def subscribe(request):
-    """A SUBSCRIBE. Answered, always: accepted with a NOTIFY, or refused with a reason."""
+    """A SUBSCRIBE. Answered, always: handed to the package it asks for, or refused with a reason.
+
+    One handler is registered for the method, so a second event package branches here rather than
+    registering again. The parameters on an `Event` header are dropped before the comparison: a phone
+    may send `dialog;id=blf`, and the package is the part before the first semicolon.
+    """
     event = (request.get_header("Event") or "").split(";", 1)[0].strip().lower()
-    if event != MESSAGE_SUMMARY:
-        # Not our package. Saying which one is served beats a bare refusal.
-        request.set_reply_header("Allow-Events", MESSAGE_SUMMARY)
+    if event == MESSAGE_SUMMARY:
+        await _subscribe_message_summary(request)
+    elif event == DIALOG:
+        await _subscribe_dialog(request)
+    else:
+        # Not a package served here. Saying which ones are beats a bare refusal.
+        request.set_reply_header("Allow-Events", SERVED_PACKAGES)
         request.reply(489, "Bad Event")
-        return
+
+
+async def _subscribe_message_summary(request):
+    """A SUBSCRIBE for the message-waiting package (RFC 3842)."""
     accept = request.get_header("Accept")
-    if accept and not _accepts_message_summary(accept):
+    if accept and not _accepts(accept, MESSAGE_SUMMARY_TYPE):
         request.reply(406, "Not Acceptable")
         return
     resource = request.to_uri
@@ -408,6 +437,179 @@ async def subscribe(request):
         await _forget(handle.id, realm, extension)
 
 
+def _accepts(accept_header, body_type):
+    """Whether an Accept header can take `body_type`.
+
+    An Accept header naming neither the body type nor a wildcard cannot be answered (RFC 6665 section
+    4.4.1). No Accept header at all means the package's default type, which is each package's own, so
+    the caller only asks when there is a header to read.
+    """
+    for offered in accept_header.split(","):
+        kind = offered.split(";", 1)[0].strip().lower()
+        if kind in (body_type, "*/*", "application/*"):
+            return True
+    return False
+
+
+async def _subscribe_dialog(request):
+    """A SUBSCRIBE for the dialog package (RFC 4235): a busy lamp watching another extension.
+
+    The shape is message-waiting's, with one difference that matters: the subscriber and the resource are
+    normally *different* extensions, so there is no self-only rule here. What replaces it is siphon-pbx's
+    answer at DIALOG_PATH, which requires both ends to belong to the one organisation the realm resolves
+    to. This script's job is to prove the subscriber holds that organisation's credential for the
+    username it claims, which is what the digest below does.
+    """
+    accept = request.get_header("Accept")
+    if accept and not _accepts(accept, DIALOG_TYPE):
+        request.reply(406, "Not Acceptable")
+        return
+    resource = request.to_uri
+    realm = resource.host if resource else None
+    target = resource.user if resource else None
+    if not realm or not target:
+        request.reply(404, "Not Found")
+        return
+    source = f"{request.source_ip}:{request.source_port}/{request.transport}"
+
+    # The realm is the resource's own SIP domain, so a phone of another organisation cannot reach the
+    # checks below carrying this organisation's identity. It is also what tells siphon-pbx which
+    # organisation to resolve both ends against.
+    if not await auth.require_digest(request, realm=realm):
+        if request.has_header("Authorization"):
+            log.warn(f"SUBSCRIBE {target}@{realm} from {source} rejected: credentials not accepted")
+        return
+
+    # Who is asking, as the digest proved them — never what the request claimed in its From. This is the
+    # value siphon-pbx checks against the organisation, so taking it from anywhere else would be the
+    # whole authorisation decision made on a header anyone can write.
+    subscriber = request.auth_user or ""
+
+    expires_header = request.get_header("Expires")
+    try:
+        requested = (
+            DIALOG_LONGEST_SUBSCRIPTION_SECS if expires_header is None else int(expires_header)
+        )
+    except ValueError:
+        request.reply(400, "Bad Request")
+        return
+    if requested < 0:
+        request.reply(400, "Bad Request")
+        return
+
+    if requested == 0:
+        # An unsubscribe: the 200 goes out, then the final NOTIFY says the subscription is over.
+        handle = proxy.subscribe_state.accept(request, expires=0)
+        if handle is None:
+            return  # 481, already sent: an in-dialog request for a dialog this node does not hold
+        await _forget_dialog(handle.id, realm, target)
+        await handle.terminate(reason="deactivated")
+        log.info(f"dialog subscription {target}@{realm} from {source} ended")
+        return
+    if requested < SHORTEST_SUBSCRIPTION_SECS:
+        request.set_reply_header("Min-Expires", str(SHORTEST_SUBSCRIPTION_SECS))
+        request.reply(423, "Interval Too Brief")
+        return
+    granted = min(requested, DIALOG_LONGEST_SUBSCRIPTION_SECS)
+
+    # May this subscriber watch this extension? Asked before anything is accepted, so a refusal costs no
+    # dialog and the phone is told which rule refused it.
+    status, _ = await _ask(
+        DIALOG_PATH,
+        {"realm": realm, "subscriber": subscriber, "target": target},
+        f"whether {subscriber}@{realm} may watch {target}",
+    )
+    if status not in (200, 204):
+        _refuse_dialog(request, status, subscriber, target, realm, source)
+        return
+
+    # After the await, for the reason the message-waiting path gives: another subscription may have been
+    # accepted while this one waited, and a refresh is already counted.
+    if request.to_tag is None and proxy.subscribe_state.local_count >= MAX_SUBSCRIPTIONS:
+        log.warn(
+            f"dialog subscription {target}@{realm} from {source} refused: "
+            f"this node already holds {MAX_SUBSCRIPTIONS}"
+        )
+        request.reply(503, "Subscription Capacity Reached")
+        return
+
+    handle = proxy.subscribe_state.accept(request, expires=granted)
+    if handle is None:
+        return  # 481, already sent
+
+    # Recorded and given its first document in one step, because the version the document carries counts
+    # per subscription and the subscription does not exist until the accept above.
+    recorded, document = await _ask(
+        DIALOG_SUBSCRIBED_PATH,
+        {
+            "realm": realm,
+            "extension": target,
+            "dialog": handle.id,
+            "expires_secs": granted,
+        },
+        f"the dialog subscription of {target}@{realm}",
+    )
+    if recorded != 200 or not document:
+        # A subscription siphon-pbx cannot record is one that would go quiet, so it is ended rather than
+        # left looking accepted. `probation` is RFC 6665's "the resource is there, try again shortly",
+        # which is the right answer when this node is simply full.
+        log.warn(
+            f"dialog subscription {target}@{realm} from {source} could not be recorded "
+            f"(siphon-pbx said {recorded}); ending it rather than leaving it silent"
+        )
+        await handle.terminate(reason="probation")
+        return
+    log.info(
+        f"dialog subscription {target}@{realm} from {source} accepted for {granted}s "
+        f"(watcher {subscriber})"
+    )
+    # RFC 6665 section 4.1.2.3: the first NOTIFY follows the 200 immediately, on a refresh as well. It is
+    # also what makes a lamp come right after any hiccup, since every accepted SUBSCRIBE carries the
+    # extension's state as it is now.
+    if not await handle.notify(body=document["body"], content_type=document["content_type"]):
+        log.warn(f"the first dialog NOTIFY for {target}@{realm} was not sent; ending the subscription")
+        await _forget_dialog(handle.id, realm, target)
+
+
+async def _forget_dialog(dialog, realm, extension):
+    """Tell siphon-pbx a dialog subscription is over, so it stops pushing to a dialog that has gone."""
+    ended, _ = await _ask(
+        DIALOG_ENDED_PATH,
+        {"realm": realm, "extension": extension, "dialog": dialog},
+        f"the end of {extension}@{realm}'s dialog subscription",
+    )
+    if ended not in (200, 204):
+        log.warn(
+            f"siphon-pbx still has {extension}@{realm}'s dialog subscription (said {ended}); "
+            f"it is dropped when its expiry passes or the next push for it is refused"
+        )
+
+
+def _refuse_dialog(request, status, subscriber, target, realm, source):
+    """What siphon-pbx answered, as SIP."""
+    if status == 403:
+        # Either end not being an extension of this organisation lands here. The log says both, because
+        # which one it was is the difference between a misconfigured lamp key and a phone of another
+        # organisation reaching for this one's.
+        log.warn(
+            f"SUBSCRIBE {target}@{realm} from {source} refused: {subscriber} and {target} are not "
+            f"both extensions of that organisation"
+        )
+        request.reply(403, "Forbidden")
+    elif status == 404:
+        log.info(f"SUBSCRIBE {target}@{realm} from {source} refused: no such organisation")
+        request.reply(404, "Not Found")
+    elif status == 503:
+        log.warn(f"SUBSCRIBE {target}@{realm} from {source} refused: siphon-pbx holds as many as it will")
+        request.reply(503, "Subscription Capacity Reached")
+    else:
+        log.warn(
+            f"SUBSCRIBE {target}@{realm} from {source} could not be answered: "
+            f"siphon-pbx said {status}"
+        )
+        request.reply(503, "Service Unavailable")
+
+
 async def _forget(dialog, realm, extension):
     """Tell siphon-pbx a subscription is over, so it stops pushing to a dialog that has gone."""
     ended, _ = await _ask(
@@ -441,15 +643,20 @@ def _refuse(request, status, extension, realm, source):
         request.reply(503, "Service Unavailable")
 
 
-async def message_waiting(request):
-    """siphon-pbx: this mailbox changed, tell the phone. The body is its, the dialog is siphon-sip's.
+async def notify_subscription(request):
+    """siphon-pbx: something a phone is watching changed, tell it. The body is its, the dialog is ours.
+
+    One handler for both packages, registered on a route each. What it does is the same either way —
+    forward a body siphon-pbx rendered onto a subscribe dialog siphon-sip holds — and the package is
+    already settled by the dialog the push names, so there is nothing here to branch on. It was
+    `message_waiting` while there was one package.
 
     Loopback only (the listener binds it) and the shared token besides, because an open route here would
     let anyone make this node send SIP to a phone.
     """
     token = _bearer(request)
     if REGISTRATION_TOKEN is None or token is None or not compare_digest(token, REGISTRATION_TOKEN):
-        log.warn(f"a message-summary push from {request.client} presented no usable token")
+        log.warn(f"a push from {request.client} presented no usable token")
         return http.Response(status=401, body=b"")
     dialog = request.path_params.get("dialog") or ""
     try:
@@ -462,7 +669,7 @@ async def message_waiting(request):
     if handle is None:
         # Nothing holds that dialog any more: it lapsed, or this process restarted. Saying so is what
         # makes siphon-pbx drop it instead of pushing to it forever.
-        log.info(f"a message summary was pushed for the unknown subscription {dialog}")
+        log.info(f"a document was pushed for the unknown subscription {dialog}")
         return http.Response(status=404, body=b"")
     try:
         sent = await handle.notify(body=body, content_type=content_type)
@@ -472,25 +679,26 @@ async def message_waiting(request):
         # it between the lookup above and this send. Reported as gone, so siphon-pbx drops the index
         # entry; left to escape it would be a 500, and siphon-pbx would keep pushing to a dialog that no
         # longer exists until its expiry passed.
-        log.info(f"the subscription {dialog} was reaped while a message summary was being pushed to it")
+        log.info(f"the subscription {dialog} was reaped while a document was being pushed to it")
         return http.Response(status=404, body=b"")
     if not sent:
-        log.warn(f"the message-summary NOTIFY for {dialog} was not sent")
+        log.warn(f"the NOTIFY for {dialog} was not sent")
         return http.Response(status=502, body=b"")
-    log.info(f"message-summary NOTIFY sent on {dialog}")
+    log.info(f"NOTIFY sent on {dialog} ({content_type})")
     return http.Response(status=204, body=b"")
 
 
-if MWI_ENABLED:
+if SUBSCRIPTIONS_ENABLED:
+    # One handler for the method, dispatching on the package inside; one push route per package.
     proxy.on_request("SUBSCRIBE")(subscribe)
-    http.route("/message-waiting/{dialog}", methods=["POST"])(message_waiting)
+    http.route("/message-waiting/{dialog}", methods=["POST"])(notify_subscription)
+    http.route("/dialog-state/{dialog}", methods=["POST"])(notify_subscription)
     log.info(
-        f"message-waiting subscriptions are served (at most {MAX_SUBSCRIPTIONS} at a time), "
-        f"and a mailbox that changes is pushed here"
+        f"subscriptions are served for {SERVED_PACKAGES} (at most {MAX_SUBSCRIPTIONS} at a time), "
+        f"and a mailbox or an extension's dialog state that changes is pushed here"
     )
 else:
-    # No stub: without the http extension and the shared token there is no way to read a summary or to
-    # be told a mailbox changed, so a subscription could only be accepted and then left silent.
-    log.info(
-        "message-waiting subscriptions are not served (no http extension or no registration token)"
-    )
+    # No stub: without the http extension and the shared token there is no way to read a summary, to
+    # learn who may watch whom, or to be told anything changed — so a subscription of either package
+    # could only be accepted and then left silent.
+    log.info("subscriptions are not served (no http extension or no registration token)")

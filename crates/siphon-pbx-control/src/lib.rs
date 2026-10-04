@@ -15,6 +15,7 @@ pub mod incoming;
 pub mod legs;
 pub mod live;
 pub mod mapping;
+pub mod presence;
 pub mod prompts;
 pub mod recordings;
 pub mod resolve;

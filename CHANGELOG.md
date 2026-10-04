@@ -39,6 +39,57 @@ All notable changes to siphon-pbx are documented here. The format follows
 
   Declining leaves the call exactly as it was; the two parties keep talking and the flow is untouched.
 
+- **A busy lamp: a phone can watch another extension and see it ringing, in a call, or idle.** The
+  `dialog` event package of RFC 4235, which desk phones have been asking this deployment for all along
+  and getting `489 Bad Event` for — about a fifth of all the SIP it was handling, since a refused phone
+  retries for ever. Serving it both lights the lamp keys and retires that traffic.
+
+  **Who may watch whom is the security decision here, and it is not message-waiting's rule.** A mailbox
+  light serves only a phone's own mailbox; a busy lamp exists to watch somebody else, so "the subscriber
+  is the target" cannot be the rule. What replaces it: the subscriber and the extension it asks for must
+  **both** be extensions of the one organisation the digest realm resolves to. That is the boundary
+  between two organisations sharing a deployment, and crossing it in either direction is refused.
+  Within an organisation any extension may watch any other, because a lamp key is provisioned per phone
+  and the phone already decides what it shows — an explicit watch list would be a second place to
+  configure the same thing.
+
+  **The states come from the control plane, never from this side's guess at its own calls.** siphon-pbx
+  sees one outcome for a whole forked dial, so it cannot say which member of a ring group is ringing,
+  which answered and which was cancelled — which is exactly what a lamp shows. siphon-sip watches each
+  leg's own dialog and reports it. A state or a direction this release does not recognise leaves the
+  lamp as it is rather than being read as idle, because a lamp guessing is worse than a lamp late.
+
+  **Two things to know before deploying it.** Subscribing to that event class makes siphon-sip add its
+  own Record-Route to a relayed or forked INVITE involving a registered address-of-record — that is how
+  the BYE comes back to it, it is what RFC 3261 section 16.6 step 4 is for, and it is a change to what
+  leaves the box. And the index of who watches what is held **in memory**, with no migration: everything
+  in it is derived from subscribe dialogs siphon-sip itself loses on restart, so a table would persist an
+  index to state that cannot. The cost is paid where it falls — a dialog subscription is granted five
+  minutes rather than message-waiting's hour, because that window is how long a siphon-pbx restart
+  leaves a lamp stale.
+
+  **A lamp shows calls coming in, not calls going out, and that is measured rather than designed.** A
+  call to an extension is attributed to it by the dial's own `{aor}` target, which is always right. A
+  call it places is attributed by siphon-sip matching the INVITE against a live binding of the address
+  in its From, and that match compares a whole socket address — the source port included — so it holds
+  only while a phone reuses one port for its REGISTER and its INVITEs. With no script challenging an
+  INVITE, as this deployment has none, that is the only arm of the match left. End to end the incoming
+  direction reports `trying`, `early`, `confirmed` and `terminated` while the outgoing direction reports
+  nothing at all, and nothing logs. The suite pins that the other way round, so the day it starts working
+  a named step fails and says to remove the limitation. Deriving the outgoing direction from this side's
+  own call state was rejected: it has one outcome for a whole forked dial, so it could not tell a ring
+  group's members apart, which is the case a lamp exists for.
+
+  **The body is validated by two decoders that are not ours, and one of them is not enough.** An
+  unclosed element is byte-identical to a sound document in Wireshark's output — same tags, same
+  attributes, no complaint — while libxml2 and expat reject it, and tshark does not resolve entity
+  references at all, so it cannot say that `&amp;` means `&`. So an XML parser checks well-formedness and
+  what the escaping means, and tshark checks the SIP-level facts an XML parser cannot see: that the body
+  is framed correctly in a real NOTIFY and that Wireshark's own parser reads back the entity, the
+  direction, the state and the tags intended. Wireshark does not know `application/dialog-info+xml`, so
+  the test ships the Lua that registers it. Each malformed body a plausible encoder would emit is
+  asserted to be refused, so a green run means the checks can tell sound from broken.
+
 - **What a carrier is offered for its media now comes from its own trunk, not from who is calling.** A call
   out is anchored at the media relay under one profile that describes both parties, and until now that whole
   profile was chosen by caller origin alone: one for a caller that is one of the organisation's own phones

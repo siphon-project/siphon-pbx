@@ -141,6 +141,11 @@ pub struct AppState {
     /// brief and reports its outcome here, naming the call by the session token the adapter minted, so
     /// this is the seam between a media peer and the call it is serving.
     pub voice_sessions: Arc<siphon_pbx_core::voice_sessions::VoiceSessions>,
+    /// Which extensions have dialogs and which phones are watching them, shared with the live adapter:
+    /// the adapter is told a dialog changed and pushes, this side accepts the subscriptions. In memory,
+    /// because everything in it is derived from state that cannot outlive siphon-sip's own process —
+    /// `dialog_presence`'s own comment has the full reasoning and what a restart costs.
+    pub dialog_presence: Arc<siphon_pbx_core::dialog_presence::DialogPresence>,
     /// The deployment's own voice runtime, where every voice bot this PBX runs is reached. `None` means it
     /// runs none: a hosted bot cannot be created, and the brief route accepts no runtime token because
     /// there is none to accept. Set by the voice overlay and by nothing else, which is what keeps an
@@ -640,6 +645,15 @@ pub fn router(state: AppState) -> Router {
                 post(internal::subscribed),
             )
             .route("/internal/message-waiting/ended", post(internal::ended))
+            // The busy lamp's three, the same shape for the same reasons. The first is the only one of
+            // the six that decides whether one extension may watch *another*, which is where the
+            // boundary between two organisations on one deployment is enforced.
+            .route("/internal/dialog-state", post(internal::dialog_state))
+            .route(
+                "/internal/dialog-state/subscribed",
+                post(internal::dialog_subscribed),
+            )
+            .route("/internal/dialog-state/ended", post(internal::dialog_ended))
             .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
     });
 

@@ -57,8 +57,9 @@ dialog, which siphon-sip holds (`proxy.subscribe_state`), while who may watch wh
 notification says belong to siphon-pbx, where the organisations and the mailboxes are. So the script
 authenticates the subscriber against the resource's own SIP domain, asks siphon-pbx over the http
 extension, and turns the answer into a SIP response and a NOTIFY; nothing in the script knows what an
-event package's body looks like, and it keeps no subscriptions of its own. One package is served:
-`message-summary` (RFC 3842), the message-waiting light on a desk phone, whose body siphon-pbx renders
+event package's body looks like, and it keeps no subscriptions of its own. Two packages are served.
+
+`message-summary` (RFC 3842) is the message-waiting light on a desk phone, whose body siphon-pbx renders
 from the mailbox that extension owns. Which light a mailbox drives is not stored anywhere: it is the
 extension the mailbox belongs to, because the body names that account and no other mailbox's counts could
 truthfully appear in it — a second column saying which light to drive could only disagree. So a phone may
@@ -75,9 +76,40 @@ no longer holds is answered `404` and the index entry is dropped, which is how a
 settles by itself: its dialogs went with it, the phones re-subscribe, and every accepted SUBSCRIBE —
 refresh included — carries the current summary.
 
-Every other package, including the `dialog` one a busy-lamp field wants, is answered `489 Bad Event`:
-the control plane does not report which rung phone answered a call, so siphon-pbx cannot say whether an
-extension is busy, and a lamp it guessed at would be worse than none.
+`dialog` (RFC 4235) is the busy lamp: a phone watches another extension and is told whether it is idle,
+ringing or in a call. It differs from message-waiting in the two places that matter. **Who may watch
+whom** cannot be "its own extension", because watching somebody else is the whole point — so the rule is
+that the subscriber and the extension it asks for are both extensions of the one organisation the realm
+resolves to, and that is the boundary between two organisations sharing a deployment. Within an
+organisation any extension may watch any other, since a lamp key is provisioned per phone and the phone
+already decides what it shows. **Where the state comes from** is the control plane, not this side's own
+call state: siphon-pbx sees one outcome for a whole forked dial and so cannot say which member of a ring
+group is ringing, which answered and which was cancelled, while siphon-sip watches each leg's own dialog
+and reports it (`control.apps[].events: [dialog]`, from siphon-sip 1.12.0). A lamp derived from a dial's
+outcome would be right for a single extension and wrong for every ring group.
+
+Two consequences of serving it are worth knowing. Subscribing to that event class makes siphon-sip add
+its own Record-Route to a relayed or forked INVITE involving a registered address-of-record, which is
+how the BYE comes back to it — a change to what leaves the box, allowed by RFC 3261 section 16.6 step 4,
+and the reason the class is rendered only because this release consumes it. And the index of who watches
+what is held **in memory** rather than in the database, because everything in it is derived from
+subscribe dialogs siphon-sip itself loses on restart; a table would persist an index to state that
+cannot persist. The cost is that a siphon-pbx restart leaves a lamp stale until each phone's next
+refresh, which is why a dialog subscription is granted minutes where a message-waiting one is granted an
+hour.
+
+**What a lamp shows today is calls coming in, not calls going out, and that is a measured limitation
+rather than a design choice.** A call *to* an extension is attributed to it by the `{aor}` target the
+dial resolved from, which is siphon-pbx's own and always right. A call the extension *places* is
+attributed by siphon-sip matching the INVITE against a live binding of the address in its From — and
+because that match compares a whole socket address, the source **port** included, it only succeeds while
+a phone happens to reuse one port for its REGISTER and its INVITEs. On a deployment with no script
+challenging an INVITE, as this one has none, that comparison is the only arm of the match left. Measured
+end to end: the incoming direction reports `trying`, `early`, `confirmed` and `terminated`; the outgoing
+direction reports nothing, and nothing logs. The end-to-end suite pins it the other way round, so the day
+it starts working the suite says so. Written up for upstream.
+
+Every other package is answered `489 Bad Event`, with `Allow-Events` naming the two that are served.
 
 ### Configuration and credentials
 
@@ -216,7 +248,7 @@ continuously, filed under its call. Nothing has to be turned on before a call go
   before each claim (the INVITE is captured before the call reaches its flow); the operator reads
   everything, traffic no flow took included.
 - **Everything that is not a call is attributed from the message itself,** because nothing else reaches
-  a flow: a phone's REGISTER and a message-summary SUBSCRIBE are answered by siphon-sip's registrar and
+  a flow: a phone's REGISTER and a SUBSCRIBE are answered by siphon-sip's registrar and
   script. An organisation is named by where a message was sent — the request
   URI and `To`, which are what the PBX routes on — and a trunk by an address its SIP already goes to, a
   declared source network, or its configured host. `From` can name a trunk, since a response names the

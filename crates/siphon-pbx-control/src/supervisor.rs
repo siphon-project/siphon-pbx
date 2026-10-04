@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use siphon_control_client::{Call, ClientConfig, ControlError, SipClient};
+use siphon_control_client::{AppEventStream, Call, ClientConfig, ControlError, SipClient};
 use siphon_pbx_core::live_calls::{CallOutcome, LiveCalls};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -17,6 +17,7 @@ use crate::actor::{self, CallSummary, Ending, FlowEnding, Handover, MAILBOX_DEPT
 use crate::control::CallControl;
 use crate::incoming;
 use crate::live::{LiveCall, pump_events};
+use crate::presence::Presence;
 
 /// How long the first retry waits.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -86,6 +87,17 @@ pub async fn supervise(
         live.set_connected(true);
         tracing::info!(url = %settings.url, app = %settings.app, "connected to siphon-sip's control plane");
         let probe = tokio::spawn(probe(Arc::clone(&client), Arc::clone(&live)));
+        // The application-level events this app subscribed to, which concern the deployment rather than
+        // any one call and so reach no call's stream. Attached before `run()` drives the connection, and
+        // on its own stream rather than the call handler's: taking the generic event sink would replace
+        // the facade's own router and silently stop every call.
+        //
+        // Pumped in a task of its own, aborted with the connection like the probe, because handling one
+        // is an HTTP push to siphon-sip and must not sit in the loop that accepts calls.
+        let lamps = tokio::spawn(watch_dialog_state(
+            client.app_events(),
+            services.presence.clone(),
+        ));
 
         let finished = {
             let running = client.run();
@@ -113,6 +125,7 @@ pub async fn supervise(
             }
         };
         probe.abort();
+        lamps.abort();
         live.set_connected(false);
         if let Err(error) = finished {
             live.connect_failed();
@@ -137,6 +150,29 @@ pub async fn supervise(
         calls.abort_all();
     }
     live.set_connected(false);
+}
+
+/// Forward every reported dialog state to the phones watching that extension, until the connection ends.
+///
+/// Each one is handled in order rather than spawned per event: they are the states of one deployment's
+/// dialogs and a later state of the same dialog must not overtake an earlier one, which is exactly what
+/// a lamp stuck the wrong way round looks like. The push is bounded by its own timeout, so one slow
+/// answer delays the next report rather than stalling anything that takes calls.
+///
+/// Events this app did not subscribe to, and ones it has no use for, are ignored here rather than
+/// refused: `events` is what decides which arrive, and a release of siphon-sip may publish a class this
+/// one does not read.
+async fn watch_dialog_state(mut events: AppEventStream, presence: Presence) {
+    if !presence.serves_lamps() {
+        // Nothing can be pushed, so nothing is worth draining for. The subscriptions that would have
+        // been told cannot be accepted on this deployment either.
+        return;
+    }
+    while let Some(event) = events.next().await {
+        if let Some(payload) = event.dialog_state() {
+            presence.dialog_state_changed(payload).await;
+        }
+    }
 }
 
 /// Ask the control plane something harmless now and then, so the connected gauge follows the

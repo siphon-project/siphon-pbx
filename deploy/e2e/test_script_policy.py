@@ -36,6 +36,7 @@ from unittest.mock import AsyncMock, Mock, patch
 REPOSITORY = Path(__file__).parents[2]
 SCRIPT = REPOSITORY / "deploy" / "siphon-sip" / "pbx_register.py"
 SUMMARY_TYPE = "application/simple-message-summary"
+DIALOG_TYPE = "application/dialog-info+xml"
 TOKEN = "d0d0caca"
 
 
@@ -213,13 +214,19 @@ def request(
     accept=SUMMARY_TYPE,
     to_tag=None,
     credentialed=True,
+    subscriber=None,
 ):
+    """A SUBSCRIBE. `extension` is the resource asked for; `subscriber` is who the digest proved.
+
+    They are the same for message-waiting, where a phone may only watch its own mailbox. A busy lamp
+    exists to watch somebody else, so they differ there and the two must not be conflated.
+    """
     headers = {"Event": event, "Expires": expires, "Accept": accept}
     if credentialed:
         headers["Authorization"] = 'Digest username="201"'
     return SimpleNamespace(
         to_uri=SimpleNamespace(user=extension, host=realm),
-        auth_user=extension,
+        auth_user=extension if subscriber is None else subscriber,
         to_tag=to_tag,
         source_ip="192.0.2.20",
         source_port=5061,
@@ -322,19 +329,32 @@ class Subscriptions(unittest.IsolatedAsyncioTestCase):
         await self.policy.subscribe(message)
         return message
 
-    def test_the_subscribe_handler_and_the_push_route_are_both_registered(self):
+    def test_the_subscribe_handler_and_both_push_routes_are_registered(self):
+        # One handler for the method, dispatching on the package inside, and one push route per package
+        # served by one handler — forwarding a rendered body onto a dialog is the same either way.
         self.assertEqual(self.script.registered["SUBSCRIBE"], self.policy.subscribe)
-        handler, methods = self.script.routes["/message-waiting/{dialog}"]
-        self.assertEqual(handler, self.policy.message_waiting)
-        self.assertEqual(methods, ["POST"])
+        for route in ("/message-waiting/{dialog}", "/dialog-state/{dialog}"):
+            handler, methods = self.script.routes[route]
+            self.assertEqual(handler, self.policy.notify_subscription, route)
+            self.assertEqual(methods, ["POST"], route)
 
     def test_both_sides_of_the_hop_name_the_same_paths(self):
         # The script and siphon-pbx are deployed together but written apart; a renamed path on either
-        # side is a push that lands nowhere, so the two literals are compared here.
+        # side is a push that lands nowhere, so the two literals are compared here. Both packages, in
+        # both directions: the routes this script serves, and the ones it posts to.
         notifier = (REPOSITORY / "crates/siphon-pbx-core/src/message_waiting.rs").read_text()
-        self.assertIn("POST /message-waiting/{dialog} HTTP/1.1", notifier)
+        for route in ("/message-waiting/{dialog}", "/dialog-state/{dialog}"):
+            self.assertIn(f"POST {route} HTTP/1.1", notifier)
+            self.assertIn(route, dict(self.script.routes))
         routes = (REPOSITORY / "crates/siphon-pbx-api/src/lib.rs").read_text()
-        for path in (self.policy.SUMMARY_PATH, self.policy.SUBSCRIBED_PATH, self.policy.ENDED_PATH):
+        for path in (
+            self.policy.SUMMARY_PATH,
+            self.policy.SUBSCRIBED_PATH,
+            self.policy.ENDED_PATH,
+            self.policy.DIALOG_PATH,
+            self.policy.DIALOG_SUBSCRIBED_PATH,
+            self.policy.DIALOG_ENDED_PATH,
+        ):
             self.assertIn(f'"{path}"', routes)
 
     def test_nothing_is_registered_when_siphon_pbx_cannot_be_asked(self):
@@ -343,14 +363,32 @@ class Subscriptions(unittest.IsolatedAsyncioTestCase):
         without = Script(token=None)
         self.assertNotIn("SUBSCRIBE", without.registered)
         self.assertEqual(without.routes, {})
-        self.assertFalse(without.module.MWI_ENABLED)
+        self.assertFalse(without.module.SUBSCRIPTIONS_ENABLED)
 
-    async def test_an_unsupported_event_package_is_refused_with_the_one_that_is_served(self):
-        message = await self.subscribe(event="dialog;id=blf")
+    async def test_an_unsupported_event_package_is_refused_with_the_ones_that_are_served(self):
+        # `presence` is a real package this deployment does not serve. It used to be `dialog`, which is
+        # served from this release on — so the case moved rather than the rule changing, and a phone is
+        # still told both of what is here rather than only that it guessed wrong.
+        message = await self.subscribe(event="presence;id=blf", accept=None)
         message.reply.assert_called_once_with(489, "Bad Event")
-        message.set_reply_header.assert_called_once_with("Allow-Events", "message-summary")
+        message.set_reply_header.assert_called_once_with(
+            "Allow-Events", "message-summary, dialog"
+        )
         self.accept.assert_not_called()
         self.assertEqual(self.exchange.sent, [])
+
+    async def test_the_package_is_read_without_its_parameters(self):
+        # A phone sends `dialog;id=blf`; the package is the part before the first semicolon. Reading the
+        # whole header would refuse every real busy-lamp subscription with a 489.
+        self.exchange.answers[self.policy.DIALOG_PATH] = Answer(204)
+        self.exchange.answers[self.policy.DIALOG_SUBSCRIBED_PATH] = Answer(
+            200, {"body": "<dialog-info/>", "content_type": DIALOG_TYPE}
+        )
+        message = await self.subscribe(
+            event="dialog;id=blf", accept=DIALOG_TYPE, extension="201", subscriber="202"
+        )
+        message.reply.assert_not_called()
+        self.accept.assert_called_once()
 
     async def test_an_accept_header_that_cannot_take_the_summary_is_refused(self):
         message = await self.subscribe(accept="application/pidf+xml")
@@ -544,3 +582,132 @@ class Pushes(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DialogSubscriptions(unittest.IsolatedAsyncioTestCase):
+    """The busy lamp's half of the SUBSCRIBE handler.
+
+    What this can prove is the script's side: the digest identity is what is sent for authorisation, the
+    answer is turned into the right SIP response, and nothing is accepted that could then go silent. It
+    cannot prove the authorisation *decision*, which is siphon-pbx's and is tested against a real
+    database in `crates/siphon-pbx-api` — the script deliberately knows nothing about organisations.
+    """
+
+    def setUp(self):
+        warnings.filterwarnings("error", message="coroutine .* was never awaited")
+        self.script = Script()
+        self.policy = self.script.module
+        self.handle = Handle()
+        self.accept.return_value = self.handle
+        self.exchange = self.script.exchange
+        self.exchange.answers[self.policy.DIALOG_PATH] = Answer(204)
+        self.exchange.answers[self.policy.DIALOG_SUBSCRIBED_PATH] = Answer(
+            200, {"body": "<dialog-info/>", "content_type": DIALOG_TYPE}
+        )
+        self.exchange.answers[self.policy.DIALOG_ENDED_PATH] = Answer(204)
+
+    def tearDown(self):
+        warnings.resetwarnings()
+
+    @property
+    def accept(self):
+        return self.script.siphon.proxy.subscribe_state.accept
+
+    async def subscribe(self, **arguments):
+        arguments.setdefault("event", "dialog")
+        arguments.setdefault("accept", DIALOG_TYPE)
+        message = request(**arguments)
+        await self.policy.subscribe(message)
+        return message
+
+    async def test_a_phone_watching_another_extension_is_accepted_and_told_at_once(self):
+        # The ordinary case, and the one that distinguishes this package from message-waiting: 202 is
+        # watching 201, which message-waiting refuses outright.
+        message = await self.subscribe(extension="201", subscriber="202")
+        message.reply.assert_not_called()
+        self.accept.assert_called_once()
+        self.assertEqual(
+            self.exchange.paths(),
+            [self.policy.DIALOG_PATH, self.policy.DIALOG_SUBSCRIBED_PATH],
+        )
+        # The first NOTIFY follows the 200 (RFC 6665 section 4.1.2.3), carrying the body siphon-pbx
+        # rendered rather than anything built here.
+        self.handle.notify.assert_awaited_once_with(
+            body="<dialog-info/>", content_type=DIALOG_TYPE
+        )
+
+    async def test_the_identity_sent_for_authorisation_is_the_one_the_digest_proved(self):
+        # The whole authorisation decision rests on this value. Taken from the From header instead, a
+        # phone could name any extension it liked and be authorised as it.
+        await self.subscribe(extension="201", subscriber="202")
+        asked = self.exchange.payload(self.policy.DIALOG_PATH)
+        self.assertEqual(asked["subscriber"], "202", "the digest identity, not the resource")
+        self.assertEqual(asked["target"], "201")
+        self.assertEqual(asked["realm"], "office.test")
+
+    async def test_a_watcher_siphon_pbx_refuses_is_told_403_and_an_entitled_one_is_accepted(self):
+        # The refusal and its positive control, in one test and on one path. Asserting only the refusal
+        # would pass just as well for a handler that refused everybody, which is the shape that has
+        # caught this project out before.
+        self.exchange.answers[self.policy.DIALOG_PATH] = Answer(403)
+        refused = await self.subscribe(extension="201", subscriber="301")
+        refused.reply.assert_called_once_with(403, "Forbidden")
+        self.accept.assert_not_called()
+        # Nothing was recorded for a subscription that was never accepted.
+        self.assertEqual(self.exchange.paths(), [self.policy.DIALOG_PATH])
+
+        # The same path, the same handler, an entitled watcher: accepted.
+        self.exchange.answers[self.policy.DIALOG_PATH] = Answer(204)
+        allowed = await self.subscribe(extension="201", subscriber="202")
+        allowed.reply.assert_not_called()
+        self.accept.assert_called_once()
+
+    async def test_a_subscription_siphon_pbx_cannot_record_is_ended_rather_than_left_silent(self):
+        # No stub: a subscription that is accepted and then never pushed to is a lamp that is wrong for
+        # as long as the phone keeps refreshing it.
+        self.exchange.answers[self.policy.DIALOG_SUBSCRIBED_PATH] = Answer(503)
+        await self.subscribe(extension="201", subscriber="202")
+        self.handle.terminate.assert_awaited_once_with(reason="probation")
+        self.handle.notify.assert_not_awaited()
+
+    async def test_an_accept_header_that_cannot_take_the_document_is_refused(self):
+        message = await self.subscribe(accept="application/simple-message-summary")
+        message.reply.assert_called_once_with(406, "Not Acceptable")
+        self.accept.assert_not_called()
+        # A wildcard, a list naming the type, and no Accept header at all are all fine.
+        for accept in ("*/*", "application/*", f"application/pidf+xml, {DIALOG_TYPE}", None):
+            self.accept.reset_mock()
+            fine = await self.subscribe(accept=accept, extension="201", subscriber="202")
+            fine.reply.assert_not_called()
+            self.accept.assert_called_once()
+
+    async def test_an_unsubscribe_forgets_it_and_sends_the_final_notify(self):
+        message = await self.subscribe(expires="0", extension="201", subscriber="202")
+        message.reply.assert_not_called()
+        self.accept.assert_called_once_with(message, expires=0)
+        self.assertEqual(self.exchange.paths(), [self.policy.DIALOG_ENDED_PATH])
+        self.handle.terminate.assert_awaited_once_with(reason="deactivated")
+
+    async def test_a_grant_is_capped_at_the_window_a_restart_would_leave_stale(self):
+        # Not RFC 6665's hour: siphon-pbx holds the index of who watches what in memory, so a restart
+        # leaves a lamp stale until the next refresh and this number is that window.
+        await self.subscribe(expires="7200", extension="201", subscriber="202")
+        self.accept.assert_called_once_with(unittest.mock.ANY, expires=300)
+        self.assertEqual(
+            self.exchange.payload(self.policy.DIALOG_SUBSCRIBED_PATH)["expires_secs"], 300
+        )
+
+    async def test_too_brief_a_subscription_is_told_the_minimum(self):
+        message = await self.subscribe(expires="5")
+        message.set_reply_header.assert_called_once_with("Min-Expires", "60")
+        message.reply.assert_called_once_with(423, "Interval Too Brief")
+        self.accept.assert_not_called()
+
+    async def test_a_siphon_pbx_that_cannot_be_asked_is_a_503_and_never_an_acceptance(self):
+        # Nothing it could not ask about is treated as permission. The distinction matters: a refusal is
+        # a decision, an unreachable siphon-pbx is not one, and accepting on the second would hand out a
+        # lamp nobody authorised.
+        self.exchange.answers[self.policy.DIALOG_PATH] = RuntimeError("no route to siphon-pbx")
+        message = await self.subscribe(extension="201", subscriber="202")
+        message.reply.assert_called_once_with(503, "Service Unavailable")
+        self.accept.assert_not_called()

@@ -3056,8 +3056,11 @@ step "a SUBSCRIBE is refused properly: an event package that is not served, a bo
 # All four before any subscription is accepted, so none of them can pass because something else worked.
 # 489 and 406 are answered before the digest (the phone is told what is wrong, not asked for a password
 # again); 403 is the policy; and a domain this phone has no credential in never authenticates at all.
+# `presence` is a real package this deployment does not serve. It was `dialog` until this release began
+# serving that one, so the case moved rather than the rule changing — and the refusal still names every
+# package that IS served, which is now two.
 subscribe_refused 489 unsupported-package office.test 201 "" "" subscribe_unsupported_uac.xml \
-  's/EVENT_HEADER/dialog/' 's|ACCEPT_HEADER|application/dialog-info+xml|'
+  's/EVENT_HEADER/presence/' 's|ACCEPT_HEADER|application/pidf+xml|'
 subscribe_refused 406 unacceptable-body office.test 201 "" "" subscribe_unsupported_uac.xml \
   's/EVENT_HEADER/message-summary/' 's|ACCEPT_HEADER|application/pidf+xml|'
 subscribe_refused 403 another-extension office.test 202 201 "$password_201" subscribe_refused_uac.xml
@@ -3350,6 +3353,177 @@ jq -e --arg call "$call_id" '(.legs | length) == 1
   and .legs[0].code == 200 and .legs[0].aor == "sip:202@office.test"
   and .legs[0].sip_call_id != $call' <<<"$record" >/dev/null ||
   fail "the bridged phone's leg was kept as $(jq -c .legs <<<"$record")"
+
+step "a busy lamp: one phone watches another, and is told it ringing, talking and idle again"
+# The feature's whole claim, against the real stack: a phone subscribes to the `dialog` event package for
+# an extension that is not its own, and the states siphon-sip observes on that extension's own leg reach
+# it as RFC 4235 documents without it asking for any of them.
+#
+# 201 watches 202. Both are extensions of this organisation, which is the only thing that makes it
+# allowed — the cross-organisation refusal is tested against a database in crates/siphon-pbx-api, because
+# a second organisation's extension is not something this harness has.
+#
+# It reuses 202's binding on 5081 and the greeting-then-reception flow from the step above, so no phone
+# registers again: 201 already sits on the registrar's `max_contacts: 3`, and a registration is the
+# expensive part of a step like this. A SUBSCRIBE creates no binding, so the watcher costs none of it.
+printf 'SEQUENTIAL\noffice.test;202;201;r%s\n' "$(date +%s%N)" >"$work/scenarios/subscribe_dialog.csv"
+sed -e 's|WATCHED_ENTITY|sip:202@office.test|' -e 's|EXPECTED_DIRECTION|recipient|' \
+  "$here/subscribe_dialog_uac.xml" >"$work/scenarios/subscribe_dialog_uac.xml"
+# The watcher runs in the background: it holds the subscription open while this script makes a real call
+# to the extension it watches, which is the only way to prove a change reaches the phone unasked.
+# -trace_err, and $work mounted writable for it: a body that does not match is a failed call and nothing
+# more on the screen, so the error file is the only thing that says which assertion it was.
+docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" \
+  "$sipp_image" \
+  -sf /scenarios/subscribe_dialog_uac.xml -inf /scenarios/subscribe_dialog.csv \
+  -au 201 -ap "$password_201" -m 1 -timeout 240s -i "$stack_address" -p 5079 \
+  -trace_err -error_file /out/sipp-subscribe-dialog-errors.log "$stack_address:5060" \
+  >"$work/sipp-subscribe-dialog.log" 2>&1 &
+lamp=$!
+# Accepted before the call is placed, or the first state could be reported to nobody and the scenario
+# would wait for a ring it already missed.
+wait_for_logged siphon-sip "dialog subscription 202@office.test" 1
+
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5081 -mi "$stack_address" -mp 6118 \
+  -m 1 -timeout 120s)"
+call_id="e2e-busy-lamp-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_prompt_then_ring_uac.xml \
+  -i "$stack_address" -p 5087 -mi "$stack_address" -mp 6122 \
+  -s +15550112 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  kill "$lamp" 2>/dev/null || true
+  fail "the call the busy lamp was meant to watch did not complete"
+fi
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+# The watcher asserts the whole sequence itself: an idle document first, then early with
+# direction="recipient", then confirmed, then terminated, then the subscription's own end.
+wait "$lamp" || {
+  tail -n 40 "$work/sipp-subscribe-dialog-errors.log" >&2 2>/dev/null || true
+  tail -n 40 "$work/sipp-subscribe-dialog.log" >&2
+  fail "the busy lamp was not told the extension ringing, talking and idle again"
+}
+# And the subscription is gone with it, so nothing is left pushing to a dialog that has ended.
+logged siphon-sip "dialog subscription 202@office.test from" ||
+  fail "siphon-sip logged nothing about the dialog subscription ending"
+
+step "a call the extension places itself reaches no lamp, which is measured here rather than assumed"
+# **The measurement this feature's honesty depends on, and it is not symmetrical with the step above.**
+#
+# A call *to* an extension is attributed to it by the `{aor}` target the dial resolved from, which is
+# siphon-pbx's own and cannot be wrong. A call the extension *places* is attributed by siphon-sip
+# matching the INVITE against a live binding of the address in its From — and on a deployment with no
+# `@b2bua.on_invite` to challenge an INVITE, as this one has none, the only arm of that match left is a
+# comparison of the INVITE's source against the address the REGISTER came from. That comparison is on a
+# `SocketAddr`, so it is the port as well as the address.
+#
+# So this is the case that could silently never fire: a lamp that reliably shows "somebody is calling
+# 202" and never "202 is on a call it placed". It is measured here rather than asserted, and the
+# condition is made true the only way it can be — the phone registers from the very port it then calls
+# from, which is what the call-out step above already does for the same reason.
+# **An extension of its own, and the reason is a lesson rather than tidiness.** This step has to register
+# the extension it watches, because only a registered phone can place a call that is attributed to it.
+# Done on 202 — the obvious choice, since the step above watches 202 — it gave 202 a second binding, and
+# the ring group two steps later then forked to both of them: one phone answered, the binding nobody was
+# listening on was cancelled, and that step failed on a leg it never expected. A registration is shared
+# state for the whole rest of the run.
+# The number is derived, not written down, with the same `max + 1` idiom the trunk-media step uses.
+# Hard-coding one took 205, which that step had already derived and registered, and the run died on a
+# 409 that read like a product fault.
+lamp_caller="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$lamp_caller" ] || fail "no numeric extension to derive a free one from for the busy lamp"
+api_call POST /extensions "$(jq -cn --arg number "$lamp_caller" \
+  '{number: $number, name: "Lamp caller", voicemail: false}')" >/dev/null
+lamp_password="$(api_call POST "/extensions/$lamp_caller/credential" | jq -r .password)"
+[ -n "$lamp_password" ] && [ "$lamp_password" != null ] ||
+  fail "no credential was issued for extension $lamp_caller"
+register_phone office.test "$lamp_caller" "$lamp_password" 30s 5083 || {
+  tail -n 40 "$work/sipp-register-$lamp_caller-5083.log" >&2
+  fail "extension $lamp_caller did not register from the port it places a call from"
+}
+lamp_source=""
+for _ in $(seq 40); do
+  lamp_source="$(api_call GET /extensions/registrations |
+    jq -r --arg number "$lamp_caller" '[.[] | select(.number == $number) | .contacts[] |
+      .source // empty | select(test(":5083;"))] | first // empty')"
+  if [ -n "$lamp_source" ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ -n "$lamp_source" ] ||
+  fail "extension $lamp_caller's binding from port 5083 never reached siphon-pbx, so a call it places \
+cannot be tied to it and this step would be measuring the wrong thing"
+
+printf 'SEQUENTIAL\noffice.test;%s;201;r%s\n' "$lamp_caller" "$(date +%s%N)" \
+  >"$work/scenarios/subscribe_dialog_out.csv"
+sed -e "s|WATCHED_ENTITY|sip:$lamp_caller@office.test|" -e 's|EXPECTED_DIRECTION|initiator|' \
+  "$here/subscribe_dialog_uac.xml" >"$work/scenarios/subscribe_dialog_out_uac.xml"
+docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" --volume "$work:/out" \
+  "$sipp_image" \
+  -sf /scenarios/subscribe_dialog_out_uac.xml -inf /scenarios/subscribe_dialog_out.csv \
+  -au 201 -ap "$password_201" -m 1 -timeout 240s -i "$stack_address" -p 5085 \
+  -trace_err -error_file /out/sipp-subscribe-dialog-out-errors.log "$stack_address:5060" \
+  >"$work/sipp-subscribe-dialog-out.log" 2>&1 &
+lamp_out=$!
+# "accepted for", not "dialog subscription 202@office.test": the step above logs that phrase twice on its
+# own (once accepting, once ending), so a count of two was already satisfied before this subscription
+# existed. This has to be up before the call is placed or the measurement below is about nothing.
+wait_for_logged siphon-sip "dialog subscription $lamp_caller@office.test" 1
+
+# The carrier the call leaves through, on the port the trunk created earlier names.
+cp "$here/invite_out_nat_uac.xml" "$work/scenarios/invite_out_nat_uac.xml"
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6126 \
+  -m 10 -timeout 120s)"
+call_id="e2e-lamp-out-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_nat_uac.xml \
+  -i "$stack_address" -p 5083 -mi "$stack_address" -mp 6130 \
+  -s +15550188 -cid_str "$call_id" -key caller_extension "$lamp_caller" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$carrier_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+  kill "$lamp_out" 2>/dev/null || true
+  fail "the call out that the busy lamp was meant to watch did not complete"
+fi
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+# **MEASURED, and it is the limitation this release ships with: nothing is reported.** The watcher waits
+# for any state on 202 and times out. Asserted the other way round, so the day it starts working this
+# step fails and says so, rather than the gap quietly outliving its fix.
+#
+# This is not a vacuous assertion, and the control is the step above: the identical scenario, the
+# identical subscription mechanism and the identical phone, differing only in who placed the call,
+# passes. So "the watcher sees nothing" here is about the direction and not about the watcher.
+#
+# Everything needed for it to work is in place and asserted above: the subscription is accepted (the
+# wait_for_logged), the call completes (the failure branch above), and this side pushes either direction
+# identically (unit tests in crates/siphon-pbx-control/src/presence.rs). What is missing is the report.
+# siphon-sip attributes a phone's own INVITE to its registration by comparing a `SocketAddr` — the source
+# port as well as the address — and with no script challenging an INVITE that comparison is the only arm
+# left. Written up for upstream; see docs/upstream/.
+if wait "$lamp_out"; then
+  fail "a call an extension placed itself now reaches a busy lamp. That is the upstream fix landing: \
+drop this inverted step, set EXPECTED_DIRECTION=initiator as a real assertion, and remove the limitation \
+from the CHANGELOG and from docs/architecture.md"
+fi
+# And it timed out waiting for a state rather than failing to subscribe at all, which is the difference
+# between "nothing was reported" and "this step is broken".
+grep -q 'receive timeout on message' "$work/sipp-subscribe-dialog-out-errors.log" 2>/dev/null ||
+  fail "the outgoing-direction watcher failed for some reason other than being told nothing; its error \
+file should show a receive timeout and does not"
 
 step "a ring group after a prompt: both phones ring, the one that answers is bridged and the other is stopped"
 # The user's own flow shape, and the only shape in which the ordering a bridging dial introduces can be

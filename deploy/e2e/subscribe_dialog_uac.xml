@@ -1,0 +1,386 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A busy lamp: one phone watching another extension's dialog state, over the `dialog` event package of
+  RFC 4235. The whole life of one subscription, against the real stack:
+
+    1. SUBSCRIBE, the 401 challenge, the credentialed SUBSCRIBE;
+    2. the first NOTIFY, which with nothing happening is a document naming no dialog at all — that is
+       what a dark lamp is, and an absent body would leave the light as it was;
+    3. the watched extension is rung by a real call, answers it, and the call ends: the states `early`,
+       `confirmed` and `terminated` each have to reach this phone unasked;
+    4. SUBSCRIBE with Expires: 0, and the terminating NOTIFY that ends it.
+
+  Step 3 is the point. Nothing here polls or retries — each NOTIFY is one siphon-pbx pushed to
+  siphon-sip's own route because the control plane reported the dialog changing.
+
+  **The states are waited for, not counted.** RFC 4235 has five, and a dialled phone passes through
+  `trying` on its way to `early`; whether that is reported as its own document is siphon-sip's business
+  and could reasonably change. So each step below loops, answering every NOTIFY it is sent until the
+  state it wants appears, rather than asserting that the Nth NOTIFY is the one. A sequence pinned by
+  position would fail on a release that merely sent one more document than this scenario expected, which
+  says nothing about whether the lamp is right.
+
+  **The direction is asserted, not just the state.** `direction="recipient"` is what makes a lamp say
+  "ringing for me" rather than "ringing somewhere", and getting it the wrong way round is a lamp that
+  lies in the one case it exists for.
+
+  An -inf file gives:
+
+    [field0]   the SIP domain (the realm, and the resource's host)
+    [field1]   the extension being watched
+    [field2]   the extension doing the watching, which is also the digest identity
+    [field3]   a token unique to this run, in each Via branch — SIPp's own [branch] is not unique across
+               processes, and a repeated branch from one source port is one transaction to the server,
+               which would replay an earlier run's response (register_uac.xml explains it)
+    -au / -ap  the digest username and password, which are the watcher's
+
+  telephony.sh writes the watched extension's own address over WATCHED_ENTITY, because SIPp does not
+  expand its keywords inside a `regexp` attribute — a field there would be matched literally.
+
+  The SUBSCRIBE's 200 and its first NOTIFY can arrive in either order and this scenario takes both,
+  through the `_unexp.main` handler at the end, for the reasons subscribe_mwi_uac.xml sets out at length.
+-->
+<scenario name="Dialog subscription (busy lamp)">
+
+  <send retrans="500" start_txn="challenge">
+    <![CDATA[
+
+SUBSCRIBE sip:[field1]@[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field3]-1
+From: <sip:[field2]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>
+Call-ID: [call_id]
+CSeq: 1 SUBSCRIBE
+Contact: <sip:[field2]@[local_ip]:[local_port];transport=[transport]>
+Event: dialog;id=blf
+Accept: application/dialog-info+xml
+Expires: 300
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="401" response_txn="challenge" auth="true" timeout="5000" />
+
+  <send retrans="500" start_txn="subscribe">
+    <![CDATA[
+
+SUBSCRIBE sip:[field1]@[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field3]-2
+From: <sip:[field2]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>
+Call-ID: [call_id]
+CSeq: 2 SUBSCRIBE
+Contact: <sip:[field2]@[local_ip]:[local_port];transport=[transport]>
+Event: dialog;id=blf
+Accept: application/dialog-info+xml
+Expires: 300
+[authentication]
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The lamp as it starts: a dialog-info document for the watched extension, naming no dialog. Every
+       assertion here is check_it, so a wrong body type, the wrong entity, or a dialog reported on an
+       idle extension each fail the call. -->
+  <recv request="NOTIFY" timeout="15000">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" check_it="true" assign_to="notify_via" />
+      <ereg regexp=".*" search_in="hdr" header="From:" check_it="true" assign_to="notify_from" />
+      <ereg regexp=".*" search_in="hdr" header="To:" check_it="true" assign_to="notify_to" />
+      <ereg regexp=".*" search_in="hdr" header="Call-ID:" check_it="true" assign_to="notify_call_id" />
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" check_it="true" assign_to="notify_cseq" />
+      <ereg regexp="tag=([^;&gt;[:space:]]+)" search_in="hdr" header="From:" check_it="true" assign_to="tag_header,notifier_tag" />
+      <ereg regexp="application/dialog-info\+xml" search_in="hdr" header="Content-Type:" check_it="true" assign_to="body_type" />
+      <ereg regexp="active;expires=" search_in="hdr" header="Subscription-State:" check_it="true" assign_to="state_header" />
+      <!-- The document is the watched extension's, and it is a full state rather than a partial one. -->
+      <ereg regexp="urn:ietf:params:xml:ns:dialog-info" search_in="msg" check_it="true" assign_to="namespace_line" />
+      <ereg regexp="entity=&quot;WATCHED_ENTITY&quot;" search_in="msg" check_it="true" assign_to="entity_line" />
+      <ereg regexp="state=&quot;full&quot;" search_in="msg" check_it="true" assign_to="full_line" />
+      <!-- check_it_inverse: an idle extension must report no dialog. A lamp lit before the call is the
+           fault this catches, and it would otherwise look like a pass. -->
+      <ereg regexp="&lt;dialog " search_in="msg" check_it_inverse="true" assign_to="no_dialog_yet" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+Via: [$notify_via]
+From: [$notify_from]
+To: [$notify_to]
+Call-ID: [$notify_call_id]
+CSeq: [$notify_cseq]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The SUBSCRIBE's own 200 is deliberately NOT awaited in the main flow, unlike
+       subscribe_mwi_uac.xml. A mailbox changes only when this script changes it, so there the 200 has a
+       quiet moment to land in; an extension's dialog state changes on its own and several documents
+       follow each other within milliseconds. A `recv` for the 200 in the flow is therefore a step a
+       NOTIFY can arrive at, and that aborts the call — which is exactly what happened on this
+       scenario's first run against a real stack. Left to `_unexp.main`, which absorbs it whenever it
+       lands and returns to whichever NOTIFY the flow was waiting for. -->
+
+  <!-- The watched extension is rung. Every NOTIFY is answered and examined; this waits for `early`
+       rather than assuming which document carries it. -->
+  <label id="await_early" />
+  <recv request="NOTIFY" timeout="60000">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" check_it="true" assign_to="notify_via" />
+      <ereg regexp=".*" search_in="hdr" header="From:" check_it="true" assign_to="notify_from" />
+      <ereg regexp=".*" search_in="hdr" header="To:" check_it="true" assign_to="notify_to" />
+      <ereg regexp=".*" search_in="hdr" header="Call-ID:" check_it="true" assign_to="notify_call_id" />
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" check_it="true" assign_to="notify_cseq" />
+      <!-- Every state, at every step that can receive a document, and not only the one this step is
+           waiting for. The documents of one call arrive within milliseconds of each other, so which
+           step receives which is a matter of timing — recording only the awaited state would lose a
+           transition to nothing but that. EXPECTED_DIRECTION is substituted by telephony.sh, because
+           this scenario runs twice: once for an extension being called (`recipient`) and once for one
+           placing a call (`initiator`). A lamp with those the wrong way round is wrong in the one case
+           it exists for, and only a document naming the direction can tell them apart. -->
+      <ereg regexp="&lt;state&gt;early&lt;/state&gt;" search_in="msg" assign_to="saw_early" />
+      <ereg regexp="&lt;state&gt;confirmed&lt;/state&gt;" search_in="msg" assign_to="saw_confirmed" />
+      <ereg regexp="&lt;state&gt;terminated&lt;/state&gt;" search_in="msg" assign_to="saw_terminated" />
+      <ereg regexp="direction=&quot;EXPECTED_DIRECTION&quot;" search_in="msg" assign_to="saw_direction" />
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+Via: [$notify_via]
+From: [$notify_from]
+To: [$notify_to]
+Call-ID: [$notify_call_id]
+CSeq: [$notify_cseq]
+Content-Length: 0
+
+]]>
+  </send>
+  <nop next="ringing" test="saw_early" />
+  <nop next="await_early" />
+  <label id="ringing" />
+
+  <!-- It answers. -->
+  <label id="await_confirmed" />
+  <recv request="NOTIFY" timeout="60000">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" check_it="true" assign_to="notify_via" />
+      <ereg regexp=".*" search_in="hdr" header="From:" check_it="true" assign_to="notify_from" />
+      <ereg regexp=".*" search_in="hdr" header="To:" check_it="true" assign_to="notify_to" />
+      <ereg regexp=".*" search_in="hdr" header="Call-ID:" check_it="true" assign_to="notify_call_id" />
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" check_it="true" assign_to="notify_cseq" />
+      <ereg regexp="&lt;state&gt;early&lt;/state&gt;" search_in="msg" assign_to="saw_early" />
+      <ereg regexp="&lt;state&gt;confirmed&lt;/state&gt;" search_in="msg" assign_to="saw_confirmed" />
+      <ereg regexp="&lt;state&gt;terminated&lt;/state&gt;" search_in="msg" assign_to="saw_terminated" />
+      <ereg regexp="direction=&quot;EXPECTED_DIRECTION&quot;" search_in="msg" assign_to="saw_direction" />
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+Via: [$notify_via]
+From: [$notify_from]
+To: [$notify_to]
+Call-ID: [$notify_call_id]
+CSeq: [$notify_cseq]
+Content-Length: 0
+
+]]>
+  </send>
+  <nop next="talking" test="saw_confirmed" />
+  <nop next="await_confirmed" />
+  <label id="talking" />
+
+  <!-- And the call ends, which is what puts the lamp out. -->
+  <label id="await_terminated" />
+  <recv request="NOTIFY" timeout="60000">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" check_it="true" assign_to="notify_via" />
+      <ereg regexp=".*" search_in="hdr" header="From:" check_it="true" assign_to="notify_from" />
+      <ereg regexp=".*" search_in="hdr" header="To:" check_it="true" assign_to="notify_to" />
+      <ereg regexp=".*" search_in="hdr" header="Call-ID:" check_it="true" assign_to="notify_call_id" />
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" check_it="true" assign_to="notify_cseq" />
+      <ereg regexp="&lt;state&gt;early&lt;/state&gt;" search_in="msg" assign_to="saw_early" />
+      <ereg regexp="&lt;state&gt;confirmed&lt;/state&gt;" search_in="msg" assign_to="saw_confirmed" />
+      <ereg regexp="&lt;state&gt;terminated&lt;/state&gt;" search_in="msg" assign_to="saw_terminated" />
+      <ereg regexp="direction=&quot;EXPECTED_DIRECTION&quot;" search_in="msg" assign_to="saw_direction" />
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+Via: [$notify_via]
+From: [$notify_from]
+To: [$notify_to]
+Call-ID: [$notify_call_id]
+CSeq: [$notify_cseq]
+Content-Length: 0
+
+]]>
+  </send>
+  <nop next="ended" test="saw_terminated" />
+  <nop next="await_terminated" />
+  <label id="ended" />
+
+  <!-- The direction had to appear on one of the documents above. Checked here rather than inside a recv
+       because only one of the NOTIFYs carries the ring, and a check_it there would fail on the others. -->
+  <nop next="direction_right" test="saw_direction" />
+  <label id="direction_wrong" />
+  <recv request="THE_DIRECTION_WAS_NOT_THE_ONE_EXPECTED" timeout="200" />
+  <label id="direction_right" />
+
+  <!-- Expires: 0 ends it, in the dialog the notifier's tag identifies. Every SUBSCRIBE is authenticated,
+       an in-dialog one included, and a nonce is not good for a second request — so this is two steps
+       like the first one. -->
+  <send retrans="500" start_txn="unsubscribe_challenge">
+    <![CDATA[
+
+SUBSCRIBE sip:[field1]@[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field3]-3
+From: <sip:[field2]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>;tag=[$notifier_tag]
+Call-ID: [call_id]
+CSeq: 3 SUBSCRIBE
+Contact: <sip:[field2]@[local_ip]:[local_port];transport=[transport]>
+Event: dialog;id=blf
+Accept: application/dialog-info+xml
+Expires: 0
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="401" response_txn="unsubscribe_challenge" auth="true" timeout="5000" />
+
+  <send retrans="500" start_txn="unsubscribe">
+    <![CDATA[
+
+SUBSCRIBE sip:[field1]@[field0] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=z9hG4bK-[field3]-4
+From: <sip:[field2]@[field0]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[field1]@[field0]>;tag=[$notifier_tag]
+Call-ID: [call_id]
+CSeq: 4 SUBSCRIBE
+Contact: <sip:[field2]@[local_ip]:[local_port];transport=[transport]>
+Event: dialog;id=blf
+Accept: application/dialog-info+xml
+Expires: 0
+[authentication]
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="NOTIFY" timeout="15000">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" check_it="true" assign_to="notify_via" />
+      <ereg regexp=".*" search_in="hdr" header="From:" check_it="true" assign_to="notify_from" />
+      <ereg regexp=".*" search_in="hdr" header="To:" check_it="true" assign_to="notify_to" />
+      <ereg regexp=".*" search_in="hdr" header="Call-ID:" check_it="true" assign_to="notify_call_id" />
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" check_it="true" assign_to="notify_cseq" />
+      <ereg regexp="terminated;reason=deactivated" search_in="hdr" header="Subscription-State:" check_it="true" assign_to="final_state" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+Via: [$notify_via]
+From: [$notify_from]
+To: [$notify_to]
+Call-ID: [$notify_call_id]
+CSeq: [$notify_cseq]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <nop next="done" test="unsubscribe_seen" />
+  <recv response="200" response_txn="unsubscribe" timeout="5000">
+    <action>
+      <assign assign_to="unsubscribe_seen" value="1" />
+    </action>
+  </recv>
+  <label id="done" />
+  <nop next="end" />
+
+  <!-- Either SUBSCRIBE's own 200 can land at a step that is not waiting for it; subscribe_mwi_uac.xml
+       explains why, and this is the same handler. -->
+  <label id="_unexp.main" />
+  <recv response="200" response_txn="subscribe" optional="true" next="response_return">
+    <action>
+      <assign assign_to="response_seen" value="1" />
+    </action>
+  </recv>
+  <recv response="200" response_txn="unsubscribe" optional="true" next="response_return">
+    <action>
+      <assign assign_to="unsubscribe_seen" value="1" />
+    </action>
+  </recv>
+  <!-- **A NOTIFY that arrived while this scenario was at a `send` or a `nop`**, which is the thing that
+       makes a dialog subscription different from a message-waiting one and what this scenario aborted on
+       twice before it was handled here. The documents of one call follow each other within
+       milliseconds — an extension goes `trying`, `early`, `confirmed` without anybody prompting it — so
+       the next one regularly lands while SIPp is still sending the 200 for the last. A message arriving
+       off a `recv` step reaches this handler, and until it could answer a NOTIFY the run died on the
+       second document of the call it was there to watch.
+       The state eregs are repeated here deliberately: a document absorbed by this handler must count
+       towards what the flow is waiting for, or a state would be lost to nothing but the timing of the
+       step the flow happened to be on. -->
+  <recv request="NOTIFY">
+    <action>
+      <ereg regexp=".*" search_in="hdr" header="Via:" check_it="true" assign_to="notify_via" />
+      <ereg regexp=".*" search_in="hdr" header="From:" check_it="true" assign_to="notify_from" />
+      <ereg regexp=".*" search_in="hdr" header="To:" check_it="true" assign_to="notify_to" />
+      <ereg regexp=".*" search_in="hdr" header="Call-ID:" check_it="true" assign_to="notify_call_id" />
+      <ereg regexp=".*" search_in="hdr" header="CSeq:" check_it="true" assign_to="notify_cseq" />
+      <ereg regexp="&lt;state&gt;early&lt;/state&gt;" search_in="msg" assign_to="saw_early" />
+      <ereg regexp="&lt;state&gt;confirmed&lt;/state&gt;" search_in="msg" assign_to="saw_confirmed" />
+      <ereg regexp="&lt;state&gt;terminated&lt;/state&gt;" search_in="msg" assign_to="saw_terminated" />
+      <ereg regexp="direction=&quot;EXPECTED_DIRECTION&quot;" search_in="msg" assign_to="saw_direction" />
+    </action>
+  </recv>
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+Via: [$notify_via]
+From: [$notify_from]
+To: [$notify_to]
+Call-ID: [$notify_call_id]
+CSeq: [$notify_cseq]
+Content-Length: 0
+
+]]>
+  </send>
+  <label id="response_return" />
+  <nop>
+    <action>
+      <assign assign_to="response_resume" variable="_unexp.retaddr" />
+      <assign assign_to="_unexp.retaddr" value="0" />
+      <jump variable="response_resume" />
+    </action>
+  </nop>
+  <label id="end" />
+
+  <Reference variables="tag_header,state_header,body_type,namespace_line,entity_line,full_line,no_dialog_yet,saw_early,saw_direction,saw_confirmed,saw_terminated,final_state,response_seen,unsubscribe_seen,response_resume" />
+</scenario>

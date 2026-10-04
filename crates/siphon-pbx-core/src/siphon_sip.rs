@@ -1034,12 +1034,33 @@ struct Control<'a> {
     limits: ControlLimits,
 }
 
+/// The control-plane event class that carries registered extensions' dialog state.
+///
+/// siphon-sip's own name for it. It reads the same as the SIP event package a phone subscribes to
+/// (`dialog_info::EVENT_PACKAGE`) and is deliberately a separate constant: one is a class on the control
+/// rail and the other is an `Event` header on the wire, and a release could rename either without the
+/// other. Nothing may be rendered here that siphon-sip does not publish — it refuses an unknown class at
+/// config load, so a typo is a stack that never takes a call.
+const DIALOG_EVENT_CLASS: &str = "dialog";
+
 #[derive(Serialize)]
 struct ControlApp<'a> {
     name: &'a str,
     token: &'a str,
     per_call_connect: bool,
     on_lost: &'static str,
+    /// The application-level event classes this app is pushed — events about the deployment rather than
+    /// about a call it owns. Opt-in and empty by default upstream, and siphon-sip refuses a class it does
+    /// not publish at config load, so an unknown name here is a stack that does not start.
+    ///
+    /// **`dialog` has a side effect on the wire, which is why it is not set speculatively.** With it,
+    /// siphon-sip adds its own Record-Route to a relayed or forked INVITE that involves a registered
+    /// address-of-record, whether or not a script asked for one — that is how the BYE comes back to it,
+    /// and it is what lets it report a dialog ending. RFC 3261 section 16.6 step 4 allows exactly this,
+    /// and the entry it adds carries a parameter siphon-sip routes on itself, so nothing else has to
+    /// handle the in-dialog requests. It is still a change to what leaves the box, so it is rendered only
+    /// because this release serves the busy lamp that needs it.
+    events: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -1673,6 +1694,10 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                 token: &telephony.control_token,
                 per_call_connect: false,
                 on_lost: "hangup",
+                // Dialog state only. `registration` is published too and is deliberately not taken:
+                // its contact payload carries no `received` address, which is what decides who pays
+                // for an outbound call, so the script's own registration push stays the source of that.
+                events: vec![DIALOG_EVENT_CLASS],
             }],
             inbound: Inbound {
                 app: &telephony.control_app,
@@ -2142,6 +2167,17 @@ mod tests {
         assert_eq!(app["per_call_connect"].as_bool(), Some(false));
         assert_eq!(text(&app["on_lost"]), "hangup");
         // Calls reach the control app with no script: the inbound handoff, un-answered.
+        // The application-level events this app is pushed. `dialog` and nothing else: it is what the
+        // busy lamp is served from, and it is what makes siphon-sip Record-Route a tracked INVITE, so a
+        // class appearing here that nothing reads would be a change to the wire for no reason.
+        let events = config["control"]["apps"][0]["events"]
+            .as_sequence()
+            .expect("the app's event classes are a list");
+        assert_eq!(
+            events.iter().map(text).collect::<Vec<_>>(),
+            vec!["dialog"],
+            "only the class this release consumes is subscribed to"
+        );
         assert_eq!(text(&config["control"]["inbound"]["app"]), "pbx");
         assert_eq!(text(&config["control"]["inbound"]["mode"]), "deferred");
         assert_eq!(

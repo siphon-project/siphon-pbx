@@ -668,3 +668,231 @@ mod tests {
         assert!(!body.contains("realm"), "{body}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The busy lamp field: the `dialog` event package (RFC 4235)
+// ---------------------------------------------------------------------------
+//
+// A phone watches another extension of its own organisation and is told whether it is idle, ringing or
+// in a call. The split is message-waiting's: siphon-sip owns the subscribe dialog, the digest and the
+// NOTIFY; siphon-pbx owns the organisations, decides who may watch whom, and renders the body.
+//
+// **This is where the cross-organisation boundary is.** Unlike message-waiting, which serves only a
+// phone's own mailbox, a busy lamp exists to watch somebody else — so "the subscriber is the target"
+// cannot be the rule. The rule is that the subscriber and the target are **both extensions of the one
+// organisation the realm resolves to**, which is the boundary a leak would cross: this deployment hosts
+// more than one organisation, and one organisation's call activity is not the other's to see.
+//
+// Within an organisation any extension may watch any other. Lamp keys are provisioned per phone, so the
+// phone already decides what it shows; an explicit watch list would be a second configuration surface
+// for the same decision.
+
+/// A request to watch an extension's dialog state.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DialogStateQuery {
+    /// The organisation's SIP domain, which is the digest realm the subscriber authenticated in.
+    realm: String,
+    /// Who is asking, as siphon-sip authenticated them. Never what the request claimed to be.
+    subscriber: String,
+    /// The extension they want to watch.
+    target: String,
+}
+
+/// A dialog subscription siphon-sip has accepted, or one it has ended.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DialogSubscriptionPush {
+    /// The organisation's SIP domain.
+    realm: String,
+    /// The extension being watched.
+    extension: String,
+    /// siphon-sip's own identifier for the subscribe dialog, which is what a push back to it names.
+    dialog: String,
+    /// How long siphon-sip granted it for, which is the window a restart of this process leaves a lamp
+    /// stale for, so it is what the store holds the subscription against.
+    #[serde(default)]
+    expires_secs: i64,
+}
+
+/// A document for one subscription.
+#[derive(Debug, Serialize)]
+struct DialogStateDocument {
+    content_type: &'static str,
+    body: String,
+}
+
+/// The key this extension is tracked under.
+///
+/// `dialog_presence::key_for_extension` and not a `format!` here, because the other side of this hop
+/// derives the same key from the registrar's own spelling of the address-of-record — which carries the
+/// TLS port where this does not. One function for both, or a lamp silently never lights.
+fn watched_aor(extension: &str, realm: &str) -> String {
+    siphon_pbx_core::dialog_presence::key_for_extension(extension, realm)
+}
+
+/// May this subscriber watch this extension?
+///
+/// Answered before siphon-sip creates a subscribe dialog, so a refusal costs nothing and a phone is told
+/// why rather than being given a subscription that reports nothing.
+pub async fn dialog_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorised(&state, &headers) {
+        return unauthorized();
+    }
+    let Ok(query) = serde_json::from_slice::<DialogStateQuery>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(realm) = Hostname::parse(&query.realm) else {
+        tracing::debug!(realm = %query.realm, "a dialog subscription named an unusable realm");
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // The organisation comes from the SIP domain the subscriber authenticated in, never from anything
+    // the request asserts about itself.
+    let tenant = match tenants::with_sip_domain(&state.database, &realm).await {
+        Ok(Some(tenant)) => tenant,
+        Ok(None) => {
+            tracing::debug!(realm = %realm.as_str(), "a dialog subscription named a SIP domain no organisation has");
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(error) => {
+            tracing::warn!(%error, "finding a dialog subscription's organisation failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    // Both ends, against the same organisation. The subscriber half is what stops a phone of another
+    // organisation reaching this at all; the target half is what stops a phone of this one watching
+    // outside it. Checked in that order so the log says which rule refused it.
+    for (number, who) in [
+        (&query.subscriber, "the subscriber"),
+        (&query.target, "the extension it asked to watch"),
+    ] {
+        match extensions::exists(&state.database, &tenant, number).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(
+                    organisation = %tenant,
+                    subscriber = query.subscriber,
+                    target = query.target,
+                    "a dialog subscription was refused: {who} is not an extension of this organisation"
+                );
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            Err(error) => {
+                tracing::warn!(%error, organisation = %tenant, "checking a dialog subscription failed");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+    }
+    tracing::debug!(
+        organisation = %tenant,
+        subscriber = query.subscriber,
+        target = query.target,
+        "a phone may watch this extension's dialog state"
+    );
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Record a dialog subscription and hand back its first document, which is the extension's state now.
+///
+/// The document comes from here rather than from the authorisation step above because the version it
+/// carries counts per subscription, and the subscription does not exist until siphon-sip has accepted it.
+pub async fn dialog_subscribed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (tenant, push) = match dialog_subscription(&state, &headers, &body).await {
+        Ok(pair) => pair,
+        Err(StatusCode::UNAUTHORIZED) => return unauthorized(),
+        Err(status) => return status.into_response(),
+    };
+    if push.expires_secs <= 0 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let granted = std::time::Duration::from_secs(push.expires_secs.unsigned_abs());
+    let aor = watched_aor(&push.extension, &push.realm);
+    match state
+        .dialog_presence
+        .subscribed(&aor, &push.dialog, granted, std::time::Instant::now())
+    {
+        Ok(notification) => {
+            tracing::debug!(
+                organisation = %tenant,
+                extension = push.extension,
+                dialog = push.dialog,
+                expires_secs = push.expires_secs,
+                "a phone is watching an extension's dialog state"
+            );
+            axum::Json(DialogStateDocument {
+                content_type: siphon_pbx_core::dialog_info::CONTENT_TYPE,
+                body: notification.body,
+            })
+            .into_response()
+        }
+        // Not an error of the phone's: this node is holding as many as it will. siphon-sip turns it into
+        // a 503 with a retry, which is what a phone can act on.
+        Err(siphon_pbx_core::dialog_presence::Refusal::Full) => {
+            tracing::warn!(
+                organisation = %tenant,
+                extension = push.extension,
+                "a dialog subscription was refused: this node already holds as many as it will"
+            );
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+/// Forget a dialog subscription siphon-sip has ended: the phone unsubscribed, or the dialog is gone.
+pub async fn dialog_ended(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (tenant, push) = match dialog_subscription(&state, &headers, &body).await {
+        Ok(pair) => pair,
+        Err(StatusCode::UNAUTHORIZED) => return unauthorized(),
+        Err(status) => return status.into_response(),
+    };
+    let aor = watched_aor(&push.extension, &push.realm);
+    state.dialog_presence.ended(&aor, &push.dialog);
+    tracing::debug!(
+        organisation = %tenant,
+        extension = push.extension,
+        dialog = push.dialog,
+        "a phone stopped watching an extension's dialog state"
+    );
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The organisation and the body of a dialog subscription push, or the answer it gets instead. The same
+/// shape, and the same reasoning, as [`subscription`].
+async fn dialog_subscription(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> std::result::Result<(TenantId, DialogSubscriptionPush), StatusCode> {
+    if !authorised(state, headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Ok(push) = serde_json::from_slice::<DialogSubscriptionPush>(body) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Ok(realm) = Hostname::parse(&push.realm) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    match tenants::with_sip_domain(&state.database, &realm).await {
+        Ok(Some(tenant)) => Ok((tenant, push)),
+        Ok(None) => {
+            tracing::debug!(realm = %realm.as_str(), "a dialog subscription push named a SIP domain no organisation has");
+            Err(StatusCode::NO_CONTENT)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "finding a dialog subscription push's organisation failed");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
