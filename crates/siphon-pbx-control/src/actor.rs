@@ -1381,6 +1381,34 @@ impl Calling<'_> {
             // the same operation against whatever session the call has now, and one of them having its
             // own code is how the two drift apart.
             Action::StartCallRecording { max_secs } => {
+                // Already recording: say so and change nothing. A flow may have two Record steps on one
+                // path — an author who draws one and then another is not asking for two recordings —
+                // and replacing the intent here would throw away the parts captured so far, leaving
+                // their engine files on the volume with no row ever written for them.
+                if self.media.recording.is_some() {
+                    tracing::debug!(
+                        sip_call_id = self.sip_call_id,
+                        "this call is already being recorded; the step changes nothing"
+                    );
+                    let position = self
+                        .media
+                        .recording
+                        .as_ref()
+                        .and_then(|recording| recording.open.as_ref())
+                        .map_or(1, |open| open.position);
+                    if self
+                        .inputs
+                        .send(CallInput::CallRecordingStarted { position })
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(
+                            sip_call_id = self.sip_call_id,
+                            "the call is over; its recording's answer reaches nobody"
+                        );
+                    }
+                    return Step::Next;
+                }
                 self.media.recording = Some(media_intent::Recording::new(max_secs));
                 let outcomes = self
                     .media
@@ -6631,6 +6659,68 @@ mod tests {
         );
         // And the call is still a perfectly ordinary answered call.
         assert_eq!(finished.summary.final_code, Some(200));
+    }
+
+    /// A flow with two Record steps on one path records once, and — the point of the test — does not
+    /// throw away the part already captured.
+    ///
+    /// An author who draws a Record step and then another is not asking for two recordings. Replacing
+    /// the call's intent on the second would discard the parts written so far, and their engine files
+    /// would sit on the volume with no row ever written for them: audio captured and lost.
+    #[tokio::test]
+    async fn a_second_record_step_on_one_path_keeps_the_recording_it_already_has() {
+        let flow = flow(
+            vec![
+                node(
+                    "tape",
+                    Block::RecordCall(siphon_pbx_flow::model::RecordCall {
+                        announcement: None,
+                        max_secs: 3_600,
+                    }),
+                ),
+                node(
+                    "tape again",
+                    Block::RecordCall(siphon_pbx_flow::model::RecordCall {
+                        announcement: None,
+                        max_secs: 60,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+                node("nope", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "tape"),
+                edge("tape", port::NEXT, "tape again"),
+                edge("tape", port::FAILED, "nope"),
+                edge("tape again", port::NEXT, "bye"),
+                edge("tape again", port::FAILED, "nope"),
+            ],
+        );
+        let finished = run_call(
+            Lookup::Live(flow),
+            handover(Some(NUMBER)),
+            Plan {
+                after_record: Some(Vec::new()),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        // One recording was ever started, and exactly one part is stored for it.
+        let started = finished
+            .verbs
+            .iter()
+            .filter(|verb| **verb == Verb::Record)
+            .count();
+        assert_eq!(started, 1, "{:?}", finished.verbs);
+        assert_eq!(
+            finished.recording_parts.len(),
+            1,
+            "the part captured before the second step is still stored: {:?}",
+            finished.recording_parts
+        );
+        assert_eq!(finished.recording_parts[0].1, 1);
+        assert!(finished.recording_parts[0].2 > 0, "and it holds audio");
     }
 
     /// A call that ends before any audio was captured leaves nothing behind and is not an error: the
