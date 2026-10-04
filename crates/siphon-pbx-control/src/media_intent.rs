@@ -143,6 +143,37 @@ impl Recording {
     }
 }
 
+/// A transcript's copy of the call's audio, while the flow has asked for one.
+///
+/// **The tee is why re-attaching is not a repair but the only way the feature works at all.** A tee on
+/// the anchored leg carries the caller alone — the engine degrades `direction: both` to caller-only on a
+/// call with one party, and sends no comfort silence for a leg that is not there — so the two-party audio
+/// only ever exists after the bridge, which is precisely what takes the tee off. Re-issuing it is the
+/// moment a transcript of a conversation can begin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tee {
+    /// The address the engine dials, kept for the whole call. The same session token either side of a
+    /// bridge, deliberately: the transcript belongs to the call rather than to one stretch of its audio,
+    /// and minting a second session would post two transcripts of the same conversation.
+    pub ws_uri: String,
+    /// Whether this side believes a tee is attached right now.
+    ///
+    /// Needed because attaching twice without a detach in between leaves the **new** tee silent at
+    /// siphon-rtp 0.11.0 — the replace tears down after the new sinks are installed, and both carry the
+    /// same `tee-<call-id>` tag — so a re-issue detaches first whenever this is true rather than leaning
+    /// on the engine's documented replace.
+    pub attached: bool,
+}
+
+impl Tee {
+    pub fn new(ws_uri: String) -> Self {
+        Self {
+            ws_uri,
+            attached: false,
+        }
+    }
+}
+
 /// Everything attached to one call's audio at the media engine.
 ///
 /// Held by the call's actor. See the module documentation for why this exists and how to add to it.
@@ -150,6 +181,8 @@ impl Recording {
 pub struct MediaIntents {
     /// The call's recording. `None` when the flow never asked for one.
     pub recording: Option<Recording>,
+    /// The transcript's copy of the call's audio. `None` when the flow never asked for one.
+    pub tee: Option<Tee>,
 }
 
 /// What re-attaching needs from the rest of the adapter.
@@ -170,6 +203,8 @@ pub struct Workspace<'a> {
 pub enum Reattached {
     /// It is running again, as a new part of the recording.
     Recording { position: i32 },
+    /// The copy of the call's audio is streaming again, now the two parties are joined.
+    Tee,
     /// It could not be started again, and this is why. The call is unaffected.
     Lost { what: &'static str, reason: String },
 }
@@ -179,7 +214,7 @@ type ReattachFuture<'a> = Pin<Box<dyn Future<Output = Vec<Reattached>> + Send + 
 impl MediaIntents {
     /// Whether anything at all is attached, and so whether a replaced session needs acting on.
     pub fn any(&self) -> bool {
-        self.recording.is_some()
+        self.recording.is_some() || self.tee.is_some()
     }
 
     /// Ask the media engine for every attachment this call wants, against whatever session it has now.
@@ -202,6 +237,9 @@ impl MediaIntents {
             // One arm per attachment. A new kind of attachment adds an arm here and a field above.
             if let Some(recording) = &mut self.recording {
                 outcomes.push(reattach_recording(recording, control, workspace).await);
+            }
+            if let Some(tee) = &mut self.tee {
+                outcomes.push(reattach_tee(tee, control).await);
             }
             outcomes
         })
@@ -281,6 +319,35 @@ async fn reattach_recording(
     }
 }
 
+/// Put the copy of the call's audio back on the relay the bridge has just re-pointed.
+///
+/// Detaches first whenever this side believes a tee is on, rather than leaning on the engine's
+/// documented replace: at 0.11.0 a replace tears down after the new sinks are installed and both carry
+/// the same tag, which leaves the new tee silent. The detach is never fatal — it exists to make room for
+/// the attach, and the attach is what anything waiting actually cares about.
+async fn reattach_tee(tee: &mut Tee, control: &dyn CallControl) -> Reattached {
+    if tee.attached {
+        if let Err(error) = control.detach_tee().await {
+            tracing::warn!(
+                %error,
+                "the previous copy of the call's audio could not be stopped; attaching the next one over \
+                 it would leave it silent, so this is worth knowing if the transcript is short"
+            );
+        }
+        tee.attached = false;
+    }
+    match control.attach_tee(tee.ws_uri.clone()).await {
+        Ok(()) => {
+            tee.attached = true;
+            Reattached::Tee
+        }
+        Err(error) => Reattached::Lost {
+            what: "the copy of the call's audio",
+            reason: error.to_string(),
+        },
+    }
+}
+
 /// Why the media engine would not record, in words an operator reading the call afterwards can act on.
 ///
 /// **The one refusal worth naming outright** is a call whose two parties are both encrypted and share a
@@ -353,6 +420,7 @@ mod tests {
     fn a_report_for_a_part_that_is_not_the_open_one_is_ignored() {
         let mut intents = MediaIntents {
             recording: Some(Recording::new(60)),
+            tee: None,
         };
         // Nothing open: a late report from a part already closed must not invent one.
         assert!(!intents.recording_part_finished("r9", 500));
@@ -375,12 +443,22 @@ mod tests {
         assert!(intents.recording_part_finished("r1", 500));
     }
 
+    /// Either attachment on its own counts, which is what makes a bridge act for a call that asked for
+    /// only one of the two.
     #[test]
     fn nothing_is_attached_until_the_flow_asks() {
         assert!(!MediaIntents::default().any());
         assert!(
             MediaIntents {
                 recording: Some(Recording::new(60)),
+                tee: None,
+            }
+            .any()
+        );
+        assert!(
+            MediaIntents {
+                recording: None,
+                tee: Some(Tee::new("wss://transcribe.example.com/calls".to_owned())),
             }
             .any()
         );
@@ -421,6 +499,7 @@ mod tests {
         fn recording_part_finished_for_test(&mut self, id: &str, duration_ms: u64) -> bool {
             let mut intents = MediaIntents {
                 recording: Some(std::mem::replace(self, Recording::new(0))),
+                tee: None,
             };
             let answered = intents.recording_part_finished(id, duration_ms);
             *self = intents.recording.expect("recording");

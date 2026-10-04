@@ -448,8 +448,6 @@ pub async fn run(
         media: MediaIntents::default(),
         voice: None,
         bot_attached: false,
-        transcribing: None,
-        media_intent_to_reapply: false,
         inputs,
         caller_number: handover.call.caller_number.clone(),
         caller_name: handover.call.caller_name.clone(),
@@ -588,8 +586,8 @@ pub async fn run(
                         // bridge does not detach a tee that is already gone — and so one that is not
                         // gone is detached before a second is attached, which is the 0.11.0 replace
                         // hazard this flag exists for.
-                        if let Some(transcription) = &mut calling.transcribing {
-                            transcription.attached = false;
+                        if let Some(tee) = &mut calling.media.tee {
+                            tee.attached = false;
                         }
                         continue;
                     }
@@ -628,9 +626,6 @@ pub async fn run(
                 }
             }
         };
-        // Before the flow hears about the answer, because the copy of a conversation should start at the
-        // beginning of it rather than after whatever the flow does next.
-        calling.reapply_media_intent_after_a_bridge().await;
         let commands = executor.handle(services.clock.now(), event, directory.as_ref());
         calling
             .carry_out(&mut executor, commands, services, &directory, &tenant)
@@ -765,17 +760,10 @@ struct Calling<'a> {
     /// intent that outlives the step: the flow leaves by `next` and the copy runs to the end of the call,
     /// which is what `siphon_pbx_flow::model::Transcribe` means by "from here on" and what the validator's
     /// `BotUnderATranscript` walk spreads along every edge below it.
-    transcribing: Option<ActiveTranscription>,
+    /// The copy of the call's audio lives in [`Calling::media`] now, beside the recording, because the
+    /// two are the same problem: an attachment the media engine holds against a session a bridge
+    /// replaces. See [`crate::media_intent`].
     /// Whether a bridge has just formed and this call's standing media intents have to be put back.
-    ///
-    /// **The shared mechanism, not the tee's own flag.** A bridge re-offers the caller's media onto a
-    /// fresh engine call-id and siphon-sip's own plan takes every tap off the legs first
-    /// (`bridge_media_plan` → `MediaStep::DetachTee`, siphon-sip 1.12.0 `src/b2bua/bridge.rs:531`), so
-    /// anything riding the relay is gone the moment two parties are joined. Set by
-    /// [`Calling::answer_event`], which is the one place every kind of dial reports its answer, and
-    /// consumed once by [`Calling::reapply_media_intent_after_a_bridge`]. Anything else that has to
-    /// survive a bridge belongs in that method beside the tee rather than in a mechanism of its own.
-    media_intent_to_reapply: bool,
     /// The sending half of this call's own mailbox, so a voice session's reports can be carried into it.
     inputs: mpsc::Sender<CallInput>,
     caller_number: String,
@@ -793,19 +781,6 @@ struct Calling<'a> {
 }
 
 /// A transcription under way: where the copy goes, and whether it is going there now.
-struct ActiveTranscription {
-    /// The address the engine dials, kept for the whole call so the tee can be re-issued after a bridge
-    /// has taken it down. The same session token either side of that, deliberately: the transcript
-    /// belongs to the call rather than to one stretch of its audio, and minting a second session would
-    /// post two transcripts of the same conversation.
-    ws_uri: String,
-    /// Whether this side believes a tee is attached right now. Needed because attaching twice without a
-    /// detach in between leaves the *new* tee silent at siphon-rtp 0.11.0 — the replace tears down after
-    /// the new sinks are installed, and both carry the same `tee-<call-id>` tag — so a re-issue detaches
-    /// first whenever this is true, rather than leaning on the engine's documented replace.
-    attached: bool,
-}
-
 struct ActiveRecording {
     id: String,
     message: recordings::Message,
@@ -1049,18 +1024,12 @@ impl Calling<'_> {
         // re-pointed its media off the anchor onto the pair. Either way there is no anchor left for a
         // further ring to bridge onto.
         self.anchored = false;
-        // And the same re-pointing takes every tap off the relay, so whatever was riding it has to be put
-        // back now the two parties are joined. Flagged here rather than acted on here because putting it
-        // back is a control verb and this is not an async function — and because this is the one place
-        // every kind of dial reports its answer, so a new kind of dial cannot forget.
-        //
-        // **Safe to do on this event, and that is a fact about siphon-sip rather than a hope.**
-        // `DialAnswered` is published by `BridgedReporter::bridged`, which is reached from
-        // `dial_bridge_settled`'s success arm — "told synchronously once it is bridged, before the
-        // bridge's `ChannelBridged`" (siphon-sip 1.12.0, `src/control/sip_adapter/dial_bridge.rs:363`).
-        // So the bridge's own media plan, `DetachTee` included, has already run by the time this is set,
-        // and a tee attached from here cannot be torn down by it.
-        self.media_intent_to_reapply = true;
+        // The same re-pointing takes every tap off the relay, and putting those back is driven from
+        // `ChannelBridged` rather than from here. That is the event whose MEANING is "the engine's
+        // session for this call was replaced": it carries `role`, so the peer's copy of it can be
+        // ignored, and siphon-sip publishes it after `bridge_adopt_media` has run. This answer is a
+        // correlate of that — it happens to be published from inside the same function — and the
+        // mechanism is the better thing to hang a re-attach off. See [`crate::media_intent`].
         self.final_code = Some(200);
         match self.dialling {
             Some(Dialling::Divert) => Event::DivertAnswered,
@@ -1204,6 +1173,14 @@ impl Calling<'_> {
                     position,
                     anchored,
                     "the call was bridged and its recording carries on as a new part"
+                ),
+                // The one line that says a transcript covers the conversation rather than only the
+                // greeting, which is the whole of what re-issuing a tee buys.
+                media_intent::Reattached::Tee => tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    anchored,
+                    "the copy of the call's audio is running again now the two parties are joined, so \
+                     the transcript covers the conversation and not only what came before it"
                 ),
                 media_intent::Reattached::Lost { what, reason } => tracing::error!(
                     sip_call_id = self.sip_call_id,
@@ -1423,7 +1400,10 @@ impl Calling<'_> {
                 // Answered into the call's own mailbox rather than returned, because `record_start`
                 // replies synchronously while every other thing the flow waits for arrives as an
                 // event: feeding it in here keeps one path into the executor.
-                let input = match outcomes.first() {
+                let input = match outcomes
+                    .iter()
+                    .find(|outcome| !matches!(outcome, media_intent::Reattached::Tee))
+                {
                     Some(media_intent::Reattached::Recording { position }) => {
                         tracing::info!(
                             sip_call_id = self.sip_call_id,
@@ -1449,7 +1429,10 @@ impl Calling<'_> {
                             reason: reason.clone(),
                         }
                     }
-                    None => {
+                    // A tee answered beside it, or nothing answered at all. Neither is the recording's
+                    // own answer, and reading one as the other would report a recording that never
+                    // started as running.
+                    Some(media_intent::Reattached::Tee) | None => {
                         tracing::error!(
                             sip_call_id = self.sip_call_id,
                             "nothing answered for the call's recording"
@@ -2212,18 +2195,24 @@ impl Calling<'_> {
                 );
             }
         };
-        // Nothing should be attached here — a Transcribe step reached twice on one call is a flow nobody
-        // draws, and the session above is a fresh one either way — but attaching over a live tee leaves
-        // the new one silent at 0.11.0, which is a failure with no symptom. So it is detached first if
-        // this side thinks there is one, and the detach's own failure is not fatal: the attach that
-        // follows is what the flow is waiting on.
-        self.detach_tee_if_attached().await;
-        match self.control.attach_tee(ws_uri.clone()).await {
+        // Started through the same `MediaIntents::reattach` a bridge uses, rather than having its own
+        // attach path: starting the first copy and starting a later one are the same operation against
+        // whatever session the call has now, and one of them having its own code is how the two drift
+        // apart. It detaches first if this side thinks a tee is on — attaching over a live one leaves the
+        // new one silent at 0.11.0, a failure with no symptom — and the detach's own failure is not fatal.
+        self.media.tee = Some(media_intent::Tee::new(ws_uri));
+        let outcomes = self
+            .media
+            .reattach(
+                self.control,
+                Workspace {
+                    recordings: services.recordings.as_ref(),
+                    now: services.clock.now(),
+                },
+            )
+            .await;
+        match Self::tee_outcome(&outcomes) {
             Ok(()) => {
-                self.transcribing = Some(ActiveTranscription {
-                    ws_uri,
-                    attached: true,
-                });
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
                     summarise,
@@ -2274,72 +2263,24 @@ impl Calling<'_> {
         ))
     }
 
-    /// Put back the standing media intents a bridge has just taken off the relay.
+    /// Whether the tee among `outcomes` is running, or why it is not.
     ///
-    /// **This is the whole of what makes a conversation transcribable, and it is worth being exact about
-    /// why.** A tee on the anchored leg carries the caller alone — the engine degrades `direction: both`
-    /// to caller-only on a call with one party, and sends no comfort silence for a leg that is not there
-    /// (siphon-rtp 0.11.0). So the two-party audio only ever exists after the bridge, and the bridge is
-    /// precisely what siphon-sip's own plan detaches the tee for. Re-issuing it here is not a repair of
-    /// something that went wrong: it is the only moment a transcript of a conversation can begin.
-    ///
-    /// A failure is loud and the call carries on. The flow is long past the Transcribe step and has no
-    /// port left to take, so there is nothing to route — but a transcript that silently covers only the
-    /// greeting would read as a transcript of the call, which is the one outcome worth an `error!`.
-    async fn reapply_media_intent_after_a_bridge(&mut self) {
-        if !std::mem::take(&mut self.media_intent_to_reapply) {
-            return;
-        }
-        let Some(ws_uri) = self
-            .transcribing
-            .as_ref()
-            .map(|transcription| transcription.ws_uri.clone())
-        else {
-            return;
-        };
-        self.detach_tee_if_attached().await;
-        match self.control.attach_tee(ws_uri).await {
-            Ok(()) => {
-                if let Some(transcription) = &mut self.transcribing {
-                    transcription.attached = true;
+    /// [`MediaIntents::reattach`] answers for every attachment the call wants, so a caller that only asked
+    /// for one still has to pick its own out. A tee asked for on a call that has no tee intent cannot happen
+    /// — the intent is set immediately above the call — so an empty answer is reported rather than ignored.
+    fn tee_outcome(outcomes: &[media_intent::Reattached]) -> Result<(), String> {
+        for outcome in outcomes {
+            match outcome {
+                media_intent::Reattached::Tee => return Ok(()),
+                media_intent::Reattached::Lost { what, reason }
+                    if *what == "the copy of the call's audio" =>
+                {
+                    return Err(reason.clone());
                 }
-                tracing::info!(
-                    sip_call_id = self.sip_call_id,
-                    "the copy of the call's audio is running again now the two parties are joined, so \
-                     the transcript covers the conversation and not only what came before it"
-                );
+                _ => {}
             }
-            Err(error) => tracing::error!(
-                sip_call_id = self.sip_call_id,
-                %error,
-                "the copy of the call's audio could not be restarted after the call was bridged, so the \
-                 transcript will cover only what came before the two parties were joined"
-            ),
         }
-    }
-
-    /// Take the tee off, if this side believes one is on. Never fatal: a detach exists to make room for
-    /// an attach, and the attach is what anything waiting actually cares about.
-    async fn detach_tee_if_attached(&mut self) {
-        let attached = self
-            .transcribing
-            .as_ref()
-            .is_some_and(|transcription| transcription.attached);
-        if !attached {
-            return;
-        }
-        match self.control.detach_tee().await {
-            Ok(()) => {}
-            Err(error) => tracing::warn!(
-                sip_call_id = self.sip_call_id,
-                %error,
-                "the previous copy of the call's audio could not be stopped; attaching the next one over \
-                 it would leave it silent, so this is worth knowing if the transcript is short"
-            ),
-        }
-        if let Some(transcription) = &mut self.transcribing {
-            transcription.attached = false;
-        }
+        Err("the copy of the call's audio was not asked for".to_owned())
     }
 
     /// Take the block's `unavailable` port, with `reason` for the trace and the call log.
@@ -5340,10 +5281,18 @@ mod tests {
     }
 
     /// The branches a ring that is answered and bridged reports, and the caller's own end after it.
+    ///
+    /// **`MediaSessionReplaced` is in here because the wire sends it**, and it is what drives the
+    /// re-attach now that both attachments share one mechanism ([`crate::media_intent`]). siphon-sip
+    /// publishes `DialAnswered` for the bridged phone and then `ChannelBridged` on the caller's own
+    /// channel, in that order and both after the pair's fresh engine session is adopted. A script that
+    /// stopped at the answer would be a fake LESS generous than the wire, which hides a working
+    /// re-attach rather than a broken one — so it is here rather than omitted.
     fn a_phone_answers_and_the_caller_hangs_up() -> Vec<CallInput> {
         vec![
             branch_created("leg-1", "sip:201@office.test"),
             branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
+            CallInput::MediaSessionReplaced { anchored: true },
             CallInput::Ended {
                 reason: "bye".to_owned(),
             },

@@ -1487,6 +1487,63 @@ mod tests {
         }
     }
 
+    /// A bridge forming on the anchor's own channel becomes the input that re-attaches everything
+    /// riding the call's audio — and the peer's copy of the same event becomes nothing.
+    ///
+    /// **Driven through `input_for`, deliberately.** An actor-level test scripts a `CallInput` straight
+    /// into the mailbox and so passes with this arm deleted; the mapping is the part that has twice been
+    /// silently wrong across an SDK bump. `ChannelBridged` is a typed variant at both 0.5.0 and 0.7.0, so
+    /// an `Other` arm here would compile and match nothing.
+    #[test]
+    fn a_bridge_on_the_anchors_channel_is_what_asks_for_the_attachments_again() {
+        let kind = SipEvent::from("ChannelBridged");
+        assert_eq!(kind, SipEvent::ChannelBridged, "it is a typed variant");
+        assert!(!matches!(kind, SipEvent::Other(_)));
+
+        let anchor = event(
+            "ChannelBridged",
+            serde_json::json!({
+                "peer_call_id": "peer-1",
+                "peer_sip_call_id": "sip-peer-1",
+                "role": "anchor",
+                "anchored": true,
+            }),
+        );
+        assert_eq!(
+            input_for(&anchor, "channel-1"),
+            Some(CallInput::MediaSessionReplaced { anchored: true })
+        );
+
+        // The same event on the peer's channel describes a leg this call holds nothing against. Acting
+        // on it would aim an attachment at the wrong party, so it maps to nothing at all.
+        let peer = event(
+            "ChannelBridged",
+            serde_json::json!({
+                "peer_call_id": "anchor-1",
+                "peer_sip_call_id": "sip-anchor-1",
+                "role": "peer",
+                "anchored": true,
+            }),
+        );
+        assert_eq!(input_for(&peer, "channel-1"), None);
+
+        // And `anchored` is carried through rather than assumed: it is false for a pair that was already
+        // relaying, which is the shape whose attachment a bridge does NOT take down.
+        let relaying = event(
+            "ChannelBridged",
+            serde_json::json!({
+                "peer_call_id": "peer-1",
+                "peer_sip_call_id": "sip-peer-1",
+                "role": "anchor",
+                "anchored": false,
+            }),
+        );
+        assert_eq!(
+            input_for(&relaying, "channel-1"),
+            Some(CallInput::MediaSessionReplaced { anchored: false })
+        );
+    }
+
     /// One event of a handed-over call, as it arrives off the rail.
     fn event(name: &str, payload: serde_json::Value) -> CallEvent {
         let frame = siphon_control_client::proto::EventFrame::new(

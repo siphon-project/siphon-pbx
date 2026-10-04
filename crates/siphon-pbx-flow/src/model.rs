@@ -1065,7 +1065,10 @@ pub struct Transcribe {
 /// to be answerable from the flow the call took, which is versioned, immutable once published and pinned
 /// per call. A switch somewhere else would answer it from state nobody can reconstruct.
 ///
-/// **The recording answers the call.** See [`BlockKind::answers_the_call`].
+/// **The recording answers the call**, because a recording is written from the media engine's session
+/// for it and an unanswered caller has none. The consequence worth stating: a flow that records before
+/// it rings rings by bridging a phone onto that answer rather than by connecting it, so the caller
+/// hears this PBX's ringback rather than the phone's own and is billed from here on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordCall {
