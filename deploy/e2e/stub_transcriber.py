@@ -419,6 +419,12 @@ def main() -> int:
         "transcribed: the anchored leg's, and the one re-issued after the bridge",
     )
     parser.add_argument("--max-secs", type=float, default=30.0, help="how long one stream may run")
+    parser.add_argument(
+        "--accept-secs",
+        type=float,
+        default=25.0,
+        help="how long to wait for each stream to be dialled before giving up and reporting what arrived",
+    )
     parser.add_argument("--post-attempts", type=int, default=10)
     parser.add_argument("--retry-secs", type=float, default=1.0)
     parser.add_argument("--result", default="", help="a file to write what arrived into")
@@ -444,8 +450,24 @@ def main() -> int:
             json.dump({"streams": streams}, file)
         os.replace(temporary, arguments.result)
 
+    # **A bounded wait for each stream, so a run that gets fewer than it expected still reports what it
+    # got.** Without this the loop blocks in `accept()` for ever on a stack where the copy is never
+    # re-issued, the harness's own wait then expires, and the step fails with "printed no summary" — which
+    # reads as "the transcriber was never reached" when it was reached once. That is the difference between
+    # a diagnosable failure and a confusing one, and it was confusing exactly once: the run that proved the
+    # re-issue is load-bearing reported it as a setup problem.
+    listener.settimeout(arguments.accept_secs)
     for _ in range(arguments.connections):
-        connection, _peer = listener.accept()
+        try:
+            connection, _peer = listener.accept()
+        except (TimeoutError, socket.timeout):
+            print(
+                f"no further stream arrived within {arguments.accept_secs}s; "
+                f"{len(streams)} of {arguments.connections} read",
+                file=sys.stderr,
+                flush=True,
+            )
+            break
         with connection:
             try:
                 streams.append(serve_one_connection(connection, arguments))
