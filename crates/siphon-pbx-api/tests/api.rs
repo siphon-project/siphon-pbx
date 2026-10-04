@@ -10382,7 +10382,7 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
     assert_eq!(messages.status, StatusCode::OK, "{}", messages.body);
     let message = messages.body[0]["id"].as_str().expect("id").to_owned();
 
-    // A transcribed call, for the other half of the call-content carve-out.
+    // A transcribed AND recorded call, for the other two thirds of the call-content carve-out.
     let at: jiff::Timestamp = "2026-09-28T09:00:00Z".parse().expect("timestamp");
     let sip_call_id = "carve-out@example.invalid";
     siphon_pbx_core::calls::record(
@@ -10408,6 +10408,31 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
     )
     .await
     .expect("record the call");
+    // A recording of that same call, which is the third place what a caller said is kept — and the one
+    // most likely to be reached for, being the conversation itself rather than a message left behind.
+    {
+        let recorded = siphon_pbx_core::calls::by_sip_call_id(
+            &test.database,
+            &siphon_pbx_core::access::Viewer::Everything(tenant.clone()),
+            sip_call_id,
+        )
+        .await
+        .expect("find the call");
+        let row = recorded.first().expect("the call is there");
+        siphon_pbx_core::call_recordings::store(
+            &test.database,
+            &tenant,
+            &row.id,
+            &siphon_pbx_core::call_recordings::NewPart {
+                position: 1,
+                started_at: at,
+                key: "carve-out-call-recording",
+                audio: &wav(),
+            },
+        )
+        .await
+        .expect("store the recording");
+    }
     siphon_pbx_core::transcripts::store(
         &test.database,
         &tenant,
@@ -10695,6 +10720,40 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
         transcript.body
     );
 
+    // A recording is the third place, and it is refused the same way.
+    let recorded = inside
+        .get(&format!("/api/v1/calls/{call}/recording/1"))
+        .await;
+    assert_eq!(recorded.status, StatusCode::FORBIDDEN, "{}", recorded.body);
+    assert_eq!(error_code(&recorded), "call_content_in_a_view");
+    // Deleting it is refused for the other reason and with the other code: an operator may not throw
+    // away an organisation's recordings, and nobody can undo it for them afterwards.
+    assert_eq!(
+        error_code(
+            &inside
+                .delete(&format!("/api/v1/calls/{call}/recording"))
+                .await
+        ),
+        "destructive_in_a_view"
+    );
+    // **And the metadata beside it is NOT carved out**, which is the line this feature draws: that a
+    // call was recorded, in how many parts and of what length, an operator acting as the organisation
+    // may read. Asserted here rather than left implicit, because a carve-out that quietly took the
+    // metadata with it would be indistinguishable from this one in every other test.
+    let listed = inside.get(&format!("/api/v1/calls/{call}/recording")).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(
+        listed.body.as_array().map(Vec::len),
+        Some(1),
+        "the parts are listed: {}",
+        listed.body
+    );
+    assert!(
+        listed.body[0]["duration_ms"].as_i64().unwrap_or_default() > 0,
+        "and say how long they play: {}",
+        listed.body
+    );
+
     // The signed-in account's own way in is a different answer again: there is no account here to change.
     let own_password = inside
         .json(
@@ -10753,6 +10812,17 @@ async fn the_three_carve_outs_are_refused_inside_an_operators_session_and_allowe
         .await;
     assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
     assert_eq!(theirs.body["summary"], "A short call.");
+    let played = office
+        .get(&format!("/api/v1/calls/{call}/recording/1"))
+        .await;
+    assert_eq!(played.status, StatusCode::OK, "{}", played.body);
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/calls/{call}/recording"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
     assert_eq!(
         office
             .post("/api/v1/extensions/201/credential")

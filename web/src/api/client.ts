@@ -498,6 +498,19 @@ export const api = {
     removeModel: (id: string) => remove(`/ai/models/${segment(id)}`),
   },
 
+  recordings: {
+    /** The parts a call was recorded in. An empty list is the ordinary answer: a call is recorded only
+     *  where its flow had a Record step in it. This is the metadata, which an operator acting as the
+     *  organisation may read. */
+    parts: (callId: string) =>
+      get<import("./types").CallRecordingPart[]>(`/calls/${segment(callId)}/recording`),
+    /** One part's audio, as a URL rather than a promise: the `<audio>` element and the download link
+     *  take it and the browser sends the cookie, exactly as a voicemail message's does. */
+    audioUrl: (callId: string, position: number) =>
+      `/api/v1/calls/${segment(callId)}/recording/${position}`,
+    /** Delete every part of a call's recording. */
+    remove: (callId: string) => remove(`/calls/${segment(callId)}/recording`),
+  },
   transcripts: {
     /** A call's transcript. 404 is the ordinary answer: a call is transcribed only where its flow had a
      *  Transcribe step in it. */

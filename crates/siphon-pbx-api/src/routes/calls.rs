@@ -10,14 +10,16 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::response::IntoResponse;
 use serde::Deserialize;
 use siphon_pbx_core::access::Viewer;
+use siphon_pbx_core::call_recordings::{self, Part};
 use siphon_pbx_core::calls::{self, Call};
 use siphon_pbx_core::transcripts::{self, StoredTranscript};
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::session::{Acting, MembersToo, ReachingCallContent};
+use crate::session::{Acting, Destroying, MembersToo, ReachingCallContent};
 
 /// How far back the list looks when nothing says otherwise, and at most: a month, about as long as
 /// the capture of a call is kept.
@@ -100,4 +102,69 @@ pub async fn transcript(
     Ok(Json(
         transcripts::get(&state.database, &Viewer::for_user(&user), &id).await?,
     ))
+}
+
+/// The parts a call's audio was recorded in: one entry each, with when it started, how long it plays and
+/// what it costs to store.
+///
+/// [`Acting`], not a carve-out: this is the metadata, which an operator acting as the organisation may
+/// read — that a call was recorded, in how many parts, and of what length. The audio behind it is
+/// [`recording_audio`], which they may not. The same line voicemail draws between a mailbox's list and
+/// its messages.
+///
+/// An empty list is the ordinary answer: a call is recorded only where its flow had a Record step in it.
+///
+/// **Why a call has parts at all** is the media engine's doing rather than a product choice: bridging a
+/// second party onto an answered caller replaces the engine's session for the call, which closes whatever
+/// was recording it, so the recording carries on as a new part. See `siphon_pbx_control::media_intent`.
+pub async fn recording(
+    State(state): State<AppState>,
+    MembersToo(acting): MembersToo<Acting>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<Part>>> {
+    Ok(Json(
+        call_recordings::parts(&state.database, &acting.viewer(), &id).await?,
+    ))
+}
+
+/// One part's audio, as a WAV.
+///
+/// [`ReachingCallContent`]: a recording is what the two parties said to each other, the same category as
+/// a voicemail message and a transcript, so an operator acting as the organisation is refused. How many
+/// parts there are and how long they play is [`recording`], which they may read.
+///
+/// A member hears the recording of a call they placed, one their own phone answered, or one that ended in
+/// a mailbox they may see. A call their phone only rang while a colleague took it is not found for them,
+/// exactly as an unrecorded call is, so the answer does not say that anything was recorded.
+pub async fn recording_audio(
+    State(state): State<AppState>,
+    MembersToo(ReachingCallContent(user)): MembersToo<ReachingCallContent>,
+    Path((id, position)): Path<(String, i32)>,
+) -> ApiResult<axum::response::Response> {
+    let audio =
+        call_recordings::audio(&state.database, &Viewer::for_user(&user), &id, position).await?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "audio/wav"),
+            (axum::http::header::CACHE_CONTROL, "private, no-store"),
+        ],
+        audio,
+    )
+        .into_response())
+}
+
+/// Delete a call's recording, every part of it.
+///
+/// [`Destroying`]: a recording is named outright among the things an operator acting as the organisation
+/// may not throw away, and nobody can undo it for them afterwards.
+///
+/// Every part goes together. Deleting one part and keeping the rest is not offered: the parts are one
+/// recording split by how the media engine works, not separate things an operator chose to keep.
+pub async fn delete_recording(
+    State(state): State<AppState>,
+    MembersToo(Destroying(user)): MembersToo<Destroying>,
+    Path(id): Path<String>,
+) -> ApiResult<axum::http::StatusCode> {
+    call_recordings::delete(&state.database, &Viewer::for_user(&user), &id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }

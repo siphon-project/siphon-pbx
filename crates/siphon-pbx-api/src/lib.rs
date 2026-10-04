@@ -616,6 +616,14 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/calls", get(routes::calls::list))
         .route("/calls/{id}/transcript", get(routes::calls::transcript))
+        .route(
+            "/calls/{id}/recording",
+            get(routes::calls::recording).delete(routes::calls::delete_recording),
+        )
+        .route(
+            "/calls/{id}/recording/{position}",
+            get(routes::calls::recording_audio),
+        )
         .route("/captures", get(routes::captures::list))
         .route("/captures/exchange", get(routes::captures::exchange))
         .route("/captures/exchange.pcap", get(routes::captures::pcap))

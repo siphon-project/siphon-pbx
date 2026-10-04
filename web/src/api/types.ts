@@ -1036,6 +1036,21 @@ export interface MailTestSent {
   from_address: string;
 }
 
+/** One part of a recorded call's audio.
+ *
+ * A call has parts rather than one file because the media engine attaches a recording to its session for
+ * the call, and bridging a second party onto an answered caller replaces that session. The recording
+ * carries on as a new part; the parts are in `position` order and play back to back. */
+export interface CallRecordingPart {
+  call_id: string;
+  /** Which part of the call this is, counting from one. */
+  position: number;
+  started_at: string;
+  duration_ms: number;
+  /** How much storage this part takes, so an operator can see what recording costs them. */
+  bytes: number;
+}
+
 export interface VoicemailMessage {
   id: string;
   caller_number: string | null;

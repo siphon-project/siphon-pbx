@@ -94,6 +94,15 @@ const paths = {
       <path d="M4.5 11h7" />
     </>
   ),
+  // The record mark every recorder has used since tape: a ring with its centre filled. Drawn as two
+  // circles in the same single stroke style as the rest rather than as a solid disc, so it sits beside
+  // the voicemail and transcript marks instead of shouting over them.
+  record: (
+    <>
+      <circle cx="8" cy="8" r="6" />
+      <circle cx="8" cy="8" r="2.5" fill="currentColor" />
+    </>
+  ),
   // Speech becoming text: three bars of a waveform on the left, three lines of writing on the right.
   transcript: (
     <>

@@ -6,7 +6,7 @@ import type { Block, Flow } from "../flow/model";
 import { replaceBlock } from "./cables";
 
 /** A block field that names a schedule, a queue or a prompt, which the drawer can make one for. */
-export type ResourceField = "schedule" | "queue" | "prompt" | "invalid_prompt";
+export type ResourceField = "schedule" | "queue" | "prompt" | "invalid_prompt" | "announcement";
 
 export type ResourceKind = "schedule" | "queue" | "prompt";
 
@@ -24,6 +24,7 @@ export function resourceKind(field: ResourceField): ResourceKind {
     case "prompt":
       return field;
     case "invalid_prompt":
+    case "announcement":
       return "prompt";
   }
 }
@@ -43,6 +44,9 @@ function withResource(block: Block, field: ResourceField, id: string): Block | n
     case "invalid_prompt":
       if (block.type !== "ivr_menu") return null;
       return block.invalid_prompt === id ? block : { ...block, invalid_prompt: id };
+    case "announcement":
+      if (block.type !== "record_call") return null;
+      return block.announcement === id ? block : { ...block, announcement: id };
   }
 }
 

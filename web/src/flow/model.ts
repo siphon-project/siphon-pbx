@@ -157,6 +157,7 @@ export type Block =
   | { type: "queue"; queue: string; breakout_key: string | null }
   | { type: "dial_out"; trunks: string[]; number: NumberForm; caller_id: CallerId; ring_secs: number }
   | { type: "transcribe"; summarise: boolean }
+  | { type: "record_call"; announcement: string | null; max_secs: number }
   | { type: "voicemail"; mailbox: MailboxTarget }
   | { type: "reject"; cause: RejectCause }
   | { type: "hang_up" };
@@ -220,6 +221,7 @@ export function ports(block: Block): string[] {
     case "queue":
       return block.breakout_key ? ["failover", "breakout"] : ["failover"];
     case "transcribe":
+    case "record_call":
       return ["next", "failed"];
     case "voicemail":
     case "reject":
@@ -265,6 +267,8 @@ const PORT_LABELS: Record<string, string> = {
   none_available: "none available",
   no_input: "no input",
   no_answer: "no answer",
+  // Both steps that attach something to the call's audio leave by `failed`, and they want different
+  // words for it. The default here is the transcript's; `portLabel` says the recording's.
   failed: "not transcribed",
 };
 
@@ -277,6 +281,7 @@ export function portLabel(block: Block, port: string): string {
   if (block.type === "queue" && port === "breakout" && block.breakout_key) {
     return `breakout · ${block.breakout_key}`;
   }
+  if (block.type === "record_call" && port === "failed") return "not recorded";
   return PORT_LABELS[port] ?? port.replaceAll("_", " ");
 }
 

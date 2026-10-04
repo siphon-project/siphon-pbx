@@ -76,6 +76,10 @@ export function blockTitle(block: Block, directory: Directory): string {
       // The title carries the summary, because that is the setting an operator scanning a canvas wants
       // to see: a transcript stays here, a summary goes to a second provider.
       return block.summarise ? "Transcribe and summarise" : "Transcribe";
+    case "record_call":
+      // The title carries whether the parties are told, because that is the setting with a legal
+      // consequence and the one somebody auditing a flow is looking for.
+      return block.announcement ? "Record, after a notice" : "Record";
     // The title names the bot, the way a queue block names its queue and a dial-out names its trunk: which
     // bot takes the call is the setting an author scanning a canvas wants to read. That an instruction is
     // missing moved down to the lines under it, where it is still said.
@@ -164,6 +168,14 @@ export function blockParams(block: Block, directory: Directory): string[] {
       // Said on the block itself and not only in the form. Someone reading a flow they did not draw
       // should be able to see that this one sends the call's audio away without opening it.
       return block.summarise ? ["call audio and transcript leave"] : ["call audio leaves"];
+    case "record_call":
+      // Two lines, and both earn their place on the canvas: whether the parties are told is what
+      // somebody reading a flow they did not draw most needs to see without opening it, and that the
+      // call is answered here is why a ring after this bridges a phone on rather than connecting it.
+      return [
+        block.announcement ? "the parties are told first" : "the parties are not told",
+        "answers the call",
+      ];
     case "voicemail": {
       // The title already says whose mailbox it is; a greeting is the mailbox's own, and which
       // mailbox that is is only known while the call runs.

@@ -43,6 +43,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "queue", name: "Queue", family: "people", icon: "queue", description: "Wait in line for the next free agent." },
   { type: "dial_out", name: "Dial out", family: "people", icon: "outbound", description: "Place the call out through a trunk." },
   { type: "voicemail", name: "Voicemail", family: "message", icon: "voicemail", description: "Let the caller leave a message." },
+  { type: "record_call", name: "Record", family: "message", icon: "record", description: "Record the call, and tell the parties first if you like." },
   { type: "transcribe", name: "Transcribe", family: "voice_ai", icon: "transcript", description: "Transcribe the call, and optionally summarise it." },
   { type: "voice_bot", name: "Voice bot", family: "voice_ai", icon: "bot", description: "Let the caller talk to a voice bot." },
   {
@@ -138,6 +139,11 @@ export function newBlock(
       // A summary is off to begin with: it sends the transcript to a second provider, which is a
       // separate thing to have agreed to, so it is never on by default.
       return { type, summarise: false };
+    case "record_call":
+      // No notice to begin with, because whether one is needed is a legal question about who is calling
+      // whom that a PBX is not in a position to answer for an operator. An hour is a generous ceiling
+      // for one part of a recording and well inside the four hours the validator allows.
+      return { type, announcement: null, max_secs: 3600 };
     // No bot named, which is not the same as picking one and not a placeholder either: with one bot it is
     // the bot, and with several the validator asks which rather than guessing. Naming the first bot here
     // would send calls to whichever was created first, and nothing on the canvas would have said so.

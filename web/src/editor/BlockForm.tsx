@@ -1191,6 +1191,53 @@ function Settings({
         </>
       );
 
+    case "record_call":
+      return (
+        <>
+          <div className="notice warn">
+            <Icon name="warning" />
+            <span>
+              From this step on, <b>the call's audio is recorded and kept</b> — both sides of the
+              conversation, in the callers' own voices. <b>Recording a call without telling the people on
+              it is unlawful in many places</b>, and whether it applies to you depends on where you and
+              they are. Choose a notice below unless you are sure you do not need one.
+            </span>
+          </div>
+          <PromptPicker
+            label="Tell them first"
+            hint="Played to both parties before the recording starts, so the recording holds the conversation and not the notice about itself."
+            field="announcement"
+            directory={directory}
+            value={block.announcement ?? ""}
+            none="Nothing, start recording at once"
+            onChange={(prompt) => onChange({ ...block, announcement: prompt || null })}
+            onOpen={onOpen}
+          />
+          <Field
+            label="Record at most"
+            hint="Per part of the recording. A ceiling the media engine keeps, so a call nobody hangs up cannot fill the disk."
+          >
+            <NumberInput
+              value={Math.round(block.max_secs / 60)}
+              min={1}
+              max={240}
+              suffix="minutes"
+              onChange={(value) => onChange({ ...block, max_secs: (value ?? 60) * 60 })}
+            />
+          </Field>
+          <span className="hint">
+            This step <b>answers the call</b>, because a recording is written from the media engine's own
+            side of it. A call that is recorded before it rings anybody therefore hears this PBX's
+            ringback rather than the phone's own.
+          </span>
+          <span className="hint">
+            A recorded call's audio arrives in <b>parts</b>: joining a second person to the call starts a
+            new one, so there is a gap of about a second where the two are being connected. How long
+            recordings are kept is set for the whole deployment, not here.
+          </span>
+        </>
+      );
+
     case "voice_bot":
       return (
         <>

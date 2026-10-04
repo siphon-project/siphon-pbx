@@ -7,7 +7,12 @@
 
 import { Fragment, useEffect, useState } from "react";
 import { ApiError, api } from "../api/client";
-import type { CallRecord, CallTranscript, ExchangeView } from "../api/types";
+import type {
+  CallRecord,
+  CallRecordingPart,
+  CallTranscript,
+  ExchangeView,
+} from "../api/types";
 import {
   type Leg,
   callLegs,
@@ -23,7 +28,8 @@ import {
 import { CallQuality, Ladder, PcapLink } from "../components/Capture";
 import { Icon } from "../components/Icon";
 import { Empty, Topbar, WindowPicker } from "../components/Page";
-import { toastError } from "../components/Toasts";
+import { Confirm } from "../components/Modal";
+import { toast, toastError } from "../components/Toasts";
 import { type Directory, extensionName, useDirectory } from "../directory";
 import type { Flow } from "../flow/model";
 import { ago, duration, offset } from "../format";
@@ -180,6 +186,7 @@ function CallDetail({ call, member }: { call: CallRecord; member: boolean }) {
         <dd className="mono">{call.final_code ?? "none sent"}</dd>
       </dl>
       {member ? null : <Path call={call} directory={directory} />}
+      <Recording call={call} />
       <Transcript call={call} />
       {member ? null : (
         <div className="stack-tight">
@@ -332,6 +339,124 @@ function LegDetail({ leg }: { leg: Leg }) {
           <Ladder packets={capture.view.packets} truncated={capture.view.truncated} />
         </>
       ) : null}
+    </div>
+  );
+}
+
+/** How a recorded call's parts read as one line: how long the recording runs in total, and in how many
+ * parts, when there is more than one.
+ *
+ * Exported so it can be tested. The page's vitest runs in node with no DOM, so what is testable here is
+ * the wording and the arithmetic rather than the markup.
+ *
+ * The part count is worth saying rather than hiding: a recording in two parts is NOT one continuous file,
+ * there is a gap of a second or so where the call was being bridged, and somebody listening for something
+ * that was said at that moment needs to know it may not be there. */
+export function recordingSummary(parts: CallRecordingPart[]): string {
+  const total = parts.reduce((sum, part) => sum + part.duration_ms, 0);
+  const length = duration(total);
+  if (parts.length <= 1) return length;
+  return `${length} in ${parts.length} parts`;
+}
+
+/** A recorded call's audio, when it has any.
+ *
+ * Read when a call is opened rather than with the list, for the reason the transcript gives: audio is the
+ * largest thing a call has. No parts shows nothing at all — most calls are not recorded, and a panel
+ * saying so on every one of them would be noise.
+ *
+ * An operator acting as the organisation sees the parts and their lengths and gets no player, no download
+ * and no delete. The API refuses all three however this renders; this only keeps them from being offered
+ * a button that can only fail. */
+function Recording({ call }: { call: CallRecord }) {
+  const viewing = useViewing();
+  const [parts, setParts] = useState<CallRecordingPart[] | null>(null);
+  const [removing, setRemoving] = useState(false);
+
+  useEffect(() => {
+    setParts(null);
+    let current = true;
+    api.recordings.parts(call.id).then(
+      (found) => {
+        if (current) setParts(found);
+      },
+      (error) => {
+        if (!current) return;
+        setParts([]);
+        // A call with no recording is the normal case; so is a member who may not hear this one.
+        if (!(error instanceof ApiError && error.status === 404)) toastError(error);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [call.id]);
+
+  if (parts === null || parts.length === 0) return null;
+
+  const remove = async () => {
+    try {
+      await api.recordings.remove(call.id);
+      setParts([]);
+      setRemoving(false);
+      toast("The recording has been deleted.");
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
+  return (
+    <div className="stack-tight">
+      {removing ? (
+        <Confirm
+          title="Delete this recording?"
+          message="Every part of the call's audio will be permanently deleted."
+          confirm="Delete"
+          onConfirm={() => void remove()}
+          onClose={() => setRemoving(false)}
+        />
+      ) : null}
+      <span className="section-title">
+        Recording
+        <span className="mono faint"> {recordingSummary(parts)}</span>
+      </span>
+      {viewing ? (
+        <span className="faint">{whyUnavailable("call-content")}</span>
+      ) : (
+        <div className="stack-tight">
+          {parts.map((part) => (
+            <div key={part.position} className="stack-tight">
+              {parts.length > 1 ? (
+                <span className="label">
+                  Part {part.position} <span className="mono faint">{duration(part.duration_ms)}</span>
+                </span>
+              ) : null}
+              <audio
+                controls
+                preload="none"
+                src={api.recordings.audioUrl(call.id, part.position)}
+                style={{ width: "100%" }}
+                aria-label={`Recorded call, part ${part.position}`}
+              />
+            </div>
+          ))}
+          <div className="row">
+            {parts.map((part) => (
+              <a
+                key={part.position}
+                className="link"
+                href={api.recordings.audioUrl(call.id, part.position)}
+                download={`call-${call.id}-part-${part.position}.wav`}
+              >
+                Download{parts.length > 1 ? ` part ${part.position}` : ""}
+              </a>
+            ))}
+            <button className="link danger" type="button" onClick={() => setRemoving(true)}>
+              Delete
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
