@@ -211,8 +211,13 @@ impl Endpoint {
     /// the same identifier every call record, capture and CDR row is keyed on, so the bot and the PBX
     /// join on it with nothing to agree beforehand. The token is substituted here, because only this
     /// process knows it.
-    pub fn for_call(&self, session: &crate::voice_sessions::SessionToken) -> String {
-        format!("{}?call={{call_id}}&session={}", self.uri, session.as_str())
+    /// `session` is the token of a live session naming this call: a voice session
+    /// ([`crate::voice_sessions`]) for a bot, a transcription session ([`crate::transcribers`]) for a
+    /// transcriber. Taken as a string rather than as either type, because this builds an address and the
+    /// two kinds of session are indistinguishable at that level — a second builder per kind would be two
+    /// places for the placeholder and the escaping rule to drift.
+    pub fn for_call(&self, session: &str) -> String {
+        format!("{}?call={{call_id}}&session={session}", self.uri)
     }
 }
 
@@ -1810,7 +1815,7 @@ mod tests {
     fn the_address_the_engine_dials_carries_the_engines_own_placeholder_and_the_calls_token() {
         let endpoint = Endpoint::parse("wss://bot.example.com/stream").expect("an endpoint");
         let session = crate::voice_sessions::SessionToken::new("0123456789abcdef");
-        let dialled = endpoint.for_call(&session);
+        let dialled = endpoint.for_call(session.as_str());
         assert_eq!(
             dialled,
             "wss://bot.example.com/stream?call={call_id}&session=0123456789abcdef"

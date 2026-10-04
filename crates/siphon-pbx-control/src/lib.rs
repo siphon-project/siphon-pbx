@@ -21,5 +21,6 @@ pub mod prompts;
 pub mod recordings;
 pub mod resolve;
 pub mod supervisor;
+pub mod transcription;
 pub mod transfer;
 pub mod unroutable;

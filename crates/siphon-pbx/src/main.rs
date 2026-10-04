@@ -534,6 +534,9 @@ async fn serve(
                     Arc::clone(&dialog_presence),
                     sip_notifier.clone(),
                 ),
+                transcription: Arc::new(
+                    siphon_pbx_control::transcription::DatabaseTranscription::new(database.clone()),
+                ),
             };
             Some(tokio::spawn(supervisor::supervise(
                 settings,

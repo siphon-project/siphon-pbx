@@ -158,7 +158,8 @@ async fn authorised(
         return None;
     }
     let presented = bearer(headers)?;
-    let session = match transcribers::session(&state.database, token, jiff::Timestamp::now()).await {
+    let session = match transcribers::session(&state.database, token, jiff::Timestamp::now()).await
+    {
         Ok(Some(session)) => session,
         Ok(None) => return None,
         Err(error) => {

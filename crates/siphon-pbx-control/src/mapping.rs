@@ -80,6 +80,20 @@ pub enum Action {
         toggle: ToggleId,
         state: ToggleSetting,
     },
+    /// Start copying this call's audio to the organisation's transcriber, and whether its flow asked for
+    /// the transcript to be summarised as well.
+    ///
+    /// `summarise` is carried here and no further than the call's session: it is what the transcriber
+    /// reads off its brief, because a summary goes on to a language model and is a second thing to have
+    /// agreed to — so it is the flow's decision and never a setting of the transcriber's.
+    ///
+    /// There is no `StopTranscription`. The copy runs from the step to the end of the call, which is what
+    /// `siphon_pbx_flow::model::Transcribe` means by "from here on", and the engine closes the socket when
+    /// the call's media goes — so stopping it is not something a flow can ask for and not a verb anything
+    /// issues.
+    StartTranscription {
+        summarise: bool,
+    },
     /// End the call: hang up if it was answered, else reject with this final response.
     End {
         unanswered_code: u16,
@@ -121,21 +135,6 @@ pub enum Action {
 const NO_QUEUE: &str = "a queue cannot run on a live call in this release: the control plane has no way to stop ringing an \
      agent, so a caller who left the line first would be joined to whoever answered next. This flow was \
      published before that was refused at publish time";
-
-/// Why a Transcribe step cannot be carried out on a live call yet.
-///
-/// The step, its ports and its simulator coverage are finished; what is missing is the adapter half —
-/// the media tee (`stream_start` with `mode: "tee"`, `channels: 2`), the per-call session the
-/// transcriber fetches its configuration from, and the endpoint it posts the transcript back to. That
-/// session contract is shared with the voice-bot work and is deliberately not duplicated here.
-///
-/// **This is not a stub, and the difference matters.** An `Unsupported` action becomes a
-/// `CommandFailed` event, and the executor answers that one by taking the block's `failed` port with
-/// this reason in the call's trace — so a live call through a flow with a Transcribe step in it is
-/// answered, carries on and is recorded, exactly as it would be with the step removed, and the trace
-/// says why it was not transcribed. Nothing reports success for work that did not happen.
-const NO_TRANSCRIPTION: &str = "transcribing a call is not wired up yet: the flow step works, but the media tee and the \
-     transcriber it streams to are not connected";
 
 /// The reason phrase for a relayed final response.
 ///
@@ -217,8 +216,8 @@ pub fn translate(command: &Command) -> Action {
             timeout_ms: *timeout_ms,
         },
         Command::JoinQueue { .. } => Action::Unsupported { reason: NO_QUEUE },
-        Command::StartTranscription { .. } => Action::Unsupported {
-            reason: NO_TRANSCRIPTION,
+        Command::StartTranscription { summarise } => Action::StartTranscription {
+            summarise: *summarise,
         },
         Command::StartVoiceBot {
             bot,
@@ -400,21 +399,20 @@ mod tests {
         }
     }
 
-    /// Until the adapter half exists, a Transcribe step is refused with a reason that says which half is
-    /// missing. The executor answers this refusal by taking the block's `failed` port, so the call is
-    /// unharmed — that behaviour is asserted in the flow crate, beside the executor that decides it.
+    /// A Transcribe step is carried out, and the step's own summary setting is what reaches the adapter.
+    ///
+    /// **Both values, because that field is the whole of what this translation carries.** Asserting only
+    /// that the command is no longer refused would pass just as well against a translation that dropped
+    /// `summarise` — and a dropped `summarise` is a call nobody summarised, which reads as a working
+    /// transcription from everywhere except the one setting somebody asked for.
     #[test]
-    fn transcribing_is_refused_with_a_reason_that_says_what_is_missing() {
+    fn transcribing_is_carried_out_and_carries_the_steps_summary_setting() {
         for summarise in [false, true] {
-            match translate(&Command::StartTranscription { summarise }) {
-                Action::Unsupported { reason } => {
-                    assert!(reason.contains("transcrib"), "{reason}");
-                    // It must say what is missing, not only that something is. An operator reading this
-                    // in a log needs to know the flow is right and the plumbing is not.
-                    assert!(reason.contains("media tee"), "{reason}");
-                }
-                other => panic!("transcription should be refused, got {other:?}"),
-            }
+            assert_eq!(
+                translate(&Command::StartTranscription { summarise }),
+                Action::StartTranscription { summarise },
+                "summarise = {summarise}"
+            );
         }
     }
 

@@ -396,10 +396,12 @@ pub async fn endpoint(database: &Database, tenant: &TenantId) -> Result<Option<E
         return Ok(None);
     };
     let stored: String = row.get(0);
-    Endpoint::parse(&stored).map(Some).map_err(|error| Error::Corrupt {
-        what: "transcriber",
-        reason: error.to_string(),
-    })
+    Endpoint::parse(&stored)
+        .map(Some)
+        .map_err(|error| Error::Corrupt {
+            what: "transcriber",
+            reason: error.to_string(),
+        })
 }
 
 /// Which credential authorises reading a brief and posting a transcript for `tenant`'s sessions.
@@ -457,12 +459,12 @@ pub async fn open_session(
 ) -> Result<String> {
     let token = crate::password::random_hex(SESSION_TOKEN_BYTES)?;
     let expires_at = now
-        .checked_add(jiff::SignedDuration::try_from(SESSION_LIFETIME).map_err(|_| {
-            Error::Corrupt {
+        .checked_add(
+            jiff::SignedDuration::try_from(SESSION_LIFETIME).map_err(|_| Error::Corrupt {
                 what: "transcription session",
                 reason: "its lifetime is not a duration".to_owned(),
-            }
-        })?)
+            })?,
+        )
         .map_err(|_| Error::Corrupt {
             what: "transcription session",
             reason: "its expiry is out of range".to_owned(),
@@ -572,7 +574,7 @@ mod tests {
                 .is_none()
         );
         assert!(
-            checked_secret(Some(&TranscriberSecret::new(&"s".repeat(MIN_SECRET_CHARS))))
+            checked_secret(Some(&TranscriberSecret::new("s".repeat(MIN_SECRET_CHARS))))
                 .expect("accepted")
                 .is_some()
         );

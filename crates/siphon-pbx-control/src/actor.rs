@@ -105,6 +105,36 @@ pub enum CallInput {
     /// on the call then do — so this is answered by the call's actor beside the flow rather than
     /// through it. It leaves the call exactly as it was, whichever way it is answered.
     TransferRequested(crate::transfer::Requested),
+    /// The media engine has the transcriber's socket open and is copying the call's audio to it, in this
+    /// shape. Not a flow event: the flow was told the transcription started when the verb was accepted,
+    /// which is also when the engine had already dialled the socket.
+    TeeAttached {
+        stream_id: String,
+        /// `both`, `caller` or `callee`. The engine degrades a `both` to `caller` on a call that has only
+        /// one party, so this is how a caller-only copy is told from a conversation.
+        direction: String,
+        /// 1 or 2. Two is the caller and the callee interleaved, which is what makes a transcript's
+        /// speaker labels structural; one is the two of them summed, which cannot be taken apart again.
+        channels: u8,
+        sample_rate: u32,
+    },
+    /// The copy stopped, and what the engine counted while it ran. Not a flow event either: by the time
+    /// this arrives the flow is long past the Transcribe step, and there is no port for it to take.
+    TeeEnded {
+        /// `detached`, `server_closed`, `server_stopped`, `call_ended` or `transport_error`.
+        reason: String,
+        /// Whether it ended for a reason nothing asked for. The engine's own judgement, and the
+        /// difference between a bridge taking the tee down on purpose and a transcriber that fell over
+        /// halfway through a conversation.
+        unexpected: bool,
+        /// Wire frames the engine handed to the socket. **The one independent number that says the copy
+        /// carried audio**, and the reason this input exists: a tee that attached and streamed nothing
+        /// looks exactly like one that worked from everywhere else in this process.
+        frames_sent: u64,
+        /// Frames dropped because the transcriber could not keep up. The call was never affected, but a
+        /// transcript with holes in it is explained by this and by nothing else on the call.
+        frames_dropped: u64,
+    },
 }
 
 /// A call siphon-sip handed over, read and ready for its actor.
@@ -135,6 +165,11 @@ pub struct Services {
     /// built in the supervisor because the store is one per process and the supervisor is rebuilt on
     /// every reconnect.
     pub presence: crate::presence::Presence,
+    /// Where a transcribed call's audio goes, and the session that names the call to whatever is there.
+    /// Not shared with the API the way the voice sessions are, because a transcription session is a row:
+    /// a transcript arrives after the call has ended, so a session held in memory would be gone exactly
+    /// when it was needed. See `siphon_pbx_core::transcribers`.
+    pub transcription: Arc<dyn crate::transcription::Transcription>,
 }
 
 /// How a call ended.
@@ -396,6 +431,8 @@ pub async fn run(
         recording: None,
         voice: None,
         bot_attached: false,
+        transcribing: None,
+        media_intent_to_reapply: false,
         inputs,
         caller_number: handover.call.caller_number.clone(),
         caller_name: handover.call.caller_name.clone(),
@@ -451,6 +488,69 @@ pub async fn run(
                             .await;
                         continue;
                     }
+                    // The transcriber's socket is open and the engine has settled the wire shape. Logged
+                    // rather than given to the flow, which was told the transcription started when the
+                    // verb was accepted — and the verb is accepted only after the engine has dialled the
+                    // socket, so there is nothing later to wait for.
+                    //
+                    // **The shape is the content of this line.** `direction=caller channels=1` is the
+                    // engine saying this copy carries one party, which is what it degrades a `both` to on
+                    // a call that has only one — so a transcript with no callee in it is explained here
+                    // and nowhere else.
+                    Some(CallInput::TeeAttached {
+                        ref stream_id,
+                        ref direction,
+                        channels,
+                        sample_rate,
+                    }) => {
+                        tracing::info!(
+                            sip_call_id,
+                            stream_id,
+                            direction,
+                            channels,
+                            sample_rate,
+                            "the media engine opened the transcriber's socket and is copying the call's \
+                             audio to it"
+                        );
+                        continue;
+                    }
+                    // What the engine counted while the copy ran. `frames_sent` is the only independent
+                    // evidence anywhere that the audio actually left, which is why it is logged on every
+                    // end and not only on a bad one: a tee that attaches and streams nothing reads as
+                    // healthy from every other vantage point in this process.
+                    Some(CallInput::TeeEnded {
+                        ref reason,
+                        unexpected,
+                        frames_sent,
+                        frames_dropped,
+                    }) => {
+                        if unexpected {
+                            tracing::error!(
+                                sip_call_id,
+                                reason,
+                                frames_sent,
+                                frames_dropped,
+                                "the copy of the call's audio stopped before the call did, so the \
+                                 transcript will cover only part of the conversation"
+                            );
+                        } else {
+                            tracing::info!(
+                                sip_call_id,
+                                reason,
+                                frames_sent,
+                                frames_dropped,
+                                "the copy of the call's audio ended"
+                            );
+                        }
+                        // The engine has taken it down, whoever asked. Recorded so a re-issue after a
+                        // bridge does not detach a tee that is already gone — and so one that is not
+                        // gone is detached before a second is attached, which is the 0.11.0 replace
+                        // hazard this flag exists for.
+                        if let Some(transcription) = &mut calling.transcribing {
+                            transcription.attached = false;
+                        }
+                        continue;
+                    }
                     Some(CallInput::RecordingFinished { failed: true, .. }) => Event::CommandFailed {
                         reason: "the media engine could not finish the voicemail recording".to_owned(),
                     },
@@ -486,6 +586,9 @@ pub async fn run(
                 }
             }
         };
+        // Before the flow hears about the answer, because the copy of a conversation should start at the
+        // beginning of it rather than after whatever the flow does next.
+        calling.reapply_media_intent_after_a_bridge().await;
         let commands = executor.handle(services.clock.now(), event, directory.as_ref());
         calling
             .carry_out(&mut executor, commands, services, &directory, &tenant)
@@ -591,6 +694,21 @@ struct Calling<'a> {
     /// Conflating the two made a second voice block look like a call answered with no bot at all, and it
     /// took the refusal meant for a flow that plays a prompt first.
     bot_attached: bool,
+    /// The transcription this call is having, once a Transcribe step has started one. A per-call media
+    /// intent that outlives the step: the flow leaves by `next` and the copy runs to the end of the call,
+    /// which is what `siphon_pbx_flow::model::Transcribe` means by "from here on" and what the validator's
+    /// `BotUnderATranscript` walk spreads along every edge below it.
+    transcribing: Option<ActiveTranscription>,
+    /// Whether a bridge has just formed and this call's standing media intents have to be put back.
+    ///
+    /// **The shared mechanism, not the tee's own flag.** A bridge re-offers the caller's media onto a
+    /// fresh engine call-id and siphon-sip's own plan takes every tap off the legs first
+    /// (`bridge_media_plan` → `MediaStep::DetachTee`, siphon-sip 1.12.0 `src/b2bua/bridge.rs:531`), so
+    /// anything riding the relay is gone the moment two parties are joined. Set by
+    /// [`Calling::answer_event`], which is the one place every kind of dial reports its answer, and
+    /// consumed once by [`Calling::reapply_media_intent_after_a_bridge`]. Anything else that has to
+    /// survive a bridge belongs in that method beside the tee rather than in a mechanism of its own.
+    media_intent_to_reapply: bool,
     /// The sending half of this call's own mailbox, so a voice session's reports can be carried into it.
     inputs: mpsc::Sender<CallInput>,
     caller_number: String,
@@ -605,6 +723,20 @@ struct Calling<'a> {
     caller_origin: CallerOrigin,
     final_code: Option<u16>,
     unsupported: Vec<&'static str>,
+}
+
+/// A transcription under way: where the copy goes, and whether it is going there now.
+struct ActiveTranscription {
+    /// The address the engine dials, kept for the whole call so the tee can be re-issued after a bridge
+    /// has taken it down. The same session token either side of that, deliberately: the transcript
+    /// belongs to the call rather than to one stretch of its audio, and minting a second session would
+    /// post two transcripts of the same conversation.
+    ws_uri: String,
+    /// Whether this side believes a tee is attached right now. Needed because attaching twice without a
+    /// detach in between leaves the *new* tee silent at siphon-rtp 0.11.0 — the replace tears down after
+    /// the new sinks are installed, and both carry the same `tee-<call-id>` tag — so a re-issue detaches
+    /// first whenever this is true, rather than leaning on the engine's documented replace.
+    attached: bool,
 }
 
 struct ActiveRecording {
@@ -850,6 +982,18 @@ impl Calling<'_> {
         // re-pointed its media off the anchor onto the pair. Either way there is no anchor left for a
         // further ring to bridge onto.
         self.anchored = false;
+        // And the same re-pointing takes every tap off the relay, so whatever was riding it has to be put
+        // back now the two parties are joined. Flagged here rather than acted on here because putting it
+        // back is a control verb and this is not an async function — and because this is the one place
+        // every kind of dial reports its answer, so a new kind of dial cannot forget.
+        //
+        // **Safe to do on this event, and that is a fact about siphon-sip rather than a hope.**
+        // `DialAnswered` is published by `BridgedReporter::bridged`, which is reached from
+        // `dial_bridge_settled`'s success arm — "told synchronously once it is bridged, before the
+        // bridge's `ChannelBridged`" (siphon-sip 1.12.0, `src/control/sip_adapter/dial_bridge.rs:363`).
+        // So the bridge's own media plan, `DetachTee` included, has already run by the time this is set,
+        // and a tee attached from here cannot be torn down by it.
+        self.media_intent_to_reapply = true;
         self.final_code = Some(200);
         match self.dialling {
             Some(Dialling::Divert) => Event::DivertAnswered,
@@ -1435,6 +1579,10 @@ impl Calling<'_> {
                 self.release_voice(services);
                 Step::Next
             }
+            Action::StartTranscription { summarise } => {
+                self.start_transcription(summarise, executor, services, directory, tenant)
+                    .await
+            }
             // Nothing to take back if nothing took it. A bot that could not be reached, or one that
             // refused the call, leaves the flow asking all the same — it cannot know — and asking the
             // engine to detach a bridge that was never attached would be a verb refused on every such
@@ -1638,7 +1786,7 @@ impl Calling<'_> {
                 .collect(),
             deadline_secs: u16::try_from(timeout_ms / 1000).unwrap_or(u16::MAX),
         };
-        let ws_uri = endpoint.for_call(&token);
+        let ws_uri = endpoint.for_call(token.as_str());
         // A bot already on the line loses its session before the new one opens, so a late report from the
         // outgoing bot cannot be read as the incoming one's. Whether it is a re-point is a property of the
         // leg, not of the session: the previous block's session was closed when the flow left it.
@@ -1710,6 +1858,188 @@ impl Calling<'_> {
                     directory,
                 )
             }
+        }
+    }
+
+    /// Start copying this call's audio to the organisation's transcriber.
+    ///
+    /// **The step is the consent and the only consent.** Nothing reaches a transcriber unless a flow the
+    /// call ran through has a Transcribe step in it; there is no organisation-wide setting that turns it
+    /// on, and configuring a transcriber transcribes nothing by itself.
+    ///
+    /// Every failure takes the block's `failed` port rather than ending the call: an organisation that has
+    /// configured no transcriber is the ordinary case, and a transcript is a record *of* a call rather
+    /// than a part of it, so there is nothing here worth a caller's call. The reason goes in the trace, so
+    /// an operator reading the call afterwards sees which of the several it was rather than only that it
+    /// did not happen.
+    async fn start_transcription(
+        &mut self,
+        summarise: bool,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+        tenant: &TenantId,
+    ) -> Step {
+        let ws_uri = match services
+            .transcription
+            .start(tenant, self.sip_call_id, summarise)
+            .await
+        {
+            Ok(Some(ws_uri)) => ws_uri,
+            Ok(None) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    "the organisation has configured no transcriber, so the call is not transcribed and \
+                     the step takes its failed port"
+                );
+                return self.not_transcribed(
+                    "no transcriber is configured for the organisation",
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %error,
+                    "a transcription session could not be opened"
+                );
+                return self.not_transcribed(
+                    &format!("a transcription session could not be opened: {error}"),
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+        };
+        // Nothing should be attached here — a Transcribe step reached twice on one call is a flow nobody
+        // draws, and the session above is a fresh one either way — but attaching over a live tee leaves
+        // the new one silent at 0.11.0, which is a failure with no symptom. So it is detached first if
+        // this side thinks there is one, and the detach's own failure is not fatal: the attach that
+        // follows is what the flow is waiting on.
+        self.detach_tee_if_attached().await;
+        match self.control.attach_tee(ws_uri.clone()).await {
+            Ok(()) => {
+                self.transcribing = Some(ActiveTranscription {
+                    ws_uri,
+                    attached: true,
+                });
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    summarise,
+                    "a copy of the call's audio is on its way to the transcriber"
+                );
+                // Answered here rather than left to arrive: siphon-sip accepts `stream_start` only once
+                // the engine has dialled the socket, so by this line the copy is genuinely running and
+                // there is nothing later that would confirm it. The executor's own
+                // `TRANSCRIPTION_START_MS` timer stays as the backstop for an adapter that answers
+                // nothing at all, and is never armed on this path because this answer replaces the rest
+                // of the batch it was in.
+                Step::Restart(executor.handle(
+                    services.clock.now(),
+                    Event::TranscriptionStarted,
+                    directory,
+                ))
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %error,
+                    "the call's audio could not be copied to the transcriber"
+                );
+                self.not_transcribed(
+                    &format!("the media engine would not copy the call's audio: {error}"),
+                    executor,
+                    services,
+                    directory,
+                )
+            }
+        }
+    }
+
+    /// Take the Transcribe block's `failed` port, with `reason` for the trace and the call log.
+    fn not_transcribed(
+        &self,
+        reason: &str,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+    ) -> Step {
+        Step::Restart(executor.handle(
+            services.clock.now(),
+            Event::TranscriptionUnavailable {
+                reason: reason.to_owned(),
+            },
+            directory,
+        ))
+    }
+
+    /// Put back the standing media intents a bridge has just taken off the relay.
+    ///
+    /// **This is the whole of what makes a conversation transcribable, and it is worth being exact about
+    /// why.** A tee on the anchored leg carries the caller alone — the engine degrades `direction: both`
+    /// to caller-only on a call with one party, and sends no comfort silence for a leg that is not there
+    /// (siphon-rtp 0.11.0). So the two-party audio only ever exists after the bridge, and the bridge is
+    /// precisely what siphon-sip's own plan detaches the tee for. Re-issuing it here is not a repair of
+    /// something that went wrong: it is the only moment a transcript of a conversation can begin.
+    ///
+    /// A failure is loud and the call carries on. The flow is long past the Transcribe step and has no
+    /// port left to take, so there is nothing to route — but a transcript that silently covers only the
+    /// greeting would read as a transcript of the call, which is the one outcome worth an `error!`.
+    async fn reapply_media_intent_after_a_bridge(&mut self) {
+        if !std::mem::take(&mut self.media_intent_to_reapply) {
+            return;
+        }
+        let Some(ws_uri) = self
+            .transcribing
+            .as_ref()
+            .map(|transcription| transcription.ws_uri.clone())
+        else {
+            return;
+        };
+        self.detach_tee_if_attached().await;
+        match self.control.attach_tee(ws_uri).await {
+            Ok(()) => {
+                if let Some(transcription) = &mut self.transcribing {
+                    transcription.attached = true;
+                }
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    "the copy of the call's audio is running again now the two parties are joined, so \
+                     the transcript covers the conversation and not only what came before it"
+                );
+            }
+            Err(error) => tracing::error!(
+                sip_call_id = self.sip_call_id,
+                %error,
+                "the copy of the call's audio could not be restarted after the call was bridged, so the \
+                 transcript will cover only what came before the two parties were joined"
+            ),
+        }
+    }
+
+    /// Take the tee off, if this side believes one is on. Never fatal: a detach exists to make room for
+    /// an attach, and the attach is what anything waiting actually cares about.
+    async fn detach_tee_if_attached(&mut self) {
+        let attached = self
+            .transcribing
+            .as_ref()
+            .is_some_and(|transcription| transcription.attached);
+        if !attached {
+            return;
+        }
+        match self.control.detach_tee().await {
+            Ok(()) => {}
+            Err(error) => tracing::warn!(
+                sip_call_id = self.sip_call_id,
+                %error,
+                "the previous copy of the call's audio could not be stopped; attaching the next one over \
+                 it would leave it silent, so this is worth knowing if the transcript is short"
+            ),
+        }
+        if let Some(transcription) = &mut self.transcribing {
+            transcription.attached = false;
         }
     }
 
@@ -1991,6 +2321,13 @@ impl Calling<'_> {
             Some(CallInput::TransferRequested(_)) => Event::CommandFailed {
                 reason: "a transfer request reached the flow".to_owned(),
             },
+            // Likewise. A tee is a record of the call rather than a part of it, so neither its start nor
+            // its end is ever a decision for the flow; both are logged where they arrive.
+            Some(CallInput::TeeAttached { .. } | CallInput::TeeEnded { .. }) => {
+                Event::CommandFailed {
+                    reason: "unexpected media tee notification".to_owned(),
+                }
+            }
             None => Event::CommandFailed {
                 reason: "the control connection closed".to_owned(),
             },
@@ -2606,6 +2943,11 @@ mod tests {
         /// the wire that distinguishes our answer from the `603 Decline` siphon-sip sends itself when
         /// the decision deadline expires.
         RejectRefer(u16, &'static str),
+        /// A copy of the call's audio started, to this address. The address is carried because the
+        /// session token is in it, and the same token either side of a bridge is what makes the two
+        /// stretches one transcript rather than two.
+        AttachTee(String),
+        DetachTee,
     }
 
     /// What a scripted ring leads to, delivered as the ring event after a successful dial.
@@ -2680,6 +3022,17 @@ mod tests {
         /// survive it: the phone goes unanswered by us and siphon-sip's own deadline answers it, which
         /// is not the call's problem and must not be made into one.
         reject_refer: Option<VerbError>,
+        /// Where the organisation's transcriber is. `None` is an organisation that has configured none,
+        /// which is the ordinary state and makes a Transcribe step take its failed port.
+        transcriber: Option<&'static str>,
+        /// The transcriber is configured but a session cannot be opened for it (the database is away).
+        /// A different outcome from having none, and the reason these are two fields.
+        transcriber_fails: bool,
+        attach_tee: Option<VerbError>,
+        detach_tee: Option<VerbError>,
+        /// What the media engine says once a tee is attached, delivered as this call's inputs: the
+        /// `WsTeeStarted` / `WsTeeEnded` pair, in the order the rail sends them.
+        after_tee: Vec<Vec<CallInput>>,
     }
 
     struct FakeControl {
@@ -2703,6 +3056,9 @@ mod tests {
         attach_bot: Result<(), VerbError>,
         detach_bot: Result<(), VerbError>,
         after_bot: Mutex<Vec<CallInput>>,
+        attach_tee: Result<(), VerbError>,
+        detach_tee: Result<(), VerbError>,
+        after_tee: Mutex<std::collections::VecDeque<Vec<CallInput>>>,
     }
 
     impl FakeControl {
@@ -2728,6 +3084,9 @@ mod tests {
                 attach_bot: plan.attach_bot.clone().map_or(Ok(()), Err),
                 detach_bot: plan.detach_bot.clone().map_or(Ok(()), Err),
                 after_bot: Mutex::new(plan.after_bot.clone()),
+                attach_tee: plan.attach_tee.clone().map_or(Ok(()), Err),
+                detach_tee: plan.detach_tee.clone().map_or(Ok(()), Err),
+                after_tee: Mutex::new(plan.after_tee.clone().into()),
             }
         }
 
@@ -2750,6 +3109,17 @@ mod tests {
                 .into_iter()
                 .filter_map(|verb| match verb {
                     Verb::Reject(code, phrase) => Some((code, phrase)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The addresses the engine was told to copy the call's audio to, in order.
+        fn tee_addresses(&self) -> Vec<String> {
+            self.verbs()
+                .into_iter()
+                .filter_map(|verb| match verb {
+                    Verb::AttachTee(ws_uri) => Some(ws_uri),
                     _ => None,
                 })
                 .collect()
@@ -3005,6 +3375,38 @@ mod tests {
             Box::pin(async move { result })
         }
 
+        fn attach_tee(&self, ws_uri: String) -> VerbFuture<'_> {
+            self.record(Verb::AttachTee(ws_uri));
+            let result = self.attach_tee.clone();
+            // What the rail sends back for a tee the engine took: the shape it settled on, and later what
+            // it counted. **Scripted per attach, not once per call, and that is the whole point of the
+            // queue**: a tee on the anchored leg is caller-only mono and the one after the bridge is
+            // stereo, so a fake that answered the same shape twice would hide the only difference that
+            // matters here.
+            let follow = if result.is_ok() {
+                self.after_tee
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let events = self.events.clone();
+            Box::pin(async move {
+                for event in follow {
+                    let _ = events.send(event).await;
+                }
+                result
+            })
+        }
+
+        fn detach_tee(&self) -> VerbFuture<'_> {
+            self.record(Verb::DetachTee);
+            let result = self.detach_tee.clone();
+            Box::pin(async move { result })
+        }
+
         fn dial(
             &self,
             aors: Vec<String>,
@@ -3125,6 +3527,56 @@ mod tests {
                 } else {
                     Ok(recordings::Saved::Message { duration_ms: 1500 })
                 }
+            })
+        }
+    }
+
+    /// Where the organisation's transcriber is, and what every Transcribe step asked it for.
+    ///
+    /// Records rather than only answers, because `summarise` is the one field of a flow's step that has to
+    /// reach the transcriber and nothing else on the call carries it: a session opened without it looks
+    /// identical from every other vantage point and produces a call nobody summarised.
+    struct FakeTranscription {
+        endpoint: Option<&'static str>,
+        fails: bool,
+        opened: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl FakeTranscription {
+        /// Every session opened, as (the call it names, whether a summary was asked for).
+        fn opened(&self) -> Vec<(String, bool)> {
+            self.opened
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl crate::transcription::Transcription for FakeTranscription {
+        fn start<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            sip_call_id: &'a str,
+            summarise: bool,
+        ) -> crate::transcription::StartFuture<'a> {
+            Box::pin(async move {
+                if self.fails {
+                    return Err(siphon_pbx_core::Error::Invalid(
+                        "the database is away".to_owned(),
+                    ));
+                }
+                let Some(endpoint) = self.endpoint else {
+                    return Ok(None);
+                };
+                self.opened
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((sip_call_id.to_owned(), summarise));
+                // One token per call and never one per attach: the same address is what a re-issue after a
+                // bridge dials, so the two stretches of audio are one transcript.
+                Ok(Some(format!(
+                    "{endpoint}?call={{call_id}}&session=session-for-{sip_call_id}"
+                )))
             })
         }
     }
@@ -4308,6 +4760,394 @@ mod tests {
         )
     }
 
+    /// Greeting, then start transcribing, then ring a group. The shape a conversation is transcribed in:
+    /// the step needs a call that already has audio, and the only two-party audio there is exists after
+    /// the ring is bridged onto the caller the greeting answered.
+    fn greeting_then_transcribe_then_ring(extensions: &[&str], summarise: bool) -> Flow {
+        flow(
+            vec![
+                node(
+                    "welcome",
+                    Block::Announcement(Announcement {
+                        prompt: PromptId::from("welcome"),
+                    }),
+                ),
+                node(
+                    "listen",
+                    Block::Transcribe(siphon_pbx_flow::model::Transcribe { summarise }),
+                ),
+                node(
+                    "desk",
+                    Block::RingGroup(siphon_pbx_flow::model::RingGroup {
+                        extensions: extensions.iter().map(|at| ExtensionId::from(*at)).collect(),
+                        strategy: siphon_pbx_flow::model::RingStrategy::All,
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "welcome"),
+                edge("welcome", port::NEXT, "listen"),
+                // Both of the step's ports reach the ring, so the call is rung whether or not it is
+                // transcribed. That is what lets an assertion tell "transcribed" from "not transcribed"
+                // without the two also differing in whether anybody's phone rang at all.
+                edge("listen", port::NEXT, "desk"),
+                edge("listen", port::FAILED, "desk"),
+                edge("desk", port::NO_ANSWER, "bye"),
+                edge("desk", port::BUSY, "bye"),
+                edge("desk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    const TRANSCRIBER: &str = "wss://transcribe.example.invalid/calls";
+
+    /// What the rail says after a tee on the one anchored leg: the engine degrades `direction: both` to
+    /// caller-only and forces mono, because there is no second party to interleave.
+    fn tee_on_one_leg() -> Vec<CallInput> {
+        vec![CallInput::TeeAttached {
+            stream_id: "tee-1".to_owned(),
+            direction: "caller".to_owned(),
+            channels: 1,
+            sample_rate: 8_000,
+        }]
+    }
+
+    /// What the rail says when the bridge takes that tee down: an orderly end, with what it carried.
+    fn tee_taken_down_by_the_bridge() -> CallInput {
+        CallInput::TeeEnded {
+            reason: "detached".to_owned(),
+            unexpected: false,
+            frames_sent: 120,
+            frames_dropped: 0,
+        }
+    }
+
+    /// What the rail says after the tee that runs on the bridged pair: both parties, interleaved.
+    fn tee_on_the_conversation() -> Vec<CallInput> {
+        vec![CallInput::TeeAttached {
+            stream_id: "tee-1".to_owned(),
+            direction: "both".to_owned(),
+            channels: 2,
+            sample_rate: 8_000,
+        }]
+    }
+
+    /// The branches a ring that is answered and bridged reports, and the caller's own end after it.
+    fn a_phone_answers_and_the_caller_hangs_up() -> Vec<CallInput> {
+        vec![
+            branch_created("leg-1", "sip:201@office.test"),
+            branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
+            CallInput::Ended {
+                reason: "bye".to_owned(),
+            },
+        ]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_copy_of_the_calls_audio_is_reissued_once_the_two_parties_are_joined() {
+        // **The whole feature, in one assertion.** A tee on the anchored leg carries the caller alone —
+        // the engine has nothing else to interleave and says so (`direction=caller channels=1`) — and
+        // siphon-sip's own bridge plan detaches it when the phone is joined to the caller. So without the
+        // re-issue a "transcript of the call" is a transcript of the greeting, which is the worst shape
+        // this could fail in: every counter reads healthy and the transcript reads complete.
+        let finished = run_call(
+            Lookup::Live(greeting_then_transcribe_then_ring(&["201"], false)),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                after_tee: vec![
+                    // The first attach: one party, then the bridge takes it away.
+                    {
+                        let mut events = tee_on_one_leg();
+                        events.push(tee_taken_down_by_the_bridge());
+                        events
+                    },
+                    // The second: the conversation.
+                    tee_on_the_conversation(),
+                ],
+                branches: a_phone_answers_and_the_caller_hangs_up(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.tee_addresses.len(),
+            2,
+            "the copy has to be started again after the bridge, or the transcript covers only the \
+             greeting: {:?}",
+            finished.verbs
+        );
+        // **Both attaches name the same address, which is the same session token.** Two tokens would be
+        // two transcripts of one conversation, and whichever arrived second would replace the first.
+        assert_eq!(
+            finished.tee_addresses[0], finished.tee_addresses[1],
+            "a re-issue is the same session, not a new one"
+        );
+        assert_eq!(
+            finished.transcription_sessions.len(),
+            1,
+            "one session per call, however many times its tee is attached: {:?}",
+            finished.transcription_sessions
+        );
+        // And the order: the second attach comes after the dial, not before it.
+        let order: Vec<usize> = finished
+            .verbs
+            .iter()
+            .enumerate()
+            .filter_map(|(at, verb)| match verb {
+                Verb::AttachTee(_) | Verb::Dial(..) => Some(at),
+                _ => None,
+            })
+            .collect();
+        let [first_tee, dial, second_tee] = order.as_slice() else {
+            panic!("expected attach, dial, attach — got {:?}", finished.verbs);
+        };
+        assert!(
+            first_tee < dial && dial < second_tee,
+            "the re-issue belongs after the bridge: {:?}",
+            finished.verbs
+        );
+        // The call itself is unaffected: the phone rang, answered, and the call is recorded as answered.
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tee_the_engine_has_not_taken_down_is_detached_before_the_next_is_attached() {
+        // The siphon-rtp 0.11.0 replace hazard: attaching over a live tee tears the new sinks down with
+        // the old one's, because both carry the same `tee-<call-id>` tag — so the new socket gets its
+        // `start` frame and then silence. Here the rail never says the first tee ended, so this side
+        // still believes it is attached and has to take it off before re-issuing.
+        let finished = run_call(
+            Lookup::Live(greeting_then_transcribe_then_ring(&["201"], false)),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                // No `TeeEnded` on the first attach.
+                after_tee: vec![tee_on_one_leg(), tee_on_the_conversation()],
+                branches: a_phone_answers_and_the_caller_hangs_up(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let tee_verbs: Vec<&Verb> = finished
+            .verbs
+            .iter()
+            .filter(|verb| matches!(verb, Verb::AttachTee(_) | Verb::DetachTee))
+            .collect();
+        assert!(
+            matches!(
+                tee_verbs.as_slice(),
+                [Verb::AttachTee(_), Verb::DetachTee, Verb::AttachTee(_)]
+            ),
+            "a live tee must be taken off before another is put on: {tee_verbs:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tee_the_engine_already_took_down_is_not_detached_again() {
+        // The positive control for the test above, and the reason this side tracks what it believes
+        // rather than detaching unconditionally: the bridge's own plan has already taken the tee off, the
+        // rail said so, and a detach here would be a verb issued against nothing.
+        let finished = run_call(
+            Lookup::Live(greeting_then_transcribe_then_ring(&["201"], false)),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                after_tee: vec![
+                    {
+                        let mut events = tee_on_one_leg();
+                        events.push(tee_taken_down_by_the_bridge());
+                        events
+                    },
+                    tee_on_the_conversation(),
+                ],
+                branches: a_phone_answers_and_the_caller_hangs_up(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            !finished.verbs.contains(&Verb::DetachTee),
+            "nothing to detach once the engine has said the tee ended: {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.tee_addresses.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_session_a_transcribe_step_opens_names_its_call_and_carries_its_summary_setting() {
+        // `summarise` is the one field of the step that has to reach the transcriber, and nothing else on
+        // the call carries it. Both values, in one test: an assertion on `true` alone would pass just as
+        // well against code that hard-coded it.
+        for summarise in [false, true] {
+            let finished = run_call(
+                Lookup::Live(greeting_then_transcribe_then_ring(&["201"], summarise)),
+                handover(Some(NUMBER)),
+                Plan {
+                    transcriber: Some(TRANSCRIBER),
+                    ring: Some(RingResult::NoAnswer),
+                    after_tee: vec![tee_on_one_leg()],
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            assert_eq!(
+                finished.transcription_sessions,
+                vec![("e2e-1@example.invalid".to_owned(), summarise)],
+                "the session names the call and says whether a summary was asked for (summarise = \
+                 {summarise})"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_organisation_with_no_transcriber_takes_the_failed_port_and_the_call_carries_on() {
+        // The air-gap case, and the ordinary one: nothing configured transcribes nothing, and the call is
+        // completely unaffected. Asserted against its own positive control below rather than alone —
+        // "no tee was attached" passes identically on a build where the step does nothing at all.
+        let without = run_call(
+            Lookup::Live(greeting_then_transcribe_then_ring(&["201"], false)),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: None,
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(without.tee_addresses.len(), 0);
+        assert!(without.transcription_sessions.is_empty());
+        // The call still ran its flow to the end: the greeting played and the phone was rung.
+        assert_eq!(without.prompts_played, vec![PromptId::from("welcome")]);
+        assert_eq!(without.dials, vec![vec!["sip:201@office.test".to_owned()]]);
+        let [record] = without.records.as_slice() else {
+            panic!("expected one record, got {:?}", without.records);
+        };
+        assert!(
+            record.trace.iter().any(|entry| matches!(
+                &entry.step,
+                siphon_pbx_flow::executor::Step::Note { text }
+                    if text.contains("no transcriber is configured")
+            )),
+            "the trace has to say which of the several reasons it was: {:#?}",
+            record.trace
+        );
+        // The control: the identical flow with a transcriber configured does attach one. Without this
+        // the assertions above hold just as well with the whole feature removed.
+        let with = run_call(
+            Lookup::Live(greeting_then_transcribe_then_ring(&["201"], false)),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                ring: Some(RingResult::NoAnswer),
+                after_tee: vec![tee_on_one_leg()],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(with.tee_addresses.len(), 1);
+        assert_eq!(with.dials, without.dials, "both calls rang the same phone");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_media_engine_that_will_not_copy_the_audio_takes_the_failed_port_and_says_so() {
+        // A transcriber that is configured and cannot be reached: the engine refuses the attach, because
+        // dialling the transcriber's socket is part of accepting the verb. The call carries on — a
+        // transcript is a record of a call rather than a part of it — and the trace carries the engine's
+        // own words rather than "something failed".
+        let finished = run_call(
+            Lookup::Live(greeting_then_transcribe_then_ring(&["201"], false)),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                attach_tee: Some(VerbError::Refused {
+                    code: "unavailable".to_owned(),
+                    message: "dial wss://transcribe.example.invalid/calls: connection refused"
+                        .to_owned(),
+                }),
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        // It was tried, and the call went on anyway.
+        assert_eq!(finished.tee_addresses.len(), 1);
+        assert_eq!(finished.dials, vec![vec!["sip:201@office.test".to_owned()]]);
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            record.trace.iter().any(|entry| matches!(
+                &entry.step,
+                siphon_pbx_flow::executor::Step::Note { text } if text.contains("connection refused")
+            )),
+            "the engine's own words belong in the trace: {:#?}",
+            record.trace
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transcriber_that_cannot_be_asked_about_is_not_the_same_as_having_none() {
+        // A configured transcriber whose session cannot be opened — the database is away. It takes the
+        // same port as having none, because from the flow's point of view they are the same thing, but
+        // the trace has to name something to fix rather than something that is normal.
+        let finished = run_call(
+            Lookup::Live(greeting_then_transcribe_then_ring(&["201"], false)),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                transcriber_fails: true,
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.tee_addresses.len(),
+            0,
+            "nothing is dialled when there is no session to name the call"
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        let trace = format!("{:?}", record.trace);
+        assert!(
+            trace.contains("session could not be opened") && trace.contains("database is away"),
+            "this has to read differently from an organisation that configured none: {trace}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_with_no_transcribe_step_copies_nothing_even_with_a_transcriber_configured() {
+        // The consent rule, held against the code rather than stated in a doc comment: the step is the
+        // only thing that starts a transcription, and configuring a transcriber starts none.
+        let finished = run_call(
+            Lookup::Live(greeting_then_ring_group(&["201"])),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                branches: a_phone_answers_and_the_caller_hangs_up(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.tee_addresses.len(), 0);
+        assert!(finished.transcription_sessions.is_empty());
+        // And the bridge still happened, so this is not a call that simply did not get that far.
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_ring_after_a_prompt_bridges_the_caller_the_prompt_answered() {
         // The live fault, in the one argument that caused it. The greeting answers and anchors the
@@ -4942,6 +5782,12 @@ mod tests {
         prompts_played: Vec<PromptId>,
         records: Vec<CallRecord>,
         claims: Vec<(TenantId, String, jiff::Timestamp)>,
+        /// The addresses the media engine was told to copy the call's audio to, in order. Two on a call
+        /// whose conversation is transcribed: one for the anchored leg and one after the bridge.
+        tee_addresses: Vec<String>,
+        /// Every session a Transcribe step opened, as (the call it names, whether a summary was asked
+        /// for).
+        transcription_sessions: Vec<(String, bool)>,
     }
 
     async fn call(lookup: Lookup, handover: Handover) -> Finished {
@@ -4984,6 +5830,11 @@ mod tests {
             state: std::sync::Mutex::default(),
             refuse: plan.override_write_fails.clone(),
         });
+        let transcription = Arc::new(FakeTranscription {
+            endpoint: plan.transcriber,
+            fails: plan.transcriber_fails,
+            opened: Mutex::new(Vec::new()),
+        });
         let services = Services {
             recordings: Arc::new(FakeRecordings {
                 fail: plan.save_fails,
@@ -4999,6 +5850,8 @@ mod tests {
             // No notifier: a call's actor never touches dialog presence, which is driven by the
             // control plane's own application-level events and not by anything a call does here.
             presence: crate::presence::Presence::new(Arc::default(), None),
+            transcription: Arc::clone(&transcription)
+                as Arc<dyn crate::transcription::Transcription>,
         };
         let summary = run(handover, &control, mailbox, sender.clone(), &services).await;
         drop(sender);
@@ -5017,6 +5870,8 @@ mod tests {
             dial_out_callers: control.dial_out_callers(),
             dial_answer_handling: control.dial_answer_handling(),
             prompts_played: prompts.requested(),
+            tee_addresses: control.tee_addresses(),
+            transcription_sessions: transcription.opened(),
             records: history.records(),
             claims: history.claims(),
         }

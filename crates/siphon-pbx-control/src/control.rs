@@ -236,6 +236,50 @@ pub trait CallControl: Send + Sync + 'static {
     /// surfaces the engine's refusal rather than answering `ok` for the same reason. Only issued on a
     /// call that has a bot, so the engine's idempotent no-bridge case is not something a flow relies on.
     fn detach_bot(&self) -> VerbFuture<'_>;
+    /// Stream a **copy** of this call's audio to the service at `ws_uri`: both parties, as two
+    /// interleaved channels, for a transcript.
+    ///
+    /// A copy and nothing else. The call relays on untouched — nothing is re-keyed, nothing renegotiates,
+    /// and a tee that cannot keep up drops frames rather than holding the call up (`ws_tee_ended` carries
+    /// the count). So this never changes what either party hears, which is what lets a record of a call
+    /// be taken without becoming part of it.
+    ///
+    /// **Both channels, because attribution is structural.** `channels: 2` interleaves the two parties
+    /// instead of mixing them, so which of them said something comes from the channel the samples arrived
+    /// on rather than from a model's guess — channel 0 the caller, channel 1 the callee
+    /// ([`siphon_pbx_core::ai::transcript::Speaker`]). Mixing them to mono would be cheaper on the wire
+    /// and would make every segment's speaker a guess.
+    ///
+    /// **Two consequences of the engine's framing that shape everything above this.** A stereo frame is
+    /// emitted only when *both* legs have a full frame buffered, and no comfort silence is ever sent
+    /// (siphon-rtp 0.11.0, `crates/siphon-rtp-media/src/bridge/tee.rs`): a call with one party is
+    /// therefore not a quieter stereo stream but **caller-only mono**, which the engine degrades to by
+    /// itself. And nothing is sent before the two parties are joined. So a tee on the anchored leg carries
+    /// the caller alone, and the conversation is only ever teed by the tee that is running *after* the
+    /// bridge. See [`Self::attach_tee`]'s caller for why that means re-issuing it.
+    ///
+    /// No `profile` and no `sample_rate`. siphon-sip refuses `profile` on a tee outright — it belongs to a
+    /// takeover, which negotiates its own wire shape — and the rate is left to be the call's own, because
+    /// upsampling a narrowband telephone call puts no information into it that a recogniser can use.
+    /// Whatever the engine settles on is announced in the socket's own `start` frame and in
+    /// `ws_tee_started`, so nothing downstream has to assume it.
+    ///
+    /// **Issued only when this call has no tee.** The engine documents attaching twice as a replace, but
+    /// at 0.11.0 the replace detaches *after* the new sinks are attached and both carry the same
+    /// `tee-<call-id>` tag, so the teardown removes the sinks that were just installed and the new socket
+    /// gets its `start` frame and then silence. Nothing here relies on that path: the caller detaches
+    /// first whenever it believes a tee is attached.
+    ///
+    /// Refused while a bot holds the call's audio (`ws-takeover-call-is-held`), while a pcap capture or a
+    /// DTMF block holds the relay forward-only, and on a call pinned to opaque relay for a fax
+    /// (`fax-passthrough-needs-decoded-audio`).
+    fn attach_tee(&self, ws_uri: String) -> VerbFuture<'_>;
+    /// Stop streaming the copy, leaving the call itself untouched.
+    ///
+    /// Idempotent in the engine, but only issued on a call this side believes has a tee — for the same
+    /// reason [`Self::detach_bot`] is: a verb whose no-op case a flow relies on is a verb whose failure
+    /// nobody notices.
+    fn detach_tee(&self) -> VerbFuture<'_>;
 }
 
 /// Where the call came from, which decides how its caller's own leg is gated at the relay — whether the
