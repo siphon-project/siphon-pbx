@@ -11644,7 +11644,8 @@ fn organisation_routes() -> Vec<(&'static str, String)> {
             .replace("{version}", "1")
             .replace("{id}", "00000000-0000-4000-8000-000000000000")
             .replace("{message}", "00000000-0000-4000-8000-000000000001")
-            .replace("{code}", "*999");
+            .replace("{code}", "*999")
+            .replace("{position}", "1");
         assert!(!filled.contains('{'), "an unfilled parameter in {path}");
         for method in ["get", "post", "put", "delete"] {
             let call = format!("{method}(");
@@ -11690,8 +11691,16 @@ fn member_route(method: &str, path: &str) -> bool {
                 || path == format!("{message}/audio")
                 || path == "/api/v1/calls"
                 || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/transcript"
+                // A call's recording, on the same terms as its transcript: which calls a member may
+                // hear is the store's decision, and this only says the route does not turn them away
+                // for being a member.
+                || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/recording"
+                || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/recording/1"
         }
-        "DELETE" => path == message,
+        "DELETE" => {
+            path == message
+                || path == "/api/v1/calls/00000000-0000-4000-8000-000000000000/recording"
+        }
         _ => false,
     }
 }

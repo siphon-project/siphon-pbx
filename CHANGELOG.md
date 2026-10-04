@@ -154,6 +154,63 @@ All notable changes to siphon-pbx are documented here. The format follows
   with none stored has every transcript it posts refused, because nothing could then tell its posts from a
   stranger's. What a transcript carries is bounded and sorted on the way in, and nothing branches on it: a
   transcript is displayed and stored, never acted on.
+- **A call can be recorded, and its audio is kept against the call.** A new **Record** step in a flow
+  starts recording from that point on. It is the only switch: there is no organisation-wide setting, no
+  per-extension setting and no per-trunk setting that turns recording on, so the answer to "was this call
+  recorded, and why" is the flow the call took — which is versioned, immutable once published, and pinned
+  per call. A switch kept anywhere else would answer that question from state nobody can reconstruct
+  afterwards.
+
+  The step offers a **notice played to both parties before the recording starts**, because telling people
+  is a legal requirement in a great many places. It is offered and not forced: where the obligation falls,
+  and whom it binds, differ by jurisdiction and by who is calling whom, and a PBX that imposed an
+  announcement on a call that does not need one would be making a legal judgement it is not in a position
+  to make. The notice plays before the recording opens, so the recording holds the conversation and not the
+  notice about itself; a notice that could not be played takes the step's **not recorded** port rather than
+  recording anyway.
+
+  A recording is read back on the call in the call log, with a player, a download and a delete. An operator
+  acting as an organisation from the console sees that a call was recorded, in how many parts and of what
+  length, and **gets no player, no download and no delete** — the same line already drawn around voicemail
+  audio and transcripts. A member hears the recording of a call they placed, one their own phone answered,
+  or one that ended in a mailbox of theirs, and nothing else.
+
+  **The step answers the call**, because a recording is written from the media engine's own session for it
+  and an unanswered caller has none. A flow that records before it rings therefore rings by bridging a
+  phone onto that answer, so the caller hears this PBX's ringback rather than the phone's own, and is
+  billed from the Record step.
+
+  **A recorded call's audio arrives in parts, and that is the media engine's doing rather than a choice.**
+  A recording is attached to the engine's session for a call; joining a second party to an answered caller
+  replaces that session, which closes the recording. There is no verb that moves one and no append, so the
+  recording is asked for again against the new session and carries on as a new part. The parts are numbered
+  and play back to back, with a gap of about a second where the two were being connected — the console says
+  how many there are for exactly that reason. They are not stitched into one file: the parts can
+  legitimately differ in sample rate, so stitching would mean a resampler in the storage path, which is a
+  place for audio to be quietly ruined.
+
+  **A recording and a transcript can be on one call together; a recording and a voice bot cannot.** The
+  media engine refuses to hand a leg to a bot while something is reading that leg's audio, so a flow that
+  can reach a voice block with a recording already running is **refused at publish** rather than failing on
+  a live call. A bot on the Record step's **not recorded** port is allowed, because nothing is recording
+  that call. A bot followed by a recording is allowed too: the flow takes the audio back on the way in.
+
+  **The limit worth knowing before switching it on, which is upstream's and is specced rather than worked
+  around:** the media engine cannot record a call whose two parties are both encrypted and share a codec,
+  because it relays their packets without ever decoding them. Phones here negotiate SRTP when they are
+  offered TLS, which is the arrangement to want, so for such a call the part before the second party joins
+  is recorded and the conversation is not. It is said plainly — an `error` naming the reason, and a call
+  whose parts stop before it did — rather than leaving a call that reads as recorded and is not, and the
+  call itself is never affected. The decoded pipeline *can* be forced from here, and deliberately is not:
+  it would mean a configuration flag used for a side effect it does not name, a full transcode on every
+  recorded call, and paying for it on every prompt and menu leg to reach the one that needs it.
+
+  **Retention is not optional and belongs to the deployment.** `SIPHON_PBX_RECORDING_RETENTION_DAYS`
+  defaults to 30 days and may not exceed 366. Recorded audio is roughly 960 KB a minute, so a hundred
+  recorded three-minute calls a day is about 280 MB a day; a sweep every six hours deletes what is past the
+  window and logs what is still held, so what recording costs a disk is visible rather than discovered. The
+  same sweep removes engine recordings on the shared volume that no import ever came back for — those are
+  audio that was captured and lost, so each one is reported at `error` level rather than quietly cleaned up.
 
 - **What a carrier is offered for its media now comes from its own trunk, not from who is calling.** A call
   out is anchored at the media relay under one profile that describes both parties, and until now that whole

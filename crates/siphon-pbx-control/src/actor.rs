@@ -6482,6 +6482,23 @@ mod tests {
             "the open part is stopped before a new one starts: {:?}",
             finished.verbs
         );
+        // **The steady-state check for this call's own media state.** Every part that was started is
+        // accounted for as a stored part by the time the call is over: nothing is left open, and nothing
+        // was started that no row exists for. The intents themselves are per-call state inside the
+        // actor and go with it — there is no store for them to leak into — so what can leak is a part
+        // the engine is still writing that nobody ever comes back for, which is what this counts.
+        let started = finished
+            .verbs
+            .iter()
+            .filter(|verb| **verb == Verb::Record)
+            .count();
+        assert_eq!(
+            started,
+            parts.len(),
+            "every part started is accounted for: {} started, {} stored",
+            started,
+            parts.len()
+        );
         // And the call itself is unaffected: the phone was bridged and the caller was answered.
         assert_eq!(finished.summary.final_code, Some(200));
         assert_eq!(finished.live_voice_sessions, 0);
