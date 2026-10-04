@@ -13,6 +13,7 @@ const directory: Directory = {
   loaded: true,
   schedules: [],
   toggles: [],
+  featureCodes: [],
   extensions: [],
   prompts: [],
   mailboxes: [],

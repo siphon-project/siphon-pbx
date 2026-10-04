@@ -17,6 +17,7 @@ const directory: Directory = {
   ],
   schedules: [],
   toggles: [],
+  featureCodes: [],
   queues: [],
   trunks: [],
   voiceBots: [],

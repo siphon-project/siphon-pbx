@@ -3,7 +3,7 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import { api } from "./api/client";
-import type { Extension, Mailbox, Prompt, QueueRecord, ScheduleRecord, Toggle, Trunk, VoiceBot } from "./api/types";
+import type { Extension, FeatureCode, Mailbox, Prompt, QueueRecord, ScheduleRecord, Toggle, Trunk, VoiceBot } from "./api/types";
 import { toastError } from "./components/Toasts";
 
 export interface Directory {
@@ -13,6 +13,7 @@ export interface Directory {
   mailboxes: Mailbox[];
   schedules: ScheduleRecord[];
   toggles: Toggle[];
+  featureCodes: FeatureCode[];
   queues: QueueRecord[];
   trunks: Trunk[];
   voiceBots: VoiceBot[];
@@ -29,6 +30,7 @@ const loaders: Record<Part, () => Promise<Directory[Part]>> = {
   mailboxes: api.mailboxes.list,
   schedules: api.schedules.list,
   toggles: api.toggles.list,
+  featureCodes: api.featureCodes.list,
   queues: api.queues.list,
   trunks: api.trunks.list,
   voiceBots: api.voiceBots.list,

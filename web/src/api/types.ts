@@ -1103,6 +1103,33 @@ export interface FlowUse {
   live: boolean;
 }
 
+/** What a dialled feature code does. */
+export type FeatureAction = { kind: "set_toggle"; toggle: string; state: "on" | "off" | "flip" };
+
+/**
+ * A dialled string that is a feature rather than a destination.
+ *
+ * The code is its own identity, so there is no id and no rename: changing a code is claiming another
+ * one and giving this one up.
+ */
+export interface FeatureCode {
+  /** What a phone dials. Always starts with * or #, which is what keeps it out of every number range. */
+  code: string;
+  name: string;
+  action: FeatureAction;
+  /** A prompt played when the code did what it says, or null to hang up without a word. */
+  confirmation: string | null;
+  created_at: string;
+}
+
+/** A feature code as created or changed. */
+export interface FeatureCodeSettings {
+  code: string;
+  name: string;
+  action: FeatureAction;
+  confirmation?: string | null;
+}
+
 export interface Toggle {
   id: string;
   name: string;

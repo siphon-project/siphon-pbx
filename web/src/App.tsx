@@ -30,6 +30,7 @@ import { Schedules } from "./pages/Schedules";
 import { Settings } from "./pages/Settings";
 import { SetupWizard } from "./pages/Setup";
 import { SignIn } from "./pages/SignIn";
+import { FeatureCodes } from "./pages/FeatureCodes";
 import { Toggles } from "./pages/Toggles";
 import { Tokens } from "./pages/Tokens";
 import { Trunks } from "./pages/Trunks";
@@ -310,6 +311,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   else if (path.startsWith("/flows")) page = <Flows />;
   else if (path.startsWith("/schedules")) page = <Schedules />;
   else if (path.startsWith("/overrides")) page = <Toggles />;
+  else if (path.startsWith("/feature-codes")) page = <FeatureCodes />;
   else if (path.startsWith("/extensions")) page = <Extensions />;
   else if (path.startsWith("/queues")) page = <Queues />;
   else if (path.startsWith("/voicemail")) page = <Mailboxes />;

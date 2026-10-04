@@ -3,10 +3,6 @@
 import type { Flow } from "../flow/model";
 import type {
   AiModel,
-  MailTestSent,
-  MailTransport,
-  MailTransportSettings,
-  OrganisationMail,
   AiModelSettings,
   AiProvider,
   AiProviderKindDescription,
@@ -29,6 +25,8 @@ import type {
   ExchangeView,
   Extension,
   ExtensionRegistration,
+  FeatureCode,
+  FeatureCodeSettings,
   FlowDirection,
   FlowRecord,
   FlowSummary,
@@ -41,6 +39,9 @@ import type {
   LiveCall,
   Mailbox,
   MailboxSettings,
+  MailTestSent,
+  MailTransport,
+  MailTransportSettings,
   MakeLiveOutcome,
   Me,
   MediaSystem,
@@ -51,6 +52,7 @@ import type {
   OperatorMe,
   OperatorRecord,
   Organisation,
+  OrganisationMail,
   OrganisationRecord,
   OrganisationSystem,
   OrganisationUser,
@@ -515,6 +517,15 @@ export const api = {
     clearOverride: (id: string) => request<ScheduleRecord>("DELETE", `/schedules/${segment(id)}/override`),
   },
 
+  featureCodes: {
+    list: () => get<FeatureCode[]>("/feature-codes"),
+    create: (settings: FeatureCodeSettings) => post<FeatureCode>("/feature-codes", settings),
+    // `segment` is load-bearing here rather than tidy: a code holds `*` or `#`, and a raw `#` in a URL
+    // would start the fragment and never reach the server at all.
+    update: (code: string, settings: FeatureCodeSettings) =>
+      put<FeatureCode>(`/feature-codes/${segment(code)}`, settings),
+    remove: (code: string) => remove(`/feature-codes/${segment(code)}`),
+  },
   toggles: {
     list: () => get<Toggle[]>("/toggles"),
     create: (name: string, on: boolean) => post<Toggle>("/toggles", { name, on }),

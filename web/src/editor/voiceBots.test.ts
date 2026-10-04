@@ -37,6 +37,7 @@ function directoryWith(bots: VoiceBot[]): Directory {
     mailboxes: [],
     schedules: [],
     toggles: [],
+    featureCodes: [],
     queues: [],
     trunks: [],
     voiceBots: bots,

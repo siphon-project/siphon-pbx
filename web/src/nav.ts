@@ -8,7 +8,14 @@ import type { Me, Role } from "./api/types";
 import type { IconName } from "./components/Icon";
 
 /** The parts of the directory a navigation entry shows a count of. */
-export type DirectoryCount = "schedules" | "toggles" | "extensions" | "queues" | "mailboxes" | "prompts";
+export type DirectoryCount =
+  | "schedules"
+  | "toggles"
+  | "featureCodes"
+  | "extensions"
+  | "queues"
+  | "mailboxes"
+  | "prompts";
 
 export interface NavEntry {
   to: string;
@@ -34,6 +41,7 @@ const ADMINISTRATOR: NavSection[] = [
       { to: "/flows", label: "Flows", icon: "flows" },
       { to: "/schedules", label: "Schedules", icon: "calendar", count: "schedules" },
       { to: "/overrides", label: "Overrides", icon: "toggle", count: "toggles" },
+      { to: "/feature-codes", label: "Feature codes", icon: "keypad", count: "featureCodes" },
     ],
   },
   {
