@@ -3838,6 +3838,165 @@ internal_token="$(compose exec -T siphon-pbx cat /secrets/registration_token | t
   "http://$stack_address:$port/internal/registrants")" = 200 ] ||
   fail "siphon-sip's own token does not read the trunks to register to"
 
+step "a feature code dialled from one of the organisation's own phones flips an override, and the same code from a stranger does nothing"
+# Everything here is on the wire against the real stack. The flipping is proved by reading the override
+# back through the API after the call, not by a log line: a handler that answered the call and wrote
+# nothing would pass every assertion about the SIP ladder, which is exactly the hollow-handler shape.
+#
+# A code is only ever reached by a phone registered to the organisation, so the phone registers from the
+# very port it is about to dial from, and that binding has to reach siphon-pbx before the INVITE does.
+code_toggle="$(api_call POST /toggles '{"name": "Night service", "on": false}' | jq -r .id)"
+[ -n "$code_toggle" ] && [ "$code_toggle" != null ] || fail "no override was created for the feature code"
+wav_file "$work/confirm.wav" 700 8000 1
+code_prompt="$(upload_prompt "The office is now closed" "$work/confirm.wav")"
+[ -n "$code_prompt" ] && [ "$code_prompt" != null ] || fail "no confirmation prompt was uploaded"
+
+# Two codes: one that turns it on and says so, one that flips it and says nothing. The flip is the one
+# that discriminates — an implementation echoing the request back gets `on` right and `flip` wrong.
+api_call POST /feature-codes "$(jq -cn --arg toggle "$code_toggle" --arg prompt "$code_prompt" '{
+  code: "*72", name: "Night service on", confirmation: $prompt,
+  action: { kind: "set_toggle", toggle: $toggle, state: "on" }
+}')" >/dev/null || fail "*72 was not claimed"
+api_call POST /feature-codes "$(jq -cn --arg toggle "$code_toggle" '{
+  code: "*73", name: "Night service, the other way",
+  action: { kind: "set_toggle", toggle: $toggle, state: "flip" }
+}')" >/dev/null || fail "*73 was not claimed"
+
+# A code may not be anything a number could be. Refused by the API, so the namespaces cannot be made to
+# overlap from outside whatever the Rust tests say about the validators.
+for not_a_code in 201 +15550100 72; do
+  [ "$(office_status_for POST /feature-codes "$(jq -cn --arg code "$not_a_code" --arg toggle "$code_toggle" '{
+    code: $code, name: "Not a code",
+    action: { kind: "set_toggle", toggle: $toggle, state: "on" }
+  }')")" = 422 ] || fail "$not_a_code was accepted as a feature code"
+done
+
+api_call GET /toggles | jq -e --arg id "$code_toggle" 'any(.[]; .id == $id and .on == false)' >/dev/null ||
+  fail "the override was not off before the code was dialled"
+
+# An extension of its own, derived rather than borrowed, and retired at the end of the step.
+# Registrations are shared state for the whole run: 201 already has bindings from three other ports by
+# now, and the registrar's `max_contacts` answers a fourth **503 rather than evicting one** — so reusing
+# 201 here would either fail outright or, worse, pass on this machine and break a later step on a faster
+# one. Nothing downstream should inherit a binding this step added either.
+code_extension="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$code_extension" ] || fail "no numeric extension to derive a free one from"
+api_call POST /extensions "$(jq -cn --arg number "$code_extension" \
+  '{number: $number, name: "Feature codes", voicemail: false}')" >/dev/null
+code_password="$(api_call POST "/extensions/$code_extension/credential" | jq -r .password)"
+[ -n "$code_password" ] && [ "$code_password" != null ] ||
+  fail "no credential was issued for extension $code_extension"
+register_phone office.test "$code_extension" "$code_password" 30s 5091 || {
+  tail -n 40 "$work/sipp-register-$code_extension-5091.log" >&2
+  fail "extension $code_extension did not register from the port it dials the feature code from"
+}
+code_source=""
+for _ in $(seq 40); do
+  code_source="$(api_call GET /extensions/registrations |
+    jq -r --arg number "$code_extension" \
+      '[.[] | select(.number == $number) | .contacts[] | .source // empty |
+        select(test(":5091;"))] | first // empty')"
+  if [ -n "$code_source" ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ -n "$code_source" ] ||
+  fail "extension $code_extension's binding from port 5091 never reached siphon-pbx, so no feature code \
+can be tied to the phone dialling it"
+
+# ── The code, from the phone that is entitled to it. Answered, the confirmation played, then hung up.
+code_call="e2e-code-on-$run@example.invalid"
+cp "$here/invite_answered_uac.xml" "$work/scenarios/invite_answered_uac.xml"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_answered_uac.xml -i "$stack_address" -p 5091 \
+  -s '*72' -cid_str "$code_call" \
+  -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-$code_call.log" 2>&1; then
+  tail -n 40 "$work/sipp-$code_call.log" >&2
+  fail "dialling *72 from the organisation's own phone did not complete"
+fi
+
+# **THE SIDE EFFECT.** The override really moved, read back the way an operator reads it.
+code_on=""
+for _ in $(seq 20); do
+  code_on="$(api_call GET /toggles | jq -r --arg id "$code_toggle" '.[] | select(.id == $id) | .on')"
+  if [ "$code_on" = true ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ "$code_on" = true ] || fail "dialling *72 answered the call but left the override off"
+
+# And the call is recorded as the phone's own, dialling the code, so the call log answers who did it.
+record="$(call_record "$code_call")"
+jq -e --arg number "$code_extension" '.caller_extension == $number' <<<"$record" >/dev/null ||
+  fail "the feature code's call does not say which extension dialled it: $record"
+jq -e '.dialled_number == "*72"' <<<"$record" >/dev/null ||
+  fail "the feature code's call does not say which code was dialled: $record"
+# It ran as a flow, through the one executor, with the override step in its path trace — not through a
+# second dialplan of its own.
+jq -e '[.trace[].node] | index("action") != null' <<<"$record" >/dev/null ||
+  fail "the feature code's call has no override step in its path: $record"
+jq -e 'any(.trace[]; .step == "note" and (.text | test("switched on")))' <<<"$record" >/dev/null ||
+  fail "the call's trace does not say what the override became: $record"
+
+# ── THE REFUSAL, on the wire: the same code, from a source nothing has registered. It reaches no code,
+# falls through to the number lookup where `*72` claims nothing, and is answered 404. The override is
+# read again afterwards and must be untouched, which is the assertion that would fail if the gate were
+# taken from the spoofable Request-URI host instead of from the registrar.
+place_call '*72' 404 "e2e-code-stranger-$run@example.invalid"
+api_call GET /toggles | jq -e --arg id "$code_toggle" 'any(.[]; .id == $id and .on == true)' >/dev/null ||
+  fail "an unregistered source changed the override by dialling the code"
+
+# ── The flip, from the entitled phone: it must go OFF, because that is what the switch now is. This is
+# the case an implementation that echoed the request back would get wrong.
+flip_call="e2e-code-flip-$run@example.invalid"
+# `*73` plays nothing, so the flow sets the switch and hangs up without answering: the caller's own
+# final response is the 480 a hang-up before an answer sends. That is the shape a code with no
+# confirmation prompt has, so this step covers both halves of that choice too.
+sed 's/EXPECTED_STATUS/480/' "$here/invite_final_uac.xml" >"$work/scenarios/invite_flip.xml"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_flip.xml -i "$stack_address" -p 5091 \
+  -s '*73' -cid_str "$flip_call" \
+  -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-$flip_call.log" 2>&1; then
+  tail -n 40 "$work/sipp-$flip_call.log" >&2
+  fail "dialling *73 from the organisation's own phone did not complete"
+fi
+code_off=""
+for _ in $(seq 20); do
+  code_off="$(api_call GET /toggles | jq -r --arg id "$code_toggle" '.[] | select(.id == $id) | .on')"
+  if [ "$code_off" = false ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ "$code_off" = false ] ||
+  fail "dialling the flip code left the override on, so the flip wrote what was asked for rather than \
+the opposite of what the switch was"
+
+# The override cannot be deleted while a code flips it, and the refusal names the code.
+delete_refused="$(office_status_for DELETE "/toggles/$code_toggle")"
+[ "$delete_refused" = 409 ] ||
+  fail "an override a feature code flips was deleted anyway (status $delete_refused)"
+
+# Retire what this step added, so the next step inherits neither the binding nor the extension. Deleting
+# the extension takes its registration with it, which is what keeps the registrar's per-extension
+# ceiling a property of the run rather than of the order the steps happen to be in.
+office_status_for DELETE "/extensions/$code_extension" >/dev/null
+for _ in $(seq 20); do
+  if [ -z "$(api_call GET /extensions/registrations |
+    jq -r --arg number "$code_extension" '[.[] | select(.number == $number)] | first // empty')" ]; then
+    break
+  fi
+  sleep 0.5
+done
+api_call GET /extensions |
+  jq -e --arg number "$code_extension" 'all(.[]; .number != $number)' >/dev/null ||
+  fail "the feature code's own extension $code_extension outlived its step"
+
 step "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"
 [ "$(operator_status /operator/session)" = 200 ] || fail "the operator was not signed in before the reset"
