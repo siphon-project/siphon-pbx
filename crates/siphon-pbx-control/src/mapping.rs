@@ -92,8 +92,25 @@ pub enum Action {
     },
 }
 
-const NO_QUEUE: &str =
-    "queues are not available yet: connecting a queued caller to an agent is not wired up";
+/// Why a queue cannot be carried out on a live call.
+///
+/// **A flow with a queue in it can no longer be published** — `IssueCode::QueueIsSimulatorOnly` refuses
+/// it where an operator can read why, rather than letting a live caller find out. So the only way to
+/// reach this is a version published before that refusal existed: a published version is immutable and a
+/// call pins the one it entered on, so a rule added afterwards cannot un-publish it.
+///
+/// It is reached, so it says what is missing rather than that something is "not wired up". The engine is
+/// finished; one verb is not there. Ringing an agent for a queued caller is a bridging dial and works,
+/// but nothing on the control plane stops a ring under way, so a caller whose maximum wait ran out — or
+/// who pressed the breakout key — would leave an agent's phone ringing and be joined to whoever answered
+/// it next. See `siphon_pbx_flow::validate`'s `QUEUE_IS_SIMULATOR_ONLY` for the whole of it.
+///
+/// The call is resolved rather than left hanging: this becomes a `CommandFailed`, which the executor
+/// answers by taking the caller out of the queue and ending the call as a flow error at the queue block,
+/// with this reason in its trace.
+const NO_QUEUE: &str = "a queue cannot run on a live call in this release: the control plane has no way to stop ringing an \
+     agent, so a caller who left the line first would be joined to whoever answered next. This flow was \
+     published before that was refused at publish time";
 
 /// Why a Transcribe step cannot be carried out on a live call yet.
 ///
@@ -348,21 +365,24 @@ mod tests {
         );
     }
 
+    /// A queue is refused, and the refusal says which half is missing rather than that something is
+    /// "not wired up".
+    ///
+    /// Only a flow published before `IssueCode::QueueIsSimulatorOnly` existed can reach this, so
+    /// whoever reads the trace has no publish-time message to go on and this is the whole explanation
+    /// they get. Held to naming the ring (which works) and the stopping of it (which does not), because
+    /// those are what tell an operator this is a release limit and not their flow.
     #[test]
-    fn a_queue_is_refused_with_its_reason() {
-        let cases = [(
-            Command::JoinQueue {
-                queue: QueueId::from("sales"),
-            },
-            "queue",
-        )];
-        for (command, mentions) in cases {
-            match translate(&command) {
-                Action::Unsupported { reason } => {
-                    assert!(reason.contains(mentions), "{command:?}: {reason}");
-                }
-                other => panic!("{command:?} should be refused, got {other:?}"),
+    fn a_queue_is_refused_with_a_reason_that_says_what_is_missing() {
+        match translate(&Command::JoinQueue {
+            queue: QueueId::from("sales"),
+        }) {
+            Action::Unsupported { reason } => {
+                assert!(reason.contains("queue"), "{reason}");
+                assert!(reason.contains("stop ringing"), "{reason}");
+                assert!(reason.contains("control plane"), "{reason}");
             }
+            other => panic!("a queue should be refused, got {other:?}"),
         }
     }
 

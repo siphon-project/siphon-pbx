@@ -236,13 +236,24 @@ impl Build {
 
     /// Plug every still-unconnected port of every node into a hang-up of its own, named after it,
     /// so a test only wires what it cares about and the flow still validates.
+    ///
+    /// **One refusal is tolerated, and only one: a queue's.** A flow holding a queue block cannot be
+    /// published while the live runtime has no way to stop ringing an agent
+    /// (`IssueCode::QueueIsSimulatorOnly`), and the simulator deliberately asks the validator nothing —
+    /// drawing and simulating a queue is exactly what that refusal leaves working. Filtering that one
+    /// code loosens nothing for any other flow, because no block but a queue ever emits it, and a queue
+    /// test flow with an unwired port, an unknown prompt or a queue that does not exist still fails
+    /// here. That the refusal is really there is asserted beside the validator, not papered over.
     fn finish(&mut self) -> Arc<Flow> {
         let flow = self.finish_without_validating();
-        let validation = validate(&flow, &directory());
+        let left: Vec<siphon_pbx_flow::validate::Issue> = validate(&flow, &directory())
+            .issues
+            .into_iter()
+            .filter(|issue| issue.code != IssueCode::QueueIsSimulatorOnly)
+            .collect();
         assert!(
-            validation.is_publishable(),
-            "test flow must validate: {:#?}",
-            validation.issues
+            left.iter().all(|issue| issue.severity == Severity::Warning),
+            "test flow must validate: {left:#?}"
         );
         Arc::new(flow)
     }
@@ -5017,15 +5028,19 @@ fn a_bot_behind_a_greeting_publishes_with_nothing_said_about_it() {
         }
         let flow = end_every_port(&build, &spare, "answered first");
         let validation = validate(&flow, &directory());
+        // Every issue but a queue's own release refusal, which is about the queue and not about what
+        // follows it: a flow holding a queue cannot be published while the live runtime has no way to
+        // stop ringing an agent (`IssueCode::QueueIsSimulatorOnly`), and one of the blocks below is a
+        // queue. Narrowed rather than dropped, so this still says that nothing is complained of about
+        // answering a call before a bot takes it.
+        let about_the_bot: Vec<&siphon_pbx_flow::validate::Issue> = validation
+            .issues
+            .iter()
+            .filter(|issue| issue.code != IssueCode::QueueIsSimulatorOnly)
+            .collect();
         assert!(
-            validation.issues.is_empty(),
-            "{what} before a voice block is an ordinary flow now: {:#?}",
-            validation.issues
-        );
-        assert!(
-            validation.is_publishable(),
-            "{what} before a voice block is served: {:#?}",
-            validation.issues
+            about_the_bot.is_empty(),
+            "{what} before a voice block is an ordinary flow now: {about_the_bot:#?}"
         );
     }
 

@@ -32,6 +32,37 @@ pub const MAX_MENU_ATTEMPTS: u8 = 10;
 /// The longest a menu may wait for a key, in milliseconds.
 pub const MAX_MENU_TIMEOUT_MS: u32 = 60_000;
 
+/// Why a flow with a queue in it cannot be published, as the editor and the API say it.
+///
+/// **This refusal is about the live runtime, not about the flow.** The queue engine, its four
+/// strategies, wrap-up, hold music, position announcements, the agent retry pause and dynamic members
+/// are finished and run in the simulator; the simulator does not ask the validator anything, so a queue
+/// is still drawn, simulated and asserted on exactly as before. What is missing is one primitive on
+/// siphon-sip's control plane.
+///
+/// **The missing primitive.** Ringing an agent for a queued caller is a `dial {on_answer: "bridge"}` on
+/// the caller the queue already answered, and that works: the phone that answers is bridged onto the
+/// caller's anchor and the losers are cancelled by siphon-sip itself. There is no verb that **stops**
+/// such a dial. Every verb that could is the caller's own end — `hangup` on an answered call BYEs both
+/// legs — a merely-ringing branch has a `leg_id` but no control channel to address, and a second
+/// bridging dial on the same caller is refused rather than superseding the first. The engine's own
+/// `CancelOffer` therefore has nothing to carry it out.
+///
+/// **What that costs, which is why this is an error and not a warning.** A queue sends the caller to its
+/// failover route when the maximum wait runs out, and the breakout key takes them out of the line at any
+/// moment — both of which can land while an agent's phone is ringing. With no way to stop that ring, the
+/// agent who picks up a moment later is bridged onto a caller who is already somewhere else in the flow:
+/// into a voicemail recording, or onto a prompt. So the choice is between a queue that is refused where
+/// an operator can see it and read why, and one that looks shipped and misconnects calls.
+///
+/// Delete this, its [`IssueCode`] and the refusal when the control plane can cancel a dial under way.
+const QUEUE_IS_SIMULATOR_ONLY: &str = "a queue runs in the simulator but not on a live call in this release, so a flow with a queue in it \
+     cannot be published. Ringing an agent for a queued caller works; stopping that agent's phone \
+     ringing when the caller leaves the line first does not, because siphon-sip's control plane has no \
+     way to cancel a ring under way — so an agent who answered a moment too late would be joined to a \
+     caller already gone to the failover route or out through the breakout key. Draw and test the queue \
+     here, and send live calls to a ring group until this lands";
+
 /// How bad an issue is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +117,7 @@ pub enum IssueCode {
     UnknownVoiceBot,
     AmbiguousVoiceBot,
     BotUnderATranscript,
+    QueueIsSimulatorOnly,
 }
 
 /// One problem found in a flow.
@@ -825,6 +857,12 @@ fn check_block(
                     format!("{key:?} is not a key: use 0-9, * or #"),
                 );
             }
+            validation.error(
+                IssueCode::QueueIsSimulatorOnly,
+                here,
+                None,
+                QUEUE_IS_SIMULATOR_ONLY.to_owned(),
+            );
         }
         // The mailbox a call resolves for itself is checked against the graph instead, by
         // `check_own_mailboxes`: there is no mailbox named here to look up.
@@ -1287,6 +1325,112 @@ mod tests {
 
     fn codes(validation: &Validation) -> Vec<IssueCode> {
         validation.issues.iter().map(|issue| issue.code).collect()
+    }
+
+    /// The queue a [`queue_line`] flow waits in, staffed by the one extension [`directory`] has.
+    fn directory_with_a_queue() -> StaticDirectory {
+        directory().with_queue(
+            "sales",
+            crate::queue::QueueSettings {
+                name: "Sales".to_owned(),
+                strategy: crate::queue::QueueStrategy::Linear,
+                max_wait_secs: 120,
+                join_when_empty: true,
+                leave_when_empty: false,
+                hold_music: None,
+                announcements: None,
+                agent_ring_secs: 20,
+                agent_retry_secs: 5,
+                wrap_up_secs: 10,
+                members: vec![crate::queue::QueueMember {
+                    extension: ExtensionId::from("204"),
+                    priority: 1,
+                    dynamic: false,
+                }],
+            },
+        )
+    }
+
+    /// inbound → `waiting` → voicemail, with every one of `waiting`'s ports wired to that mailbox.
+    /// `waiting` is whichever block is passed, so a queue and the ring group that stands in for it are
+    /// compared on one graph rather than on two that could differ in some other way.
+    fn queue_line(waiting: Block) -> Flow {
+        let ports = waiting.ports();
+        let mut edges = vec![edge("in", port::NEXT, "waiting")];
+        edges.extend(
+            ports
+                .iter()
+                .map(|port| edge("waiting", port.as_str(), "vm")),
+        );
+        Flow {
+            name: "Sales line".to_owned(),
+            nodes: vec![
+                node("in", inbound()),
+                node("waiting", waiting),
+                node(
+                    "vm",
+                    Block::Voicemail(Voicemail {
+                        mailbox: VoicemailTarget::Mailbox(MailboxId::from("general")),
+                    }),
+                ),
+            ],
+            edges,
+        }
+    }
+
+    /// A flow holding a queue cannot be published, because a live call cannot run one in this release.
+    ///
+    /// **The ring group beside it is the positive control and is the whole value of this test.** It is
+    /// the same graph, built by the same helper, with every one of its output ports wired to the same
+    /// mailbox — so a refusal of the queue cannot be a refusal of the fixture. Without it this would
+    /// pass identically against a validator that had started refusing every flow there is. Remove the
+    /// `QueueIsSimulatorOnly` error from `check_block` and the first half of this fails while the
+    /// second half carries on passing, which is what was watched rather than assumed.
+    #[test]
+    fn a_flow_with_a_queue_cannot_be_published_while_a_ring_group_can() {
+        let queued = queue_line(Block::Queue(crate::model::QueueBlock {
+            queue: crate::ids::QueueId::from("sales"),
+            breakout_key: None,
+        }));
+        let validation = validate(&queued, &directory_with_a_queue());
+        assert!(
+            !validation.is_publishable(),
+            "a queue cannot be published yet: {:#?}",
+            validation.issues
+        );
+        let refusal = validation
+            .with_code(IssueCode::QueueIsSimulatorOnly)
+            .next()
+            .expect("the queue's own refusal");
+        assert_eq!(refusal.severity, Severity::Error);
+        assert_eq!(refusal.node, Some(NodeId::from("waiting")));
+        // What it says has to be actionable, because an operator reads it and nothing else explains the
+        // state: which half works, which does not, and what to do instead.
+        assert!(refusal.message.contains("simulator"), "{}", refusal.message);
+        assert!(
+            refusal.message.contains("ring group"),
+            "{}",
+            refusal.message
+        );
+
+        // The control: the same line, rung rather than queued, is publishable with nothing said about it.
+        let rung = queue_line(Block::RingGroup(RingGroup {
+            extensions: vec![ExtensionId::from("204")],
+            strategy: RingStrategy::All,
+            timeout_secs: 20,
+        }));
+        let control = validate(&rung, &directory_with_a_queue());
+        assert_eq!(
+            control
+                .issues
+                .iter()
+                .filter(|issue| issue.severity == Severity::Error)
+                .map(|issue| issue.code)
+                .collect::<Vec<_>>(),
+            Vec::<IssueCode>::new(),
+            "the same line rung instead of queued publishes: {:#?}",
+            control.issues
+        );
     }
 
     #[test]

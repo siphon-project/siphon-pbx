@@ -2403,6 +2403,192 @@ async fn a_flow_is_built_published_and_simulated_over_the_api() {
     test.finish().await.expect("cleanup");
 }
 
+/// A flow holding a queue is refused at publish, and the very same flow still simulates.
+///
+/// **The two halves are each other's control, which is the whole value of this test.** The refusal
+/// exists so that an operator finds out where they can do something about it rather than a caller
+/// finding out on the line — and it is only tolerable because drawing and testing a queue is
+/// untouched, the simulator asking the validator nothing. A refusal that had also taken the simulator
+/// away would pass the first half on its own; a simulator that worked because nothing was refused
+/// would pass the second on its own. Only the pair says what was built.
+///
+/// The ring group at the end is the third leg: the same graph, publishable, so the 422 is about the
+/// queue rather than about this fixture.
+#[tokio::test]
+async fn a_flow_with_a_queue_is_refused_at_publish_and_still_simulates() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+
+    // `onboard` already gives the organisation 201; the queue's member has to be an extension that
+    // exists, or the queue is refused before any of this is reached.
+    let extensions = office.get("/api/v1/extensions").await;
+    assert!(
+        extensions
+            .body
+            .as_array()
+            .expect("extensions")
+            .iter()
+            .any(|extension| extension["number"] == "201"),
+        "{}",
+        extensions.body
+    );
+
+    let queue = office
+        .json(
+            "POST",
+            "/api/v1/queues",
+            json!({
+                "name": "Sales",
+                "strategy": "linear",
+                "max_wait_secs": 120,
+                "join_when_empty": true,
+                "leave_when_empty": false,
+                "agent_ring_secs": 20,
+                "agent_retry_secs": 5,
+                "wrap_up_secs": 10,
+                "members": [ { "extension": "201", "priority": 1 } ]
+            }),
+        )
+        .await;
+    assert_eq!(queue.status, StatusCode::CREATED, "{}", queue.body);
+    let queue_id = queue.body["id"].as_str().expect("queue id").to_owned();
+
+    let created = office
+        .json("POST", "/api/v1/flows", json!({ "name": "Sales line" }))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let flow_id = created.body["id"].as_str().expect("id").to_owned();
+
+    // inbound → the line → (failover) hang up. The one block under test, wired through.
+    let line = |waiting: Value, port: &str| {
+        json!({
+            "name": "Sales line",
+            "nodes": [
+                { "id": "inbound", "position": { "x": 0, "y": 0 },
+                  "block": { "type": "inbound", "numbers": ["+15550100"] } },
+                { "id": "waiting", "position": { "x": 200, "y": 0 }, "block": waiting },
+                { "id": "bye", "position": { "x": 400, "y": 0 }, "block": { "type": "hang_up" } }
+            ],
+            "edges": [
+                { "from": "inbound", "port": "next", "to": "waiting" },
+                { "from": "waiting", "port": port, "to": "bye" }
+            ]
+        })
+    };
+    let queued = line(json!({ "type": "queue", "queue": queue_id }), "failover");
+
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow_id}/draft"),
+            json!({ "revision": 1, "flow": queued }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(
+        saved.body["validation"]["issues"][0]["code"], "queue_is_simulator_only",
+        "{}",
+        saved.body
+    );
+    assert_eq!(saved.body["validation"]["issues"][0]["node"], "waiting");
+
+    let refused = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow_id}/publish"),
+            json!({ "revision": 2 }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert_eq!(refused.body["result"], "refused");
+    // Nothing was published, so no version exists to be made live by mistake.
+    assert_eq!(
+        office
+            .get(&format!("/api/v1/flows/{flow_id}/versions"))
+            .await
+            .body,
+        json!([])
+    );
+
+    // The same flow, simulated: the caller reaches the queue, waits out its 120 s and leaves through
+    // the failover port. Nobody is registered in a simulation unless the scenario says so, so the
+    // caller is offered to nobody and the maximum wait is what ends it.
+    let simulated = office
+        .json(
+            "POST",
+            "/api/v1/simulate",
+            json!({
+                "flow": queued,
+                "local_time": "2026-09-16T10:00:00",
+                "caller_number": "+15550142",
+                "phones": { "201": { "state": "available", "answer_after_ms": 2000 } }
+            }),
+        )
+        .await;
+    assert_eq!(simulated.status, StatusCode::OK, "{}", simulated.body);
+    assert_eq!(
+        simulated.body["path"],
+        json!(["inbound", "waiting"]),
+        "{}",
+        simulated.body
+    );
+    assert_eq!(simulated.body["outcome"]["outcome"], "answered");
+    assert_eq!(simulated.body["outcome"]["by"], "201");
+    // And the simulation says what the queue did, which is the thing the designer is testing.
+    assert!(
+        simulated.body["queue_actions"]
+            .as_array()
+            .expect("queue actions")
+            .iter()
+            .any(|action| action["action"] == "offer"),
+        "{}",
+        simulated.body
+    );
+
+    // The control: the same line, rung instead of queued, publishes.
+    let rung = line(
+        json!({ "type": "ring_group", "extensions": ["201"], "strategy": "all", "timeout_secs": 20 }),
+        "no_answer",
+    );
+    let mut nodes = rung;
+    nodes["edges"] = json!([
+        { "from": "inbound", "port": "next", "to": "waiting" },
+        { "from": "waiting", "port": "no_answer", "to": "bye" },
+        { "from": "waiting", "port": "busy", "to": "bye" },
+        { "from": "waiting", "port": "unavailable", "to": "bye" }
+    ]);
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow_id}/draft"),
+            json!({ "revision": 2, "flow": nodes }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(
+        saved.body["validation"]["issues"],
+        json!([]),
+        "{}",
+        saved.body
+    );
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow_id}/publish"),
+            json!({ "revision": 3 }),
+        )
+        .await;
+    assert_eq!(published.status, StatusCode::OK, "{}", published.body);
+    assert_eq!(published.body["result"], "published");
+
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_schedule_rule_running_past_midnight_is_refused_with_the_reason() {
     let test = TestDatabase::migrated().await.expect("test database");

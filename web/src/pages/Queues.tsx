@@ -33,7 +33,10 @@ export function Queues() {
           <Icon name="warning" />
           <span>
             You can configure queues and test them in simulated flows. Live queue handling is not implemented in this
-            PBX release. A live call reaching a queue block ends with an error shown in its call trace.
+            PBX release, so a flow with a queue block in it cannot be published. Ringing an agent for a queued caller
+            works; stopping that agent&rsquo;s phone ringing when the caller leaves the line first does not, and an
+            agent answering a moment too late would be joined to a caller already gone. Send live calls to a ring
+            group meanwhile.
           </span>
         </div>
         {!directory.loaded ? (

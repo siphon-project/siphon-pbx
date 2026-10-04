@@ -90,7 +90,7 @@ export function Settings({ me }: { me: Me }) {
                       ? "This siphon-pbx takes no live calls: no siphon-sip control plane is configured. Flows are still validated, published, versioned and simulated against the same engine that runs live calls."
                       : !system.live_calls.connected
                         ? "The call service is disconnected. New calls cannot run their flows until the connection is restored."
-                        : "The call service is connected. Live flows support schedules, announcements, keypad menus, ringing extensions and voicemail. Live queue handling is not implemented in this PBX release; a call reaching a queue block ends with an error shown in its call trace."}
+                        : "The call service is connected. Live flows support schedules, announcements, keypad menus, ringing extensions and voicemail. Live queue handling is not implemented in this PBX release, so a flow with a queue block in it cannot be published; queues are still drawn and simulated."}
                 </span>
               </div>
             </div>

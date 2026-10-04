@@ -131,6 +131,27 @@ All notable changes to siphon-pbx are documented here. The format follows
   events this release has no use for — mean nothing to it, neither an end nor a failure. `MediaSummary` is
   the sharper of those, since it can arrive up to 30 seconds after the call has already ended.
 
+- **A flow with a queue block in it is refused at publish, rather than failing the first caller that reaches
+  one.** Queues have always been simulator-only, and until now that was discovered on the line: an operator
+  could build a queue, publish the flow, and every caller reaching it got a flow error. The refusal names
+  what is missing, on the queue's own block, where the person who can do something about it reads it.
+
+  **Nothing about designing or testing a queue changes.** The simulator asks the validator nothing, which is
+  why this is tolerable: a queue is still drawn on the canvas, still simulated with its strategies, wrap-up,
+  hold music, announcements, retry pause and dynamic members, and still asserted on in every one of those
+  tests. What it cannot do is take a live call.
+
+  **Why it is not working instead, since the engine is finished.** Ringing an agent for a queued caller is a
+  bridging dial on the caller the queue already answered, and that part works — the phone that answers is
+  joined to the caller and the losers are cancelled. There is no way to *stop* such a dial: every verb that
+  could is the caller's own end, a merely-ringing branch has no channel to address, and a second dial on the
+  same caller is refused rather than superseding the first. A queue has to take an offer back, because the
+  caller leaves the line while a phone is still ringing all the time — a maximum wait running out, the
+  breakout key, the last agent going away. Without that, the agent who picks up a second later is bridged
+  onto a caller the flow has already sent to its failover route, landing in a voicemail recording or on a
+  prompt. A queue that misconnects calls is worse than one that says it is not ready, so this says so.
+  Specced upstream; the refusal comes out the day it lands.
+
 - **Removing an AI model or voice a hosted bot uses is refused, naming the bots.** The composite references
   would refuse it anyway; what changed is that the refusal is a sentence rather than a constraint name, so an
   administrator is told which bots would go quiet. The same for the provider they sit on, which would take
