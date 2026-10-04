@@ -282,12 +282,15 @@ pub fn verdict(
         }
     }
 
-    // An attended transfer is refused on what it carries, before its target is classified: the
-    // `Replaces` is the whole of what cannot be served, so which extension it names changes nothing.
+    // What was asked for, which is resolved for every request even where it cannot change the answer:
+    // it is what the log line says, and "a transfer was refused" without it is the entry that sends
+    // somebody to a capture to find out what the phone wanted.
     let asked = match directory.has_extension(&ExtensionId::from(target.clone())) {
         true => Asked::ToExtension(ExtensionId::from(target)),
         false => Asked::Outside(target),
     };
+    // An attended transfer is refused on what it carries rather than on where it points: the `Replaces`
+    // is the whole of what cannot be served, so the target above is reported and not acted on.
     if requested.attended {
         return Verdict::Unserved {
             asked,
