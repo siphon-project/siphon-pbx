@@ -230,28 +230,6 @@ impl BlockKind {
         )
     }
 
-    /// Whether a call that passes through the block has been answered by the time it leaves.
-    ///
-    /// The one definition of it. What it decides is no longer whether a later block can work — a ring,
-    /// a ring group, a divert and a call out all serve an answered caller now, by bridging the leg that
-    /// answers onto the caller's anchor instead of connecting it (siphon-sip 1.11.1's
-    /// `dial {on_answer: "bridge"}`). What still turns on it is *how*: an answered caller is billed from
-    /// the answer and hears a ringback the PBX plays rather than the callee's own, so a flow that rings
-    /// before it plays anything is still the better shape where the author has the choice.
-    pub fn answers_the_call(self) -> bool {
-        matches!(
-            self,
-            Self::Announcement
-                | Self::IvrMenu
-                | Self::Queue
-                | Self::Voicemail
-                // Handing the caller to a bot IS the answer: the takeover is negotiated in the 200,
-                // so there is no moment where the bot has the audio and the caller is still waiting.
-                | Self::VoiceBot
-                | Self::VoiceMenu
-        )
-    }
-
     /// Whether the block needs the media engine itself to be holding the caller's audio.
     ///
     /// The one definition of it, exhaustive by construction so a block added to this enum is classified
