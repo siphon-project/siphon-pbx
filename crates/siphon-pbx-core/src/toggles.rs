@@ -149,7 +149,94 @@ pub async fn update(
     Ok(toggle)
 }
 
-/// Delete a toggle no flow uses.
+/// Put a toggle in a state without naming it, for something that is flipping it rather than editing it.
+///
+/// [`update`] is a rename-or-flip: its body carries the name, because that is what the console's form
+/// sends. A feature code dialled from a desk phone has no name to send and no business sending one — it
+/// knows which toggle and which state, and nothing else — so re-using `update` would mean reading the
+/// name back first and writing it again unchanged, which is two statements and a window in which a
+/// rename could be undone by somebody dialling a code. This is one statement.
+///
+/// Returns what the toggle became, and whether that was a change: `changed_at` moves only on a real
+/// flip, exactly as [`update`] has it, and the caller needs to know which happened to say so.
+///
+/// Takes a client rather than the pool so the flip and the record of what flipped it commit together.
+pub async fn set(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &ToggleId,
+    on: bool,
+) -> Result<SetToggle> {
+    check_id(id)?;
+    let row = client
+        .query_opt(
+            "UPDATE toggles SET is_on = $3,
+                 changed_at = CASE WHEN is_on = $3 THEN changed_at ELSE now() END
+             WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             RETURNING name, is_on, changed_at",
+            &[&tenant.as_str(), &id.as_str(), &on],
+        )
+        .await?
+        .ok_or(Error::NotFound("toggle"))?;
+    Ok(SetToggle {
+        name: row.get(0),
+        on: row.get(1),
+        changed_at: time::timestamp(row.get::<_, SystemTime>(2))?,
+    })
+}
+
+/// What a toggle became when something set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetToggle {
+    pub name: String,
+    pub on: bool,
+    pub changed_at: jiff::Timestamp,
+}
+
+/// What the toggle is now, holding the row until the caller's transaction ends.
+///
+/// `FOR UPDATE`, and that is the point of it rather than an optimisation. Flipping a toggle is a
+/// read-modify-write, and the two halves have to be one act: without the lock two calls dialling the
+/// same code in the same instant could both read `off` and both write `on`, and one of the two people
+/// would be told the switch moved when their own flip changed nothing. Only useful inside a
+/// transaction, which is why it takes a client rather than the pool.
+pub async fn locked_state(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &ToggleId,
+) -> Result<bool> {
+    check_id(id)?;
+    Ok(client
+        .query_opt(
+            "SELECT is_on FROM toggles WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid
+             FOR UPDATE",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("toggle"))?
+        .get(0))
+}
+
+/// The feature codes that flip this toggle, by code.
+///
+/// Its own query rather than a `Reference`: `references::users_of` answers which *flows* name a thing,
+/// and a feature code is not a flow. Keeping them apart means the refusal below can say which it is.
+async fn codes_flipping(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &ToggleId,
+) -> Result<Vec<String>> {
+    let rows = client
+        .query(
+            "SELECT code FROM feature_codes
+             WHERE tenant_id = $1::text::uuid AND toggle_id = $2::text::uuid ORDER BY code",
+            &[&tenant.as_str(), &id.as_str()],
+        )
+        .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Delete a toggle no flow branches on and no feature code flips.
 pub async fn delete(
     database: &Database,
     by: Actor<'_>,
@@ -160,6 +247,16 @@ pub async fn delete(
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     ensure_unused(&transaction, tenant, Reference::Toggle(id), "toggle").await?;
+    // The same rule as a flow still using it, for the other kind of user. The database would refuse
+    // this anyway — the reference is `ON DELETE RESTRICT` — but it would refuse with a constraint name,
+    // and an operator deleting a toggle deserves to be told which code still flips it.
+    let codes = codes_flipping(&transaction, tenant, id).await?;
+    if !codes.is_empty() {
+        return Err(Error::Conflict(format!(
+            "the toggle is still flipped by the feature code {}",
+            codes.join(", ")
+        )));
+    }
     let name: String = transaction
         .query_opt(
             "DELETE FROM toggles WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid

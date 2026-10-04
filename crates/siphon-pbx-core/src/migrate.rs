@@ -403,6 +403,16 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 42,
         sql: include_str!("../migrations/0043_trunk_media.sql"),
     },
+    Migration {
+        version: 44,
+        name: "feature codes",
+        // Expanding: one new table an older release never reads, and one unique key on `toggles` that
+        // its own primary key already implies. Deliberately NOT a third `audit_log` actor kind, which
+        // would have been contracting — the migration's own note argues why, and why the call log is
+        // already the record of who dialled a code rather than something this needs to add.
+        compatible_from: 42,
+        sql: include_str!("../migrations/0044_feature_codes.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

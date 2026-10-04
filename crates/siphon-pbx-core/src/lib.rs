@@ -24,6 +24,7 @@ pub mod dialog_presence;
 pub mod directory;
 pub mod error;
 pub mod extensions;
+pub mod feature_codes;
 pub mod flows;
 pub mod hostnames;
 pub mod https;

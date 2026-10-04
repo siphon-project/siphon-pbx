@@ -24,6 +24,8 @@ use siphon_pbx_core::capture::{self, CaptureScope, Packet, Peer};
 use siphon_pbx_core::cose::Algorithm;
 use siphon_pbx_core::error::Error;
 use siphon_pbx_core::extensions::{self, ExtensionUpdate, NewExtension};
+use siphon_pbx_core::feature_codes::{self, FeatureAction, FeatureCodeSettings};
+use siphon_pbx_flow::model::ToggleSetting;
 use siphon_pbx_core::flows::{self, PublishOutcome};
 use siphon_pbx_core::hostnames::{self, Hostname, PublicAddress};
 use siphon_pbx_core::invites;
@@ -1326,12 +1328,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // organisation's roles with the extensions its users hold, the SMTP server mail leaves through,
     // who shares a mailbox with which calls a member placed, whether a mailbox emails a new message,
     // which starts off, the name and id that make a voice bot one of several, whether that bot is
-    // reached at somebody else's endpoint or run by this deployment, and what a call out offers a
-    // carrier for its media. No mailbox reads any of them.
+    // reached at somebody else's endpoint or run by this deployment, what a call out offers a
+    // carrier for its media, and the feature codes an organisation's own phones may dial. No mailbox
+    // reads any of them.
     assert_eq!(
         report.applied,
         vec![
-            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
+            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44
         ]
     );
     drop(connection);
@@ -3375,12 +3378,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // way into an organisation, the invites that bring in another operator, an organisation's roles,
         // the SMTP server mail leaves through, who shares a mailbox and placed a call, the voicemail email
         // outbox, the name and id that make a voice bot one of several, and whether a bot is reached at
-        // somebody else's endpoint or run by this deployment, and what a call out offers a carrier for
-        // its media, none of which a capture reads.
+        // somebody else's endpoint or run by this deployment, what a call out offers a carrier for
+        // its media, and the feature codes an organisation's own phones may dial, none of which a
+        // capture reads.
         assert_eq!(
             report.applied,
             vec![
-                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
+                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44
             ]
         );
     }
@@ -4414,6 +4418,474 @@ async fn a_flow_lists_the_blocks_and_the_catch_all_it_claims_and_gives_them_up_w
     .await
     .expect("the released block can be claimed again");
     test.finish().await.expect("cleanup");
+}
+
+/// A code is stored, read back by what a phone dialled, changed and given up.
+#[tokio::test]
+async fn a_feature_code_is_claimed_read_back_by_what_was_dialled_and_given_up() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let night = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+
+    let claimed = feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*72".to_owned(),
+            name: "Night service on".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: night.id.clone(),
+                state: ToggleSetting::On,
+            },
+            confirmation: None,
+        },
+    )
+    .await
+    .expect("the code is claimed");
+    assert_eq!(claimed.code, "*72");
+    assert_eq!(
+        claimed.action,
+        FeatureAction::SetToggle {
+            toggle: night.id.clone(),
+            state: ToggleSetting::On,
+        }
+    );
+
+    // Read back by the string a phone dialled, which is the only way the resolver ever asks.
+    let found = feature_codes::lookup(database, &tenant, "*72")
+        .await
+        .expect("lookup")
+        .expect("the code is found");
+    assert_eq!(found, claimed);
+
+    // Anything not shaped like a code answers nothing, which is also what keeps this off the path of
+    // every ordinary call.
+    for dialled in ["201", "+15550100", "", "*"] {
+        assert!(
+            feature_codes::lookup(database, &tenant, dialled)
+                .await
+                .expect("lookup")
+                .is_none(),
+            "{dialled} must not resolve to a feature code"
+        );
+    }
+
+    // Changed in place: same code, different action.
+    let changed = feature_codes::update(
+        database,
+        by,
+        &tenant,
+        "*72",
+        &FeatureCodeSettings {
+            code: "*72".to_owned(),
+            name: "Night service".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: night.id.clone(),
+                state: ToggleSetting::Flip,
+            },
+            confirmation: None,
+        },
+    )
+    .await
+    .expect("the code is changed");
+    assert_eq!(
+        changed.action,
+        FeatureAction::SetToggle {
+            toggle: night.id.clone(),
+            state: ToggleSetting::Flip,
+        }
+    );
+
+    // The code itself is its identity, so a body naming a different one is refused rather than
+    // quietly claiming it.
+    let error = feature_codes::update(
+        database,
+        by,
+        &tenant,
+        "*72",
+        &FeatureCodeSettings {
+            code: "*73".to_owned(),
+            name: "Night service".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: night.id.clone(),
+                state: ToggleSetting::On,
+            },
+            confirmation: None,
+        },
+    )
+    .await
+    .expect_err("a code cannot be renamed");
+    assert!(matches!(error, Error::Invalid(_)), "{error:?}");
+
+    feature_codes::delete(database, by, &tenant, "*72")
+        .await
+        .expect("given up");
+    assert!(
+        feature_codes::lookup(database, &tenant, "*72")
+            .await
+            .expect("lookup")
+            .is_none()
+    );
+    assert_eq!(
+        feature_codes::list(database, &tenant).await.expect("list"),
+        vec![]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// **The whole reason a feature code is not a flow number: every organisation gets its own `*72`.**
+///
+/// `flow_numbers` is keyed on the number alone across the system, so a code stored that way could
+/// belong to exactly one organisation on the deployment. This is the property that replaces it, and it
+/// is asserted in both directions: both organisations hold the same code, and each one's lookup finds
+/// its own and never the other's.
+#[tokio::test]
+async fn two_organisations_hold_the_same_feature_code_and_each_reaches_only_its_own() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    let by_other = Actor::Operator(&operator);
+
+    let mine = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+    let theirs = toggles::create(
+        database,
+        by_other,
+        &other,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("their toggle");
+
+    for (organisation, actor, toggle) in [(&tenant, by, &mine), (&other, by_other, &theirs)] {
+        feature_codes::create(
+            database,
+            actor,
+            organisation,
+            &FeatureCodeSettings {
+                code: "*72".to_owned(),
+                name: "Night service on".to_owned(),
+                action: FeatureAction::SetToggle {
+                    toggle: toggle.id.clone(),
+                    state: ToggleSetting::On,
+                },
+                confirmation: None,
+            },
+        )
+        .await
+        .expect("both organisations may hold the same code");
+    }
+
+    // Each one's own, and never the other's. Keyed on the toggle rather than on the code, because the
+    // code is the same string in both and so says nothing about which row was found.
+    let found_mine = feature_codes::lookup(database, &tenant, "*72")
+        .await
+        .expect("lookup")
+        .expect("my code");
+    let found_theirs = feature_codes::lookup(database, &other, "*72")
+        .await
+        .expect("lookup")
+        .expect("their code");
+    assert_eq!(
+        found_mine.action,
+        FeatureAction::SetToggle {
+            toggle: mine.id.clone(),
+            state: ToggleSetting::On,
+        }
+    );
+    assert_eq!(
+        found_theirs.action,
+        FeatureAction::SetToggle {
+            toggle: theirs.id.clone(),
+            state: ToggleSetting::On,
+        },
+        "an organisation's code must flip its own override and never another's"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A code may not name another organisation's override, which is the cross-organisation reach this
+/// feature must not have: dialling `*72` on one desk must not be able to close somebody else's office.
+#[tokio::test]
+async fn a_feature_code_cannot_name_another_organisations_override() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    let theirs = toggles::create(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &ToggleSettings {
+            name: "Their night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("their toggle");
+
+    let error = feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*72".to_owned(),
+            name: "Close their office".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: theirs.id.clone(),
+                state: ToggleSetting::On,
+            },
+            confirmation: None,
+        },
+    )
+    .await
+    .expect_err("another organisation's override may not be named");
+    assert!(matches!(error, Error::NotFound("toggle")), "{error:?}");
+
+    // The control, in the same test: the identical call with an override of **our own** succeeds.
+    // Without it this would pass just as well against a `create` that refused every override there is,
+    // which is the placebo shape this project keeps finding.
+    let mine = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "My night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("my toggle");
+    feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*72".to_owned(),
+            name: "Close my office".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: mine.id.clone(),
+                state: ToggleSetting::On,
+            },
+            confirmation: None,
+        },
+    )
+    .await
+    .expect("my own override may be named");
+    test.finish().await.expect("cleanup");
+}
+
+/// Deleting an override a code flips is refused, naming the code. The same rule as a flow still using
+/// one, for the other kind of user — and the reason the reference is `ON DELETE RESTRICT` rather than
+/// cascading, which would have taken the code with it in silence.
+#[tokio::test]
+async fn an_override_a_feature_code_flips_cannot_be_deleted_until_the_code_is_given_up() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let night = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+
+    // The control first: with no code on it, the override deletes. So the refusal below is the code's
+    // doing and not something about this override.
+    toggles::delete(database, by, &tenant, &night.id)
+        .await
+        .expect("an override nothing uses deletes");
+
+    let night = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+    feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*72".to_owned(),
+            name: "Night service on".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: night.id.clone(),
+                state: ToggleSetting::On,
+            },
+            confirmation: None,
+        },
+    )
+    .await
+    .expect("the code is claimed");
+
+    let error = toggles::delete(database, by, &tenant, &night.id)
+        .await
+        .expect_err("the override is still flipped by a code");
+    match &error {
+        Error::Conflict(message) => assert!(
+            message.contains("*72"),
+            "the refusal must name the code: {message}"
+        ),
+        other => panic!("expected a conflict naming the code, got {other:?}"),
+    }
+
+    // Give the code up and the override deletes, so the refusal is a gate rather than a wall.
+    feature_codes::delete(database, by, &tenant, "*72")
+        .await
+        .expect("given up");
+    toggles::delete(database, by, &tenant, &night.id)
+        .await
+        .expect("the override deletes once no code flips it");
+    test.finish().await.expect("cleanup");
+}
+
+/// **A feature code can never be an extension, a flow's number, or inside a block of numbers.**
+///
+/// The precedence rule for feature codes, and the reason there is no precedence rule: a code cannot
+/// match the same dialled string as anything else, so nothing has to be ordered against anything. It is
+/// the same move migration 0034 made by putting a number block's floor above the longest extension, and
+/// it lives here for the same reason that test does — this is the crate that can see both sides. The
+/// feature-code rule is `siphon-pbx-core`'s and two of the three it is held against are the flow
+/// crate's, and neither crate can see the other's.
+///
+/// Both directions are asserted, because one alone proves nothing useful:
+///
+///   * nothing that passes `feature_codes::check_code` may pass any of the three number checks, or a
+///     code could swallow a dialled extension before it ever rang;
+///   * nothing those three accept may pass `check_code`, or claiming a code could quietly take a
+///     number out of service.
+///
+/// The flow side goes through the **validator** rather than a constant, deliberately. `is_dialable` is
+/// private to `siphon-pbx-flow`, and the refusal an author actually meets is the validator's, so
+/// driving a real `Inbound` block through `validate` tests the path rather than a value that happens to
+/// agree with it.
+#[tokio::test]
+async fn a_feature_code_can_never_be_a_number() {
+    use siphon_pbx_flow::model::{Block, Edge, Flow, Inbound, Node, NumericNumber, Position, port};
+    use siphon_pbx_flow::validate::IssueCode;
+
+    /// Whether a flow may claim `number` as an inbound number, asked the way an author asks it.
+    fn a_flow_may_claim(number: &str) -> bool {
+        let flow = Flow {
+            name: "Claim".to_owned(),
+            nodes: vec![
+                Node {
+                    id: siphon_pbx_flow::ids::NodeId::from("in"),
+                    position: Position::default(),
+                    label: None,
+                    block: Block::Inbound(Inbound {
+                        numbers: vec![number.to_owned()],
+                        ..Inbound::default()
+                    }),
+                },
+                Node {
+                    id: siphon_pbx_flow::ids::NodeId::from("bye"),
+                    position: Position::default(),
+                    label: None,
+                    block: Block::HangUp,
+                },
+            ],
+            edges: vec![Edge {
+                from: siphon_pbx_flow::ids::NodeId::from("in"),
+                port: siphon_pbx_flow::ids::PortId::from(port::NEXT),
+                to: siphon_pbx_flow::ids::NodeId::from("bye"),
+            }],
+        };
+        let validation = siphon_pbx_flow::validate::validate(
+            &flow,
+            &siphon_pbx_flow::directory::StaticDirectory::new(),
+        );
+        validation.with_code(IssueCode::InvalidNumber).count() == 0
+    }
+
+    // The control, first: the helper really does admit an ordinary DID. Without this the three
+    // assertions below would pass just as well against a helper that refused everything, which is the
+    // placebo shape this project keeps finding.
+    assert!(
+        a_flow_may_claim("+15550100"),
+        "the claim helper must admit an ordinary number, or it proves nothing about the refusals"
+    );
+
+    for code in ["*72", "#72", "*8", "##", "*123456", "*123456789012345"] {
+        assert!(
+            feature_codes::check_code(code).is_ok(),
+            "{code} should be a feature code"
+        );
+        assert!(
+            extensions::check_number(code).is_err(),
+            "{code} must not also be an extension number"
+        );
+        assert!(
+            NumericNumber::parse(code).is_none(),
+            "{code} must not also be one end of a block of numbers"
+        );
+        assert!(
+            !a_flow_may_claim(code),
+            "{code} must not also be claimable as a flow's number"
+        );
+    }
+
+    // And the other way. Every shape of number this system routes, none of which may be a code.
+    for number in [
+        "20", // the shortest extension
+        "201",
+        "999999",          // the longest extension
+        "+15550100",       // a DID in E.164
+        "15550100",        // the same one as a carrier delivers it
+        "1000000",         // the shortest number a block may hold
+        "999999999999999", // the longest
+    ] {
+        assert!(
+            feature_codes::check_code(number).is_err(),
+            "{number} must not also be a feature code"
+        );
+    }
 }
 
 #[tokio::test]
