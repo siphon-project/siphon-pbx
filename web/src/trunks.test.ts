@@ -1,6 +1,8 @@
+import { createElement, type ReactElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Trunk } from "./api/types";
-import { emptyDirectory } from "./directory";
+import { clearDirectory, emptyDirectory, refresh, useDirectory } from "./directory";
 import {
   blankTrunkForm,
   removeTrunk,
@@ -324,6 +326,94 @@ describe("saving and deleting a trunk", () => {
   it("answers the save back to its caller, which is what the page names in its toast", async () => {
     watched();
     expect((await saveTrunk(null, trunkSettings(digestForm))).name).toBe(storedRegistrar.name);
+  });
+});
+
+/**
+ * A stand-in for the flow editor's Dial out and Divert pickers: it reads the shared directory, which is
+ * how those pickers learn what trunks exist.
+ */
+function TrunkPicker(): ReactElement {
+  const directory = useDirectory();
+  return createElement(
+    "ul",
+    null,
+    directory.trunks.map((trunk) => createElement("li", { key: trunk.id }, trunk.name)),
+  );
+}
+
+/** The trunk names that picker would offer right now. */
+function offered(): string[] {
+  const markup = renderToStaticMarkup(createElement(TrunkPicker));
+  return [...markup.matchAll(/<li>([^<]*)<\/li>/g)].map((match) => match[1] ?? "");
+}
+
+describe("what the flow editor is offered after a trunk changes", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    clearDirectory();
+  });
+
+  const second: Trunk = { ...storedRegistrar, id: "9f2a7b1c-5d3e-4a8b-9c0d-1e2f3a4b5c6d", name: "Second carrier" };
+
+  /**
+   * A server that holds the organisation's trunks, so a reload reads back what the save or the delete
+   * actually did. The request assertions above are answered from a fixed list, which cannot tell a
+   * reload that landed from one that was merely sent.
+   */
+  function server(held: Trunk[]): void {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL, options?: { method?: string }) => {
+        const method = options?.method ?? "GET";
+        const answer = (body: unknown) =>
+          new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+        if (method === "GET") return answer(held);
+        if (method === "POST") {
+          held.push(second);
+          return answer(second);
+        }
+        const id = String(input).slice("/api/v1/trunks/".length);
+        if (method === "DELETE") {
+          held.splice(
+            held.findIndex((trunk) => trunk.id === id),
+            1,
+          );
+          return new Response(null, { status: 204 });
+        }
+        return answer(held.find((trunk) => trunk.id === id) ?? storedRegistrar);
+      }),
+    );
+  }
+
+  // The baseline is taken first, so "the picker offers it" is distinguishable from "it was always
+  // there". Take the reload out of `saveTrunk` and the second assertion still reads one trunk.
+  it("holds a new trunk, so a picker offers it with no page reload", async () => {
+    server([storedRegistrar]);
+    await refresh("trunks");
+    expect(offered()).toEqual(["Registrar"]);
+    await saveTrunk(null, trunkSettings(digestForm));
+    expect(offered()).toEqual(["Registrar", "Second carrier"]);
+  });
+
+  it("holds a renamed trunk under its new name, which is what the canvas draws", async () => {
+    const held = [storedRegistrar];
+    server(held);
+    await refresh("trunks");
+    expect(offered()).toEqual(["Registrar"]);
+    held[0] = { ...storedRegistrar, name: "Renamed" };
+    await saveTrunk(storedRegistrar, trunkSettings(digestForm));
+    expect(offered()).toEqual(["Renamed"]);
+  });
+
+  // The worse half: a trunk left in the directory goes on being offered, and a flow published naming it
+  // is refused by the validator (`UnknownTrunk`), so the picker would be offering a dead end.
+  it("loses a deleted trunk, so no picker offers one a publish would refuse", async () => {
+    server([storedRegistrar, second]);
+    await refresh("trunks");
+    expect(offered()).toEqual(["Registrar", "Second carrier"]);
+    await removeTrunk(second.id);
+    expect(offered()).toEqual(["Registrar"]);
   });
 });
 
