@@ -15,6 +15,9 @@ import type {
   Binding,
   CallRecord,
   CallTranscript,
+  CopilotAvailability,
+  CopilotDraft,
+  CopilotRequest,
   CreationOptionsJSON,
   CredentialState,
   DiallingPlanState,
@@ -578,6 +581,14 @@ export const api = {
     makeLive: (id: string, version: number) =>
       request<MakeLiveOutcome>("POST", `/flows/${segment(id)}/versions/${version}/live`, { accept: [422] }),
     remove: (id: string) => remove(`/flows/${segment(id)}`),
+    /** Whether the copilot can draft, and what drafting would send. Answered with the disclosure
+     *  even when nothing is configured, so the page offering to set a model up says what that
+     *  means. */
+    copilot: () => get<CopilotAvailability>("/flows/copilot"),
+    /** Draft a flow from a description. Answers a document and never saves or publishes one: the
+     *  editor saves it through `saveDraft` like any other, so the revision check and the validation
+     *  are the same ones a hand-drawn flow goes through. */
+    draft: (request: CopilotRequest) => post<CopilotDraft>("/flows/draft", request),
   },
 
   /** The call history: each call a flow took, how it ended and the path it took, newest first. */

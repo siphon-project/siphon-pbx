@@ -42,6 +42,7 @@ import { makeOverride } from "../overrides";
 import { Link, navigate } from "../router";
 import { createAutosave, leave, warnWhileUnsaved } from "./autosave";
 import { BlockForm } from "./BlockForm";
+import { CopilotPanel } from "./CopilotPanel";
 import { BlockList, BlockPicker } from "./BlockList";
 import { BlockNode, type BlockNodeData } from "./BlockNode";
 import { type CableEnd, looseCable, placeBlock, replaceBlock, wire } from "./cables";
@@ -71,7 +72,7 @@ export function FlowEditor({
   );
 }
 
-type Tab = "block" | "flow" | "history";
+type Tab = "block" | "flow" | "copilot" | "history";
 
 /** A cable let go of over empty canvas, waiting for the block picked to plug into. */
 interface DroppedCable {
@@ -591,9 +592,15 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
 
       <aside className="inspector">
         <div className="inspector-tabs">
-          {(["block", "flow", "history"] as Tab[]).map((name) => (
+          {(["block", "flow", "copilot", "history"] as Tab[]).map((name) => (
             <button key={name} type="button" className={tab === name ? "on" : ""} onClick={() => setTab(name)}>
-              {name === "block" ? "Block" : name === "flow" ? "Flow" : "History"}
+              {name === "block"
+                ? "Block"
+                : name === "flow"
+                  ? "Flow"
+                  : name === "copilot"
+                    ? "Copilot"
+                    : "History"}
               {name === "flow" && errors.length ? <span className="tab-count">{errors.length}</span> : null}
             </button>
           ))}
@@ -677,6 +684,18 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
                 </button>
               </div>
             </div>
+          ) : null}
+
+          {tab === "copilot" ? (
+            <CopilotPanel
+              onApply={(drafted) => {
+                // Through `change`, so it joins the undo history and is saved as a draft by the same
+                // autosave a hand-drawn edit goes through. Nothing here publishes.
+                change(drafted);
+                setSelected(null);
+              }}
+              onShowIssue={() => setTab("flow")}
+            />
           ) : null}
 
           {tab === "history" ? (

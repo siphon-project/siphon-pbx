@@ -1487,6 +1487,62 @@ export interface Simulation {
   validation: Validation;
 }
 
+/** How much of the organisation's own data a drafting may take with it, and so what leaves the machine.
+ *
+ *  Not a privacy switch on one feature: the two produce different drafts. With the directory a draft
+ *  names the extensions and prompts that exist and can be published as it stands; without it the draft
+ *  names placeholders an administrator replaces. */
+export type CopilotSharing = "the_directory" | "the_flow_language_only";
+
+/** The model a drafting would use, as the console names it, with the host it is reached at. */
+export interface CopilotModel {
+  name: string;
+  endpoint_host: string;
+}
+
+/** Whether the copilot can draft, and what doing so would send.
+ *
+ *  **The disclosure is here even when nothing is configured**, which is what lets the page that offers to
+ *  set a model up say what that would mean. Neither sentence is written in the browser: both come from
+ *  Rust, beside the code that builds the request, so a page cannot show the copilot without them and they
+ *  cannot drift from what is actually sent. */
+export interface CopilotAvailability {
+  available: boolean;
+  /** Why not, where it is not: nothing set up, or more than one so which to use is ambiguous. */
+  unavailable_because?: string;
+  model?: CopilotModel;
+  /** What a drafting sends, sharing the directory. */
+  sends: string;
+  /** What it sends instead when asked to work from the flow language alone. */
+  sends_without_the_directory: string;
+  /** How many times one drafting asks the model before it stops. */
+  attempts: number;
+  max_brief_characters: number;
+}
+
+export interface CopilotRequest {
+  brief: string;
+  sharing: CopilotSharing;
+}
+
+/** A drafted flow, what the validator says about it, and the call that shows it working. */
+export interface CopilotDraft {
+  flow: Flow;
+  /** The console reads publishability from this and from nothing else. */
+  validation: Validation;
+  /** The model's own explanation. Untrusted text: shown as text, never interpreted. */
+  notes: string;
+  asked: number;
+  /** Whether the copilot finished, or ran out of attempts with this as the best it had. */
+  settled: boolean;
+  /** What this drafting sent, in the sentence the server prints. */
+  sends: string;
+  /** The call the model proposed, run through the real simulator. */
+  demonstration?: Simulation;
+  /** Why there is none. Never a reason to withhold the draft. */
+  demonstration_problem?: string;
+}
+
 /** What the captured RTCP says about how a call sounded. */
 export interface Quality {
   reports: number;
