@@ -394,6 +394,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 42,
         sql: include_str!("../migrations/0042_hosted_voice_bots.sql"),
     },
+    Migration {
+        version: 43,
+        name: "trunk media",
+        // Expanding: one column with a default. An older release's SELECT names its own columns and
+        // never reads it, and its INSERT names no `media`, which the default fills — held against the
+        // database by `a_release_that_names_no_media_still_inserts_a_trunk` rather than asserted here.
+        compatible_from: 42,
+        sql: include_str!("../migrations/0043_trunk_media.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -256,4 +256,7 @@ pub struct OutboundLeg {
     /// `privacy`, which anonymises `From` — and an anonymous `From` is one a carrier keying on that
     /// user does not recognise, which is the whole fault this identity exists to fix.
     pub headers: Vec<(String, String)>,
+    /// What this branch's carrier takes for its media, from its own trunk. It decides half of the
+    /// media profile the dial names; the caller's origin decides the other half.
+    pub carrier_media: siphon_pbx_core::trunks::CarrierMedia,
 }

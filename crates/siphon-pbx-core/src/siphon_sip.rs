@@ -85,6 +85,20 @@ pub const PHONE_TO_TRUNK_PROFILE: &str = "phone_to_trunk";
 /// same reason, and left on SRTP because that is what a phone that asked for it expects back.
 pub const PHONE_PROFILE: &str = "phone";
 
+/// [`TRUNK_PROFILE`] for a carrier that takes SDES-SRTP rather than plain RTP.
+///
+/// **Which of the two a call out uses is the trunk's own setting**, resolved from
+/// `trunks::TrunkMedia` and its signalling transport — not from who is calling. Before this pair existed
+/// there was one carrier transport for everybody and the profile was picked by caller origin alone, so a
+/// carrier's media treatment was a side effect of whether the caller happened to be behind NAT. The two
+/// questions are now on their own axes: the caller's half of the profile still follows the caller, and
+/// this is the half that follows the carrier.
+pub const TRUNK_SRTP_PROFILE: &str = "trunk_srtp";
+
+/// [`PHONE_TO_TRUNK_PROFILE`] for a carrier that takes SDES-SRTP rather than plain RTP: the caller is one
+/// of the organisation's own phones behind NAT, the carrier wants SRTP.
+pub const PHONE_TO_TRUNK_SRTP_PROFILE: &str = "phone_to_trunk_srtp";
+
 /// The profile a call is answered with when a voice block hands the caller to a bot:
 /// `answer_anchored(profile = VOICE_BOT_PROFILE, ws_uri = <the bot>)`.
 ///
@@ -1325,6 +1339,43 @@ fn bridged_profile(
     }
 }
 
+/// What the **caller** of a call out is answered with, on every carrier profile.
+///
+/// Plain RTP, which is what every call out has answered its caller with since calls out existed, and it
+/// is deliberately **not** derived from the trunk: the two halves of a dial's profile face different
+/// parties, and the carrier's transport has nothing to say about what the caller asked for. Deriving both
+/// from one input is the fault these profiles exist to undo, in the other direction.
+const CALLER_ANSWER_TRANSPORT: &str = "RTP/AVP";
+
+/// A call out: the carrier is offered `carrier_transport`, and the caller is answered plain RTP.
+///
+/// **The transport goes on the `offer` half alone, and that is the whole point of this function rather
+/// than [`bridged_profile`].** A dial's `offer` half shapes what the **dialled** party is offered and its
+/// `answer` half shapes what the **caller** is answered with ([`MediaProfile`] has the mapping), so a
+/// single transport argument applied to both halves — which is what the carrier profiles used to be built
+/// with — cannot name SRTP toward a carrier without also naming it back at the caller. One carrier's
+/// setting would then decide the media of a party it has nothing to do with.
+///
+/// The source hints are unchanged from [`bridged_profile`]: `caller_source_hint` lands on the `offer`
+/// half, which gates the caller's leg, and the carrier's half takes none — it signals an address its
+/// media really leaves, so hinting it would substitute a guess for a fact. No gate flag either, on
+/// either half: [`PHONE_GATE`] is read from the `answer` half and applied to **both** legs, so there is
+/// no way to loosen the caller's gate here without loosening a public carrier's, which is the RTPBleed
+/// hole. See [`TRUNK_PROFILE`], [`TRUNK_SRTP_PROFILE`], [`PHONE_TO_TRUNK_PROFILE`],
+/// [`PHONE_TO_TRUNK_SRTP_PROFILE`].
+fn carrier_profile(carrier_transport: &'static str, caller_source_hint: bool) -> MediaProfile {
+    let flags = |transport: &'static str, received_from: bool| NgFlags {
+        replace: vec!["origin", "session-connection"],
+        transport_protocol: Some(transport),
+        received_from,
+        ..NgFlags::QUIET
+    };
+    MediaProfile {
+        offer: flags(carrier_transport, caller_source_hint),
+        answer: flags(CALLER_ANSWER_TRANSPORT, false),
+    }
+}
+
 #[derive(Serialize)]
 struct Tracing<'a> {
     hep: Hep<'a>,
@@ -1641,18 +1692,25 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
                     PHONE_VOICE_BOT_PROFILE,
                     voice_bot_profile(PHONE_RECEIVED_FROM),
                 ),
-                // Neither party takes a hint: a carrier's media often leaves a different address than
-                // its signalling, so the hint would aim the relay at the wrong host for the whole
-                // pre-latch window — and gate it there, which is worse.
-                (
-                    TRUNK_PROFILE,
-                    bridged_profile("RTP/AVP", None, false, false),
-                ),
-                // The same call out, placed by one of our own phones: the caller takes the hint (it is
-                // behind NAT and its `c=` is unusable), the carrier still takes none.
+                // A call out, in the four shapes its two independent questions make: what the carrier
+                // takes for its media (the trunk's own setting, resolved from `trunks::TrunkMedia` and
+                // its signalling transport) and whether the caller needs a source hint (its origin).
+                // One profile per combination, because a dial names one profile for the pair.
+                //
+                // Neither carrier profile hints the carrier's own half: a carrier's media often leaves a
+                // different address than its signalling, so the hint would aim the relay at the wrong
+                // host for the whole pre-latch window — and gate it there, which is worse.
+                (TRUNK_PROFILE, carrier_profile("RTP/AVP", false)),
+                (TRUNK_SRTP_PROFILE, carrier_profile("RTP/SAVP", false)),
+                // The same two, placed by one of our own phones: the caller takes the hint (it is behind
+                // NAT and its `c=` is unusable), the carrier still takes none.
                 (
                     PHONE_TO_TRUNK_PROFILE,
-                    bridged_profile("RTP/AVP", None, PHONE_RECEIVED_FROM, false),
+                    carrier_profile("RTP/AVP", PHONE_RECEIVED_FROM),
+                ),
+                (
+                    PHONE_TO_TRUNK_SRTP_PROFILE,
+                    carrier_profile("RTP/SAVP", PHONE_RECEIVED_FROM),
                 ),
                 (
                     PHONE_PROFILE,
@@ -2177,6 +2235,107 @@ mod tests {
                     "the prompt anchor does not force a transport ({anchor}, {direction})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_carrier_that_takes_srtp_gets_it_without_the_caller_being_answered_with_it() {
+        // The two halves of a dial's profile face different parties: the `offer` half shapes what the
+        // **dialled** party is offered and the `answer` half what the **caller** is answered with. So a
+        // carrier's own setting must reach its half and stop there. Building both halves from one
+        // transport argument — which is what the carrier profiles used to be built with — would answer
+        // the caller with SRTP because the carrier wanted it, which is the fault this change undoes in
+        // the other direction: one input deciding two parties.
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for carrier in [TRUNK_SRTP_PROFILE, PHONE_TO_TRUNK_SRTP_PROFILE] {
+            assert_eq!(
+                text(&profiles[carrier]["offer"]["transport_protocol"]),
+                "RTP/SAVP",
+                "the carrier asked for SRTP, and the offer half is the carrier's ({carrier})"
+            );
+            assert_eq!(
+                text(&profiles[carrier]["answer"]["transport_protocol"]),
+                "RTP/AVP",
+                "the answer half is the CALLER's, and the carrier's setting has no say over it \
+                 ({carrier})"
+            );
+        }
+        // The plain pair is unchanged by this existing, which is what says no working carrier moves:
+        // both halves are byte-identical to the profile of the same name before the SRTP pair existed.
+        for carrier in [TRUNK_PROFILE, PHONE_TO_TRUNK_PROFILE] {
+            for half in ["offer", "answer"] {
+                assert_eq!(
+                    text(&profiles[carrier][half]["transport_protocol"]),
+                    "RTP/AVP",
+                    "a plain carrier trunk is offered exactly what it always was ({carrier}, {half})"
+                );
+            }
+        }
+        // And the pairs differ only in the carrier's half: the source hint, the gate and the rewrites
+        // are the same, so choosing between them cannot change anything about the caller's leg.
+        for (plain, secure) in [
+            (TRUNK_PROFILE, TRUNK_SRTP_PROFILE),
+            (PHONE_TO_TRUNK_PROFILE, PHONE_TO_TRUNK_SRTP_PROFILE),
+        ] {
+            assert_eq!(
+                profiles[plain]["answer"], profiles[secure]["answer"],
+                "the caller's half must not move with the carrier's setting ({plain} vs {secure})"
+            );
+            for field in ["received_from", "flags", "replace", "ice", "dtls"] {
+                assert_eq!(
+                    profiles[plain]["offer"][field], profiles[secure]["offer"][field],
+                    "only the transport differs between {plain} and {secure} ({field})"
+                );
+            }
+            assert_ne!(
+                profiles[plain]["offer"]["transport_protocol"],
+                profiles[secure]["offer"]["transport_protocol"],
+                "…and the transport really does differ, or there is one profile wearing two names"
+            );
+        }
+    }
+
+    #[test]
+    fn no_carrier_profile_opens_its_gate_or_hints_the_carriers_own_leg() {
+        // `symmetric` is read from the `answer` half and applied to BOTH legs, so there is no way to
+        // set it here that does not open a public carrier's gate — which is the RTPBleed hole, where
+        // whoever sends first both injects audio and locks the real carrier out. And the carrier's own
+        // half takes no source hint: it signals an address its media really leaves, so a hint would
+        // substitute a guess for a fact.
+        let config = rendered();
+        let profiles = &config["media"]["profiles"];
+        for carrier in [
+            TRUNK_PROFILE,
+            TRUNK_SRTP_PROFILE,
+            PHONE_TO_TRUNK_PROFILE,
+            PHONE_TO_TRUNK_SRTP_PROFILE,
+        ] {
+            for half in ["offer", "answer"] {
+                assert!(
+                    profiles[carrier][half]["flags"].is_null(),
+                    "a carrier profile sets no gate flag at all ({carrier}, {half})"
+                );
+            }
+            assert!(
+                profiles[carrier]["answer"]["received_from"].is_null(),
+                "the answer half gates the CARRIER, which keeps the gate its own SDP earns ({carrier})"
+            );
+        }
+        // The caller's half is hinted for a phone of ours and not otherwise, on both transports.
+        for hinted in [PHONE_TO_TRUNK_PROFILE, PHONE_TO_TRUNK_SRTP_PROFILE] {
+            assert_eq!(
+                profiles[hinted]["offer"]["received_from"].as_bool(),
+                Some(true),
+                "a phone of ours is behind NAT and its own leg needs the hint ({hinted})"
+            );
+        }
+        for unhinted in [TRUNK_PROFILE, TRUNK_SRTP_PROFILE] {
+            assert!(
+                profiles[unhinted]["offer"]["received_from"].is_null(),
+                "a caller that is not one of our phones signals an address it really sends from \
+                 ({unhinted})"
+            );
         }
     }
 

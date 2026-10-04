@@ -48,6 +48,7 @@ const storedRegistrar: Trunk = {
   authentication: "digest",
   carrier_identifies_us_by: "account",
   diversion_headers: "history_info",
+  media: "plain",
   username: "office@pbx.example.com",
   has_password: true,
   realm: "registrar.example.com",
@@ -77,6 +78,7 @@ describe("a trunk form as settings", () => {
       authentication: "ip",
       carrier_identifies_us_by: "number",
       diversion_headers: "both",
+      media: "auto",
       username: null,
       password: null,
       realm: null,
@@ -144,6 +146,7 @@ describe("a stored trunk as a form", () => {
       authentication: "digest",
       carrierIdentifiesUsBy: "account",
       diversionHeaders: "history_info",
+      media: "plain",
       username: "office@pbx.example.com",
       password: "",
       realm: "registrar.example.com",
@@ -166,6 +169,19 @@ describe("a stored trunk as a form", () => {
     }
   });
 
+  it("keeps what the carrier takes for its media, including a TLS trunk that wants plain RTP", () => {
+    // The override has to survive a save or it is decorative: a TLS trunk pinned to plain RTP that
+    // came back as "auto" would be moved to SRTP by the next save, and the failure mode is one-way
+    // audio with a clean SIP ladder. The stored trunk here is on TLS, which is the case where "auto"
+    // and "plain" disagree, so the round trip is the one that could actually lose the setting.
+    for (const media of ["auto", "plain", "srtp"] as const) {
+      expect(trunkSettings({ ...digestForm, media }).media).toBe(media);
+    }
+    expect(storedRegistrar.transport).toBe("tls");
+    expect(trunkForm(storedRegistrar).media).toBe("plain");
+    expect(trunkSettings(trunkForm(storedRegistrar)).media).toBe("plain");
+  });
+
   it("leaves a port blank only when it is its transport's default, so it follows the transport", () => {
     expect(trunkForm({ ...storedRegistrar, transport: "udp", port: 5060 }).port).toBe("");
     expect(trunkForm({ ...storedRegistrar, transport: "udp", port: 5061 }).port).toBe("5061");
@@ -182,6 +198,7 @@ describe("a stored trunk as a form", () => {
       authentication: "digest",
       carrier_identifies_us_by: "account",
       diversion_headers: "history_info",
+      media: "plain",
       username: "office@pbx.example.com",
       password: null,
       realm: "registrar.example.com",

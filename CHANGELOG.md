@@ -8,6 +8,34 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **What a carrier is offered for its media now comes from its own trunk, not from who is calling.** A call
+  out is anchored at the media relay under one profile that describes both parties, and until now that whole
+  profile was chosen by caller origin alone: one for a caller that is one of the organisation's own phones
+  and another for anything else. The carrier's own leg was shaped by that same choice, so the transport a
+  carrier was offered fell out of the caller's NAT situation. Those are two unrelated questions. The
+  caller's half still follows the caller — a phone behind NAT needs its leg gated on the address its
+  signalling came from, or the relay refuses everything it sends — and the carrier's half now follows the
+  trunk.
+
+  A trunk's **Media** setting takes it from the signalling transport by default: SRTP for a carrier reached
+  over TLS, plain RTP over UDP or TCP. It can also be named outright, because TLS is hop-by-hop and mandates
+  nothing about the streams its SDP describes, and a carrier that signals over TLS and takes plain RTP is a
+  real thing that would otherwise be unreachable. Neither carrier profile opens its gate or hints the
+  carrier's own leg: a carrier signals an address its media really leaves, and `symmetric` is read from the
+  half that governs both legs, so there is no way to loosen a caller's gate here without loosening a public
+  carrier's.
+
+  **No trunk carrying calls today changes what it is offered.** A UDP or TCP trunk resolves to the plain RTP
+  it already had, and a TLS trunk that predates this release is pinned to plain by the migration rather than
+  moved to SRTP on a deploy — one-way audio with a clean SIP ladder is not a thing to risk for a default. The
+  inference applies to trunks created from here on, and an existing TLS trunk moves only when an operator
+  asks it to.
+
+  **This does not fix the mid-call fault where a carrier's re-INVITE loses its audio.** That one is upstream:
+  a re-offer is shaped by the profile's `offer` half whichever party re-offered, so the source hint written
+  for the caller is applied to the carrier. The profile is per-dial with two halves and a per-trunk choice
+  cannot reach that path.
+
 - **The PBX runs voice bots itself, on its own providers, and a bot at somebody else's endpoint stays exactly
   what it was.** A voice bot is now one of two kinds, and neither is a fallback for the other: an *endpoint*
   bot is a WebSocket somebody else serves, with an address and a secret, running its own recognition, model

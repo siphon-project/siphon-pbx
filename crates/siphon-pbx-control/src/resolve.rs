@@ -133,6 +133,10 @@ pub struct TrunkRoute {
     /// the trunk's own setting: a carrier that refuses one of the two is a carrier-shaped problem, not
     /// something a release should have to change.
     pub diversion_headers: trunks::DiversionHeaders,
+    /// What this carrier takes for its media, with the trunk's setting already resolved against its
+    /// signalling transport. Resolved in core so the rule lives in one place rather than being
+    /// re-derived wherever a profile is chosen.
+    pub carrier_media: trunks::CarrierMedia,
 }
 
 /// Finds the flow a dialled number enters, and how to reach an extension.
@@ -453,6 +457,7 @@ impl FlowResolver for DatabaseResolver {
                     ),
                     identity: trunk.username,
                     carrier_identifies_us_by: trunk.carrier_identifies_us_by,
+                    carrier_media: trunk.media.toward_the_carrier(trunk.transport),
                     diversion_headers: trunk.diversion_headers,
                 })),
                 // A trunk deleted while a flow still names it is a route that no longer exists, not

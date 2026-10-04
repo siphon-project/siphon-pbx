@@ -21,7 +21,11 @@
   connection's own source (`sip:<ip>:<port>;transport=<proto>`). From any other port the caller is a
   stranger and the call is refused before any media exists.
 
-    -s   the external number to dial
+    -s    the external number to dial
+    -key caller_extension <number>   the registered extension placing the call. A key rather
+          than a literal because more than one step calls out, and the extension numbering
+          the suite hands out moves; the registration is matched on the connection's source
+          either way, so this is what the call SAYS it is from.
 -->
 <scenario name="A phone behind NAT calls out through a trunk">
 
@@ -30,11 +34,11 @@
 
 INVITE sip:[service]@office.test SIP/2.0
 Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: <sip:201@office.test>;tag=[pid]SIPpTag00[call_number]
+From: <sip:[caller_extension]@office.test>;tag=[pid]SIPpTag00[call_number]
 To: <sip:[service]@office.test>
 Call-ID: [call_id]
 CSeq: 1 INVITE
-Contact: <sip:201@[local_ip]:[local_port];transport=[transport]>
+Contact: <sip:[caller_extension]@[local_ip]:[local_port];transport=[transport]>
 Max-Forwards: 70
 User-Agent: siphon-pbx-e2e
 Content-Type: application/sdp
@@ -61,7 +65,7 @@ a=rtpmap:0 PCMU/8000
 
 ACK sip:[service]@office.test SIP/2.0
 [last_Via:]
-From: <sip:201@office.test>;tag=[pid]SIPpTag00[call_number]
+From: <sip:[caller_extension]@office.test>;tag=[pid]SIPpTag00[call_number]
 To: <sip:[service]@office.test>[peer_tag_param]
 Call-ID: [call_id]
 CSeq: 1 ACK
@@ -83,7 +87,7 @@ Content-Length: 0
 
 BYE sip:[service]@office.test SIP/2.0
 Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: <sip:201@office.test>;tag=[pid]SIPpTag00[call_number]
+From: <sip:[caller_extension]@office.test>;tag=[pid]SIPpTag00[call_number]
 To: <sip:[service]@office.test>[peer_tag_param]
 Call-ID: [call_id]
 CSeq: 2 BYE

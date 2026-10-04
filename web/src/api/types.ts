@@ -583,6 +583,11 @@ export type TrunkCarrierIdentification = "number" | "account";
 /** Which headers a call diverted out through this trunk carries to say that it was diverted:
  *  History-Info (RFC 7044), Diversion (RFC 5806), both, or neither. */
 export type TrunkDiversionHeaders = "both" | "history_info" | "diversion" | "none";
+/** What a call out over a trunk offers the carrier for its media: worked out from the signalling
+ *  transport ("auto": SRTP over TLS, plain RTP over UDP or TCP), or named outright. TLS is hop-by-hop
+ *  and mandates nothing about the media, so a carrier that signals over TLS and takes plain RTP is a
+ *  real thing and "plain" is how it stays reachable. */
+export type TrunkMedia = "auto" | "plain" | "srtp";
 
 /** A trunk as created or changed. */
 export interface TrunkSettings {
@@ -599,6 +604,8 @@ export interface TrunkSettings {
   carrier_identifies_us_by: TrunkCarrierIdentification;
   /** "both" unless the carrier refuses one of the two, or a forwarded call altogether. */
   diversion_headers: TrunkDiversionHeaders;
+  /** "auto" unless this carrier wants the opposite of what its signalling transport suggests. */
+  media: TrunkMedia;
   username: string | null;
   /** Write-only. On a change, null keeps the stored password; authentication by address clears it. */
   password: string | null;
@@ -621,6 +628,7 @@ export interface Trunk {
   authentication: TrunkAuthentication;
   carrier_identifies_us_by: TrunkCarrierIdentification;
   diversion_headers: TrunkDiversionHeaders;
+  media: TrunkMedia;
   username: string | null;
   has_password: boolean;
   realm: string | null;

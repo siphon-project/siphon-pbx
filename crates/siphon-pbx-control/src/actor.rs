@@ -2066,6 +2066,7 @@ fn outbound_leg(
         from,
         p_asserted_identity: presented,
         headers: caller_id_headers(caller_id),
+        carrier_media: route.carrier_media,
         next_hop: route.next_hop,
     }
 }
@@ -2230,6 +2231,7 @@ mod tests {
     /// number it presents (what every trunk did before that was a setting).
     fn carrier_route() -> crate::resolve::TrunkRoute {
         crate::resolve::TrunkRoute {
+            carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
             identity: Some("account".to_owned()),
             carrier_identifies_us_by: Identification::PresentedNumber,
@@ -2240,6 +2242,7 @@ mod tests {
     /// The same trunk, at a carrier that names its endpoint after the account instead.
     fn carrier_route_keyed_on_the_account() -> crate::resolve::TrunkRoute {
         crate::resolve::TrunkRoute {
+            carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             carrier_identifies_us_by: Identification::TrunkAccount,
             ..carrier_route()
         }
@@ -2327,6 +2330,7 @@ mod tests {
         // Authentication by source address: there is no account to name, so the number is better than
         // nothing. The database refuses this pair, so it only arises on a trunk changed underneath us.
         let route = crate::resolve::TrunkRoute {
+            carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             identity: None,
             ..carrier_route_keyed_on_the_account()
         };
@@ -2360,6 +2364,7 @@ mod tests {
     #[test]
     fn a_trunk_authenticating_by_address_with_nothing_to_present_names_no_identity() {
         let route = crate::resolve::TrunkRoute {
+            carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             identity: None,
             ..carrier_route()
         };
@@ -3168,6 +3173,7 @@ mod tests {
             let diversion_headers = self.diversion_headers;
             Box::pin(async move {
                 Ok(known.map(|route| crate::resolve::TrunkRoute {
+                    carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
                     next_hop: route.replace("{trunk}", trunk),
                     identity,
                     carrier_identifies_us_by,

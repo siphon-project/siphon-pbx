@@ -184,6 +184,70 @@ impl DiversionHeaders {
     }
 }
 
+word_setting!(
+    /// What a call out over this trunk offers the carrier for its media.
+    ///
+    /// It is the trunk's own setting because it is a property of the carrier behind it, and because the
+    /// alternative is what this replaced: the profile a call out was dialled with was chosen entirely by
+    /// **who was calling**, so whether the carrier's leg was offered one transport or another fell out of
+    /// the caller's NAT situation. Those are two different questions and one axis was deciding both.
+    ///
+    /// [`Self::FollowsSignalling`] is the default and is right for the overwhelming majority: a carrier
+    /// reached over TLS has gone to the trouble of encrypting the signalling, and plaintext media beside
+    /// an encrypted dialog is the arrangement nobody asks for on purpose. But **TLS is hop-by-hop and
+    /// mandates nothing about the media** (RFC 3261 section 26.2.1 secures the signalling path, not the
+    /// streams it describes), and a carrier that signals over TLS and takes plain RTP exists. Without a
+    /// way to say so that carrier would be unreachable, which is why the inference is a default and not
+    /// a rule.
+    TrunkMedia, "trunk media setting" {
+        /// From the trunk's signalling transport: SRTP over TLS, plain RTP over UDP or TCP.
+        FollowsSignalling = "auto",
+        /// Plain RTP, whatever the signalling runs over.
+        Plain = "plain",
+        /// SDES-SRTP, whatever the signalling runs over.
+        Srtp = "srtp",
+    }
+);
+
+impl Default for TrunkMedia {
+    /// From the signalling transport, which for every trunk that existed before this was a setting is
+    /// the plain RTP they were already being offered.
+    fn default() -> Self {
+        Self::FollowsSignalling
+    }
+}
+
+impl TrunkMedia {
+    /// What the carrier is actually offered, once the inference has been applied to `signalling`.
+    ///
+    /// Resolved here rather than where the profile is chosen so that one rule decides it: the renderer,
+    /// the control adapter and the console would otherwise each hold their own copy of "TLS means SRTP",
+    /// and the one that drifted would be the one nobody noticed.
+    pub fn toward_the_carrier(self, signalling: Transport) -> CarrierMedia {
+        match self {
+            Self::Plain => CarrierMedia::Plain,
+            Self::Srtp => CarrierMedia::Srtp,
+            Self::FollowsSignalling => match signalling {
+                Transport::Tls => CarrierMedia::Srtp,
+                Transport::Udp | Transport::Tcp => CarrierMedia::Plain,
+            },
+        }
+    }
+}
+
+/// What a call out actually offers the carrier, after [`TrunkMedia`]'s inference.
+///
+/// Deliberately a different type from [`TrunkMedia`]: that one has a third value meaning "work it out",
+/// and nothing downstream of the resolution should have to consider it again. It is not stored, so it is
+/// not a `word_setting!`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarrierMedia {
+    /// `RTP/AVP`: what every carrier leg was offered before this was a setting.
+    Plain,
+    /// `RTP/SAVP`, keyed with SDES.
+    Srtp,
+}
+
 /// A trunk's password as submitted. It is never shown: its `Debug` says nothing of it, and it cannot
 /// be serialized.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -338,6 +402,8 @@ pub struct Trunk {
     pub carrier_identifies_us_by: Identification,
     /// Which headers a call diverted out through this trunk carries to say so.
     pub diversion_headers: DiversionHeaders,
+    /// What a call out over this trunk offers the carrier for its media.
+    pub media: TrunkMedia,
     pub username: Option<String>,
     pub has_password: bool,
     pub realm: Option<String>,
@@ -373,6 +439,10 @@ pub struct TrunkSettings {
     /// of them, as every trunk did before this was a setting, if not given.
     #[serde(default)]
     pub diversion_headers: DiversionHeaders,
+    /// What a call out over this trunk offers the carrier for its media. From the signalling
+    /// transport, as every trunk took before this was a setting, if not given.
+    #[serde(default)]
+    pub media: TrunkMedia,
     #[serde(default)]
     pub username: Option<String>,
     /// Write-only. On an update, none (or an empty one) keeps the stored password; authentication by
@@ -559,6 +629,7 @@ struct Checked<'a> {
     authentication: Authentication,
     carrier_identifies_us_by: Identification,
     diversion_headers: DiversionHeaders,
+    media: TrunkMedia,
     username: Option<String>,
     password: Option<&'a Password>,
     realm: Option<String>,
@@ -618,6 +689,7 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
         transport: settings.transport,
         authentication: settings.authentication,
         carrier_identifies_us_by: settings.carrier_identifies_us_by,
+        media: settings.media,
         diversion_headers: settings.diversion_headers,
         username,
         password,
@@ -672,7 +744,7 @@ fn check_id(id: &TrunkId) -> Result<()> {
 /// text the subquery selects, and order them as strings.
 const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.host, trunks.port,
     trunks.transport, trunks.authentication, trunks.carrier_identifies_us_by,
-    trunks.diversion_headers, trunks.username,
+    trunks.diversion_headers, trunks.media, trunks.username,
     trunks.password IS NOT NULL,
     trunks.realm, trunks.registers, trunks.registration_interval, trunks.contact_user,
     ARRAY(SELECT network::text FROM trunk_source_networks
@@ -697,20 +769,21 @@ fn from_row(row: &Row) -> Result<Trunk> {
         authentication: Authentication::from_stored(row.get(6))?,
         carrier_identifies_us_by: Identification::from_stored(row.get(7))?,
         diversion_headers: DiversionHeaders::from_stored(row.get(8))?,
-        username: row.get(9),
-        has_password: row.get(10),
-        realm: row.get(11),
-        registers: row.get(12),
-        registration_interval_secs: u32::try_from(row.get::<_, i32>(13))
+        media: TrunkMedia::from_stored(row.get(9))?,
+        username: row.get(10),
+        has_password: row.get(11),
+        realm: row.get(12),
+        registers: row.get(13),
+        registration_interval_secs: u32::try_from(row.get::<_, i32>(14))
             .map_err(|_| corrupt("the registration interval is out of range".to_owned()))?,
-        contact_user: row.get(14),
+        contact_user: row.get(15),
         source_networks: row
-            .get::<_, Vec<String>>(15)
+            .get::<_, Vec<String>>(16)
             .iter()
             .map(|text| SourceNetwork::parse(text).map_err(|error| corrupt(error.to_string())))
             .collect::<Result<_>>()?,
-        created_at: time::timestamp(row.get::<_, SystemTime>(16))?,
-        updated_at: time::timestamp(row.get::<_, SystemTime>(17))?,
+        created_at: time::timestamp(row.get::<_, SystemTime>(17))?,
+        updated_at: time::timestamp(row.get::<_, SystemTime>(18))?,
     })
 }
 
@@ -1260,9 +1333,9 @@ pub async fn create(
         .execute(
             "INSERT INTO trunks (id, tenant_id, name, direction, host, port, transport,
                                  authentication, carrier_identifies_us_by, diversion_headers,
-                                 username, password, realm, registers, registration_interval)
+                                 media, username, password, realm, registers, registration_interval)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                     $14, $15)",
+                     $14, $15, $16)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1274,6 +1347,7 @@ pub async fn create(
                 &checked.authentication.as_str(),
                 &checked.carrier_identifies_us_by.as_str(),
                 &checked.diversion_headers.as_str(),
+                &checked.media.as_str(),
                 &checked.username,
                 &sealed,
                 &checked.realm,
@@ -1331,9 +1405,9 @@ pub async fn update(
         .execute(
             "UPDATE trunks SET name = $3, direction = $4, host = $5, port = $6, transport = $7,
                  authentication = $8, carrier_identifies_us_by = $9, diversion_headers = $10,
-                 username = $11,
-                 password = CASE WHEN $12::boolean THEN password ELSE $13::bytea END,
-                 realm = $14, registers = $15, registration_interval = $16, updated_at = now()
+                 media = $11, username = $12,
+                 password = CASE WHEN $13::boolean THEN password ELSE $14::bytea END,
+                 realm = $15, registers = $16, registration_interval = $17, updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -1346,6 +1420,7 @@ pub async fn update(
                 &checked.authentication.as_str(),
                 &checked.carrier_identifies_us_by.as_str(),
                 &checked.diversion_headers.as_str(),
+                &checked.media.as_str(),
                 &checked.username,
                 &keep,
                 &sealed,
@@ -1491,6 +1566,7 @@ mod tests {
             authentication,
             carrier_identifies_us_by: Identification::default(),
             diversion_headers: DiversionHeaders::default(),
+            media: TrunkMedia::default(),
             username: None,
             password: None,
             realm: None,
@@ -1498,6 +1574,65 @@ mod tests {
             registration_interval_secs: None,
             source_networks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_media_a_carrier_is_offered_follows_its_signalling_unless_the_trunk_says_otherwise() {
+        // TLS is hop-by-hop and says nothing about the streams its SDP describes, so the inference is a
+        // default and the override is what makes a TLS carrier that takes plain RTP reachable at all.
+        for (signalling, expected) in [
+            (Transport::Tls, CarrierMedia::Srtp),
+            (Transport::Udp, CarrierMedia::Plain),
+            (Transport::Tcp, CarrierMedia::Plain),
+        ] {
+            assert_eq!(
+                TrunkMedia::FollowsSignalling.toward_the_carrier(signalling),
+                expected,
+                "auto over {signalling:?}"
+            );
+        }
+        // The override wins over the inference in both directions, which is the half that has to work
+        // for the setting to be worth having.
+        for signalling in [Transport::Tls, Transport::Udp, Transport::Tcp] {
+            assert_eq!(
+                TrunkMedia::Plain.toward_the_carrier(signalling),
+                CarrierMedia::Plain,
+                "plain over {signalling:?}"
+            );
+            assert_eq!(
+                TrunkMedia::Srtp.toward_the_carrier(signalling),
+                CarrierMedia::Srtp,
+                "srtp over {signalling:?}"
+            );
+        }
+        // Non-vacuity: the override has to be able to disagree with the inference, or a test of it
+        // passes whether or not it is consulted. These two are the cases where it does.
+        assert_ne!(
+            TrunkMedia::Plain.toward_the_carrier(Transport::Tls),
+            TrunkMedia::FollowsSignalling.toward_the_carrier(Transport::Tls),
+            "on TLS, `plain` must differ from the inference or it changes nothing"
+        );
+        assert_ne!(
+            TrunkMedia::Srtp.toward_the_carrier(Transport::Udp),
+            TrunkMedia::FollowsSignalling.toward_the_carrier(Transport::Udp),
+            "on UDP, `srtp` must differ from the inference or it changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_trunk_says_nothing_about_its_media_and_gets_the_inference() {
+        // The wire default. Every trunk that existed before this setting carried no `media` at all, so
+        // the shape an older client still sends has to deserialize and has to mean "work it out".
+        let parsed: TrunkSettings = serde_json::from_str(
+            r#"{"name":"Carrier","direction":"both","host":"sip.example.com",
+                "transport":"tls","authentication":"ip"}"#,
+        )
+        .expect("a trunk naming no media is still a trunk");
+        assert_eq!(parsed.media, TrunkMedia::FollowsSignalling);
+        assert_eq!(
+            parsed.media.toward_the_carrier(parsed.transport),
+            CarrierMedia::Srtp
+        );
     }
 
     #[test]
@@ -1959,6 +2094,24 @@ mod tests {
                 authentication
             );
         }
+        for media in [
+            TrunkMedia::FollowsSignalling,
+            TrunkMedia::Plain,
+            TrunkMedia::Srtp,
+        ] {
+            assert_eq!(
+                TrunkMedia::from_stored(media.as_str()).expect("word"),
+                media
+            );
+            assert_eq!(
+                serde_json::to_string(&media).expect("json"),
+                format!("\"{}\"", media.as_str())
+            );
+        }
+        // The stored word for the default is `auto`, which the migration's CHECK also names: a rename
+        // here without one there is a trunk that cannot be written.
+        assert_eq!(TrunkMedia::default().as_str(), "auto");
+        assert!(TrunkMedia::from_stored("dtls").is_err());
         assert_eq!(Direction::Both.as_str(), "both");
         assert_eq!(Transport::Tls.as_str(), "tls");
         assert_eq!(Authentication::Digest.as_str(), "digest");

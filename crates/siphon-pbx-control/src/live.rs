@@ -13,6 +13,8 @@ use crate::control::{
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
+use siphon_pbx_core::trunks;
+use tracing::warn;
 
 /// A handed-over call on the control plane.
 pub struct LiveCall {
@@ -652,6 +654,65 @@ fn header_object(headers: &[(String, String)]) -> serde_json::Value {
 /// each, and presenting the wrong one leaves the carrier challenging the INVITE however correct the
 /// digest is. siphon-sip resolves a target's identity against the dial's field by field, and injects
 /// the asserted identity after the header policy, so a preset that strips `P-*` cannot drop it.
+/// The media profile a call out is dialled with: one axis per party.
+///
+/// **The two inputs are independent, and keeping them that way is the whole point.** The carrier's half
+/// comes from the trunk the call leaves through (`trunks::TrunkMedia` resolved against its signalling
+/// transport); the caller's half comes from who is calling. Before this, one `match` on the caller chose
+/// the whole profile, so a carrier's media transport was decided by whether the caller happened to sit
+/// behind NAT — a side effect, and the kind that is invisible until a carrier that wants something else
+/// turns up.
+///
+/// A phone of ours is behind NAT and its `c=` is its LAN address, so its leg has to be gated on the
+/// address its signalling came from or the relay refuses everything it sends. A caller that is not one of
+/// our phones signals an address its media really leaves, and gating that on its signalling address would
+/// substitute a guess for a fact.
+fn outbound_profile(caller: CallerOrigin, carrier: trunks::CarrierMedia) -> &'static str {
+    use siphon_pbx_core::siphon_sip::{
+        PHONE_TO_TRUNK_PROFILE, PHONE_TO_TRUNK_SRTP_PROFILE, TRUNK_PROFILE, TRUNK_SRTP_PROFILE,
+    };
+    match (caller, carrier) {
+        (CallerOrigin::RegisteredPhone, trunks::CarrierMedia::Plain) => PHONE_TO_TRUNK_PROFILE,
+        (CallerOrigin::RegisteredPhone, trunks::CarrierMedia::Srtp) => PHONE_TO_TRUNK_SRTP_PROFILE,
+        (CallerOrigin::Elsewhere, trunks::CarrierMedia::Plain) => TRUNK_PROFILE,
+        (CallerOrigin::Elsewhere, trunks::CarrierMedia::Srtp) => TRUNK_SRTP_PROFILE,
+    }
+}
+
+/// What the carrier side of this dial takes, across the trunks it may hunt down.
+///
+/// **A dial names one profile for the whole hunt**, because the control plane's `dial` has no per-target
+/// profile — `DialTarget` carries `uri`, `next_hop`, `flow`, `route`, `headers`, `from`, `from_display`,
+/// `p_asserted_identity`, `privacy` and `aor`, and nothing about media. So a hunt down two trunks that
+/// want *different* media cannot offer each what it wants, and this takes the first trunk's answer. That
+/// is a real limit rather than a choice, and it is filed upstream as R5; a shim here that re-dialled per
+/// trunk would turn one call into several and is not worth the cost of the thing it papers over.
+///
+/// The divergence is logged rather than passed over in silence: it is a configuration an operator can
+/// fix (by splitting the flow, or by settling the two trunks on one setting), and a carrier being offered
+/// the wrong transport fails as audio that does not arrive, which is the worst thing to have to guess at.
+fn carrier_media_of(legs: &[OutboundLeg]) -> trunks::CarrierMedia {
+    let Some(first) = legs.first() else {
+        // No legs is refused before this by the caller of `outbound_arguments`; plain RTP is what every
+        // carrier leg took before this was a setting, so it is the answer that changes nothing.
+        return trunks::CarrierMedia::Plain;
+    };
+    if let Some(other) = legs
+        .iter()
+        .find(|leg| leg.carrier_media != first.carrier_media)
+    {
+        warn!(
+            chosen = ?first.carrier_media,
+            ignored = ?other.carrier_media,
+            legs = legs.len(),
+            "this call out hunts down trunks that want different media, and a dial names one profile \
+             for the whole hunt: every branch is offered the first trunk's media. Settle the trunks on \
+             one media setting, or give them flows of their own."
+        );
+    }
+    first.carrier_media
+}
+
 fn outbound_arguments(
     legs: &[OutboundLeg],
     caller: CallerOrigin,
@@ -681,19 +742,9 @@ fn outbound_arguments(
         "targets": targets,
         "strategy": "sequential",
         "timeout": timeout_ms.div_ceil(1000).max(1),
-        // A carrier takes plain RTP at an address it can route to. Without this the phone's own SDP
-        // goes out untouched: its crypto lines and its private connection address, neither of which
-        // the carrier can use.
-        //
-        // Which profile depends on the caller, because one profile anchors both legs and the caller's
-        // leg is gated by it too. A phone of ours is behind NAT and its `c=` is its LAN address, so its
-        // leg has to be gated on the address its signalling came from or the relay refuses everything it
-        // sends; a carrier forwarding a call in signals an address its media really leaves, and gating
-        // that one on its signalling address would be a guess rather than a fix.
-        "profile": match caller {
-            CallerOrigin::RegisteredPhone => siphon_pbx_core::siphon_sip::PHONE_TO_TRUNK_PROFILE,
-            CallerOrigin::Elsewhere => siphon_pbx_core::siphon_sip::TRUNK_PROFILE,
-        },
+        // Without a profile the phone's own SDP goes out untouched: its crypto lines and its private
+        // connection address, neither of which a carrier can use.
+        "profile": outbound_profile(caller, carrier_media_of(legs)),
     });
     apply_when_answered(&mut arguments, when_answered);
     arguments
@@ -709,6 +760,7 @@ mod tests {
         // extension, which matches no account, so the INVITE is challenged for ever.
         let arguments = outbound_arguments(
             &[OutboundLeg {
+                carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
                 uri: "sip:+15550100@carrier.test".to_owned(),
                 next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
                 from: Some("sip:account@carrier.test".to_owned()),
@@ -769,6 +821,7 @@ mod tests {
         // phone signalled — and the relay refused every packet that phone sent. The called party heard
         // silence for the whole call while the SDP, the ladder and every other counter read healthy.
         let leg = OutboundLeg {
+            carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             uri: "sip:+15550100@carrier.test".to_owned(),
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
             from: Some("sip:account@carrier.test".to_owned()),
@@ -799,9 +852,128 @@ mod tests {
         );
     }
 
+    /// A leg toward a carrier that takes `carrier_media`.
+    fn carrier_leg(carrier_media: trunks::CarrierMedia) -> OutboundLeg {
+        OutboundLeg {
+            uri: "sip:+15550100@carrier.test".to_owned(),
+            next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
+            from: Some("sip:account@carrier.test".to_owned()),
+            p_asserted_identity: None,
+            headers: Vec::new(),
+            carrier_media,
+        }
+    }
+
+    #[test]
+    fn the_carriers_media_comes_from_its_trunk_and_the_callers_from_the_caller() {
+        // The whole point of the change: two independent questions, two axes. Every combination is
+        // named, because the fault this replaced was one `match` on the caller deciding both — a
+        // carrier's transport fell out of whether the caller happened to be behind NAT.
+        use siphon_pbx_core::siphon_sip::{
+            PHONE_TO_TRUNK_PROFILE, PHONE_TO_TRUNK_SRTP_PROFILE, TRUNK_PROFILE, TRUNK_SRTP_PROFILE,
+        };
+        for (caller, carrier, expected) in [
+            (
+                CallerOrigin::RegisteredPhone,
+                trunks::CarrierMedia::Plain,
+                PHONE_TO_TRUNK_PROFILE,
+            ),
+            (
+                CallerOrigin::RegisteredPhone,
+                trunks::CarrierMedia::Srtp,
+                PHONE_TO_TRUNK_SRTP_PROFILE,
+            ),
+            (
+                CallerOrigin::Elsewhere,
+                trunks::CarrierMedia::Plain,
+                TRUNK_PROFILE,
+            ),
+            (
+                CallerOrigin::Elsewhere,
+                trunks::CarrierMedia::Srtp,
+                TRUNK_SRTP_PROFILE,
+            ),
+        ] {
+            assert_eq!(
+                outbound_arguments(
+                    &[carrier_leg(carrier)],
+                    caller,
+                    30_000,
+                    WhenAnswered::ConnectTheWaitingCaller,
+                )["profile"],
+                serde_json::json!(expected),
+                "{caller:?} calling a carrier that takes {carrier:?}"
+            );
+        }
+        // And the non-vacuity this table needs: the four answers are four *different* profiles. A
+        // selection test whose expectations collapsed onto one name would pass whichever profile the
+        // code chose, which is the placebo shape — so changing one axis has to change the answer.
+        let profile = |caller, carrier| {
+            outbound_arguments(
+                &[carrier_leg(carrier)],
+                caller,
+                30_000,
+                WhenAnswered::ConnectTheWaitingCaller,
+            )["profile"]
+                .clone()
+        };
+        let all = [
+            profile(CallerOrigin::RegisteredPhone, trunks::CarrierMedia::Plain),
+            profile(CallerOrigin::RegisteredPhone, trunks::CarrierMedia::Srtp),
+            profile(CallerOrigin::Elsewhere, trunks::CarrierMedia::Plain),
+            profile(CallerOrigin::Elsewhere, trunks::CarrierMedia::Srtp),
+        ];
+        let mut distinct: Vec<_> = all.iter().map(|value| value.to_string()).collect();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            4,
+            "the four combinations must name four different profiles, or one of the two axes is \
+             being ignored: {all:?}"
+        );
+    }
+
+    #[test]
+    fn a_hunt_across_trunks_that_want_different_media_takes_the_first_and_says_so() {
+        // A dial names one profile for the whole hunt — `DialTarget` has no media field, filed upstream
+        // as R5 — so the only honest options are "the first trunk's" and "refuse the call". Refusing a
+        // call because two trunks disagree about SRTP would take outbound calling out over a setting,
+        // so it takes the first and the divergence is logged rather than passed over.
+        let legs = [
+            carrier_leg(trunks::CarrierMedia::Srtp),
+            carrier_leg(trunks::CarrierMedia::Plain),
+        ];
+        assert_eq!(
+            outbound_arguments(
+                &legs,
+                CallerOrigin::Elsewhere,
+                30_000,
+                WhenAnswered::ConnectTheWaitingCaller,
+            )["profile"],
+            serde_json::json!(siphon_pbx_core::siphon_sip::TRUNK_SRTP_PROFILE),
+            "the first trunk in the hunt decides"
+        );
+        // Reversed, to prove it really is the first and not the strictest or the last.
+        let reversed = [
+            carrier_leg(trunks::CarrierMedia::Plain),
+            carrier_leg(trunks::CarrierMedia::Srtp),
+        ];
+        assert_eq!(
+            outbound_arguments(
+                &reversed,
+                CallerOrigin::Elsewhere,
+                30_000,
+                WhenAnswered::ConnectTheWaitingCaller,
+            )["profile"],
+            serde_json::json!(siphon_pbx_core::siphon_sip::TRUNK_PROFILE)
+        );
+    }
+
     #[test]
     fn each_branch_of_a_hunt_presents_its_own_carriers_identity() {
         let leg = |host: &str, account: &str| OutboundLeg {
+            carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             uri: format!("sip:+15550100@{host}"),
             next_hop: format!("sip:{host}:5060;transport=udp"),
             from: Some(format!("sip:{account}@{host}")),
@@ -824,6 +996,7 @@ mod tests {
         // `from` would be refused as a malformed URI before anything rang.
         let arguments = outbound_arguments(
             &[OutboundLeg {
+                carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
                 uri: "sip:+15550100@carrier.test".to_owned(),
                 next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
                 from: None,
@@ -938,6 +1111,7 @@ mod tests {
         // A divert to a number outside, and a call out, reach an answered caller by the same route a ring
         // does: one leg placed, bridged onto the anchor when it answers.
         let legs = [OutboundLeg {
+            carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             uri: "sip:+15550100@carrier.test".to_owned(),
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
             from: Some("sip:account@carrier.test".to_owned()),

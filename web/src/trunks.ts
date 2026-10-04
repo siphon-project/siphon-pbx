@@ -9,6 +9,7 @@ import type {
   TrunkCarrierIdentification,
   TrunkDirection,
   TrunkDiversionHeaders,
+  TrunkMedia,
   TrunkSettings,
   TrunkTransport,
 } from "./api/types";
@@ -76,6 +77,27 @@ export const DIVERSION_HEADER_SETS: { value: TrunkDiversionHeaders; label: strin
   },
 ];
 
+/** What a carrier takes for its media. "auto" is right for almost every carrier; the other two exist
+ *  because a carrier that wants the opposite of what its transport suggests is a real failure mode, and
+ *  working round it must not need a release. */
+export const TRUNK_MEDIA_CHOICES: { value: TrunkMedia; label: string; hint: string }[] = [
+  {
+    value: "auto",
+    label: "From the signalling transport",
+    hint: "SRTP for a carrier reached over TLS, plain RTP over UDP or TCP. Right for almost every carrier.",
+  },
+  {
+    value: "plain",
+    label: "Plain RTP",
+    hint: "For a carrier reached over TLS that nevertheless takes plain RTP. TLS protects the signalling hop and says nothing about the media, so this pairing exists.",
+  },
+  {
+    value: "srtp",
+    label: "SRTP",
+    hint: "For a carrier reached over UDP or TCP that wants its media encrypted anyway.",
+  },
+];
+
 /** A trunk's form as typed. Numbers stay text, so a half-typed port stays on screen as it is. */
 export interface TrunkForm {
   name: string;
@@ -86,6 +108,7 @@ export interface TrunkForm {
   authentication: TrunkAuthentication;
   carrierIdentifiesUsBy: TrunkCarrierIdentification;
   diversionHeaders: TrunkDiversionHeaders;
+  media: TrunkMedia;
   username: string;
   password: string;
   realm: string;
@@ -115,6 +138,7 @@ export function blankTrunkForm(): TrunkForm {
     authentication: "ip",
     carrierIdentifiesUsBy: "number",
     diversionHeaders: "both",
+    media: "auto",
     username: "",
     password: "",
     realm: "",
@@ -136,6 +160,7 @@ export function trunkForm(trunk: Trunk): TrunkForm {
     authentication: trunk.authentication,
     carrierIdentifiesUsBy: trunk.carrier_identifies_us_by,
     diversionHeaders: trunk.diversion_headers,
+    media: trunk.media,
     username: trunk.username ?? "",
     password: "",
     realm: trunk.realm ?? "",
@@ -197,6 +222,7 @@ export function trunkSettings(form: TrunkForm): TrunkSettings {
     // the number whatever was chosen before switching to it. The server refuses the other pairing.
     carrier_identifies_us_by: digest ? form.carrierIdentifiesUsBy : "number",
     diversion_headers: form.diversionHeaders,
+    media: form.media,
     username: digest ? filled(form.username) : null,
     // As typed, spaces and all. Empty is none, which keeps the stored password on a change.
     password: digest && form.password !== "" ? form.password : null,

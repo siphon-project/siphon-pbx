@@ -2472,7 +2472,7 @@ if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_out_nat_uac.xml \
   -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
-  -s +15550188 -cid_str "$call_id" \
+  -s +15550188 -cid_str "$call_id" -key caller_extension 201 \
   -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
   tail -n 40 "$work/sipp-$call_id.log" >&2
   docker logs "$carrier_container" >"$work/sipp-carrier.log" 2>&1 || true
@@ -2521,6 +2521,145 @@ docker rm --force "$carrier_container" >/dev/null 2>&1 || true
 record="$(call_record "$call_id")"
 jq -e --arg flow "$outbound_flow" '.flow_id == $flow and .dialled_number == "+15550188"' \
   <<<"$record" >/dev/null || fail "the call out was kept as $record"
+
+step "what a carrier is offered for its media comes from its own trunk, and the trunk can override the inference"
+# The structural claim of the trunk media setting, asserted on what the carrier actually received rather
+# than on the rendered YAML: those are two different claims and only the second is what a carrier sees.
+# The renderer's own halves are covered by the unit tests in `siphon_sip.rs`; this is the wire.
+#
+# **Both calls go out over UDP trunks, and the TLS half of the inference is NOT exercised here.** A TLS
+# trunk would need a TLS-speaking fake carrier, which this harness has no listener for, so what is proven
+# live is that the trunk's setting reaches the engine and changes the transport it emits. That TLS implies
+# SRTP, and that the override can say otherwise, is `the_media_a_carrier_is_offered_follows_its_signalling_unless_the_trunk_says_otherwise`
+# in core. Stated rather than papered over.
+media_extension="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$media_extension" ] || fail "no numeric extension to derive a free one from"
+api_call POST /extensions "$(jq -cn --arg number "$media_extension" \
+  '{number: $number, name: "Trunk media", voicemail: false}')" >/dev/null
+media_password="$(api_call POST "/extensions/$media_extension/credential" | jq -r .password)"
+[ -n "$media_password" ] && [ "$media_password" != null ] ||
+  fail "no credential was issued for extension $media_extension"
+register_phone office.test "$media_extension" "$media_password" 30s 5086 || {
+  tail -n 40 "$work/sipp-register-$media_extension-5086.log" >&2
+  fail "extension $media_extension did not register from the port it calls out from"
+}
+for _ in $(seq 40); do
+  if [ -n "$(api_call GET /extensions/registrations |
+    jq -r --arg number "$media_extension" \
+      '[.[] | select(.number == $number) | .contacts[] | .source // empty |
+        select(test(":5086;"))] | first // empty')" ]; then
+    break
+  fi
+  sleep 0.5
+done
+cp "$here/carrier_split_media.py" "$work/scenarios/carrier_split_media.py"
+cp "$here/invite_out_nat_uac.xml" "$work/scenarios/invite_out_nat_uac.xml"
+media_previous_flow="$outbound_flow"
+
+# <setting> <expected transport on the wire> <number to dial>: one call out over a trunk carrying that
+# media setting, asserting what the carrier was offered. The carrier signals from this run's own address
+# and sends its media from the stranger address, declaring the second in `c=` — the split-host shape a
+# real SBC has — so a plain leg also proves the gate keys on the address in the SDP rather than on where
+# the signalling came from.
+media_call() {
+  local setting="$1" expected="$2" number="$3" trunk flow container log offered
+  trunk="$(api_call POST /trunks "$(jq -cn --arg host "$stack_address" --arg media "$setting" '{
+    name: ("Media carrier " + $media),
+    direction: "outbound",
+    host: $host,
+    port: 5092,
+    transport: "udp",
+    authentication: "ip",
+    media: $media
+  }')" | jq -r .id)"
+  [ -n "$trunk" ] && [ "$trunk" != null ] || fail "the $setting carrier trunk was not created"
+  flow="$(publish_flow "$(jq -cn --arg trunk "$trunk" --arg media "$setting" '{
+    name: ("Calls out on " + $media),
+    nodes: [
+      {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+      {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+        number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+    ],
+    edges: [{from: "start", port: "next", to: "carrier"}]
+  }')")"
+  api_call PUT /organisation/outbound-flow \
+    "$(jq -cn --arg flow "$flow" '{flow_id: $flow}')" >/dev/null
+  log="$work/carrier-media-$setting.log"
+  container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/carrier_split_media.py \
+    --signalling-address "$stack_address" --signalling-port 5092 \
+    --media-address "$stranger_address" --media-port 6092 \
+    --phase1-ms 2500 --skip-reoffer --timeout 60)"
+  for _ in $(seq 40); do
+    if [ "$(said "$container" "signalling on")" -ge 1 ]; then
+      break
+    fi
+    sleep 0.5
+  done
+  local call_id="e2e-media-$setting-$run@example.invalid"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_out_nat_uac.xml \
+    -i "$stack_address" -p 5086 -mi "$stack_address" -mp 6086 \
+    -s "$number" -cid_str "$call_id" -key caller_extension "$media_extension" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" \
+    >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 30 "$work/sipp-$call_id.log" >&2
+    docker logs "$container" >&2 || true
+    docker rm --force "$container" >/dev/null 2>&1 || true
+    fail "the call out over the $setting trunk did not complete"
+  fi
+  docker logs "$container" >"$log" 2>&1 || true
+  docker rm --force "$container" >/dev/null 2>&1 || true
+  # `|| true` on every grep: under `set -euo pipefail` a grep that matches nothing fails the step on its
+  # own exit status, which reads as a product fault and hides the real assertion below.
+  offered="$(grep -o 'offered RTP/S\?AVP' "$log" | head -n 1 | awk '{print $2}' || true)"
+  [ "$offered" = "$expected" ] || {
+    cat "$log" >&2
+    fail "a trunk whose media is \"$setting\" had its carrier offered ${offered:-nothing} on the wire, \
+not $expected"
+  }
+  printf '   (media "%s": the carrier was offered %s)\n' "$setting" "$offered"
+}
+
+# The inference, with nothing overriding it: a UDP carrier takes plain RTP, which is what every carrier
+# leg took before this was a setting. This one also carries real audio, so it proves the gate.
+media_lines_before="$(engine_log | wc -l)"
+media_call auto RTP/AVP +15550181
+# A plain carrier's own leg: it sent every packet from the address its SDP named and a different one from
+# where its signalling came from, so none may be refused. This is the gate keying on the SDP rather than
+# on the signalling address — the property a carrier with split hosts depends on.
+# The engine writes a leg's counters when the call is deleted, which is after the caller's BYE, so this
+# polls rather than assuming the line is already there.
+media_far=""
+for _ in $(seq 30); do
+  media_far="$(engine_log | tail -n +"$((media_lines_before + 1))" | grep 'leg="far"' | tail -n 1 || true)"
+  if [ -n "$media_far" ]; then
+    break
+  fi
+  sleep 1
+done
+[ -n "$media_far" ] || fail "siphon-rtp reported no carrier leg for the call out over the plain trunk"
+media_dropped="$(printf '%s\n' "$media_far" | grep -o 'packets_dropped=[0-9]\+' | cut -d= -f2 || true)"
+media_in="$(printf '%s\n' "$media_far" | grep -o 'packets_in=[0-9]\+' | cut -d= -f2 || true)"
+[ -n "$media_in" ] && [ "$media_in" -gt 0 ] ||
+  fail "the carrier sent no media over the plain trunk, so its gate proves nothing: in=${media_in:-none}"
+[ "$media_dropped" = 0 ] ||
+  fail "the relay refused $media_dropped of the carrier's $media_in packets: a plain carrier leg must be \
+gated on the address in its own SDP, not on where its signalling arrived from"
+printf '   (the plain carrier sent %s packets from an address its signalling never used, none refused)\n' \
+  "$media_in"
+
+# The override, in the direction the inference would not have taken: a UDP trunk that wants SRTP gets it.
+# No audio is asserted on this one — nothing in this harness encrypts, so an SRTP leg here proves the SDP
+# and the ladder rather than the audio.
+media_call srtp RTP/SAVP +15550182
+
+# Put back whatever outbound flow the suite had, so this step imposes no ordering on the rest.
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$media_previous_flow" '{flow_id: $flow}')" >/dev/null
 
 step "a block of numbers, claimed without a row per number: a number inside it reaches the flow, one outside it does not"
 # What an organisation acquiring a block of numbers needs. The flow names no number at all: it claims the

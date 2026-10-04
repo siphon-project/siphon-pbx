@@ -15,6 +15,7 @@ import { ago, until } from "../format";
 import {
   CARRIER_IDENTIFICATIONS,
   DIVERSION_HEADER_SETS,
+  TRUNK_MEDIA_CHOICES,
   DIRECTIONS,
   MAX_REGISTRATION_INTERVAL_SECS,
   MIN_REGISTRATION_INTERVAL_SECS,
@@ -206,6 +207,8 @@ function TrunkDetail({
             <dd className="mono">{transport}</dd>
             <dt>Forwarded calls say so with</dt>
             <dd>{DIVERSION_HEADER_SETS.find((entry) => entry.value === trunk.diversion_headers)?.label}</dd>
+            <dt>Media</dt>
+            <dd>{TRUNK_MEDIA_CHOICES.find((entry) => entry.value === trunk.media)?.label}</dd>
           </dl>
         </div>
 
@@ -577,6 +580,23 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
             }
           >
             {DIVERSION_HEADER_SETS.map((entry) => (
+              <option key={entry.value} value={entry.value}>
+                {entry.label}
+              </option>
+            ))}
+          </select>
+        </Field>
+
+        <Field
+          label="The carrier takes its media as"
+          hint={TRUNK_MEDIA_CHOICES.find((entry) => entry.value === form.media)?.hint}
+        >
+          <select
+            className="select"
+            value={form.media}
+            onChange={(event) => update({ media: event.target.value as TrunkForm["media"] })}
+          >
+            {TRUNK_MEDIA_CHOICES.map((entry) => (
               <option key={entry.value} value={entry.value}>
                 {entry.label}
               </option>

@@ -52,8 +52,8 @@ use siphon_pbx_core::toggles::{self, ToggleSettings};
 use siphon_pbx_core::transcripts;
 use siphon_pbx_core::trunk_hosts;
 use siphon_pbx_core::trunks::{
-    self, Authentication, Direction, DiversionHeaders, Identification, Password, Transport, Trunk,
-    TrunkSettings,
+    self, Authentication, CarrierMedia, Direction, DiversionHeaders, Identification, Password,
+    Transport, Trunk, TrunkMedia, TrunkSettings,
 };
 use siphon_pbx_core::users;
 use siphon_pbx_core::views::{self, Viewing};
@@ -109,7 +109,22 @@ fn session_of(signed_in: SignedIn) -> NewSession {
 /// An organisation onboarded the way an operator does it: created, given a hostname, and set up by
 /// its first administrator through an invite, with four extensions.
 async fn set_up() -> (TestDatabase, TenantId, UserId) {
-    let test = TestDatabase::migrated().await.expect("test database");
+    set_up_on(TestDatabase::migrated().await.expect("test database")).await
+}
+
+/// The same organisation on a database migrated only as far as `version`, for a test that has to write
+/// the way the release before a migration wrote and then run it. Safe for any `version` whose schema
+/// still serves these calls: nothing here touches a table a later migration changes.
+async fn set_up_at(version: i32) -> (TestDatabase, TenantId, UserId) {
+    set_up_on(
+        TestDatabase::migrated_to(version)
+            .await
+            .expect("test database"),
+    )
+    .await
+}
+
+async fn set_up_on(test: TestDatabase) -> (TestDatabase, TenantId, UserId) {
     let database = &test.database;
     let issuer = SessionOperator {
         operator_id: operators::create_first(
@@ -1310,12 +1325,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // claims, an operator's way into an organisation, the invites that bring in another operator, an
     // organisation's roles with the extensions its users hold, the SMTP server mail leaves through,
     // who shares a mailbox with which calls a member placed, whether a mailbox emails a new message,
-    // which starts off, the name and id that make a voice bot one of several, and whether that bot is
-    // reached at somebody else's endpoint or run by this deployment. No mailbox reads any of them.
+    // which starts off, the name and id that make a voice bot one of several, whether that bot is
+    // reached at somebody else's endpoint or run by this deployment, and what a call out offers a
+    // carrier for its media. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
-            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
+            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
         ]
     );
     drop(connection);
@@ -3359,11 +3375,12 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // way into an organisation, the invites that bring in another operator, an organisation's roles,
         // the SMTP server mail leaves through, who shares a mailbox and placed a call, the voicemail email
         // outbox, the name and id that make a voice bot one of several, and whether a bot is reached at
-        // somebody else's endpoint or run by this deployment, none of which a capture reads.
+        // somebody else's endpoint or run by this deployment, and what a call out offers a carrier for
+        // its media, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
-                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
+                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
             ]
         );
     }
@@ -11188,6 +11205,126 @@ async fn sign_ins_wait_up_to_a_limit_on_each_site_and_expired_ones_do_not_count(
 }
 
 /// A trunk that knows siphon-pbx by the addresses it sends from.
+#[tokio::test]
+async fn a_release_that_names_no_media_still_inserts_a_trunk() {
+    // **This is the migration's "expanding" claim, held against the database rather than asserted in a
+    // comment.** 0043 adds `trunks.media`, and the release before it writes a trunk with an INSERT that
+    // names every column it knows and not this one. If the column had no default, or were NOT NULL
+    // without one, that older release would start failing every trunk write the moment the migration
+    // ran — mid-rolling-upgrade, which is exactly the window `compatible_from` exists to protect. So the
+    // old statement is replayed verbatim here.
+    let (test, tenant, _) = set_up().await;
+    let connection = test.database.get().await.expect("connection");
+    let id = "6f1d6a8c-5f2b-4c7e-9a1d-0b2c3d4e5f60".to_owned();
+    connection
+        .execute(
+            "INSERT INTO trunks (id, tenant_id, name, direction, host, port, transport,
+                                 authentication, carrier_identifies_us_by, diversion_headers,
+                                 username, password, realm, registers, registration_interval)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                     $14, $15)",
+            &[
+                &id.as_str(),
+                &tenant.as_str(),
+                &"Written by a release that predates this column",
+                &"both",
+                &"sip.example.com",
+                &5060i32,
+                &"tls",
+                &"ip",
+                &"number",
+                &"both",
+                &None::<String>,
+                &None::<Vec<u8>>,
+                &None::<String>,
+                &false,
+                &3600i32,
+            ],
+        )
+        .await
+        .expect("a trunk written without naming its media: 0043 would not be expanding otherwise");
+    // And it reads back as the default rather than as nothing, so this release can serve the row the
+    // older one wrote without a migration of its own.
+    let stored: String = connection
+        .query_one(
+            "SELECT media FROM trunks WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await
+        .expect("the stored media")
+        .get(0);
+    assert_eq!(stored, TrunkMedia::default().as_str());
+}
+
+#[tokio::test]
+async fn an_existing_tls_trunk_keeps_the_plain_media_it_was_already_being_offered() {
+    // The one judgement call in 0043, held by a test because it is the half that cannot be seen from the
+    // schema. A TLS trunk written before this release was offered plain RTP, because that is all the old
+    // renderer could offer. Leaving it on `auto` would move a working carrier to SRTP the moment this
+    // release started, and the failure mode is one-way audio that every counter reads as healthy. So the
+    // migration pins existing TLS rows to `plain`, and the inference applies to trunks created later.
+    let (test, tenant, _) = set_up_at(42).await;
+    let id = "7a2e7b9d-6a3c-4d8f-8b2e-1c3d4e5f6071".to_owned();
+    {
+        let connection = test.database.get().await.expect("connection");
+        connection
+            .execute(
+                "INSERT INTO trunks (id, tenant_id, name, direction, host, port, transport,
+                                     authentication, carrier_identifies_us_by, diversion_headers,
+                                     username, password, realm, registers, registration_interval)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                         $13, $14, $15)",
+                &[
+                    &id.as_str(),
+                    &tenant.as_str(),
+                    &"A TLS carrier that predates the setting",
+                    &"both",
+                    &"registrar.example.com",
+                    &5061i32,
+                    &"tls",
+                    &"ip",
+                    &"number",
+                    &"both",
+                    &None::<String>,
+                    &None::<Vec<u8>>,
+                    &None::<String>,
+                    &false,
+                    &3600i32,
+                ],
+            )
+            .await
+            .expect("a TLS trunk at schema 42");
+    }
+    let mut connection = test.database.get().await.expect("connection");
+    migrate(&mut connection, MIGRATIONS).await.expect("migrate");
+    let stored: String = connection
+        .query_one(
+            "SELECT media FROM trunks WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await
+        .expect("the stored media")
+        .get(0);
+    assert_eq!(
+        stored,
+        TrunkMedia::Plain.as_str(),
+        "a TLS trunk that was carrying calls must not move to SRTP on a deploy"
+    );
+    // Non-vacuity, in the same test: it is pinned rather than merely defaulted, so it reads differently
+    // from what a freshly created TLS trunk would resolve to. Without the UPDATE both would be `auto`
+    // and this assertion would pass for the wrong reason.
+    assert_ne!(
+        stored,
+        TrunkMedia::default().as_str(),
+        "the pin has to differ from the column default, or it is doing nothing"
+    );
+    assert_eq!(
+        TrunkMedia::default().toward_the_carrier(Transport::Tls),
+        CarrierMedia::Srtp,
+        "…and the default it differs from is the one that would have moved this carrier"
+    );
+}
+
 fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
     TrunkSettings {
         name: name.to_owned(),
@@ -11198,6 +11335,7 @@ fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
         authentication: Authentication::Ip,
         carrier_identifies_us_by: Identification::PresentedNumber,
         diversion_headers: DiversionHeaders::Both,
+        media: TrunkMedia::default(),
         username: None,
         password: None,
         realm: None,
