@@ -15,8 +15,9 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
-    CallExecutor, CallInfo, Command, DivertTo, Event, HangupCause, MEDIA_SETTLE_MS, Outcome, Step,
-    TRANSCRIPTION_START_MS, TimerId, VOICEMAIL_BEEP_GAP_MS, VoiceOption,
+    CallExecutor, CallInfo, Command, DivertTo, Event, HangupCause, MEDIA_SETTLE_MS,
+    OVERRIDE_SET_MS, Outcome, Step, TRANSCRIPTION_START_MS, TimerId, VOICEMAIL_BEEP_GAP_MS,
+    VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
@@ -26,8 +27,9 @@ use siphon_pbx_flow::model::{
     Announcement, Block, CallerId, DialOut, Divert, DivertReason, DivertTarget, DivertToExtension,
     DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection, Inbound, IvrMenu, IvrOption,
     MatchCase, MatchVariable, Matcher, Node, Override, Position, QueueBlock, Reject, RejectCause,
-    RingExtension, RingGroup, RingStrategy, SetVariable, SpokenOption, TimeSchedule, Transcribe,
-    ValueSource, VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port, variable,
+    RingExtension, RingGroup, RingStrategy, SetOverride, SetVariable, SpokenOption, TimeSchedule,
+    ToggleSetting, Transcribe, ValueSource, VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port,
+    variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -35,10 +37,10 @@ use siphon_pbx_flow::schedule::{
     ClockTime, Day, Holiday, HolidayHours, OverrideReset, Schedule, ScheduleOutcome,
     ScheduleOverride, WeeklyRule, ZoneName,
 };
-use siphon_pbx_flow::sim::TranscriptionAnswer;
 use siphon_pbx_flow::sim::{
     BEEP_MS, BotAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, Scenario, Simulation, simulate,
 };
+use siphon_pbx_flow::sim::{OverrideAnswer, TranscriptionAnswer};
 use siphon_pbx_flow::validate::{IssueCode, MAX_VOICE_SECS, Severity, validate};
 
 // ── fixtures ────────────────────────────────────────────────────────────────────────────────────────
@@ -315,6 +317,7 @@ fn scenario(start: &str) -> Scenario {
         caller_hangs_up_at_ms: None,
         caller_leaves_no_message: false,
         transcription: None,
+        override_writes: None,
         queue_logins: None,
         outside: None,
         bot: None,
@@ -2416,6 +2419,177 @@ fn start_call(flow: Arc<Flow>) -> (CallExecutor, Vec<Command>) {
         at(WEDNESDAY_1728),
         &directory(),
     )
+}
+
+// ── set override ────────────────────────────────────────────────────────────────────────────────
+
+/// A flow that sets `toggle` to `state` and then plays something, with both ports wired so the two
+/// outcomes are told apart by which announcement was reached rather than by the absence of one.
+fn set_override_flow(toggle: &str, state: ToggleSetting) -> Arc<Flow> {
+    Build::new()
+        .node(
+            "switch",
+            Block::SetOverride(SetOverride {
+                toggle: ToggleId::from(toggle),
+                state,
+            }),
+        )
+        .wire("in", port::NEXT, "switch")
+        .node("said", announcement_block("closed"))
+        .wire("switch", port::NEXT, "said")
+        .node("sorry", announcement_block("invalid"))
+        .wire("switch", port::FAILED, "sorry")
+        .finish()
+}
+
+/// The `next` port, and the shape of the exchange: ask, hold a deadline, call it off when the answer
+/// comes, carry on.
+#[test]
+fn set_override_turns_a_switch_on_and_the_call_carries_on() {
+    let scenario = scenario(WEDNESDAY_1805);
+    let simulation = run(set_override_flow("night", ToggleSetting::On), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:said:next");
+
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    // Asked for before anything is answered, and the block does not answer the call to do it: a flow
+    // that flips a switch and then rings a phone has to stay able to ring it, which it could not if
+    // this answered the caller.
+    assert_eq!(
+        commands[0],
+        &Command::SetOverride {
+            toggle: ToggleId::from("night"),
+            state: ToggleSetting::On,
+        }
+    );
+    assert!(
+        matches!(commands[1], Command::StartTimer { after_ms, .. } if *after_ms == OVERRIDE_SET_MS),
+        "{commands:?}"
+    );
+    // Called off the moment the write lands, so nothing fires later into a call that has moved on.
+    assert!(
+        matches!(commands[2], Command::CancelTimer { .. }),
+        "{commands:?}"
+    );
+    assert_eq!(commands[3], &Command::Answer);
+
+    // Not one millisecond of the caller's time beyond the settling pause the announcement would have
+    // cost anyway.
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS + CLOSED_MS),
+        "setting an override must not cost the caller any time at all"
+    );
+}
+
+/// **What the trace says is what the switch BECAME, not what was asked for, and a flip is what tells
+/// the two apart.**
+///
+/// `on` and `off` report the state they asked for, so a backend that echoed the request back would pass
+/// a test built on either of them while being wrong. A flip cannot: the directory has `night` off and
+/// `storm` on, so the same `Flip` lands on opposite answers, and only an implementation that reads the
+/// switch before writing it gets both right.
+#[test]
+fn a_flip_reports_the_state_the_switch_reached_and_not_the_one_asked_for() {
+    for (toggle, became) in [("night", "switched on"), ("storm", "switched off")] {
+        let scenario = scenario(WEDNESDAY_1805);
+        let simulation = run(set_override_flow(toggle, ToggleSetting::Flip), &scenario);
+        assert_eq!(ended_at_node(&simulation), "end:said:next", "{toggle}");
+        assert!(
+            simulation
+                .trace
+                .iter()
+                .any(|entry| matches!(&entry.step, Step::Note { text } if text == &format!("the override is {became}"))),
+            "flipping {toggle} should have reported it {became}: {:?}",
+            simulation.trace
+        );
+    }
+}
+
+/// Two flips in one call pass through two different states, which is the property that makes a flip a
+/// flip rather than a write of whatever it read first.
+#[test]
+fn two_flips_in_one_call_report_the_two_states_it_passed_through() {
+    let flow = Build::new()
+        .node(
+            "first",
+            Block::SetOverride(SetOverride {
+                toggle: ToggleId::from("night"),
+                state: ToggleSetting::Flip,
+            }),
+        )
+        .wire("in", port::NEXT, "first")
+        .node(
+            "second",
+            Block::SetOverride(SetOverride {
+                toggle: ToggleId::from("night"),
+                state: ToggleSetting::Flip,
+            }),
+        )
+        .wire("first", port::NEXT, "second")
+        .wire("first", port::FAILED, "second")
+        .node("done", Block::HangUp)
+        .wire("second", port::NEXT, "done")
+        .wire("second", port::FAILED, "done")
+        .finish();
+    let simulation = run(flow, &scenario(WEDNESDAY_1805));
+    let notes: Vec<&String> = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Note { text } if text.starts_with("the override is") => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notes,
+        vec![
+            "the override is switched on",
+            "the override is switched off"
+        ],
+        "a second flip must read what the first one wrote"
+    );
+}
+
+/// The `failed` port when the write is refused, and the call is unharmed by it.
+#[test]
+fn set_override_takes_the_failed_port_when_the_write_is_refused() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.override_writes = Some(OverrideAnswer::Refused {
+        reason: "the override was deleted".to_owned(),
+    });
+    let simulation = run(set_override_flow("night", ToggleSetting::On), &scenario);
+    // The call reaches the block's own refusal branch, is answered there and ends normally. It is NOT
+    // ended as a flow error: whoever dialled is still on the phone and is owed an answer.
+    assert_eq!(ended_at_node(&simulation), "end:sorry:next");
+    assert!(
+        simulation.trace.iter().any(|entry| matches!(
+            &entry.step,
+            Step::Note { text } if text == "the override was not set: the override was deleted"
+        )),
+        "the reason belongs in the trace, not only in a log: {:?}",
+        simulation.trace
+    );
+}
+
+/// The `failed` port when nothing answers at all, which is what the deadline is for. A separate test
+/// from the refusal because a backend that has gone quiet is a different fault from one that said no,
+/// and a suite that only ever tested the refusal would leave the deadline unproven.
+#[test]
+fn set_override_takes_the_failed_port_when_nothing_answers_at_all() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.override_writes = Some(OverrideAnswer::Never);
+    let simulation = run(set_override_flow("night", ToggleSetting::On), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:sorry:next");
+    // The caller waited exactly the deadline and not a moment longer, and then heard something. The
+    // call is never left with nothing driving it, which is the whole reason the block waits.
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(OVERRIDE_SET_MS + MEDIA_SETTLE_MS + INVALID_MS)
+    );
 }
 
 /// A flow that transcribes and then plays an announcement, so `next` leads somewhere recognisable.

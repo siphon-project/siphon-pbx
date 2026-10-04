@@ -113,6 +113,14 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 ports: &[port::NORMAL, port::OVERRIDE],
             },
         ),
+        BlockKind::SetOverride => (
+            "Set override",
+            Family::Route,
+            "Flip a switch, such as putting the office into night service.",
+            PortRule::Fixed {
+                ports: &[port::NEXT, port::FAILED],
+            },
+        ),
         BlockKind::SetVariable => (
             "Set variable",
             Family::Route,

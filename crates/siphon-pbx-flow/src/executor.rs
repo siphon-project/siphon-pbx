@@ -17,10 +17,13 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
-use crate::ids::{ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, TrunkId, VoiceBotId};
+use crate::ids::{
+    ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ToggleId, TrunkId, VoiceBotId,
+};
 use crate::model::{
     Block, BlockKind, CallerId, DivertReason, DivertTarget, Flow, IvrMenu, MailboxOwner,
-    OwnMailbox, RejectCause, RingStrategy, Ringing, ValueSource, VoicemailTarget, port, variable,
+    OwnMailbox, RejectCause, RingStrategy, Ringing, ToggleSetting, ValueSource, VoicemailTarget,
+    port, variable,
 };
 use crate::numbers;
 use crate::queue::FailoverReason;
@@ -153,6 +156,15 @@ pub enum HangupCause {
 /// a transcript is worth none of a caller's patience, so the call takes the `failed` port and goes on.
 /// Two seconds is long enough that a busy engine is not mistaken for a broken one.
 pub const TRANSCRIPTION_START_MS: u64 = 2_000;
+
+/// How long the flow waits for an override to be written before carrying on without it.
+///
+/// One write to the organisation's own storage, so the same reasoning as the transcription deadline
+/// above: not a tuning knob, but the point at which something is wrong. What it exists for is the
+/// adapter that never answers at all — without it the caller would sit listening to nothing with no
+/// block driving the call, and a stuck call is a bug. On expiry the block takes its `failed` port, so a
+/// flow that wires it says what the caller hears when the switch did not move.
+pub const OVERRIDE_SET_MS: u64 = 2_000;
 /// One option a voice block offers, as the executor hands it to the backend.
 ///
 /// Both halves travel, because both are needed and for different things: the port is what the executor
@@ -220,6 +232,12 @@ pub enum Command {
     /// which is a second provider and a second thing to have agreed to, so it travels with the command
     /// rather than being read from a setting somewhere else.
     StartTranscription { summarise: bool },
+    /// Put one of the organisation's override toggles in a state. Answered with
+    /// [`Event::OverrideSet`], or with [`Event::CommandFailed`] when it could not be written.
+    SetOverride {
+        toggle: ToggleId,
+        state: ToggleSetting,
+    },
     /// Record the caller into a mailbox for at most `max_secs`.
     Record { mailbox: MailboxId, max_secs: u32 },
     /// Stop the recording early; [`Event::RecordingFinished`] follows.
@@ -332,9 +350,13 @@ pub enum Event {
     /// The current prompt or tone finished playing.
     PlaybackFinished,
     /// The caller pressed a key (`0`-`9`, `*`, `#`).
-    Digit { key: char },
+    Digit {
+        key: char,
+    },
     /// One of the ringing extensions answered; the call is now connected to it.
-    RingAnswered { by: ExtensionId },
+    RingAnswered {
+        by: ExtensionId,
+    },
     /// Every ringing extension is busy.
     RingBusy,
     /// None of the ringing extensions can be reached.
@@ -346,7 +368,9 @@ pub enum Event {
     /// The far end is busy.
     DialOutBusy,
     /// The far end refused the call.
-    DialOutRejected { code: Option<u16> },
+    DialOutRejected {
+        code: Option<u16>,
+    },
     /// The outbound call rang out with nobody answering.
     DialOutNoAnswer,
     /// No trunk would take the call: none is configured, or every one of them refused it up front.
@@ -361,15 +385,26 @@ pub enum Event {
     /// phone, a carrier that refused the call, or no trunk that would take it.
     DivertUnavailable,
     /// A timer fired.
-    TimerFired { timer: TimerId },
+    TimerFired {
+        timer: TimerId,
+    },
     /// The copy of the call's audio is being streamed out; a transcript will be made when the call ends.
+    /// The override was written. `on` is what it *is* now rather than what was asked for, which is the
+    /// difference that matters for a flip: the trace then says what the switch became.
+    OverrideSet {
+        on: bool,
+    },
     TranscriptionStarted,
     /// The call is not being transcribed, and this is why: nothing is configured to do it, the media
     /// engine refused, or nothing answered in [`TRANSCRIPTION_START_MS`]. The call is unaffected and
     /// takes the block's `failed` port.
-    TranscriptionUnavailable { reason: String },
+    TranscriptionUnavailable {
+        reason: String,
+    },
     /// The recording ended (stopped, limit reached).
-    RecordingFinished { duration_ms: u64 },
+    RecordingFinished {
+        duration_ms: u64,
+    },
     /// The recording ended and there is no audio in it at all, having been open `open_ms`.
     ///
     /// Two very different things look like this: a caller who hangs up on the beep leaves nothing and
@@ -381,22 +416,32 @@ pub enum Event {
     /// event is *handled* instead would fold in however long the backend then spent reading the file
     /// back — which has nothing to do with how long the caller had, and is enough on its own to push an
     /// ordinary caller over the line.
-    RecordingEmpty { open_ms: u64 },
+    RecordingEmpty {
+        open_ms: u64,
+    },
     /// The voice bot reported that the caller asked for this, in the bot's own words.
     ///
     /// The word is **untrusted**: it is whatever came back over the bot's own connection, which on a
     /// spoken menu means whatever a language model produced from what a stranger said. It is matched
     /// against the block's declared options and nothing else.
-    VoiceChose { option: String },
+    VoiceChose {
+        option: String,
+    },
     /// The voice bot finished the conversation without naming an option.
     VoiceFinished,
     /// The voice bot could not serve the call: no endpoint configured, the socket would not open, it
     /// died mid-call, or the bot itself reported a failure.
-    VoiceUnavailable { reason: String },
+    VoiceUnavailable {
+        reason: String,
+    },
     /// A queue agent answered; the call is now connected to them.
-    QueueConnected { by: ExtensionId },
+    QueueConnected {
+        by: ExtensionId,
+    },
     /// The queue sent the caller to its failover route.
-    QueueFailover { reason: FailoverReason },
+    QueueFailover {
+        reason: FailoverReason,
+    },
     /// The caller hung up.
     CallerHungUp,
     /// The extension the caller was connected to hung up.
@@ -404,7 +449,9 @@ pub enum Event {
     /// The backend could not carry out a command this call issued: a verb the signalling side does
     /// not offer, or a media action it refused. The flow cannot continue as drawn, so the call ends
     /// as a flow error at the block it was in, with the reason in the trace.
-    CommandFailed { reason: String },
+    CommandFailed {
+        reason: String,
+    },
 }
 
 /// How the call ended, as far as the flow is concerned.
@@ -497,6 +544,10 @@ enum Phase {
     },
     /// Waiting for the transcription to be attached. The call is up and the two parties can talk; this
     /// only holds the flow's next step, and only for [`TRANSCRIPTION_START_MS`].
+    SettingAnOverride {
+        node: NodeId,
+        timer: TimerId,
+    },
     Transcribing {
         node: NodeId,
         timer: TimerId,
@@ -751,6 +802,9 @@ impl CallExecutor {
                     Phase::Transcribing { node, timer } => {
                         self.transcribing_event(node, timer, event, now, directory, out);
                     }
+                    Phase::SettingAnOverride { node, timer } => {
+                        self.setting_an_override_event(node, timer, event, now, directory, out);
+                    }
                     other => self.phase = other,
                 }
             }
@@ -947,6 +1001,24 @@ impl CallExecutor {
                     };
                     let reason = format!("{available} of {total} available");
                     self.follow(&node.id, port, reason, now, out)
+                }
+                Block::SetOverride(block) => {
+                    // No `ensure_answered`, deliberately: setting a switch touches the organisation's
+                    // storage and not the caller's audio, so answering here would turn a flow that
+                    // flips a toggle and then rings into one that cannot ring (a dial on an answered
+                    // caller has to bridge rather than connect, and the caller is billed from the
+                    // answer). A flow that wants the caller to *hear* the confirmation puts an
+                    // announcement after this block, which answers on its own account.
+                    out.push(Command::SetOverride {
+                        toggle: block.toggle.clone(),
+                        state: block.state,
+                    });
+                    let timer = self.start_timer(OVERRIDE_SET_MS, out);
+                    self.phase = Phase::SettingAnOverride {
+                        node: node.id.clone(),
+                        timer,
+                    };
+                    return;
                 }
                 Block::Transcribe(block) => {
                     // No `ensure_answered`: a tee copies whatever audio the call already has, and a
@@ -1459,6 +1531,56 @@ impl CallExecutor {
     /// Both exits leave through a port rather than ending anything. Transcription is a record of a call
     /// and not a part of it, so there is no failure here worth a caller's call — an author who disagrees
     /// wires `failed` to a refusal, which is exactly what that port is for.
+    /// Waiting for an override to be written.
+    ///
+    /// Two ways out, and both are wired: the write landed, or it did not and the call takes `failed`
+    /// with the reason. There is no third way where the call carries on as though the switch had moved,
+    /// which is the whole reason this block waits instead of being instant.
+    fn setting_an_override_event(
+        &mut self,
+        node: NodeId,
+        timer: TimerId,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::OverrideSet { on } => {
+                out.push(Command::CancelTimer { timer });
+                // What it became, not what was asked for. For a flip those differ, and an operator
+                // reading the call afterwards wants to know which way the switch went.
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!(
+                            "the override is {}",
+                            if on { "switched on" } else { "switched off" }
+                        ),
+                    },
+                );
+                let reason = if on { "switched on" } else { "switched off" };
+                self.exit(&node, port::NEXT, reason.to_owned(), now, directory, out);
+            }
+            // Nothing answered. The same exit as a refusal, for the same reason the transcription phase
+            // gives: from the flow's point of view they are one thing — the switch did not move — and a
+            // port of its own would be a second cable to the same place. The reason says which it was.
+            Event::TimerFired { timer: fired } if fired == timer => {
+                let reason = format!("nothing answered within {OVERRIDE_SET_MS} ms");
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the override was not set: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+            }
+            _ => self.phase = Phase::SettingAnOverride { node, timer },
+        }
+    }
+
     fn transcribing_event(
         &mut self,
         node: NodeId,
@@ -2336,6 +2458,10 @@ impl CallExecutor {
             Phase::Settling(SettlingState { node, .. })
             | Phase::Voicemail(VoicemailState { node, .. })
             | Phase::Transcribing { node, .. }
+            // Nothing to undo here either, and deliberately nothing to cancel: the write is already
+            // with the adapter, and whoever dialled the code meant it. Hanging up before the
+            // confirmation arrives does not withdraw the intent, so the switch still moves.
+            | Phase::SettingAnOverride { node, .. }
             | Phase::Announcement { node }
             | Phase::DiallingOut { node, .. }
             | Phase::Diverting { node, .. } => Outcome::CallerHungUp { node: Some(node) },
@@ -2393,6 +2519,21 @@ impl CallExecutor {
                     Some(&node),
                     Step::Note {
                         text: format!("the call is not being transcribed: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+                return;
+            }
+            // The other command with a port for its own failure, for the opposite reason to the
+            // transcript's: a caller who dialled a code to flip a switch is waiting on exactly this, so
+            // the one thing that must not happen is the call carrying on as though it had worked. It
+            // takes the block's `failed` port, where the flow says what the caller hears.
+            Phase::SettingAnOverride { node, .. } => {
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the override was not set: {reason}"),
                     },
                 );
                 self.exit(&node, port::FAILED, reason, now, directory, out);
@@ -2505,7 +2646,9 @@ impl CallExecutor {
                 stage: VoicemailStage::BeepPending { timer },
                 ..
             }) => Some(*timer),
-            Phase::Transcribing { timer, .. } => Some(*timer),
+            Phase::Transcribing { timer, .. } | Phase::SettingAnOverride { timer, .. } => {
+                Some(*timer)
+            }
             Phase::Voice(state) => Some(state.timer),
             Phase::Announcement { .. }
             | Phase::Ringing(_)

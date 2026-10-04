@@ -131,6 +131,7 @@ export type Block =
   | { type: "destination" }
   | { type: "time_schedule"; schedule: string }
   | { type: "override"; toggle: string }
+  | { type: "set_override"; toggle: string; state: "on" | "off" | "flip" }
   | { type: "set_variable"; name: string; value: ValueSource }
   | { type: "match_variable"; name: string; cases: MatchCase[] }
   | { type: "extension_status"; extensions: string[]; threshold_percent: number }
@@ -195,6 +196,8 @@ export function ports(block: Block): string[] {
       return ["inside", "outside", "holiday"];
     case "override":
       return ["normal", "override"];
+    case "set_override":
+      return ["next", "failed"];
     case "match_variable":
       return [...block.cases.map((entry) => entry.port), "no_match"];
     case "extension_status":

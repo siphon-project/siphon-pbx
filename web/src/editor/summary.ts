@@ -46,6 +46,7 @@ export function blockTitle(block: Block, directory: Directory): string {
     case "time_schedule":
       return directory.schedules.find((schedule) => schedule.id === block.schedule)?.name ?? "no schedule";
     case "override":
+    case "set_override":
       return directory.toggles.find((toggle) => toggle.id === block.toggle)?.name ?? "no override";
     case "set_variable":
       return block.name || "no variable";
@@ -114,6 +115,11 @@ export function blockParams(block: Block, directory: Directory): string[] {
     case "override":
       // Its state shows as a pill instead: see overrideIsOn.
       return [];
+    case "set_override":
+      // What it does to the switch, which is the whole of this block's settings. Not a pill
+      // like the Override block's: that one shows where the switch *is*, and this one says
+      // where it will put it, so showing them the same way would read as the same fact.
+      return [block.state === "flip" ? "flips it" : `turns it ${block.state}`];
     case "set_variable":
       return [block.value.from === "static" ? `= ${block.value.value || "empty"}` : `= ${block.value.name}`];
     case "match_variable":

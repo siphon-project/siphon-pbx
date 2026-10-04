@@ -660,6 +660,16 @@ fn check_block(
                 );
             }
         }
+        Block::SetOverride(block) => {
+            if !directory.has_toggle(&block.toggle) {
+                validation.error(
+                    IssueCode::UnknownToggle,
+                    here,
+                    None,
+                    format!("toggle {} does not exist", block.toggle),
+                );
+            }
+        }
         Block::SetVariable(block) => {
             check_variable_name(node, &block.name, validation);
             if variable::RESERVED_PREFIXES

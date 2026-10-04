@@ -72,6 +72,28 @@
   },
   {
     "block": {
+      "state": "on",
+      "toggle": "night",
+      "type": "set_override"
+    },
+    "ports": [
+      "next",
+      "failed"
+    ]
+  },
+  {
+    "block": {
+      "state": "flip",
+      "toggle": "night",
+      "type": "set_override"
+    },
+    "ports": [
+      "next",
+      "failed"
+    ]
+  },
+  {
+    "block": {
       "name": "language",
       "type": "set_variable",
       "value": {

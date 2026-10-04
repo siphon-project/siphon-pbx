@@ -69,6 +69,19 @@
       "type": "override"
     },
     {
+      "description": "Flip a switch, such as putting the office into night service.",
+      "family": "route",
+      "name": "Set override",
+      "ports": {
+        "ports": [
+          "next",
+          "failed"
+        ],
+        "rule": "fixed"
+      },
+      "type": "set_override"
+    },
+    {
       "description": "Remember a value for later in the call.",
       "family": "route",
       "name": "Set variable",

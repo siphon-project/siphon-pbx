@@ -348,6 +348,97 @@ function OverrideSettings({
   );
 }
 
+/**
+ * Which switch to flip and which way.
+ *
+ * Deliberately NOT the Override block's form. That one shows where the switch is now and lets an
+ * operator flip it from the canvas, because a block that branches on a switch is read by asking what
+ * it is doing right now. This block does not read the switch, it writes it, so showing its live state
+ * here would invite somebody to flip it by hand while editing the thing that flips it.
+ */
+function SetOverrideSettings({
+  block,
+  directory,
+  onChange,
+}: {
+  block: Extract<Block, { type: "set_override" }>;
+  directory: Directory;
+  onChange: (block: Block) => void;
+}) {
+  const [making, setMaking] = useState(false);
+
+  const makeNew = async () => {
+    setMaking(true);
+    try {
+      const created = await makeOverride(directory.toggles);
+      onChange({ ...block, toggle: created.id });
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setMaking(false);
+    }
+  };
+
+  const states: { value: typeof block.state; label: string }[] = [
+    { value: "on", label: "Turn it on" },
+    { value: "off", label: "Turn it off" },
+    { value: "flip", label: "Flip it" },
+  ];
+
+  return (
+    <>
+      <Field label="Override" hint="The switch this block sets. Any flow can branch on it afterwards.">
+        {directory.toggles.length ? (
+          <select
+            className="select"
+            value={block.toggle}
+            onChange={(event) => onChange({ ...block, toggle: event.target.value })}
+          >
+            <option value="">Pick an override…</option>
+            {directory.toggles.map((toggle) => (
+              <option key={toggle.id} value={toggle.id}>
+                {toggle.name}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <div className="stack-tight">
+            <div className="notice info">
+              <Icon name="toggle" />
+              <span>There are no overrides yet.</span>
+            </div>
+            <button className="btn small" type="button" disabled={making} onClick={() => void makeNew()}>
+              <Icon name="plus" size={13} strokeWidth={1.8} />
+              Make a new override
+            </button>
+          </div>
+        )}
+      </Field>
+      <Field
+        label="What it does"
+        hint={
+          block.state === "flip"
+            ? "Two callers flipping at once leave it where it started. Two blocks set to on and off are safer."
+            : "Running it twice leaves the switch where it is, which is what makes it safe to repeat."
+        }
+      >
+        <div className="seg">
+          {states.map((state) => (
+            <button
+              key={state.value}
+              type="button"
+              className={block.state === state.value ? "on" : ""}
+              onClick={() => onChange({ ...block, state: state.value })}
+            >
+              {state.label}
+            </button>
+          ))}
+        </div>
+      </Field>
+    </>
+  );
+}
+
 /** An override's name and state, each saved as soon as it changes. */
 function OverrideControls({ toggle }: { toggle: Toggle }) {
   const [name, setName] = useState(toggle.name);
@@ -449,6 +540,9 @@ function Settings({
 
     case "override":
       return <OverrideSettings block={block} directory={directory} onChange={onChange} />;
+
+    case "set_override":
+      return <SetOverrideSettings block={block} directory={directory} onChange={onChange} />;
 
     case "set_variable":
       return (

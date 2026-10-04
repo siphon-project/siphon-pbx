@@ -24,6 +24,10 @@ fn samples() -> Vec<Value> {
         json!({ "type": "destination" }),
         json!({ "type": "time_schedule", "schedule": "office" }),
         json!({ "type": "override", "toggle": "night" }),
+        json!({ "type": "set_override", "toggle": "night", "state": "on" }),
+        // A flip, so the one state whose outcome depends on what the toggle already is has a sample of
+        // its own rather than riding on `on`.
+        json!({ "type": "set_override", "toggle": "night", "state": "flip" }),
         json!({ "type": "set_variable", "name": "language", "value": { "from": "static", "value": "nl" } }),
         json!({ "type": "match_variable", "name": "language", "cases": [
             { "port": "dutch", "matcher": { "kind": "equals", "value": "nl" } },

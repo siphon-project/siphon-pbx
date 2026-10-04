@@ -108,6 +108,12 @@ pub struct Scenario {
     /// is [`TranscriptionAnswer::Never`].
     #[serde(default)]
     pub transcription: Option<TranscriptionAnswer>,
+    /// What the backend says when the flow asks for an override to be set.
+    ///
+    /// `None` writes it, which is the ordinary case. The other two take the block's `failed` port, by
+    /// refusing and by never answering.
+    #[serde(default)]
+    pub override_writes: Option<OverrideAnswer>,
     /// Which dynamic members are logged in to which queue. `None` takes the directory's logins.
     #[serde(default)]
     pub queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
@@ -140,6 +146,20 @@ pub enum TranscriptionAnswer {
     /// Nothing answers at all, so the flow's own deadline is what ends the wait. A separate case from a
     /// refusal because a backend that has gone quiet is exactly what a deadline is for, and a scenario
     /// that only ever tested a prompt refusal would leave that deadline unproven.
+    Never,
+}
+
+/// What the backend does when the flow asks for an override to be set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum OverrideAnswer {
+    /// It refuses, and this is the reason the flow shows. A toggle deleted between the call starting
+    /// and reaching the block, a database that cannot be written.
+    Refused { reason: String },
+    /// Nothing answers at all, so the flow's own deadline is what ends the wait. A separate case from a
+    /// refusal for the same reason the transcription answer gives one: a backend that has gone quiet is
+    /// exactly what [`crate::executor::OVERRIDE_SET_MS`] is for, and a scenario that only ever tested a
+    /// refusal would leave that deadline unproven.
     Never,
 }
 
@@ -224,6 +244,10 @@ enum Pending {
     },
     /// The backend's answer to a request to transcribe, which is either attached or refused.
     TranscriptionSettled {
+        event: Event,
+    },
+    /// The backend's answer to a request to set an override, written or refused.
+    OverrideSettled {
         event: Event,
     },
     CallerHangsUp,
@@ -329,6 +353,14 @@ struct World<'scenario> {
     cancelled_queue_timers: BTreeSet<(QueueId, QueueTimerId)>,
     waiting_in: Option<QueueId>,
     queue_log: Vec<TimedQueueAction>,
+    /// Where the overrides this simulation has written stand, over the directory's own positions.
+    ///
+    /// Kept so a flip is a flip: a flow that sets the same toggle twice must report the two states it
+    /// actually passed through, and reading the directory each time would report the first one twice.
+    /// Note that nothing here feeds back into the directory the executor reads, and that is faithful
+    /// rather than a shortcut — the live directory is a snapshot taken when the call started, so an
+    /// Override block *later in the same call* reads the position the toggle had when the call began.
+    overrides: BTreeMap<ToggleId, bool>,
 }
 
 impl<'scenario> World<'scenario> {
@@ -567,6 +599,36 @@ impl<'scenario> World<'scenario> {
                     }
                     Some(TranscriptionAnswer::Never) => {}
                 },
+                Command::SetOverride { toggle, state } => {
+                    match &self.scenario.override_writes {
+                        None => {
+                            // What it is now, over what this simulation has already written, so two
+                            // flips in one call report two different states.
+                            let current = self
+                                .overrides
+                                .get(toggle)
+                                .copied()
+                                .unwrap_or_else(|| directory.toggle_on(toggle));
+                            let on = state.applied_to(current);
+                            self.overrides.insert(toggle.clone(), on);
+                            self.schedule(
+                                now,
+                                Pending::OverrideSettled {
+                                    event: Event::OverrideSet { on },
+                                },
+                            );
+                        }
+                        Some(OverrideAnswer::Refused { reason }) => self.schedule(
+                            now,
+                            Pending::OverrideSettled {
+                                event: Event::CommandFailed {
+                                    reason: reason.clone(),
+                                },
+                            },
+                        ),
+                        Some(OverrideAnswer::Never) => {}
+                    }
+                }
                 Command::JoinQueue { queue } => {
                     let Some(settings) = directory.queue(queue).cloned() else {
                         continue;
@@ -762,6 +824,7 @@ impl<'scenario> World<'scenario> {
                     Pending::Timer(timer) => (!self.cancelled_timers.contains(&timer))
                         .then_some(Delivery::Call(Event::TimerFired { timer })),
                     Pending::TranscriptionSettled { event } => Some(Delivery::Call(event)),
+                    Pending::OverrideSettled { event } => Some(Delivery::Call(event)),
                     Pending::RecordingFinished {
                         generation,
                         started,
@@ -936,6 +999,7 @@ pub fn simulate(
         cancelled_queue_timers: BTreeSet::new(),
         waiting_in: None,
         queue_log: Vec::new(),
+        overrides: BTreeMap::new(),
     };
     for press in &scenario.keys {
         let at = world.at(press.at_ms)?;

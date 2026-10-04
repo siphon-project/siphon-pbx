@@ -99,6 +99,9 @@ pub enum Block {
     TimeSchedule(TimeSchedule),
     /// Branch on a manual toggle: the normal route, or the override route while it is switched on.
     Override(Override),
+    /// Put a manual toggle in a state, then carry on. The other half of the override: a block that
+    /// reads one, and this one that writes it.
+    SetOverride(SetOverride),
     /// Store a value in a call variable.
     SetVariable(SetVariable),
     /// Branch on a call variable's value.
@@ -143,6 +146,7 @@ pub enum BlockKind {
     Destination,
     TimeSchedule,
     Override,
+    SetOverride,
     SetVariable,
     MatchVariable,
     ExtensionStatus,
@@ -163,12 +167,13 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 21] = [
+    pub const ALL: [BlockKind; 22] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
         Self::TimeSchedule,
         Self::Override,
+        Self::SetOverride,
         Self::SetVariable,
         Self::MatchVariable,
         Self::ExtensionStatus,
@@ -195,6 +200,7 @@ impl BlockKind {
             Self::Destination => "destination",
             Self::TimeSchedule => "time_schedule",
             Self::Override => "override",
+            Self::SetOverride => "set_override",
             Self::SetVariable => "set_variable",
             Self::MatchVariable => "match_variable",
             Self::ExtensionStatus => "extension_status",
@@ -229,6 +235,10 @@ impl BlockKind {
                 | Self::ExtensionStatus
         )
     }
+
+    // `SetOverride` is deliberately NOT instant. It waits for the write to be confirmed, because a
+    // toggle that could not be set must take the block's `failed` port rather than carry on as though
+    // it had — and a block that waits for an answer cannot be part of a cycle that spins.
 
     /// Whether the block needs the media engine itself to be holding the caller's audio.
     ///
@@ -272,6 +282,9 @@ impl BlockKind {
             | Self::Destination
             | Self::TimeSchedule
             | Self::Override
+            // Writing a toggle touches the organisation's own storage and never the caller's audio, so
+            // a bot that holds the leg may keep it across this block.
+            | Self::SetOverride
             | Self::SetVariable
             | Self::MatchVariable
             | Self::ExtensionStatus => false,
@@ -288,6 +301,7 @@ impl Block {
             Self::Destination => BlockKind::Destination,
             Self::TimeSchedule(_) => BlockKind::TimeSchedule,
             Self::Override(_) => BlockKind::Override,
+            Self::SetOverride(_) => BlockKind::SetOverride,
             Self::SetVariable(_) => BlockKind::SetVariable,
             Self::MatchVariable(_) => BlockKind::MatchVariable,
             Self::ExtensionStatus(_) => BlockKind::ExtensionStatus,
@@ -384,7 +398,7 @@ impl Block {
             // fail the call, so something has to happen on that path, and an author saying what it is
             // beats this block guessing: an office that only wants a record of its calls wires it to
             // the same place as `next`, and one that may not proceed untranscribed does not.
-            Self::Transcribe(_) => fixed(&[port::NEXT, port::FAILED]),
+            Self::Transcribe(_) | Self::SetOverride(_) => fixed(&[port::NEXT, port::FAILED]),
             Self::Voicemail(_) | Self::Reject(_) | Self::HangUp => Vec::new(),
         }
     }
@@ -579,6 +593,52 @@ pub struct TimeSchedule {
 #[serde(deny_unknown_fields)]
 pub struct Override {
     pub toggle: ToggleId,
+}
+
+/// Put a manual override toggle in a state.
+///
+/// The write half of the override. `Override` reads a toggle and branches; this sets it, and the two
+/// name the same kind of thing so one flow can put itself into night mode and another read it.
+///
+/// A block rather than a setting on the feature code that usually reaches it: a dialled code is only one
+/// of the ways an organisation wants to flip a switch. An IVR option ("press 9 to close early"), a
+/// schedule-driven flow and a code all want the same effect, and giving the effect to the one engine that
+/// already runs them is what keeps there from being a second, hidden way to change a toggle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetOverride {
+    /// Which toggle to set.
+    pub toggle: ToggleId,
+    /// What to put it in.
+    pub state: ToggleSetting,
+}
+
+/// What a Set override block does to the toggle it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToggleSetting {
+    /// Turn it on, whatever it was. Running it twice leaves it on.
+    On,
+    /// Turn it off, whatever it was.
+    Off,
+    /// Turn it to the opposite of what it is.
+    ///
+    /// Worse than [`Self::On`] for anything that matters, and offered because one key for "night mode"
+    /// is what people ask for: whoever runs it has to already know the state to predict the outcome, and
+    /// two people running it in the same minute leave the toggle where it started. Two blocks, or two
+    /// codes, set to `on` and `off` is the arrangement to recommend.
+    Flip,
+}
+
+impl ToggleSetting {
+    /// What the toggle becomes, given what it is now.
+    pub fn applied_to(self, current: bool) -> bool {
+        match self {
+            Self::On => true,
+            Self::Off => false,
+            Self::Flip => !current,
+        }
+    }
 }
 
 /// Built-in, read-only call variables every call starts with.
@@ -1176,6 +1236,7 @@ impl Block {
                 .collect(),
             Self::TimeSchedule(block) => vec![Reference::Schedule(&block.schedule)],
             Self::Override(block) => vec![Reference::Toggle(&block.toggle)],
+            Self::SetOverride(block) => vec![Reference::Toggle(&block.toggle)],
             Self::ExtensionStatus(block) => {
                 block.extensions.iter().map(Reference::Extension).collect()
             }

@@ -58,6 +58,7 @@
         { "$ref": "#/$defs/Destination" },
         { "$ref": "#/$defs/TimeSchedule" },
         { "$ref": "#/$defs/Override" },
+        { "$ref": "#/$defs/SetOverride" },
         { "$ref": "#/$defs/SetVariable" },
         { "$ref": "#/$defs/MatchVariable" },
         { "$ref": "#/$defs/ExtensionStatus" },
@@ -143,6 +144,20 @@
       "properties": {
         "type": { "const": "override" },
         "toggle": { "$ref": "#/$defs/Id", "description": "The id of a toggle." }
+      }
+    },
+    "SetOverride": {
+      "type": "object",
+      "description": "Flip a switch, such as putting the office into night service. Output ports: next, failed.",
+      "required": ["type", "toggle", "state"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "set_override" },
+        "toggle": { "$ref": "#/$defs/Id", "description": "The id of a toggle." },
+        "state": {
+          "enum": ["on", "off", "flip"],
+          "description": "What to put the toggle in. \"flip\" sets it to the opposite of what it is, which two callers running it at once leave where it started, so \"on\" and \"off\" on two blocks are the safer pair."
+        }
       }
     },
     "SetVariable": {

@@ -31,6 +31,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "destination", name: "Destination", family: "route", icon: "destination", description: "Branch on where the dialled number goes." },
   { type: "time_schedule", name: "Time schedule", family: "route", icon: "clock", description: "Inside hours, outside hours or a holiday." },
   { type: "override", name: "Override", family: "route", icon: "toggle", description: "A switch you flip, such as night service." },
+  { type: "set_override", name: "Set override", family: "route", icon: "toggle", description: "Flip a switch, such as putting the office into night service." },
   { type: "set_variable", name: "Set variable", family: "route", icon: "braces", description: "Remember a value for later in the call." },
   { type: "match_variable", name: "Match variable", family: "route", icon: "branch", description: "Branch on a variable, such as the caller's number." },
   { type: "extension_status", name: "Extension status", family: "route", icon: "pulse", description: "Branch on how many people are free." },
@@ -92,6 +93,8 @@ export function newBlock(
       return { type, schedule: first.schedule ?? "" };
     case "override":
       return { type, toggle: first.toggle ?? "" };
+    case "set_override":
+      return { type, toggle: first.toggle ?? "", state: "on" };
     case "set_variable":
       return { type, name: "", value: { from: "static", value: "" } };
     case "match_variable":
