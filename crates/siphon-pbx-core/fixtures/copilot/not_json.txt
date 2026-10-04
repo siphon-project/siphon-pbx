@@ -1,0 +1,10 @@
+Happy to help! Before I draft this I want to check a couple of things with you.
+
+You said calls to the main number should hear the welcome greeting and then ring reception. A few questions:
+
+1. Should the greeting play outside office hours too, or only inside them?
+2. How long should reception ring before the caller is sent to voicemail? I would normally
+   use 20 seconds.
+3. Should holidays follow the same route as outside hours, or do you want a separate message?
+
+Once you let me know I will put the flow together.

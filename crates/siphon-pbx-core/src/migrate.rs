@@ -442,6 +442,21 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0047_hosted_transcribers.sql"),
     },
+    Migration {
+        version: 48,
+        name: "flow copilot",
+        // Expanding: it widens one CHECK and touches no row. An older release reads every existing model
+        // exactly as before, and the rows it cannot read are ones it could never have created.
+        //
+        // `compatible_from` carries the previous migration's value, which is **47** rather than the 42
+        // this entry had while it sat on top of 46: 47 is contracting, so once it is applied the oldest
+        // release that still runs is 47's, and applying this one does not make an older one work again.
+        // Nothing would have caught 42 here — `check_list` only requires `compatible_from <= version` —
+        // and the start-up gate reads every applied row's own value, so an instance older than 47 stays
+        // refused either way. It would simply have been a false statement about this migration.
+        compatible_from: 47,
+        sql: include_str!("../migrations/0048_flow_copilot.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

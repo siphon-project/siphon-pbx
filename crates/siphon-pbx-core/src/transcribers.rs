@@ -1585,20 +1585,15 @@ mod tests {
         for role in crate::voice_bots::Role::ALL {
             sentences.push(("voice bot role", role.sends()));
         }
-        // Listed rather than iterated, because `Capability` has no `ALL`: a new one added without being
-        // added here is the only way this list goes stale, and the compiler cannot say so. The match below
-        // is what makes it say so.
-        for capability in [
-            Capability::TextToSpeech,
-            Capability::SpeechToText,
-            Capability::LanguageModel,
-        ] {
-            match capability {
-                // Exhaustive on purpose: a fourth capability stops this compiling, which is the reminder
-                // to put its sentence in the list above.
-                Capability::TextToSpeech | Capability::SpeechToText | Capability::LanguageModel => {
-                }
-            }
+        // Iterated over `Capability::ALL`, so a capability added later is covered here without anybody
+        // remembering to add it.
+        //
+        // This replaced a hand-written list of three guarded by an exhaustive `match`, whose comment said
+        // it was written out "because `Capability` has no `ALL`". It has one now, added with the flow
+        // copilot, so the match that existed to make a stale list fail to compile has nothing left to
+        // catch — and the list it was protecting is gone. The guard did fire on the copilot first, which
+        // is how it should go; what is kept is the property, not the reminder.
+        for capability in Capability::ALL {
             sentences.push(("provider capability", capability.sends()));
         }
         for (index, (what, sentence)) in sentences.iter().enumerate() {

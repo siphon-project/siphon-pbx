@@ -118,6 +118,21 @@ word_setting!(
         /// Asking a model about text we already have, which for a call is its transcript. Carried out
         /// by the same service, for the same reason.
         LanguageModel = "language-model",
+        /// Drafting a call flow from a description an administrator writes. [`crate::ai::copilot`].
+        ///
+        /// **Separate from [`Self::LanguageModel`] although the endpoint and the dialect are the same**,
+        /// because a capability is "what leaves this machine" and these two send different things. A
+        /// language model is sent what was said on a call; this is sent what an administrator typed
+        /// together with the organisation's own directory — its extension numbers, trunk names, prompt
+        /// names, schedules and queues. Neither sentence covers the other, and [`Self::sends`] is the
+        /// single definition the console prints, so one word for both would have printed a false one.
+        ///
+        /// What that buys, and the reason it is worth a second row to configure: consent is per
+        /// capability. An organisation that set a language model up to summarise its transcripts has not
+        /// thereby agreed to send its directory anywhere.
+        ///
+        /// Carried out **in this process**, which makes it the second such capability after speaking.
+        FlowCopilot = "flow-copilot",
     }
 );
 
@@ -166,8 +181,9 @@ impl ProviderKind {
                 Capability::TextToSpeech,
                 Capability::SpeechToText,
                 Capability::LanguageModel,
+                Capability::FlowCopilot,
             ],
-            Self::Anthropic => &[Capability::LanguageModel],
+            Self::Anthropic => &[Capability::LanguageModel, Capability::FlowCopilot],
         }
     }
 
@@ -188,6 +204,12 @@ impl ProviderKind {
             (Self::OpenAiCompatible, Capability::SpeechToText) => "/v1/audio/transcriptions",
             (Self::OpenAiCompatible, Capability::LanguageModel) => "/v1/chat/completions",
             (Self::Anthropic, Capability::LanguageModel) => "/v1/messages",
+            // Drafting a flow is one question to a language model, so it goes to the same route. The
+            // arms are written out rather than folded in with the one above: the path is a property of
+            // the pair, and two capabilities happening to share one today is not a reason to lose the
+            // place where a third would have to say which route it takes.
+            (Self::OpenAiCompatible, Capability::FlowCopilot) => "/v1/chat/completions",
+            (Self::Anthropic, Capability::FlowCopilot) => "/v1/messages",
             _ => return None,
         })
     }
@@ -199,6 +221,16 @@ impl ProviderKind {
 }
 
 impl Capability {
+    /// Every capability, in the order the console offers them. A kind serves a subset
+    /// ([`ProviderKind::capabilities`]); this is the whole set, so a test that sweeps them cannot go
+    /// stale when one is added.
+    pub const ALL: [Self; 4] = [
+        Self::TextToSpeech,
+        Self::SpeechToText,
+        Self::LanguageModel,
+        Self::FlowCopilot,
+    ];
+
     /// What a call to a provider set up for this capability sends off this machine, said in a sentence
     /// the console prints as it stands.
     ///
@@ -216,17 +248,42 @@ impl Capability {
             Self::LanguageModel => {
                 "the text of a call's transcript, which is what was said on the call."
             }
+            // Deliberately longer and more specific than the others, because this is the one an
+            // administrator is most likely to agree to without thinking. "It drafts a call flow" sounds
+            // like a schema goes out; what actually goes out is the shape of their business.
+            Self::FlowCopilot => {
+                "what you type in the copilot, and this organisation's own directory: its extension numbers and names, trunk names, prompt names, voicemail boxes, schedules, toggles and queues. That is configuration about a real business, not just a schema. No caller's audio, no transcript and no call detail \u{2014} the copilot never reads a call."
+            }
+        }
+    }
+
+    /// What this capability sends when it is asked to work from the flow language alone, where it can.
+    ///
+    /// Only the copilot can: the other three have nothing to leave out. [`crate::ai::copilot::Sharing`]
+    /// is the setting, and a draft made this way names placeholders an administrator then replaces, so the
+    /// narrower disclosure is paid for in work rather than being free.
+    pub fn sends_without_the_directory(self) -> Option<&'static str> {
+        match self {
+            Self::TextToSpeech | Self::SpeechToText | Self::LanguageModel => None,
+            Self::FlowCopilot => Some(
+                "what you type in the copilot, and nothing else. No extension number, trunk name, prompt name or queue of yours leaves this machine: the draft comes back naming placeholders, and you pick the real ones in the editor.",
+            ),
         }
     }
 
     /// Whether what this sends came off a call rather than out of the console.
     ///
-    /// Synthesis sends a sentence an administrator typed; the other two send what a caller said. That is
-    /// a materially different thing to agree to, so the console is given the distinction as a fact rather
-    /// than left to infer it from the wording above.
+    /// Synthesis sends a sentence an administrator typed and the copilot sends what one typed beside the
+    /// directory they built; the other two send what a caller said. That is a materially different thing
+    /// to agree to, so the console is given the distinction as a fact rather than left to infer it from
+    /// the wording above.
+    ///
+    /// **The copilot is `false` and that is load-bearing, not an oversight.** It is why the operator-view
+    /// carve-out on a call's content does not reach it, and why reusing [`Self::LanguageModel`] for
+    /// drafting would have been wrong twice over: a false sentence, and a true flag that is not true here.
     pub fn sends_call_content(self) -> bool {
         match self {
-            Self::TextToSpeech => false,
+            Self::TextToSpeech | Self::FlowCopilot => false,
             Self::SpeechToText | Self::LanguageModel => true,
         }
     }
@@ -420,6 +477,11 @@ pub struct CapabilityDescription {
     pub path: &'static str,
     /// What leaves this machine, in a sentence the console prints as it stands.
     pub sends: &'static str,
+    /// What leaves instead where this capability can be asked to work without the organisation's own
+    /// data, which only the copilot can. Absent for the three that have nothing to leave out, so a
+    /// console cannot offer a narrower choice where there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sends_without_the_directory: Option<&'static str>,
     /// Whether that came off a call rather than out of the console.
     pub sends_call_content: bool,
 }
@@ -728,6 +790,7 @@ fn describe_capabilities(kind: ProviderKind) -> Vec<CapabilityDescription> {
                 capability,
                 path: kind.path_for(capability)?,
                 sends: capability.sends(),
+                sends_without_the_directory: capability.sends_without_the_directory(),
                 sends_call_content: capability.sends_call_content(),
             })
         })
@@ -1920,20 +1983,43 @@ mod tests {
         }
     }
 
-    /// The paths have to be distinct per capability on one kind: two capabilities sharing a path would
-    /// mean one of them was copied from the other, and the request would go to the wrong endpoint.
+    /// Two capabilities on one kind may share a path only where the request really does go to the same
+    /// route, and that pair has to be named below. Anything else is a path copied from another
+    /// capability, which would show up as a 404 on a live call rather than as a compile error.
+    ///
+    /// This replaced a flat "every path is distinct", which was the same protection while no two
+    /// capabilities shared a route. Asking a language model about a transcript and asking one to draft a
+    /// flow genuinely are one route, so the rule is stated rather than the test dropped: a third
+    /// capability landing on an existing path still fails here.
     #[test]
-    fn one_kinds_capabilities_each_have_their_own_path() {
+    fn a_kind_reuses_a_path_only_for_a_pair_declared_to_be_one_route() {
+        use std::collections::BTreeMap;
+
+        /// One chat route, two disclosures. The pair is written here, in capability order, so adding a
+        /// capability that quietly reuses a path is a failure and not a merge.
+        const ONE_ROUTE: [(Capability, Capability); 1] =
+            [(Capability::LanguageModel, Capability::FlowCopilot)];
+
         for kind in ProviderKind::ALL {
-            let mut paths: Vec<&str> = kind
-                .capabilities()
-                .iter()
-                .filter_map(|&capability| kind.path_for(capability))
-                .collect();
-            let before = paths.len();
-            paths.sort_unstable();
-            paths.dedup();
-            assert_eq!(paths.len(), before, "{kind:?} reuses a path");
+            let mut by_path: BTreeMap<&str, Vec<Capability>> = BTreeMap::new();
+            for &capability in kind.capabilities() {
+                if let Some(path) = kind.path_for(capability) {
+                    by_path.entry(path).or_default().push(capability);
+                }
+            }
+            for (path, sharing) in by_path {
+                match sharing.as_slice() {
+                    [_] => {}
+                    [first, second] => assert!(
+                        ONE_ROUTE.contains(&(*first, *second)),
+                        "{kind:?} sends {first:?} and {second:?} both to {path}, and that pair is not declared to be one route"
+                    ),
+                    several => panic!(
+                        "{kind:?} sends {} capabilities to {path}: {several:?}",
+                        several.len()
+                    ),
+                }
+            }
         }
     }
 
@@ -1943,11 +2029,7 @@ mod tests {
     #[test]
     fn a_kind_has_a_path_for_exactly_the_capabilities_it_serves() {
         for kind in ProviderKind::ALL {
-            for capability in [
-                Capability::TextToSpeech,
-                Capability::SpeechToText,
-                Capability::LanguageModel,
-            ] {
+            for capability in Capability::ALL {
                 assert_eq!(
                     kind.serves(capability),
                     kind.path_for(capability).is_some(),
@@ -1955,14 +2037,17 @@ mod tests {
                 );
             }
         }
-        // And the one the whole feature turns on: only speech leaves nothing of a call behind.
+        // And the one the whole feature turns on: what came off a call, and what came out of the
+        // console. Speaking and drafting are the console's own text; the other two are a caller's.
         assert!(!Capability::TextToSpeech.sends_call_content());
         assert!(Capability::SpeechToText.sends_call_content());
         assert!(Capability::LanguageModel.sends_call_content());
+        assert!(!Capability::FlowCopilot.sends_call_content());
         // A language belongs to a recogniser and nothing else.
         assert!(Capability::SpeechToText.takes_a_language());
         assert!(!Capability::TextToSpeech.takes_a_language());
         assert!(!Capability::LanguageModel.takes_a_language());
+        assert!(!Capability::FlowCopilot.takes_a_language());
     }
 
     /// Each kind's capability set was read from that provider's published interface, and getting one wrong
@@ -1979,23 +2064,124 @@ mod tests {
             ProviderKind::Deepgram.capabilities(),
             [Capability::TextToSpeech, Capability::SpeechToText]
         );
-        // All three, which is what lets one self-hosted endpoint stand in for a hosted provider.
+        // Everything, which is what lets one self-hosted endpoint stand in for a hosted provider.
         assert_eq!(
             ProviderKind::OpenAiCompatible.capabilities(),
             [
                 Capability::TextToSpeech,
                 Capability::SpeechToText,
-                Capability::LanguageModel
+                Capability::LanguageModel,
+                Capability::FlowCopilot
             ]
         );
-        // A language model and nothing else. It has no voices and no recogniser, which is why it could
-        // not be configured at all before a capability existed to configure it for.
+        // Language models only: it has no voices and no recogniser, which is why it could not be
+        // configured at all before a capability existed to configure it for. Both of the two things one
+        // can be asked, because they send different things and are agreed to separately.
         assert_eq!(
             ProviderKind::Anthropic.capabilities(),
-            [Capability::LanguageModel]
+            [Capability::LanguageModel, Capability::FlowCopilot]
         );
         assert!(!ProviderKind::Anthropic.serves(Capability::TextToSpeech));
         assert!(!ProviderKind::Cartesia.serves(Capability::SpeechToText));
+        // A kind that cannot hold a conversation cannot draft a flow either, so a copilot model cannot
+        // be set up on one. Without this the console would offer a form that could never work.
+        assert!(!ProviderKind::Cartesia.serves(Capability::FlowCopilot));
+        assert!(!ProviderKind::Deepgram.serves(Capability::FlowCopilot));
+    }
+
+    /// Four capabilities, four different things to agree to, four sentences that cannot be swapped.
+    ///
+    /// The disclosure requirement as a test rather than as a comment, in the shape
+    /// `voice_bots::tests::what_a_bot_sends_reads_differently_from_what_a_prompt_sends` already uses. The
+    /// failure this guards against is not a missing sentence — it is a *plausible* one: a wording that
+    /// covered drafting and summarising at once would pass a spellcheck, read fine on the page, and tell
+    /// an administrator the copilot reads their calls (it does not) or that it sends only a schema (it
+    /// does not). Each claim below is a thing the sentence has to say and a thing it must not.
+    /// `Capability::ALL` is hand-written, so it can go stale in silence: adding a variant does not make
+    /// `[Self; 4]` complain, and every test that sweeps `ALL` would then quietly skip the new one.
+    ///
+    /// The match below is what makes that a compile error instead. It matters because `ALL` replaced a
+    /// hand-written list of three in `transcribers`' disclosure test, which carried an exhaustive match
+    /// of its own for exactly this reason — so this is where that protection now lives, and removing it
+    /// there without putting it somewhere would have left the tree weaker than before.
+    #[test]
+    fn every_capability_is_listed_in_all() {
+        for capability in Capability::ALL {
+            match capability {
+                Capability::TextToSpeech
+                | Capability::SpeechToText
+                | Capability::LanguageModel
+                | Capability::FlowCopilot => {}
+            }
+        }
+        // And the length, so a variant added *and* matched but left out of the array fails here rather
+        // than being skipped by every sweep.
+        assert_eq!(Capability::ALL.len(), 4);
+        let mut words: Vec<&str> = Capability::ALL.iter().map(|one| one.as_str()).collect();
+        words.sort_unstable();
+        words.dedup();
+        assert_eq!(
+            words.len(),
+            Capability::ALL.len(),
+            "a capability is listed twice"
+        );
+    }
+
+    #[test]
+    fn what_the_copilot_sends_reads_differently_from_every_other_capability() {
+        let drafting = Capability::FlowCopilot.sends();
+        // It has to name the organisation's own data, in the words of the things an administrator can
+        // see in the console. "Your configuration" would be true and useless.
+        for named in [
+            "extension numbers",
+            "trunk names",
+            "prompt names",
+            "schedules",
+            "queues",
+        ] {
+            assert!(drafting.contains(named), "{drafting}");
+        }
+        // And it has to deny the thing an administrator will assume, having already agreed to a
+        // recogniser or a summariser on the same page.
+        assert!(drafting.contains("never reads a call"), "{drafting}");
+
+        // Not the prompt sentence: that one promises no phone numbers, which drafting cannot promise.
+        let speaking = Capability::TextToSpeech.sends();
+        assert!(speaking.contains("No caller's audio"), "{speaking}");
+        assert!(
+            !drafting.contains("No caller's audio, no call detail and no phone numbers"),
+            "the copilot must not borrow the prompt disclosure: {drafting}"
+        );
+        // Not the summariser's sentence either, although the endpoint and the dialect are the same.
+        let summarising = Capability::LanguageModel.sends();
+        assert!(summarising.contains("transcript"), "{summarising}");
+        assert_ne!(drafting, summarising);
+        // "No two capabilities print the same sentence" is deliberately NOT asserted here.
+        // `transcribers::tests::no_two_kinds_capabilities_or_roles_share_a_disclosure_sentence` already
+        // does it, and over a wider set: every transcriber kind, every transcriber and voice-bot role and
+        // every capability, pairwise. A second pairwise loop over a subset of that would be duplicate
+        // logic that could also drift, so what stays here is only what is true of *this* capability and of
+        // nothing else — the words it must contain, and the two sentences it must not be.
+
+        // The narrower choice exists only where there is something to leave out, and it has to say so
+        // in a way the full sentence does not: no directory, and placeholders instead.
+        let without = Capability::FlowCopilot
+            .sends_without_the_directory()
+            .expect("the copilot can work from the flow language alone");
+        assert!(without.contains("nothing else"), "{without}");
+        assert!(without.contains("placeholders"), "{without}");
+        assert_ne!(without, drafting);
+        for capability in [
+            Capability::TextToSpeech,
+            Capability::SpeechToText,
+            Capability::LanguageModel,
+        ] {
+            assert_eq!(
+                capability.sends_without_the_directory(),
+                None,
+                "{capability:?} has nothing to leave out, so offering the choice would be a lie"
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,41 @@
+{
+  "flow": {
+    "name": "Main line",
+    "nodes": [
+      {
+        "id": "arrives",
+        "position": { "x": 80, "y": 80 },
+        "block": { "type": "inbound", "numbers": [], "ranges": [], "catch_all": false }
+      },
+      {
+        "id": "reception",
+        "position": { "x": 320, "y": 80 },
+        "label": "Reception",
+        "block": {
+          "type": "ring_extension",
+          "extension": "REPLACE-ME-the-extension-for-reception",
+          "timeout_secs": 20
+        }
+      },
+      {
+        "id": "message",
+        "position": { "x": 600, "y": 80 },
+        "label": "Leave a message",
+        "block": { "type": "voicemail", "mailbox": "REPLACE-ME-the-mailbox-for-messages" }
+      }
+    ],
+    "edges": [
+      { "from": "arrives", "port": "next", "to": "reception" },
+      { "from": "reception", "port": "no_answer", "to": "message" },
+      { "from": "reception", "port": "busy", "to": "message" },
+      { "from": "reception", "port": "unavailable", "to": "message" }
+    ]
+  },
+  "notes": "The structure is complete: a call rings reception for 20 seconds, and no answer, busy or unregistered all reach a mailbox. I was not told this organisation's extensions, mailboxes or numbers, so three things are placeholders for you to replace in the editor: the extension reception rings, the mailbox the message goes in, and the number or numbers this flow answers on.",
+  "demonstration": {
+    "local_time": "2026-09-16T10:00:00",
+    "caller_number": "+15550142",
+    "dialled_number": "+15550100",
+    "phones": {}
+  }
+}

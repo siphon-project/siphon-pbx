@@ -1,0 +1,60 @@
+{
+  "flow": {
+    "name": "Main line",
+    "nodes": [
+      {
+        "id": "arrives",
+        "position": { "x": 80, "y": 80 },
+        "block": {
+          "type": "inbound",
+          "numbers": ["+15550100"],
+          "ranges": [],
+          "catch_all": false
+        }
+      },
+      {
+        "id": "hours",
+        "position": { "x": 300, "y": 80 },
+        "block": { "type": "time_schedule", "schedule": "schedule-office" }
+      },
+      {
+        "id": "welcome",
+        "position": { "x": 540, "y": 20 },
+        "block": { "type": "announcement", "prompt": "prompt-greeting" }
+      },
+      {
+        "id": "reception",
+        "position": { "x": 780, "y": 20 },
+        "block": { "type": "ring_extension", "extension": "201", "timeout_secs": 20 }
+      },
+      {
+        "id": "closed",
+        "position": { "x": 540, "y": 220 },
+        "block": { "type": "announcement", "prompt": "prompt-closed" }
+      },
+      {
+        "id": "message",
+        "position": { "x": 1020, "y": 120 },
+        "block": { "type": "voicemail", "mailbox": "vm-general" }
+      }
+    ],
+    "edges": [
+      { "from": "arrives", "port": "next", "to": "hours" },
+      { "from": "hours", "port": "inside", "to": "welcome" },
+      { "from": "hours", "port": "outside", "to": "closed" },
+      { "from": "hours", "port": "holiday", "to": "closed" },
+      { "from": "welcome", "port": "next", "to": "reception" },
+      { "from": "reception", "port": "no_answer", "to": "message" },
+      { "from": "reception", "port": "busy", "to": "message" },
+      { "from": "reception", "port": "unavailable", "to": "message" },
+      { "from": "closed", "port": "next", "to": "message" }
+    ]
+  },
+  "notes": "Corrected: the greeting now names the prompt by its id (prompt-greeting) rather than by its name, and reception's busy and unavailable ports are wired to the general mailbox as well, so a caller cannot be left with nothing happening when the phone is engaged or unregistered.",
+  "demonstration": {
+    "local_time": "2026-09-16T10:00:00",
+    "caller_number": "+15550142",
+    "dialled_number": "+15550100",
+    "phones": { "201": { "state": "busy" } }
+  }
+}

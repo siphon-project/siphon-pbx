@@ -1331,13 +1331,14 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // which starts off, the name and id that make a voice bot one of several, whether that bot is
     // reached at somebody else's endpoint or run by this deployment, what a call out offers a carrier
     // for its media, the feature codes an organisation's own phones may dial, and where a call's audio
-    // is sent to be transcribed, and the parts a recorded call's audio is kept in, and whether that
-    // transcriber is somebody else's endpoint or one this deployment runs. No mailbox reads any of them.
+    // is sent to be transcribed, the parts a recorded call's audio is kept in, whether that
+    // transcriber is somebody else's endpoint or one this deployment runs, and the third thing a model
+    // may be set up for. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47,
+            45, 46, 47, 48,
         ]
     );
     drop(connection);
@@ -3383,13 +3384,14 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // outbox, the name and id that make a voice bot one of several, and whether a bot is reached at
         // somebody else's endpoint or run by this deployment, what a call out offers a carrier for its
         // media, the feature codes an organisation's own phones may dial, and where a call's audio is
-        // sent to be transcribed, and the parts a recorded call's audio is kept in, and whether that
-        // transcriber is somebody else's endpoint or one this deployment runs, none of which a capture
-        // reads.
+        // sent to be transcribed, the parts a recorded call's audio is kept in, whether that
+        // transcriber is somebody else's endpoint or one this deployment runs, and the third thing a
+        // model may be set up for, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+                48,
             ]
         );
     }
@@ -14794,13 +14796,44 @@ async fn a_recogniser_and_a_language_model_are_set_up_on_the_providers_that_serv
     .expect("the language-model provider");
     // The provider answer carries what its kind serves and what each of those sends off the machine, so
     // the console never has to hold a copy of either.
-    assert_eq!(anything.capabilities.len(), 3);
-    assert_eq!(reasoning.capabilities.len(), 1);
+    // Asserted as the set rather than as a count, so a capability added to a kind has to be named here
+    // on purpose instead of a number quietly going up.
     assert_eq!(
-        reasoning.capabilities[0].capability,
-        Capability::LanguageModel
+        anything
+            .capabilities
+            .iter()
+            .map(|described| described.capability)
+            .collect::<Vec<_>>(),
+        [
+            Capability::TextToSpeech,
+            Capability::SpeechToText,
+            Capability::LanguageModel,
+            Capability::FlowCopilot,
+        ]
     );
+    assert_eq!(
+        reasoning
+            .capabilities
+            .iter()
+            .map(|described| described.capability)
+            .collect::<Vec<_>>(),
+        [Capability::LanguageModel, Capability::FlowCopilot]
+    );
+    // The two things a language model can be asked send different things, and the console is given the
+    // distinction as a fact: a transcript came off a call, a flow draft came out of the console.
     assert!(reasoning.capabilities[0].sends_call_content);
+    assert!(!reasoning.capabilities[1].sends_call_content);
+    assert_ne!(
+        reasoning.capabilities[0].sends,
+        reasoning.capabilities[1].sends
+    );
+    // And only the one with something to leave out offers the narrower disclosure.
+    assert_eq!(reasoning.capabilities[0].sends_without_the_directory, None);
+    assert!(
+        reasoning.capabilities[1]
+            .sends_without_the_directory
+            .is_some()
+    );
     assert_eq!(reasoning.models, 0);
 
     // A recogniser, with the language its provider should expect.

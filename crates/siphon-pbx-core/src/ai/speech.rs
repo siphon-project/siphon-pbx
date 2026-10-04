@@ -23,7 +23,8 @@
 
 use std::time::Duration;
 
-use crate::ai::providers::{ApiKey, ConfiguredVoice, ProviderKind};
+use crate::ai::providers::{ConfiguredVoice, ProviderKind};
+use crate::ai::refusal;
 use crate::error::{Error, Result};
 use crate::https::{self, HttpError, Limits, Request};
 
@@ -61,10 +62,6 @@ const SAMPLE_RATE: u32 = 24_000;
 /// The version header one provider requires. Its interface only answers a refusal as JSON from this
 /// version onwards; an older one answers plain text, so this is what makes a reason readable.
 const CARTESIA_VERSION: &str = "2026-08-14";
-
-/// The longest snippet of an unrecognised refusal body repeated back. Enough to be a clue, bounded so a
-/// provider cannot write the console's page for it.
-const MAX_REFUSAL_SNIPPET: usize = 200;
 
 /// Why a generation did not produce audio. Every variant is safe to show an administrator, and none
 /// carries the provider's key.
@@ -239,74 +236,6 @@ fn looks_like_a_wav_file(bytes: &[u8]) -> bool {
     bytes.len() > 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE"
 }
 
-/// The reason out of a provider's refusal.
-///
-/// Each of the three names the human-readable field differently, and one has two shapes of its own, so
-/// every documented field is tried before falling back to a bounded snippet of whatever arrived. The
-/// key is scrubbed at the end: an endpoint that echoed the `Authorization` header back would otherwise
-/// write the credential into a message, an audit entry or a log line.
-fn refusal_reason(kind: ProviderKind, body: &[u8], key: Option<&ApiKey>) -> String {
-    let text = String::from_utf8_lossy(body);
-    let parsed: Option<serde_json::Value> = serde_json::from_str(&text).ok();
-    let field = |value: &serde_json::Value, path: &[&str]| -> Option<String> {
-        let mut at = value;
-        for step in path {
-            at = at.get(step)?;
-        }
-        at.as_str()
-            .map(str::trim)
-            .filter(|found| !found.is_empty())
-            .map(str::to_owned)
-    };
-    let found = parsed.as_ref().and_then(|value| {
-        let paths: &[&[&str]] = match kind {
-            ProviderKind::Cartesia => &[&["message"], &["title"], &["error_code"]],
-            ProviderKind::Deepgram => &[&["message"], &["err_msg"], &["reason"]],
-            ProviderKind::OpenAiCompatible => &[&["error", "message"], &["message"], &["detail"]],
-            // Reached only through a base URL pointed at something unexpected, since this kind does not
-            // speak; its refusals nest the message under `error`.
-            ProviderKind::Anthropic => &[&["error", "message"], &["message"], &["detail"]],
-        };
-        paths.iter().find_map(|path| field(value, path))
-    });
-    let reason = found.unwrap_or_else(|| snippet(&text));
-    scrubbed(reason, key)
-}
-
-/// A bounded, single-line snippet of a body in no shape this recognises.
-fn snippet(text: &str) -> String {
-    let cleaned: String = text
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect();
-    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if cleaned.is_empty() {
-        return "it gave no reason".to_owned();
-    }
-    if cleaned.chars().count() <= MAX_REFUSAL_SNIPPET {
-        return cleaned;
-    }
-    let kept: String = cleaned.chars().take(MAX_REFUSAL_SNIPPET).collect();
-    format!("{kept}\u{2026}")
-}
-
-/// A message with the key taken out of it, whatever it was doing there.
-fn scrubbed(message: String, key: Option<&ApiKey>) -> String {
-    match key {
-        Some(key) if !key.as_str().is_empty() && message.contains(key.as_str()) => message.replace(
-            key.as_str(),
-            "(the key, which the provider echoed back and is not shown)",
-        ),
-        _ => message,
-    }
-}
-
 /// Speak `text` with `voice`, and return the WAV file the provider produced.
 ///
 /// The bytes are checked to be a WAV file here and validated in full by [`crate::wav::normalise`] when
@@ -354,7 +283,7 @@ pub async fn synthesise(
         return Err(SpeechError::Refused {
             provider,
             status: response.status,
-            reason: refusal_reason(voice.kind, &response.body, voice.api_key.as_ref()),
+            reason: refusal::reason(voice.kind, &response.body, voice.api_key.as_ref()),
         });
     }
     if !looks_like_a_wav_file(&response.body) {
@@ -367,7 +296,7 @@ pub async fn synthesise(
             .is_some_and(|content_type| content_type.contains("json"))
             || response.body.starts_with(b"{")
         {
-            refusal_reason(voice.kind, &response.body, voice.api_key.as_ref())
+            refusal::reason(voice.kind, &response.body, voice.api_key.as_ref())
         } else {
             format!(
                 "it answered {} bytes of {}",
@@ -408,6 +337,8 @@ pub async fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the tests build a key: the module itself never names the type, it only passes one on.
+    use crate::ai::providers::ApiKey;
 
     const KEY: &str = "sk_secret_do_not_print_me";
 
@@ -620,7 +551,7 @@ mod tests {
     #[test]
     fn a_refusal_reason_comes_from_each_providers_own_field() {
         assert_eq!(
-            refusal_reason(
+            refusal::reason(
                 ProviderKind::Cartesia,
                 br#"{"error_code":"unauthorized","title":"Unauthorized","message":"the key is not valid","request_id":"r1"}"#,
                 None
@@ -628,7 +559,7 @@ mod tests {
             "the key is not valid"
         );
         assert_eq!(
-            refusal_reason(
+            refusal::reason(
                 ProviderKind::Deepgram,
                 br#"{"category":"UNAUTHORIZED","message":"project not found","request_id":"r2"}"#,
                 None
@@ -637,7 +568,7 @@ mod tests {
         );
         // The same provider's older shape names the field differently, and both are read.
         assert_eq!(
-            refusal_reason(
+            refusal::reason(
                 ProviderKind::Deepgram,
                 br#"{"err_code":"INVALID_AUTH","err_msg":"credentials are invalid","request_id":"r3"}"#,
                 None
@@ -645,7 +576,7 @@ mod tests {
             "credentials are invalid"
         );
         assert_eq!(
-            refusal_reason(
+            refusal::reason(
                 ProviderKind::OpenAiCompatible,
                 br#"{"error":{"message":"the voice is unknown","type":"invalid_request_error","param":"voice","code":null}}"#,
                 None
@@ -657,24 +588,24 @@ mod tests {
     #[test]
     fn a_refusal_in_no_shape_we_know_comes_back_as_a_bounded_single_line_snippet() {
         assert_eq!(
-            refusal_reason(ProviderKind::Cartesia, b"Unauthorized\n", None),
+            refusal::reason(ProviderKind::Cartesia, b"Unauthorized\n", None),
             "Unauthorized"
         );
         assert_eq!(
-            refusal_reason(ProviderKind::Deepgram, b"  too\r\n  many   words  ", None),
+            refusal::reason(ProviderKind::Deepgram, b"  too\r\n  many   words  ", None),
             "too many words"
         );
         assert_eq!(
-            refusal_reason(ProviderKind::OpenAiCompatible, b"", None),
+            refusal::reason(ProviderKind::OpenAiCompatible, b"", None),
             "it gave no reason"
         );
         let long = vec![b'x'; 4096];
-        let reason = refusal_reason(ProviderKind::Cartesia, &long, None);
-        assert_eq!(reason.chars().count(), MAX_REFUSAL_SNIPPET + 1);
+        let reason = refusal::reason(ProviderKind::Cartesia, &long, None);
+        assert_eq!(reason.chars().count(), refusal::MAX_SNIPPET + 1);
         assert!(reason.ends_with('\u{2026}'), "{reason}");
         // A body with no reason in a shape we know still falls back rather than coming back empty.
         assert_eq!(
-            refusal_reason(ProviderKind::Cartesia, br#"{"unexpected":true}"#, None),
+            refusal::reason(ProviderKind::Cartesia, br#"{"unexpected":true}"#, None),
             "{\"unexpected\":true}"
         );
     }
@@ -682,7 +613,7 @@ mod tests {
     #[test]
     fn a_provider_that_echoes_the_key_back_does_not_get_it_into_the_message() {
         let body = format!(r#"{{"message":"Bearer {KEY} was rejected"}}"#);
-        let reason = refusal_reason(
+        let reason = refusal::reason(
             ProviderKind::Cartesia,
             body.as_bytes(),
             Some(&ApiKey::new(KEY)),
@@ -691,7 +622,7 @@ mod tests {
         assert!(reason.contains("echoed back"), "{reason}");
         // And out of an unrecognised body too, which is the path that repeats bytes verbatim.
         let raw = format!("401: token {KEY} unknown");
-        let reason = refusal_reason(
+        let reason = refusal::reason(
             ProviderKind::Deepgram,
             raw.as_bytes(),
             Some(&ApiKey::new(KEY)),
