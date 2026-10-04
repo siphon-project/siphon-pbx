@@ -3434,21 +3434,28 @@ step "a phone presses transfer: the REFER is answered at once, and a party with 
 # The menu flow is the one dialled deliberately: it answers and then waits, so the REFER lands on a call
 # that is up, and the flow then runs the menu out of attempts and hangs up by itself — which is how the
 # scenario asserts that declining a transfer left the call alone.
+# The loop's variables are named apart from the script's own on purpose. `port` here used to be plain
+# `port`, which is the published API port this script sets once at start-up and reads in every
+# `api_call` — so the loop silently repointed the API at a SIPp signalling port and every step after this
+# one would have failed to reach it. `status` and `name` are the script's too. Only `call_id` and
+# `record` are shared deliberately, the way every step above reuses them.
 transfer_declines_before="$(logged siphon-pbx "a phone asked to transfer this call and it was declined")"
-for shape in entitled:5081:603:"Transfer Not Available" stranger:5087:403:"Transfer Forbidden"; do
-  IFS=: read -r name port status reason <<<"$shape"
-  sed -e "s/EXPECTED_STATUS/$status/g" -e "s/EXPECTED_REASON/$reason/g" \
+for transfer_shape in entitled:5081:603:"Transfer Not Available" stranger:5087:403:"Transfer Forbidden"; do
+  IFS=: read -r transfer_case caller_port expected_status expected_reason <<<"$transfer_shape"
+  sed -e "s/EXPECTED_STATUS/$expected_status/g" -e "s/EXPECTED_REASON/$expected_reason/g" \
     -e "s#REFER_TARGET#sip:203@office.test#" \
-    "$here/invite_transfer_uac.xml" >"$work/scenarios/invite_transfer_$name.xml"
-  call_id="e2e-transfer-$name-$run@example.invalid"
+    "$here/invite_transfer_uac.xml" >"$work/scenarios/invite_transfer_$transfer_case.xml"
+  call_id="e2e-transfer-$transfer_case-$run@example.invalid"
   if ! docker run --rm $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-    -sf "/scenarios/invite_transfer_$name.xml" \
-    -i "$stack_address" -p "$port" -mi "$stack_address" -mp "$((6130 + port - 5081))" \
+    -sf "/scenarios/invite_transfer_$transfer_case.xml" \
+    -i "$stack_address" -p "$caller_port" -mi "$stack_address" \
+    -mp "$((6130 + caller_port - 5081))" \
     -s +15550104 -cid_str "$call_id" \
     -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
     tail -n 40 "$work/sipp-$call_id.log" >&2
-    fail "the $name caller's REFER was not answered $status \"$reason\" inside the decision deadline"
+    fail "the $transfer_case caller's REFER was not answered $expected_status \
+\"$expected_reason\" inside the decision deadline"
   fi
   # The call outlived the refusal: it reached the menu's no-input port and the flow hung it up, which is
   # the same ending this flow has with no transfer in it at all. A release that tore the call down on the
@@ -3457,7 +3464,7 @@ for shape in entitled:5081:603:"Transfer Not Available" stranger:5087:403:"Trans
   record="$(call_record "$call_id")"
   jq -e --arg flow "$menu_flow" '.flow_id == $flow and .final_code == 200
     and .outcome.outcome == "hung_up" and .outcome.node == "nobody-chose"' <<<"$record" >/dev/null ||
-    fail "the $name caller's call was changed by its declined transfer: $record"
+    fail "the $transfer_case caller's call was changed by its declined transfer: $record"
 done
 # Both were decided by siphon-pbx rather than left to siphon-sip's deadline. The reason phrases the
 # scenario matched are the wire proof of that — siphon-sip's own default is a bare "Decline" — and this
