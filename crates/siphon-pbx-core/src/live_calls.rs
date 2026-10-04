@@ -156,11 +156,17 @@ impl LiveCalls {
     /// A handed-over call is over: how, the final response siphon-pbx sent if any, and the flow
     /// commands the connected siphon-sip could not carry out.
     pub fn call_ended(&self, outcome: CallOutcome, final_code: Option<u16>, unsupported: &[&str]) {
-        let _ = self
-            .in_progress
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some(value.saturating_sub(1))
-            });
+        // A compare-and-swap loop rather than a named helper: the standard library renamed its
+        // helper for this between releases, and this form builds on either side of the rename.
+        let mut current = self.in_progress.load(Ordering::Relaxed);
+        while let Err(seen) = self.in_progress.compare_exchange_weak(
+            current,
+            current.saturating_sub(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            current = seen;
+        }
         if let Some(counter) = self.ended.get(outcome.slot()) {
             counter.fetch_add(1, Ordering::Relaxed);
         }
