@@ -165,6 +165,16 @@ pub const TRANSCRIPTION_START_MS: u64 = 2_000;
 /// block driving the call, and a stuck call is a bug. On expiry the block takes its `failed` port, so a
 /// flow that wires it says what the caller hears when the switch did not move.
 pub const OVERRIDE_SET_MS: u64 = 2_000;
+
+/// How long the flow waits for the call's recording to be started before carrying on without it.
+///
+/// The same reasoning as [`TRANSCRIPTION_START_MS`], and deliberately the same number: starting a
+/// recording is one control verb and one engine call on loopback, so this is the point at which
+/// something is wrong rather than a knob. The caller is not held for it.
+///
+/// It is **not** the same decision as what to do when it fails, which is the block's `failed` port and
+/// the author's to make: a flow may well carry on unrecorded, and a flow that must not may hang up there.
+pub const RECORDING_START_MS: u64 = 2_000;
 /// One option a voice block offers, as the executor hands it to the backend.
 ///
 /// Both halves travel, because both are needed and for different things: the port is what the executor
@@ -238,6 +248,17 @@ pub enum Command {
         toggle: ToggleId,
         state: ToggleSetting,
     },
+    /// Start recording the call itself, one part at a time, each part running at most `max_secs`.
+    ///
+    /// Answered by [`Event::CallRecordingStarted`] once the media engine is writing, or by
+    /// [`Event::CallRecordingUnavailable`] with the reason it is not. Like a transcript's copy this
+    /// never changes what either party hears, so its failure is the block's `failed` port and not the
+    /// call's problem.
+    ///
+    /// **There is no command to stop it**, and that is not an omission. A recording runs until the call
+    /// ends; nothing in a flow asks for it to stop early, so a verb for that would be a command nothing
+    /// emits. The adapter closes the recording as part of its own teardown.
+    StartCallRecording { max_secs: u32 },
     /// Record the caller into a mailbox for at most `max_secs`.
     Record { mailbox: MailboxId, max_secs: u32 },
     /// Stop the recording early; [`Event::RecordingFinished`] follows.
@@ -401,6 +422,16 @@ pub enum Event {
     TranscriptionUnavailable {
         reason: String,
     },
+    /// The call's own recording is running: the media engine is writing its audio.
+    CallRecordingStarted,
+    /// The call is not being recorded, and this is why: the media engine refused, the deployment has
+    /// nowhere to write it, or nothing answered in [`RECORDING_START_MS`]. The call is unaffected and
+    /// takes the block's `failed` port.
+    ///
+    /// **The commonest real reason, stated here because it is the one that will be read most:** the
+    /// media engine cannot record a call whose two parties are both encrypted and share a codec, because
+    /// it relays their packets without ever decoding them. See `docs/upstream/`.
+    CallRecordingUnavailable { reason: String },
     /// The recording ended (stopped, limit reached).
     RecordingFinished {
         duration_ms: u64,
@@ -549,6 +580,16 @@ enum Phase {
         timer: TimerId,
     },
     Transcribing {
+        node: NodeId,
+        timer: TimerId,
+    },
+    /// Playing the notice that the call is about to be recorded. The recording is asked for when the
+    /// notice has finished, so the recording holds the conversation and not the notice about itself.
+    AnnouncingTheRecording {
+        node: NodeId,
+    },
+    /// Waiting for the call's recording to start, for at most [`RECORDING_START_MS`].
+    StartingTheRecording {
         node: NodeId,
         timer: TimerId,
     },
@@ -804,6 +845,12 @@ impl CallExecutor {
                     }
                     Phase::SettingAnOverride { node, timer } => {
                         self.setting_an_override_event(node, timer, event, now, directory, out);
+                    }
+                    Phase::AnnouncingTheRecording { node } => {
+                        self.recording_notice_event(node, event, now, out);
+                    }
+                    Phase::StartingTheRecording { node, timer } => {
+                        self.starting_recording_event(node, timer, event, now, directory, out);
                     }
                     other => self.phase = other,
                 }
@@ -1061,6 +1108,35 @@ impl CallExecutor {
                         node: node.id.clone(),
                         timer,
                     };
+                    return;
+                }
+                Block::RecordCall(block) => {
+                    // Unlike a transcript's tee, this DOES answer. A recording is written from the
+                    // media engine's session for the call, and an unanswered caller has none — the
+                    // verb is refused on a call with no anchored media. So there is nothing to record
+                    // from until the call is answered, and the step answers it rather than failing on
+                    // a flow that put it first. See `BlockKind::answers_the_call`.
+                    self.ensure_answered(out);
+                    match &block.announcement {
+                        // The notice plays first and the recording is asked for when it finishes, so
+                        // the recording holds the conversation rather than the notice about itself.
+                        Some(prompt) => {
+                            self.settle_then(
+                                &node.id,
+                                Command::Play {
+                                    prompt: prompt.clone(),
+                                },
+                                Phase::AnnouncingTheRecording {
+                                    node: node.id.clone(),
+                                },
+                                now,
+                                out,
+                            );
+                        }
+                        None => {
+                            self.start_the_recording(&node.id, block.max_secs, out);
+                        }
+                    }
                     return;
                 }
                 Block::Announcement(block) => {
@@ -1631,6 +1707,121 @@ impl CallExecutor {
                 self.exit(&node, port::FAILED, reason, now, directory, out);
             }
             _ => self.phase = Phase::Transcribing { node, timer },
+        }
+    }
+
+    // ── recording the call ───────────────────────────────────────────────────
+
+    /// Ask for the call's recording and wait [`RECORDING_START_MS`] for it.
+    ///
+    /// One function rather than two call sites, because the two paths into it — with a notice and
+    /// without — have to arm the same timer and enter the same phase, and the one that is easy to
+    /// forget is the timer, whose absence is a flow that waits for a recording for ever.
+    fn start_the_recording(&mut self, node: &NodeId, max_secs: u32, out: &mut Vec<Command>) {
+        out.push(Command::StartCallRecording { max_secs });
+        let timer = self.start_timer(RECORDING_START_MS, out);
+        self.phase = Phase::StartingTheRecording {
+            node: node.clone(),
+            timer,
+        };
+    }
+
+    /// The notice that the call is about to be recorded has finished playing, so ask for the recording.
+    ///
+    /// A notice that could not be played takes `failed` rather than recording anyway. That is the safe
+    /// direction and the only defensible one: the author asked for the parties to be told, so a call
+    /// recorded without them being told is the one outcome this step must never produce.
+    fn recording_notice_event(
+        &mut self,
+        node: NodeId,
+        event: Event,
+        now: Timestamp,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::PlaybackFinished => {
+                let max_secs = self.recording_limit(&node);
+                self.start_the_recording(&node, max_secs, out);
+            }
+            Event::CallerHungUp => self.caller_hung_up(now, out),
+            _ => self.phase = Phase::AnnouncingTheRecording { node },
+        }
+    }
+
+    /// The limit the Record step at `node` carries, read back from the flow.
+    ///
+    /// Read from the flow rather than carried through the phase so that the phase stays comparable and
+    /// small; the node is already there and the flow is immutable for the life of the call, so this
+    /// cannot read a different number than the step was entered with.
+    fn recording_limit(&self, node: &NodeId) -> u32 {
+        self.flow
+            .nodes
+            .iter()
+            .find(|candidate| &candidate.id == node)
+            .and_then(|candidate| match &candidate.block {
+                Block::RecordCall(block) => Some(block.max_secs),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Recording, or not recording and why. Either way the call carries on: `next` when its audio is
+    /// being written, `failed` when it is not.
+    ///
+    /// Both exits leave through a port rather than ending anything, for the reason
+    /// [`Self::transcribing_event`] gives: a recording is a record of a call and not a part of it, so
+    /// there is no failure here worth a caller's call. An author who must not have an unrecorded call
+    /// wires `failed` to a refusal, which is what that port is for.
+    fn starting_recording_event(
+        &mut self,
+        node: NodeId,
+        timer: TimerId,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            Event::CallRecordingStarted => {
+                out.push(Command::CancelTimer { timer });
+                self.exit(
+                    &node,
+                    port::NEXT,
+                    "recording".to_owned(),
+                    now,
+                    directory,
+                    out,
+                );
+            }
+            Event::CallRecordingUnavailable { reason } => {
+                out.push(Command::CancelTimer { timer });
+                // A note as well as a port: the port only says it did not start, and an operator
+                // reading the call afterwards needs to know which of the several reasons it was.
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call is not being recorded: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+            }
+            // Nothing answered. The same exit as a refusal, because from the flow's point of view they
+            // are the same thing — the call is not being recorded — and a port of its own would be a
+            // second cable an author has to draw to the same place. The reason says which it was.
+            Event::TimerFired { timer: fired } if fired == timer => {
+                let reason = format!("nothing answered within {RECORDING_START_MS} ms");
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call is not being recorded: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+            }
+            Event::CallerHungUp => self.caller_hung_up(now, out),
+            _ => self.phase = Phase::StartingTheRecording { node, timer },
         }
     }
 
@@ -2462,6 +2653,8 @@ impl CallExecutor {
             // with the adapter, and whoever dialled the code meant it. Hanging up before the
             // confirmation arrives does not withdraw the intent, so the switch still moves.
             | Phase::SettingAnOverride { node, .. }
+            | Phase::AnnouncingTheRecording { node }
+            | Phase::StartingTheRecording { node, .. }
             | Phase::Announcement { node }
             | Phase::DiallingOut { node, .. }
             | Phase::Diverting { node, .. } => Outcome::CallerHungUp { node: Some(node) },
@@ -2534,6 +2727,21 @@ impl CallExecutor {
                     Some(&node),
                     Step::Note {
                         text: format!("the override was not set: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+                return;
+            }
+            // A recording is the same category and takes the same exit: a call the two parties are
+            // having is not worth ending over a record of it. `AnnouncingTheRecording` is here too,
+            // which is the safe direction — a notice that could not be played means the step leaves
+            // through `failed` and the call is NOT recorded, rather than recorded unannounced.
+            Phase::AnnouncingTheRecording { node } | Phase::StartingTheRecording { node, .. } => {
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call is not being recorded: {reason}"),
                     },
                 );
                 self.exit(&node, port::FAILED, reason, now, directory, out);
@@ -2646,11 +2854,13 @@ impl CallExecutor {
                 stage: VoicemailStage::BeepPending { timer },
                 ..
             }) => Some(*timer),
-            Phase::Transcribing { timer, .. } | Phase::SettingAnOverride { timer, .. } => {
-                Some(*timer)
-            }
+            Phase::Transcribing { timer, .. }
+            | Phase::SettingAnOverride { timer, .. }
+            | Phase::StartingTheRecording { timer, .. } => Some(*timer),
             Phase::Voice(state) => Some(state.timer),
             Phase::Announcement { .. }
+            // The notice is a playback and is ended by its own PlaybackFinished, not by a timer.
+            | Phase::AnnouncingTheRecording { .. }
             | Phase::Ringing(_)
             | Phase::Queued { .. }
             | Phase::Connected

@@ -376,6 +376,17 @@
   },
   {
     "block": {
+      "announcement": null,
+      "max_secs": 3600,
+      "type": "record_call"
+    },
+    "ports": [
+      "next",
+      "failed"
+    ]
+  },
+  {
+    "block": {
       "mailbox": "general",
       "type": "voicemail"
     },

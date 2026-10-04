@@ -21,9 +21,21 @@
 mod capture;
 mod log_ring;
 mod probe;
+mod recording_retention;
 mod reset;
 mod secrets;
 mod telephony;
+
+/// The volume the media engine writes recordings onto and this process reads them from.
+///
+/// One definition, because two halves of this process need it — the call-taking half, which imports a
+/// finished recording, and the retention sweep, which clears the ones no import came back for — and two
+/// copies of the default is how they come to point at different directories.
+fn recordings_directory() -> std::path::PathBuf {
+    std::env::var_os("SIPHON_PBX_RECORDINGS_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/recordings".into())
+}
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -511,9 +523,7 @@ async fn serve(
             let services = Services {
                 recordings: Arc::new(siphon_pbx_control::recordings::DatabaseRecordings::new(
                     database.clone(),
-                    std::env::var_os("SIPHON_PBX_RECORDINGS_DIR")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(|| "/recordings".into()),
+                    recordings_directory(),
                     sip_notifier.clone(),
                     voicemail_email_wake.clone(),
                 )),
@@ -653,6 +663,14 @@ async fn serve(
         }
         None => Vec::new(),
     };
+    // Runs whether or not this process takes calls, and whether or not anything has ever been recorded.
+    // A deployment that recorded calls and then stopped still has audio to expire, and the retention
+    // promise is the deployment's rather than the call-taking half's.
+    let sweeping = recording_retention::sweep(
+        database.clone(),
+        config.recording_retention_days,
+        recordings_directory(),
+    );
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|error| format!("cannot listen on {}: {error}", config.listen))?;
@@ -672,6 +690,7 @@ async fn serve(
     for task in collecting {
         task.abort();
     }
+    sweeping.abort();
     if let Some(metrics) = metrics {
         metrics.abort();
     }

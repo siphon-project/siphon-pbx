@@ -74,6 +74,14 @@ pub struct Config {
     /// partition past the window is dropped whole, so a day is the finest this is honoured to.
     #[serde(default = "default_retention_days")]
     pub capture_retention_days: u16,
+    /// How long a recorded call's audio is kept, in days.
+    ///
+    /// Longer than captured SIP by default, because the two are read for different reasons: a capture is
+    /// read while something is going wrong now, a recording when a dispute or a review comes up weeks
+    /// later. It is a deployment setting and not an organisation's, deliberately: it bounds a disk that
+    /// whoever runs the box has to size, and a per-organisation window would let one tenant fill it.
+    #[serde(default = "default_recording_retention_days")]
+    pub recording_retention_days: u16,
     #[serde(default)]
     pub database: DatabaseConfig,
     /// siphon-sip's control plane, when this process takes live calls. Without it the API, the UI
@@ -194,6 +202,7 @@ impl Default for Config {
             hep_listen: None,
             hep_key: None,
             capture_retention_days: default_retention_days(),
+            recording_retention_days: default_recording_retention_days(),
             database: DatabaseConfig::default(),
             control: None,
             master_key_file: None,
@@ -226,6 +235,10 @@ fn default_retention_days() -> u16 {
     crate::capture::DEFAULT_RETENTION_DAYS
 }
 
+fn default_recording_retention_days() -> u16 {
+    crate::call_recordings::DEFAULT_RETENTION_DAYS
+}
+
 fn default_control_app() -> String {
     DEFAULT_CONTROL_APP.to_owned()
 }
@@ -238,6 +251,7 @@ pub mod environment {
     pub const HEP_LISTEN: &str = "SIPHON_PBX_HEP_LISTEN";
     pub const HEP_KEY: &str = "SIPHON_PBX_HEP_KEY";
     pub const CAPTURE_RETENTION_DAYS: &str = "SIPHON_PBX_CAPTURE_RETENTION_DAYS";
+    pub const RECORDING_RETENTION_DAYS: &str = "SIPHON_PBX_RECORDING_RETENTION_DAYS";
     pub const DATABASE_URL: &str = "SIPHON_PBX_DATABASE_URL";
     pub const DATABASE_PASSWORD_FILE: &str = "SIPHON_PBX_DATABASE_PASSWORD_FILE";
     pub const MASTER_KEY_FILE: &str = "SIPHON_PBX_MASTER_KEY_FILE";
@@ -307,6 +321,13 @@ impl Config {
                     reason: format!("{error}"),
                 })?;
         }
+        if let Some(days) = lookup(environment::RECORDING_RETENTION_DAYS) {
+            config.recording_retention_days =
+                days.parse().map_err(|error| ConfigError::Environment {
+                    variable: environment::RECORDING_RETENTION_DAYS,
+                    reason: format!("{error}"),
+                })?;
+        }
         if let Some(url) = lookup(environment::DATABASE_URL) {
             config.database.url = url;
         }
@@ -363,6 +384,17 @@ impl Config {
             return Err(ConfigError::Invalid(format!(
                 "capture_retention_days must be at most {}; a day of captured traffic is one partition, and a longer window than that belongs somewhere other than Postgres",
                 crate::capture::MAX_RETENTION_DAYS
+            )));
+        }
+        if self.recording_retention_days == 0 {
+            return Err(ConfigError::Invalid(
+                "recording_retention_days must be at least 1; call recording is turned off by drawing no Record step in any flow".to_owned(),
+            ));
+        }
+        if self.recording_retention_days > crate::call_recordings::MAX_RETENTION_DAYS {
+            return Err(ConfigError::Invalid(format!(
+                "recording_retention_days must be at most {}; recorded audio is roughly 960 KB a minute of call, and a longer window than that belongs in an archive rather than in the database the PBX answers calls out of",
+                crate::call_recordings::MAX_RETENTION_DAYS
             )));
         }
         if self.database.pool_size == 0 {
@@ -744,6 +776,53 @@ mod tests {
             retention("a fortnight"),
             Err(ConfigError::Environment { .. })
         ));
+    }
+
+    /// The same both ends for recorded audio, which has its own window because it is kept for a different
+    /// reason and costs far more per day. The two are asserted to be independent: setting one must not
+    /// move the other, which is the mistake a single shared variable would make easy.
+    #[test]
+    fn a_recording_window_of_nothing_or_of_years_is_refused() {
+        let retention = |days: &str| {
+            Config::load(
+                None,
+                environment(&[(environment::RECORDING_RETENTION_DAYS, days)]),
+            )
+        };
+        assert_eq!(
+            retention("30").expect("load").recording_retention_days,
+            crate::call_recordings::DEFAULT_RETENTION_DAYS,
+            "thirty days is the default and is of course allowed"
+        );
+        assert!(matches!(retention("0"), Err(ConfigError::Invalid(_))));
+        assert!(
+            retention(&crate::call_recordings::MAX_RETENTION_DAYS.to_string()).is_ok(),
+            "the longest window is itself allowed"
+        );
+        assert!(matches!(
+            retention(&(crate::call_recordings::MAX_RETENTION_DAYS + 1).to_string()),
+            Err(ConfigError::Invalid(_))
+        ));
+        assert!(matches!(
+            retention("a fortnight"),
+            Err(ConfigError::Environment { .. })
+        ));
+        // Independent of the capture window, which is the point of there being two.
+        let only_recordings = retention("90").expect("load");
+        assert_eq!(
+            only_recordings.capture_retention_days,
+            crate::capture::DEFAULT_RETENTION_DAYS
+        );
+        let only_captures = Config::load(
+            None,
+            environment(&[(environment::CAPTURE_RETENTION_DAYS, "14")]),
+        )
+        .expect("load");
+        assert_eq!(only_captures.capture_retention_days, 14);
+        assert_eq!(
+            only_captures.recording_retention_days,
+            crate::call_recordings::DEFAULT_RETENTION_DAYS
+        );
     }
 
     #[test]

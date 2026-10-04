@@ -8,13 +8,21 @@ use std::future::Future;
 use std::pin::Pin;
 
 use siphon_pbx_core::TenantId;
+use siphon_pbx_core::call_recordings as calls_recordings;
 use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture;
 use siphon_pbx_core::db::Database;
 
-/// A write's result, once it is done.
+/// A write's result, once it is done: the id of the row the call was written as.
+///
+/// The id rather than nothing, because anything stored against the call afterwards needs it — a
+/// recording's audio does — and the call cannot be found again by its Call-ID, which is not unique.
 pub type RecordFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<(), siphon_pbx_core::Error>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<String, siphon_pbx_core::Error>> + Send + 'a>>;
+
+/// A stored recording part's measured length, once it is written.
+pub type StorePartFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<u64, siphon_pbx_core::Error>> + Send + 'a>>;
 
 /// A claim's result, once it is done: whether it was the first claim for its Call-ID.
 pub type ClaimFuture<'a> =
@@ -23,6 +31,19 @@ pub type ClaimFuture<'a> =
 /// Keeps what is known about calls.
 pub trait CallHistory: Send + Sync + 'static {
     fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a>;
+
+    /// Store one part of a recorded call's audio against the call `call_id` of the organisation
+    /// `tenant`, and answer how long it measured.
+    ///
+    /// Measured from the samples by the store, never taken from what the media engine claimed: a WAV
+    /// header with nothing behind it is exactly what a refused media gate produces and it reads as a
+    /// complete file.
+    fn store_recording_part<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        call_id: &'a str,
+        part: &'a calls_recordings::NewPart<'a>,
+    ) -> StorePartFuture<'a>;
 
     /// Claim the call's captured traffic for the organisation whose flow took it.
     fn claim<'a>(
@@ -48,6 +69,20 @@ impl DatabaseHistory {
 impl CallHistory for DatabaseHistory {
     fn record<'a>(&'a self, call: &'a CallRecord) -> RecordFuture<'a> {
         Box::pin(calls::record(&self.database, call))
+    }
+
+    fn store_recording_part<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        call_id: &'a str,
+        part: &'a calls_recordings::NewPart<'a>,
+    ) -> StorePartFuture<'a> {
+        Box::pin(calls_recordings::store(
+            &self.database,
+            tenant,
+            call_id,
+            part,
+        ))
     }
 
     fn claim<'a>(

@@ -72,6 +72,8 @@ fn samples() -> Vec<Value> {
                 "caller_id": { "from": "fixed", "number": "+15550100" }, "ring_secs": 30 }),
         json!({ "type": "transcribe" }),
         json!({ "type": "transcribe", "summarise": true }),
+        json!({ "type": "record_call", "max_secs": 3600 }),
+        json!({ "type": "record_call", "announcement": "notice", "max_secs": 600 }),
         json!({ "type": "voicemail", "mailbox": "general" }),
         json!({ "type": "voicemail", "mailbox": { "of": "ringing_extension" } }),
         json!({ "type": "reject", "cause": "not_allowed" }),

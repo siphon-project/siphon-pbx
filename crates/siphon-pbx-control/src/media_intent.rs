@@ -1,0 +1,426 @@
+//! What a call has asked the media engine to attach to its audio, and how that survives a bridge.
+//!
+//! # The problem this exists for
+//!
+//! Every attachment on a call's audio — a recording, a transcript's tee — is made against the media
+//! engine's **session** for that call, not against the call. A call's session is not stable. When a flow
+//! answers a caller to play it something, the engine holds one session for that one party; when the flow
+//! then rings a phone and the phone answers, siphon-sip bridges them by building a **fresh** engine
+//! session for the pair and deleting the one the caller had.
+//!
+//! Verified in siphon-sip 1.12.0's source rather than inferred, because the behaviour is silent:
+//!
+//! * `bridge_media_plan` (`src/b2bua/bridge.rs`) emits `StopPlayback`, `DetachTee`, `DetachBridge` and
+//!   an `Offer` on a freshly minted engine call-id. It has **no step for a recording at all** — neither
+//!   `LegMedia` nor `MediaSession` has a recording field, so siphon-sip cannot know one is running.
+//! * The recording dies anyway, because `bridge_adopt_media` retires the caller's old session and
+//!   `bridge_delete_sessions` deletes it, and the engine's `delete` calls
+//!   `stop_wav_recordings_for_call(call_id, RecordingEndReason::CallEnded)`.
+//! * So **nothing is detached and nothing is moved: the thing the attachment was attached to is thrown
+//!   away.** There is no verb that moves an attachment between sessions, and no append — asking again
+//!   produces a new attachment with a new id writing a new file.
+//! * The only signal a controller gets is the engine's own `RecordingFinished` carrying
+//!   `reason: "call_ended"`, delivered on a channel that is alive and bridged. It is actively
+//!   misleading, which is why this module does not try to read the state back and instead *remembers
+//!   what was asked for*.
+//!
+//! # The mechanism
+//!
+//! [`MediaIntents`] is the set of attachments a call wants, held by the call's own actor. It is
+//! re-applied at exactly one moment: when the engine's session for the call has been replaced.
+//!
+//! **That moment is `ChannelBridged`, and the choice is load-bearing.** `DialAnswered` arrives first and
+//! is the obvious candidate, and it is the wrong one: at that point the bridge has not formed, so an
+//! attachment asked for there would land on the session that is about to be deleted and die a second
+//! time. In `bridge_complete` (`src/dispatcher/b2bua/bridge.rs`) `bridge_adopt_media` runs *before*
+//! `ChannelBridged` is published, so by the time that event reaches a controller the fresh session is
+//! already the one the call's SIP Call-ID resolves to. Re-asking then is race-free.
+//!
+//! **Re-asking works because siphon-sip resolves a media verb by SIP Call-ID**, not by engine call-id:
+//! `record_start` goes through `b2bua_media_target(&channel.sip_call_id)` to
+//! `rtpengine_sessions.get(sip_call_id).rtpengine_id()`, and the bridge re-inserted that entry pointing
+//! at the fresh id. `attach_ws_tee` resolves identically, which is why a tee can use this unchanged.
+//!
+//! # Adding an attachment (read this before building a second mechanism)
+//!
+//! A tee for live transcription is the same shape and must use this rather than its own copy. Three
+//! changes, and the hard parts are already done and tested:
+//!
+//! 1. Add a field to [`MediaIntents`], beside [`MediaIntents::recording`].
+//! 2. Add an arm to [`MediaIntents::reattach`] that asks for it again and reports what happened.
+//! 3. Nothing else. The event, the `CallInput` variant, the single call site in
+//!    [`crate::actor`] and the test that proves a replaced session is re-attached to all exist.
+//!
+//! Two upstream facts worth having before you do, both read in siphon-rtp 0.11.0's source:
+//!
+//! * **A recording and a tee may be on one call together.** They are built from the same sinks on the
+//!   same post-decode fan-out (`begin_wav_recording` literally constructs the tee's own `WsTeeSink`),
+//!   but carry different tags (`recording_id` against `tee-{call_id}`) and hold the pipeline under
+//!   different reasons (`PromotionReason::AudioRecording` against `::WsTee`) — deliberately, so that
+//!   stopping one cannot demote the other's pipeline out from under it. Neither consults the other.
+//! * **On a crypto bridge they would collide, and that is upstream's, not ours.** A tee taps a bridged
+//!   call through `Flow::plain_tap`, which is a single `Option` that `set_plain_tap` overwrites
+//!   unconditionally. Today that cannot bite, because a recording is refused outright on a crypto bridge
+//!   and so the two can never both be bridged taps. It becomes real the moment that refusal is lifted,
+//!   which is what `docs/upstream/` asks for.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use siphon_pbx_core::Error;
+
+use crate::control::{CallControl, VerbError};
+use crate::recordings::Recordings;
+
+/// One part of a call's recording that the media engine has been asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPart {
+    /// The engine's own id for it, which is what stops it.
+    pub id: String,
+    /// The name the file is written under, and the key it is stored by.
+    pub key: String,
+    /// Which part of the call it is, counting from one.
+    pub position: i32,
+    /// When the engine accepted it, on the injected clock.
+    pub started_at: jiff::Timestamp,
+}
+
+/// A part the engine has finished writing, waiting to be imported when the call ends.
+///
+/// The file is left on the volume until then rather than imported as each part closes, so that only one
+/// part's audio is ever in memory. A part can be an hour long, so holding every part of a long call to
+/// write them together would be a real amount of memory for no benefit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenPart {
+    pub key: String,
+    pub position: i32,
+    pub started_at: jiff::Timestamp,
+    /// What the engine itself said it wrote. Kept for the log line only — what is stored is measured
+    /// from the samples, because a header with nothing behind it is exactly what a refused media gate
+    /// produces and it reads as a complete file.
+    pub engine_duration_ms: u64,
+}
+
+/// The call's own recording, while the flow has asked for one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recording {
+    /// The ceiling each part is asked for, from the flow's Record step.
+    pub max_secs: u32,
+    /// The part the engine is writing now, while one is open.
+    pub open: Option<OpenPart>,
+    /// The parts it has finished, in order.
+    pub written: Vec<WrittenPart>,
+    /// Why the call stopped being recorded, once it has, and while the call is still up.
+    ///
+    /// Set when a part could not be started again after the session was replaced. It is the honest
+    /// answer to "why does this recording end before the call did", and it is kept rather than merely
+    /// logged because the call record is what an operator reads weeks later.
+    pub stopped_because: Option<String>,
+}
+
+impl Recording {
+    pub fn new(max_secs: u32) -> Self {
+        Self {
+            max_secs,
+            open: None,
+            written: Vec::new(),
+            stopped_because: None,
+        }
+    }
+
+    /// Which part the next one is: one past however many have been asked for.
+    ///
+    /// Counted from what has been *asked for* rather than from what was written, so a part that was
+    /// started and turned out to hold nothing still consumes its number. Two parts sharing a number
+    /// would collide on the table's primary key and the second would be silently dropped.
+    fn next_position(&self) -> i32 {
+        let asked = self.written.len() + usize::from(self.open.is_some());
+        i32::try_from(asked).unwrap_or(i32::MAX - 1) + 1
+    }
+}
+
+/// Everything attached to one call's audio at the media engine.
+///
+/// Held by the call's actor. See the module documentation for why this exists and how to add to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaIntents {
+    /// The call's recording. `None` when the flow never asked for one.
+    pub recording: Option<Recording>,
+}
+
+/// What re-attaching needs from the rest of the adapter.
+///
+/// Passed in rather than held, so that [`MediaIntents`] stays a plain value the actor's tests can build
+/// and compare without a backend.
+#[derive(Clone, Copy)]
+pub struct Workspace<'a> {
+    /// Where the media engine writes a recording, given its key.
+    pub recordings: &'a dyn Recordings,
+    /// Now, on the injected clock, so a part's start time is as deterministic as every other time in
+    /// this crate.
+    pub now: jiff::Timestamp,
+}
+
+/// What became of one attachment when it was asked for again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reattached {
+    /// It is running again, as a new part of the recording.
+    Recording { position: i32 },
+    /// It could not be started again, and this is why. The call is unaffected.
+    Lost { what: &'static str, reason: String },
+}
+
+type ReattachFuture<'a> = Pin<Box<dyn Future<Output = Vec<Reattached>> + Send + 'a>>;
+
+impl MediaIntents {
+    /// Whether anything at all is attached, and so whether a replaced session needs acting on.
+    pub fn any(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    /// Ask the media engine for every attachment this call wants, against whatever session it has now.
+    ///
+    /// Called when the engine's session for the call has been **replaced** — see the module
+    /// documentation for which event that is and why no other will do. Never called on a call whose
+    /// session is still the one the attachment was made against: that would start a second recording
+    /// beside a perfectly good one.
+    ///
+    /// **Nothing here can fail the call.** A refusal is collected and returned, the caller logs it and
+    /// records it against the call, and the two parties carry on talking. A recording is a record of a
+    /// call and not part of it.
+    pub fn reattach<'a>(
+        &'a mut self,
+        control: &'a dyn CallControl,
+        workspace: Workspace<'a>,
+    ) -> ReattachFuture<'a> {
+        Box::pin(async move {
+            let mut outcomes = Vec::new();
+            // One arm per attachment. A new kind of attachment adds an arm here and a field above.
+            if let Some(recording) = &mut self.recording {
+                outcomes.push(reattach_recording(recording, control, workspace).await);
+            }
+            outcomes
+        })
+    }
+
+    /// Note that the part the engine was writing has finished, and keep it for importing.
+    ///
+    /// `engine_duration_ms` is the engine's own count. A part the engine says holds nothing is still
+    /// kept here: whether that is a fault or an ordinary short part is not this type's judgement, and
+    /// the import measures the file either way.
+    pub fn recording_part_finished(&mut self, recording_id: &str, engine_duration_ms: u64) -> bool {
+        let Some(recording) = &mut self.recording else {
+            return false;
+        };
+        if !recording
+            .open
+            .as_ref()
+            .is_some_and(|open| open.id == recording_id)
+        {
+            return false;
+        }
+        // Taken rather than matched-then-taken, so there is no branch here that could need an
+        // `expect` for a case the check above has already ruled out.
+        let Some(open) = recording.open.take() else {
+            return false;
+        };
+        recording.written.push(WrittenPart {
+            key: open.key,
+            position: open.position,
+            started_at: open.started_at,
+            engine_duration_ms,
+        });
+        true
+    }
+}
+
+/// Start the next part of a recording against the call's current session.
+///
+/// A fresh key per part, minted here and never taken from a SIP header, because each part is its own
+/// file and its own row.
+async fn reattach_recording(
+    recording: &mut Recording,
+    control: &dyn CallControl,
+    workspace: Workspace<'_>,
+) -> Reattached {
+    let position = recording.next_position();
+    let key = match siphon_pbx_core::password::random_hex(16) {
+        Ok(key) => key,
+        Err(error) => {
+            let reason = format!("no name could be minted for the recording: {error}");
+            recording.stopped_because = Some(reason.clone());
+            return Reattached::Lost {
+                what: "the call's recording",
+                reason,
+            };
+        }
+    };
+    let path = workspace.recordings.path(&key);
+    match control.record_start(path, recording.max_secs).await {
+        Ok(id) => {
+            recording.open = Some(OpenPart {
+                id,
+                key,
+                position,
+                started_at: workspace.now,
+            });
+            Reattached::Recording { position }
+        }
+        Err(error) => {
+            let reason = describe(&error);
+            recording.stopped_because = Some(reason.clone());
+            Reattached::Lost {
+                what: "the call's recording",
+                reason,
+            }
+        }
+    }
+}
+
+/// Why the media engine would not record, in words an operator reading the call afterwards can act on.
+///
+/// **The one refusal worth naming outright** is a call whose two parties are both encrypted and share a
+/// codec. The engine relays those without ever decoding them, so there is no audio for a recording to
+/// read, and it says so plainly rather than recording silence. Repeating that here, rather than passing
+/// the engine's sentence through alone, is what makes the call log say something an operator can do
+/// something about.
+pub fn describe(error: &VerbError) -> String {
+    match error {
+        VerbError::Refused { message, .. } if message.contains("crypto-bridge") => {
+            "the media engine cannot record this call: both parties are using encrypted media with the \
+             same codec, so it relays their audio without ever decoding it and there is nothing to \
+             record. A call with one plain-RTP party, or one where the two use different codecs, records \
+             normally"
+                .to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// How a failed import is reported, so the engine's file is kept rather than lost.
+pub fn import_failed(error: &Error) -> String {
+    format!("the recording could not be stored: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_are_numbered_from_one_and_a_started_part_consumes_its_number() {
+        let mut recording = Recording::new(60);
+        assert_eq!(recording.next_position(), 1);
+        recording.open = Some(OpenPart {
+            id: "r1".to_owned(),
+            key: "k1".to_owned(),
+            position: 1,
+            started_at: jiff::Timestamp::UNIX_EPOCH,
+        });
+        // While one is open the next is two, so a re-attach cannot reuse a live part's number.
+        assert_eq!(recording.next_position(), 2);
+        assert!(recording.recording_part_finished_for_test("r1", 1_000));
+        assert_eq!(recording.written.len(), 1);
+        // And it is still two once that part has closed: the number is consumed by being asked for.
+        assert_eq!(recording.next_position(), 2);
+    }
+
+    /// The fault this exists to keep out of the table: two parts with one number collide on the primary
+    /// key and the second is dropped without a word. Counting from what was written rather than from
+    /// what was asked for is exactly how that happens, so it is asserted rather than commented.
+    #[test]
+    fn a_part_that_held_nothing_still_consumes_its_number() {
+        let mut recording = Recording::new(60);
+        recording.open = Some(OpenPart {
+            id: "r1".to_owned(),
+            key: "k1".to_owned(),
+            position: 1,
+            started_at: jiff::Timestamp::UNIX_EPOCH,
+        });
+        // The engine wrote a header and no samples, which is what a refused media gate produces.
+        assert!(recording.recording_part_finished_for_test("r1", 0));
+        assert_eq!(
+            recording.next_position(),
+            2,
+            "the empty part keeps its number"
+        );
+    }
+
+    #[test]
+    fn a_report_for_a_part_that_is_not_the_open_one_is_ignored() {
+        let mut intents = MediaIntents {
+            recording: Some(Recording::new(60)),
+        };
+        // Nothing open: a late report from a part already closed must not invent one.
+        assert!(!intents.recording_part_finished("r9", 500));
+        intents.recording.as_mut().expect("recording").open = Some(OpenPart {
+            id: "r1".to_owned(),
+            key: "k1".to_owned(),
+            position: 1,
+            started_at: jiff::Timestamp::UNIX_EPOCH,
+        });
+        assert!(!intents.recording_part_finished("r9", 500));
+        assert!(
+            intents
+                .recording
+                .as_ref()
+                .expect("recording")
+                .open
+                .is_some(),
+            "the open part is untouched by another part's report"
+        );
+        assert!(intents.recording_part_finished("r1", 500));
+    }
+
+    #[test]
+    fn nothing_is_attached_until_the_flow_asks() {
+        assert!(!MediaIntents::default().any());
+        assert!(
+            MediaIntents {
+                recording: Some(Recording::new(60)),
+            }
+            .any()
+        );
+    }
+
+    /// The crypto-bridge refusal is the one an operator will actually meet, so it is translated rather
+    /// than passed through. The control asserts that an unrelated refusal is NOT rewritten, which is
+    /// what stops the translation swallowing every other reason.
+    #[test]
+    fn the_refusal_an_operator_will_meet_is_explained_and_the_others_are_not_rewritten() {
+        let crypto = VerbError::Refused {
+            code: "bad_request".to_owned(),
+            message: "recording a secure crypto-bridge call is not supported — the bridge relays \
+                      ciphertext without decoding"
+                .to_owned(),
+        };
+        let explained = describe(&crypto);
+        assert!(
+            explained.contains("both parties are using encrypted media"),
+            "{explained}"
+        );
+        assert!(explained.contains("records normally"), "{explained}");
+
+        let elsewhere = VerbError::Refused {
+            code: "not_found".to_owned(),
+            message: "call has no anchored media session".to_owned(),
+        };
+        let passed = describe(&elsewhere);
+        assert!(passed.contains("no anchored media session"), "{passed}");
+        assert!(
+            !passed.contains("encrypted media"),
+            "an unrelated refusal must not be given the crypto explanation: {passed}"
+        );
+    }
+
+    impl Recording {
+        /// The part-finished bookkeeping on its own, for the tests that do not need the whole set.
+        fn recording_part_finished_for_test(&mut self, id: &str, duration_ms: u64) -> bool {
+            let mut intents = MediaIntents {
+                recording: Some(std::mem::replace(self, Recording::new(0))),
+            };
+            let answered = intents.recording_part_finished(id, duration_ms);
+            *self = intents.recording.expect("recording");
+            answered
+        }
+    }
+}

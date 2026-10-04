@@ -16,20 +16,20 @@ use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
     CallExecutor, CallInfo, Command, DivertTo, Event, HangupCause, MEDIA_SETTLE_MS,
-    OVERRIDE_SET_MS, Outcome, Step, TRANSCRIPTION_START_MS, TimerId, VOICEMAIL_BEEP_GAP_MS,
-    VoiceOption,
+    OVERRIDE_SET_MS, Outcome, RECORDING_START_MS, Step, TRANSCRIPTION_START_MS, TimerId,
+    VOICEMAIL_BEEP_GAP_MS, VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId, VoiceBotId,
 };
 use siphon_pbx_flow::model::{
-    Announcement, Block, CallerId, DialOut, Divert, DivertReason, DivertTarget, DivertToExtension,
-    DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection, Inbound, IvrMenu, IvrOption,
-    MatchCase, MatchVariable, Matcher, Node, Override, Position, QueueBlock, Reject, RejectCause,
-    RingExtension, RingGroup, RingStrategy, SetOverride, SetVariable, SpokenOption, TimeSchedule,
-    ToggleSetting, Transcribe, ValueSource, VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port,
-    variable,
+    Announcement, Block, BlockKind, CallerId, DialOut, Divert, DivertReason, DivertTarget,
+    DivertToExtension, DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection, Inbound, IvrMenu,
+    IvrOption, MatchCase, MatchVariable, Matcher, Node, Override, Position, QueueBlock, RecordCall,
+    Reject, RejectCause, RingExtension, RingGroup, RingStrategy, SetOverride, SetVariable,
+    SpokenOption, TimeSchedule, ToggleSetting, Transcribe, ValueSource, VoiceBot, VoiceMenu,
+    Voicemail, VoicemailTarget, port, variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -40,8 +40,10 @@ use siphon_pbx_flow::schedule::{
 use siphon_pbx_flow::sim::{
     BEEP_MS, BotAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, Scenario, Simulation, simulate,
 };
-use siphon_pbx_flow::sim::{OverrideAnswer, TranscriptionAnswer};
-use siphon_pbx_flow::validate::{IssueCode, MAX_VOICE_SECS, Severity, validate};
+use siphon_pbx_flow::sim::{AttachmentAnswer, OverrideAnswer};
+use siphon_pbx_flow::validate::{
+    IssueCode, MAX_RECORDING_SECS, MAX_VOICE_SECS, Severity, validate,
+};
 
 // ── fixtures ────────────────────────────────────────────────────────────────────────────────────────
 
@@ -318,6 +320,7 @@ fn scenario(start: &str) -> Scenario {
         caller_leaves_no_message: false,
         transcription: None,
         override_writes: None,
+        recording: None,
         queue_logins: None,
         outside: None,
         bot: None,
@@ -2686,7 +2689,7 @@ fn a_summary_is_asked_for_only_when_the_block_asks_for_one() {
 #[test]
 fn transcribe_takes_the_failed_port_when_the_backend_refuses_and_the_call_is_unharmed() {
     let mut scenario = scenario(WEDNESDAY_1805);
-    scenario.transcription = Some(TranscriptionAnswer::Refused {
+    scenario.transcription = Some(AttachmentAnswer::Refused {
         reason: "no recogniser is set up".to_owned(),
     });
     let flow = Build::new()
@@ -2743,7 +2746,7 @@ fn transcribe_takes_the_failed_port_when_the_backend_refuses_and_the_call_is_unh
 #[test]
 fn transcribe_gives_up_on_its_own_deadline_when_nothing_answers() {
     let mut scenario = scenario(WEDNESDAY_1805);
-    scenario.transcription = Some(TranscriptionAnswer::Never);
+    scenario.transcription = Some(AttachmentAnswer::Never);
     let simulation = run(transcribe_flow(false), &scenario);
     assert_eq!(ended_at_node(&simulation), "end:record:failed");
     // The caller waited exactly the deadline and not a moment more.
@@ -2771,7 +2774,7 @@ fn transcribe_gives_up_on_its_own_deadline_when_nothing_answers() {
 #[test]
 fn a_caller_who_hangs_up_while_transcription_is_starting_ends_the_call_cleanly() {
     let mut scenario = scenario(WEDNESDAY_1805);
-    scenario.transcription = Some(TranscriptionAnswer::Never);
+    scenario.transcription = Some(AttachmentAnswer::Never);
     scenario.caller_hangs_up_at_ms = Some(TRANSCRIPTION_START_MS / 2);
     let simulation = run(transcribe_flow(false), &scenario);
     assert_eq!(
@@ -4336,6 +4339,467 @@ fn a_bot_on_the_transcribe_steps_failed_port_is_allowed_because_no_transcript_is
         validation.issues
     );
     assert!(validation.is_publishable(), "{:#?}", validation.issues);
+}
+
+/// A Record step with no notice, and one with a notice to play first.
+fn record_call(announcement: Option<&str>) -> Block {
+    Block::RecordCall(RecordCall {
+        announcement: announcement.map(PromptId::from),
+        max_secs: 3_600,
+    })
+}
+
+/// A flow that records and then plays an announcement, so `next` leads somewhere recognisable.
+fn record_then_announce(announcement: Option<&str>) -> Arc<Flow> {
+    Build::new()
+        .node("tape", record_call(announcement))
+        .wire("in", port::NEXT, "tape")
+        .node("greeting", announcement_block("closed"))
+        .wire("tape", port::NEXT, "greeting")
+        .finish()
+}
+
+#[test]
+fn recording_starts_and_the_call_carries_straight_on() {
+    let scenario = scenario(WEDNESDAY_1805);
+    let simulation = run(record_then_announce(None), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:greeting:next");
+
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    // The step answers the call before it asks for the recording: a recording is written from the
+    // media engine's session for the call, and an unanswered caller has none.
+    assert_eq!(commands[0], &Command::Answer, "{commands:?}");
+    assert_eq!(
+        commands[1],
+        &Command::StartCallRecording { max_secs: 3_600 },
+        "{commands:?}"
+    );
+    assert!(
+        matches!(commands[2], Command::StartTimer { after_ms, .. } if *after_ms == RECORDING_START_MS),
+        "{commands:?}"
+    );
+    assert!(
+        matches!(commands[3], Command::CancelTimer { .. }),
+        "{commands:?}"
+    );
+    let trace = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Left { port, reason } => Some((port.to_string(), reason.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        trace.contains(&("next".to_owned(), "recording".to_owned())),
+        "{trace:?}"
+    );
+}
+
+/// The notice plays BEFORE the recording starts, so the recording holds the conversation and not the
+/// notice about itself. The order is the whole point, so it is asserted by position.
+#[test]
+fn the_notice_is_played_before_the_recording_starts() {
+    let scenario = scenario(WEDNESDAY_1805);
+    let simulation = run(record_then_announce(Some("closed")), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:greeting:next");
+
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    let notice = commands
+        .iter()
+        .position(|command| matches!(command, Command::Play { .. }))
+        .expect("the notice is played");
+    let recording = commands
+        .iter()
+        .position(|command| matches!(command, Command::StartCallRecording { .. }))
+        .expect("the recording is asked for");
+    assert!(
+        notice < recording,
+        "the parties are told before anything is recorded: {commands:#?}"
+    );
+}
+
+/// The media engine refuses — the live reason being a pair of encrypted parties it relays without
+/// decoding — so the call takes the step's `failed` port with the reason in its trace.
+#[test]
+fn a_refused_recording_takes_the_failed_port_with_its_reason() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.recording = Some(AttachmentAnswer::Refused {
+        reason: "both parties are using encrypted media with the same codec".to_owned(),
+    });
+    let simulation = run(record_then_announce(None), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:tape:failed");
+    let notes: Vec<String> = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Note { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("not being recorded") && note.contains("encrypted media")),
+        "the trace says why: {notes:?}"
+    );
+}
+
+/// Nothing answers at all, so the step's own deadline ends the wait and the call takes `failed`.
+/// A separate case from a refusal, because a backend that has gone quiet is what a deadline is for.
+#[test]
+fn a_recording_nothing_answers_for_takes_the_failed_port_at_the_deadline() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.recording = Some(AttachmentAnswer::Never);
+    let simulation = run(record_then_announce(None), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:tape:failed");
+    let notes: Vec<String> = simulation
+        .trace
+        .iter()
+        .filter_map(|entry| match &entry.step {
+            Step::Note { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes.iter().any(|note| note.contains("nothing answered")),
+        "{notes:?}"
+    );
+}
+
+/// A caller who hangs up while the notice is playing ends the call at the Record step, not elsewhere.
+/// Nothing was recorded, which is ordinary rather than an error.
+#[test]
+fn a_caller_who_hangs_up_during_the_notice_ends_at_the_record_step() {
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.caller_hangs_up_at_ms = Some(MEDIA_SETTLE_MS + 10);
+    let simulation = run(record_then_announce(Some("closed")), &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::CallerHungUp {
+            node: Some(NodeId::from("tape")),
+        }
+    );
+}
+
+/// The Record step answers the call, so a ring that follows it bridges a phone onto that answer
+/// instead of connecting it. That is what makes a recorded call's audio arrive in two parts, so it is
+/// asserted here rather than left to the adapter to discover.
+#[test]
+fn recording_answers_the_call_so_a_ring_after_it_bridges() {
+    // `BlockKind::answers_the_call` was removed from the model, so the classification itself is no
+    // longer assertable — but it was always the weaker half. That the step answers is proven below by
+    // the ORDER of the commands it emits, which is the behaviour rather than the label.
+    assert!(
+        BlockKind::RecordCall.needs_the_engines_audio(),
+        "a recording reads the engine's own fan-out, so a bot must hand the leg back first"
+    );
+    let mut build = Build::new();
+    build
+        .node("tape", record_call(None))
+        .wire("in", port::NEXT, "tape")
+        .node(
+            "desk",
+            Block::RingExtension(RingExtension {
+                extension: ExtensionId::from("201"),
+                timeout_secs: 20,
+            }),
+        )
+        .wire("tape", port::NEXT, "desk");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("tape", port::FAILED),
+            ("desk", port::NO_ANSWER),
+            ("desk", port::BUSY),
+            ("desk", port::UNAVAILABLE),
+        ],
+        "record then ring",
+    );
+    let mut scenario = scenario(WEDNESDAY_1805);
+    scenario.phones.insert(
+        ExtensionId::from("201"),
+        phone(PhoneState::Available, Some(500)),
+    );
+    let simulation = run(Arc::new(flow), &scenario);
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    let answered = commands
+        .iter()
+        .position(|command| **command == Command::Answer)
+        .expect("the call is answered");
+    let rung = commands
+        .iter()
+        .position(|command| matches!(command, Command::Ring { .. }))
+        .expect("the phone is rung");
+    assert!(
+        answered < rung,
+        "the caller is answered before the ring, which is what makes the ring a bridge: {commands:#?}"
+    );
+}
+
+/// A recording already running still refuses the bot, while the other order works — the same rule a
+/// transcript's tee has, and for the same reason the media engine gives:
+/// `ws-takeover-anchor-busy: a recording, WebSocket tee, ... runs on the engine's pipeline for this
+/// call, and handing the leg to a bot would stop it`.
+#[test]
+fn a_recording_already_running_refuses_the_bot_while_the_other_order_works() {
+    // Bot first, then record: allowed, because the flow takes the audio back on the way in.
+    let mut build = Build::new();
+    build
+        .node("bot", voice_bot(120))
+        .node("tape", record_call(None))
+        .wire("in", port::NEXT, "bot")
+        .wire("bot", port::COMPLETED, "tape");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("bot", port::UNAVAILABLE),
+            ("tape", port::NEXT),
+            ("tape", port::FAILED),
+        ],
+        "bot then record",
+    );
+    let validation = validate(&flow, &with_trunk());
+    assert!(
+        validation.is_publishable(),
+        "a recording after a bot is served: {:#?}",
+        validation.issues
+    );
+    // And it is served the only way it can be: the leg is asked back before the recording is asked for.
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.bot = Some(BotAnswer::Finishes { after_ms: 2_000 });
+    let run = run_with(Arc::new(flow), &with_trunk(), &scenario);
+    let commands: Vec<&Command> = run.commands.iter().map(|timed| &timed.command).collect();
+    let handed_back = commands
+        .iter()
+        .position(|command| **command == Command::DetachVoiceBot)
+        .expect("the audio is asked back before the recording");
+    let recorded = commands
+        .iter()
+        .position(|command| matches!(command, Command::StartCallRecording { .. }))
+        .expect("the recording is started");
+    assert!(
+        handed_back < recorded,
+        "the recording is asked for after the bot has let go: {commands:#?}"
+    );
+
+    // Record first, then the bot, on the port where the recording IS running. Refused.
+    let mut build = Build::new();
+    build
+        .node("tape", record_call(None))
+        .node("bot", voice_bot(120))
+        .wire("in", port::NEXT, "tape")
+        .wire("tape", port::NEXT, "bot");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("tape", port::FAILED),
+            ("bot", port::COMPLETED),
+            ("bot", port::UNAVAILABLE),
+        ],
+        "record then bot",
+    );
+    let validation = validate(&flow, &with_trunk());
+    let refusals: Vec<&str> = validation
+        .with_code(IssueCode::BotUnderARecording)
+        .map(|issue| issue.message.as_str())
+        .collect();
+    assert_eq!(
+        refusals.len(),
+        1,
+        "a bot under a running recording is refused once: {:#?}",
+        validation.issues
+    );
+    assert!(refusals[0].contains("a recording of it"), "{}", refusals[0]);
+    assert!(!validation.is_publishable());
+    // And it is refused for the recording, not mistaken for a transcript.
+    assert_eq!(
+        validation.with_code(IssueCode::BotUnderATranscript).count(),
+        0,
+        "{:#?}",
+        validation.issues
+    );
+}
+
+/// THE POSITIVE CONTROL, and the reason the rule reads the port rather than the block: a bot on the
+/// Record step's `failed` port is allowed, because nothing is recording that call.
+#[test]
+fn a_bot_on_the_record_steps_failed_port_is_allowed_because_nothing_is_recording() {
+    let mut build = Build::new();
+    build
+        .node("tape", record_call(None))
+        .node("bot", voice_bot(120))
+        .wire("in", port::NEXT, "tape")
+        .wire("tape", port::FAILED, "bot");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("tape", port::NEXT),
+            ("bot", port::COMPLETED),
+            ("bot", port::UNAVAILABLE),
+        ],
+        "record, and a bot if it could not start",
+    );
+    let validation = validate(&flow, &with_trunk());
+    assert_eq!(
+        validation.with_code(IssueCode::BotUnderARecording).count(),
+        0,
+        "nothing is recording this call: {:#?}",
+        validation.issues
+    );
+    assert!(validation.is_publishable(), "{:#?}", validation.issues);
+}
+
+/// A bot reachable with BOTH a recording and a transcript running names both, one issue per cause, so
+/// an author who removes one still sees the other. One generalised walk serves both, which is what
+/// this proves — and it also proves the two do not shadow each other.
+#[test]
+fn a_bot_under_both_a_recording_and_a_transcript_is_refused_for_each_of_them() {
+    let mut build = Build::new();
+    build
+        .node("tape", record_call(None))
+        .node("notes", Block::Transcribe(Transcribe { summarise: false }))
+        .node("bot", voice_bot(120))
+        .wire("in", port::NEXT, "tape")
+        .wire("tape", port::NEXT, "notes")
+        .wire("notes", port::NEXT, "bot");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("tape", port::FAILED),
+            ("notes", port::FAILED),
+            ("bot", port::COMPLETED),
+            ("bot", port::UNAVAILABLE),
+        ],
+        "record, transcribe, then a bot",
+    );
+    let validation = validate(&flow, &with_trunk());
+    assert_eq!(
+        validation.with_code(IssueCode::BotUnderARecording).count(),
+        1,
+        "{:#?}",
+        validation.issues
+    );
+    assert_eq!(
+        validation.with_code(IssueCode::BotUnderATranscript).count(),
+        1,
+        "{:#?}",
+        validation.issues
+    );
+}
+
+/// A recording and a transcript on one call are allowed, which was checked against siphon-rtp 0.11.0
+/// rather than assumed: the two are built from the same sinks on the same post-decode fan-out but carry
+/// different tags and hold the pipeline under different reasons, deliberately so that stopping one
+/// cannot demote the other.
+#[test]
+fn a_recording_and_a_transcript_may_be_on_one_call_together() {
+    let mut build = Build::new();
+    build
+        .node("tape", record_call(None))
+        .node("notes", Block::Transcribe(Transcribe { summarise: false }))
+        .wire("in", port::NEXT, "tape")
+        .wire("tape", port::NEXT, "notes");
+    let flow = end_every_port(
+        &build,
+        &[
+            ("tape", port::FAILED),
+            ("notes", port::NEXT),
+            ("notes", port::FAILED),
+        ],
+        "record and transcribe",
+    );
+    let validation = validate(&flow, &with_trunk());
+    assert!(
+        validation.is_publishable(),
+        "a recording and a transcript coexist: {:#?}",
+        validation.issues
+    );
+}
+
+/// A recording must be asked for for some length of time, and not for longer than a call may run.
+#[test]
+fn a_recording_limit_outside_the_bounds_is_refused() {
+    for max_secs in [0, MAX_RECORDING_SECS + 1] {
+        let flow = Build::new()
+            .node(
+                "tape",
+                Block::RecordCall(RecordCall {
+                    announcement: None,
+                    max_secs,
+                }),
+            )
+            .wire("in", port::NEXT, "tape")
+            .finish_as_stored();
+        let validation = validate(&flow, &directory());
+        assert_eq!(
+            validation.with_code(IssueCode::OutOfRange).count(),
+            1,
+            "{max_secs} is refused: {:#?}",
+            validation.issues
+        );
+    }
+    // THE POSITIVE CONTROL at each end of the range, so the refusals above are not a block that can
+    // never validate for some other reason.
+    for max_secs in [1, MAX_RECORDING_SECS] {
+        let flow = Build::new()
+            .node(
+                "tape",
+                Block::RecordCall(RecordCall {
+                    announcement: None,
+                    max_secs,
+                }),
+            )
+            .wire("in", port::NEXT, "tape")
+            .finish_as_stored();
+        let validation = validate(&flow, &directory());
+        assert_eq!(
+            validation.with_code(IssueCode::OutOfRange).count(),
+            0,
+            "{max_secs} is allowed: {:#?}",
+            validation.issues
+        );
+    }
+}
+
+/// A notice naming a prompt that does not exist is refused, like every other named prompt.
+#[test]
+fn a_notice_naming_a_prompt_that_does_not_exist_is_refused() {
+    let flow = Build::new()
+        .node("tape", record_call(Some("missing")))
+        .wire("in", port::NEXT, "tape")
+        .finish_as_stored();
+    let validation = validate(&flow, &directory());
+    assert_eq!(
+        validation.with_code(IssueCode::UnknownPrompt).count(),
+        1,
+        "{:#?}",
+        validation.issues
+    );
+    // THE POSITIVE CONTROL: a prompt that does exist is accepted on the same field.
+    let flow = Build::new()
+        .node("tape", record_call(Some("closed")))
+        .wire("in", port::NEXT, "tape")
+        .finish_as_stored();
+    let validation = validate(&flow, &directory());
+    assert_eq!(
+        validation.with_code(IssueCode::UnknownPrompt).count(),
+        0,
+        "{:#?}",
+        validation.issues
+    );
 }
 
 fn voice_bot(max_secs: u16) -> Block {

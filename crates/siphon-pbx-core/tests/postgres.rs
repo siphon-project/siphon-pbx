@@ -18,6 +18,7 @@ use siphon_pbx_core::ai::speech;
 use siphon_pbx_core::ai::transcript::{Segment, Speaker, Transcript};
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
 use siphon_pbx_core::audit::{self, Actor, AuditScope};
+use siphon_pbx_core::call_recordings;
 use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture::attribution::{self, Attribution, ExchangeKind};
 use siphon_pbx_core::capture::{self, CaptureScope, Packet, Peer};
@@ -1330,12 +1331,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // which starts off, the name and id that make a voice bot one of several, whether that bot is
     // reached at somebody else's endpoint or run by this deployment, what a call out offers a carrier
     // for its media, the feature codes an organisation's own phones may dial, and where a call's audio
-    // is sent to be transcribed. No mailbox reads any of them.
+    // is sent to be transcribed, and the parts a recorded call's audio is kept in. No mailbox reads
+    // any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45,
+            45, 46,
         ]
     );
     drop(connection);
@@ -3381,11 +3383,12 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // outbox, the name and id that make a voice bot one of several, and whether a bot is reached at
         // somebody else's endpoint or run by this deployment, what a call out offers a carrier for its
         // media, the feature codes an organisation's own phones may dial, and where a call's audio is
-        // sent to be transcribed, none of which a capture reads.
+        // sent to be transcribed, and the parts a recorded call's audio is kept in, none of which a
+        // capture reads.
         assert_eq!(
             report.applied,
             vec![
-                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
+                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
             ]
         );
     }
@@ -15429,6 +15432,402 @@ async fn a_transcriber_on_plain_ws_to_anywhere_but_loopback_is_refused() {
         assert!(!stored.has_secret, "none was given and none was invented");
     }
 
+    test.finish().await.expect("cleanup");
+}
+
+/// A finished call of `tenant`'s, so something can be attached to it.
+async fn a_finished_call(
+    database: &siphon_pbx_core::db::Database,
+    tenant: &TenantId,
+    sip_call_id: &str,
+) -> String {
+    let call = CallRecord {
+        tenant: tenant.clone(),
+        sip_call_id: sip_call_id.to_owned(),
+        dialled_number: "+15550100".to_owned(),
+        caller_number: "+15550142".to_owned(),
+        caller_name: "Test Caller".to_owned(),
+        caller_extension: None,
+        flow_id: None,
+        flow_version: 0,
+        started_at: jiff::Timestamp::now(),
+        ended_at: jiff::Timestamp::now(),
+        final_code: Some(200),
+        outcome: Outcome::HungUp {
+            node: NodeId::from("bye"),
+        },
+        trace: Vec::new(),
+        legs: Vec::new(),
+    };
+    calls::record(database, &call)
+        .await
+        .expect("record the call")
+}
+
+/// A recorded call's audio is kept in the parts the media engine wrote it as, measured from its samples,
+/// read back in order, and served and deleted as one recording.
+///
+/// Every length asserted here is one the store counted out of the bytes. That is the rule the whole
+/// feature turns on: a WAV header with nothing behind it is exactly what a refused media gate produces,
+/// it reads as a complete file, and a call that stored one would look recorded when nothing was captured.
+#[tokio::test]
+async fn a_recorded_calls_parts_are_stored_against_it_and_measured_from_their_samples() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let call_id = a_finished_call(database, &tenant, "b2b-recorded@invalid").await;
+
+    // Two parts, as a bridged call produces: everything up to the bridge, then the conversation.
+    let first = wav(1_200);
+    let second = wav(4_500);
+    let measured = call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 1,
+            started_at: jiff::Timestamp::now(),
+            key: "part-one",
+            audio: &first,
+        },
+    )
+    .await
+    .expect("store part one");
+    assert_eq!(measured, 1_200, "measured from the samples, not claimed");
+    call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 2,
+            started_at: jiff::Timestamp::now(),
+            key: "part-two",
+            audio: &second,
+        },
+    )
+    .await
+    .expect("store part two");
+
+    let viewer = Viewer::Everything(tenant.clone());
+    let parts = call_recordings::parts(database, &viewer, &call_id)
+        .await
+        .expect("read the parts");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].position, 1, "in order, by position");
+    assert_eq!(parts[1].position, 2);
+    assert_eq!(parts[0].duration_ms, 1_200);
+    assert_eq!(parts[1].duration_ms, 4_500);
+    assert!(
+        parts[0].bytes > 44,
+        "the stored size is the audio and not just a header: {}",
+        parts[0].bytes
+    );
+
+    // The audio comes back byte for byte, which is what a browser plays.
+    let played = call_recordings::audio(database, &viewer, &call_id, 2)
+        .await
+        .expect("the second part's audio");
+    assert_eq!(played, second);
+
+    // A call that was recorded is marked as such without reading any audio at all.
+    let marked = call_recordings::which_have_one(database, &tenant, std::slice::from_ref(&call_id))
+        .await
+        .expect("which have one");
+    assert_eq!(marked, vec![call_id.clone()]);
+
+    // Importing the same engine file twice stores one part, not two. The event that says a recording
+    // finished can arrive beside the caller's own hang-up, so the import really is attempted twice.
+    call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 3,
+            started_at: jiff::Timestamp::now(),
+            key: "part-one",
+            audio: &first,
+        },
+    )
+    .await
+    .expect("the same file again");
+    assert_eq!(
+        call_recordings::parts(database, &viewer, &call_id)
+            .await
+            .expect("read again")
+            .len(),
+        2,
+        "the same engine file stored twice is one part"
+    );
+
+    // Deleting takes the whole recording: the parts are one recording split by how the engine works,
+    // not separate things an operator chose to keep.
+    call_recordings::delete(database, &viewer, &call_id)
+        .await
+        .expect("delete the recording");
+    assert!(
+        call_recordings::parts(database, &viewer, &call_id)
+            .await
+            .expect("read after deleting")
+            .is_empty()
+    );
+    assert!(
+        matches!(
+            call_recordings::delete(database, &viewer, &call_id).await,
+            Err(siphon_pbx_core::Error::NotFound(_))
+        ),
+        "deleting a recording that is not there is not found"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A part the media engine finalised with nothing behind its header is refused outright.
+///
+/// **This is the 44-byte WAV that shipped once already**, as a stored voicemail message of no length.
+/// It is a complete file, so nothing about reading it says anything is wrong; only measuring it does.
+#[tokio::test]
+async fn a_part_with_no_audio_behind_its_header_is_refused() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let call_id = a_finished_call(database, &tenant, "b2b-empty-recording@invalid").await;
+
+    let empty = wav(0);
+    assert_eq!(empty.len(), 44, "the header alone, as the engine writes it");
+    let refused = call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 1,
+            started_at: jiff::Timestamp::now(),
+            key: "nothing",
+            audio: &empty,
+        },
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(siphon_pbx_core::Error::Invalid(_))),
+        "a header with no audio is not storable: {refused:?}"
+    );
+    // **And the case the store's own guard is for, which the 44-byte one above does not reach.** A
+    // header with a `data` chunk of exactly nothing is refused by the WAV parser before the store sees
+    // it; a chunk holding a handful of frames is not — it parses, and rounds down to no length at all.
+    // That one has to be refused here, or it reaches the column's `duration_ms > 0` check and comes
+    // back as a database error instead of as a part that holds nothing. Found by deliberately removing
+    // the guard and watching this test still pass with only the empty case in it.
+    let mut sliver = wav(0);
+    sliver[4..8].copy_from_slice(&44u32.to_le_bytes());
+    sliver[40..44].copy_from_slice(&8u32.to_le_bytes());
+    sliver.extend_from_slice(&[1, 0, 2, 0, 3, 0, 4, 0]);
+    let refused = call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 1,
+            started_at: jiff::Timestamp::now(),
+            key: "a-sliver",
+            audio: &sliver,
+        },
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(siphon_pbx_core::Error::Invalid(reason)) if reason.contains("no audio")),
+        "half a millisecond of audio is no recording, and must not read as a database fault: {refused:?}"
+    );
+
+    // THE POSITIVE CONTROL: the same call, the same key, real audio — stored. Without this the refusal
+    // above could be a call that cannot be written to at all rather than a part that holds nothing.
+    let audible = wav(500);
+    call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 1,
+            started_at: jiff::Timestamp::now(),
+            key: "nothing",
+            audio: &audible,
+        },
+    )
+    .await
+    .expect("real audio on the same call and key is stored");
+    test.finish().await.expect("cleanup");
+}
+
+/// Audio past the deployment's window is deleted and audio inside it is kept.
+///
+/// The kept half is the positive control, and it is not decoration: a sweep with its cutoff wrong in the
+/// other direction deletes everything and would pass a test that only asserted the old row had gone.
+#[tokio::test]
+async fn the_sweep_deletes_recordings_past_the_window_and_keeps_the_rest() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let viewer = Viewer::Everything(tenant.clone());
+
+    let old_call = a_finished_call(database, &tenant, "b2b-old-recording@invalid").await;
+    let fresh_call = a_finished_call(database, &tenant, "b2b-fresh-recording@invalid").await;
+    for (call, key) in [(&old_call, "old-part"), (&fresh_call, "fresh-part")] {
+        call_recordings::store(
+            database,
+            &tenant,
+            call,
+            &call_recordings::NewPart {
+                position: 1,
+                started_at: jiff::Timestamp::now(),
+                key,
+                audio: &wav(1_000),
+            },
+        )
+        .await
+        .expect("store");
+    }
+    // Age the one row, which is the only thing the sweep reads.
+    {
+        let connection = database.get().await.expect("connection");
+        connection
+            .execute(
+                "UPDATE call_recordings SET created_at = now() - interval '40 days'
+                 WHERE recording_key = $1",
+                &[&"old-part"],
+            )
+            .await
+            .expect("age the old part");
+    }
+
+    let swept = call_recordings::prune(database, 30, jiff::Timestamp::now())
+        .await
+        .expect("sweep");
+    assert_eq!(swept, 1, "exactly the part past the window");
+    assert!(
+        call_recordings::parts(database, &viewer, &old_call)
+            .await
+            .expect("read the old call")
+            .is_empty(),
+        "the part past the window is gone"
+    );
+    assert_eq!(
+        call_recordings::parts(database, &viewer, &fresh_call)
+            .await
+            .expect("read the fresh call")
+            .len(),
+        1,
+        "THE POSITIVE CONTROL: a recording inside the window is kept"
+    );
+
+    // Running it again deletes nothing, so the sweep is not quietly eating a day's worth each pass.
+    assert_eq!(
+        call_recordings::prune(database, 30, jiff::Timestamp::now())
+            .await
+            .expect("sweep again"),
+        0
+    );
+    // And a window short enough to cover the fresh one does take it, which proves the cutoff is read
+    // rather than the age being compared against something fixed.
+    assert_eq!(
+        call_recordings::prune(
+            database,
+            1,
+            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(48)
+        )
+        .await
+        .expect("sweep with a short window"),
+        1
+    );
+
+    assert!(
+        call_recordings::stored_bytes(database)
+            .await
+            .expect("stored bytes")
+            >= 0
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// Deleting the call takes its audio with it, so no sweep has to find it.
+#[tokio::test]
+async fn deleting_a_call_deletes_the_audio_of_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let call_id = a_finished_call(database, &tenant, "b2b-cascade@invalid").await;
+    call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 1,
+            started_at: jiff::Timestamp::now(),
+            key: "cascaded",
+            audio: &wav(800),
+        },
+    )
+    .await
+    .expect("store");
+    {
+        let connection = database.get().await.expect("connection");
+        connection
+            .execute("DELETE FROM calls WHERE id = $1::text::uuid", &[&call_id])
+            .await
+            .expect("delete the call");
+        let left: i64 = connection
+            .query_one("SELECT count(*)::bigint FROM call_recordings", &[])
+            .await
+            .expect("count")
+            .get(0);
+        assert_eq!(left, 0, "the audio went with the call");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// A part cannot be attached to another organisation's call, even with its id in hand.
+#[tokio::test]
+async fn a_part_cannot_be_attached_to_another_organisations_call() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let call_id = a_finished_call(database, &tenant, "b2b-theirs@invalid").await;
+
+    let stranger = TenantId::new("11111111-2222-4333-8444-555555555555");
+    call_recordings::store(
+        database,
+        &stranger,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 1,
+            started_at: jiff::Timestamp::now(),
+            key: "not-theirs",
+            audio: &wav(600),
+        },
+    )
+    .await
+    .expect("the statement runs and stores nothing");
+    let viewer = Viewer::Everything(tenant.clone());
+    assert!(
+        call_recordings::parts(database, &viewer, &call_id)
+            .await
+            .expect("read")
+            .is_empty(),
+        "nothing was attached to the call"
+    );
+    // THE POSITIVE CONTROL: the call's own organisation attaches to the same call and the same key.
+    // Without it, the emptiness above could be a store that never writes anything.
+    call_recordings::store(
+        database,
+        &tenant,
+        &call_id,
+        &call_recordings::NewPart {
+            position: 1,
+            started_at: jiff::Timestamp::now(),
+            key: "not-theirs",
+            audio: &wav(600),
+        },
+    )
+    .await
+    .expect("store");
+    assert_eq!(
+        call_recordings::parts(database, &viewer, &call_id)
+            .await
+            .expect("read")
+            .len(),
+        1
+    );
     test.finish().await.expect("cleanup");
 }
 

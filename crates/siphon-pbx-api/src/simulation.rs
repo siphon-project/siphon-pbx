@@ -25,7 +25,7 @@ use siphon_pbx_flow::queue::QueueAction;
 use siphon_pbx_flow::schedule::ZoneName;
 use siphon_pbx_flow::sim::{
     BotAnswer, DEFAULT_MAX_CALL_MS, KeyPress, OutsideAnswer, OverrideAnswer, Phone, Scenario,
-    SimulationError, TranscriptionAnswer, simulate as simulate_call,
+    SimulationError, AttachmentAnswer, simulate as simulate_call,
 };
 use siphon_pbx_flow::validate::{Validation, validate};
 use tokio::sync::Semaphore;
@@ -67,7 +67,9 @@ pub struct SimulateRequest {
     /// it, which is the ordinary case; a refusal or silence is how a scenario takes the step's `failed`
     /// port, which is the path an organisation with nothing set up would take on every call.
     #[serde(default)]
-    transcription: Option<TranscriptionAnswer>,
+    transcription: Option<AttachmentAnswer>,
+    #[serde(default)]
+    recording: Option<AttachmentAnswer>,
     /// What the backend says when the flow asks for an override to be set. Nothing said writes it, which
     /// is the ordinary case; a refusal or silence is how a scenario takes the block's `failed` port.
     #[serde(default)]
@@ -191,6 +193,7 @@ pub(crate) async fn run(
         caller_hangs_up_at_ms: request.caller_hangs_up_at_ms,
         caller_leaves_no_message: request.caller_leaves_no_message,
         transcription: request.transcription,
+        recording: request.recording,
         override_writes: request.override_writes,
         queue_logins: request.queue_logins,
         outside: request.outside,

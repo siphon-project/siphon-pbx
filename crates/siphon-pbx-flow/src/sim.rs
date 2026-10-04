@@ -105,9 +105,17 @@ pub struct Scenario {
     /// `None` attaches it, which is the ordinary case. `Some(reason)` refuses with that reason, so a
     /// scenario can take the block's `failed` port — nothing configured to do it, a media engine that
     /// would not, a leg a bot has already taken over. Nothing here waits it out: for the timeout there
-    /// is [`TranscriptionAnswer::Never`].
+    /// is [`AttachmentAnswer::Never`].
     #[serde(default)]
-    pub transcription: Option<TranscriptionAnswer>,
+    pub transcription: Option<AttachmentAnswer>,
+    /// What the backend says when the flow asks for the call to be recorded.
+    ///
+    /// `None` starts it, which is the ordinary case. `Some(Refused)` refuses with that reason, so a
+    /// scenario can take the Record step's `failed` port — the live reason being a media engine that
+    /// cannot record two encrypted parties it relays without ever decoding. Nothing here waits it out:
+    /// for the deadline there is [`AttachmentAnswer::Never`].
+    #[serde(default)]
+    pub recording: Option<AttachmentAnswer>,
     /// What the backend says when the flow asks for an override to be set.
     ///
     /// `None` writes it, which is the ordinary case. The other two take the block's `failed` port, by
@@ -137,10 +145,14 @@ fn default_max_call_ms() -> u64 {
     DEFAULT_MAX_CALL_MS
 }
 
-/// What the backend does when the flow asks for a transcription.
+/// What the backend does when the flow asks for something to be attached to the call's audio.
+///
+/// One enum for a transcript's tee and for a recording, because the question is the same one — did the
+/// media engine take it, refuse it, or say nothing at all — and the two steps answer it with the same
+/// three cases. Two enums would be the same three variants twice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case")]
-pub enum TranscriptionAnswer {
+pub enum AttachmentAnswer {
     /// It refuses, and this is the reason the flow shows.
     Refused { reason: String },
     /// Nothing answers at all, so the flow's own deadline is what ends the wait. A separate case from a
@@ -242,8 +254,10 @@ enum Pending {
         generation: u64,
         started: Timestamp,
     },
-    /// The backend's answer to a request to transcribe, which is either attached or refused.
-    TranscriptionSettled {
+    /// The backend's answer to a request to attach something to the call's audio — a transcript's tee
+    /// or a recording — which is either taken or refused. One slot for both: it carries the event
+    /// already built, so there is nothing per-kind left to decide when it is delivered.
+    AttachmentSettled {
         event: Event,
     },
     /// The backend's answer to a request to set an override, written or refused.
@@ -583,21 +597,21 @@ impl<'scenario> World<'scenario> {
                 Command::StartTranscription { .. } => match &self.scenario.transcription {
                     None => self.schedule(
                         now,
-                        Pending::TranscriptionSettled {
+                        Pending::AttachmentSettled {
                             event: Event::TranscriptionStarted,
                         },
                     ),
-                    Some(TranscriptionAnswer::Refused { reason }) => {
+                    Some(AttachmentAnswer::Refused { reason }) => {
                         self.schedule(
                             now,
-                            Pending::TranscriptionSettled {
+                            Pending::AttachmentSettled {
                                 event: Event::TranscriptionUnavailable {
                                     reason: reason.clone(),
                                 },
                             },
                         );
                     }
-                    Some(TranscriptionAnswer::Never) => {}
+                    Some(AttachmentAnswer::Never) => {}
                 },
                 Command::SetOverride { toggle, state } => {
                     match &self.scenario.override_writes {
@@ -629,6 +643,27 @@ impl<'scenario> World<'scenario> {
                         Some(OverrideAnswer::Never) => {}
                     }
                 }
+                // The same shape as a transcript's, and for the same reason: a control verb with no
+                // media behind it answers in the same instant, so nothing about the call's timing moves.
+                Command::StartCallRecording { .. } => match &self.scenario.recording {
+                    None => self.schedule(
+                        now,
+                        Pending::AttachmentSettled {
+                            event: Event::CallRecordingStarted,
+                        },
+                    ),
+                    Some(AttachmentAnswer::Refused { reason }) => {
+                        self.schedule(
+                            now,
+                            Pending::AttachmentSettled {
+                                event: Event::CallRecordingUnavailable {
+                                    reason: reason.clone(),
+                                },
+                            },
+                        );
+                    }
+                    Some(AttachmentAnswer::Never) => {}
+                },
                 Command::JoinQueue { queue } => {
                     let Some(settings) = directory.queue(queue).cloned() else {
                         continue;
@@ -823,7 +858,7 @@ impl<'scenario> World<'scenario> {
                     }
                     Pending::Timer(timer) => (!self.cancelled_timers.contains(&timer))
                         .then_some(Delivery::Call(Event::TimerFired { timer })),
-                    Pending::TranscriptionSettled { event } => Some(Delivery::Call(event)),
+                    Pending::AttachmentSettled { event } => Some(Delivery::Call(event)),
                     Pending::OverrideSettled { event } => Some(Delivery::Call(event)),
                     Pending::RecordingFinished {
                         generation,

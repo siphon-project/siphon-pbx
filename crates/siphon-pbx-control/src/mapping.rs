@@ -19,6 +19,17 @@ pub enum Action {
         max_secs: u32,
     },
     StopRecording,
+    /// Start recording the call itself, each part running at most `max_secs`.
+    ///
+    /// Distinct from [`Action::Record`] and not a flag on it, although both end in the same control
+    /// verb. What the two produce differs in every way that matters afterwards: a voicemail message
+    /// belongs to a mailbox, is one file, lights a message-waiting lamp and is deleted by whoever reads
+    /// it, while a call recording belongs to the call, arrives in parts, lights nothing and is deleted
+    /// by a retention sweep. Folding them into one action with a destination field would put both sets
+    /// of consequences behind one `match` arm.
+    StartCallRecording {
+        max_secs: u32,
+    },
     /// Answer the caller with media anchored at the engine.
     Answer,
     /// Play a prompt to the answered caller.
@@ -214,6 +225,9 @@ pub fn translate(command: &Command) -> Action {
         } => Action::Ring {
             targets: targets.clone(),
             timeout_ms: *timeout_ms,
+        },
+        Command::StartCallRecording { max_secs } => Action::StartCallRecording {
+            max_secs: *max_secs,
         },
         Command::JoinQueue { .. } => Action::Unsupported { reason: NO_QUEUE },
         Command::StartTranscription { summarise } => Action::StartTranscription {

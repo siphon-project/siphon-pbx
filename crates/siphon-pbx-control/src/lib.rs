@@ -15,6 +15,7 @@ pub mod incoming;
 pub mod legs;
 pub mod live;
 pub mod mapping;
+pub mod media_intent;
 pub mod overrides;
 pub mod presence;
 pub mod prompts;

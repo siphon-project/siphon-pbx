@@ -422,6 +422,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 42,
         sql: include_str!("../migrations/0045_transcribers.sql"),
     },
+    Migration {
+        version: 46,
+        name: "call recordings",
+        // Expanding: one new table and nothing else. An older release records no calls and reads none,
+        // which is the state every call before this release is in, and no statement it issues names
+        // this table.
+        compatible_from: 42,
+        sql: include_str!("../migrations/0046_call_recordings.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -72,6 +72,7 @@
         { "$ref": "#/$defs/Queue" },
         { "$ref": "#/$defs/DialOut" },
         { "$ref": "#/$defs/Transcribe" },
+        { "$ref": "#/$defs/RecordCall" },
         { "$ref": "#/$defs/Voicemail" },
         { "$ref": "#/$defs/Reject" },
         { "$ref": "#/$defs/HangUp" }
@@ -516,6 +517,26 @@
           "type": "boolean",
           "default": false,
           "description": "Whether to also ask a language model to summarise the transcript once the call has ended. A separate decision from transcribing, because it sends the transcript to a second provider."
+        }
+      }
+    },
+    "RecordCall": {
+      "type": "object",
+      "description": "Record the call's audio from here on, telling the parties first if a prompt is named. The step answers the call, because a recording is written from the media engine's session for it. The call carries straight on. Output ports: next, failed.",
+      "required": ["type", "max_secs"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "record_call" },
+        "announcement": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "The id of a prompt played to both parties before the recording starts. Telling them is a legal requirement in many places; it is offered rather than forced, because where the obligation falls differs by jurisdiction. Unset starts recording at once."
+        },
+        "max_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 14400,
+          "description": "The longest one part of the recording may run. A ceiling the media engine enforces, so a call nobody hangs up cannot write until the disk is full."
         }
       }
     },

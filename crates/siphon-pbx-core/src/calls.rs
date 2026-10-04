@@ -194,14 +194,18 @@ fn select_calls(member: usize) -> String {
     )
 }
 
-/// Write a finished call and the legs it placed, in one transaction.
+/// Write a finished call and the legs it placed, in one transaction, and answer the row's own id.
+///
+/// The id is what anything attached to the call afterwards needs: a recording's audio is stored against it
+/// ([`crate::call_recordings`]), and it cannot be found again by Call-ID, which is not unique — a caller
+/// who redials reuses one. Returned rather than looked up again for that reason.
 ///
 /// The legs go with the call rather than being written as the control plane names them: they are part of
 /// the record, and a call whose record is never written placed nothing worth keeping either. What cannot
 /// wait for the end is the *claim* on each leg's captured traffic, which the adapter makes as the branch
 /// is created — a claim made at the end of a long call would leave the leg's early packets outside the
 /// window the claim opens.
-pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
+pub async fn record(database: &Database, call: &CallRecord) -> Result<String> {
     if call.ended_at < call.started_at {
         return Err(Error::Invalid(format!(
             "call {} cannot end before it started",
@@ -304,7 +308,7 @@ pub async fn record(database: &Database, call: &CallRecord) -> Result<()> {
             .await?;
     }
     transaction.commit().await?;
-    Ok(())
+    Ok(id)
 }
 
 /// The calls `viewer` may see that started at or after `since`, newest first, at most `limit` of them:

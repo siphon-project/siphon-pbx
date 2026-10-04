@@ -33,9 +33,25 @@ pub enum Saved {
 }
 
 pub type SaveFuture<'a> = Pin<Box<dyn Future<Output = Result<Saved, Error>> + Send + 'a>>;
+/// The audio of a finalised engine file, or `None` when it holds none at all.
+pub type CompletedFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, Error>> + Send + 'a>>;
 pub trait Recordings: Send + Sync {
     fn path(&self, key: &str) -> String;
     fn save<'a>(&'a self, message: &'a Message) -> SaveFuture<'a>;
+    /// Read a finalised engine recording at `path`, waiting for the engine to patch its RIFF sizes.
+    ///
+    /// `Ok(None)` is a complete file with no audio behind its header — a caller who said nothing, or a
+    /// media gate that refused every packet. It is an answer and not a failure, for the reason
+    /// [`Saved::NoAudio`] gives, and the caller decides what it means.
+    ///
+    /// Exposed on the trait rather than kept private so that a call's recording ([`crate::media_intent`])
+    /// reads an engine file through the same wait a voicemail message does. A second copy of that wait
+    /// is a second place for the three-second finalisation window to be got wrong.
+    ///
+    /// Unlike [`Self::save`] it neither stores nor removes anything: where a call's audio belongs is the
+    /// caller's business, and the file is removed only once it is safely somewhere else.
+    fn completed<'a>(&'a self, path: &'a str) -> CompletedFuture<'a>;
 }
 
 pub struct DatabaseRecordings {
@@ -121,6 +137,15 @@ async fn completed_audio(path: &std::path::Path) -> Result<Finished, Error> {
 }
 
 impl Recordings for DatabaseRecordings {
+    fn completed<'a>(&'a self, path: &'a str) -> CompletedFuture<'a> {
+        Box::pin(async move {
+            match completed_audio(std::path::Path::new(path)).await? {
+                Finished::Audio(bytes) => Ok(Some(bytes)),
+                Finished::Empty => Ok(None),
+            }
+        })
+    }
+
     fn path(&self, key: &str) -> String {
         self.directory
             .join(format!("{key}.wav"))

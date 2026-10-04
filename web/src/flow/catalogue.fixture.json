@@ -228,6 +228,19 @@
       "type": "voicemail"
     },
     {
+      "description": "Record the call, and tell the parties first if you like.",
+      "family": "message",
+      "name": "Record",
+      "ports": {
+        "ports": [
+          "next",
+          "failed"
+        ],
+        "rule": "fixed"
+      },
+      "type": "record_call"
+    },
+    {
       "description": "Transcribe the call, and optionally summarise it.",
       "family": "voice_ai",
       "name": "Transcribe",

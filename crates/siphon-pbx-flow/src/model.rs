@@ -130,6 +130,8 @@ pub enum Block {
     DialOut(DialOut),
     /// Start transcribing the call. The call carries on; the transcript is made when it ends.
     Transcribe(Transcribe),
+    /// Start recording the call's audio. The call carries on; the recording is kept against the call.
+    RecordCall(RecordCall),
     /// Let the caller leave a message. Ends the flow.
     Voicemail(Voicemail),
     /// Refuse the call with a reason. Ends the flow.
@@ -160,6 +162,7 @@ pub enum BlockKind {
     Queue,
     DialOut,
     Transcribe,
+    RecordCall,
     Voicemail,
     Reject,
     HangUp,
@@ -167,7 +170,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 22] = [
+    pub const ALL: [BlockKind; 23] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -185,6 +188,7 @@ impl BlockKind {
         Self::Queue,
         Self::DialOut,
         Self::Voicemail,
+        Self::RecordCall,
         Self::Transcribe,
         Self::VoiceBot,
         Self::VoiceMenu,
@@ -214,6 +218,7 @@ impl BlockKind {
             Self::Queue => "queue",
             Self::DialOut => "dial_out",
             Self::Transcribe => "transcribe",
+            Self::RecordCall => "record_call",
             Self::Voicemail => "voicemail",
             Self::Reject => "reject",
             Self::HangUp => "hang_up",
@@ -272,7 +277,13 @@ impl BlockKind {
             | Self::Queue
             | Self::DialOut
             | Self::Divert
-            | Self::Transcribe => true,
+            | Self::Transcribe
+            // A recording reads the engine's own post-decode fan-out, exactly as a tee does, so a
+            // leg a bot has taken over has nothing for it to read. Beyond that the engine refuses
+            // outright to hand a leg to a bot while a recording runs on it
+            // (`ws-takeover-anchor-busy`, siphon-rtp's `engine/takeover/anchor.rs`), which is what
+            // the validator's `BotUnderARecording` refuses at publish rather than on a live call.
+            | Self::RecordCall => true,
             Self::VoiceBot
             | Self::VoiceMenu
             | Self::HangUp
@@ -315,6 +326,7 @@ impl Block {
             Self::Queue(_) => BlockKind::Queue,
             Self::DialOut(_) => BlockKind::DialOut,
             Self::Transcribe(_) => BlockKind::Transcribe,
+            Self::RecordCall(_) => BlockKind::RecordCall,
             Self::Voicemail(_) => BlockKind::Voicemail,
             Self::Reject(_) => BlockKind::Reject,
             Self::HangUp => BlockKind::HangUp,
@@ -398,7 +410,13 @@ impl Block {
             // fail the call, so something has to happen on that path, and an author saying what it is
             // beats this block guessing: an office that only wants a record of its calls wires it to
             // the same place as `next`, and one that may not proceed untranscribed does not.
-            Self::Transcribe(_) | Self::SetOverride(_) => fixed(&[port::NEXT, port::FAILED]),
+            // `failed` is required rather than optional for the same reason the transcribe step's is:
+            // a call that is not being recorded when the author asked for it to be is a decision the
+            // author has to make, and leaving it unwired would silently carry on unrecorded. The
+            // commonest answer is to carry on anyway, which is one cable to draw and says so.
+            Self::Transcribe(_) | Self::SetOverride(_) | Self::RecordCall(_) => {
+                fixed(&[port::NEXT, port::FAILED])
+            }
             Self::Voicemail(_) | Self::Reject(_) | Self::HangUp => Vec::new(),
         }
     }
@@ -1035,6 +1053,43 @@ pub struct Transcribe {
     pub summarise: bool,
 }
 
+/// Record the call's audio from here on.
+///
+/// The step starts the recording and the call carries straight on through `next`. It does not hold the
+/// caller while anything is set up, beyond the announcement if one is configured.
+///
+/// **This step is the consent, and the only switch.** There is no organisation-wide setting, no
+/// per-extension setting and no per-trunk setting that turns recording on: a call is recorded exactly
+/// where a flow it ran through has one of these in it. That is deliberate. Recording is the setting most
+/// likely to be legally contested after the fact, and the question "was this call recorded, and why" has
+/// to be answerable from the flow the call took, which is versioned, immutable once published and pinned
+/// per call. A switch somewhere else would answer it from state nobody can reconstruct.
+///
+/// **The recording answers the call.** See [`BlockKind::answers_the_call`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordCall {
+    /// A prompt played to both parties before the recording starts, when one is chosen.
+    ///
+    /// Telling the parties is a legal requirement in many places and a courtesy everywhere, so it is
+    /// offered here rather than left to an author to remember to put a separate Announcement step in
+    /// front. It is **not** mandatory, because where the obligation falls and whom it binds differ by
+    /// jurisdiction and by who is calling whom, and a PBX that forced an announcement onto a call that
+    /// does not need one would be making a legal judgement it is not in a position to make. Unset plays
+    /// nothing and starts recording at once.
+    ///
+    /// It is played before the recording starts rather than into it, so the recording holds the
+    /// conversation and not the notice about itself.
+    #[serde(default)]
+    pub announcement: Option<PromptId>,
+    /// The longest one part of the recording may run, in seconds.
+    ///
+    /// A ceiling the media engine enforces itself, so a call nobody ever hangs up cannot write until the
+    /// disk is full. It bounds a *part* and not the call: a call longer than this stops being recorded
+    /// at that point, which is visible as a call whose parts end before it did.
+    pub max_secs: u32,
+}
+
 /// Leave a message in a mailbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1241,6 +1296,15 @@ impl Block {
                 block.extensions.iter().map(Reference::Extension).collect()
             }
             Self::Announcement(block) => vec![Reference::Prompt(&block.prompt)],
+            // Only the announcement, and only when one is chosen. A Record step names nothing else:
+            // where a recording is kept and for how long are the deployment's settings rather than the
+            // flow's, for the same reason a Transcribe step names no recogniser.
+            Self::RecordCall(block) => block
+                .announcement
+                .as_ref()
+                .map(Reference::Prompt)
+                .into_iter()
+                .collect(),
             Self::IvrMenu(block) => std::iter::once(Reference::Prompt(&block.prompt))
                 .chain(block.invalid_prompt.as_ref().map(Reference::Prompt))
                 .collect(),

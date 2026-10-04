@@ -12,6 +12,7 @@ pub mod ai;
 pub mod api_tokens;
 pub mod audit;
 pub mod base64url;
+pub mod call_recordings;
 pub mod calls;
 pub mod capture;
 pub mod cbor;
