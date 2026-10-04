@@ -18,6 +18,7 @@ use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::directory;
 use siphon_pbx_core::extensions::{self, NewExtension};
+use siphon_pbx_core::feature_codes::{self, FeatureAction, FeatureCodeSettings};
 use siphon_pbx_core::flows::PublishOutcome;
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::operators::{self, NewOperator, SessionOperator};
@@ -27,6 +28,7 @@ use siphon_pbx_core::registrations::{self, Binding};
 use siphon_pbx_core::seal::MasterKey;
 use siphon_pbx_core::sessions::SessionUser;
 use siphon_pbx_core::testing::TestDatabase;
+use siphon_pbx_core::toggles::{self, ToggleSettings};
 use siphon_pbx_core::trunk_hosts::{self, TrunkHosts};
 use siphon_pbx_core::trunks::{
     self, Authentication, Direction, DiversionHeaders, Identification, Password, Transport,
@@ -35,7 +37,9 @@ use siphon_pbx_core::trunks::{
 use siphon_pbx_core::users::Role;
 use siphon_pbx_core::{TenantId, UserId, flows, tenants};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId};
-use siphon_pbx_flow::model::{Block, Edge, Flow, FlowDirection, Inbound, Node, Position, port};
+use siphon_pbx_flow::model::{
+    Block, Edge, Flow, FlowDirection, Inbound, Node, Position, ToggleSetting, port,
+};
 use siphon_pbx_flow::schedule::ZoneName;
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -216,6 +220,306 @@ async fn set_up() -> (TestDatabase, TenantId, SessionOperator) {
     .await
     .expect("extension");
     (test, tenant, operator)
+}
+
+/// The Set override block a feature code's synthesised flow runs, and which toggle and state it names.
+fn sets_the_override(resolution: &Resolution) -> (&str, ToggleSetting) {
+    let Resolution::Live { flow, .. } = resolution else {
+        panic!("expected a live resolution, got {resolution:?}");
+    };
+    let block = flow
+        .nodes
+        .iter()
+        .find_map(|node| match &node.block {
+            Block::SetOverride(block) => Some(block),
+            _ => None,
+        })
+        .expect("a set-override block");
+    (block.toggle.as_str(), block.state)
+}
+
+/// **A feature code works for a phone of the organisation, and does nothing for anybody else.**
+///
+/// The two halves are one test deliberately. CLAUDE.md records the trap: the outbound toll gate's test
+/// asserted only that an unregistered source resolved to `Unknown`, and with no published flow a
+/// *registered* caller resolved to `Unknown` too — so it passed identically with the gate removed. Here
+/// the same dialled string, on the same resolver, against the same stored code, is shown to reach the
+/// override for the phone that is entitled to it and to reach nothing for:
+///
+///   * an unregistered source, even one naming the organisation's own SIP domain in the Request-URI,
+///     which is the spoofable half and the whole reason the registrar decides this;
+///   * a registered phone of a *different* organisation, which is a registered phone to the media gate
+///     but has no business flipping this organisation's switches.
+///
+/// Delete the `caller` condition on the lookup in `DatabaseResolver::resolve` and the first two
+/// assertions collapse together with it, which is what makes them a gate rather than a decoration.
+#[tokio::test]
+async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_else() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = resolver_for(database);
+    let by = Actor::Operator(&operator);
+
+    let night = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+    feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*72".to_owned(),
+            name: "Night service on".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: night.id.clone(),
+                state: ToggleSetting::On,
+            },
+            confirmation: None,
+        },
+    )
+    .await
+    .expect("the code is claimed");
+
+    // ── THE POSITIVE CONTROL: this organisation's own registered phone reaches it.
+    let ours = "sip:198.51.100.7:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &tenant,
+        "202",
+        "sip:202@office.test:5061",
+        &[Binding {
+            contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
+            source: Some(ours.to_owned()),
+            expires_secs: 120,
+        }],
+    )
+    .await
+    .expect("record");
+
+    let resolution = resolver
+        .resolve("*72", Some("office.test"), arriving_from(ours), now())
+        .await
+        .expect("resolve");
+    let Resolution::Live {
+        tenant: resolved,
+        flow_id,
+        version,
+        flow,
+        caller,
+        ..
+    } = &resolution
+    else {
+        panic!("the organisation's own phone must reach its code, got {resolution:?}");
+    };
+    assert_eq!(resolved, &tenant);
+    assert_eq!(*flow_id, None, "a feature code needs no stored flow");
+    assert_eq!(*version, 0);
+    assert_eq!(flow.name, "Feature code *72");
+    assert_eq!(*caller, CallerOrigin::RegisteredPhone);
+    assert_eq!(
+        sets_the_override(&resolution),
+        (night.id.as_str(), ToggleSetting::On)
+    );
+    // And the call's record will say which extension dialled it, which is the whole answer to who put
+    // the office into night service.
+    assert_eq!(placed_by(&resolution), Some("202"));
+
+    // ── THE REFUSAL: an unregistered source, naming the organisation's own SIP domain. A stranger can
+    // put any host it likes in a Request-URI, so this is the shape of the attack.
+    unknown_to_a_peer(
+        &resolver
+            .resolve("*72", Some("office.test"), CallSource::default(), now())
+            .await
+            .expect("resolve"),
+    );
+
+    // ── AND THE OTHER REFUSAL: a registered phone, of a different organisation. It is a registered
+    // phone to the media gate, and its extension number means nothing here.
+    let other = tenants::create(
+        database,
+        &operator,
+        &Organisation {
+            name: "Other Office".to_owned(),
+            time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+        },
+    )
+    .await
+    .expect("second organisation");
+    let theirs = "sip:198.51.100.8:47811;transport=tls";
+    extensions::create(
+        database,
+        by,
+        &other,
+        &NewExtension {
+            number: ExtensionId::from("202"),
+            name: "Their Sam".to_owned(),
+            voicemail: false,
+        },
+    )
+    .await
+    .expect("their extension");
+    registrations::record_extension(
+        database,
+        &other,
+        "202",
+        "sip:202@other.test:5061",
+        &[Binding {
+            contact: "sip:202@198.51.100.8:47811;transport=tls".to_owned(),
+            source: Some(theirs.to_owned()),
+            expires_secs: 120,
+        }],
+    )
+    .await
+    .expect("record");
+    unknown_to_a_peer(
+        &resolver
+            .resolve("*72", Some("office.test"), arriving_from(theirs), now())
+            .await
+            .expect("resolve"),
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A code the organisation has not claimed is nothing, even dialled from its own phone: the resolver
+/// falls through to the number lookup, where a `*`-prefixed string matches nothing.
+///
+/// Worth its own test because the alternative — a dialled code that found no row quietly doing
+/// something, or erroring — is what would make claiming codes dangerous.
+#[tokio::test]
+async fn a_code_the_organisation_has_not_claimed_reaches_nothing() {
+    let (test, tenant, _operator) = set_up().await;
+    let database = &test.database;
+    let resolver = resolver_for(database);
+    let ours = "sip:198.51.100.7:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &tenant,
+        "202",
+        "sip:202@office.test:5061",
+        &[Binding {
+            contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
+            source: Some(ours.to_owned()),
+            expires_secs: 120,
+        }],
+    )
+    .await
+    .expect("record");
+    for dialled in ["*72", "#99", "**"] {
+        let resolution = resolver
+            .resolve(dialled, Some("office.test"), arriving_from(ours), now())
+            .await
+            .expect("resolve");
+        unknown_to_a_peer(&resolution);
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// A code that plays a confirmation runs it after the override, and only on the way the override was
+/// actually set: nothing is played when the switch did not move.
+#[tokio::test]
+async fn a_feature_codes_confirmation_is_played_only_where_the_override_was_set() {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = resolver_for(database);
+    let by = Actor::Operator(&operator);
+    let night = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+    let prompt = prompts::create(database, by, &tenant, "The office is closed", &wav(500, 1))
+        .await
+        .expect("prompt");
+    feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*72".to_owned(),
+            name: "Night service on".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: night.id.clone(),
+                state: ToggleSetting::On,
+            },
+            confirmation: Some(prompt.id.clone()),
+        },
+    )
+    .await
+    .expect("the code is claimed");
+    let ours = "sip:198.51.100.7:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &tenant,
+        "202",
+        "sip:202@office.test:5061",
+        &[Binding {
+            contact: "sip:202@198.51.100.7:47811;transport=tls".to_owned(),
+            source: Some(ours.to_owned()),
+            expires_secs: 120,
+        }],
+    )
+    .await
+    .expect("record");
+
+    let resolution = resolver
+        .resolve("*72", Some("office.test"), arriving_from(ours), now())
+        .await
+        .expect("resolve");
+    let Resolution::Live { flow, .. } = &resolution else {
+        panic!("expected the feature code's flow, got {resolution:?}");
+    };
+    let announcement = flow
+        .nodes
+        .iter()
+        .find(|node| matches!(&node.block, Block::Announcement(_)))
+        .expect("the confirmation is in the flow");
+    // On `next` and not on `failed`. The one thing worse than silence is being told the office is
+    // closed when the switch did not move.
+    assert_eq!(
+        flow.next(
+            &NodeId::from("action"),
+            &siphon_pbx_flow::ids::PortId::from(port::NEXT)
+        ),
+        Some(&announcement.id),
+        "the confirmation belongs on the way the override was set"
+    );
+    let failed = flow
+        .next(
+            &NodeId::from("action"),
+            &siphon_pbx_flow::ids::PortId::from(port::FAILED),
+        )
+        .expect("the failed port is wired");
+    assert_ne!(
+        failed, &announcement.id,
+        "nothing may be played when the override was not set"
+    );
+    // And it is wired somewhere, so neither outcome leaves the call with nothing driving it.
+    assert!(flow.node(failed).is_some());
+
+    // The validator agrees it is a flow, which is what makes running it on the one executor safe.
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        siphon_pbx_flow::validate::validate(flow, &seen).issues,
+        vec![]
+    );
+    test.finish().await.expect("cleanup");
 }
 
 #[tokio::test]

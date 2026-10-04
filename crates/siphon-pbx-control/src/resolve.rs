@@ -17,13 +17,14 @@ use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::trunk_hosts::TrunkHosts;
 use siphon_pbx_core::voice_bots::VoiceRuntime;
 use siphon_pbx_core::{
-    FlowId, TenantId, TrunkId, VoiceBotId, directory, extensions, flows, organisation,
-    registrations, tenants, trunks, voice_bots,
+    FlowId, TenantId, TrunkId, VoiceBotId, directory, extensions, feature_codes, flows,
+    organisation, registrations, tenants, trunks, voice_bots,
 };
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId};
 use siphon_pbx_flow::model::{
-    Block, Edge, Flow, Inbound, Node, Position, RingExtension, Voicemail, VoicemailTarget, port,
+    Announcement, Block, Edge, Flow, Inbound, Node, Position, RingExtension, SetOverride,
+    Voicemail, VoicemailTarget, port,
 };
 
 // `CallerOrigin` lives with the control plane, because that is where it is acted on.
@@ -287,6 +288,47 @@ impl FlowResolver for DatabaseResolver {
                 Some(_) => CallerOrigin::RegisteredPhone,
                 None => CallerOrigin::Elsewhere,
             };
+            // ── A feature code comes first, and only ever for one of the organisation's own phones.
+            //
+            // **Why first.** It cannot collide with anything below it, so the order is not what makes
+            // this safe — a code must begin with `*` or `#` (`feature_codes::check_code`), and every
+            // other claim in this function is digits: a flow's number goes through the validator's
+            // `is_dialable` (an optional `+` then digits), an extension is 2 to 6 digits and a block of
+            // numbers 7 to 15. `a_feature_code_can_never_be_a_number` holds those apart across the
+            // crate boundary. It is first because it is the cheapest: `lookup` returns without a query
+            // for anything not shaped like a code, which is every ordinary call.
+            //
+            // **Why only a registered phone, and keyed on that phone's own organisation.** This is the
+            // whole of the feature's security. A feature code changes the organisation's configuration,
+            // so the one thing it must not be is reachable by a stranger — and the Request-URI's host,
+            // which is the other way to guess at an organisation here, is spoofable: anybody on the
+            // internet can send `INVITE sip:*72@pbx.example.com`. The registrar is the only thing on
+            // this path that has checked a credential, so a code is read against the organisation whose
+            // registration the call came from and against no other. A call from a carrier, from an
+            // unregistered source, or from a phone of a *different* organisation finds no code here and
+            // falls through to the number lookup, where `*72` matches nothing and the call is refused
+            // exactly as it is today.
+            if let Some((tenant, extension)) = &caller
+                && let Some(code) = feature_codes::lookup(&self.database, tenant, number).await?
+            {
+                let directory = directory::load(&self.database, tenant, now).await?;
+                let flow = feature_code_flow(&code);
+                tracing::info!(
+                    organisation = %tenant,
+                    extension = extension.as_str(),
+                    code = code.code.as_str(),
+                    "a registered phone dialled one of the organisation's feature codes"
+                );
+                return Ok(Resolution::Live {
+                    tenant: tenant.clone(),
+                    flow_id: None,
+                    version: 0,
+                    flow: Arc::new(flow),
+                    directory: Arc::new(directory),
+                    caller: CallerOrigin::RegisteredPhone,
+                    caller_extension: Some(extension.clone()),
+                });
+            }
             if let Some(live) = flows::live_for_number(&self.database, number).await? {
                 let directory = directory::load(&self.database, &live.tenant, now).await?;
                 let caller_extension = own_extension(caller.as_ref(), &live.tenant);
@@ -481,6 +523,86 @@ fn own_extension(
     caller
         .filter(|(organisation, _)| organisation == tenant)
         .map(|(_, extension)| extension.clone())
+}
+
+/// The flow a dialled feature code runs.
+///
+/// **A flow, rather than a path of its own, and that is the point.** `docs/architecture.md` says every
+/// feature code is a flow so that there is one engine and no second, hidden dialplan, and this is how
+/// that is kept true: the code is looked up, a flow is built from the ordinary blocks, and the same
+/// executor runs it as runs everything else. A directly-dialled extension is handled the same way (see
+/// [`auto_ring_flow`]), so this is the established shape rather than a new one. The simulator, the
+/// validator and the live executor therefore all understand a feature code without knowing it is one.
+///
+/// The shape is `inbound`, then set the override, then say so, then hang up:
+///
+///   * both of the Set override block's ports are wired, so neither outcome leaves the call with
+///     nothing driving it;
+///   * the confirmation is on the `next` port only. Nothing is played on `failed`, deliberately: the
+///     one thing worse than silence is hearing "the office is now closed" when the switch did not move.
+///     The call's trace carries the reason either way, which is where an operator looks.
+///
+/// **It enters through an `Outbound` block, and that is not a detail.** The first version of this
+/// claimed the code on an `Inbound` block the way [`auto_ring_flow`] claims an extension, and the
+/// validator refused the result: `is_dialable` admits only digits with an optional `+`, so `*72` is not
+/// a number a flow may claim. Which is exactly right, and is the same rule that keeps the namespaces
+/// apart read from the other side — so the fix is not to loosen it but to stop calling the code a
+/// number. `Outbound` is what it actually is: "a call one of the organisation's own phones places",
+/// which is the only way a feature code is ever reached. A caught mistake rather than a design, and
+/// worth recording because the refusal was the validator being right.
+///
+/// Nothing is lost by not claiming the code. The call's record carries the dialled string from the
+/// handover rather than from the flow, so it still says `*72` — and with the calling extension the
+/// resolution carries, that is the whole answer to "who put us in night mode at 18:03" without a second
+/// log to keep.
+fn feature_code_flow(code: &feature_codes::FeatureCode) -> Flow {
+    let node = |id: &str, block: Block| Node {
+        id: NodeId::from(id),
+        position: Position::default(),
+        label: None,
+        block,
+    };
+    let edge = |from: &str, name: &str, to: &str| Edge {
+        from: NodeId::from(from),
+        port: PortId::from(name),
+        to: NodeId::from(to),
+    };
+    // The stored state *is* the block's state: both name `siphon_pbx_flow::model::ToggleSetting`, so
+    // there is nothing to translate and nothing that can drift between how a code is stored and what
+    // the block it runs does.
+    let action = match &code.action {
+        feature_codes::FeatureAction::SetToggle { toggle, state } => {
+            Block::SetOverride(SetOverride {
+                toggle: toggle.clone(),
+                state: *state,
+            })
+        }
+    };
+    let mut nodes = vec![
+        node("dialled", Block::Outbound),
+        node("action", action),
+        node("done", Block::HangUp),
+    ];
+    let mut edges = vec![edge("dialled", port::NEXT, "action")];
+    match &code.confirmation {
+        Some(prompt) => {
+            nodes.push(node(
+                "confirmation",
+                Block::Announcement(Announcement {
+                    prompt: prompt.clone(),
+                }),
+            ));
+            edges.push(edge("action", port::NEXT, "confirmation"));
+            edges.push(edge("confirmation", port::NEXT, "done"));
+        }
+        None => edges.push(edge("action", port::NEXT, "done")),
+    }
+    edges.push(edge("action", port::FAILED, "done"));
+    Flow {
+        name: format!("Feature code {}", code.code),
+        nodes,
+        edges,
+    }
 }
 
 /// The flow an internal call to `number` runs: ring the extension, and take a message when it does

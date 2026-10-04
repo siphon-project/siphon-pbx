@@ -128,6 +128,8 @@ pub struct Services {
     /// bot is a media peer and reports to siphon-pbx over its own API, never to siphon-sip's control
     /// plane, which owns calls per application and would let one bot reach another application's call.
     pub voice_sessions: Arc<VoiceSessions>,
+    /// Writes an override toggle for a flow that sets one.
+    pub overrides: Arc<dyn crate::overrides::Overrides>,
     /// Which extensions have dialogs and who is watching them, and the hop that tells them. Shared with
     /// the HTTP API, which accepts the subscriptions this pushes to. It sits here rather than being
     /// built in the supervisor because the store is one per process and the supervisor is rebuilt on
@@ -1456,6 +1458,46 @@ impl Calling<'_> {
                 // operator can act on.
                 Err(error) => self.verb_failed(command, error, executor, services, directory),
             },
+            Action::SetOverride { toggle, state } => {
+                match services.overrides.set(tenant, &toggle, state).await {
+                    Ok(on) => {
+                        tracing::info!(
+                            sip_call_id = self.sip_call_id,
+                            toggle = toggle.as_str(),
+                            on,
+                            "a call set one of the organisation's override toggles"
+                        );
+                        // Answered in the same breath rather than through the mailbox: the write has
+                        // already happened by the time this returns, so there is nothing to wait for and
+                        // a round trip through the queue would only let another event overtake it.
+                        Step::Restart(executor.handle(
+                            services.clock.now(),
+                            Event::OverrideSet { on },
+                            directory,
+                        ))
+                    }
+                    // Not smoothed over, and deliberately not fatal either. Whoever dialled this wanted a
+                    // switch moved and it did not move, so reporting success would be the worst of the
+                    // three outcomes; the block has a `failed` port for exactly this, and the flow that
+                    // wired it says what the caller hears. The `error!` keeps the full context, since a
+                    // flow that sends `failed` somewhere quiet is the case where the log is all there is.
+                    Err(error) => {
+                        tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            toggle = toggle.as_str(),
+                            state = ?state,
+                            %error,
+                            "a call could not set one of the organisation's override toggles"
+                        );
+                        self.fail(
+                            &format!("the override could not be set: {error}"),
+                            executor,
+                            services,
+                            directory,
+                        )
+                    }
+                }
+            }
             Action::End {
                 unanswered_code,
                 unanswered_phrase,
@@ -2188,6 +2230,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::PlayTone { .. } => "play_tone",
         Command::StopPlayback => "stop_playback",
         Command::StartTranscription { .. } => "start_transcription",
+        Command::SetOverride { .. } => "set_override",
         Command::Ring { .. } => "ring",
         Command::DialOut { .. } => "dial_out",
         Command::Divert { .. } => "divert",
@@ -2215,6 +2258,7 @@ fn command_arguments(command: &Command) -> String {
         Command::Play { prompt } => format!("prompt={prompt}"),
         Command::PlayTone { tone } => format!("tone={tone:?}"),
         Command::StartTranscription { summarise } => format!("summarise={summarise}"),
+        Command::SetOverride { toggle, state } => format!("toggle={toggle} state={state:?}"),
         Command::Ring {
             targets,
             timeout_ms,
@@ -2595,6 +2639,8 @@ mod tests {
         /// The engine's file holds no audio, so there is no message to store. Not the same thing as
         /// `save_fails`, and the whole point of these two being separate fields.
         save_finds_no_audio: bool,
+        /// The override write is refused with this reason, so the block takes its `failed` port.
+        override_write_fails: Option<String>,
         /// How far the test clock moves on every reading. Zero freezes it.
         clock_step_ms: u64,
         answer: Option<VerbError>,
@@ -3009,6 +3055,54 @@ mod tests {
                     let _ = events.send(event).await;
                 }
                 result
+            })
+        }
+    }
+
+    /// Writes an override into a map the test reads back afterwards.
+    ///
+    /// It really applies the state rather than echoing it, which is the point: a flip reports what the
+    /// switch *became*, and a double that handed the request back would make a test of that pass while
+    /// the live path was wrong.
+    #[derive(Default)]
+    struct FakeOverrides {
+        /// The switches, as this call has left them. Keyed by toggle id.
+        state: std::sync::Mutex<std::collections::BTreeMap<String, bool>>,
+        /// When set, every write is refused with this reason instead.
+        refuse: Option<String>,
+    }
+
+    impl FakeOverrides {
+        /// Where the switches stand, for a test to assert on.
+        fn written(&self) -> Vec<(String, bool)> {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .map(|(toggle, on)| (toggle.clone(), *on))
+                .collect()
+        }
+    }
+
+    impl crate::overrides::Overrides for FakeOverrides {
+        fn set<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            toggle: &'a siphon_pbx_flow::ids::ToggleId,
+            state: siphon_pbx_flow::model::ToggleSetting,
+        ) -> crate::overrides::OverrideFuture<'a> {
+            Box::pin(async move {
+                if let Some(reason) = &self.refuse {
+                    return Err(siphon_pbx_core::Error::Invalid(reason.clone()));
+                }
+                let mut switches = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let current = switches.get(toggle.as_str()).copied().unwrap_or(false);
+                let on = state.applied_to(current);
+                switches.insert(toggle.as_str().to_owned(), on);
+                Ok(on)
             })
         }
     }
@@ -3499,6 +3593,36 @@ mod tests {
             vec![
                 edge("inbound", port::NEXT, "welcome"),
                 edge("welcome", port::NEXT, "bye"),
+            ],
+        )
+    }
+
+    /// A flow that sets an override and then says so, with `failed` going somewhere else so the two
+    /// outcomes are told apart by where the call ended rather than by the absence of something.
+    fn set_override_flow(state: siphon_pbx_flow::model::ToggleSetting) -> Flow {
+        flow(
+            vec![
+                node(
+                    "switch",
+                    Block::SetOverride(siphon_pbx_flow::model::SetOverride {
+                        toggle: siphon_pbx_flow::ids::ToggleId::from("night"),
+                        state,
+                    }),
+                ),
+                node(
+                    "said",
+                    Block::Announcement(Announcement {
+                        prompt: PromptId::from("welcome"),
+                    }),
+                ),
+                node("bye", Block::HangUp),
+                node("sorry", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "switch"),
+                edge("switch", port::NEXT, "said"),
+                edge("switch", port::FAILED, "sorry"),
+                edge("said", port::NEXT, "bye"),
             ],
         )
     }
@@ -4800,6 +4924,8 @@ mod tests {
         /// How many voice sessions were still open when the call ended. Always zero: a session names one
         /// live call, so one that outlives the call names nothing and is a leak.
         live_voice_sessions: usize,
+        /// Where the overrides stand once the call is over, by toggle id.
+        overrides_written: Vec<(String, bool)>,
         /// The addresses the media engine was told to dial for a bot, in order.
         bot_addresses: Vec<String>,
         verbs: Vec<Verb>,
@@ -4854,6 +4980,10 @@ mod tests {
         }
         let control = FakeControl::new(sender.clone(), &plan);
         let voice_sessions = Arc::new(siphon_pbx_core::voice_sessions::VoiceSessions::default());
+        let overrides = Arc::new(FakeOverrides {
+            state: std::sync::Mutex::default(),
+            refuse: plan.override_write_fails.clone(),
+        });
         let services = Services {
             recordings: Arc::new(FakeRecordings {
                 fail: plan.save_fails,
@@ -4865,6 +4995,7 @@ mod tests {
             clock: Arc::new(SteppingClock::new(plan.clock_step_ms)),
             unroutable: Arc::new(UnroutableCalls::default()),
             voice_sessions: Arc::clone(&voice_sessions),
+            overrides: Arc::clone(&overrides) as Arc<dyn crate::overrides::Overrides>,
             // No notifier: a call's actor never touches dialog presence, which is driven by the
             // control plane's own application-level events and not by anything a call does here.
             presence: crate::presence::Presence::new(Arc::default(), None),
@@ -4876,6 +5007,7 @@ mod tests {
             // A session store that has not drained by the time a call is over is a leak, and every call
             // in this suite passes through here — so the check rides on all of them rather than on one.
             live_voice_sessions: voice_sessions.live(),
+            overrides_written: overrides.written(),
             bot_addresses: control.bot_addresses(),
             verbs: control.verbs(),
             rejects: control.rejects(),
@@ -5206,6 +5338,98 @@ mod tests {
             }
         );
         assert_eq!(visited(record), vec!["inbound", "welcome", "bye"]);
+    }
+
+    /// **The side effect really fires.** A Set override block that answered the flow and wrote nothing
+    /// would pass every assertion about ports and codes, which is exactly the hollow-handler shape this
+    /// project refuses — so this asserts on what the switch ended up as, not on the call's path.
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_that_sets_an_override_really_writes_it_and_carries_on() {
+        let finished = call(
+            Lookup::Live(set_override_flow(siphon_pbx_flow::model::ToggleSetting::On)),
+            handover(Some(NUMBER)),
+        )
+        .await;
+        assert_eq!(
+            finished.overrides_written,
+            vec![("night".to_owned(), true)],
+            "the block has to have actually written the switch"
+        );
+        // And the call went the `next` way: answered for its confirmation, played it, hung up. Note the
+        // answer comes AFTER the write, which is what lets a flow flip a switch and then still ring.
+        assert_eq!(
+            finished.verbs,
+            vec![
+                Verb::Answer(CallerOrigin::RegisteredPhone),
+                played("welcome"),
+                Verb::Hangup
+            ]
+        );
+        assert_eq!(finished.summary.final_code, Some(200));
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "switch", "said", "bye"]);
+    }
+
+    /// A flip reports what the switch became. `On` and `Off` would pass against an implementation that
+    /// echoed the request, so the discriminating case gets its own test: the double starts every switch
+    /// off, so a flip must come back on.
+    #[tokio::test(start_paused = true)]
+    async fn a_flip_writes_the_opposite_of_what_the_switch_was() {
+        let finished = call(
+            Lookup::Live(set_override_flow(
+                siphon_pbx_flow::model::ToggleSetting::Flip,
+            )),
+            handover(Some(NUMBER)),
+        )
+        .await;
+        assert_eq!(finished.overrides_written, vec![("night".to_owned(), true)]);
+        assert_eq!(finished.summary.final_code, Some(200));
+    }
+
+    /// A write the storage refuses takes the block's `failed` port, and the call is still answered and
+    /// still ends properly. **Not a flow error**: whoever dialled is on the phone and is owed an answer,
+    /// and the one thing that must not happen is the call carrying on as though the switch had moved.
+    #[tokio::test(start_paused = true)]
+    async fn an_override_the_storage_refuses_takes_the_failed_port_and_still_ends_the_call() {
+        let plan = Plan {
+            override_write_fails: Some("the override was deleted".to_owned()),
+            ..Plan::default()
+        };
+        let finished = run_call(
+            Lookup::Live(set_override_flow(siphon_pbx_flow::model::ToggleSetting::On)),
+            handover(Some(NUMBER)),
+            plan,
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.overrides_written,
+            vec![],
+            "a refused write must leave the switch alone"
+        );
+        // The `failed` port's hang-up, and nothing played: the confirmation is on the other port, so a
+        // caller is never told the office is closed when it is not.
+        assert!(
+            finished.prompts_played.is_empty(),
+            "nothing may be played when the switch did not move: {:?}",
+            finished.prompts_played
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert_eq!(visited(record), vec!["inbound", "switch", "sorry"]);
+        // The reason is in the call's own path trace, which is where an operator looks — not only in a
+        // container log nobody reading the call log has.
+        assert!(
+            record
+                .trace
+                .iter()
+                .any(|entry| format!("{entry:?}").contains("the override was deleted")),
+            "the refusal's reason belongs in the trace: {:?}",
+            record.trace
+        );
     }
 
     #[tokio::test(start_paused = true)]

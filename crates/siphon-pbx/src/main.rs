@@ -522,6 +522,9 @@ async fn serve(
                     Arc::clone(&trunk_hosts),
                     voice_runtime.clone(),
                 )),
+                overrides: Arc::new(siphon_pbx_control::overrides::DatabaseOverrides::new(
+                    database.clone(),
+                )),
                 history: Arc::new(DatabaseHistory::new(database.clone())),
                 prompts: Arc::new(DatabasePrompts::new(database.clone(), prompt_directory)),
                 clock: Arc::new(SystemClock),

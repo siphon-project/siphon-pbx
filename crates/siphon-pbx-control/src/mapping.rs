@@ -7,8 +7,8 @@
 //! the caller through the media engine. The queue engine still needs a live adapter.
 
 use siphon_pbx_flow::executor::{Command, DivertTo, HangupCause, TimerId, VoiceOption};
-use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, TrunkId, VoiceBotId};
-use siphon_pbx_flow::model::{CallerId, DivertReason};
+use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId, VoiceBotId};
+use siphon_pbx_flow::model::{CallerId, DivertReason, ToggleSetting};
 
 /// What the adapter does for one command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +70,16 @@ pub enum Action {
     StopVoiceBot,
     /// Take the caller back from the bot and put it on the media engine's own pipeline.
     DetachVoiceBot,
+    /// Put one of the organisation's override toggles in a state.
+    ///
+    /// The one action here that touches no leg and sends no SIP: it is a write to the organisation's own
+    /// storage, and it is an action rather than something the executor does itself because the flow
+    /// engine has no I/O. The actor answers it with [`siphon_pbx_flow::executor::Event::OverrideSet`]
+    /// carrying what the toggle became.
+    SetOverride {
+        toggle: ToggleId,
+        state: ToggleSetting,
+    },
     /// End the call: hang up if it was answered, else reject with this final response.
     End {
         unanswered_code: u16,
@@ -151,6 +161,10 @@ pub fn translate(command: &Command) -> Action {
             prompt: prompt.clone(),
         },
         Command::StopPlayback => Action::Stop,
+        Command::SetOverride { toggle, state } => Action::SetOverride {
+            toggle: toggle.clone(),
+            state: *state,
+        },
         // Ending a call is a BYE once it is answered and a final response before that; the adapter,
         // which knows whether the call was answered, decides. 480 rather than a 6xx before answer: a
         // 6xx is global and would stop an upstream trunk trying elsewhere (RFC 3261 §21.6).
