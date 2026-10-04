@@ -655,6 +655,18 @@ logged() {
   compose logs --no-color "$1" | grep -c -F "$2" || true
 }
 
+# logged_field <service> <text>: the same, with the colour escapes stripped first, for matching a
+# `name=value` field rather than a message.
+#
+# **`logged` cannot do it, and the failure is silent.** `--no-color` governs compose's own prefixes, not
+# the stack's; tracing writes a field as `<esc>[3mchannels<esc>[0m<esc>[2m=<esc>[0m1`, so `channels=1` is
+# not a substring of the line and `logged` answers 0. An assertion of the form `[ "$(logged ...)" -ge 1 ]`
+# then fails for the wrong reason, and — worse — one of the form `-lt` passes for the wrong reason. Found
+# both ways while writing the transcription step.
+logged_field() {
+  compose logs --no-color "$1" | sed "s/$(printf '\033')\[[0-9;]*m//g" | grep -c -F "$2" || true
+}
+
 # said <container> <text>: how many of a detached container's log lines contain the text. For the
 # containers outside the compose project, where `logged` cannot reach. Counted, like `logged`, rather
 # than matched with `grep -q`: that exits on the first hit and SIGPIPEs `docker logs`, and under
@@ -2703,9 +2715,16 @@ step "a transcribed conversation: the copy of the call's audio is re-issued afte
 # `RTP/SAVP` by the `phone` profile and SIPp cannot encrypt, so `phone_answers_bridged_uas.xml` proves the
 # ladder and carries no audio at all. The callee's audio is the whole point here, so the far end is the
 # plain-RTP fake carrier, which streams.
+#
+# **A dial out sends the number the caller dialled**, so on an inbound flow it offers the carrier this
+# organisation's own DID back. That reads oddly and is deliberate: what this step needs from the far end is
+# a second party with real audio, and the fake carrier answers whatever INVITE arrives. Using a divert
+# instead — the block that takes a destination — is not available here, because a divert rings a caller
+# that is still waiting and this caller has been answered by the greeting, which is what put the first tee
+# on an anchored leg in the first place.
 cp "$here/stub_transcriber.py" "$work/scenarios/stub_transcriber.py"
 cp "$here/invite_transcribed_uac.xml" "$work/scenarios/invite_transcribed_uac.xml"
-cp "$here/carrier_uas.xml" "$work/scenarios/carrier_uas.xml"
+cp "$here/carrier_answers_bridged_uas.xml" "$work/scenarios/carrier_answers_bridged_uas.xml"
 cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
 
 transcriber_secret="a-transcriber-secret-for-this-run"
@@ -2730,8 +2749,7 @@ transcribed_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk
     {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
     {id: "listen", position: {x: 400, y: 0}, block: {type: "transcribe", summarise: false}},
     {id: "onward", position: {x: 600, y: 0}, block: {type: "dial_out", trunks: [$trunk],
-      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}},
-    {id: "bye", position: {x: 800, y: 0}, block: {type: "hang_up"}}
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
   ],
   edges: [
     {from: "inbound", port: "next", to: "greeting"},
@@ -2740,6 +2758,11 @@ transcribed_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk
     {from: "listen", port: "failed", to: "onward"}
   ]
 }')")"
+# Both of the step's ports reach the dial out, so the call is placed whether or not it is transcribed:
+# that is what lets the assertions below tell "transcribed" from "not transcribed" without the two also
+# differing in whether the far end was ever called. The dial out's own four ports are left unwired, as the
+# call-out step leaves them — a carrier's answer is final, so an unconnected port relays it — and there is
+# no block after it for the same reason: anything there would be unreachable.
 
 # Two connections for one call: the anchored leg's, and the one re-issued after the bridge. The sink exits
 # once it has read both and posted the transcript.
@@ -2762,17 +2785,35 @@ done
   fail "the stub transcriber did not start listening"
 }
 
-# The carrier the dial out reaches. `-m 10` for the same reason the call-out step gives: siphon-sip
-# health-probes a gateway with an OPTIONS on this port and SIPp aborts that call instance rather than
-# answering it, so the probe must not use up the one call the carrier is here for.
+# The carrier the dial out reaches, and **not `carrier_uas.xml`**: this dial is a bridging one, so the
+# bridge re-INVITEs the carrier's leg to re-point it at the caller, and that scenario has no `recv` for a
+# second INVITE. The first live run of this step found exactly that — the carrier's 200 in the log,
+# `originate group ended before an answer was kept`, siphon-sip retransmitting to 64*T1, and the call
+# ending `Relayed { code: 487 }` without the dial ever being reported as answered.
+#
+# `-m 10` for the same reason the call-out step gives: siphon-sip health-probes a gateway with an OPTIONS
+# on this port and SIPp aborts that call instance rather than answering it, so the probe must not use up
+# the one call the carrier is here for.
+#
+# Started before the caller, and the greeting buys it a second or so: the dial is placed only once the
+# prompt has played.
 transcribed_carrier="$(docker run --detach $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/carrier_uas.xml \
+  -sf /scenarios/carrier_answers_bridged_uas.xml \
   -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6091 \
   -m 10 -timeout 120s)"
 
 call_id="e2e-transcribed-$run@example.invalid"
 reissues_before="$(logged siphon-pbx "the copy of the call's audio is running again")"
+# The engine's log as it stands, so the frame counts below are read from this call's window. Scoped this
+# way rather than by filtering on the call id, and that is not tidiness: **a bridge re-offers the anchored
+# session onto a fresh engine call-id**, so the copy that carries the conversation ends under an id that
+# is not the SIP Call-ID at all. Filtering on it found only the first copy, and its honest zero.
+tee_lines_before="$(engine_log | wc -l)"
+# A baseline, so the count below is this call's rather than the whole run's: earlier steps leave tees of
+# their own in the log, and an absolute count would be satisfied by one of those.
+tees_ended_before="$(logged siphon-pbx "the copy of the call's audio ended")"
+
 if ! docker run --rm $(sipp_network) \
   --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
   -sf /scenarios/invite_transcribed_uac.xml \
@@ -2814,6 +2855,11 @@ conversation needs the copy started again after the bridge takes it down"
 # The first: the caller alone, in mono, because there was nobody else on the call yet. This is what makes
 # the second necessary rather than merely tidy — and asserting it is what stops this step passing against
 # a build that simply attached the conversation's tee twice.
+#
+# **No audio is asserted on it, and that is a measurement rather than a concession.** Live, this window is
+# about 50 ms — the greeting ends, the step runs, the dial is placed and the far end answers at once — so
+# the first copy carries 0 frames and the engine reports `frames_sent=0` for it. Which means a transcript
+# taken from the tee the step starts, without the re-issue, would not merely be short: it would be empty.
 jq -e '.streams[0] | .channels == 1 and .tracks == ["inbound"]' <<<"$transcriber_saw" >/dev/null || {
   printf '%s\n' "$transcriber_saw" >&2
   fail "the tee on the anchored leg should carry the caller alone, in mono"
@@ -2854,19 +2900,43 @@ jq -e '.post_statuses | length > 0 and (last == 204)' <<<"$transcriber_saw" >/de
 # process took rather than something that happened to it, and the shapes the engine reported back.
 [ "$(logged siphon-pbx "the copy of the call's audio is running again")" -gt "$reissues_before" ] ||
   fail "siphon-pbx did not report re-starting the copy after the two parties were joined"
-[ "$(logged siphon-pbx "channels=1")" -ge 1 ] ||
+# The shapes the engine reported back, from siphon-pbx's own log rather than only from the sink: the
+# engine told both of them the same thing, and reading it on this side is what says the adapter carried it
+# into the log an operator has rather than only into the socket.
+[ "$(logged_field siphon-pbx "channels=1")" -ge 1 ] ||
   fail "siphon-pbx never logged a copy carrying one channel, so the mono phase is unaccounted for"
-[ "$(logged siphon-pbx "channels=2")" -ge 1 ] ||
+[ "$(logged_field siphon-pbx "channels=2")" -ge 1 ] ||
   fail "siphon-pbx never logged a copy carrying two channels"
 # **The engine's own count of what it handed over**, which is an independent number from the other
 # implementation for the audio this step claims flowed. Counted rather than matched, because `grep -q` in
 # a pipeline under `pipefail` fails exactly when it finds something.
-tees_ended="$(logged siphon-pbx "the copy of the call's audio ended")"
-[ "$tees_ended" -ge 1 ] ||
-  fail "no ws_tee_ended reached siphon-pbx, so the engine's own frame counts are unknown"
-silent_tees="$(logged siphon-pbx "frames_sent=0 ")"
-[ "$silent_tees" -lt "$tees_ended" ] ||
-  fail "every copy the engine made reported handing over no frames at all ($silent_tees of $tees_ended)"
+#
+# **Read from siphon-rtp's own log rather than relayed through siphon-pbx's, and the reason is a limit
+# worth knowing.** siphon-pbx hears the first copy's end — the bridge detaches it mid-call — but *not* the
+# last one's: that tee ends when the call is deleted, and by then siphon-sip's channel for the call is
+# being torn down with it, so the event has nothing left to travel on. Measured rather than assumed: a
+# 30-second wait for a second `ws_tee_ended` on this side never saw one. So the frame count for the copy
+# that matters most comes from the engine directly, which is the other implementation either way.
+tee_ends() { engine_log | tail -n +"$((tee_lines_before + 1))" | grep -F "ws tee ended" || true; }
+for _ in $(seq 30); do
+  if [ "$(tee_ends | grep -c "" || true)" -ge 2 ]; then
+    break
+  fi
+  sleep 1
+done
+# Every `frames_sent` the engine reported for this call's copies, largest last. `tail` rather than `head`
+# after the sort: `head` closes the pipe on its first line, which SIGPIPEs `sort` and — under `pipefail` —
+# would fail the step exactly when there was something to read.
+tee_frames="$(tee_ends | grep -o 'frames_sent=[0-9]\+' | cut -d= -f2 | sort -n | tail -n 1 || true)"
+[ -n "$tee_frames" ] && [ "$tee_frames" -gt 0 ] ||
+  fail "the engine reported handing no frames at all to the transcriber for this call (largest \
+frames_sent: ${tee_frames:-none}): a socket that opens and carries nothing is this feature's likeliest \
+failure, and the engine's own counter is the only independent word on it"
+# And siphon-pbx carried at least one of those ends into the log an operator reads, which is the half the
+# engine's own log cannot show.
+[ "$(($(logged siphon-pbx "the copy of the call's audio ended") - tees_ended_before))" -ge 1 ] ||
+  fail "no ws_tee_ended reached siphon-pbx at all, so nothing on this side would ever report a copy that \
+stopped early"
 
 # And the row, with both parties in it. The transcript is the product of the feature; the streams above
 # are how it came to be right.

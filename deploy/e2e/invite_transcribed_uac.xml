@@ -69,14 +69,54 @@ Content-Length: 0
   </send>
 
   <!-- Straight into the audio: the greeting is playing, the transcribe step runs when it ends, and the
-       dial out follows. Everything from here on is inside the window the copy covers. -->
+       dial out follows. Everything from here on is inside the window the copy covers — and this starting
+       *before* the bridge is what gives the first, caller-only copy real audio to carry. -->
   <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
 
-  <!-- The bridge forms a couple of seconds in (the settling pause, the greeting, then the dial), and the
-       conversation has to last long enough that a stereo stream carrying both parties is unmistakable
-       from one carrying neither. Well inside the pcap's own length, so the caller is still talking
-       throughout. -->
-  <pause milliseconds="9000" />
+  <!-- **The bridge re-points this leg's media, and this leg has to answer that.** Without a recv here
+       SIPp takes the re-INVITE as an unexpected message and abandons the call, which siphon-sip then
+       reads as the caller hanging up: the bridge is torn down 2 ms after it offered the peer leg, the
+       dial is never reported as answered, and the copy is never re-issued. That is not a hypothetical —
+       it is what the second live run of this step did, and the stack log showed `media negotiated,
+       offering the peer leg` followed immediately by `peer hung up — tearing the survivor down`. -->
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="bridged" />
+      <log message="the bridge re-offered this leg onto the far end: [$bridged]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687638 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- The conversation. Long enough that a stereo stream carrying both parties is unmistakable from one
+       carrying neither, and well inside the pcap's own length so the caller is still talking throughout:
+       the engine emits a stereo frame only when both legs have one buffered, so a caller that stopped
+       would stall the copy rather than halve it. -->
+  <pause milliseconds="7000" />
 
   <send retrans="500">
     <![CDATA[

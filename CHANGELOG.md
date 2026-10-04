@@ -120,6 +120,40 @@ All notable changes to siphon-pbx are documented here. The format follows
 
   An override cannot be deleted while a feature code flips it, and the refusal names the code.
 
+- **A call is transcribed, including the conversation and not only the part before it.** A flow's transcribe
+  step streams a copy of the call's audio to a transcription service the organisation configures, which
+  posts the finished transcript back when the call is over. Both parties, as two interleaved channels, so
+  which of them said something comes from the channel the samples arrived on rather than from a model's
+  guess.
+
+  **The part that was missing was the conversation, and it is worth saying why.** A copy taken when the step
+  runs carries the caller alone — the media engine has no second party to interleave yet, so it degrades a
+  request for both legs to caller-only — and siphon-sip's own bridge plan detaches that copy when a second
+  party is joined to the caller. So a transcript made from it is a transcript of the greeting, and it reads
+  as a complete transcript of the call: the verb was accepted, the socket carried audio, the row landed.
+  The copy is now started again the moment the two parties are joined, which is the only point at which a
+  conversation exists to copy. Proven against a real stack on the engine dialling the service twice for one
+  call, the second stream carrying audio on both channels — not on a transcript having arrived, which the
+  half that already worked would satisfy.
+
+  **The step is the consent and the only consent.** Nothing is transcribed unless a flow the call ran
+  through has a transcribe step in it; configuring a transcriber transcribes nothing by itself, and there is
+  no organisation-wide setting that turns it on. An organisation that has configured none is the ordinary
+  state: the step takes its `failed` port and the call carries on exactly as it would with the step removed,
+  with the reason in the call's own trace.
+
+  **The console says what leaves the machine, in the words the code uses.** Transcribing sends both parties'
+  voices as audio, continuously, for as long as the call lasts — a materially bigger thing to agree to than
+  writing a prompt, which sends one sentence somebody typed, once — and asking for a summary sends the
+  finished transcript on to a language model, which is a second decision and is per flow. Those sentences
+  come from the server beside the code that sends them rather than from the browser, so they cannot drift
+  into the gentler wording.
+
+  A caller's voice may cross the network only over `wss://`, or to a loopback address written out; the
+  transcriber's secret is sealed under the master key, goes in and never comes back out, and a transcriber
+  with none stored has every transcript it posts refused, because nothing could then tell its posts from a
+  stranger's. What a transcript carries is bounded and sorted on the way in, and nothing branches on it: a
+  transcript is displayed and stored, never acted on.
 
 - **What a carrier is offered for its media now comes from its own trunk, not from who is calling.** A call
   out is anchored at the media relay under one profile that describes both parties, and until now that whole
