@@ -105,6 +105,32 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **The control-plane client is on 0.7.0, and the four dial events are read as the typed ones they have
+  become.** The bump is what makes an application-level event reachable at all: an event about the
+  deployment rather than about a call carries no channel, and 0.5.0's event router dropped exactly those —
+  silently, with no log, in the arm that routes everything it has no typed variant for. 0.7.0 routes a
+  channel-less frame to an application-event handler instead. Nothing in this release subscribes to one
+  yet; the busy-lamp work that does is separate, because subscribing has a wire side-effect of its own.
+
+  **The bump is not source-neutral, and the part that matters is invisible to the compiler.** 0.7.0 gives
+  `DialBranch`, `DialBranchFailed`, `DialAnswered` and `DialFailed` typed variants. All four were reached
+  for here as opaque event *names*, which is how they used to arrive, so after the bump those arms matched
+  nothing: the events still arrived and were logged as needing no action. A ring would never have reported
+  answered, and a dial's failure would never have reached the busy, unreachable or no-answer port — a call
+  left with nothing driving it. It compiles cleanly either way, and no test built on the control-plane fake
+  can see it, because those script a call's inputs directly and never come through the event mapping.
+
+  What caught it was an existing test that pins both directions of this exact mistake, written after a
+  voice-bot event was reached for the other way round. Its control line asserted that `DialFailed` really
+  was an opaque name — true until 0.7.0 — so the bump turned that line red. The control is now
+  `RecordingFinished`, which this release still reads as a name, so pinning it stays load-bearing.
+
+  The event mapping is now a function of its own rather than a match inside the forwarding loop, so it can
+  be driven with frames built from upstream's own payload shape. Two tests cover it: a dial that answers and
+  a dial that fails both reach the flow, and the engine's `MediaStarted` and `MediaSummary` — two channel
+  events this release has no use for — mean nothing to it, neither an end nor a failure. `MediaSummary` is
+  the sharper of those, since it can arrive up to 30 seconds after the call has already ended.
+
 - **Removing an AI model or voice a hosted bot uses is refused, naming the bots.** The composite references
   would refuse it anyway; what changed is that the refusal is a sentence rather than a constraint name, so an
   administrator is told which bots would go quiet. The same for the provider they sit on, which would take

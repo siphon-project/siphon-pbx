@@ -1,7 +1,9 @@
 //! The one place that talks to the control-plane client: a handed-over call's verbs and events.
 
 use siphon_control_client::proto::sip::SipEvent;
-use siphon_control_client::{Call, ControlError, ControlErrorCode, PlayOptions, PlaySource};
+use siphon_control_client::{
+    Call, CallEvent, ControlError, ControlErrorCode, PlayOptions, PlaySource,
+};
 use siphon_pbx_core::siphon_sip::{
     ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, PHONE_VOICE_BOT_PROFILE, VOICE_BOT_PROFILE,
 };
@@ -188,6 +190,11 @@ impl CallControl for LiveCall {
 /// placed it; without them a controller holds every leg of every call in its capture and cannot say which
 /// call any of them belongs to. Documented in siphon-sip's control-plane reference under `dial`, present
 /// since 1.11.0.
+///
+/// These are the wire names, which is what [`SipEvent::as_str`] yields and what [`branch`] dispatches on.
+/// The event *kind* is matched as the SDK's typed variant instead: from siphon-control-client 0.7.0 all
+/// four dial events have one, so reaching for them as an opaque `SipEvent::Other` name compiles and
+/// matches nothing.
 const DIAL_BRANCH: &str = "DialBranch";
 const DIAL_ANSWERED: &str = "DialAnswered";
 const DIAL_BRANCH_FAILED: &str = "DialBranchFailed";
@@ -252,7 +259,7 @@ fn branch(event: &str, payload: &serde_json::Value) -> Option<Branch> {
             code,
             reason: None,
         }),
-        _ => {
+        DIAL_BRANCH_FAILED => {
             let cause = text("cause").unwrap_or_default();
             let outcome = LegOutcome::parse(&cause).unwrap_or_else(|| {
                 if cause == BRIDGE_FAILED {
@@ -278,6 +285,17 @@ fn branch(event: &str, payload: &serde_json::Value) -> Option<Branch> {
                 code,
                 reason: text("reason"),
             })
+        }
+        // `input_for` calls this for exactly the three events above, so this is a programming error
+        // rather than anything off the wire: it names no branch rather than inventing one.
+        other => {
+            tracing::error!(
+                event = other,
+                leg = leg_id,
+                "a dial branch was read from an event that names none; this release knows DialBranch, \
+                 DialAnswered and DialBranchFailed"
+            );
+            return None;
         }
     };
     Some(Branch {
@@ -385,134 +403,154 @@ fn verb_error(error: ControlError) -> VerbError {
 /// the actor.
 pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
     while let Some(event) = call.next_event().await {
-        let input = match &event.kind {
-            SipEvent::StasisEnd => {
-                let reason = event
-                    .payload
-                    .get("reason")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned();
-                // The actor may already be done with the call; then nobody needs to hear this.
-                let _ = sender.send(CallInput::Ended { reason }).await;
-                return;
-            }
-            SipEvent::ChannelDtmfReceived => {
-                match event.dtmf().and_then(|dtmf| dtmf.digit.chars().next()) {
-                    Some(key) => Some(CallInput::Digit { key }),
-                    None => {
-                        tracing::debug!(channel = call.channel_id(), "a keypress carried no digit");
-                        None
-                    }
-                }
-            }
-            // siphon-sip's own ringback, not the flow's prompt: the flow never asked for it and must not
-            // read its end as its greeting's. See [`RINGBACK`].
-            SipEvent::PlayFinished | SipEvent::PlayStarted if is_the_ringback(&event.payload) => {
-                tracing::debug!(
-                    channel = call.channel_id(),
-                    event = %event.kind,
-                    "the ringback the caller hears while the phones alert; the flow's own prompts are \
-                     the only playbacks it hears about"
-                );
-                None
-            }
-            SipEvent::PlayFinished => match event.play_finished() {
-                // The prompt was heard in full: the flow can move on.
-                Some(finished) if finished.completed => Some(CallInput::PlaybackFinished),
-                // The engine could not play it: the flow must not wait for a finish that never comes.
-                Some(finished) if finished.reason == "error" => Some(CallInput::PlaybackFailed {
-                    reason: finished.reason,
-                }),
-                // Stopped or superseded: the flow already moved on, so there is nothing to deliver.
-                _ => None,
-            },
-            // A branch of the dial now under way: one leg of this call, named on its way out and named
-            // again with its outcome. `DialAnswered` is also the dial's answer, which the actor takes
-            // from the same input.
-            //
-            // `DialFailed`'s own `branches` roll-call is deliberately not read: siphon-sip settles and
-            // reports every branch still open *before* it builds `DialFailed`
-            // (`dial_branches.rs::control_dial_branches_for_failure`), so the list only repeats the
-            // branches already delivered here.
-            SipEvent::Other(name)
-                if name == DIAL_BRANCH || name == DIAL_ANSWERED || name == DIAL_BRANCH_FAILED =>
-            {
-                branch(name, &event.payload).map(CallInput::Branch)
-            }
-            // A dial's failure or timeout: the caller stays parked, so the flow takes the ring's
-            // busy / unreachable / no-answer port.
-            SipEvent::Other(name) if name == "DialFailed" => Some(dial_failed(&event.payload)),
-            // The bot's socket is open and the engine is streaming the caller's audio to it. Worth a
-            // line of its own because everything that can go wrong above the media path looks identical
-            // from outside — a socket that connects, a bot that reports healthy, and silence — so this
-            // is the one line that says which side of that boundary to look at.
-            //
-            // Both of these are typed variants of the SDK's own, not `Other`: reaching for `Other` here
-            // looked right, compiled, and matched nothing — the events arrived and were logged as needing
-            // no action. Only a live call found it.
-            SipEvent::WsBridgeStarted => {
-                event
-                    .ws_bridge_started()
-                    .map(|bridge| CallInput::VoiceBotAttached {
-                        stream_id: bridge.stream_id,
-                        sample_rate: bridge.sample_rate,
-                    })
-            }
-            SipEvent::WsBridgeEnded => event
-                .ws_bridge_ended()
-                .and_then(|bridge| bridge_ended(&bridge.reason)),
-            SipEvent::Other(name) if name == "RecordingFinished" => {
-                Some(CallInput::RecordingFinished {
-                    recording_id: event
-                        .payload
-                        .get("recording_id")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    failed: event
-                        .payload
-                        .get("reason")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("error"),
-                    // The engine's own count of the audio it wrote. Worth carrying rather than
-                    // rediscovering from the file: a zero here is the engine saying the recording is
-                    // empty, which is otherwise only learned by reading the WAV back and failing to
-                    // parse audio out of it, three seconds later and as something that reads like a
-                    // storage fault.
-                    engine_duration_ms: event
-                        .payload
-                        .get("duration_ms")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or_default(),
-                })
-            }
-            // The caller's own leg went to answered. A dial's answer arrives as `DialAnswered` above,
-            // which names the branch that took it; this stays because the caller leg can be answered
-            // without a dial — and because the actor ignores whichever of the two arrives second.
-            SipEvent::ChannelStateChange
-                if event
-                    .payload
-                    .get("state")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("answered") =>
-            {
-                Some(CallInput::RingAnswered)
-            }
-            other => {
-                tracing::debug!(
-                    channel = call.channel_id(),
-                    event = %other,
-                    "an event on a handed-over call needs no action"
-                );
-                None
-            }
-        };
-        if let Some(input) = input
+        if event.kind == SipEvent::StasisEnd {
+            let reason = event
+                .payload
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            // The actor may already be done with the call; then nobody needs to hear this.
+            let _ = sender.send(CallInput::Ended { reason }).await;
+            return;
+        }
+        if let Some(input) = input_for(&event, call.channel_id())
             && sender.send(input).await.is_err()
         {
             // The actor is done with the call; nothing more to forward.
             return;
+        }
+    }
+}
+
+/// What one event of a handed-over call means to the flow, or `None` when it means nothing to it.
+///
+/// Split out of [`pump_events`] so the mapping can be tested without a control connection: this is the
+/// part that has twice been silently wrong across an SDK bump (the bridge events reached for as opaque
+/// names, then the dial events reached for that way after 0.7.0 typed them), and neither fault is visible
+/// to a `FakeControl` test, which scripts [`CallInput`]s directly and never comes through here. The
+/// terminating `StasisEnd` stays in the loop, because it ends the pump rather than producing an input.
+///
+/// An event this release does not act on returns `None` and is logged — never an error and never an end,
+/// so a newer siphon-sip or SDK that sends something unknown cannot fail or drop a call.
+fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
+    match &event.kind {
+        // Handled by the caller, which has to end the pump rather than return an input.
+        SipEvent::StasisEnd => None,
+        SipEvent::ChannelDtmfReceived => {
+            match event.dtmf().and_then(|dtmf| dtmf.digit.chars().next()) {
+                Some(key) => Some(CallInput::Digit { key }),
+                None => {
+                    tracing::debug!(channel, "a keypress carried no digit");
+                    None
+                }
+            }
+        }
+        // siphon-sip's own ringback, not the flow's prompt: the flow never asked for it and must not
+        // read its end as its greeting's. See [`RINGBACK`].
+        SipEvent::PlayFinished | SipEvent::PlayStarted if is_the_ringback(&event.payload) => {
+            tracing::debug!(
+                channel,
+                event = %event.kind,
+                "the ringback the caller hears while the phones alert; the flow's own prompts are \
+                 the only playbacks it hears about"
+            );
+            None
+        }
+        SipEvent::PlayFinished => match event.play_finished() {
+            // The prompt was heard in full: the flow can move on.
+            Some(finished) if finished.completed => Some(CallInput::PlaybackFinished),
+            // The engine could not play it: the flow must not wait for a finish that never comes.
+            Some(finished) if finished.reason == "error" => Some(CallInput::PlaybackFailed {
+                reason: finished.reason,
+            }),
+            // Stopped or superseded: the flow already moved on, so there is nothing to deliver.
+            _ => None,
+        },
+        // A branch of the dial now under way: one leg of this call, named on its way out and named
+        // again with its outcome. `DialAnswered` is also the dial's answer, which the actor takes
+        // from the same input.
+        //
+        // `DialFailed`'s own `branches` roll-call is deliberately not read: siphon-sip settles and
+        // reports every branch still open *before* it builds `DialFailed`
+        // (`dial_branches.rs::control_dial_branches_for_failure`), so the list only repeats the
+        // branches already delivered here.
+        //
+        // Typed variants, not opaque names: from siphon-control-client 0.7.0 these four carry one, so
+        // the `SipEvent::Other` arm they used to arrive on matches nothing. That is the same trap the
+        // bridge events fell into below, pointing the other way, and it is silent — the events still
+        // arrive and are logged as needing no action, so a ring would never report answered and a
+        // dial's failure would never reach a port. Pinned by
+        // `the_dial_events_are_the_sdks_typed_ones_and_not_opaque_names`.
+        SipEvent::DialBranch | SipEvent::DialAnswered | SipEvent::DialBranchFailed => {
+            branch(event.kind.as_str(), &event.payload).map(CallInput::Branch)
+        }
+        // A dial's failure or timeout: the caller stays parked, so the flow takes the ring's
+        // busy / unreachable / no-answer port.
+        SipEvent::DialFailed => Some(dial_failed(&event.payload)),
+        // The bot's socket is open and the engine is streaming the caller's audio to it. Worth a
+        // line of its own because everything that can go wrong above the media path looks identical
+        // from outside — a socket that connects, a bot that reports healthy, and silence — so this
+        // is the one line that says which side of that boundary to look at.
+        //
+        // Both of these are typed variants of the SDK's own, not `Other`: reaching for `Other` here
+        // looked right, compiled, and matched nothing — the events arrived and were logged as needing
+        // no action. Only a live call found it.
+        SipEvent::WsBridgeStarted => {
+            event
+                .ws_bridge_started()
+                .map(|bridge| CallInput::VoiceBotAttached {
+                    stream_id: bridge.stream_id,
+                    sample_rate: bridge.sample_rate,
+                })
+        }
+        SipEvent::WsBridgeEnded => event
+            .ws_bridge_ended()
+            .and_then(|bridge| bridge_ended(&bridge.reason)),
+        SipEvent::Other(name) if name == "RecordingFinished" => {
+            Some(CallInput::RecordingFinished {
+                recording_id: event
+                    .payload
+                    .get("recording_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                failed: event
+                    .payload
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("error"),
+                // The engine's own count of the audio it wrote. Worth carrying rather than
+                // rediscovering from the file: a zero here is the engine saying the recording is
+                // empty, which is otherwise only learned by reading the WAV back and failing to
+                // parse audio out of it, three seconds later and as something that reads like a
+                // storage fault.
+                engine_duration_ms: event
+                    .payload
+                    .get("duration_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default(),
+            })
+        }
+        // The caller's own leg went to answered. A dial's answer arrives as `DialAnswered` above,
+        // which names the branch that took it; this stays because the caller leg can be answered
+        // without a dial — and because the actor ignores whichever of the two arrives second.
+        SipEvent::ChannelStateChange
+            if event
+                .payload
+                .get("state")
+                .and_then(serde_json::Value::as_str)
+                == Some("answered") =>
+        {
+            Some(CallInput::RingAnswered)
+        }
+        other => {
+            tracing::debug!(
+                channel,
+                event = %other,
+                "an event on a handed-over call needs no action"
+            );
+            None
         }
     }
 }
@@ -1260,8 +1298,133 @@ mod tests {
             );
         }
         // The control: a name the SDK has no variant for really is opaque, which is what made the wrong
-        // arm look reasonable.
-        assert!(matches!(SipEvent::from("DialFailed"), SipEvent::Other(_)));
+        // arm look reasonable. It was `DialFailed` until siphon-control-client 0.7.0 gave that one a
+        // variant too — and this line is what said so, by failing. `RecordingFinished` is the control now
+        // because `pump_events` still reaches for it as an opaque name, so pinning it is load-bearing
+        // rather than decorative: the day it gains a variant, this fails instead of the recording
+        // silently never being imported.
+        assert!(matches!(
+            SipEvent::from("RecordingFinished"),
+            SipEvent::Other(_)
+        ));
+    }
+
+    #[test]
+    fn the_dial_events_are_the_sdks_typed_ones_and_not_opaque_names() {
+        // The same trap as the bridge events above, pointing the other way, and it bit on the
+        // siphon-control-client 0.5.0 -> 0.7.0 bump: all four dial events gained a typed variant, so the
+        // `SipEvent::Other(name) if name == DIAL_*` arms `pump_events` used stopped matching. It compiles
+        // either way and no `FakeControl` test can see it, because those script `CallInput`s directly and
+        // never go through `pump_events`. What it costs on a live call: `DialAnswered` lost means a ring
+        // that never reports answered, and `DialFailed` lost means a dial whose failure reaches no port —
+        // a call left with nothing driving it, which this project calls a bug outright.
+        for (name, expected) in [
+            (DIAL_BRANCH, SipEvent::DialBranch),
+            (DIAL_ANSWERED, SipEvent::DialAnswered),
+            (DIAL_BRANCH_FAILED, SipEvent::DialBranchFailed),
+            ("DialFailed", SipEvent::DialFailed),
+        ] {
+            let kind = SipEvent::from(name);
+            assert_eq!(kind, expected, "{name} is a typed event");
+            assert!(
+                !matches!(kind, SipEvent::Other(_)),
+                "{name} must not be reached for as an opaque name"
+            );
+            // And the wire name round-trips, because that is what `branch` dispatches on now that the
+            // kind is matched as a variant: a variant whose `as_str` drifted would route a branch event
+            // to the wrong arm of `branch` while still matching here.
+            assert_eq!(kind.as_str(), name);
+        }
+    }
+
+    /// One event of a handed-over call, as it arrives off the rail.
+    fn event(name: &str, payload: serde_json::Value) -> CallEvent {
+        let frame = siphon_control_client::proto::EventFrame::new(
+            name,
+            "channel-1",
+            "pbx",
+            "call-1",
+            "sip-call-1",
+            payload,
+        );
+        CallEvent {
+            kind: frame.sip_kind(),
+            payload: frame.payload.clone(),
+            frame,
+        }
+    }
+
+    #[test]
+    fn a_dial_that_answers_reaches_the_flow_through_the_mapping_the_rail_really_uses() {
+        // The positive control for the test below, and the one that would have caught the 0.7.0 bump on
+        // its own: this drives `input_for` with a frame carrying the wire name, so it exercises the
+        // name -> variant -> arm path end to end rather than the name parse alone. With the old
+        // `SipEvent::Other(name)` arms this returns `None` and the ring never reports answered.
+        // The field names are upstream's own `DialAnsweredPayload`, not ours: `leg_sip_call_id` rather
+        // than `sip_call_id`, which is what this fixture got wrong first and what the parser was right
+        // about.
+        let answered = event(
+            DIAL_ANSWERED,
+            serde_json::json!({
+                "leg_id": "leg-1",
+                "leg_sip_call_id": "b-leg@siphon",
+                "target": "sip:201@pbx.example.com",
+                "aor": "sip:201@pbx.example.com",
+                "code": 200,
+            }),
+        );
+        let Some(CallInput::Branch(branch)) = input_for(&answered, "channel-1") else {
+            panic!("a DialAnswered must reach the flow as the branch that took the answer");
+        };
+        assert_eq!(branch.leg_id, "leg-1");
+        assert_eq!(
+            branch.ended.expect("an answer is an outcome").outcome,
+            LegOutcome::Answered
+        );
+
+        // And a dial that nobody answered reaches the ring's own port rather than nothing.
+        let failed = event(
+            "DialFailed",
+            serde_json::json!({"code": 480, "reason": "Temporarily Unavailable", "timed_out": false}),
+        );
+        assert_eq!(
+            input_for(&failed, "channel-1"),
+            Some(CallInput::RingUnavailable { code: Some(480) }),
+            "a DialFailed must reach the flow, or the call is left with nothing driving it"
+        );
+    }
+
+    #[test]
+    fn an_event_this_release_does_not_act_on_is_ignored_and_never_ends_the_call() {
+        // siphon-sip 1.12.0 and siphon-control-client 0.7.0 send two channel events this release has no
+        // use for: the engine's `MediaStarted` and its `MediaSummary`. Neither may be read as an end, a
+        // failure or anything else — a newer peer sending something unknown must not disturb a call.
+        // Asserted through `input_for` rather than by reading the fallback arm, because the fault being
+        // guarded is a *mismatch*, which reads as fine in the source either way.
+        //
+        // `MediaSummary` is the sharper of the two: siphon-sip pushes it up to 30 s AFTER `StasisEnd`,
+        // under the channel id the call had, so it lands on a call that has already finished.
+        for (name, payload) in [
+            (
+                "MediaStarted",
+                serde_json::json!({"leg": "near", "sip_call_id": "a-leg@siphon"}),
+            ),
+            (
+                "MediaSummary",
+                serde_json::json!({"legs": [{"leg": "near", "packets_in": 327}]}),
+            ),
+        ] {
+            let unused = event(name, payload);
+            assert!(
+                !matches!(unused.kind, SipEvent::Other(_)),
+                "{name} is one of 0.7.0's typed events"
+            );
+            assert_eq!(
+                input_for(&unused, "channel-1"),
+                None,
+                "{name} must mean nothing to the flow, not an end and not a failure"
+            );
+        }
     }
 
     #[test]
