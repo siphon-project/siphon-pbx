@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A caller that reaches an IVR menu and then presses transfer: INVITE, 200, ACK, and an in-dialog
+  REFER (RFC 3515) naming a transfer target. The response to that REFER is what the scenario is for.
+
+    -s <number>    the dialled number, the Request-URI's user part
+    -cid_str <id>  the Call-ID, so the test can look the call up afterwards
+
+  Three placeholders the step substitutes, as `subscribe_refused_uac.xml` does:
+
+    EXPECTED_STATUS  the final response the REFER must get
+    EXPECTED_REASON  its reason phrase, matched exactly
+    REFER_TARGET     the Refer-To URI
+
+  **The reason phrase is the whole point of matching it, and it is not decoration.** siphon-sip holds a
+  controlled call's REFER un-answered and declines it `603 Decline` itself once the decision deadline
+  expires (`control.limits.handoff_deadline_ms`, three seconds as this stack renders it). So a bare
+  `603` proves nothing: it is what a controller that answered nothing at all produces, which is what
+  every transfer here used to get. A `603` carrying siphon-pbx's own phrase is the only thing on the
+  wire that says the controller decided. Matching it is therefore what stops this scenario passing
+  against a release with the whole decision removed.
+
+  An IVR menu is the flow deliberately: it answers and then waits, so there is a long stable window in
+  which the call is up and the REFER is neither racing the answer nor arriving after the flow has moved
+  on. The menu's own prompt is still playing while the REFER is in flight.
+
+  **The BYE at the end is an assertion, not teardown.** Declining a transfer must leave the call exactly
+  as it was, so the flow has to go on to run the menu out of attempts and hang the call up itself. A
+  release that tore the call down on the transfer would never send it, and this scenario would time out
+  waiting.
+-->
+<scenario name="INVITE into an IVR menu, then a REFER whose refusal is asserted">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+
+  <recv response="200" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Long enough for the answer to have anchored the leg and the menu to be waiting, so the REFER
+       arrives on a call that is genuinely up rather than one still being set up. -->
+  <pause milliseconds="2500" />
+
+  <!-- The transfer. In-dialog on the leg the INVITE created: same Call-ID, the peer's tag on To, and
+       the next CSeq. `Referred-By` is what RFC 3892 has a referrer send, and it is carried here so the
+       scenario is a realistic REFER rather than the minimum that parses — nothing in the decision reads
+       it, which is itself worth having on the wire. -->
+  <send retrans="500">
+    <![CDATA[
+
+REFER sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 REFER
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Refer-To: <REFER_TARGET>
+Referred-By: <sip:+15550142@[local_ip]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Inside the three-second decision deadline, so a release that answers nothing cannot pass this by
+       having siphon-sip's own default arrive late. The phrase match below is the primary proof; this
+       bound is what keeps a timeout from looking like a decision. -->
+  <recv response="EXPECTED_STATUS" timeout="2500">
+    <action>
+      <ereg regexp="SIP/2\.0 EXPECTED_STATUS EXPECTED_REASON"
+            search_in="msg" check_it="true" assign_to="declined" />
+      <log message="the transfer was declined by the controller: [$declined]" />
+    </action>
+  </recv>
+
+  <!-- The call survived it: the flow runs the menu out of attempts and hangs up. -->
+  <recv request="BYE" timeout="30000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

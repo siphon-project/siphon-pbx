@@ -3414,6 +3414,59 @@ jq -e '(.legs | length) == 2
 jq -e '.legs | map(select(.extension_number == "203"))[0] | .outcome == "cancelled"' <<<"$record" >/dev/null ||
   fail "the phone stopped because another was bridged is not recorded as cancelled: $(jq -c .legs <<<"$record")"
 
+step "a phone presses transfer: the REFER is answered at once, and a party with no registration behind it is answered differently"
+# The pair is the step. Every transfer is declined in this release — no shape of it can be served, for
+# four reasons written up in docs/upstream — so "a transfer is refused" is true of every input and would
+# pass just as well against a release with the whole decision deleted. What distinguishes them is the
+# status: a phone of the organisation gets past the entitlement gate and is refused for the capability
+# (603), and a caller with no live registration behind its source is refused for that (403). Run the
+# second alone and this step proves nothing.
+#
+# The two differ in ONE thing: whether the port the INVITE comes from holds a registration. Same address,
+# same flow, same dialled number, same Refer-To. That is also exactly how a transfer is authorised — by
+# the connection the signalling arrived on, which is how an outbound call is authorised, because a
+# transfer target may be a chargeable destination and this must not become a second gate.
+#
+# It reuses 202's binding from the ring-group steps above (port 5081, free again now those runs have
+# ended) rather than registering anybody. 201 already sits on the registrar's max_contacts: 3 in this
+# run, so a fourth binding for it would be answered 503 and read as a product fault.
+#
+# The menu flow is the one dialled deliberately: it answers and then waits, so the REFER lands on a call
+# that is up, and the flow then runs the menu out of attempts and hangs up by itself — which is how the
+# scenario asserts that declining a transfer left the call alone.
+transfer_declines_before="$(logged siphon-pbx "a phone asked to transfer this call and it was declined")"
+for shape in entitled:5081:603:"Transfer Not Available" stranger:5087:403:"Transfer Forbidden"; do
+  IFS=: read -r name port status reason <<<"$shape"
+  sed -e "s/EXPECTED_STATUS/$status/g" -e "s/EXPECTED_REASON/$reason/g" \
+    -e "s#REFER_TARGET#sip:203@office.test#" \
+    "$here/invite_transfer_uac.xml" >"$work/scenarios/invite_transfer_$name.xml"
+  call_id="e2e-transfer-$name-$run@example.invalid"
+  if ! docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf "/scenarios/invite_transfer_$name.xml" \
+    -i "$stack_address" -p "$port" -mi "$stack_address" -mp "$((6130 + port - 5081))" \
+    -s +15550104 -cid_str "$call_id" \
+    -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+    tail -n 40 "$work/sipp-$call_id.log" >&2
+    fail "the $name caller's REFER was not answered $status \"$reason\" inside the decision deadline"
+  fi
+  # The call outlived the refusal: it reached the menu's no-input port and the flow hung it up, which is
+  # the same ending this flow has with no transfer in it at all. A release that tore the call down on the
+  # REFER would never have sent the BYE the scenario waits for, but assert the ending too — the scenario
+  # proves the call survived, this proves the flow was untouched.
+  record="$(call_record "$call_id")"
+  jq -e --arg flow "$menu_flow" '.flow_id == $flow and .final_code == 200
+    and .outcome.outcome == "hung_up" and .outcome.node == "nobody-chose"' <<<"$record" >/dev/null ||
+    fail "the $name caller's call was changed by its declined transfer: $record"
+done
+# Both were decided by siphon-pbx rather than left to siphon-sip's deadline. The reason phrases the
+# scenario matched are the wire proof of that — siphon-sip's own default is a bare "Decline" — and this
+# is the same fact from our own side of it.
+transfer_declines_after="$(logged siphon-pbx "a phone asked to transfer this call and it was declined")"
+[ "$transfer_declines_after" -ge "$((transfer_declines_before + 2))" ] ||
+  fail "siphon-pbx logged $transfer_declines_before then $transfer_declines_after declined transfers, so \
+it did not decide both of them"
+
 step "a trunk that registers, created through the API: it registers at once, with no restart and no re-render, and stops when it is deleted"
 cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
 # The whole claim of this step is "no restart", so what siphon-sip was doing before the trunk existed is
