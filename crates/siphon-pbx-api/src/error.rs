@@ -7,6 +7,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use siphon_pbx_core::Error;
+use siphon_pbx_core::ai::copilot::CopilotError;
 use siphon_pbx_core::mail::MailError;
 use siphon_pbx_core::passkeys::PasskeyRefusal;
 
@@ -203,6 +204,39 @@ impl From<MailError> for ApiError {
                 Self::new(StatusCode::GATEWAY_TIMEOUT, "mail_timed_out", message)
             }
             MailError::Store(error) => error.into(),
+        }
+    }
+}
+
+impl From<CopilotError> for ApiError {
+    /// A drafting that produced nothing. Each variant carries the provider's own words where there are
+    /// any, because that is what an administrator fixes their settings from; none is 401 or 403, so
+    /// nobody is signed out of the editor by a model being unreachable.
+    ///
+    /// The codes are distinct on purpose: the console says "nothing is set up for this" very differently
+    /// from "the provider refused" and from "it answered three times and never gave us a flow", and the
+    /// last of those is the one where the right next step is to reword the description.
+    fn from(error: CopilotError) -> Self {
+        let message = error.to_string();
+        match error {
+            CopilotError::Brief(_) => Self::invalid(message),
+            CopilotError::NotConfigured { .. } => {
+                Self::new(StatusCode::CONFLICT, "copilot_not_configured", message)
+            }
+            CopilotError::Unreachable { .. } => {
+                Self::new(StatusCode::BAD_GATEWAY, "copilot_unreachable", message)
+            }
+            CopilotError::Refused { .. } | CopilotError::NotAnAnswer { .. } => {
+                Self::new(StatusCode::BAD_GATEWAY, "copilot_refused", message)
+            }
+            // Not a gateway fault: the provider answered every time, and what it said was not a flow.
+            // 422, so the console puts the administrator back in the description box rather than
+            // suggesting the endpoint is broken.
+            CopilotError::NeverADocument { .. } => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "copilot_no_draft",
+                message,
+            ),
         }
     }
 }

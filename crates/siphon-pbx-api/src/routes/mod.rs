@@ -4,6 +4,7 @@ pub mod ai;
 pub mod audit;
 pub mod calls;
 pub mod captures;
+pub mod copilot;
 pub mod extensions;
 pub mod feature_codes;
 pub mod flows;

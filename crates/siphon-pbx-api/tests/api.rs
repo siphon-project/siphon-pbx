@@ -9465,14 +9465,24 @@ async fn a_provider_key_goes_in_through_the_api_and_never_comes_back_out_of_it()
             );
             let sends = capability["sends"].as_str().expect("a disclosure");
             assert!(sends.len() > 20 && sends.ends_with('.'), "{capability}");
-            // Only speaking sends something that did not come off a call, which is the distinction the
-            // console styles the warning on.
+            // Whether what goes out came off a call, which is the distinction the console styles the
+            // warning on. Written as the two sets rather than as "anything but speaking": drafting a
+            // flow sends the organisation's configuration and no call content at all, so the
+            // not-text-to-speech shorthand that held while there were three capabilities is now wrong.
             let from_a_call = capability["sends_call_content"]
                 .as_bool()
                 .expect("whether it is call content");
+            let expected = match capability["capability"].as_str().expect("a capability") {
+                "text-to-speech" | "flow-copilot" => false,
+                "speech-to-text" | "language-model" => true,
+                other => panic!("a new capability needs a side of this line: {other}"),
+            };
+            assert_eq!(from_a_call, expected, "{capability}");
+            // The narrower disclosure exists only where there is something to leave out, so a console
+            // cannot offer the choice where making it would change nothing.
             assert_eq!(
-                from_a_call,
-                capability["capability"] != "text-to-speech",
+                capability.get("sends_without_the_directory").is_some(),
+                capability["capability"] == "flow-copilot",
                 "{capability}"
             );
         }
@@ -9637,8 +9647,8 @@ async fn a_recogniser_and_a_language_model_go_on_through_the_api_and_say_what_th
     let (mut operator, mut office) = onboard(&test).await;
     let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
 
-    // One provider serving all three, which is what a self-hosted endpoint looks like, and one serving
-    // only a language model.
+    // One provider serving everything, which is what a self-hosted endpoint looks like, and one serving
+    // only the two things a language model can be asked.
     let local = office
         .json(
             "POST",
@@ -9654,12 +9664,24 @@ async fn a_recogniser_and_a_language_model_go_on_through_the_api_and_say_what_th
     assert_eq!(local.status, StatusCode::CREATED, "{}", local.body);
     let local_id = local.body["id"].as_str().expect("an id").to_owned();
     // The provider answer carries what its kind serves, so the console never joins it to the catalogue.
+    // Asserted as the set rather than as a count: a capability added to this kind then has to be named
+    // here on purpose, instead of a number quietly going up.
     assert_eq!(
         local.body["capabilities"]
             .as_array()
             .expect("capabilities")
-            .len(),
-        3
+            .iter()
+            .map(|capability| capability["capability"].clone())
+            .collect::<Vec<_>>(),
+        json!([
+            "text-to-speech",
+            "speech-to-text",
+            "language-model",
+            "flow-copilot"
+        ])
+        .as_array()
+        .expect("the expected set")
+        .clone()
     );
     assert_eq!(local.body["models"], json!(0));
 
@@ -14912,6 +14934,520 @@ async fn a_hosted_transcriber_is_refused_where_the_deployment_runs_none() {
         .await;
     assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
     assert_eq!(accepted.body["transcriber"]["kind"], "hosted");
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A stub endpoint that answers each connection with the next of `answers`, so a repair loop can be
+/// driven turn by turn. Nothing in this suite reaches a real provider.
+async fn stub_endpoint_answering(
+    answers: Vec<Vec<u8>>,
+) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the stub endpoint");
+    let base_url = format!(
+        "http://{}",
+        listener.local_addr().expect("the stub's address")
+    );
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        for answer in answers {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buffer = [0u8; 8192];
+                loop {
+                    let count = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => count,
+                    };
+                    seen.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&seen).into_owned();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length: usize = text
+                            .to_ascii_lowercase()
+                            .split("content-length:")
+                            .nth(1)
+                            .and_then(|rest| rest.split("\r\n").next())
+                            .and_then(|value| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        if seen.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let _ = stream.write_all(&answer).await;
+                let _ = stream.flush().await;
+                let _ = sender.send(String::from_utf8_lossy(&seen).into_owned());
+            });
+        }
+    });
+    (base_url, receiver)
+}
+
+/// One answer in the `v1/chat/completions` shape, carrying `content` as the model's text.
+fn chat_answer(content: &str) -> Vec<u8> {
+    let body = json!({
+        "choices": [ { "index": 0, "message": { "role": "assistant", "content": content } } ]
+    });
+    http_answer("200 OK", "application/json", body.to_string().as_bytes())
+}
+
+/// Set a copilot model up on a provider at `base_url`. Answers the provider's id, so a second model can
+/// be added to the same provider.
+async fn copilot_model_at(office: &mut App, base_url: &str, name: &str) -> String {
+    let provider = office
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": format!("Drafting for {name}"),
+                "kind": "openai-compatible",
+                // Loopback written out, which is the one address a key may cross in the clear.
+                "base_url": base_url,
+                "hosting": "local",
+                "api_key": COPILOT_KEY,
+            }),
+        )
+        .await;
+    assert_eq!(provider.status, StatusCode::CREATED, "{}", provider.body);
+    let provider_id = provider.body["id"].as_str().expect("an id").to_owned();
+    let model = office
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": name,
+                "capability": "flow-copilot",
+                "provider_id": provider_id,
+                "model": "a-drafting-model",
+            }),
+        )
+        .await;
+    assert_eq!(model.status, StatusCode::CREATED, "{}", model.body);
+    assert_eq!(model.body["capability"], "flow-copilot");
+    provider_id
+}
+
+/// The key the stub provider is given. Never answered back on any route, and it goes out in a header.
+const COPILOT_KEY: &str = "sk_the_organisations_own_drafting_key";
+
+/// With nothing set up the copilot is absent rather than broken, and the page that offers to set one up
+/// still says what using it would send.
+#[tokio::test]
+async fn the_copilot_is_absent_rather_than_broken_and_says_what_using_one_would_send() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+
+    // The ordinary state of an organisation that has configured nothing.
+    let empty = office.get("/api/v1/flows/copilot").await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(empty.body["available"], false);
+    assert!(
+        empty.body["unavailable_because"]
+            .as_str()
+            .expect("a reason")
+            .contains("AI providers"),
+        "{}",
+        empty.body
+    );
+    assert!(empty.body.get("model").is_none(), "{}", empty.body);
+
+    // The disclosure is here with nothing configured, so a console cannot show the copilot, or the
+    // offer to set one up, without saying what using it sends.
+    let sends = empty.body["sends"]
+        .as_str()
+        .expect("a disclosure")
+        .to_owned();
+    let narrower = empty.body["sends_without_the_directory"]
+        .as_str()
+        .expect("the narrower disclosure")
+        .to_owned();
+    assert!(sends.contains("extension numbers"), "{sends}");
+    assert!(sends.contains("trunk names"), "{sends}");
+    assert!(sends.contains("never reads a call"), "{sends}");
+    assert!(narrower.contains("placeholders"), "{narrower}");
+    assert_ne!(sends, narrower);
+    // The bound on attempts travels with it, so the page can say how many times it will ask rather
+    // than implying it keeps going.
+    assert!(empty.body["attempts"].as_u64().expect("the bound") >= 1);
+    assert!(
+        empty.body["max_brief_characters"]
+            .as_u64()
+            .expect("the ceiling")
+            > 100
+    );
+
+    // The copilot's disclosure is not the prompt generator's: writing a prompt sends one sentence an
+    // administrator typed, and this sends the shape of their business. A wording that covered both
+    // would read fine on the page and mislead.
+    let kinds = office.get("/api/v1/ai/provider-kinds").await;
+    let speaking = kinds
+        .body
+        .as_array()
+        .expect("kinds")
+        .iter()
+        .flat_map(|kind| kind["capabilities"].as_array().expect("capabilities"))
+        .find(|capability| capability["capability"] == "text-to-speech")
+        .expect("a speaking capability")["sends"]
+        .as_str()
+        .expect("a disclosure")
+        .to_owned();
+    assert_ne!(sends, speaking);
+    assert!(
+        !sends.contains("No caller's audio, no call detail and no phone numbers"),
+        "the copilot must not borrow the prompt disclosure: {sends}"
+    );
+
+    // Drafting with nothing set up is refused in words, and nothing is drawn.
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/flows/draft",
+            json!({ "brief": "Ring reception." }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+
+    // The positive control, in the same test: with exactly one model set up it IS available, so the
+    // assertions above are about having none rather than about a route that answers false for anybody.
+    let (base_url, _requests) = stub_endpoint_answering(Vec::new()).await;
+    let provider_id = copilot_model_at(&mut office, &base_url, "Copilot").await;
+    let ready = office.get("/api/v1/flows/copilot").await;
+    assert_eq!(ready.body["available"], true, "{}", ready.body);
+    assert_eq!(ready.body["model"]["name"], "Copilot");
+    assert_eq!(ready.body["model"]["endpoint_host"], "127.0.0.1");
+    assert!(
+        ready.body.get("unavailable_because").is_none(),
+        "{}",
+        ready.body
+    );
+    // The key never comes back on this route either.
+    assert!(
+        !ready.body.to_string().contains(COPILOT_KEY),
+        "{}",
+        ready.body
+    );
+
+    // Two is ambiguous rather than "the first by name", for the same reason a Transcribe step's
+    // recogniser is: a draft sent to a model nobody chose is worse than a button that says why not.
+    let second = office
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": "Another copilot",
+                "capability": "flow-copilot",
+                "provider_id": provider_id,
+                "model": "another-drafting-model",
+            }),
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.body);
+    let ambiguous = office.get("/api/v1/flows/copilot").await;
+    assert_eq!(ambiguous.body["available"], false, "{}", ambiguous.body);
+    assert!(
+        ambiguous.body["unavailable_because"]
+            .as_str()
+            .expect("a reason")
+            .contains("ambiguous"),
+        "{}",
+        ambiguous.body
+    );
+
+    test.finish().await.expect("cleanup");
+}
+
+/// The whole loop over the public API: the model's first answer is graded by the validator, its errors go
+/// back to it, the second answer settles, the draft is offered with a simulation of it working — and no
+/// flow is saved and nothing is published.
+#[tokio::test]
+async fn a_drafting_is_graded_repaired_simulated_and_never_saved() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+
+    // An extension of the organisation's own, which is what the draft names and what the disclosure
+    // says goes out.
+    let extensions = office.get("/api/v1/extensions").await;
+    assert_eq!(extensions.status, StatusCode::OK, "{}", extensions.body);
+    let extension = extensions
+        .body
+        .as_array()
+        .expect("extensions")
+        .first()
+        .expect("onboarding creates one")["number"]
+        .as_str()
+        .expect("a number")
+        .to_owned();
+
+    let flow_with = |all_ports: bool| {
+        let mut edges = vec![
+            json!({ "from": "arrives", "port": "next", "to": "reception" }),
+            json!({ "from": "reception", "port": "no_answer", "to": "bye" }),
+        ];
+        if all_ports {
+            edges.push(json!({ "from": "reception", "port": "busy", "to": "bye" }));
+            edges.push(json!({ "from": "reception", "port": "unavailable", "to": "bye" }));
+        }
+        json!({
+            "name": "Main line",
+            "nodes": [
+                { "id": "arrives", "block": { "type": "inbound", "numbers": ["+15550100"] } },
+                {
+                    "id": "reception",
+                    "block": {
+                        "type": "ring_extension",
+                        "extension": extension,
+                        "timeout_secs": 20
+                    }
+                },
+                { "id": "bye", "block": { "type": "hang_up" } }
+            ],
+            "edges": edges
+        })
+    };
+
+    // The model's first answer leaves two of the ring block's ports unconnected, which is a thing only
+    // the validator knows. Its second answer, after the repair turn, wires them.
+    let mut phones = serde_json::Map::new();
+    phones.insert(extension.clone(), json!({ "state": "unavailable" }));
+    let wrong = json!({
+        "flow": flow_with(false),
+        "notes": "A call rings reception and hangs up if nobody answers."
+    });
+    let right = json!({
+        "flow": flow_with(true),
+        "notes": "Corrected: busy and unavailable now lead somewhere too.",
+        "demonstration": {
+            "local_time": "2026-09-16T10:00:00",
+            "caller_number": "+15550142",
+            "phones": phones
+        }
+    });
+    let (base_url, mut requests) = stub_endpoint_answering(vec![
+        chat_answer(&wrong.to_string()),
+        chat_answer(&right.to_string()),
+    ])
+    .await;
+    copilot_model_at(&mut office, &base_url, "Copilot").await;
+
+    let before = office.get("/api/v1/flows").await;
+    let flows_before = before.body.as_array().expect("flows").len();
+
+    let drafted = office
+        .json(
+            "POST",
+            "/api/v1/flows/draft",
+            json!({
+                "brief": "Calls to the main number should ring reception, and hang up if nobody answers."
+            }),
+        )
+        .await;
+    assert_eq!(drafted.status, StatusCode::OK, "{}", drafted.body);
+    assert_eq!(drafted.cache_control.as_deref(), Some("no-store"));
+
+    // It took two attempts, and the answer says so rather than hiding the repair.
+    assert_eq!(drafted.body["asked"], 2, "{}", drafted.body);
+    assert_eq!(drafted.body["settled"], true, "{}", drafted.body);
+    assert_eq!(
+        drafted.body["validation"]["issues"],
+        json!([]),
+        "the settled draft validates: {}",
+        drafted.body
+    );
+    assert!(
+        drafted.body["notes"]
+            .as_str()
+            .expect("the notes")
+            .contains("Corrected"),
+        "{}",
+        drafted.body
+    );
+    // The disclosure travels with the draft, not only with the empty form.
+    assert!(
+        drafted.body["sends"]
+            .as_str()
+            .expect("a disclosure")
+            .contains("extension numbers"),
+        "{}",
+        drafted.body
+    );
+
+    // And the draft is shown WORKING: the call the model itself proposed, run through the real
+    // simulator. This is the half that makes the feature worth having, so it is asserted on the path
+    // rather than on the simulation merely being present.
+    let demonstration = &drafted.body["demonstration"];
+    assert_eq!(
+        demonstration["path"],
+        json!(["arrives", "reception", "bye"]),
+        "the draft is offered with a simulation of it working: {}",
+        drafted.body
+    );
+    assert!(
+        demonstration["validation"]["issues"] == json!([]),
+        "{demonstration}"
+    );
+    assert!(drafted.body.get("demonstration_problem").is_none());
+
+    // What actually went out: two requests, the second carrying the validator's own codes back to the
+    // model. This is the grading loop on the wire rather than in a unit test's imagination.
+    let first_request = requests.recv().await.expect("the first request");
+    let second_request = requests.recv().await.expect("the repair request");
+    assert!(
+        first_request.contains("POST /v1/chat/completions"),
+        "{first_request}"
+    );
+    // The organisation's own directory went with it, which is exactly what the disclosure claims.
+    assert!(
+        first_request.contains(&extension),
+        "the directory goes out: {first_request}"
+    );
+    assert!(
+        second_request.contains("unconnected_port"),
+        "the repair carries the validator's own codes: {second_request}"
+    );
+    assert!(
+        second_request.contains("the whole corrected JSON object"),
+        "{second_request}"
+    );
+    // The key went in a header. It is in the request because that is where a credential goes; what
+    // matters is that no route answers it back, which the test above asserts.
+    assert!(
+        first_request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer "),
+        "{first_request}"
+    );
+
+    // NOTHING WAS SAVED. A draft is a draft: no flow was created, and nothing was published.
+    let after = office.get("/api/v1/flows").await;
+    assert_eq!(
+        after.body.as_array().expect("flows").len(),
+        flows_before,
+        "a drafting must not create a flow: {}",
+        after.body
+    );
+    for flow in after.body.as_array().expect("flows") {
+        assert_eq!(
+            flow["live_version"],
+            json!(null),
+            "a drafting must not publish anything: {flow}"
+        );
+    }
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A model that never settles: the draft comes back labelled unsettled, with its errors, and is NOT
+/// shown running — because a path through a flow nobody can publish is not evidence of anything.
+#[tokio::test]
+async fn a_draft_that_never_settles_comes_back_with_its_errors_and_is_not_demonstrated() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let extensions = office.get("/api/v1/extensions").await;
+    let extension = extensions
+        .body
+        .as_array()
+        .expect("extensions")
+        .first()
+        .expect("onboarding creates one")["number"]
+        .as_str()
+        .expect("a number")
+        .to_owned();
+
+    // The same wrong answer every time: two of the ring block's ports left unconnected. It also
+    // proposes a demonstration, which is what makes this a test of the refusal to run one rather than
+    // of there being none to run.
+    let wrong = json!({
+        "flow": {
+            "name": "Main line",
+            "nodes": [
+                { "id": "arrives", "block": { "type": "inbound", "numbers": ["+15550100"] } },
+                {
+                    "id": "reception",
+                    "block": {
+                        "type": "ring_extension",
+                        "extension": extension,
+                        "timeout_secs": 20
+                    }
+                },
+                { "id": "bye", "block": { "type": "hang_up" } }
+            ],
+            "edges": [
+                { "from": "arrives", "port": "next", "to": "reception" },
+                { "from": "reception", "port": "no_answer", "to": "bye" }
+            ]
+        },
+        "notes": "A call rings reception and hangs up if nobody answers.",
+        "demonstration": {
+            "local_time": "2026-09-16T10:00:00",
+            "caller_number": "+15550142"
+        }
+    });
+    let answer = chat_answer(&wrong.to_string());
+    // One more answer than the bound, so running out of attempts is the reason it stops rather than
+    // running out of answers.
+    let (base_url, _requests) =
+        stub_endpoint_answering(vec![answer.clone(), answer.clone(), answer.clone(), answer]).await;
+    copilot_model_at(&mut office, &base_url, "Copilot").await;
+
+    let drafted = office
+        .json(
+            "POST",
+            "/api/v1/flows/draft",
+            json!({ "brief": "Ring reception, and hang up if nobody answers." }),
+        )
+        .await;
+    // Answered, not failed: the draft is real work and its issues are the thing to show.
+    assert_eq!(drafted.status, StatusCode::OK, "{}", drafted.body);
+    assert_eq!(drafted.body["settled"], false, "{}", drafted.body);
+    let attempts = office.get("/api/v1/flows/copilot").await.body["attempts"]
+        .as_u64()
+        .expect("the bound");
+    assert_eq!(
+        drafted.body["asked"].as_u64().expect("the attempts"),
+        attempts,
+        "it stopped at the bound: {}",
+        drafted.body
+    );
+
+    // It is never offered as though it validated: the issues travel with it, and they are the real ones.
+    let issues = drafted.body["validation"]["issues"]
+        .as_array()
+        .expect("issues");
+    assert!(!issues.is_empty(), "{}", drafted.body);
+    assert!(
+        issues
+            .iter()
+            .all(|issue| issue["code"] == "unconnected_port"),
+        "{issues:?}"
+    );
+
+    // And it is NOT shown running, with a reason that says why rather than an empty pane.
+    assert!(
+        drafted.body.get("demonstration").is_none() || drafted.body["demonstration"].is_null(),
+        "a draft with errors must not be simulated: {}",
+        drafted.body
+    );
+    assert!(
+        drafted.body["demonstration_problem"]
+            .as_str()
+            .expect("a reason")
+            .contains("errors"),
+        "{}",
+        drafted.body
+    );
 
     test.finish().await.expect("cleanup");
 }

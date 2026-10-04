@@ -550,6 +550,11 @@ pub fn router(state: AppState) -> Router {
             "/flows/{id}/versions/{version}/live",
             post(routes::flows::make_live),
         )
+        // The flow copilot. The availability route carries the disclosure even when nothing is set up,
+        // so the page that offers to configure a model says what using it would send; `draft` answers
+        // with a document and never saves or publishes one.
+        .route("/flows/copilot", get(routes::copilot::availability))
+        .route("/flows/draft", post(routes::copilot::draft))
         // The AI providers an organisation configures for itself, and the voices on them. A provider's
         // key goes in and never comes back out.
         .route("/ai/provider-kinds", get(routes::ai::kinds))
