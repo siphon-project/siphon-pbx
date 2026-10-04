@@ -57,6 +57,56 @@ All notable changes to siphon-pbx are documented here. The format follows
   which may be a provider across the internet or may be a model inside this machine. The console prints both
   halves before anything is chosen, and a test holds every kind's, role's and capability's wording apart so
   none of them can come to describe something it is not about.
+- **The flow copilot: describe what the calls should do, and get a flow back with one call showing it
+  working.** A new Copilot tab in the flow editor takes a few sentences ("calls to the main number hear the
+  greeting, then ring reception, and go to voicemail if nobody answers; outside office hours play the closed
+  message") and answers with a draft on the canvas, the checker's verdict beside it, and a simulated call
+  through it. It needs a model set up for drafting under AI providers; with none it is absent and says so,
+  and nothing else changes.
+
+  **The validator is the grading function, and that is the feature rather than the generation.** The model's
+  answer is parsed and run through the same `validate()` the editor draws issues from, the simulator honours
+  and the publish route enforces. An answer with errors in it goes back to the model with those errors
+  quoted — the validator's own codes and messages, not a paraphrase — at most three times in all. A draft
+  that does not check out is never offered as though it did: its issues travel with it, and the console
+  reads publishability from them and from nothing else. There is no copilot-specific schema, no simplified
+  intermediate form and no second validator.
+
+  **And it is shown working, not just produced.** The model proposes the call that demonstrates what the
+  description asked for, and that call is run through the same simulator the Simulate panel uses, so the
+  answer is a path through the flow rather than a promise about one. A draft with errors is deliberately not
+  simulated — a path through a flow nobody can publish is not evidence of anything — and the panel says
+  which rather than showing an empty pane.
+
+  **Nothing is published and nothing is saved behind anybody's back.** The draft replaces what is on the
+  canvas, joins the undo history, and is stored by the same autosave a hand-drawn edit uses; publishing
+  stays the button it already was, with the same revision check and the same immutability. There is no
+  "draft and publish".
+
+- **A model can now be set up for drafting call flows**, beside the existing recognisers and language
+  models, served by the `v1/chat/completions` and `v1/messages` dialects — so a self-hosted endpoint
+  configures exactly as a hosted one does.
+
+  **It is a capability of its own although it calls the same route as a language model, and the reason is
+  the disclosure.** A capability here means "what leaves this machine", and these two send entirely
+  different things: a language model is sent what was said on a call, while the copilot is sent what an
+  administrator typed *plus the organisation's own directory* — its extension numbers and names, trunk
+  names, prompt names, voicemail boxes, schedules, toggles and queues. One word for both would have printed
+  a false sentence for one of them. Keeping them apart also keeps consent per capability: an organisation
+  that set a language model up to summarise its transcripts has not thereby agreed to send its directory
+  anywhere.
+
+  **What leaves is said plainly, in Rust, and travels with the thing.** The sentence comes from
+  `Capability::sends` beside the code that builds the request, so the console cannot show the copilot — or
+  the offer to configure it — without it, and it cannot drift into the prompt generator's much narrower
+  claim. The copilot sends no caller's audio, no recording, no transcript and no call detail: it does not
+  read calls, and a test holds its wording apart from all three other capabilities.
+
+  **A narrower choice is offered beside it.** Asked to work from the flow language alone, the copilot is
+  sent the description and nothing of the organisation at all, and the draft comes back naming placeholders
+  to replace in the editor. It is not free — the draft needs work — so it is a choice rather than the
+  default, and the copilot stops rather than spending its attempts asking a model to invent names it was
+  deliberately never given.
 
 - **A phone that presses transfer is answered at once instead of failing silently.** A desk phone transfers a
   call by sending a `REFER`, which siphon-sip holds un-answered while it waits to be told what to do with it.
