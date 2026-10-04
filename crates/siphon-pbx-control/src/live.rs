@@ -1567,6 +1567,94 @@ mod tests {
     }
 
     #[test]
+    fn the_tee_events_reach_the_flow_through_the_mapping_and_not_only_as_typed_variants() {
+        // **The third instance of the same trap, pinned before it bites rather than after.** The bridge
+        // events were reached for as opaque names and matched nothing; the dial events were reached for
+        // that way and stopped matching when 0.7.0 typed them. These two are typed today, and the arms
+        // for them are driven here through `input_for` rather than asserted as name parses — because the
+        // actor tests script `CallInput::TeeAttached` / `TeeEnded` straight into the mailbox and would
+        // pass with both arms deleted.
+        //
+        // What it would cost: the attach line carries `channels`, which is the only thing that says
+        // whether a copy can tell the two speakers apart, and the end line carries `frames_sent`, which
+        // is the only independent evidence anywhere that the copy carried audio. Lose the arms and a tee
+        // that streamed nothing reads exactly like one that worked.
+        for (name, expected) in [
+            ("WsTeeStarted", SipEvent::WsTeeStarted),
+            ("WsTeeEnded", SipEvent::WsTeeEnded),
+        ] {
+            let kind = SipEvent::from(name);
+            assert_eq!(kind, expected, "{name} is a typed event");
+            assert!(
+                !matches!(kind, SipEvent::Other(_)),
+                "{name} must not be reached for as an opaque name"
+            );
+        }
+
+        // The shape the engine reports for a copy of the conversation: both legs, interleaved. The field
+        // names are upstream's own `WsTeeStartedPayload`.
+        let started = event(
+            "WsTeeStarted",
+            serde_json::json!({
+                "from_tag": "1SIPpTag001",
+                "stream_id": "tee-b2b-1@siphon",
+                "ws_uri": "ws://127.0.0.1:9200/calls",
+                "direction": "both",
+                "channels": 2,
+                "sample_rate": 8000,
+            }),
+        );
+        assert_eq!(
+            input_for(&started, "channel-1"),
+            Some(CallInput::TeeAttached {
+                stream_id: "tee-b2b-1@siphon".to_owned(),
+                direction: "both".to_owned(),
+                channels: 2,
+                sample_rate: 8_000,
+            }),
+            "a WsTeeStarted must reach the adapter with the shape the engine settled on"
+        );
+
+        // And the end, with the counters. `frames_sent` is an `Option` upstream, so a frame that omits it
+        // must read as zero rather than as "unknown": an absent count is not evidence of audio.
+        let ended = event(
+            "WsTeeEnded",
+            serde_json::json!({
+                "from_tag": "1SIPpTag001",
+                "stream_id": "tee-b2b-1@siphon",
+                "reason": "detached",
+                "unexpected": false,
+                "frames_sent": 349,
+                "frames_dropped": 0,
+            }),
+        );
+        assert_eq!(
+            input_for(&ended, "channel-1"),
+            Some(CallInput::TeeEnded {
+                reason: "detached".to_owned(),
+                unexpected: false,
+                frames_sent: 349,
+                frames_dropped: 0,
+            })
+        );
+        let silent = event(
+            "WsTeeEnded",
+            serde_json::json!({"stream_id": "tee-b2b-1@siphon", "reason": "transport_error",
+                               "unexpected": true}),
+        );
+        assert_eq!(
+            input_for(&silent, "channel-1"),
+            Some(CallInput::TeeEnded {
+                reason: "transport_error".to_owned(),
+                unexpected: true,
+                frames_sent: 0,
+                frames_dropped: 0,
+            }),
+            "a copy that ended unexpectedly with no counts reads as zero frames, not as unknown"
+        );
+    }
+
+    #[test]
     fn an_event_this_release_does_not_act_on_is_ignored_and_never_ends_the_call() {
         // siphon-sip 1.12.0 and siphon-control-client 0.7.0 send two channel events this release has no
         // use for: the engine's `MediaStarted` and its `MediaSummary`. Neither may be read as an end, a
