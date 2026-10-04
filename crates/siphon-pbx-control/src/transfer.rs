@@ -266,9 +266,12 @@ pub fn verdict(
         return Verdict::Unusable(Unusable::NamesNobody);
     };
 
-    // Who is asking, decided first and from the registrar alone.
-    let extension = match (referrer.origin, referrer.extension) {
-        (CallerOrigin::RegisteredPhone, Some(extension)) => extension,
+    // Who is asking, decided first and from the registrar alone. Which extension it is does not change
+    // the verdict — the organisation whose extensions the target is looked up in is already this call's
+    // — so the entitled arm only has to establish that there is one. The number itself reaches the log
+    // from the caller's own record, beside the call it belongs to.
+    match (referrer.origin, referrer.extension) {
+        (CallerOrigin::RegisteredPhone, Some(_)) => {}
         // A registered phone whose extension is not one of this organisation's: in this organisation
         // it is a stranger holding a credential somewhere else.
         (CallerOrigin::RegisteredPhone, None) => {
@@ -277,10 +280,7 @@ pub fn verdict(
         (CallerOrigin::Elsewhere, _) => {
             return Verdict::NotEntitled(NotEntitled::NotARegisteredPhone);
         }
-    };
-    // Named rather than dropped: it is the subject of the log line this decision writes, and leaving
-    // it unbound here is what would make a future accept arm forget whose transfer it is serving.
-    let _ = extension;
+    }
 
     // An attended transfer is refused on what it carries, before its target is classified: the
     // `Replaces` is the whole of what cannot be served, so which extension it names changes nothing.
