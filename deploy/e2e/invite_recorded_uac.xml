@@ -1,0 +1,150 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A caller whose call is recorded and then joined to a second party, sending real audio on both halves.
+
+    INVITE -> (100/180) -> 200 (the engine's answer, so the caller is answered and anchored)
+           -> ACK -> [audio: this is what the FIRST part of the recording holds]
+           -> re-INVITE (the bridge, joining the second party) -> 200 -> ACK
+           -> [audio: this is what the SECOND part holds, where the engine can record the pair]
+           -> BYE -> 200
+
+  **Why the audio is sent twice, and why that is the whole point.** A recording is attached to the media
+  engine's session for the call. Bridging a second party onto an answered caller replaces that session, so
+  the recording stops there and siphon-pbx has to ask for another one against the new session. A scenario
+  that sent audio only before the bridge would store a first part and prove nothing about the second; one
+  that sent it only after would prove nothing about the first. Both halves carry audio so that both parts
+  can be asserted to hold some, and neither can pass on the other's.
+
+  **Plain RTP, deliberately, and it decides what this proves.** The media engine cannot record a call whose
+  two parties are both encrypted and share a codec: it relays their packets without ever decoding them,
+  so there is nothing to record, and it refuses outright rather than writing silence. Which party this
+  scenario is bridged to therefore decides whether a second part exists at all — a plain-RTP carrier gives
+  one, an SRTP phone does not. Both are asserted, in two steps, because both are true of a real deployment.
+
+    -s <number>    the dialled number, the Request-URI's user part
+    -cid_str <id>  the Call-ID, so the test can look the call and its recording up afterwards
+-->
+<scenario name="A recorded caller, bridged to a second party, sending audio on both halves">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+
+  <!-- The Record step's own answer. It answers the call because a recording is written from the engine's
+       session for it, and an unanswered caller has none. -->
+  <recv response="200" rtd="true" rrs="true">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="anchored_answer" />
+      <log message="answered and anchored for the recording: [$anchored_answer]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The first part's audio, sent at once rather than after the settling pause a voicemail scenario
+       waits out. That pause exists for audio the PBX PLAYS, so that a prompt does not land in a media
+       path that is not up yet. A recording reads the other direction: it is open from the moment the
+       Record step runs, and every millisecond the caller stays quiet is a millisecond of the first part
+       with nothing in it.
+
+       `play_pcap_audio` plays in a thread of its own, so the scenario carries on waiting for the
+       bridge while this is still going out. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <!-- The second party is dialled and answers, and the bridge then re-points this leg's media. Long
+       enough for a 20-second ring to be won. No `optional="true"`: a run in which nothing was ever
+       bridged fails here rather than reporting a recorded call that was never joined to anybody. -->
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="bridged" />
+      <log message="the bridge re-offered this leg: [$bridged]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687638 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- The second part's audio, on the bridged pair. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+  <pause milliseconds="3000" />
+
+  <send retrans="500">
+    <![CDATA[
+
+BYE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>

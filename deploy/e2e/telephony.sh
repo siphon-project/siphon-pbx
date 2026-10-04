@@ -118,6 +118,21 @@
 #   the same with a ring group        both phones ring, the one that answers is bridged and named on the
 #                                      record, and the one still ringing when the bridge formed is
 #                                      recorded as cancelled because of it
+#   a recorded call bridged to a     TWO parts, each holding real non-silent PCM when decoded by something
+#     plain-RTP carrier                other than our own writer. A recording is attached to the media
+#                                      engine's session for the call, and bridging a second party onto an
+#                                      answered caller replaces that session and closes it — so one part
+#                                      is the fault this exists to prevent: a recording that stops the
+#                                      moment the two parties can hear each other, with the call record
+#                                      reading perfectly healthy. The engine's own log has to report two
+#                                      closures of some length, and the volume is left clean
+#   the same call bridged to an      ONE part, the one before the bridge, and the refusal said out loud.
+#     SRTP phone                       The engine cannot record two encrypted parties sharing a codec: it
+#                                      relays their packets without decoding them, so there is nothing to
+#                                      record, and it refuses rather than writing silence. Every phone here
+#                                      answers SRTP, so this is the shape a live deployment meets most.
+#                                      The call still answers 200 and is named against 202: a recording
+#                                      that cannot carry on must never cost a call
 #   a trunk that registers, added     it registers with the carrier while the stack runs: no re-render,
 #     through the API                   no restart of siphon-sip, one binding and not two, and a digest a
 #                                      fake registrar verifies against the password only the database
@@ -3981,6 +3996,247 @@ transfer_declines_after="$(logged siphon-pbx "a phone asked to transfer this cal
 [ "$transfer_declines_after" -ge "$((transfer_declines_before + 2))" ] ||
   fail "siphon-pbx logged $transfer_declines_before then $transfer_declines_after declined transfers, so \
 it did not decide both of them"
+step "a recorded call joined to a plain-RTP carrier: the recording carries on across the bridge as a second part, and both parts hold audio"
+# **THE STEP THIS FEATURE EXISTS FOR.** A recording is attached to the media engine's session for a call,
+# and bridging a second party onto an answered caller REPLACES that session: siphon-sip mints a fresh
+# engine call-id, re-offers the pair onto it, and deletes the one the caller had, which closes whatever was
+# recording it. Nothing is detached and nothing is moved — the thing the recording was attached to is
+# thrown away. siphon-sip does not say so either: the only signal is the engine's own RecordingFinished
+# carrying `reason: "call_ended"`, delivered on a channel that is alive and bridged.
+#
+# So siphon-pbx asks for the recording again when the bridge forms, and the proof is TWO parts with audio
+# in each. One part would be the fault this exists to prevent: a recording that covers the greeting and
+# stops the moment the two parties can actually hear each other, with the call record reading perfectly
+# healthy.
+#
+# The caller and the carrier are both plain RTP on the same codec, which is what makes this recordable at
+# all — see the step after this one for what happens when they are not.
+cp "$here/invite_recorded_uac.xml" "$work/scenarios/invite_recorded_uac.xml"
+# NOT `carrier_uas.xml`: that one answers the INVITE and then waits for a BYE, which is enough for a
+# connecting dial and not for this. The caller here has already been answered by the Record step, so the
+# carrier is BRIDGED onto that answer and siphon-sip re-INVITEs both legs. A carrier that does not answer
+# its re-INVITE leaves the bridge half-formed — the caller never gets its own re-offer and the engine
+# reaps the call on a media timeout thirty seconds later, with nothing saying the carrier was at fault.
+cp "$here/carrier_answers_bridged_uas.xml" "$work/scenarios/carrier_answers_bridged_uas.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+# The loopback carrier the call-out steps above created, reused rather than a second trunk of this
+# step's own. A trunk declaring a source network another trunk already declares is refused **409, a
+# network clash** — which the API is right to do, and which this step learnt the hard way. That trunk is
+# outbound, still at this address on 5090, and nothing deletes it, so the carrier below listens on 5090:
+# the port its own trunk names.
+[ -n "$carrier_trunk" ] && [ "$carrier_trunk" != null ] ||
+  fail "the loopback carrier trunk is gone, so this step has nothing to dial out through"
+# Record, then call out: the Record step answers the caller, so the dial that follows bridges the carrier
+# onto that answer rather than connecting it. That is the ordinary shape of every recorded call.
+#
+# **The announcement between recording and dialling is load-bearing, and not decoration.** A recording
+# records the INGRESS direction — what the caller sends — and the first part lasts only until the second
+# party is bridged on. This carrier answers the instant it is asked, so without something holding the
+# caller first the first part is a few milliseconds long and holds nothing at all, and the step would fail
+# on its own timing rather than on the behaviour it exists to test. It is also what a real recorded flow
+# looks like: tell them, hold them, connect them.
+#
+# The step below is identical except for the party that is bridged on, which is the one variable that
+# decides whether a second part is possible.
+recorded_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" --arg prompt "$prompt_id" '{
+  name: "Recorded line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550114"]}},
+    {id: "tape", position: {x: 200, y: 0}, block: {type: "record_call", announcement: null, max_secs: 600}},
+    {id: "hold", position: {x: 400, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "carrier", position: {x: 600, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 20}},
+    {id: "bye", position: {x: 800, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "tape"},
+    {from: "tape", port: "next", to: "hold"},
+    {from: "tape", port: "failed", to: "bye"},
+    {from: "hold", port: "next", to: "carrier"}
+  ]
+}')")"
+# `-m 10` for the same reason the carrier step above gives: siphon-sip health-probes a gateway with an
+# OPTIONS on the same port, and SIPp aborts its one call instance rather than answering it.
+recording_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6140 \
+  -m 10 -timeout 120s)"
+call_id="e2e-recorded-out-$run@example.invalid"
+engine_lines_before="$(engine_log | wc -l)"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_recorded_uac.xml \
+  -i "$stack_address" -p 5096 -mi "$stack_address" -mp 6144 \
+  -s +15550114 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$recording_carrier" 2>&1 | tail -n 40 >&2
+  docker rm --force "$recording_carrier" >/dev/null 2>&1 || true
+  fail "the recorded call out was not set up and bridged"
+fi
+docker rm --force "$recording_carrier" >/dev/null 2>&1 || true
+
+record="$(call_record "$call_id")"
+jq -e --arg flow "$recorded_flow" '.flow_id == $flow and .final_code == 200
+  and (.trace | any(.node == "tape"))
+  and (.trace | any(.node == "carrier"))' <<<"$record" >/dev/null ||
+  fail "the recorded call out was kept as $record"
+# The Record step left by `next`, asserted POSITIVELY: a run where the engine refused the recording
+# outright would otherwise reach the hang-up and this step would assert nothing about a recording.
+#
+# `.step` is a tag flattened onto the entry, so the port sits beside it and not under it. Written the
+# other way round first — "the port is not failed" — which read fine and asserted nothing at all:
+# `.step.port` is always null on this shape, so the list was always empty and `index("failed")` always
+# null. A negative assertion over a path that cannot match is the cheapest placebo there is.
+[ "$(jq -r '[.trace[] | select(.node == "tape" and .step == "left")][0].port' <<<"$record")" = next ] ||
+  fail "the Record step did not leave by next: $(jq -c '[.trace[] | select(.node == "tape")]' <<<"$record")"
+
+recorded_call="$(jq -r .id <<<"$record")"
+# **The assertion the whole step is for.** Two parts, numbered from one, each with audio in it.
+parts="$(api_call GET "/calls/$recorded_call/recording")"
+[ "$(jq length <<<"$parts")" = 2 ] ||
+  fail "a bridged recorded call must be kept in two parts, not $(jq length <<<"$parts"): $parts"
+jq -e '[.[].position] == [1, 2]' <<<"$parts" >/dev/null ||
+  fail "the parts are not numbered one then two: $parts"
+jq -e 'all(.[]; .duration_ms > 500 and .bytes > 44)' <<<"$parts" >/dev/null ||
+  fail "a part holds no audio worth the name: $parts"
+
+# And the bytes decode, independently of the Rust writer and parser, to real non-silent PCM — for BOTH
+# parts. A part that is only a header passes every check above and none of these.
+for position in 1 2; do
+  api_call GET "/calls/$recorded_call/recording/$position" >"$work/recorded-part-$position.wav"
+  python3 - "$work/recorded-part-$position.wav" <<'PY'
+import sys, wave
+with wave.open(sys.argv[1], 'rb') as part:
+    assert part.getnchannels() == 1, part.getnchannels()
+    assert part.getsampwidth() == 2, part.getsampwidth()
+    # Strictly more than half a second of frames: a header with nothing behind it, which is what a
+    # refused media gate writes, has none at all and reads as a complete file.
+    assert part.getnframes() > part.getframerate() // 2, part.getnframes()
+    assert any(part.readframes(part.getnframes())), "the part is silent"
+PY
+done
+
+# The media engine's own account of it, which is the only place a recording that was accepted and wrote
+# nothing shows up: two closures, each of some length. A leg whose audio is refused at the gate reports
+# `duration_ms=0` with the writer loop never having run, and that is the live signature exactly.
+engine_durations="$(engine_log | tail -n +"$((engine_lines_before + 1))" |
+  grep -o 'recording closed.*' | grep -o 'duration_ms=[0-9]\+' | cut -d= -f2 || true)"
+closed=0
+# A here-string, NOT a pipe: `fail` in a pipeline runs in a subshell and cannot end the run, so a loop
+# written that way asserts nothing at all.
+while read -r reported; do
+  [ -n "$reported" ] || continue
+  closed=$((closed + 1))
+  [ "$reported" -gt 0 ] ||
+    fail "siphon-rtp recorded ${reported}ms: the engine was asked and wrote nothing, which is what a \
+media gate refusing every packet looks like"
+done <<<"$engine_durations"
+[ "$closed" -ge 2 ] ||
+  fail "siphon-rtp reported $closed closed recordings for a bridged recorded call, not two: $engine_durations"
+
+# Nothing is left on the volume: every part was imported and its engine file removed.
+compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
+  'test -z "$(find /recordings -type f -name "*.wav" -print)"' ||
+  fail "a recorded call left engine files on the volume"
+
+# Deleting takes every part together, and then there is nothing to play.
+api_call DELETE "/calls/$recorded_call/recording" >/dev/null
+[ "$(jq length <<<"$(api_call GET "/calls/$recorded_call/recording")")" = 0 ] ||
+  fail "the recording was not deleted"
+[ "$(office_status "/calls/$recorded_call/recording/1")" = 404 ] ||
+  fail "a deleted recording still plays"
+
+step "a recorded call joined to an SRTP phone: the part before the bridge is kept, the engine refuses to record the pair, and the call is unharmed"
+# **The honest other half, and it is the case a real deployment meets most.** The media engine cannot
+# record a call whose two parties are both encrypted and share a codec: it relays their packets without
+# ever decoding them, so there is nothing to record, and `record_start` refuses with
+# `recording a secure crypto-bridge call is not supported`. Every phone here answers SRTP, which is the
+# point of offering it TLS, so every phone-to-anything call on a live box is exactly this shape.
+#
+# What must happen, and what this asserts: the part captured before the bridge is still stored and still
+# holds audio, the call carries on and answers normally, and the refusal is said out loud rather than
+# leaving a call that reads as recorded and is not.
+#
+# It reuses 202's binding on 5081, as the prompt-then-ring steps above do and for the same reason: 201
+# already sits on the registrar's `max_contacts: 3` and a registration is the expensive part of a step.
+cp "$here/phone_answers_bridged_uas.xml" "$work/scenarios/phone_answers_bridged_uas.xml"
+# The same flow as the step above, block for block, except that a phone is rung instead of a carrier
+# dialled. One variable, so the difference in what is stored is the second party's media and nothing else.
+recorded_ring_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
+  name: "Recorded reception",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550115"]}},
+    {id: "tape", position: {x: 200, y: 0}, block: {type: "record_call", announcement: null, max_secs: 600}},
+    {id: "hold", position: {x: 400, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "reception", position: {x: 600, y: 0}, block: {type: "ring_extension", extension: "202", timeout_secs: 20}},
+    {id: "bye", position: {x: 800, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "tape"},
+    {from: "tape", port: "next", to: "hold"},
+    {from: "tape", port: "failed", to: "bye"},
+    {from: "hold", port: "next", to: "reception"},
+    {from: "reception", port: "no_answer", to: "bye"},
+    {from: "reception", port: "busy", to: "bye"},
+    {from: "reception", port: "unavailable", to: "bye"}
+  ]
+}')")"
+recorded_phone="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5081 -mi "$stack_address" -mp 6110 \
+  -m 1 -timeout 120s)"
+call_id="e2e-recorded-ring-$run@example.invalid"
+refusals_before="$(logged siphon-pbx "the call was bridged and this could not be attached to it again")"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_recorded_uac.xml \
+  -i "$stack_address" -p 5098 -mi "$stack_address" -mp 6134 \
+  -s +15550115 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$recorded_phone" 2>&1 | tail -n 40 >&2
+  docker rm --force "$recorded_phone" >/dev/null 2>&1 || true
+  fail "the recorded call to a phone was not set up and bridged"
+fi
+docker rm --force "$recorded_phone" >/dev/null 2>&1 || true
+
+record="$(call_record "$call_id")"
+# The call is a perfectly ordinary answered call. A recording that could not carry on must never cost one.
+jq -e --arg flow "$recorded_ring_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "answered" and .outcome.by == "202"' <<<"$record" >/dev/null ||
+  fail "a recorded call whose pair could not be recorded was kept as $record"
+
+recorded_call="$(jq -r .id <<<"$record")"
+parts="$(api_call GET "/calls/$recorded_call/recording")"
+# Exactly one part: everything up to the bridge. **This is the assertion that would be two if the engine
+# could record a crypto bridge**, and the step above proves the two-part path works, so one here is the
+# engine's limit rather than a mechanism that never fires.
+[ "$(jq length <<<"$parts")" = 1 ] ||
+  fail "an SRTP pair cannot be recorded, so only the part before the bridge is kept, not $(jq length <<<"$parts"): $parts"
+jq -e '.[0].position == 1 and .[0].duration_ms > 500' <<<"$parts" >/dev/null ||
+  fail "the part captured before the bridge holds no audio: $parts"
+api_call GET "/calls/$recorded_call/recording/1" >"$work/recorded-anchor.wav"
+python3 - "$work/recorded-anchor.wav" <<'PY'
+import sys, wave
+with wave.open(sys.argv[1], 'rb') as part:
+    assert part.getnframes() > part.getframerate() // 2, part.getnframes()
+    assert any(part.readframes(part.getnframes())), "the part is silent"
+PY
+
+# And it was said out loud, with the reason, rather than leaving a recording that silently covers less of
+# the call than it looks like it does. Counted rather than matched with `grep -q`: that exits on its first
+# hit and SIGPIPEs the producer, which under `pipefail` reports a failure exactly when the text IS there.
+wait_for_logged siphon-pbx "the call was bridged and this could not be attached to it again" \
+  $((refusals_before + 1))
+# The reason an operator reads says what to do about it, rather than passing the engine's sentence through.
+[ "$(logged siphon-pbx "both parties are using encrypted media")" != 0 ] ||
+  fail "the refusal did not explain itself in terms an operator can act on"
+compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
+  'test -z "$(find /recordings -type f -name "*.wav" -print)"' ||
+  fail "the recorded-and-refused call left engine files on the volume"
 
 step "a trunk that registers, created through the API: it registers at once, with no restart and no re-render, and stops when it is deleted"
 cp "$here/fake_registrar.py" "$work/scenarios/fake_registrar.py"
