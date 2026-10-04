@@ -240,9 +240,10 @@ fn sets_the_override(resolution: &Resolution) -> (&str, ToggleSetting) {
 
 /// **A feature code works for a phone of the organisation, and does nothing for anybody else.**
 ///
-/// The two halves are one test deliberately. CLAUDE.md records the trap: the outbound toll gate's test
-/// asserted only that an unregistered source resolved to `Unknown`, and with no published flow a
-/// *registered* caller resolved to `Unknown` too — so it passed identically with the gate removed. Here
+/// The two halves are one test deliberately, and the trap it avoids has caught this project before: the
+/// first test guarding the outbound toll gate asserted only that an unregistered source resolved to
+/// `Unknown`, and with no published flow a *registered* caller resolved to `Unknown` too — so it passed
+/// identically with the gate removed. A refusal is only evidence beside the success it is a refusal of. Here
 /// the same dialled string, on the same resolver, against the same stored code, is shown to reach the
 /// override for the phone that is entitled to it and to reach nothing for:
 ///

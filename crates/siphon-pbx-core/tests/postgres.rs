@@ -25,7 +25,6 @@ use siphon_pbx_core::cose::Algorithm;
 use siphon_pbx_core::error::Error;
 use siphon_pbx_core::extensions::{self, ExtensionUpdate, NewExtension};
 use siphon_pbx_core::feature_codes::{self, FeatureAction, FeatureCodeSettings};
-use siphon_pbx_flow::model::ToggleSetting;
 use siphon_pbx_core::flows::{self, PublishOutcome};
 use siphon_pbx_core::hostnames::{self, Hostname, PublicAddress};
 use siphon_pbx_core::invites;
@@ -73,6 +72,7 @@ use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
 };
 use siphon_pbx_flow::model::FlowDirection;
+use siphon_pbx_flow::model::ToggleSetting;
 use siphon_pbx_flow::model::{
     Announcement, Block, Edge, Flow, Inbound, Node, NumberRange, Override, Position, Reference,
     RingExtension, Voicemail, VoicemailTarget, port,

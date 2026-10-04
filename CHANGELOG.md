@@ -90,6 +90,37 @@ All notable changes to siphon-pbx are documented here. The format follows
   the test ships the Lua that registers it. Each malformed body a plausible encoder would emit is
   asserted to be refused, so a green run means the checks can tell sound from broken.
 
+- **A phone can dial a code to flip an override, without anybody opening the console.** A feature code is
+  a dialled string that is a feature rather than a destination: claim `*72` on the new Feature codes page,
+  point it at one of the organisation's overrides, and dialling it from a desk phone puts the office into
+  night service. A code can turn an override on, turn it off, or flip it, and can play a prompt of the
+  organisation's own to say that it worked.
+
+  **A code belongs to its organisation, and only its own phones can reach one.** Every organisation can
+  claim `*72` and each one's reaches its own override — which is the reason a code is not stored the way a
+  DID is, since a number leads to one flow on the whole system and a code could then have belonged to
+  exactly one organisation on the deployment. The organisation a dialled code is read against is the one
+  whose registered phone placed the call, taken from the registrar and never from the host in the
+  Request-URI, which anybody on the internet can put what they like in. A code dialled from an
+  unregistered source, or from a phone of another organisation, reaches nothing and is answered exactly as
+  an unknown number is today.
+
+  **A code can never shadow an extension or a number.** It has to start with `*` or `#`, which puts it
+  outside all three of the namespaces that route a call: a flow's claimed number is digits with an
+  optional `+`, an extension is 2 to 6 digits, and a block of numbers is 7 to 15. So there is no
+  precedence to get wrong — no dialled string can match a code and anything else — and a test holds the
+  four rules together across the crate boundary rather than leaving them to agree by habit.
+
+  **A new Set override block comes with it**, and is the half the flow model has always promised: the
+  Override block reads a switch and branches, and this one sets it. It is what a feature code runs, and it
+  is worth having on its own account — an IVR option that closes the office early wants the same effect.
+  It waits for the write and has a `failed` port, so a switch that could not be moved sends the call
+  somewhere the author chose instead of carrying on as though it had. Nothing is played on that port: the
+  one thing worse than silence is being told the office is closed when it is not.
+
+  An override cannot be deleted while a feature code flips it, and the refusal names the code.
+
+
 - **What a carrier is offered for its media now comes from its own trunk, not from who is calling.** A call
   out is anchored at the media relay under one profile that describes both parties, and until now that whole
   profile was chosen by caller origin alone: one for a caller that is one of the organisation's own phones

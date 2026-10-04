@@ -465,10 +465,10 @@ which has no I/O, no clock and no dependency on the SIP stack or the control pla
 - **Cycles allowed, bounded.** An IVR menu that loops back to itself is normal. Every call carries a
   transition budget so a flow with no wait between steps cannot spin.
 - **Blocks.** Entry points (inbound number, internal extension, feature code); routing (time
-  schedule with holiday calendar and a feature-code override, override toggle, variable set and
-  switch, extension status, divert, language); media and people (announcement, IVR menu, ring
-  extension, ring group, queue, voicemail, park, conference, record with consent, dial external);
-  integration (webhook, sub-flow); AI (agent, intent classification); and hang up.
+  schedule with holiday calendar and a feature-code override, override toggle, **set override**,
+  variable set and switch, extension status, divert, language); media and people (announcement, IVR
+  menu, ring extension, ring group, queue, voicemail, park, conference, record with consent, dial
+  external); integration (webhook, sub-flow); AI (agent, intent classification); and hang up.
 - **A divert carries its own signalling.** Forwarding a call to an extension or to a number outside
   puts `History-Info` (RFC 7044) and `Diversion` (RFC 5806) on the leg it places, naming which of the
   organisation's parties forwarded the call and why, as an RFC 4458 cause code and an RFC 5806 reason
@@ -490,6 +490,27 @@ which has no I/O, no clock and no dependency on the SIP stack or the control pla
   away, do not disturb, each with its forwarding rules) and every feature code are flows too. The UI
   presents the simple ones as forms that generate the flow, so there is a single engine and no second,
   hidden dialplan.
+
+  **What that turned out to mean for feature codes, now that they are built.** A code is *not* stored
+  as a flow's claimed number, and could not be: `flow_numbers` is keyed on the number alone across the
+  whole system, deliberately — a DID leads to one flow, so the number by itself settles which
+  organisation a call belongs to. A feature code is the opposite kind of thing, since every
+  organisation wants `*72` to mean the same inside its own walls, so a global claim would hand `*72` to
+  exactly one organisation on the deployment. The code therefore belongs to its organisation
+  (`feature_codes`, keyed on `(tenant_id, code)`), and the *flow* half of the promise is kept where it
+  matters: the resolver builds a flow from the ordinary blocks and the one executor runs it, exactly as
+  a directly-dialled extension is handled. So there is still one engine and no second dialplan — what
+  is per-organisation storage is which code means what, not how it runs.
+
+  A code enters through an `Outbound` block rather than an `Inbound` one, because that is what it is: a
+  call one of the organisation's own phones placed. The first attempt claimed the code on an `Inbound`
+  block and the validator refused it, which was right — `*72` is not a number a flow may claim, and
+  that refusal is the same rule that keeps a code from ever shadowing an extension or a DID, read from
+  the other side.
+
+  **A code is reached only by a registered phone of its own organisation.** The registrar is the one
+  thing on that path that has checked a credential; the Request-URI's host is spoofable, and a code
+  reachable that way would let anybody on the internet put an office into night service.
 
 ### Executor, queues and the two clocks
 
