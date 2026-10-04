@@ -155,6 +155,21 @@
 #                                      Those models are shipped and configurable and have run on no host
 #                                      this project has; the refusal is the half that is provable
 #   a model a hosted bot uses        409 on deleting it, and 204 on deleting one nothing names
+#   a transcribed conversation       the media engine dials the transcriber TWICE for one call, and the
+#                                      two streams are not alike: the first carries the caller alone in
+#                                      mono, because a tee on the anchored leg has no second party to
+#                                      interleave, and the second carries both parties interleaved with
+#                                      audio on both channels. The second exists only because the copy is
+#                                      re-issued after the bridge, which detaches the first — so a
+#                                      transcript taken from the first alone would be a transcript of the
+#                                      greeting that reads as a transcript of the call. The stored row has
+#                                      to hold both speakers, the engine's own frames_sent has to be
+#                                      non-zero, and the transcript is posted on a session token only a
+#                                      served call ever knows, refused for a credential that is not the
+#                                      transcriber's
+#   a flow with no transcribe step   nothing is copied at all, with the same transcriber still configured
+#                                      and the call reaching a published flow that answers it — so the
+#                                      absence is the step's and not a call that never got anywhere
 #
 # The offline-ring case proves the dial verb is wired end to end against the real stack (the extension is
 # not registered, so siphon-sip answers "no contact"); the ring group above is the case where a registered
@@ -207,6 +222,10 @@ SECOND_BOT_PORT=9102
 # provider is started per step, so what it was asked for is read from a file of that step's own.
 VOICE_RUNTIME_PORT=9111
 PROVIDER_PORT=9112
+# Where the stub transcriber listens, inside the same namespace. Clear of the stub bots (9101-9103), the
+# voice runtime and its provider (9111-9112), and of every port the stack binds there (5060, 5061, 8080,
+# 8081, 8090, 8888, 9060, 9091, 9092, 9109).
+TRANSCRIBER_PORT=9200
 # Where the fake carrier's registrar listens, inside the same namespace: clear of every port the stack
 # binds, of the SIPp signalling ports (5070-5086) and of the loopback carrier's 5090.
 REGISTRAR_PORT=5092
@@ -2660,6 +2679,251 @@ media_call srtp RTP/SAVP +15550182
 # Put back whatever outbound flow the suite had, so this step imposes no ordering on the rest.
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$media_previous_flow" '{flow_id: $flow}')" >/dev/null
+
+step "a transcribed conversation: the copy of the call's audio is re-issued after the bridge, and both parties are in the transcript"
+# **The thing that has never worked, and the one shape that proves it.** A tee on the caller's anchored leg
+# carries the caller alone — the engine has no second party to interleave, so it degrades a request for
+# both legs to caller-only and forces mono — and siphon-sip's own bridge plan detaches that tee when a
+# second party is joined (`bridge_media_plan` pushes `MediaStep::DetachTee`). So a transcript taken from
+# the tee the Transcribe step starts is a transcript of the greeting, and it reads as a complete transcript
+# of the call: the verb was accepted, `ws_tee_started` arrived, the socket carried audio, and the row
+# landed. Every counter healthy, the content wrong.
+#
+# What this asserts instead is the shape of each stream and what arrived on it: the first mono and
+# caller-only, the second stereo with **both** channels carrying speech. A tee on an anchored leg already
+# worked at siphon-rtp 0.9.1, so asserting "a transcript arrived" would pass against the half of this that
+# was never the problem.
+#
+# **It is also the only thing that catches the interaction with the event mapping.** The unit tests in
+# `crates/siphon-pbx-control/src/actor.rs` inject `CallInput::Branch` directly, so a mapping that stopped
+# turning a dial's answer into one would leave the re-issue silent and those tests green — the same shape
+# as the `FakeControl` that was more generous than the wire in #141. Only a real call goes through both.
+#
+# Goes out through the carrier trunk rather than ringing a phone, deliberately: a rung phone is offered
+# `RTP/SAVP` by the `phone` profile and SIPp cannot encrypt, so `phone_answers_bridged_uas.xml` proves the
+# ladder and carries no audio at all. The callee's audio is the whole point here, so the far end is the
+# plain-RTP fake carrier, which streams.
+cp "$here/stub_transcriber.py" "$work/scenarios/stub_transcriber.py"
+cp "$here/invite_transcribed_uac.xml" "$work/scenarios/invite_transcribed_uac.xml"
+cp "$here/carrier_uas.xml" "$work/scenarios/carrier_uas.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+
+transcriber_secret="a-transcriber-secret-for-this-run"
+transcriber_port="$TRANSCRIBER_PORT"
+# A transcriber on loopback with a secret: the address is this run's own, so `ws://` is legitimate here for
+# the same reason the stub bot's is, and the secret is what every post is proved with.
+api_call PUT /transcriber "$(jq -cn --arg host "$stack_address" --arg port "$transcriber_port" \
+  --arg secret "$transcriber_secret" \
+  '{endpoint: ("ws://" + $host + ":" + $port + "/calls"), secret: $secret}')" |
+  jq -e '.transcriber.has_secret == true and .transcriber.protected == true' >/dev/null ||
+  fail "the transcriber was not configured"
+# The disclosure travels with the record and is the server's own words. Asserted on the wire as well as in
+# the API tests, because this is the sentence an administrator is shown before agreeing to it.
+api_call GET /transcriber |
+  jq -e '.sends | test("voices as audio") and test("continuously")' >/dev/null ||
+  fail "the console is not told that a transcribed call sends both parties' voices continuously"
+
+transcribed_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" '{
+  name: "Transcribed conversation",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550177"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "listen", position: {x: 400, y: 0}, block: {type: "transcribe", summarise: false}},
+    {id: "onward", position: {x: 600, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}},
+    {id: "bye", position: {x: 800, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "listen"},
+    {from: "listen", port: "next", to: "onward"},
+    {from: "listen", port: "failed", to: "onward"}
+  ]
+}')")"
+
+# Two connections for one call: the anchored leg's, and the one re-issued after the bridge. The sink exits
+# once it has read both and posted the transcript.
+transcriber_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/stub_transcriber.py --host "$stack_address" --port "$transcriber_port" \
+  --pbx "http://$stack_address:8080" --secret "$transcriber_secret" \
+  --wrong-secret "a-credential-that-is-not-this-transcribers" \
+  --connections 2 --max-secs 25)"
+transcriber_listening=""
+for _ in $(seq 40); do
+  if [ "$(said "$transcriber_container" "is listening on")" -ge 1 ]; then
+    transcriber_listening=1
+    break
+  fi
+  sleep 0.25
+done
+[ -n "$transcriber_listening" ] || {
+  docker logs "$transcriber_container" 2>&1 | tail -n 20 >&2
+  fail "the stub transcriber did not start listening"
+}
+
+# The carrier the dial out reaches. `-m 10` for the same reason the call-out step gives: siphon-sip
+# health-probes a gateway with an OPTIONS on this port and SIPp aborts that call instance rather than
+# answering it, so the probe must not use up the one call the carrier is here for.
+transcribed_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6091 \
+  -m 10 -timeout 120s)"
+
+call_id="e2e-transcribed-$run@example.invalid"
+reissues_before="$(logged siphon-pbx "the copy of the call's audio is running again")"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transcribed_uac.xml \
+  -i "$stack_address" -p 5076 -mi "$stack_address" -mp 6076 \
+  -s +15550177 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$transcriber_container" 2>&1 | tail -n 30 >&2
+  docker logs "$transcribed_carrier" 2>&1 | tail -n 20 >&2
+  fail "the transcribed conversation did not complete"
+fi
+
+# The sink exits after its second stream and its post. **Bounded**, because a sink the engine dialled only
+# once is still in `accept()` and would never exit: unbounded, a run where the re-issue never happened
+# would hang here instead of failing, and a hang in CI is a timeout somebody has to go and read.
+for _ in $(seq 60); do
+  if [ "$(docker inspect --format '{{.State.Running}}' "$transcriber_container" 2>/dev/null)" = false ]; then
+    break
+  fi
+  sleep 1
+done
+docker logs "$transcriber_container" >"$work/transcriber-$run.log" 2>&1 || true
+docker rm --force "$transcriber_container" >/dev/null 2>&1 || true
+docker rm --force "$transcribed_carrier" >/dev/null 2>&1 || true
+# One line with everything the sink saw, read from its log the way the stub bot's is. `cut` rather than
+# `sed` on the whole line: the JSON holds every character a substitution could trip over.
+transcriber_saw="$(grep -F 'summary: ' "$work/transcriber-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+[ -n "$transcriber_saw" ] || {
+  tail -n 40 "$work/transcriber-$run.log" >&2
+  fail "the stub transcriber printed no summary, so no copy of the call's audio reached it"
+}
+
+# **Two streams, which is the re-issue on the wire.** A run without it reaches exactly one.
+jq -e '.streams | length == 2' <<<"$transcriber_saw" >/dev/null || {
+  printf '%s\n' "$transcriber_saw" >&2
+  fail "the engine dialled the transcriber $(jq -r '.streams | length' <<<"$transcriber_saw") time(s): a \
+conversation needs the copy started again after the bridge takes it down"
+}
+# The first: the caller alone, in mono, because there was nobody else on the call yet. This is what makes
+# the second necessary rather than merely tidy — and asserting it is what stops this step passing against
+# a build that simply attached the conversation's tee twice.
+jq -e '.streams[0] | .channels == 1 and .tracks == ["inbound"]' <<<"$transcriber_saw" >/dev/null || {
+  printf '%s\n' "$transcriber_saw" >&2
+  fail "the tee on the anchored leg should carry the caller alone, in mono"
+}
+# The second: the conversation. Both channels, interleaved, and **both carrying speech** — which is the
+# whole feature, and the one assertion that cannot pass without it.
+jq -e '.streams[1] | .channels == 2 and .tracks == ["inbound", "outbound"]' \
+  <<<"$transcriber_saw" >/dev/null || {
+  printf '%s\n' "$transcriber_saw" >&2
+  fail "the tee re-issued after the bridge should carry both parties, interleaved"
+}
+jq -e '.streams[1] | .frames > 0 and .spoke == [true, true]' <<<"$transcriber_saw" >/dev/null || {
+  printf '%s\n' "$transcriber_saw" >&2
+  fail "the copy of the conversation carried no audio on both channels, so nothing was transcribable: a \
+socket that opens and carries nothing is this feature's likeliest failure"
+}
+# The session token in the address works and the secret authenticates — proven from inside a served call,
+# on a token nothing outside it knows. Its own refusal beside it: a credential that is not this
+# transcriber's opens nothing, answered as an unknown token is.
+jq -e '.streams[0].brief_status == 200 and .streams[0].brief.call_id != ""' \
+  <<<"$transcriber_saw" >/dev/null ||
+  fail "the transcriber could not read its brief: $(jq -c '.streams[0] | {brief_status, brief}' \
+<<<"$transcriber_saw")"
+jq -e '.streams[0].wrong_secret_status == 404' <<<"$transcriber_saw" >/dev/null ||
+  fail "a credential that is not the transcriber's opened its live session: \
+$(jq -r '.streams[0].wrong_secret_status' <<<"$transcriber_saw")"
+# Both attaches name the same session: one transcript per call, not one per stretch of audio.
+jq -e '.streams[0].session == .streams[1].session and (.streams[0].session | length) > 0' \
+  <<<"$transcriber_saw" >/dev/null || fail "the two streams named different sessions"
+# The post landed. A `409` on the way is the documented race and is not a failure — the engine closes the
+# tee as siphon-pbx writes the call's record — so what is asserted is that the last attempt was accepted.
+jq -e '.post_statuses | length > 0 and (last == 204)' <<<"$transcriber_saw" >/dev/null || {
+  printf '%s\n' "$transcriber_saw" >&2
+  fail "the transcript was not accepted: $(jq -c '.post_statuses' <<<"$transcriber_saw")"
+}
+
+# siphon-pbx's own account of it, which is the half the sink cannot see: the re-issue being an act this
+# process took rather than something that happened to it, and the shapes the engine reported back.
+[ "$(logged siphon-pbx "the copy of the call's audio is running again")" -gt "$reissues_before" ] ||
+  fail "siphon-pbx did not report re-starting the copy after the two parties were joined"
+[ "$(logged siphon-pbx "channels=1")" -ge 1 ] ||
+  fail "siphon-pbx never logged a copy carrying one channel, so the mono phase is unaccounted for"
+[ "$(logged siphon-pbx "channels=2")" -ge 1 ] ||
+  fail "siphon-pbx never logged a copy carrying two channels"
+# **The engine's own count of what it handed over**, which is an independent number from the other
+# implementation for the audio this step claims flowed. Counted rather than matched, because `grep -q` in
+# a pipeline under `pipefail` fails exactly when it finds something.
+tees_ended="$(logged siphon-pbx "the copy of the call's audio ended")"
+[ "$tees_ended" -ge 1 ] ||
+  fail "no ws_tee_ended reached siphon-pbx, so the engine's own frame counts are unknown"
+silent_tees="$(logged siphon-pbx "frames_sent=0 ")"
+[ "$silent_tees" -lt "$tees_ended" ] ||
+  fail "every copy the engine made reported handing over no frames at all ($silent_tees of $tees_ended)"
+
+# And the row, with both parties in it. The transcript is the product of the feature; the streams above
+# are how it came to be right.
+transcribed_record="$(call_record "$call_id")"
+transcribed_id="$(jq -r .id <<<"$transcribed_record")"
+[ -n "$transcribed_id" ] && [ "$transcribed_id" != null ] ||
+  fail "the transcribed call was not recorded: $transcribed_record"
+stored_transcript="$(api_call GET "/calls/$transcribed_id/transcript")"
+jq -e '[.segments[].speaker] | sort == ["callee", "caller"]' <<<"$stored_transcript" >/dev/null || {
+  printf '%s\n' "$stored_transcript" >&2
+  fail "the stored transcript does not hold both parties: a caller and no callee is exactly what a copy \
+that was never re-issued after the bridge produces"
+}
+jq -e '.summary == null' <<<"$stored_transcript" >/dev/null ||
+  fail "a summary nobody asked for was stored: $stored_transcript"
+printf '   (streams %s; conversation %s frames, peaks %s)\n' \
+  "$(jq -r '.streams | length' <<<"$transcriber_saw")" \
+  "$(jq -r '.streams[1].frames' <<<"$transcriber_saw")" \
+  "$(jq -c '.streams[1].peaks' <<<"$transcriber_saw")"
+
+step "the same transcriber, a flow with no transcribe step: nothing is copied at all"
+# **The consent rule, with the control the obvious version of this step would lack.** A call to a number
+# nobody claims would also copy nothing — because no flow runs at all — so it would pass with the whole
+# feature removed and with the step wired to everything. This call reaches a published flow, is answered
+# and anchored, and is therefore a call that *could* be teed: a tee on an anchored leg works and is exactly
+# what the step above started with. The only difference from the flow above is the step itself.
+no_transcript_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" '{
+  name: "Not transcribed",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550178"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "bye"}
+  ]
+}')")"
+[ -n "$no_transcript_flow" ] || fail "the flow with no transcribe step was not published"
+attaches_before="$(logged siphon-pbx "a copy of the call's audio is on its way")"
+call_id="e2e-not-transcribed-$run@example.invalid"
+cp "$here/invite_answered_uac.xml" "$work/scenarios/invite_answered_uac.xml"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_answered_uac.xml \
+  -i "$stack_address" -p 5077 -mi "$stack_address" -mp 6077 \
+  -s +15550178 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "the call to the flow with no transcribe step did not complete"
+fi
+# It really did run the flow: the call is recorded against it, so "nothing was copied" is about the step
+# and not about a call that never got anywhere.
+jq -e --arg flow "$no_transcript_flow" '.flow_id == $flow' <<<"$(call_record "$call_id")" >/dev/null ||
+  fail "the call did not reach the flow with no transcribe step, so this step proves nothing"
+[ "$(logged siphon-pbx "a copy of the call's audio is on its way")" -eq "$attaches_before" ] ||
+  fail "a call through a flow with no transcribe step started a copy of its audio"
 
 step "a block of numbers, claimed without a row per number: a number inside it reaches the flow, one outside it does not"
 # What an organisation acquiring a block of numbers needs. The flow names no number at all: it claims the
