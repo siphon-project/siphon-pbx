@@ -46,10 +46,14 @@
 //! A tee for live transcription is the same shape and must use this rather than its own copy. Three
 //! changes, and the hard parts are already done and tested:
 //!
-//! 1. Add a field to [`MediaIntents`], beside [`MediaIntents::recording`].
-//! 2. Add an arm to [`MediaIntents::reattach`] that asks for it again and reports what happened.
-//! 3. Nothing else. The event, the `CallInput` variant, the single call site in
-//!    [`crate::actor`] and the test that proves a replaced session is re-attached to all exist.
+//! 1. Add a field to [`MediaIntents`], beside [`MediaIntents::recording`], and include it in
+//!    [`MediaIntents::any`].
+//! 2. Add a variant to [`Reattached`] for what became of it, and an arm to
+//!    [`MediaIntents::reattach`] that asks for it again and answers with that variant.
+//! 3. Nothing else. The event, the `CallInput` variant, the single call site in [`crate::actor`], the
+//!    stop-before-restart that keeps the re-offer path from leaving two running, and the test that
+//!    proves a replaced session is re-attached to — with its control proving nothing re-attaches
+//!    without a bridge — all exist and cover a new attachment as they stand.
 //!
 //! Two upstream facts worth having before you do, both read in siphon-rtp 0.11.0's source:
 //!
@@ -61,8 +65,8 @@
 //! * **On a crypto bridge they would collide, and that is upstream's, not ours.** A tee taps a bridged
 //!   call through `Flow::plain_tap`, which is a single `Option` that `set_plain_tap` overwrites
 //!   unconditionally. Today that cannot bite, because a recording is refused outright on a crypto bridge
-//!   and so the two can never both be bridged taps. It becomes real the moment that refusal is lifted,
-//!   which is what `docs/upstream/` asks for.
+//!   and so the two can never both be bridged taps. It becomes real only if that refusal is lifted,
+//!   which has been asked for upstream.
 
 use std::future::Future;
 use std::pin::Pin;

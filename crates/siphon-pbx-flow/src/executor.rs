@@ -430,7 +430,9 @@ pub enum Event {
     ///
     /// **The commonest real reason, stated here because it is the one that will be read most:** the
     /// media engine cannot record a call whose two parties are both encrypted and share a codec, because
-    /// it relays their packets without ever decoding them. See `docs/upstream/`.
+    /// it relays their packets without ever decoding them, so there is nothing for a recording to
+    /// read. Asked for upstream; until it lands, such a call keeps only the part recorded before its
+    /// second party was joined to it.
     CallRecordingUnavailable { reason: String },
     /// The recording ended (stopped, limit reached).
     RecordingFinished {
