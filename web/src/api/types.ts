@@ -946,6 +946,44 @@ export interface VoiceBotSettings {
   local_voice: string | null;
 }
 
+/** The organisation's transcriber as it is read back: whether it has a secret, never the secret.
+ *
+ * One per organisation and no name, because a flow's Transcribe step names none: which recogniser does the
+ * work is the organisation's setting rather than the flow's, so a published flow version holds no id to go
+ * stale when it is changed. A voice bot is named for the opposite reason — what a flow chooses there is
+ * which bot takes the call. */
+export interface Transcriber {
+  endpoint: string;
+  /** The host on its own: where a caller's voice goes, said as a fact rather than as a setting. */
+  host: string;
+  /** Whether a caller's audio may cross this address: over TLS, or to a loopback address written out. */
+  protected: boolean;
+  /** Without one, nothing can tell this transcriber's posts from a stranger's, and a posted transcript is
+   *  refused. */
+  has_secret: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** The transcriber, and what a transcribed call sends to it.
+ *
+ * **The sentences come from the server, deliberately, and this page prints them as they stand.** They
+ * describe what the code actually sends; a copy written in the browser is a copy that drifts from it. */
+export interface TranscriberSettingsRead {
+  /** Absent where the organisation has configured none, which is the ordinary state. */
+  transcriber?: Transcriber | null;
+  /** What a transcribed call sends to it. */
+  sends: string;
+  /** What asking for a summary sends as well, which is a second provider and a second decision. */
+  summary_sends: string;
+}
+
+/** The transcriber as it is set. Sent without a secret, or with an empty one, it keeps the stored one. */
+export interface TranscriberSettings {
+  endpoint: string;
+  secret: string | null;
+}
+
 /** How the connection to a mail server is protected. `plain` is refused to anything but loopback. */
 export type MailSecurity = "starttls" | "tls" | "plain";
 

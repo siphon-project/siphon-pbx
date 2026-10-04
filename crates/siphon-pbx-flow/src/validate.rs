@@ -496,7 +496,8 @@ fn check_own_mailboxes(
 /// *followed* by a transcript is fine: the flow asks for the audio back on the way into the Transcribe
 /// step and the tee taps the engine's own pipeline. What is still refused is the other order — a tee
 /// already running when the bot arrives — and it is refused as a *state* rather than as a pipeline
-/// choice. The engine's own words, read at 0.10.0 in `engine/takeover/anchor.rs`:
+/// choice. The engine's own words, still these at 0.11.0 — the pinned version — in
+/// `engine/takeover/anchor.rs`:
 ///
 /// > `ws-takeover-anchor-busy`: a recording, WebSocket tee, SIPREC subscription, DTMF block, echo or
 /// > lawful-interception delivery runs on the engine's pipeline for this call, and handing the leg to a
@@ -504,6 +505,12 @@ fn check_own_mailboxes(
 ///
 /// So the two cannot be on one call *at the same time*, which is a narrower claim than before and the
 /// reason this walk survived while its mirror image did not.
+///
+/// **Re-read at 0.11.0 when the tee was wired to a live call, and it holds in both directions.** A live
+/// tee still refuses a takeover (`engine/takeover.rs`, `ws-takeover-call-is-held`, which names a WebSocket
+/// tee among what it will not tear down), and a live takeover still refuses a tee (`engine/tee.rs`: "a
+/// WebSocket-takeover call (ws_uri) has no relay path to tee; use one or the other"). Checking the
+/// direction this walk actually guards would have proved only half of it.
 ///
 /// **Port-sensitive, and that is the whole point.** A Transcribe step leaves by `next` with a tee running
 /// or by `failed` with nothing attached, and only the first conflicts. Refusing everything downstream of

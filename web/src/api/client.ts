@@ -87,6 +87,8 @@ import type {
   Status,
   SystemInfo,
   Toggle,
+  TranscriberSettings,
+  TranscriberSettingsRead,
   Trunk,
   TrunkRegistration,
   TrunkSettings,
@@ -465,6 +467,15 @@ export const api = {
     create: (settings: VoiceBotSettings) => post<VoiceBot>("/voice-bots", settings),
     update: (id: string, settings: VoiceBotSettings) => put<VoiceBot>(`/voice-bots/${segment(id)}`, settings),
     remove: (id: string) => remove(`/voice-bots/${segment(id)}`),
+  },
+
+  /** The organisation's transcriber: where a transcribed call's audio is streamed, and the secret a
+   *  posted transcript is proved with. The secret goes in and never comes back out, and the answer carries
+   *  the sentences that say what crosses that address — so a page cannot show the host without them. */
+  transcriber: {
+    get: () => get<TranscriberSettingsRead>("/transcriber"),
+    set: (settings: TranscriberSettings) => put<TranscriberSettingsRead>("/transcriber", settings),
+    remove: () => remove("/transcriber"),
   },
 
   /** The AI providers an organisation configures for itself, and the voices on them. A provider's key

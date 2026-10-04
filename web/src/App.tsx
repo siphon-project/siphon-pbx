@@ -36,6 +36,7 @@ import { Tokens } from "./pages/Tokens";
 import { Trunks } from "./pages/Trunks";
 import { UnknownSite } from "./pages/UnknownSite";
 import { Users } from "./pages/Users";
+import { Transcription } from "./pages/Transcription";
 import { VoiceBots } from "./pages/VoiceBots";
 import { You } from "./pages/You";
 import { Link, match, navigate, useLocation } from "./router";
@@ -320,6 +321,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   else if (path.startsWith("/trunks")) page = <Trunks />;
   else if (path.startsWith("/ai-providers")) page = <AiProviders />;
   else if (path.startsWith("/voice-bots")) page = <VoiceBots />;
+  else if (path.startsWith("/transcription")) page = <Transcription />;
   else if (path.startsWith("/tokens")) page = <Tokens />;
   else if (path.startsWith("/settings")) page = <Settings me={me} />;
   else page = <Flows />;
