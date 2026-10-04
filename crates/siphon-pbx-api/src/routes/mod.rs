@@ -20,6 +20,7 @@ pub mod second_factor;
 pub mod system;
 pub mod toggles;
 pub mod tokens;
+pub mod transcription;
 pub mod trunks;
 pub mod users;
 pub mod voice;

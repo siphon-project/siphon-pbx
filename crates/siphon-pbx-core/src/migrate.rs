@@ -413,6 +413,15 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 42,
         sql: include_str!("../migrations/0044_feature_codes.sql"),
     },
+    Migration {
+        version: 45,
+        name: "transcribers",
+        // Expanding: two new tables and nothing touched. An older release writes no row in either and
+        // reads neither, so it transcribes nothing — which is what every release before this one did.
+        // `compatible_from` stays at 42.
+        compatible_from: 42,
+        sql: include_str!("../migrations/0045_transcribers.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

@@ -605,6 +605,15 @@ pub fn router(state: AppState) -> Router {
                 .put(routes::voice::update)
                 .delete(routes::voice::delete),
         )
+        // The organisation's transcriber: one per organisation, because a Transcribe step names none.
+        // Its secret goes in and never comes back out, and the answer carries the sentences that say
+        // what a transcribed call sends to it — so a console cannot show the address without them.
+        .route(
+            "/transcriber",
+            get(routes::transcription::get)
+                .put(routes::transcription::set)
+                .delete(routes::transcription::remove),
+        )
         .route("/calls", get(routes::calls::list))
         .route("/calls/{id}/transcript", get(routes::calls::transcript))
         .route("/captures", get(routes::captures::list))
@@ -687,9 +696,29 @@ pub fn router(state: AppState) -> Router {
         )
         .layer(DefaultBodyLimit::max(routes::voice::MAX_REPORT_BYTES));
 
+    // What a transcriber fetches and posts to. Outside `/api/v1` and outside the X-Requested-With gate for
+    // the same reason the voice routes are: the thing calling these is a service the organisation runs.
+    // Not site-resolved either — the session token says which organisation the call belongs to.
+    //
+    // A router of its own rather than two more routes on `voice`, because the body limit is three orders
+    // of magnitude larger: a bot's report is a few fields and a whole call's transcript is not.
+    let transcription = Router::new()
+        .route(
+            "/transcription/sessions/{token}",
+            get(routes::transcription::brief),
+        )
+        .route(
+            "/transcription/sessions/{token}/transcript",
+            post(routes::transcription::transcript),
+        )
+        .layer(DefaultBodyLimit::max(
+            routes::transcription::MAX_TRANSCRIPT_BYTES,
+        ));
+
     let mut top = Router::new()
         .nest("/api/v1", api)
         .merge(voice)
+        .merge(transcription)
         .merge(mcp)
         .merge(well_known)
         .merge(provisioning);
