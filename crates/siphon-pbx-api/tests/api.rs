@@ -3788,6 +3788,136 @@ fn override_line(toggle: &str) -> Value {
 }
 
 #[tokio::test]
+async fn a_feature_code_is_claimed_changed_and_given_up_and_is_never_another_organisations() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+
+    let toggle = office
+        .json(
+            "POST",
+            "/api/v1/toggles",
+            json!({ "name": "Night service", "on": false }),
+        )
+        .await
+        .body["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/feature-codes",
+            json!({
+                "code": "*72",
+                "name": "Night service on",
+                "action": { "kind": "set_toggle", "toggle": toggle, "state": "on" }
+            }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["code"], "*72");
+    assert_eq!(created.body["action"]["kind"], "set_toggle");
+    assert_eq!(created.body["action"]["state"], "on");
+    assert_eq!(created.body["confirmation"], json!(null));
+
+    // A code that is not one is refused before anything is stored, naming what to do instead.
+    let refused = office
+        .json(
+            "POST",
+            "/api/v1/feature-codes",
+            json!({
+                "code": "72",
+                "name": "Not a code",
+                "action": { "kind": "set_toggle", "toggle": toggle, "state": "on" }
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    // The refusal says what to do rather than only that it was wrong, which is what an operator typing
+    // into the form reads back.
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains('*') && message.contains('#')),
+        "{}",
+        refused.body
+    );
+
+    // Changed in place. The code carries a `*`, so the path has to be escaped — if it were not, this
+    // call would reach a different route or none at all, which is why the client escapes it too.
+    let changed = office
+        .json(
+            "PUT",
+            "/api/v1/feature-codes/%2A72",
+            json!({
+                "code": "*72",
+                "name": "Night service",
+                "action": { "kind": "set_toggle", "toggle": toggle, "state": "flip" }
+            }),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(changed.body["action"]["state"], "flip");
+
+    // The organisation's own list shows it, and the other organisation's shows nothing: a code is its
+    // organisation's, which is the whole reason it is not stored as a flow number.
+    let listed = office.get("/api/v1/feature-codes").await;
+    assert_eq!(listed.body.as_array().expect("a list").len(), 1);
+    assert_eq!(listed.body[0]["code"], "*72");
+    assert_eq!(other.get("/api/v1/feature-codes").await.body, json!([]));
+
+    // And the other organisation cannot reach this one's by its code either.
+    let strangers = other
+        .json(
+            "PUT",
+            "/api/v1/feature-codes/%2A72",
+            json!({
+                "code": "*72",
+                "name": "Theirs now",
+                "action": { "kind": "set_toggle", "toggle": toggle, "state": "on" }
+            }),
+        )
+        .await;
+    assert_eq!(
+        strangers.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        strangers.body
+    );
+
+    // Claiming it is in the organisation's own audit log, under the code rather than under a name, so a
+    // code that was claimed and given up again is still legible afterwards.
+    let log = office.get("/api/v1/audit").await;
+    assert!(
+        log.body
+            .as_array()
+            .expect("a log")
+            .iter()
+            .any(|entry| entry["action"] == "feature-code.created" && entry["subject"] == "*72"),
+        "{}",
+        log.body
+    );
+
+    let gone = office.delete("/api/v1/feature-codes/%2A72").await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT, "{}", gone.body);
+    assert_eq!(office.get("/api/v1/feature-codes").await.body, json!([]));
+
+    // The override it flipped is left exactly as it was: giving up a code is not deleting a switch.
+    assert_eq!(
+        office.get("/api/v1/toggles").await.body[0]["name"],
+        "Night service"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn every_toggle_names_the_flows_of_its_own_organisation_that_use_it() {
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;
@@ -10986,7 +11116,8 @@ fn organisation_routes() -> Vec<(&'static str, String)> {
             .replace("{number}", "299")
             .replace("{version}", "1")
             .replace("{id}", "00000000-0000-4000-8000-000000000000")
-            .replace("{message}", "00000000-0000-4000-8000-000000000001");
+            .replace("{message}", "00000000-0000-4000-8000-000000000001")
+            .replace("{code}", "*999");
         assert!(!filled.contains('{'), "an unfilled parameter in {path}");
         for method in ["get", "post", "put", "delete"] {
             let call = format!("{method}(");

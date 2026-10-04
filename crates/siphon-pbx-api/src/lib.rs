@@ -514,6 +514,14 @@ pub fn router(state: AppState) -> Router {
             put(routes::toggles::update).delete(routes::toggles::delete),
         )
         .route(
+            "/feature-codes",
+            get(routes::feature_codes::list).post(routes::feature_codes::create),
+        )
+        .route(
+            "/feature-codes/{code}",
+            put(routes::feature_codes::update).delete(routes::feature_codes::delete),
+        )
+        .route(
             "/queues",
             get(routes::queues::list).post(routes::queues::create),
         )

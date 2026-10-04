@@ -5,6 +5,7 @@ pub mod audit;
 pub mod calls;
 pub mod captures;
 pub mod extensions;
+pub mod feature_codes;
 pub mod flows;
 pub mod mail;
 pub mod mailboxes;
