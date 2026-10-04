@@ -204,6 +204,22 @@ pub struct Notifier {
     token: String,
 }
 
+/// What became of a push whose answer the caller has to act on.
+///
+/// The public counterpart of the private `PushError`, for the busy-lamp push, whose caller is in another crate
+/// and has to drop a subscription siphon-sip says is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pushed {
+    /// The script sent the NOTIFY.
+    Sent,
+    /// siphon-sip does not hold that dialog any more, so the subscription is over and the index entry
+    /// should go with it. Not an error: a phone that stopped refreshing reaches this every time.
+    Gone,
+    /// The hop itself failed, or the script refused. Worth a log and nothing else — the subscription is
+    /// still live and its next refresh carries the current state anyway.
+    Failed(String),
+}
+
 /// Why a push did not reach the dialog.
 #[derive(Debug)]
 enum PushError {
@@ -253,6 +269,46 @@ impl Notifier {
             // whether the phone went away or siphon-sip restarted.
             404 | 410 => Err(PushError::Gone),
             other => Err(PushError::Failed(format!("answered {other}"))),
+        }
+    }
+
+    /// Ask siphon-sip's script to send a dialog-info document as a NOTIFY on `dialog`.
+    ///
+    /// The busy-lamp half of the same hop. It lives beside the message-waiting push because the hop is
+    /// one thing — one address, one shared token, one hand-written POST — and splitting it would mean two
+    /// copies of the transport below. The route and the body type differ because they are different event
+    /// packages; everything else is shared.
+    ///
+    /// Public, unlike its sibling, because what acts on the answer is the control adapter in another
+    /// crate: a dialog siphon-sip no longer holds has to be dropped from the index, and only the caller
+    /// knows which extension it was watching.
+    pub async fn notify_dialog_state(&self, dialog: &str, body: &str) -> Pushed {
+        let payload = serde_json::json!({
+            "body": body,
+            "content_type": crate::dialog_info::CONTENT_TYPE,
+        })
+        .to_string();
+        let request = format!(
+            "POST /dialog-state/{dialog} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             Authorization: Bearer {}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{payload}",
+            self.address,
+            self.token,
+            payload.len()
+        );
+        match tokio::time::timeout(PUSH_TIMEOUT, self.exchange(request)).await {
+            Err(_) => Pushed::Failed(format!("no answer within {PUSH_TIMEOUT:?}")),
+            Ok(Err(error)) => Pushed::Failed(error.to_string()),
+            Ok(Ok(status)) => match status {
+                200..=299 => Pushed::Sent,
+                // The script answers 404 for a dialog siphon-sip does not hold: the subscription is
+                // over, whether the phone went away or siphon-sip restarted.
+                404 | 410 => Pushed::Gone,
+                other => Pushed::Failed(format!("answered {other}")),
+            },
         }
     }
 

@@ -19,6 +19,8 @@ pub mod config;
 pub mod cose;
 pub mod counts;
 pub mod db;
+pub mod dialog_info;
+pub mod dialog_presence;
 pub mod directory;
 pub mod error;
 pub mod extensions;
