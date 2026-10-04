@@ -169,6 +169,15 @@ impl CallControl for LiveCall {
         })
     }
 
+    fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .reject_refer(code, Some(reason))
+                .await
+                .map_err(verb_error)
+        })
+    }
+
     fn detach_bot(&self) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
@@ -507,6 +516,35 @@ fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
         SipEvent::WsBridgeEnded => event
             .ws_bridge_ended()
             .and_then(|bridge| bridge_ended(&bridge.reason)),
+        // A phone pressed transfer: siphon-sip is holding its REFER un-answered and waiting for
+        // `accept_refer` or `reject_refer`. **There is a three-second deadline on the answer**
+        // (`control.limits.handoff_deadline_ms`), after which siphon-sip declines it `603` itself, so
+        // nothing on this path waits for anything.
+        //
+        // Typed, which is this function's whole subject: the SDK has carried this variant since 0.5.0
+        // and still does at 0.7.0, with `TransferRequestedPayload` byte-identical across the bump.
+        SipEvent::TransferRequested => match event.transfer_requested() {
+            Some(payload) => Some(CallInput::TransferRequested(crate::transfer::Requested {
+                refer_to: payload.refer_to,
+                attended: payload.replaces.is_some(),
+                from_tag: payload.from_tag,
+            })),
+            // The event arrived and could not be read, which is still a phone waiting on an answer.
+            // Reported as a transfer naming nobody rather than dropped, so the actor declines it in
+            // milliseconds instead of leaving it to the deadline.
+            None => {
+                tracing::warn!(
+                    channel,
+                    %event.payload,
+                    "a phone asked for a transfer and the request could not be read; declining it"
+                );
+                Some(CallInput::TransferRequested(crate::transfer::Requested {
+                    refer_to: String::new(),
+                    attended: false,
+                    from_tag: None,
+                }))
+            }
+        },
         SipEvent::Other(name) if name == "RecordingFinished" => {
             Some(CallInput::RecordingFinished {
                 recording_id: event
@@ -1391,6 +1429,69 @@ mod tests {
             input_for(&failed, "channel-1"),
             Some(CallInput::RingUnavailable { code: Some(480) }),
             "a DialFailed must reach the flow, or the call is left with nothing driving it"
+        );
+    }
+
+    /// A phone pressing transfer reaches the flow's side through the mapping the rail really uses.
+    ///
+    /// **This is the test that stops the arm being lost in a merge, and it exists because nothing else
+    /// would notice.** The actor's own transfer tests script a `CallInput::TransferRequested` straight
+    /// into the mailbox, so they pass identically with this arm deleted — the fault this function's doc
+    /// comment describes, in a third shape. Driven through `event()` so it exercises the wire name, the
+    /// variant it parses to and the arm, rather than any one of the three.
+    #[test]
+    fn a_phone_pressing_transfer_reaches_the_flow_through_the_mapping_the_rail_really_uses() {
+        // Upstream's own `TransferRequestedPayload` field names, which are byte-identical at 0.5.0 and
+        // 0.7.0: `refer_to`, `replaces`, `from_tag`.
+        let blind = event(
+            "TransferRequested",
+            serde_json::json!({"refer_to": "sip:203@office.test", "from_tag": "caller-tag"}),
+        );
+        assert!(
+            !matches!(blind.kind, SipEvent::Other(_)),
+            "TransferRequested is a typed event in the pinned SDK"
+        );
+        assert_eq!(
+            input_for(&blind, "channel-1"),
+            Some(CallInput::TransferRequested(crate::transfer::Requested {
+                refer_to: "sip:203@office.test".to_owned(),
+                attended: false,
+                from_tag: Some("caller-tag".to_owned()),
+            })),
+            "a REFER must reach the actor, or the phone waits out the decision deadline for a 603 \
+             nobody decided"
+        );
+
+        // A Refer-To carrying a Replaces is the same event and a different transfer, and the one field
+        // that says so is read rather than the triple, which no arm can act on.
+        let attended = event(
+            "TransferRequested",
+            serde_json::json!({
+                "refer_to": "sip:203@office.test",
+                "from_tag": "caller-tag",
+                "replaces": {
+                    "call_id": "consult@office.test",
+                    "from_tag": "their-tag",
+                    "to_tag": "our-tag"
+                }
+            }),
+        );
+        let Some(CallInput::TransferRequested(requested)) = input_for(&attended, "channel-1") else {
+            panic!("an attended REFER must reach the actor too");
+        };
+        assert!(requested.attended, "the Replaces must be seen");
+
+        // And one that cannot be read is still delivered, because the phone is waiting either way: a
+        // transfer naming nobody, which the actor declines at once rather than leaving to the deadline.
+        let unreadable = event("TransferRequested", serde_json::json!({"nothing": true}));
+        assert_eq!(
+            input_for(&unreadable, "channel-1"),
+            Some(CallInput::TransferRequested(crate::transfer::Requested {
+                refer_to: String::new(),
+                attended: false,
+                from_tag: None,
+            })),
+            "an unreadable transfer request must still be answered"
         );
     }
 

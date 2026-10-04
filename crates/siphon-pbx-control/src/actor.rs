@@ -97,6 +97,14 @@ pub enum CallInput {
     /// The bot reported what it made of the conversation. Untrusted: the executor checks it against the
     /// block's declared options before routing anything.
     VoiceReported { report: VoiceReport },
+    /// A phone pressed transfer: siphon-sip is holding its `REFER` un-answered and waiting to be told
+    /// what to do with it.
+    ///
+    /// **Not a flow event, and it never reaches the executor.** A call that two parties are on is past
+    /// its flow — the executor parks at its connected phase and the flow has no say in what the people
+    /// on the call then do — so this is answered by the call's actor beside the flow rather than
+    /// through it. It leaves the call exactly as it was, whichever way it is answered.
+    TransferRequested(crate::transfer::Requested),
 }
 
 /// A call siphon-sip handed over, read and ready for its actor.
@@ -427,6 +435,15 @@ pub async fn run(
                         );
                         continue;
                     }
+                    // A phone asked to transfer the call. Answered here and not handed to the flow: a
+                    // connected call is past its flow, and the answer leaves the call untouched either
+                    // way, so there is no flow state to move and nothing for the executor to decide.
+                    Some(CallInput::TransferRequested(requested)) => {
+                        calling
+                            .answer_the_transfer(requested, caller_extension.as_ref(), directory.as_ref())
+                            .await;
+                        continue;
+                    }
                     Some(CallInput::RecordingFinished { failed: true, .. }) => Event::CommandFailed {
                         reason: "the media engine could not finish the voicemail recording".to_owned(),
                     },
@@ -637,6 +654,63 @@ impl Calling<'_> {
             WhenAnswered::BridgeOntoTheCallersAnchor
         } else {
             WhenAnswered::ConnectTheWaitingCaller
+        }
+    }
+
+    /// Answer the REFER a phone is waiting on.
+    ///
+    /// **Answering is the whole of what this must not fail to do.** siphon-sip holds the REFER
+    /// un-answered for `control.limits.handoff_deadline_ms` — three seconds, as this deployment renders
+    /// it — and then declines it `603` with nothing said about why. So every path here sends a final
+    /// response, and every path logs the cause: a transfer that failed and left no trace of having been
+    /// asked for is the state this replaced.
+    ///
+    /// The decision itself is [`crate::transfer::verdict`], which is pure and reads no database — the
+    /// registrar was asked who is calling when the call started, and the directory snapshot came with
+    /// the flow. A REFER is therefore not a way to make this process do a query, and the decision
+    /// cannot run out of deadline.
+    ///
+    /// No arm accepts one in this release. Which arm refused, and what it was waiting on upstream, is
+    /// [`crate::transfer::Unserved`].
+    async fn answer_the_transfer(
+        &mut self,
+        requested: crate::transfer::Requested,
+        caller_extension: Option<&ExtensionId>,
+        directory: &StaticDirectory,
+    ) {
+        let referrer = crate::transfer::Referrer {
+            origin: self.caller_origin,
+            extension: caller_extension,
+        };
+        let verdict = crate::transfer::verdict(&requested, &referrer, directory);
+        // One line, at info, carrying what was asked and why it was refused. A phone's user is
+        // standing there having pressed a button that did nothing, so this is the line that says what
+        // happened; at debug it would be absent on exactly the deployment somebody is asking about.
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            refer_to = requested.refer_to,
+            attended = requested.attended,
+            referring_extension = caller_extension.map(ExtensionId::as_str),
+            referring_dialog = requested.from_tag.as_deref(),
+            code = verdict.code(),
+            why = verdict.why(),
+            "a phone asked to transfer this call and it was declined"
+        );
+        if let Err(error) = self
+            .control
+            .reject_refer(verdict.code(), verdict.reason())
+            .await
+        {
+            // The phone is owed an answer and did not get ours. Not the call's problem — the call
+            // itself is untouched and the parties are still talking — so it is logged and the call
+            // carries on; siphon-sip's own deadline is the backstop that answers the phone.
+            tracing::warn!(
+                sip_call_id = self.sip_call_id,
+                %error,
+                code = verdict.code(),
+                "declining the transfer failed; siphon-sip's own decision deadline will answer the \
+                 phone instead"
+            );
         }
     }
 
@@ -1862,6 +1936,14 @@ impl Calling<'_> {
             Some(CallInput::VoiceBotAttached { .. }) => Event::CommandFailed {
                 reason: "unexpected voice bridge notification".to_owned(),
             },
+            // The same, and the same reason it is not simply ignored: the arm that answers a transfer
+            // intercepts this unconditionally, so arriving here is an invariant broken rather than an
+            // event to absorb. It is loud for that, even though the cost on a connected call is the
+            // call — which is what the two arms above cost too, and quietly dropping a party's REFER
+            // while telling nobody is how a transfer came to fail in silence in the first place.
+            Some(CallInput::TransferRequested(_)) => Event::CommandFailed {
+                reason: "a transfer request reached the flow".to_owned(),
+            },
             None => Event::CommandFailed {
                 reason: "the control connection closed".to_owned(),
             },
@@ -2470,6 +2552,11 @@ mod tests {
         /// names the media profile, and since siphon-sip 1.12.0 the attach names one too.
         AttachBot(CallerOrigin, String),
         DetachBot,
+        /// The final response a phone's transfer request was declined with, and the reason phrase
+        /// beside it. Both are carried: the status is the decision, and the phrase is the only thing on
+        /// the wire that distinguishes our answer from the `603 Decline` siphon-sip sends itself when
+        /// the decision deadline expires.
+        RejectRefer(u16, &'static str),
     }
 
     /// What a scripted ring leads to, delivered as the ring event after a successful dial.
@@ -2530,6 +2617,18 @@ mod tests {
         /// What the bot does once the engine has its socket, delivered as this call's inputs. Nothing
         /// said means a bot that takes the call and never reports.
         after_bot: Vec<CallInput>,
+        /// What happens on the call once a ring has answered and the two parties are talking,
+        /// delivered in order between the answer and the caller's hang-up.
+        ///
+        /// Its own hook rather than `preload` or `branches`, because the phase is the point: the flow
+        /// has parked, the executor is driving nothing, and the only things that still act on the call
+        /// are the people on it. A transfer arrives exactly there, and `preload` would deliver it
+        /// before the dial had even been placed.
+        while_connected: Vec<CallInput>,
+        /// The rail refuses to carry the decline of a transfer. Its own field because the call must
+        /// survive it: the phone goes unanswered by us and siphon-sip's own deadline answers it, which
+        /// is not the call's problem and must not be made into one.
+        reject_refer: Option<VerbError>,
     }
 
     struct FakeControl {
@@ -2547,6 +2646,8 @@ mod tests {
         dial: Result<(), VerbError>,
         ring: Option<RingResult>,
         branches: Vec<CallInput>,
+        while_connected: Vec<CallInput>,
+        reject_refer: Result<(), VerbError>,
         answer_with_bot: Result<(), VerbError>,
         attach_bot: Result<(), VerbError>,
         detach_bot: Result<(), VerbError>,
@@ -2570,6 +2671,8 @@ mod tests {
                 dial: plan.dial.clone().map_or(Ok(()), Err),
                 ring: plan.ring,
                 branches: plan.branches.clone(),
+                while_connected: plan.while_connected.clone(),
+                reject_refer: plan.reject_refer.clone().map_or(Ok(()), Err),
                 answer_with_bot: plan.answer_with_bot.clone().map_or(Ok(()), Err),
                 attach_bot: plan.attach_bot.clone().map_or(Ok(()), Err),
                 detach_bot: plan.detach_bot.clone().map_or(Ok(()), Err),
@@ -2718,6 +2821,16 @@ mod tests {
         fn answer_anchored(&self, caller: CallerOrigin) -> VerbFuture<'_> {
             self.record(Verb::Answer(caller));
             self.settle(self.answer.clone())
+        }
+
+        fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_> {
+            self.record(Verb::RejectRefer(code, reason));
+            // Deliberately **not** through `settle`: declining a transfer leaves the call exactly as it
+            // was, so a fake that delivered the call's end on a refusal here would be modelling
+            // something the rail does not do — and would hide the very thing the refusal test asserts,
+            // that the call survives.
+            let result = self.reject_refer.clone();
+            Box::pin(async move { result })
         }
 
         fn play(&self, path: String) -> VerbFuture<'_> {
@@ -2869,7 +2982,13 @@ mod tests {
             let follow: Vec<CallInput> = if result.is_ok() {
                 let mut follow = self.branches.clone();
                 match self.ring {
-                    Some(RingResult::Answered) => follow.extend([CallInput::RingAnswered, bye()]),
+                    Some(RingResult::Answered) => {
+                        follow.push(CallInput::RingAnswered);
+                        // Then whatever the two parties do while they are talking, before the caller
+                        // hangs up. A transfer lands here and nowhere else.
+                        follow.extend(self.while_connected.clone());
+                        follow.push(bye());
+                    }
                     Some(other) => follow.push(other.input()),
                     None => {}
                 }
@@ -3023,6 +3142,18 @@ mod tests {
         /// The trunk's carrier takes only these diversion headers.
         fn taking_diversion_headers(mut self, headers: DiversionHeaders) -> Self {
             self.diversion_headers = headers;
+            self
+        }
+
+        /// The call was placed by a phone with a live registration that is **not** one of this
+        /// organisation's extensions — a phone of the other organisation on the same deployment.
+        ///
+        /// Spelled out rather than left to the default, which happens to be this, because it is the one
+        /// state `CallerOrigin` alone cannot distinguish from one of our own phones: it is a registered
+        /// phone to the media relay and a stranger to these extensions.
+        fn placed_by_a_phone_of_another_organisation(mut self) -> Self {
+            self.caller = CallerOrigin::RegisteredPhone;
+            self.caller_extension = None;
             self
         }
 
@@ -5437,6 +5568,211 @@ mod tests {
         );
         assert!(finished.rejects.is_empty(), "{:?}", finished.rejects);
         assert_eq!(finished.summary.final_code, Some(200));
+    }
+
+    /// A phone pressing transfer on a call that is up, as the control plane delivers it.
+    fn pressed_transfer(refer_to: &str) -> CallInput {
+        CallInput::TransferRequested(crate::transfer::Requested {
+            refer_to: refer_to.to_owned(),
+            attended: false,
+            from_tag: Some("caller-tag".to_owned()),
+        })
+    }
+
+    /// The statuses a call's transfer requests were declined with, in order.
+    fn declines(finished: &Finished) -> Vec<(u16, &'static str)> {
+        finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::RejectRefer(code, reason) => Some((*code, *reason)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A call that one of the organisation's phones placed, answered, and then transferred.
+    async fn transferred(resolver: FakeResolver, refer_to: &str) -> Finished {
+        run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                while_connected: vec![pressed_transfer(refer_to)],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await
+    }
+
+    /// The entitlement gate, with the control that keeps it from being a placebo.
+    ///
+    /// No transfer is carried out in this release, so "a party that may not transfer is refused" is
+    /// true of every input and would pass with the gate deleted. What distinguishes the two is the
+    /// status: a phone of the organisation gets past entitlement and is refused for the capability
+    /// (`603`), a carrier is refused for *being* a carrier (`403`). Delete the entitlement arm in
+    /// `transfer::verdict` and both become one status, and this fails on the comparison rather than on
+    /// either half alone.
+    ///
+    /// A carrier asking us to transfer a call is asking this PBX to place one, which is the same
+    /// question the outbound gate answers — so it is answered the same way, from the registrar.
+    #[tokio::test]
+    async fn a_phone_of_the_organisation_may_ask_to_transfer_a_call_where_a_carrier_may_not() {
+        let ours = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
+            "sip:201@office.test",
+        )
+        .await;
+        let carrier = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow())).called_in_from_elsewhere(),
+            "sip:201@office.test",
+        )
+        .await;
+
+        assert_eq!(declines(&ours), vec![(603, "Transfer Not Available")]);
+        assert_eq!(declines(&carrier), vec![(403, "Transfer Forbidden")]);
+        assert_ne!(
+            declines(&ours),
+            declines(&carrier),
+            "the two must not be answered alike, or no test here can tell the entitlement gate from \
+             the capability refusal"
+        );
+    }
+
+    /// The same pair for a registered phone of the *other* organisation on this deployment.
+    ///
+    /// This is the arm a gate written as `origin == CallerOrigin::RegisteredPhone` would let through:
+    /// that phone is a registered phone in exactly the sense the media relay means, and differs only in
+    /// having no extension in *this* organisation. Paired with our own phone's answer for the same
+    /// reason as above.
+    #[tokio::test]
+    async fn a_registered_phone_of_another_organisation_may_not_transfer_this_organisations_call() {
+        let theirs = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by_a_phone_of_another_organisation(),
+            "sip:201@office.test",
+        )
+        .await;
+        let ours = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
+            "sip:201@office.test",
+        )
+        .await;
+        assert_eq!(declines(&theirs), vec![(403, "Transfer Forbidden")]);
+        assert_eq!(declines(&ours), vec![(603, "Transfer Not Available")]);
+    }
+
+    /// Transferring to a number the organisation does not own is a call out, and is refused as such.
+    ///
+    /// Beside the extension case in the same test, because the two refusals carry the same status and
+    /// only differ in which upstream gap they are waiting on: asserting one alone would not show that
+    /// the classification runs at all.
+    #[tokio::test]
+    async fn a_transfer_out_and_a_transfer_to_an_extension_are_both_declined_for_now() {
+        for refer_to in ["sip:201@office.test", "sip:+15550199@office.test"] {
+            let finished = transferred(
+                FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
+                refer_to,
+            )
+            .await;
+            assert_eq!(
+                declines(&finished),
+                vec![(603, "Transfer Not Available")],
+                "{refer_to}"
+            );
+        }
+    }
+
+    /// Declining a transfer leaves the call exactly as it was, and the **absence of a `BYE`** is what
+    /// proves the request never reached the flow.
+    ///
+    /// Which assertion here is load-bearing was measured rather than reasoned about, and the first
+    /// answer was wrong. `event_for` turns a transfer request into `CommandFailed`, and on a connected
+    /// call that pushes `Command::Hangup`. It does **not** change the outcome: the call connected and
+    /// `Outcome::Answered` was already set, and the executor's connected arm keeps it — so with the
+    /// interception removed this call still records `Answered` / `Flow(Answered)` and only grows a
+    /// `Verb::Hangup`. An outcome assertion alone would therefore have passed with the interception
+    /// deleted, which is the placebo shape. The `Hangup` assertion is the discriminator; the outcome
+    /// assertions stay beside it because they guard the other direction — a transfer that ends a
+    /// working call as a flow error.
+    #[tokio::test]
+    async fn declining_a_transfer_leaves_the_call_up_without_hanging_it_up() {
+        let finished = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
+            "sip:201@office.test",
+        )
+        .await;
+        assert_eq!(declines(&finished).len(), 1);
+        // The discriminator: handing the request to the flow instead of answering it here costs the
+        // two parties their call.
+        assert!(
+            !finished.verbs.contains(&Verb::Hangup),
+            "a declined transfer must not hang the call up: {:?}",
+            finished.verbs
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(&record.outcome, Outcome::Answered { by } if by.as_str() == "201"),
+            "a declined transfer must leave the call answered, not end it: {:?}",
+            record.outcome
+        );
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Answered),
+            "{:?}",
+            finished.summary.ending
+        );
+        // And no final response was sent to the caller on account of it.
+        assert!(finished.rejects.is_empty(), "{:?}", finished.rejects);
+    }
+
+    /// The rail refusing to carry the decline is not the call's problem.
+    ///
+    /// The phone is then answered by siphon-sip's own decision deadline instead of by us — worse for
+    /// whoever pressed the button, and no reason at all to end a call two people are talking on.
+    #[tokio::test]
+    async fn a_decline_the_rail_refuses_is_logged_and_the_call_carries_on() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                while_connected: vec![pressed_transfer("sip:201@office.test")],
+                reject_refer: Some(VerbError::Refused {
+                    code: "invalid_state".to_owned(),
+                    message: "no pending transfer for this call".to_owned(),
+                }),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        // It was attempted, and the call ended the way it would have without the transfer at all.
+        assert_eq!(declines(&finished), vec![(603, "Transfer Not Available")]);
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Answered),
+            "{:?}",
+            finished.summary.ending
+        );
+    }
+
+    /// A transfer request that arrived unreadable is still answered, and at once.
+    ///
+    /// The adapter turns one into a request naming nobody rather than dropping it, because the phone is
+    /// waiting either way and three seconds of silence is the thing being replaced.
+    #[tokio::test]
+    async fn a_transfer_request_that_names_nobody_is_answered_rather_than_left_to_the_deadline() {
+        let finished = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
+            "",
+        )
+        .await;
+        assert_eq!(declines(&finished), vec![(400, "Transfer Target Missing")]);
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
     }
 
     #[tokio::test]

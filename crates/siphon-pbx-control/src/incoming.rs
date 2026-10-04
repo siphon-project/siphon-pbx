@@ -161,7 +161,11 @@ fn uri_host(uri: &str) -> Option<String> {
 
 /// The user part of a sip, sips or tel URI: `Some(None)` when the URI has none, `None` when it is a
 /// URI of another kind.
-fn uri_user(uri: &str) -> Option<Option<String>> {
+///
+/// Shared with [`crate::transfer`], which reads a `Refer-To` with it: a transfer target is named the
+/// same way a dialled number is, and reading it a second way is how the two would come to disagree
+/// about a percent-encoded `+` or a user parameter.
+pub(crate) fn uri_user(uri: &str) -> Option<Option<String>> {
     let (scheme, rest) = uri.split_once(':')?;
     if scheme.eq_ignore_ascii_case("tel") {
         let number = rest.split(';').next().unwrap_or_default();

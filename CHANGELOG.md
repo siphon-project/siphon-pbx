@@ -8,6 +8,37 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A phone that presses transfer is answered at once instead of failing silently.** A desk phone transfers a
+  call by sending a `REFER`, which siphon-sip holds un-answered while it waits to be told what to do with it.
+  siphon-pbx answered neither way, so the request sat for the three-second decision deadline and was then
+  declined on our behalf — three seconds of nothing on the phone, and no trace in siphon-pbx's own log that a
+  transfer had been asked for at all. Now the request is read, the asking party is authorised, the target is
+  resolved, and the `REFER` is answered in milliseconds with a line saying what was wanted and why it was
+  refused.
+
+  **Who may ask is settled exactly as it is for a call out: by the connection the signalling arrived on.** A
+  transfer target may be a chargeable destination, so a transfer is an outbound call somebody pays for and is
+  gated the same way rather than through a second set of rules. Nothing the asking party writes is read —
+  not the `From`, not the Request-URI host, not the `Referred-By` — because all three are the sender's to
+  choose. A party with no live registration behind its source is refused `403`, and so is a registered phone
+  belonging to a *different* organisation on the same deployment: that phone is a registered phone to the
+  media relay and a stranger to this organisation's extensions, and the two are told apart by extension
+  rather than by registration alone. The decision reads no database, so a `REFER` is not a way to make the
+  process do a query, and it cannot run out of deadline.
+
+  **No transfer is carried out yet, and the refusal says so with its own status.** Every shape of it is
+  blocked in siphon-sip 1.12.0 — a `REFER` on the leg of a call the phone *answered* is declined before a
+  controller is told about it; the transfer verbs take a target URI with no address-of-record form, so they
+  cannot reach a phone registered over a stream transport, which is every phone here; the leg a transfer
+  dials presents the referring extension rather than the trunk's identity, and goes round the organisation's
+  outbound flow; and an attended transfer's `Replaces` is never resolved against the dialog siphon-sip is
+  itself hosting. All four are specced upstream. A party that is entitled to transfer is refused `603`
+  against the `403` above, so the two are distinguishable on the wire — which is also what keeps a test of
+  the refusal from passing against a release that answers nothing. The reason phrase is deliberately not
+  siphon-sip's own `Decline`, so a capture says which of the two answered.
+
+  Declining leaves the call exactly as it was; the two parties keep talking and the flow is untouched.
+
 - **What a carrier is offered for its media now comes from its own trunk, not from who is calling.** A call
   out is anchored at the media relay under one profile that describes both parties, and until now that whole
   profile was chosen by caller origin alone: one for a caller that is one of the organisation's own phones

@@ -205,6 +205,23 @@ pub trait CallControl: Send + Sync + 'static {
     /// interception runs on the pipeline (`ws-takeover-anchor-busy`), because handing the leg away would
     /// stop it silently.
     fn attach_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_>;
+    /// Decline the REFER a phone is waiting on, with this final response.
+    ///
+    /// A transfer a phone asks for reaches siphon-pbx as a pending REFER that siphon-sip holds
+    /// un-answered; it is **this verb or nothing**, because a controller that answers neither has the
+    /// REFER declined `603 Decline` for it when the decision deadline expires — three seconds of
+    /// silence on the phone and not a word in our own log about a transfer having been asked for.
+    /// Which is what every transfer from every phone used to get. See [`crate::transfer`] for the
+    /// decision this carries out and for why no release yet accepts one.
+    ///
+    /// `reason` rides the status line, and it is deliberately not siphon-sip's own `"Decline"`: the two
+    /// are otherwise the same response, so a distinct phrase is the only thing on the wire that
+    /// distinguishes a decision from a deadline.
+    ///
+    /// Refused `not_found` when no REFER is pending — already decided, already timed out, or the call
+    /// is gone. That is not an error to act on: the phone has its answer either way, and the one thing
+    /// a late second answer must not do is put a second final response on a transaction that is over.
+    fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_>;
     /// Take the bot off the call and put the caller back on the media engine's own pipeline, so prompts,
     /// keypresses, recording and a dial work on it again.
     ///
