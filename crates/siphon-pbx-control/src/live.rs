@@ -1476,7 +1476,8 @@ mod tests {
                 }
             }),
         );
-        let Some(CallInput::TransferRequested(requested)) = input_for(&attended, "channel-1") else {
+        let Some(CallInput::TransferRequested(requested)) = input_for(&attended, "channel-1")
+        else {
             panic!("an attended REFER must reach the actor too");
         };
         assert!(requested.attended, "the Replaces must be seen");
