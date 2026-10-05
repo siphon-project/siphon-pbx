@@ -8,6 +8,56 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A transcriber this PBX runs itself, beside one somebody else runs.** The transcription page asked for a
+  `wss://` address somebody else operates, which made transcription something only a deployment with a
+  second service could have. Transcription now has the two-kind shape a voice bot has had since migration
+  0042: an `endpoint` transcriber is what every one was — a WebSocket somebody else serves, reached at its
+  address, proving itself with its secret — and a `hosted` one is run by this deployment, in the voice
+  runtime that already runs a hosted bot, with no address and no secret of its own.
+
+  **Neither kind is the real one, and the endpoint kind loses nothing** — not a column, not a check, not a
+  default. A flow's Transcribe step cannot tell them apart, because it names no transcriber at all; nor can
+  anything on the path that starts a transcription, which asks where to dial and is handed one answer or the
+  other. A `PUT` that names no kind is an endpoint transcriber, which is the body every client sent before
+  this.
+
+  **A hosted transcriber holds no credential, and that is the point of the shape.** It names one of the
+  organisation's own recognisers — a row in `ai_models`, which already holds one sealed key per provider —
+  and the key is opened per call, in the process, and handed to the runtime over loopback for that call
+  alone. Nothing is copied and there is nothing new to rotate. Its `secret` is null, enforced by a database
+  CHECK, because a transcriber secret exists to tell one stranger's posts from another's and the runtime is
+  not a stranger: it authenticates with the deployment's own runtime token. **Turning an endpoint
+  transcriber into a hosted one therefore discards the secret it held**, and the console warns before the
+  save; turning it back needs a new one.
+
+  **A language model is optional, and only a summary reaches one.** An organisation that wants transcripts
+  and no summaries names none, and then nothing is ever sent to one — a flow step that asks for a summary
+  gets the transcript without it, and the runtime says so. Making it required would have meant every
+  organisation configuring a provider it may never use.
+
+  **It needs the voice overlay** (`docker-compose.voice.yml`), exactly as a hosted bot does: without it the
+  hosted kind cannot be created, the console offers it greyed rather than letting a save be refused, and one
+  restored from a dump fails its step by name instead of quietly transcribing nothing. An endpoint
+  transcriber is unaffected either way, and an air-gapped install that configures no provider never reaches
+  any of this. **Adding the overlay to a running stack restarts siphon-sip**, because `telephony-net` owns
+  the namespace and recreating it recreates every joiner — every registration drops until each phone
+  refreshes, so announce it.
+
+  Recognition goes through the dialect the organisation's model names: an OpenAI-compatible endpoint, or
+  Deepgram, which are exactly the two kinds the PBX can hold a recogniser on. A recogniser the runtime loads
+  into its own process is also configurable, and is **shipped and not proven** — the image is built without
+  the local models by default, and what is proven is that a brief asking for one on an image that has none is
+  refused by name. The Deepgram leg is written against this project's own recorded facts (its `/v1/listen`
+  path and its `Token` authorization scheme, both of which already have tests) and is likewise unproven
+  against the real service; the OpenAI-compatible leg is what the live harness exercises.
+
+  **What a transcribed call sends is said per kind, and the two sentences are deliberately different.** An
+  endpoint transcriber takes both parties' audio off this machine. A hosted one takes it to the deployment's
+  own runtime over loopback — so nothing leaves on that hop — and then on to whichever recogniser was named,
+  which may be a provider across the internet or may be a model inside this machine. The console prints both
+  halves before anything is chosen, and a test holds every kind's, role's and capability's wording apart so
+  none of them can come to describe something it is not about.
+
 - **A phone that presses transfer is answered at once instead of failing silently.** A desk phone transfers a
   call by sending a `REFER`, which siphon-sip holds un-answered while it waits to be told what to do with it.
   siphon-pbx answered neither way, so the request sat for the three-second decision deadline and was then

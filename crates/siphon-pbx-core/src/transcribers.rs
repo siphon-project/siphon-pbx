@@ -229,7 +229,7 @@ impl Role {
 
     /// What a model running inside the deployment's own runtime sends, which is nothing.
     pub fn sends_when_local(self) -> &'static str {
-        "nothing beyond this machine. This model runs inside the PBX\u{2019}s own runtime, so no audio and no text leave the host for it."
+        "nothing at all. This model runs inside the PBX\u{2019}s own runtime, so a call\u{2019}s audio never leaves this machine for it."
     }
 
     /// Which capability of an AI provider serves this role.
@@ -1623,7 +1623,8 @@ mod tests {
         // A role the runtime serves itself claims to send nothing, and says where "nothing" means.
         for role in Role::ALL {
             assert!(
-                role.sends_when_local().contains("leave the host"),
+                role.sends_when_local()
+                    .contains("never leaves this machine"),
                 "a local model claims to send something: {}",
                 role.sends_when_local()
             );

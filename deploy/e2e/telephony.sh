@@ -185,6 +185,17 @@
 #   a flow with no transcribe step   nothing is copied at all, with the same transcriber still configured
 #                                      and the call reaching a published flow that answers it — so the
 #                                      absence is the step's and not a call that never got anywhere
+#   a transcriber this PBX runs      the same conversation, with the deployment's own voice runtime on the
+#                                      other end of the engine's socket instead of a service somebody else
+#                                      runs. The call's assertions are deliberately the step above's — both
+#                                      stretches, both speakers in the stored row, the engine's own
+#                                      frames_sent — because a transcript means the same thing either way.
+#                                      What is new is the leg past the runtime, asserted on the provider's
+#                                      own record: a whole call's audio arrived as a WAV, under the model
+#                                      the organisation configured, with the organisation's own key. And
+#                                      `summarise: true` here, which the step above leaves off, so the
+#                                      summariser's own leg to the language model is exercised apart from
+#                                      the transcript's
 #
 # The offline-ring case proves the dial verb is wired end to end against the real stack (the extension is
 # not registered, so siphon-sip answers "no contact"); the ring group above is the case where a registered
@@ -420,6 +431,18 @@ finish() {
   # The fake carrier's registrar, the same again.
   if [ -n "${registrar_container:-}" ]; then
     docker rm --force "$registrar_container" >/dev/null 2>&1 || true
+  fi
+  # The transcription steps' own containers. They are removed inline where the step completes, which is
+  # what frees their ports for the step after; these are the paths where an assertion between the run and
+  # the removal takes the script out, and without them a failed run leaves a detached SIPp holding 5090.
+  if [ -n "${transcriber_container:-}" ]; then
+    docker rm --force "$transcriber_container" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${transcribed_carrier:-}" ]; then
+    docker rm --force "$transcribed_carrier" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${hosted_carrier:-}" ]; then
+    docker rm --force "$hosted_carrier" >/dev/null 2>&1 || true
   fi
   if [ "$status" -ne 0 ]; then
     compose logs --no-color >"$work/stack.log" 2>&1 || true
@@ -2753,8 +2776,13 @@ api_call PUT /transcriber "$(jq -cn --arg host "$stack_address" --arg port "$tra
   fail "the transcriber was not configured"
 # The disclosure travels with the record and is the server's own words. Asserted on the wire as well as in
 # the API tests, because this is the sentence an administrator is shown before agreeing to it.
+#
+# **Read per kind**, because there are two since hosted transcribers landed and they send a call's audio to
+# materially different places: one sentence covering both would be true of neither. This is the kind
+# somebody else runs, which is what this step configures.
 api_call GET /transcriber |
-  jq -e '.sends | test("voices as audio") and test("continuously")' >/dev/null ||
+  jq -e '.kinds | map(select(.kind == "endpoint")) | .[0].sends
+    | test("voices as audio") and test("continuously")' >/dev/null ||
   fail "the console is not told that a transcribed call sends both parties' voices continuously"
 
 transcribed_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" '{
@@ -3009,6 +3037,223 @@ jq -e --arg flow "$no_transcript_flow" '.flow_id == $flow' <<<"$(call_record "$c
   fail "the call did not reach the flow with no transcribe step, so this step proves nothing"
 [ "$(logged siphon-pbx "a copy of the call's audio is on its way")" -eq "$attaches_before" ] ||
   fail "a call through a flow with no transcribe step started a copy of its audio"
+
+step "a transcriber this PBX runs itself: the same conversation, recognised through the organisation's own provider"
+# **The other kind of transcriber, held to the bar the first one set.** Everything about the call is the
+# step above's — the same greeting-then-bridge shape, the same fake carrier, the same re-issued copy of the
+# audio — and the only difference is who is on the other end of the engine's socket: the deployment's own
+# voice runtime instead of a service somebody else runs. So a transcript with both parties in it means the
+# same thing here that it means there, and the assertions that are about the *call* are deliberately the
+# same ones.
+#
+# **What is new is the leg past the runtime**, which is the whole of what makes a hosted transcriber a
+# disclosure question: the audio reaches the runtime over loopback, and the runtime then sends it on to
+# whichever recogniser the organisation named. That leg is asserted on the provider's own record — the
+# audio arrived, as a WAV, under the model the organisation configured, with the organisation's own key —
+# because a transcript coming back proves only that something answered.
+#
+# **And `summarise: true` this time**, which the step above deliberately leaves off: a summary is a second
+# provider and a second decision, so the two are tested apart. Here it proves the summariser leg reaches
+# the language model the organisation named and that the summary lands on the call.
+transcribed_hosted_result="provider-transcription-$run.json"
+start_fake_provider "$transcribed_hosted_result" --transcript "Is this the sales desk?" \
+  --say "The caller asked whether they had reached the sales desk."
+
+# The deployment runs transcription because the voice overlay is in every run of this script, and the
+# console is told so: without it the hosted kind is offered greyed rather than letting a save be refused.
+api_call GET /transcriber | jq -e '.runs_transcription == true
+  and (.kinds | map(select(.kind == "hosted")) | .[0].available == true)' >/dev/null ||
+  fail "the deployment does not say it runs transcription: $(api_call GET /transcriber)"
+# **The disclosure, which is the part of this feature most worth asserting on the wire.** A hosted
+# transcriber's audio does not leave the machine on its first hop and may well leave it on its second, and
+# the sentence an administrator is shown has to say both — one that said only the first would read as a
+# promise nobody can keep.
+hosted_sends="$(api_call GET /transcriber |
+  jq -r '.kinds | map(select(.kind == "hosted")) | .[0].sends')"
+# Matched with `case` rather than `grep -q`, deliberately: `grep -q` exits on its first match, which
+# SIGPIPEs the producer, which `pipefail` reports as failure — so that shape fails exactly when the thing
+# it looks for is present. This file has been bitten by it before.
+for wanted in "own runtime" "nothing leaves this machine for it" "over the internet"; do
+  case "$hosted_sends" in
+  *"$wanted"*) ;;
+  *) fail "the hosted disclosure does not say \"$wanted\": $hosted_sends" ;;
+  esac
+done
+theirs_sends="$(api_call GET /transcriber |
+  jq -r '.kinds | map(select(.kind == "endpoint")) | .[0].sends')"
+[ "$hosted_sends" != "$theirs_sends" ] ||
+  fail "the two kinds of transcriber are described with the same sentence, which is true of neither"
+
+# The organisation's own recogniser and language model, made for the hosted voice bot earlier in this run
+# and still here: one provider account, reused, which is the point of a hosted transcriber holding no
+# credential of its own.
+[ -n "${ai_recogniser:-}" ] && [ -n "${ai_model:-}" ] ||
+  fail "the organisation's recogniser and language model are not set up, so this step cannot run"
+api_call PUT /transcriber "$(jq -cn --arg recogniser "$ai_recogniser" --arg model "$ai_model" \
+  '{kind: "hosted", speech_to_text: $recogniser, language_model: $model}')" |
+  jq -e '.transcriber.kind == "hosted"
+    and .transcriber.has_secret == false
+    and .transcriber.protected == true
+    and (.transcriber | has("endpoint") | not)
+    and (.transcriber.roles | length == 2)
+    and (.transcriber.roles | map(select(.role == "speech_to_text")) | .[0].is_local == false)' \
+    >/dev/null ||
+  fail "the hosted transcriber was not configured: $(api_call GET /transcriber)"
+
+hosted_transcribed_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" '{
+  name: "Transcribed by this PBX",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550179"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "listen", position: {x: 400, y: 0}, block: {type: "transcribe", summarise: true}},
+    {id: "onward", position: {x: 600, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "listen"},
+    {from: "listen", port: "next", to: "onward"},
+    {from: "listen", port: "failed", to: "onward"}
+  ]
+}')")"
+[ -n "$hosted_transcribed_flow" ] || fail "the hosted-transcription flow was not published"
+
+# The same far end as the step above, for the same reason: a bridging dial re-INVITEs the carrier's leg.
+hosted_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6092 \
+  -m 10 -timeout 120s)"
+
+call_id="e2e-hosted-transcribed-$run@example.invalid"
+hosted_reissues_before="$(logged siphon-pbx "the copy of the call's audio is running again")"
+hosted_tee_lines_before="$(engine_log | wc -l)"
+hosted_stored_before="$(logged siphon-pbx "a call's transcript was stored")"
+
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transcribed_uac.xml \
+  -i "$stack_address" -p 5078 -mi "$stack_address" -mp 6078 \
+  -s +15550179 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$hosted_carrier" 2>&1 | tail -n 30 >&2
+  compose logs --no-color voice-runtime 2>&1 | tail -n 60 >&2
+  docker rm --force "$hosted_carrier" >/dev/null 2>&1 || true
+  stop_fake_provider transcription || true
+  fail "the call transcribed by this PBX did not complete"
+fi
+
+# The transcript arrives *after* the call, so this waits on the one line that says it landed rather than on
+# the call ending. Up to 90 s: the runtime recognises a whole call's audio after the socket closes, and the
+# first post is refused until the call's own record exists.
+hosted_transcript_stored=""
+for _ in $(seq 90); do
+  if [ "$(logged siphon-pbx "a call's transcript was stored")" -gt "$hosted_stored_before" ]; then
+    hosted_transcript_stored=1
+    break
+  fi
+  sleep 1
+done
+docker rm --force "$hosted_carrier" >/dev/null 2>&1 || true
+[ -n "$hosted_transcript_stored" ] || {
+  compose logs --no-color voice-runtime 2>&1 | tail -n 80 >&2
+  stop_fake_provider transcription || true
+  fail "no transcript was stored for a call this PBX transcribed itself"
+}
+
+# **The runtime's own account of the call**, which is the half the provider's record cannot show: it was
+# dialled for a transcription rather than for a bot, it read both stretches, and it posted.
+hosted_runtime_log="$work/voice-runtime-transcription-$run.log"
+compose logs --no-color voice-runtime >"$hosted_runtime_log" 2>&1 || true
+grep -q "transcribing a stretch of a call" "$hosted_runtime_log" ||
+  fail "the voice runtime was never dialled for a transcription: an address with no job in it is read as a \
+bot's, which is what every address it was dialled at before this was"
+grep -q "posted the transcript of call" "$hosted_runtime_log" ||
+  fail "the voice runtime never posted a transcript"
+# Both stretches reached it, which is the re-issue on the wire. One is what a run without it produces.
+hosted_stretches="$(grep -c "the engine is copying a call's audio here" "$hosted_runtime_log" || true)"
+[ "${hosted_stretches:-0}" -ge 2 ] ||
+  fail "the runtime read $hosted_stretches stretch(es) of this call's audio: a conversation needs the copy \
+started again after the bridge takes it down"
+# And it saw a mono stretch and a stereo one, which is what makes a speaker structural rather than a guess.
+grep -q "channels=1" "$hosted_runtime_log" ||
+  fail "the runtime never read a mono stretch, so the greeting phase is unaccounted for"
+grep -q "channels=2" "$hosted_runtime_log" ||
+  fail "the runtime never read a stereo stretch, so nothing could tell the two parties apart"
+[ "$(logged siphon-pbx "the copy of the call's audio is running again")" -gt "$hosted_reissues_before" ] ||
+  fail "siphon-pbx did not report re-starting the copy after the two parties were joined"
+
+# **The engine's own count**, from the other implementation, for the audio this step claims flowed.
+hosted_tee_ends() {
+  engine_log | tail -n +"$((hosted_tee_lines_before + 1))" | grep -F "ws tee ended" || true
+}
+hosted_tee_frames="$(hosted_tee_ends | grep -o 'frames_sent=[0-9]\+' | cut -d= -f2 | sort -n |
+  tail -n 1 || true)"
+[ -n "$hosted_tee_frames" ] && [ "$hosted_tee_frames" -gt 0 ] ||
+  fail "the engine reported handing no frames to the runtime for this call (largest frames_sent: \
+${hosted_tee_frames:-none})"
+
+# **The leg past the runtime, on the provider's own record.** This is what a hosted transcriber adds over
+# the other kind, and it is asserted as bytes rather than as "a transcript came back": a recogniser answers
+# a fixed transcript for an empty body just the same, so `audio_bytes` is the number that says a call's
+# audio actually got there.
+stop_fake_provider transcription
+hosted_provider_seen="$work/$transcribed_hosted_result"
+[ -f "$hosted_provider_seen" ] || fail "the fake provider wrote no record of what it was asked for"
+jq -e '[.[] | select(.path == "/v1/audio/transcriptions")] | length >= 2' \
+  "$hosted_provider_seen" >/dev/null || {
+  jq -c '[.[] | {path, answered, audio_bytes, model}]' "$hosted_provider_seen" >&2
+  fail "the recogniser was asked to transcribe fewer than two of this call's channels"
+}
+jq -e --arg key "$provider_key" '[.[] | select(.path == "/v1/audio/transcriptions")]
+  | all(.answered == 200 and .key_presented == $key and .audio_head == "RIFF" and .audio_bytes > 1000)' \
+  "$hosted_provider_seen" >/dev/null || {
+  jq -c '[.[] | select(.path == "/v1/audio/transcriptions") | {answered, key_presented, audio_head, audio_bytes, model, language}]' \
+    "$hosted_provider_seen" >&2
+  fail "a call's audio did not reach the recogniser as a WAV under this organisation's own key"
+}
+jq -e '[.[] | select(.path == "/v1/audio/transcriptions")] | all(.model == "whisper-1")' \
+  "$hosted_provider_seen" >/dev/null ||
+  fail "the recogniser was asked for a model the organisation did not configure"
+# The summary's own leg, which `summarise: false` above deliberately never exercises.
+jq -e '[.[] | select(.path == "/v1/chat/completions")]
+  | length >= 1 and all(.answered == 200 and .model == "a-small-model")' \
+  "$hosted_provider_seen" >/dev/null || {
+  jq -c '[.[] | {path, answered, model}]' "$hosted_provider_seen" >&2
+  fail "the transcript was never sent to the language model the organisation named for summaries"
+}
+
+# And the row: both parties, and the summary the flow's step asked for.
+hosted_record="$(call_record "$call_id")"
+hosted_id="$(jq -r .id <<<"$hosted_record")"
+[ -n "$hosted_id" ] && [ "$hosted_id" != null ] ||
+  fail "the call this PBX transcribed was not recorded: $hosted_record"
+hosted_transcript="$(api_call GET "/calls/$hosted_id/transcript")"
+jq -e '[.segments[].speaker] | sort == ["callee", "caller"]' <<<"$hosted_transcript" >/dev/null || {
+  printf '%s\n' "$hosted_transcript" >&2
+  fail "the stored transcript does not hold both parties: a caller and no callee is what a copy that was \
+never re-issued after the bridge produces, and also what an out-of-order post produces"
+}
+jq -e '.summary != null and (.summary | length > 0)' <<<"$hosted_transcript" >/dev/null || {
+  printf '%s\n' "$hosted_transcript" >&2
+  fail "the flow's step asked for a summary and none was stored"
+}
+# The segments are in time order across both stretches, which is what the per-stretch offset is for: the
+# callee cannot have spoken during the greeting it was not on the call for.
+jq -e '[.segments[] | .start_ms] == ([.segments[] | .start_ms] | sort)' <<<"$hosted_transcript" \
+  >/dev/null || fail "the stored transcript is not in time order: $hosted_transcript"
+jq -e '[.segments[] | select(.speaker == "callee") | .start_ms] | min > 0' <<<"$hosted_transcript" \
+  >/dev/null || {
+  printf '%s\n' "$hosted_transcript" >&2
+  fail "the callee's first words are at the start of the call, which is the greeting it was not on yet: \
+the per-stretch offset was lost"
+}
+printf '   (stretches %s; engine handed %s frames; recogniser took %s bytes of audio over %s request(s))\n' \
+  "$hosted_stretches" \
+  "$hosted_tee_frames" \
+  "$(jq '[.[] | select(.path == "/v1/audio/transcriptions") | .audio_bytes] | add' "$hosted_provider_seen")" \
+  "$(jq '[.[] | select(.path == "/v1/audio/transcriptions")] | length' "$hosted_provider_seen")"
 
 step "a block of numbers, claimed without a row per number: a number inside it reaches the flow, one outside it does not"
 # What an organisation acquiring a block of numbers needs. The flow names no number at all: it claims the

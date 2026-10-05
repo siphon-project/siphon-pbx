@@ -474,6 +474,17 @@ class Session:
     language: str | None = None
     truncated: bool = False
     stretches: int = 0
+    posting: threading.Lock = field(default_factory=threading.Lock)
+    """Held across one stretch's recognise-and-post, so two stretches of one call cannot interleave.
+
+    **This is an ordering bug waiting to happen without it, and it is not a hypothetical.** The mono
+    stretch ends when the bridge detaches the tee — *mid-call* — so its post is refused `409` until the
+    call's own record exists and keeps retrying. The stereo stretch ends when the call does, recognises,
+    and posts. Each post carries everything recognised so far and the PBX *replaces* a call's transcript,
+    so whichever lands last wins: unserialised, the mono one's retry could land after the stereo one's and
+    leave a transcript with the caller in it and no callee. Serialised, the later stretch is also the last
+    post, which is the one with both parties in it.
+    """
 
 
 class Sessions:
@@ -711,6 +722,11 @@ def summarise(summariser: Summariser, text: str, request: Any) -> str | None:
             {
                 "model": summariser.model,
                 "max_completion_tokens": MAX_SUMMARY_TOKENS,
+                # Said outright rather than left to the endpoint's default: a summary of a finished call is
+                # read afterwards, so there is nothing to play while it arrives and nothing to interrupt.
+                # A streamed answer here would be a server-sent-event body this would then have to
+                # reassemble for no benefit.
+                "stream": False,
                 "messages": [
                     {"role": "system", "content": SUMMARY_PROMPT},
                     {"role": "user", "content": text},
@@ -856,7 +872,20 @@ def _recognise_and_post(session: Session, stretch: Stretch, token: str, pbx: Any
     Off the event loop: every call here blocks, and a blocked loop is another call's audio not arriving.
     Posting the whole transcript each time is what makes several sockets one transcript — the PBX replaces a
     call's transcript rather than adding to it, so the last post wins and carries everything.
+
+    Serialised per call by [`Session.posting`], which is what makes "the last post wins" and "the post with
+    both parties in it wins" the same sentence.
     """
+    with session.posting:
+        _recognise_and_post_in_turn(session, stretch, token, pbx)
+
+
+def _recognise_and_post_in_turn(
+    session: Session,
+    stretch: Stretch,
+    token: str,
+    pbx: Any,
+) -> None:
     planned = session.plan
     for speaker in stretch.speakers():
         pcm = bytes(stretch.audio.get(speaker) or b"")

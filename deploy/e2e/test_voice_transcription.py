@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import struct
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -496,6 +497,40 @@ class SessionStore(unittest.TestCase):
         # live call's transcript.
         self.assertEqual(sessions.count(), 1)
 
+    def test_two_stretches_of_one_call_cannot_post_out_of_order(self) -> None:
+        # **A real ordering bug, pinned.** The mono stretch ends mid-call, so its post is refused until the
+        # call's record exists and keeps retrying; the stereo stretch ends with the call. Each post carries
+        # everything so far and the PBX *replaces* a call's transcript, so an interleave would leave a
+        # transcript with the caller in it and no callee. The lock is what makes "the last post" and "the
+        # post with both parties" the same thing.
+        import threading
+
+        sessions = transcription.Sessions()
+        planned = transcription.plan(brief())
+        session = sessions.open("token", planned, 0.0)
+        order: list[str] = []
+        first_is_in = threading.Event()
+
+        def first() -> None:
+            with session.posting:
+                order.append("first in")
+                first_is_in.set()
+                # However long a retry takes, the second stretch must not slip past it.
+                time.sleep(0.2)
+                order.append("first out")
+
+        def second() -> None:
+            first_is_in.wait(timeout=2)
+            with session.posting:
+                order.append("second in")
+
+        threads = [threading.Thread(target=first), threading.Thread(target=second)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertEqual(order, ["first in", "first out", "second in"])
+
     def test_more_calls_than_the_ceiling_is_a_refusal_naming_it(self) -> None:
         sessions = transcription.Sessions()
         planned = transcription.plan(brief())
@@ -504,6 +539,117 @@ class SessionStore(unittest.TestCase):
         with self.assertRaises(transcription.TranscriptionRefused) as refused:
             sessions.open("one-too-many", planned, 0.0)
         self.assertIn(str(transcription.MAX_SESSIONS), str(refused.exception))
+
+
+class AgainstTheFakeProvider(unittest.TestCase):
+    """The runtime's two provider calls, driven against the harness's own OpenAI-compatible endpoint.
+
+    **Two independent implementations of one shape, which is what makes this more than a round trip.** The
+    runtime builds the request and `fake_provider` reads it; neither was written from the other, so a
+    multipart body only the runtime's own reader understood, or a model field under the wrong name, fails
+    here. The live telephony step then proves the same pair over a real call's audio — this is the part
+    that can run in any CI job in half a second.
+    """
+
+    def setUp(self) -> None:
+        import threading
+        from argparse import Namespace
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import fake_provider
+
+        self.arguments = Namespace(
+            expect_key="the-organisations-key",
+            say="The caller asked for the sales desk.",
+            choose=None,
+            no_tool_call=True,
+            tool_delay=0,
+            transcript="Is this the sales desk?",
+            result=None,
+            sample_rate=16000,
+        )
+        self.server = fake_provider.Provider(("127.0.0.1", 0), self.arguments)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.addCleanup(self.server.shutdown)
+
+    @staticmethod
+    def request(url: str, body: bytes, headers: dict[str, str]) -> tuple[int, object]:
+        import urllib.error
+        import urllib.request
+
+        message = urllib.request.Request(url, data=body, method="POST", headers=headers)
+        try:
+            with urllib.request.urlopen(message, timeout=10) as answer:
+                raw = answer.read()
+                return answer.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as error:
+            return error.code, None
+
+    def seen(self) -> list[dict[str, object]]:
+        import urllib.request
+
+        with urllib.request.urlopen(f"{self.base}/seen", timeout=10) as answer:
+            found = json.loads(answer.read())
+        assert isinstance(found, list)
+        return found
+
+    def test_a_partys_audio_reaches_the_recogniser_as_a_wav_under_its_own_model(self) -> None:
+        recogniser = transcription.Recogniser(
+            dialect="openai-compatible",
+            model="whisper-1",
+            base_url=self.base,
+            language="en",
+            api_key="the-organisations-key",
+        )
+        # A second of 8 kHz audio, which is what one party of a narrowband call sounds like to this.
+        answer = transcription.recognise(recogniser, b"\x01\x02" * 8000, 8000, self.request)
+        found, _ = transcription.segments_of(answer, "caller", 0, 1000)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["text"], "Is this the sales desk?")
+        self.assertEqual(found[0]["speaker"], "caller")
+
+        entry = next(
+            record for record in self.seen() if record["path"] == "/v1/audio/transcriptions"
+        )
+        self.assertEqual(entry["answered"], 200)
+        self.assertEqual(entry["key_presented"], "the-organisations-key")
+        self.assertEqual(entry["model"], "whisper-1")
+        self.assertEqual(entry["language"], "en")
+        # The audio itself: a whole WAV of the samples handed in, 44 bytes of header and 16,000 of data.
+        self.assertEqual(entry["audio_head"], "RIFF")
+        self.assertEqual(entry["audio_bytes"], 44 + 16000)
+
+    def test_a_wrong_credential_is_a_refusal_and_not_an_empty_transcript(self) -> None:
+        # The credential leg, which is the half that makes "the organisation's key reaches the recogniser"
+        # a test rather than a hope: take the key out and nothing is transcribed, loudly.
+        recogniser = transcription.Recogniser(
+            dialect="openai-compatible",
+            model="whisper-1",
+            base_url=self.base,
+            api_key="not-the-organisations-key",
+        )
+        with self.assertRaises(transcription.TranscriptionRefused) as refused:
+            transcription.recognise(recogniser, b"\x01\x02" * 800, 8000, self.request)
+        self.assertIn("401", str(refused.exception))
+
+    def test_the_transcript_is_summarised_in_one_answer_rather_than_a_stream(self) -> None:
+        summariser = transcription.Summariser(
+            dialect="openai-compatible",
+            model="a-small-model",
+            base_url=self.base,
+            api_key="the-organisations-key",
+        )
+        summary = transcription.summarise(
+            summariser, "Caller: Is this sales?\nCallee: It is.", self.request
+        )
+        self.assertEqual(summary, "The caller asked for the sales desk.")
+        entry = next(record for record in self.seen() if record["path"] == "/v1/chat/completions")
+        self.assertEqual(entry["model"], "a-small-model")
+        # The operator's transcript went as the user turn and the instruction as the system one, which is
+        # what keeps a call's words out of the prompt that tells the model what to do with them.
+        self.assertIn("Is this sales?", json.dumps(entry["messages"]))
+        self.assertIn("at most five sentences", str(entry["system"]))
 
 
 if __name__ == "__main__":

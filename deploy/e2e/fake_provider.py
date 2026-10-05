@@ -63,6 +63,45 @@ def tone(milliseconds: int, sample_rate: int) -> bytes:
     return struct.pack(f"<{count}h", *values)
 
 
+def _multipart_fields(body: bytes, content_type: str) -> dict[str, object]:
+    """What a `multipart/form-data` upload carried: its text fields, and the size and head of its file.
+
+    A reader rather than a parser: it finds each part's name from its `Content-Disposition` and keeps the
+    short text ones whole. The file part is recorded as a length and the first four bytes, because what the
+    harness asserts is "a whole call's audio arrived, as a WAV" and holding a megabyte of samples in a JSON
+    file would make the result unreadable.
+
+    `audio_bytes` is **0 where nothing arrived**, which is the failure this exists to catch: a recogniser
+    answering a transcript for a request that carried no audio is exactly what a broken de-interleave, an
+    empty buffer or a mis-encoded body looks like from the outside.
+    """
+    found: dict[str, object] = {"audio_bytes": 0, "audio_head": ""}
+    marker = "boundary="
+    if marker not in content_type:
+        return found
+    boundary = content_type.split(marker, 1)[1].strip().strip('"')
+    separator = f"--{boundary}".encode()
+    for part in body.split(separator):
+        head, _, content = part.partition(b"\r\n\r\n")
+        if not content:
+            continue
+        headers = head.decode("latin-1", "replace")
+        name = ""
+        for piece in headers.split(";"):
+            piece = piece.strip()
+            if piece.startswith("name="):
+                name = piece[5:].strip().strip('"').split("\r")[0].split("\n")[0]
+        if not name:
+            continue
+        content = content[: content.rfind(b"\r\n")] if content.endswith(b"\r\n") else content
+        if name == "file":
+            found["audio_bytes"] = len(content)
+            found["audio_head"] = content[:4].decode("latin-1", "replace")
+        elif len(content) <= 200:
+            found[name] = content.decode("utf-8", "replace")
+    return found
+
+
 class Provider(ThreadingHTTPServer):
     """The endpoint, with what it has been asked for."""
 
@@ -170,7 +209,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/chat/completions":
             self._chat(entry, body, presented)
         elif path == "/v1/audio/transcriptions":
-            self._transcribe(entry, presented)
+            self._transcribe(entry, body, presented)
         elif path == "/v1/audio/speech":
             self._speak(entry, body, presented)
         else:
@@ -238,6 +277,31 @@ class Handler(BaseHTTPRequestHandler):
         else:
             chunks.append(_chunk({}, finish_reason="stop"))
 
+        # **A request that asks not to stream gets one whole answer**, which is what a summary of a finished
+        # call asks for: nobody is waiting on it and there is nothing to play while it arrives.
+        #
+        # `stream` defaults to **true** here, which is deliberate and is what makes this change
+        # backwards-compatible by construction: every caller that existed before this — the bot's language
+        # model, through pipecat — is unaffected whether or not it sends the field, because only a request
+        # that says `false` outright takes the other path.
+        if request.get("stream", True) is False:
+            self._json(
+                200,
+                {
+                    "id": "chatcmpl-fake",
+                    "object": "chat.completion",
+                    "model": request.get("model"),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": arguments.say},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+            return
+
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.send_header("cache-control", "no-store")
@@ -257,13 +321,21 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
         self.close_connection = True
 
-    def _transcribe(self, entry: dict[str, object], presented: str) -> None:
-        """The recogniser. A fixed transcript: what is under test is that the audio got here."""
+    def _transcribe(self, entry: dict[str, object], body: bytes, presented: str) -> None:
+        """The recogniser. A fixed transcript: what is under test is that the audio got here.
+
+        **The request is taken apart rather than ignored, and that is what makes it an assertion.** A
+        transcript this answers with proves nothing on its own — it would come back for an empty body just
+        the same. What the harness needs to know is that a whole call's audio actually arrived, as a WAV,
+        under the model the organisation configured, so those three are recorded.
+        """
         if self._refuse_a_wrong_key("/v1/audio/transcriptions", presented):
             entry["answered"] = 401
+            entry.update(_multipart_fields(body, self.headers.get("content-type") or ""))
             self.provider.record(entry)
             return
         entry["answered"] = 200
+        entry.update(_multipart_fields(body, self.headers.get("content-type") or ""))
         self.provider.record(entry)
         transcript = self.provider.arguments.transcript
         # `text` for the plain shape and `segments` beside it for the verbose one, because which is asked

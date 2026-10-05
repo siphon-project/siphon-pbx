@@ -226,5 +226,50 @@ class Answers(Serving):
         self.assertEqual(seen[0]["system"], "Ask what they want.")
 
 
+class TranscriptionUploads(unittest.TestCase):
+    """What the recogniser route records about the audio it was sent.
+
+    **Built by the runtime's own encoder and read by the harness's reader**, which is the point: each half
+    is the other's independent check, so a reader that agreed with a hand-written literal and with nothing
+    the runtime actually sends could not pass this. Without it the live assertion "a whole call's audio
+    reached the recogniser" rests on a parser nobody exercised.
+    """
+
+    def setUp(self) -> None:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "voice-runtime"))
+        import transcription
+
+        self.transcription = transcription
+
+    def test_the_fields_and_the_audio_of_a_request_the_runtime_built_are_read_back(self) -> None:
+        audio = self.transcription.wav_of(b"\x01\x02" * 400, 8000)
+        content_type, body = self.transcription.multipart(
+            {"model": "whisper-1", "response_format": "verbose_json", "language": "en"},
+            "call.wav",
+            audio,
+        )
+        found = fake_provider._multipart_fields(body, content_type)
+        self.assertEqual(found["model"], "whisper-1")
+        self.assertEqual(found["response_format"], "verbose_json")
+        self.assertEqual(found["language"], "en")
+        # The whole WAV, byte for byte, and recognisably one: this is what tells "a call's audio arrived"
+        # from "a request arrived".
+        self.assertEqual(found["audio_bytes"], len(audio))
+        self.assertEqual(found["audio_head"], "RIFF")
+
+    def test_a_request_that_carried_no_audio_records_none_rather_than_nothing(self) -> None:
+        # The failure this exists to catch, and it has to be visible as a number: a recogniser answering a
+        # transcript for a request with no audio in it is what a broken de-interleave looks like from the
+        # outside, and an absent key would read as "not asserted" instead of as "nothing arrived".
+        for body, content_type in [
+            (b"", "application/json"),
+            (b"{}", "application/json"),
+            (b"--x\r\n\r\n", "multipart/form-data; boundary=x"),
+        ]:
+            found = fake_provider._multipart_fields(body, content_type)
+            self.assertEqual(found["audio_bytes"], 0, f"{content_type}: {found}")
+            self.assertEqual(found["audio_head"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

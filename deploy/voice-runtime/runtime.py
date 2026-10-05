@@ -379,6 +379,19 @@ class Pbx:
                 return status
             if attempt + 1 < TRANSCRIPT_POST_ATTEMPTS:
                 time.sleep(TRANSCRIPT_RETRY_SECONDS)
+        if status == 409:
+            # **Not an error, and knowing why matters.** `409` means the call's own record is not written,
+            # which means the call is still up — and a stretch that ended while the call carried on is the
+            # mono one the bridge detached. Another stretch is therefore coming, its post carries these
+            # segments too (they accumulate on the session), and it will land after the record exists. The
+            # one case with no later stretch — a caller who hung up during the greeting — ends the call
+            # within a second of this socket closing, so the retries above succeed.
+            logger.info(
+                "the call is still up after %s attempts, so these segments go with the next stretch's "
+                "transcript rather than on their own",
+                TRANSCRIPT_POST_ATTEMPTS,
+            )
+            return status
         logger.error(
             "the PBX would not take this call's transcript after %s attempts (status %s)",
             TRANSCRIPT_POST_ATTEMPTS,

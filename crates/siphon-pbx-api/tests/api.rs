@@ -3129,7 +3129,7 @@ async fn a_transcriber_goes_in_through_the_api_and_says_what_a_transcribed_call_
     for role in &roles {
         let local = role["sends_when_local"].as_str().expect("a sentence");
         assert!(
-            local.contains("leave the host"),
+            local.contains("never leaves this machine"),
             "a local model claims to send something: {local}"
         );
     }
