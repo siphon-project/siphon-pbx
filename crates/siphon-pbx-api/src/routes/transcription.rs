@@ -14,6 +14,7 @@ use axum::http::header::{AUTHORIZATION, CACHE_CONTROL};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use siphon_pbx_core::ai::providers::ProviderKind;
 use siphon_pbx_core::ai::transcript::Transcript;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::transcribers::{
@@ -67,6 +68,13 @@ pub struct RoleDescription {
     /// Whether a hosted transcriber has to name something for this job. False for the language model: an
     /// organisation that wants no summaries names none and nothing is ever sent to one.
     required: bool,
+    /// Which provider kinds the deployment's own runtime can do this job through.
+    ///
+    /// Served rather than hard-coded in the browser, so the console's picker offers exactly what a save
+    /// would accept. Recognising is narrower than the capability: the runtime builds one shape of
+    /// transcription request, and a core check refuses a model on any other kind — see
+    /// `ProviderKind::serves_hosted_transcription`.
+    provider_kinds: Vec<ProviderKind>,
 }
 
 /// The organisation's transcriber as the console reads it, with the disclosure beside it.
@@ -111,6 +119,10 @@ fn describe(runs_transcription: bool) -> (Vec<KindDescription>, Vec<RoleDescript
                 sends_when_local: role.sends_when_local(),
                 can_be_local: role.can_be_local(),
                 required: role == Role::SpeechToText,
+                provider_kinds: ProviderKind::ALL
+                    .into_iter()
+                    .filter(|kind| role.can_be_served_by(*kind))
+                    .collect(),
             })
             .collect(),
     )

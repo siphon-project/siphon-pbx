@@ -1,9 +1,14 @@
-"""The voice runtime: the process that *is* every voice bot this PBX runs itself.
+"""The voice runtime: the process that *is* every voice bot and every transcriber this PBX runs itself.
 
-One service for every organisation on the instance, and stateless by construction. Nothing about a
-tenant is configured here, nothing is written to disk, and nothing has to be restarted when somebody
-changes a prompt or swaps a voice: the engine dials a WebSocket per call, the address carries that
-call's session token, and everything the conversation needs arrives in that call's brief.
+One service for every organisation on the instance. Nothing about a tenant is configured here, nothing is
+written to disk, and nothing has to be restarted when somebody changes a prompt or swaps a voice: the
+engine dials a WebSocket per call, the address carries that call's session token, and everything the
+conversation needs arrives in that call's brief.
+
+**Two jobs, told apart by the address.** A bot takes over a call's audio and reports what it made of the
+conversation; a transcriber is handed a copy of the audio and posts a transcript afterwards. The engine's
+address says which (`?job=transcription`), and `transcription.py` is the second half — including the one
+piece of state this process holds, since a conversation's audio arrives as more than one socket.
 
     caller -> siphon-sip -> siphon-rtp --(media WebSocket, one per call)--> this
                                                                              |
@@ -45,11 +50,14 @@ import json
 import logging
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
+
+import transcription
 
 logger = logging.getLogger("voice-runtime")
 
@@ -86,6 +94,17 @@ CHOOSE_TOOL = "choose_option"
 
 FINISH_TOOL = "finish_conversation"
 """The tool the model calls when the conversation is over and there is nothing to choose."""
+
+TRANSCRIPT_POST_ATTEMPTS = 10
+"""How many times a call's transcript is offered while the PBX says the call's own record is not written
+yet. Ten at a second apart is far past the milliseconds that race takes, and it is bounded because a
+transcript nobody will ever take should stop being offered."""
+
+TRANSCRIPT_RETRY_SECONDS = 1.0
+
+PROVIDER_TIMEOUT_SECONDS = 120.0
+"""How long a provider has to answer. Generous, because recognising a whole call's audio is not a turn of
+a conversation and a recogniser that takes a minute over an hour-long call is working, not stuck."""
 
 
 class BriefRefused(Exception):
@@ -331,6 +350,70 @@ class Pbx:
             self._request, f"/voice/sessions/{token}/report", report
         )
         return status
+
+    async def transcription_brief(self, token: str) -> Any:
+        """One transcribed call's brief, on the transcription route.
+
+        A different route from a bot's and not a different client: the credential, the timeout and the rule
+        that the token never travels as the credential are all the same, and two clients would be two
+        places for that rule to drift.
+        """
+        return await asyncio.to_thread(self._request, f"/transcription/sessions/{token}", None)
+
+    def post_transcript_blocking(self, token: str, transcript: dict[str, Any]) -> int:
+        """A call's transcript, posted, retrying while the PBX says the call's own record is not written.
+
+        **The race is the PBX's contract and this is its other half.** The engine closes the tee when a
+        call's media is torn down, which is the same moment siphon-pbx writes the call's record — and a
+        transcript is stored against that record. A transcriber that finished recognising promptly arrives
+        first and is answered `409` with `Retry-After`, so losing a whole call's transcript to a few
+        milliseconds is a retry rather than a loss.
+
+        Blocking, and called from a worker thread: nothing is waiting on it.
+        """
+        path = f"/transcription/sessions/{token}/transcript"
+        status = 0
+        for attempt in range(TRANSCRIPT_POST_ATTEMPTS):
+            status, _ = self._request(path, transcript)
+            if status != 409:
+                return status
+            if attempt + 1 < TRANSCRIPT_POST_ATTEMPTS:
+                time.sleep(TRANSCRIPT_RETRY_SECONDS)
+        logger.error(
+            "the PBX would not take this call's transcript after %s attempts (status %s)",
+            TRANSCRIPT_POST_ATTEMPTS,
+            status,
+        )
+        return status
+
+    def provider_request(
+        self,
+        url: str,
+        body: bytes,
+        headers: dict[str, str],
+    ) -> tuple[int, Any]:
+        """One blocking request to a provider, for the transcription half.
+
+        **Not `_request`, and the difference is the credential.** That one presents *this runtime's* token
+        to the PBX; this one presents whatever the brief said, to an address the brief named, and must
+        never carry the runtime's token off the machine. Two functions, so neither can grow the other's
+        header.
+        """
+        request = urllib.request.Request(url, data=body, method="POST", headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=PROVIDER_TIMEOUT_SECONDS) as answer:
+                raw = answer.read()
+                return answer.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as error:
+            # The address, never a credential: this string reaches a log.
+            logger.error("%s answered %s", url, error.code)
+            return error.code, None
+        except OSError as error:
+            logger.error("a provider could not be reached at %s: %s", url, error)
+            return 0, None
+        except ValueError as error:
+            logger.error("%s answered something that is not JSON: %s", url, error)
+            return 0, None
 
 
 def _build_serializer(sample_rate: int) -> Any:
@@ -784,13 +867,29 @@ def build_app(pbx: Pbx) -> Any:
     from starlette.routing import Route, WebSocketRoute
     from starlette.websockets import WebSocketDisconnect
 
+    # The calls mid-transcription, held across sockets because a conversation arrives as more than one.
+    # One store for the process, as the PBX has one session table for the instance.
+    transcriptions = transcription.Sessions()
+
     async def healthz(_request: Any) -> Any:
-        return JSONResponse({"status": "ok", "local_models": _local_models_available()})
+        return JSONResponse(
+            {
+                "status": "ok",
+                "local_models": _local_models_available(),
+                "transcribing": transcriptions.count(),
+            }
+        )
 
     async def media(websocket: Any) -> None:
-        # Any path: the deployment chooses one and the call is identified by the session in the query.
+        # Any path: the deployment chooses one and the call is identified by the session in the query. What
+        # the socket is *for* is in the query too, because one runtime serves both jobs and their briefs
+        # live on different routes — an address with no job is a bot's, which is what every address this
+        # runtime was dialled at before transcription existed.
         try:
-            await serve_call(websocket, pbx)
+            if transcription.job_of(str(websocket.url)) == "transcription":
+                await transcription.serve_transcription(websocket, pbx, transcriptions)
+            else:
+                await serve_call(websocket, pbx)
         except WebSocketDisconnect:
             logger.info("the engine closed the media socket")
         except Exception:

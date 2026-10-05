@@ -32,7 +32,7 @@ RUN python -m pip install -r /app/requirements.txt && \
         python -m pip install -r /app/requirements-local.txt; \
     fi
 
-COPY runtime.py /app/runtime.py
+COPY runtime.py transcription.py /app/
 
 # The same uid siphon-pbx runs as, so the secrets volume is readable with the modes init-secrets sets and
 # nothing here runs as root.

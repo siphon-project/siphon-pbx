@@ -59,7 +59,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use tokio_postgres::{GenericClient, Row};
 
-use crate::ai::providers::{BaseUrl, Capability};
+use crate::ai::providers::{BaseUrl, Capability, ProviderKind};
 use crate::audit::{self, Actor};
 use crate::config::environment;
 use crate::db::Database;
@@ -171,7 +171,7 @@ impl TranscriberKind {
                 "both parties\u{2019} voices as audio, continuously, from the moment the Transcribe step runs until the call ends \u{2014} the caller\u{2019}s and whoever answers. Nothing else about the call leaves: no number, no name and no recording is kept here."
             }
             Self::Hosted => {
-                "both parties\u{2019} voices as audio, continuously, from the moment the Transcribe step runs until the call ends \u{2014} the caller\u{2019}s and whoever answers. That first hop is to this deployment\u{2019}s own runtime, over loopback, so nothing leaves this machine for it. Where the audio goes next is the recogniser named below: one of this organisation\u{2019}s providers is sent the call\u{2019}s audio over the internet, and a model the runtime loads itself is sent it inside this machine and nowhere else. Nothing else about the call travels either way: no number and no name."
+                "both parties\u{2019} voices as audio, continuously, from the moment the Transcribe step runs until the call ends \u{2014} the caller\u{2019}s and whoever answers. That first hop is to this deployment\u{2019}s own runtime, over loopback, so nothing leaves this machine for it. Where the audio goes next is whichever recogniser is named below, and that is the half to read twice: one of this organisation\u{2019}s speech providers is sent the call\u{2019}s audio over the internet, while a recogniser the runtime loads into its own process is sent it inside this machine and nowhere else. Nothing else about the call travels either way: no number and no name."
             }
         }
     }
@@ -233,11 +233,23 @@ impl Role {
     }
 
     /// Which capability of an AI provider serves this role.
-    fn capability(self) -> Capability {
+    pub fn capability(self) -> Capability {
         match self {
             Self::SpeechToText => Capability::SpeechToText,
             Self::LanguageModel => Capability::LanguageModel,
         }
+    }
+
+    /// Whether a provider of `kind` can do this role for a transcriber this deployment runs.
+    ///
+    /// **Exactly the capability, with nothing narrowed, and that is worth saying because it was not
+    /// obvious.** The runtime's pinned dependency set covers every dialect the PBX offers — both kinds
+    /// that recognise speech and both that serve a language model — so there is no kind an administrator
+    /// can configure for one of these jobs that the runtime cannot then reach. A predicate that narrowed
+    /// it would have been a second copy of [`ProviderKind::capabilities`] that always agreed with it, and
+    /// the runtime keeps a defensive refusal by name for a brief naming something unexpected.
+    pub fn can_be_served_by(self, kind: ProviderKind) -> bool {
+        kind.serves(self.capability())
     }
 
     /// Whether the runtime can do this job with a model of its own at all.
@@ -652,29 +664,40 @@ async fn refuse_a_role_that_cannot_do_the_job(
     ] {
         let Some(id) = id else { continue };
         let capability = role.capability();
-        let stored: Option<String> = client
+        let stored = client
             .query_opt(
-                "SELECT capability FROM ai_models
-                 WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
+                "SELECT ai_models.capability, ai_providers.kind
+                 FROM ai_models JOIN ai_providers
+                   ON ai_providers.tenant_id = ai_models.tenant_id
+                  AND ai_providers.id = ai_models.provider_id
+                 WHERE ai_models.tenant_id = $1::text::uuid AND ai_models.id = $2::text::uuid",
                 &[&tenant.as_str(), &id.as_str()],
             )
-            .await?
-            .map(|row| row.get(0));
-        match stored.as_deref() {
-            None => {
-                return Err(Error::Invalid(format!(
-                    "this organisation has no {} set up with that identifier; add one under AI providers",
-                    capability.as_str()
-                )));
-            }
-            Some(stored) if stored != capability.as_str() => {
-                return Err(Error::Invalid(format!(
-                    "that model is set up for {stored}, not for {}, so it cannot do that job on a call",
-                    capability.as_str()
-                )));
-            }
-            Some(_) => {}
+            .await?;
+        let Some(row) = stored else {
+            return Err(Error::Invalid(format!(
+                "this organisation has no {} set up with that identifier; add one under AI providers",
+                capability.as_str()
+            )));
+        };
+        let set_up_for: String = row.get(0);
+        if set_up_for != capability.as_str() {
+            return Err(Error::Invalid(format!(
+                "that model is set up for {set_up_for}, not for {}, so it cannot do that job on a call",
+                capability.as_str()
+            )));
         }
+        // **The provider's kind is read and deliberately not narrowed.** The runtime's pinned dependency
+        // set covers every dialect the PBX offers for these two jobs, so there is nothing to refuse here
+        // that `create_model` has not refused already — a recogniser can only exist on a kind that
+        // recognises. It is read so this stays the one place that would say otherwise if that changed.
+        let kind = ProviderKind::from_stored(row.get(1))?;
+        debug_assert!(
+            role.can_be_served_by(kind),
+            "a {} model on a {} provider reached a transcriber",
+            capability.as_str(),
+            kind.as_str()
+        );
     }
     Ok(())
 }
@@ -1453,6 +1476,33 @@ mod tests {
     }
 
     #[test]
+    fn every_kind_that_serves_one_of_these_jobs_is_one_the_runtime_can_reach() {
+        // **The claim this pins is that nothing is narrowed**, which is the whole reason there is no gate
+        // in front of a hosted transcriber's recogniser: the runtime's pinned dependency set covers both
+        // kinds that recognise speech and both that serve a language model. If a fifth provider kind ever
+        // arrives, this fails and whoever adds it has to say which half is true.
+        for kind in ProviderKind::ALL {
+            for role in Role::ALL {
+                assert_eq!(
+                    role.can_be_served_by(kind),
+                    kind.serves(role.capability()),
+                    "{kind:?} and {role:?} disagree about who can do the job"
+                );
+            }
+        }
+        // Both recognisers, named, so the list above is not vacuously true of an empty set.
+        assert!(Role::SpeechToText.can_be_served_by(ProviderKind::OpenAiCompatible));
+        assert!(Role::SpeechToText.can_be_served_by(ProviderKind::Deepgram));
+        assert!(Role::LanguageModel.can_be_served_by(ProviderKind::OpenAiCompatible));
+        assert!(Role::LanguageModel.can_be_served_by(ProviderKind::Anthropic));
+        // And a kind that speaks and does not listen serves neither of these jobs, which is why its
+        // absence from a hosted transcriber is not a narrowing: a recogniser cannot exist on it.
+        assert!(!ProviderKind::Cartesia.serves(Capability::SpeechToText));
+        assert!(!Role::SpeechToText.can_be_served_by(ProviderKind::Cartesia));
+        assert!(!Role::LanguageModel.can_be_served_by(ProviderKind::Cartesia));
+    }
+
+    #[test]
     fn what_each_kind_sends_is_a_different_sentence_and_each_names_what_it_actually_does() {
         // **The disclosure requirement, as a test rather than as a comment.** The two kinds send a call's
         // audio to materially different places, and the whole value of the sentence is that it says which.
@@ -1493,8 +1543,16 @@ mod tests {
             "the hosted wording does not admit a configured provider is reached off this machine: {ours}"
         );
         assert!(
-            ours.contains("the runtime loads itself"),
-            "the hosted wording does not say a local model reaches nothing: {ours}"
+            ours.contains("loads into its own process"),
+            "the hosted wording does not say a model the runtime loads reaches nothing: {ours}"
+        );
+        // **Both halves, and neither alone.** The second hop depends on the recogniser chosen, so a
+        // wording that promised only one of them would be the misleading kind: "it never leaves" to
+        // somebody about to point it at a cloud recogniser, or "it always leaves" to somebody running one
+        // in the runtime's own process.
+        assert!(
+            ours.contains("named below"),
+            "the hosted wording does not say the second hop is a setting on this page: {ours}"
         );
     }
 
