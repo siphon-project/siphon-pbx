@@ -3007,13 +3007,18 @@ transcribed_id="$(jq -r .id <<<"$transcribed_record")"
 [ -n "$transcribed_id" ] && [ "$transcribed_id" != null ] ||
   fail "the transcribed call was not recorded: $transcribed_record"
 stored_transcript="$(api_call GET "/calls/$transcribed_id/transcript")"
-jq -e '[.segments[].speaker] | sort == ["callee", "caller"]' <<<"$stored_transcript" >/dev/null || {
-  printf '%s\n' "$stored_transcript" >&2
-  fail "the stored transcript does not hold both parties: a caller and no callee is exactly what a copy \
-that was never re-issued after the bridge produces"
-}
-jq -e '.summary == null' <<<"$stored_transcript" >/dev/null ||
-  fail "a summary nobody asked for was stored: $stored_transcript"
+printf '%s\n' "$stored_transcript" >"$work/transcript-$run.json"
+# **One definition of "this is a transcript of the conversation"**, shared with the hosted step below and
+# asserted on its own against the shapes a real run produces (`test_transcript_check.py`). It reports every
+# fault it finds and prints the transcript, because the predicate this replaced reported one cause and it
+# was the wrong one.
+#
+# `--one-segment-per-speaker` is **this** transcriber's own shape and not the feature's: the stub measures
+# each channel over the whole call and emits one segment per party, so exactly one each is an exact claim
+# here. It is deliberately not claimed of the runtime below, which recognises per stretch. No `--summary`:
+# this flow's step did not ask for one, so one being stored is a fault.
+python3 "$here/transcript_check.py" "$work/transcript-$run.json" --one-segment-per-speaker ||
+  fail "the stored transcript is not a transcript of this conversation (the faults are above)"
 printf '   (streams %s; conversation %s frames, peaks %s)\n' \
   "$(jq -r '.streams | length' <<<"$transcriber_saw")" \
   "$(jq -r '.streams[1].frames' <<<"$transcriber_saw")" \
@@ -3163,12 +3168,18 @@ if ! docker run --rm $(sipp_network) \
   fail "the call transcribed by this PBX did not complete"
 fi
 
-# The transcript arrives *after* the call, so this waits on the one line that says it landed rather than on
+# The transcript arrives *after* the call, so this waits on the line that says one landed rather than on
 # the call ending. Up to 90 s: the runtime recognises a whole call's audio after the socket closes, and the
 # first post is refused until the call's own record exists.
+#
+# **A transcript landing is not the LAST transcript landing**, for this transcriber: see the settle below,
+# just before the row is read. This wait is what the runtime-log and engine-log assertions that follow
+# need, and its failure carries the diagnostic.
 hosted_transcript_stored=""
+hosted_stored_now="$hosted_stored_before"
 for _ in $(seq 90); do
-  if [ "$(logged siphon-pbx "a call's transcript was stored")" -gt "$hosted_stored_before" ]; then
+  hosted_stored_now="$(logged siphon-pbx "a call's transcript was stored")"
+  if [ "$hosted_stored_now" -gt "$hosted_stored_before" ]; then
     hosted_transcript_stored=1
     break
   fi
@@ -3268,31 +3279,70 @@ jq -e '[.[] | select(.path == "/v1/chat/completions")]
   fail "the transcript was never sent to the language model the organisation named for summaries"
 }
 
+# **This transcriber posts a call's transcript TWICE, so the row is read once the posting has settled.**
+# The greeting's stretch ends when the bridge detaches the copy — mid-call — and its post is refused `409`
+# while the call is up, retrying ten times a second apart. This call's conversation is 7 s, so that window
+# straddles the end of the call: the greeting's own post lands, carrying everything recognised so far,
+# which at that point is **the caller alone**. Only then does the lock free and the conversation's stretch
+# recognise, summarise and post the whole thing. Both are "a call's transcript was stored", and reading the
+# row on the strength of the first is a race — one that fails reporting a missing callee, which reads
+# exactly like the product fault this step exists to catch.
+#
+# **Bounded rather than hoped at, and this is the right place for it:** everything the last post needs has
+# already been asserted above, on the provider's own record — both channels answered and the summary
+# written — and the two posts are serialised on one lock, so the only thing that can still be in flight is
+# the post itself. Three seconds with no further store is therefore a round trip's worth of room. The
+# number of posts is 1 or 2 (the greeting's stretch posts only if it caught audio before the bridge, which
+# is the same timing accident as the request count above) so it is settling that is waited for, never a
+# count. Nothing here reads *what* was stored: a wait that did would be waiting for its own conclusion.
+#
+# **Inferred, and labelled as such: the two-post case has not been seen on this side.** Four bridge-shape
+# runs all took the one-post side — the greeting carried nothing, and the progress line below said "stored
+# 1 time(s)" each time. That the other side posts twice is read off the retry arithmetic (ten attempts a
+# second apart against a 7 s conversation, so the eighth lands after the call's record exists) and it
+# co-occurs exactly with the three-segment shape, which is the shape that failed in CI. The gap between
+# the two posts is one recognise-and-summarise, so a 1 s poll will usually see both as one increment:
+# this settle is the neighbouring hazard closed while here, not the fault that was observed.
+hosted_settled=0
+for _ in $(seq 30); do
+  hosted_stored_seen="$(logged siphon-pbx "a call's transcript was stored")"
+  if [ "$hosted_stored_seen" -gt "$hosted_stored_now" ]; then
+    hosted_stored_now="$hosted_stored_seen"
+    hosted_settled=0
+  else
+    hosted_settled=$((hosted_settled + 1))
+    if [ "$hosted_settled" -ge 3 ]; then
+      break
+    fi
+  fi
+  sleep 1
+done
+printf '   (the transcript was stored %s time(s); the last is the one read below)\n' \
+  "$((hosted_stored_now - hosted_stored_before))"
+
 # And the row: both parties, and the summary the flow's step asked for.
 hosted_record="$(call_record "$call_id")"
 hosted_id="$(jq -r .id <<<"$hosted_record")"
 [ -n "$hosted_id" ] && [ "$hosted_id" != null ] ||
   fail "the call this PBX transcribed was not recorded: $hosted_record"
 hosted_transcript="$(api_call GET "/calls/$hosted_id/transcript")"
-jq -e '[.segments[].speaker] | sort == ["callee", "caller"]' <<<"$hosted_transcript" >/dev/null || {
-  printf '%s\n' "$hosted_transcript" >&2
-  fail "the stored transcript does not hold both parties: a caller and no callee is what a copy that was \
-never re-issued after the bridge produces, and also what an out-of-order post produces"
-}
-jq -e '.summary != null and (.summary | length > 0)' <<<"$hosted_transcript" >/dev/null || {
-  printf '%s\n' "$hosted_transcript" >&2
-  fail "the flow's step asked for a summary and none was stored"
-}
-# The segments are in time order across both stretches, which is what the per-stretch offset is for: the
-# callee cannot have spoken during the greeting it was not on the call for.
-jq -e '[.segments[] | .start_ms] == ([.segments[] | .start_ms] | sort)' <<<"$hosted_transcript" \
-  >/dev/null || fail "the stored transcript is not in time order: $hosted_transcript"
-jq -e '[.segments[] | select(.speaker == "callee") | .start_ms] | min > 0' <<<"$hosted_transcript" \
-  >/dev/null || {
-  printf '%s\n' "$hosted_transcript" >&2
-  fail "the callee's first words are at the start of the call, which is the greeting it was not on yet: \
-the per-stretch offset was lost"
-}
+printf '%s\n' "$hosted_transcript" >"$work/hosted-transcript-$run.json"
+# **The same checker as the step above, and deliberately NOT asking for one segment per party.** This
+# transcriber recognises each stretch of audio as it ends, so it emits one segment per party per stretch
+# that carried any — which is the same 2-or-3 race measured on the recogniser's requests fifty lines above,
+# arriving in the transcript. A legitimate run of this call produced three segments (the caller at offset 0
+# from the greeting, then both parties from the stereo stretch) and the predicate this replaced,
+# `[.segments[].speaker] | sort == ["callee", "caller"]`, failed it reporting "a caller and no callee" about
+# a transcript that held the callee. **The count is not something this feature promises; both parties being
+# in it is**, so that is what is asserted, along with the faults the count used to catch by accident: a
+# speaker who is not a party, and a segment repeated exactly.
+#
+# `--summary` because this flow's step asked for one, and `--callee-after-the-start` because this call was
+# answered and anchored for a greeting first — which is what the per-stretch offset exists for, and without
+# it the callee's first words would read as having been said during the greeting it was not on yet.
+python3 "$here/transcript_check.py" "$work/hosted-transcript-$run.json" \
+  --summary --callee-after-the-start ||
+  fail "the stored transcript is not a transcript of this conversation (the faults are above)"
 # The per-request sizes and not only the total, so the 2-or-3 difference above reads off the progress line
 # rather than having to be dug out of a failure.
 printf '   (stretches %s; engine handed %s frames; recogniser took %s bytes of audio in %s)\n' \
