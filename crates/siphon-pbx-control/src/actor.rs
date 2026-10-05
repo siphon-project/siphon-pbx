@@ -2198,8 +2198,9 @@ impl Calling<'_> {
         // Started through the same `MediaIntents::reattach` a bridge uses, rather than having its own
         // attach path: starting the first copy and starting a later one are the same operation against
         // whatever session the call has now, and one of them having its own code is how the two drift
-        // apart. It detaches first if this side thinks a tee is on — attaching over a live one leaves the
-        // new one silent at 0.11.0, a failure with no symptom — and the detach's own failure is not fatal.
+        // apart. It detaches first if this side thinks a tee is on — which at 0.11.0 left the new one
+        // silent, a failure with no symptom, and which 0.12.1 fixed by tagging each attach — and the
+        // detach's own failure is not fatal.
         self.media.tee = Some(media_intent::Tee::new(ws_uri));
         let outcomes = self
             .media
@@ -6507,9 +6508,13 @@ mod tests {
         assert_eq!(finished.recording_parts[0].1, 1);
     }
 
-    /// The live failure this feature will actually meet: the call is recorded on the caller's anchor,
-    /// and when the bridge forms the media engine refuses to record the pair, because both parties are
-    /// encrypted and share a codec so it relays their audio without ever decoding it.
+    /// A bridge the engine will not record, whatever the reason: the call is recorded on the caller's
+    /// anchor, and when the bridge forms the engine refuses to record the pair.
+    ///
+    /// The refusal is injected, so this does not depend on any particular engine saying no. It was
+    /// written for the encrypted-pair refusal, which siphon-rtp 0.12.1 removed by tapping the plaintext
+    /// of a bridge, and it is kept because a refused re-attach is a shape the controller must survive
+    /// however it arises — a busy anchor, an interception already running, a future engine's own reason.
     ///
     /// The call must carry on, the part that was captured must still be stored, and the refusal must be
     /// explained rather than passed through as the engine's own sentence.

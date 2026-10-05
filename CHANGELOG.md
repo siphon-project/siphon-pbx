@@ -195,15 +195,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   a live call. A bot on the Record step's **not recorded** port is allowed, because nothing is recording
   that call. A bot followed by a recording is allowed too: the flow takes the audio back on the way in.
 
-  **The limit worth knowing before switching it on, which is upstream's and is specced rather than worked
-  around:** the media engine cannot record a call whose two parties are both encrypted and share a codec,
-  because it relays their packets without ever decoding them. Phones here negotiate SRTP when they are
-  offered TLS, which is the arrangement to want, so for such a call the part before the second party joins
-  is recorded and the conversation is not. It is said plainly — an `error` naming the reason, and a call
-  whose parts stop before it did — rather than leaving a call that reads as recorded and is not, and the
-  call itself is never affected. The decoded pipeline *can* be forced from here, and deliberately is not:
-  it would mean a configuration flag used for a side effect it does not name, a full transcode on every
-  recorded call, and paying for it on every prompt and menu leg to reach the one that needs it.
+  **A limit this shipped with has since been lifted upstream, and the engine bump below is what lifts
+  it:** the media engine could not record a call whose two parties were both encrypted and shared a codec,
+  because it relayed their packets without ever decoding them. Phones here negotiate SRTP when they are
+  offered TLS, which is the arrangement to want, so for such a call the part before the second party
+  joined was recorded and the conversation was not. It was said plainly — an `error` naming the reason,
+  and a call whose parts stop before it did — rather than leaving a call that read as recorded and was
+  not, and the call itself was never affected. Forcing the decoded pipeline from here was considered and
+  refused as the way round it: a configuration flag used for a side effect it does not name, a full
+  transcode on every recorded call, and paying for it on every prompt and menu leg to reach the one that
+  needs it. Waiting for the engine was the right call and the engine now does it properly.
 
   **Retention is not optional and belongs to the deployment.** `SIPHON_PBX_RECORDING_RETENTION_DAYS`
   defaults to 30 days and may not exceed 366. Recorded audio is roughly 960 KB a minute, so a hundred
@@ -308,6 +309,42 @@ All notable changes to siphon-pbx are documented here. The format follows
   requested rate are the three that are right today.
 
 ### Changed
+
+- **siphon-rtp 0.12.1, and a recorded call between two encrypted parties is recorded all the way
+  through.** Every phone here negotiates SRTP when it is offered TLS, so a phone-to-anything call joins
+  two encrypted parties, and the engine relayed that pair without ever decoding it. There was nothing for
+  a recording to read, so it was refused the moment the two could hear each other and a recorded call kept
+  only the part before the bridge. The engine now taps the plaintext it already holds at each side of such
+  a bridge, so the recording carries on as a second part exactly as it does for a plain-RTP carrier. This
+  is the commonest shape on a live deployment, so it is the half of recording that was missing rather than
+  an edge of it.
+
+  **Nothing here changed to make it work, and that is worth stating.** A recording never did survive a
+  bridge in the engine: the bridged call is a new call and the anchored one is torn down with its
+  recording, so the second part has always been siphon-pbx asking again against the new session. What was
+  refused was that asking. The e2e step that pinned the old behaviour at one part now asserts two, and
+  asserts the engine's own `decoded recording started on a crypto bridge` beside it — that line is logged
+  on the plaintext-tap path and on no other, so the step cannot pass by a call quietly negotiating plain
+  RTP, which would store two parts and satisfy every other assertion while proving nothing. Measured
+  across the bridge: 1600 ms in the first part and 2960 ms in the second, both decoding to non-silent PCM.
+  The step says out loud what it does not prove — SIPp cannot encrypt, so that phone sends no media and
+  the second part is the caller mixed against its silence; the callee's own direction stays proven by the
+  plain-RTP step, where the fake carrier streams a real capture.
+
+  **A hazard this release was going to wake was fixed in the same release.** A bridged call is tapped at
+  its plaintext, and the endpoint used to hold a single tap that every attach replaced and every detach
+  cleared, so a recording and a transcript on one bridged call would have silenced each other — harmless
+  only because recording such a call was refused outright. The engine now keys taps by consumer, so the
+  two coexist and each is removed by its own tag. A flow may ask for both, and could already, so this
+  would have been a live fault the day the refusal lifted.
+
+  **One upstream change to know about even though nothing here trips on it:** a leg offered plain `RTP/AVP`
+  that answers `RTP/SAVP` with its own key is now refused at the answer rather than relayed as plain. The
+  old behaviour forwarded one party's ciphertext to a party that had negotiated plain RTP and handed that
+  party the other's key. Every media profile here that expects an encrypted answer already offers SRTP, so
+  the whole ring, prompt, transfer and recording suite passes unchanged against the new engine; the
+  refusal would only bite a profile that offered a phone plain RTP and relied on its SRTP answer working
+  anyway.
 
 - **The control-plane client is on 0.7.0, and the four dial events are read as the typed ones they have
   become.** The bump is what makes an application-level event reachable at all: an event about the

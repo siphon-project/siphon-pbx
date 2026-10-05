@@ -55,18 +55,19 @@
 //!    proves a replaced session is re-attached to — with its control proving nothing re-attaches
 //!    without a bridge — all exist and cover a new attachment as they stand.
 //!
-//! Two upstream facts worth having before you do, both read in siphon-rtp 0.11.0's source:
+//! Two upstream facts worth having before you do, both read in siphon-rtp 0.12.1's source:
 //!
 //! * **A recording and a tee may be on one call together.** They are built from the same sinks on the
 //!   same post-decode fan-out (`begin_wav_recording` literally constructs the tee's own `WsTeeSink`),
 //!   but carry different tags (`recording_id` against `tee-{call_id}`) and hold the pipeline under
 //!   different reasons (`PromotionReason::AudioRecording` against `::WsTee`) — deliberately, so that
 //!   stopping one cannot demote the other's pipeline out from under it. Neither consults the other.
-//! * **On a crypto bridge they would collide, and that is upstream's, not ours.** A tee taps a bridged
-//!   call through `Flow::plain_tap`, which is a single `Option` that `set_plain_tap` overwrites
-//!   unconditionally. Today that cannot bite, because a recording is refused outright on a crypto bridge
-//!   and so the two can never both be bridged taps. It becomes real only if that refusal is lifted,
-//!   which has been asked for upstream.
+//! * **That holds on a crypto bridge too, as of 0.12.1, and it did not before.** A bridged call is
+//!   tapped at its plaintext, and the endpoint used to hold a single tap that every attach replaced and
+//!   every detach cleared — so a recording and a tee on one bridged call would have silenced each other.
+//!   It now holds a set keyed by the consumer's own tag (`rec-{n}` against `tee-{call_id}#{n}`), so the
+//!   two coexist and each is removed by its own tag. This mattered the moment recording a crypto bridge
+//!   stopped being refused, and upstream fixed both halves in the same release.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -322,9 +323,12 @@ async fn reattach_recording(
 /// Put the copy of the call's audio back on the relay the bridge has just re-pointed.
 ///
 /// Detaches first whenever this side believes a tee is on, rather than leaning on the engine's
-/// documented replace: at 0.11.0 a replace tears down after the new sinks are installed and both carry
-/// the same tag, which leaves the new tee silent. The detach is never fatal — it exists to make room for
-/// the attach, and the attach is what anything waiting actually cares about.
+/// documented replace. That was load-bearing at 0.11.0, where a replace tore down after the new sinks
+/// were installed and both carried the same tag, which left the new tee silent. 0.12.1 gives each attach
+/// its own tag and attaches the new one before removing the old, so the detach is now belt-and-braces
+/// rather than required; it is kept because it costs nothing and this side cannot see which engine it is
+/// talking to. The detach is never fatal — it exists to make room for the attach, and the attach is what
+/// anything waiting actually cares about.
 async fn reattach_tee(tee: &mut Tee, control: &dyn CallControl) -> Reattached {
     if tee.attached {
         if let Err(error) = control.detach_tee().await {
@@ -350,11 +354,13 @@ async fn reattach_tee(tee: &mut Tee, control: &dyn CallControl) -> Reattached {
 
 /// Why the media engine would not record, in words an operator reading the call afterwards can act on.
 ///
-/// **The one refusal worth naming outright** is a call whose two parties are both encrypted and share a
-/// codec. The engine relays those without ever decoding them, so there is no audio for a recording to
-/// read, and it says so plainly rather than recording silence. Repeating that here, rather than passing
-/// the engine's sentence through alone, is what makes the call log say something an operator can do
-/// something about.
+/// **The refusal this was written for cannot happen at the pinned engine any more.** A call whose two
+/// parties were both encrypted and shared a codec was relayed without ever being decoded, so there was no
+/// audio for a recording to read and the engine refused outright. siphon-rtp 0.12.1 taps the plaintext at
+/// each side of such a bridge and records it, and the `crypto-bridge` wording is gone from its errors, so
+/// the arm below is unreachable against the digest the stack pins. It is left as the funnel every refusal
+/// still passes through, and as the place the next translation goes; retiring it is a follow-up rather
+/// than part of adopting a release, because its own test is what pins the shape of a translated refusal.
 pub fn describe(error: &VerbError) -> String {
     match error {
         VerbError::Refused { message, .. } if message.contains("crypto-bridge") => {
@@ -464,11 +470,12 @@ mod tests {
         );
     }
 
-    /// The crypto-bridge refusal is the one an operator will actually meet, so it is translated rather
-    /// than passed through. The control asserts that an unrelated refusal is NOT rewritten, which is
-    /// what stops the translation swallowing every other reason.
+    /// The crypto-bridge refusal is translated rather than passed through. The engine stopped emitting it
+    /// at 0.12.1, which the stack now pins, so this pins the shape of a translated refusal rather than a
+    /// reason an operator still meets. The control asserts that an unrelated refusal is NOT rewritten,
+    /// which is what stops the translation swallowing every other reason.
     #[test]
-    fn the_refusal_an_operator_will_meet_is_explained_and_the_others_are_not_rewritten() {
+    fn a_translated_refusal_is_explained_and_the_others_are_not_rewritten() {
         let crypto = VerbError::Refused {
             code: "bad_request".to_owned(),
             message: "recording a secure crypto-bridge call is not supported — the bridge relays \

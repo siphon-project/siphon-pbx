@@ -17,11 +17,13 @@
   that sent it only after would prove nothing about the first. Both halves carry audio so that both parts
   can be asserted to hold some, and neither can pass on the other's.
 
-  **Plain RTP, deliberately, and it decides what this proves.** The media engine cannot record a call whose
-  two parties are both encrypted and share a codec: it relays their packets without ever decoding them,
-  so there is nothing to record, and it refuses outright rather than writing silence. Which party this
-  scenario is bridged to therefore decides whether a second part exists at all — a plain-RTP carrier gives
-  one, an SRTP phone does not. Both are asserted, in two steps, because both are true of a real deployment.
+  **Plain RTP, deliberately, and it decides which engine path is under test.** A pair that is both plain and
+  on one codec is decoded on the engine's ordinary media pipeline. A pair that is both encrypted and shares
+  a codec is relayed as a crypto bridge, and is recorded by tapping the plaintext at each side of that
+  bridge — a different path, which the engine used to refuse outright. Both store a second part now, so the
+  party this scenario is bridged to decides which path wrote it rather than whether one exists. Both are
+  asserted, in two steps, because both are true of a real deployment; this is the half where the callee
+  streams real audio, because SIPp can send plain RTP and cannot encrypt.
 
     -s <number>    the dialled number, the Request-URI's user part
     -cid_str <id>  the Call-ID, so the test can look the call and its recording up afterwards

@@ -4700,10 +4700,11 @@ fn a_bot_under_both_a_recording_and_a_transcript_is_refused_for_each_of_them() {
     );
 }
 
-/// A recording and a transcript on one call are allowed, which was checked against siphon-rtp 0.11.0
+/// A recording and a transcript on one call are allowed, which was checked against siphon-rtp 0.12.1
 /// rather than assumed: the two are built from the same sinks on the same post-decode fan-out but carry
 /// different tags and hold the pipeline under different reasons, deliberately so that stopping one
-/// cannot demote the other.
+/// cannot demote the other. 0.12.1 is the version that makes this true of a bridged encrypted call as
+/// well, where the endpoint used to hold a single plaintext tap the second consumer would have displaced.
 #[test]
 fn a_recording_and_a_transcript_may_be_on_one_call_together() {
     let mut build = Build::new();
