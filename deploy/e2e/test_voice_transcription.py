@@ -212,6 +212,19 @@ class Splitting(unittest.TestCase):
         self.assertTrue(stretch.truncated)
         self.assertLessEqual(len(stretch.audio["caller"]), transcription.MAX_AUDIO_BYTES)
 
+    def test_a_stereo_frame_that_is_not_whole_sample_pairs_is_dropped(self) -> None:
+        # Splitting it anyway gives one channel a sample the other has not got, and every frame after it is
+        # offset against its partner by half a pair — two people sliding out of step over a whole call.
+        stretch = transcription.Stretch()
+        stretch.started(json.loads(start_frame(2)))
+        stretch.take(struct.pack("<3h", 1, 2, 3))
+        self.assertEqual(len(stretch.audio.get("caller", b"")), 0)
+        self.assertEqual(len(stretch.audio.get("callee", b"")), 0)
+        # The control, one sample longer: a whole pair is taken.
+        stretch.take(struct.pack("<4h", 1, 2, 3, 4))
+        self.assertEqual(struct.unpack("<2h", bytes(stretch.audio["caller"])), (1, 3))
+        self.assertEqual(struct.unpack("<2h", bytes(stretch.audio["callee"])), (2, 4))
+
     def test_a_peak_says_whether_anybody_spoke(self) -> None:
         stretch = transcription.Stretch()
         stretch.started(json.loads(start_frame(2)))

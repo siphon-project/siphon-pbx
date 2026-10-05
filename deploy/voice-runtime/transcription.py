@@ -307,6 +307,15 @@ class Stretch:
                 return
             buffer.extend(frame)
             return
+        # **Dropped rather than split, if it is not whole sample pairs.** Taking `len // 2` and
+        # de-interleaving anyway gives one channel a sample the other does not have, and every frame after
+        # it is then offset against its partner by half a pair — a transcript of two people slowly sliding
+        # out of step. `pipecat_siphon`'s own serializer drops such a frame for the same reason.
+        if len(frame) % 4:
+            logger.warning(
+                "dropping a %s-byte stereo frame: not a whole number of sample pairs", len(frame)
+            )
+            return
         samples = len(frame) // 2
         if samples == 0:
             return
