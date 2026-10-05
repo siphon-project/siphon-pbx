@@ -1,13 +1,17 @@
-// Transcription: where a transcribed call's audio is streamed, and what crosses that address.
+// Transcription: where a transcribed call's audio goes, and what crosses that address.
 //
-// **This page is mostly a disclosure, and that is deliberate.** One address and one secret are the whole
-// of the setting; the rest of the screen says what configuring them means. Transcribing sends both
-// parties' voices off the machine for as long as the call lasts, which is a materially bigger thing to
-// agree to than writing a prompt — that sends one sentence an administrator typed, once.
+// **This page is mostly a disclosure, and that is deliberate.** The setting is small; the rest of the
+// screen says what making it means. Transcribing sends both parties' voices for as long as the call lasts,
+// which is a materially bigger thing to agree to than writing a prompt — that sends one sentence an
+// administrator typed, once.
+//
+// **Two kinds, and the choice between them is a disclosure choice.** One somebody else runs takes the
+// audio off this machine. One this deployment runs takes it to the PBX's own runtime over loopback, and
+// then on to whichever recogniser is named here — which may itself be off the machine, or may not be.
+// So the sentence is shown per kind, before the form, and it changes when the kind does.
 //
 // **The sentences are the server's and are printed as they stand.** They describe what the code actually
-// sends (`routes::transcription::SENDS`), so a copy written here would be free to drift from it. The
-// server sends them with the record for that reason: a page cannot show the host without them.
+// sends (`transcribers::TranscriberKind::sends`), so a copy written here would be free to drift from it.
 //
 // Nothing here turns transcription on. A Transcribe step in a flow is the only thing that does, and a
 // flow without one sends nothing anywhere — which is why this page says so rather than offering a switch.
@@ -15,7 +19,7 @@
 import { useEffect, useState } from "react";
 
 import { api } from "../api/client";
-import type { TranscriberSettingsRead } from "../api/types";
+import type { AiModel, TranscriberKind, TranscriberSettingsRead } from "../api/types";
 import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Confirm } from "../components/Modal";
@@ -26,6 +30,7 @@ import {
   type TranscriberForm,
   blankTranscriberForm,
   formFor,
+  modelsFor,
   transcriberProblem,
   transcriberSettings,
   transcriberWarning,
@@ -33,15 +38,17 @@ import {
 
 export function Transcription() {
   const [read, setRead] = useState<TranscriberSettingsRead | null>(null);
+  const [models, setModels] = useState<AiModel[]>([]);
   const [form, setForm] = useState<TranscriberForm>(blankTranscriberForm);
   const [saving, setSaving] = useState(false);
   const [removing, setRemoving] = useState(false);
 
   const load = async () => {
     try {
-      const answer = await api.transcriber.get();
+      const [answer, available] = await Promise.all([api.transcriber.get(), api.ai.models()]);
       setRead(answer);
-      setForm(answer.transcriber ? formFor(answer.transcriber.endpoint) : blankTranscriberForm());
+      setModels(available);
+      setForm(answer.transcriber ? formFor(answer.transcriber) : blankTranscriberForm());
     } catch (error) {
       toastError(error);
     }
@@ -53,8 +60,12 @@ export function Transcription() {
 
   const stored = read?.transcriber ?? null;
   const hasStoredSecret = stored?.has_secret ?? false;
-  const problem = transcriberProblem(form, hasStoredSecret);
-  const warning = transcriberWarning(form, hasStoredSecret);
+  const runsTranscription = read?.runs_transcription ?? false;
+  const problem = transcriberProblem(form, hasStoredSecret, runsTranscription);
+  const warning = transcriberWarning(form, hasStoredSecret, stored?.kind ?? null);
+  const describedKind = read?.kinds.find((kind) => kind.kind === form.kind) ?? null;
+  const recogniser = read?.roles.find((role) => role.role === "speech_to_text") ?? null;
+  const summariser = read?.roles.find((role) => role.role === "language_model") ?? null;
 
   const save = async () => {
     if (problem) return;
@@ -62,7 +73,7 @@ export function Transcription() {
     try {
       const answer = await api.transcriber.set(transcriberSettings(form));
       setRead(answer);
-      setForm(answer.transcriber ? formFor(answer.transcriber.endpoint) : blankTranscriberForm());
+      setForm(answer.transcriber ? formFor(answer.transcriber) : blankTranscriberForm());
       toast(stored ? "Transcriber saved" : "Transcriber set up");
     } catch (error) {
       toastError(error);
@@ -82,11 +93,19 @@ export function Transcription() {
     }
   };
 
+  const chooseKind = (kind: TranscriberKind) => setForm({ ...form, kind });
+
   return (
     <>
       <Topbar
         title="Transcription"
-        note={stored ? stored.host : read ? "Not set up" : undefined}
+        note={
+          stored
+            ? (stored.host ?? "Run by this PBX")
+            : read
+              ? "Not set up"
+              : undefined
+        }
         actions={
           stored ? (
             <button className="button subtle" type="button" onClick={() => setRemoving(true)}>
@@ -96,15 +115,15 @@ export function Transcription() {
         }
       />
       <div className="page stack">
-        {/* The disclosure, first and before the form, so it is read before an address is typed rather
-            than after. The server's own sentences. */}
+        {/* The disclosure, first and before the form, so it is read before anything is chosen rather
+            than after. The server's own sentences, for the kind currently chosen. */}
         <div className="notice warn">
           <Icon name="warning" />
           <span>
-            {read ? (
+            {describedKind ? (
               <>
-                On a call a flow transcribes, this service is sent <b>{read.sends}</b>
-                {stored ? (
+                On a call a flow transcribes, this is sent <b>{describedKind.sends}</b>
+                {stored?.host ? (
                   <>
                     {" "}
                     It goes to <span className="mono">{stored.host}</span>.
@@ -116,12 +135,12 @@ export function Transcription() {
             )}
           </span>
         </div>
-        {read ? (
+        {describedKind ? (
           <div className="notice info">
             <Icon name="warning" />
             <span>
-              Asking for a summary sends <b>{read.summary_sends}</b> A flow&rsquo;s transcribe step is
-              where that is asked for, per flow.
+              Asking for a summary sends <b>{describedKind.summary_sends}</b> A flow&rsquo;s transcribe
+              step is where that is asked for, per flow.
             </span>
           </div>
         ) : null}
@@ -136,32 +155,129 @@ export function Transcription() {
         </div>
         <div className="card stack">
           <Field
-            label="Address"
-            hint="The WebSocket address the media engine streams a copy of the call's audio to: both parties, interleaved, so a transcript can say who said what. wss:// anywhere, or ws:// only to a loopback address written out."
+            label="Who transcribes"
+            hint="A service somebody else runs holds its own credentials and its own recogniser. One this PBX runs uses this organisation's own, and needs no address and no secret."
           >
-            <input
-              type="text"
-              value={form.endpoint}
-              placeholder="wss://transcribe.example.com/calls"
-              onChange={(event) => setForm({ ...form, endpoint: event.target.value })}
-            />
+            <div className="row">
+              {(read?.kinds ?? []).map((kind) => (
+                <label className="choice" key={kind.kind}>
+                  <input
+                    type="radio"
+                    name="transcriber-kind"
+                    checked={form.kind === kind.kind}
+                    disabled={!kind.available}
+                    onChange={() => chooseKind(kind.kind)}
+                  />
+                  <span>
+                    {kind.kind === "hosted" ? "This PBX runs it" : "Somebody else runs it"}
+                    {kind.available ? null : " (the voice runtime is not deployed)"}
+                  </span>
+                </label>
+              ))}
+            </div>
           </Field>
-          <Field
-            label="Secret"
-            hint={
-              hasStoredSecret
-                ? "Stored. Leave blank to keep it; type a new one to replace it. It cannot be read back."
-                : "What the transcriber proves itself with when it posts a transcript back. It cannot be read back once saved."
-            }
-          >
-            <input
-              type="password"
-              value={form.secret}
-              autoComplete="new-password"
-              placeholder={hasStoredSecret ? "Unchanged" : ""}
-              onChange={(event) => setForm({ ...form, secret: event.target.value })}
-            />
-          </Field>
+          {form.kind === "endpoint" ? (
+            <>
+              <Field
+                label="Address"
+                hint="The WebSocket address the media engine streams a copy of the call's audio to: both parties, interleaved, so a transcript can say who said what. wss:// anywhere, or ws:// only to a loopback address written out."
+              >
+                <input
+                  type="text"
+                  value={form.endpoint}
+                  placeholder="wss://transcribe.example.com/calls"
+                  onChange={(event) => setForm({ ...form, endpoint: event.target.value })}
+                />
+              </Field>
+              <Field
+                label="Secret"
+                hint={
+                  hasStoredSecret
+                    ? "Stored. Leave blank to keep it; type a new one to replace it. It cannot be read back."
+                    : "What the transcriber proves itself with when it posts a transcript back. It cannot be read back once saved."
+                }
+              >
+                <input
+                  type="password"
+                  value={form.secret}
+                  autoComplete="new-password"
+                  placeholder={hasStoredSecret ? "Unchanged" : ""}
+                  onChange={(event) => setForm({ ...form, secret: event.target.value })}
+                />
+              </Field>
+            </>
+          ) : (
+            <>
+              <Field
+                label="What hears the call"
+                hint={recogniser ? recogniser.sends : undefined}
+              >
+                <select
+                  value={form.speechToText}
+                  onChange={(event) =>
+                    setForm({
+                      ...form,
+                      speechToText: event.target.value,
+                      // Choosing one clears the other: the server refuses both, and a form that let an
+                      // administrator fill in two and then refused the save would be the wrong place to
+                      // say so.
+                      localSpeechToText: event.target.value ? "" : form.localSpeechToText,
+                    })
+                  }
+                >
+                  <option value="">A model the runtime loads itself</option>
+                  {recogniser
+                    ? modelsFor(models, recogniser).map((model) => (
+                        <option key={model.id} value={model.id}>
+                          {model.name} ({model.provider_name})
+                        </option>
+                      ))
+                    : null}
+                </select>
+              </Field>
+              {form.speechToText ? null : (
+                <Field
+                  label="The model the runtime loads"
+                  hint={
+                    recogniser
+                      ? `${recogniser.sends_when_local} It is only available where the runtime image was built with the local models.`
+                      : undefined
+                  }
+                >
+                  <input
+                    type="text"
+                    value={form.localSpeechToText}
+                    placeholder="small"
+                    onChange={(event) =>
+                      setForm({ ...form, localSpeechToText: event.target.value })
+                    }
+                  />
+                </Field>
+              )}
+              <Field
+                label="What writes a summary"
+                hint={
+                  summariser
+                    ? `${summariser.sends} Choose none and nothing is ever sent to one.`
+                    : undefined
+                }
+              >
+                <select
+                  value={form.languageModel}
+                  onChange={(event) => setForm({ ...form, languageModel: event.target.value })}
+                >
+                  <option value="">No summaries</option>
+                  {summariser
+                    ? modelsFor(models, summariser).map((model) => (
+                        <option key={model.id} value={model.id}>
+                          {model.name} ({model.provider_name})
+                        </option>
+                      ))
+                    : null}
+                </select>
+              </Field>
+            </>
+          )}
           {warning ? (
             <div className="notice warn">
               <Icon name="warning" />

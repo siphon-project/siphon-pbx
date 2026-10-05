@@ -953,35 +953,106 @@ export interface VoiceBotSettings {
  * stale when it is changed. A voice bot is named for the opposite reason — what a flow chooses there is
  * which bot takes the call. */
 export interface Transcriber {
-  endpoint: string;
-  /** The host on its own: where a caller's voice goes, said as a fact rather than as a setting. */
-  host: string;
-  /** Whether a caller's audio may cross this address: over TLS, or to a loopback address written out. */
+  /** How it is reached. Neither kind is the real one, and a flow's Transcribe step cannot tell them
+   *  apart — it names no transcriber at all. */
+  kind: TranscriberKind;
+  /** Absent for one this deployment runs, whose address is the deployment's own setting. */
+  endpoint?: string | null;
+  /** The host on its own: where a caller's voice goes, said as a fact rather than as a setting. Absent
+   *  for one this deployment runs, for the same reason as `endpoint`. */
+  host?: string | null;
+  /** Whether a caller's audio may cross this address: over TLS, or to a loopback address written out.
+   *  Always true for one this deployment runs, whose runtime address is held to the same rule at
+   *  start-up. */
   protected: boolean;
   /** Without one, nothing can tell this transcriber's posts from a stranger's, and a posted transcript is
-   *  refused. */
+   *  refused. Always false for one this deployment runs, which has nothing of its own to prove: it
+   *  authenticates as the deployment's own runtime. */
   has_secret: boolean;
+  /** What does the jobs of a transcription, for one this deployment runs, and what each one sends. Empty
+   *  for one somebody else runs, which runs its own and is told nothing about ours. */
+  roles: TranscriberRole[];
   created_at: string;
   updated_at: string;
 }
 
-/** The transcriber, and what a transcribed call sends to it.
+/** Whether the transcriber is a WebSocket somebody else serves, or one this deployment runs itself. */
+export type TranscriberKind = "endpoint" | "hosted";
+
+/** Which job of a transcription something is named for. */
+export type TranscriberRoleName = "speech_to_text" | "language_model";
+
+/** One job of a transcriber this deployment runs, as it is read back. */
+export interface TranscriberRole {
+  role: TranscriberRoleName;
+  /** Which model row this is, where it is one of the organisation's. Absent for a local model, which is a
+   *  row in no table. Carried so this page can pre-select the picker it is editing. */
+  id?: string | null;
+  /** The organisation's own name for the model, or the identifier a local model is loaded with. */
+  name: string;
+  /** Whether this job runs inside the deployment's runtime rather than at a provider. */
+  is_local: boolean;
+  provider_name?: string | null;
+  /** The host a call for this job reaches. Absent for a local model, which reaches nothing. */
+  endpoint_host?: string | null;
+  /** What this job sends, in a sentence this page prints as it stands. */
+  sends: string;
+}
+
+/** One kind of transcriber, and what a transcribed call sends to one.
+ *
+ * Both kinds are served whether or not one is configured, because the console shows them while an
+ * administrator is *choosing* a kind: what the choice is between is where their callers' voices go. */
+export interface TranscriberKindDescription {
+  kind: TranscriberKind;
+  sends: string;
+  summary_sends: string;
+  /** Whether a transcriber of this kind can be configured here at all. False for `hosted` without the
+   *  voice runtime. */
+  available: boolean;
+}
+
+/** One job a transcriber this deployment runs names something for, as the console offers it. */
+export interface TranscriberRoleDescription {
+  role: TranscriberRoleName;
+  sends: string;
+  sends_when_local: string;
+  can_be_local: boolean;
+  required: boolean;
+  /** Which provider kinds can do this job, so the picker offers exactly what a save would accept. */
+  provider_kinds: AiProviderKind[];
+}
+
+/** The transcriber, and what a transcribed call sends to one of either kind.
  *
  * **The sentences come from the server, deliberately, and this page prints them as they stand.** They
- * describe what the code actually sends; a copy written in the browser is a copy that drifts from it. */
+ * describe what the code actually sends; a copy written in the browser is a copy that drifts from it — and
+ * the two kinds send a call's audio to materially different places, so one wording covering both would be
+ * the misleading kind. */
 export interface TranscriberSettingsRead {
   /** Absent where the organisation has configured none, which is the ordinary state. */
   transcriber?: Transcriber | null;
-  /** What a transcribed call sends to it. */
-  sends: string;
-  /** What asking for a summary sends as well, which is a second provider and a second decision. */
-  summary_sends: string;
+  /** Whether this deployment can run transcription itself, which is the same runtime that runs a hosted
+   *  voice bot and the same configuration. */
+  runs_transcription: boolean;
+  kinds: TranscriberKindDescription[];
+  roles: TranscriberRoleDescription[];
 }
 
 /** The transcriber as it is set. Sent without a secret, or with an empty one, it keeps the stored one. */
 export interface TranscriberSettings {
-  endpoint: string;
-  secret: string | null;
+  /** Absent means `endpoint`, which is what every transcriber was. */
+  kind?: TranscriberKind | null;
+  /** Where one somebody else runs is. Refused on one this deployment runs. */
+  endpoint?: string | null;
+  /** Refused on one this deployment runs, which authenticates as the deployment's own runtime. */
+  secret?: string | null;
+  /** Which of the organisation's recognisers hears the call, or a local model instead. Exactly one, on
+   *  one this deployment runs. */
+  speech_to_text?: string | null;
+  local_speech_to_text?: string | null;
+  /** Which language model writes a summary. Optional: name none and nothing is ever sent to one. */
+  language_model?: string | null;
 }
 
 /** How the connection to a mail server is protected. `plain` is refused to anything but loopback. */

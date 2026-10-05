@@ -303,6 +303,14 @@ impl Recogniser {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfiguredRole {
     pub role: Role,
+    /// Which model row this is, where it is one of the organisation's. Absent for a local model, which is
+    /// a row in no table.
+    ///
+    /// Carried so the console can show the choice it is editing. Without it a page that reads a stored
+    /// transcriber has only the model's *name* and cannot pre-select the picker, which is how an edit
+    /// comes to silently clear a job nobody touched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<AiModelId>,
     /// The organisation's own name for the model, or the identifier a local model is loaded with.
     pub name: String,
     /// Whether this role runs inside the deployment's runtime rather than at a provider.
@@ -710,9 +718,10 @@ async fn refuse_a_role_that_cannot_do_the_job(
 /// model may legitimately be absent.
 const COLUMNS: &str = "transcribers.endpoint, transcribers.secret IS NOT NULL,
     transcribers.created_at, transcribers.updated_at, transcribers.kind,
-    speech_to_text.name, speech_to_text_provider.name, speech_to_text_provider.base_url,
-    transcribers.local_speech_to_text,
-    language_model.name, language_model_provider.name, language_model_provider.base_url";
+    speech_to_text.id::text, speech_to_text.name, speech_to_text_provider.name,
+    speech_to_text_provider.base_url, transcribers.local_speech_to_text,
+    language_model.id::text, language_model.name, language_model_provider.name,
+    language_model_provider.base_url";
 
 /// The joins [`COLUMNS`] reads. Each role reaches its provider through the composite key, so a join can
 /// never wander into another organisation's row even if an id were somehow wrong.
@@ -732,23 +741,25 @@ const FROM: &str = "FROM transcribers
 
 /// One role as the console shows it, read from the row.
 ///
-/// `configured` is where the configured name sits, with the provider's name and base URL in the two
-/// columns after it; `local` is where the local identifier sits, and is `None` for the language model
-/// because there is no local one. `None` where the transcriber names neither, which is every role of an
-/// endpoint transcriber and the language model of a hosted one that wants no summaries.
+/// `configured` is where the configured model's id sits, with its name, its provider's name and its
+/// provider's base URL in the three columns after it; `local` is where the local identifier sits, and is
+/// `None` for the language model because there is no local one. `None` where the transcriber names
+/// neither, which is every role of an endpoint transcriber and the language model of a hosted one that
+/// wants no summaries.
 fn role_from_row(
     row: &Row,
     role: Role,
     configured: usize,
     local: Option<usize>,
 ) -> Option<ConfiguredRole> {
-    if let Some(name) = row.get::<_, Option<String>>(configured) {
-        let base_url: Option<String> = row.get(configured + 2);
+    if let Some(id) = row.get::<_, Option<String>>(configured) {
+        let base_url: Option<String> = row.get(configured + 3);
         return Some(ConfiguredRole {
             role,
-            name,
+            id: Some(AiModelId::new(id)),
+            name: row.get(configured + 1),
             is_local: false,
-            provider_name: row.get(configured + 1),
+            provider_name: row.get(configured + 2),
             endpoint_host: base_url
                 .map(|url| BaseUrl::parse(&url).map_or(url, |parsed| parsed.host().to_owned())),
             sends: role.sends(),
@@ -758,6 +769,7 @@ fn role_from_row(
         .and_then(|column| row.get::<_, Option<String>>(column))
         .map(|model| ConfiguredRole {
             role,
+            id: None,
             name: model,
             is_local: true,
             provider_name: None,
@@ -792,8 +804,8 @@ fn from_row(row: &Row) -> Result<Transcriber> {
         },
         has_secret: row.get(1),
         roles: [
-            role_from_row(row, Role::SpeechToText, 5, Some(8)),
-            role_from_row(row, Role::LanguageModel, 9, None),
+            role_from_row(row, Role::SpeechToText, 5, Some(9)),
+            role_from_row(row, Role::LanguageModel, 10, None),
         ]
         .into_iter()
         .flatten()
