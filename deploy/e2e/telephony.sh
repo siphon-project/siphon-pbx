@@ -3201,21 +3201,42 @@ ${hosted_tee_frames:-none})"
 stop_fake_provider transcription
 hosted_provider_seen="$work/$transcribed_hosted_result"
 [ -f "$hosted_provider_seen" ] || fail "the fake provider wrote no record of what it was asked for"
+# **How many requests is two or three, and asserting otherwise is what first made this step wrong.** One
+# per party per stretch that carried any audio. The conversation is always two — the caller and the callee
+# of the stereo stretch. The mono stretch before it is the greeting, where the caller usually says nothing
+# and whose buffer is then empty and skipped; whether they got one packet in is a timing accident, and it
+# differs between the compose shapes. Measured, not guessed: the bridge shape sent 2 requests
+# (112044 + 112044 bytes) and the host-namespace shape sent 3, the extra one carrying **364 bytes** — a
+# single 20 ms frame. An `all(.audio_bytes > 1000)` therefore failed on a step that had worked perfectly,
+# because it asserted that no stretch may be short, which is not something this feature promises.
+hosted_recogniser_requests() {
+  jq -c '[.[] | select(.path == "/v1/audio/transcriptions")
+    | {answered, key_presented, audio_head, audio_bytes, model, language}]' "$hosted_provider_seen"
+}
 jq -e '[.[] | select(.path == "/v1/audio/transcriptions")] | length >= 2' \
   "$hosted_provider_seen" >/dev/null || {
-  jq -c '[.[] | {path, answered, audio_bytes, model}]' "$hosted_provider_seen" >&2
+  hosted_recogniser_requests >&2
   fail "the recogniser was asked to transcribe fewer than two of this call's channels"
 }
+# **Every request well formed**, which is the invariant that holds however short a stretch was: a WAV, under
+# the model the organisation configured, with the organisation's own key, and answered rather than refused.
 jq -e --arg key "$provider_key" '[.[] | select(.path == "/v1/audio/transcriptions")]
-  | all(.answered == 200 and .key_presented == $key and .audio_head == "RIFF" and .audio_bytes > 1000)' \
+  | all(.answered == 200 and .key_presented == $key and .audio_head == "RIFF"
+        and .model == "whisper-1")' \
   "$hosted_provider_seen" >/dev/null || {
-  jq -c '[.[] | select(.path == "/v1/audio/transcriptions") | {answered, key_presented, audio_head, audio_bytes, model, language}]' \
-    "$hosted_provider_seen" >&2
-  fail "a call's audio did not reach the recogniser as a WAV under this organisation's own key"
+  hosted_recogniser_requests >&2
+  fail "a request to the recogniser was not a WAV under this organisation's own key and model"
 }
-jq -e '[.[] | select(.path == "/v1/audio/transcriptions")] | all(.model == "whisper-1")' \
-  "$hosted_provider_seen" >/dev/null ||
-  fail "the recogniser was asked for a model the organisation did not configure"
+# **And two of them carried the conversation**, which is the claim that matters and the one a short stretch
+# must not be able to satisfy on its own: a floor of 1000 bytes is ~60 ms, far above the single frame above
+# and far below the ~7 s each party of this call speaks. Without this, the step would pass on two 20 ms
+# frames and call that a transcribed conversation.
+jq -e '[.[] | select(.path == "/v1/audio/transcriptions") | select(.audio_bytes > 1000)] | length >= 2' \
+  "$hosted_provider_seen" >/dev/null || {
+  hosted_recogniser_requests >&2
+  fail "fewer than two of this call's channels reached the recogniser with a conversation's worth of \
+audio in them"
+}
 # The summary's own leg, which `summarise: false` above deliberately never exercises.
 jq -e '[.[] | select(.path == "/v1/chat/completions")]
   | length >= 1 and all(.answered == 200 and .model == "a-small-model")' \
@@ -3249,11 +3270,13 @@ jq -e '[.segments[] | select(.speaker == "callee") | .start_ms] | min > 0' <<<"$
   fail "the callee's first words are at the start of the call, which is the greeting it was not on yet: \
 the per-stretch offset was lost"
 }
-printf '   (stretches %s; engine handed %s frames; recogniser took %s bytes of audio over %s request(s))\n' \
+# The per-request sizes and not only the total, so the 2-or-3 difference above reads off the progress line
+# rather than having to be dug out of a failure.
+printf '   (stretches %s; engine handed %s frames; recogniser took %s bytes of audio in %s)\n' \
   "$hosted_stretches" \
   "$hosted_tee_frames" \
   "$(jq '[.[] | select(.path == "/v1/audio/transcriptions") | .audio_bytes] | add' "$hosted_provider_seen")" \
-  "$(jq '[.[] | select(.path == "/v1/audio/transcriptions")] | length' "$hosted_provider_seen")"
+  "$(jq -c '[.[] | select(.path == "/v1/audio/transcriptions") | .audio_bytes]' "$hosted_provider_seen")"
 
 step "a block of numbers, claimed without a row per number: a number inside it reaches the flow, one outside it does not"
 # What an organisation acquiring a block of numbers needs. The flow names no number at all: it claims the
