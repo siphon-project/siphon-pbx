@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import struct
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -523,40 +524,6 @@ class SessionStore(unittest.TestCase):
         # live call's transcript.
         self.assertEqual(sessions.count(), 1)
 
-    def test_two_stretches_of_one_call_cannot_post_out_of_order(self) -> None:
-        # **A real ordering bug, pinned.** The mono stretch ends mid-call, so its post is refused until the
-        # call's record exists and keeps retrying; the stereo stretch ends with the call. Each post carries
-        # everything so far and the PBX *replaces* a call's transcript, so an interleave would leave a
-        # transcript with the caller in it and no callee. The lock is what makes "the last post" and "the
-        # post with both parties" the same thing.
-        import threading
-
-        sessions = transcription.Sessions()
-        planned = transcription.plan(brief())
-        session = sessions.open("token", planned, 0.0)
-        order: list[str] = []
-        first_is_in = threading.Event()
-
-        def first() -> None:
-            with session.posting:
-                order.append("first in")
-                first_is_in.set()
-                # However long a retry takes, the second stretch must not slip past it.
-                time.sleep(0.2)
-                order.append("first out")
-
-        def second() -> None:
-            first_is_in.wait(timeout=2)
-            with session.posting:
-                order.append("second in")
-
-        threads = [threading.Thread(target=first), threading.Thread(target=second)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=5)
-        self.assertEqual(order, ["first in", "first out", "second in"])
-
     def test_more_calls_than_the_ceiling_is_a_refusal_naming_it(self) -> None:
         sessions = transcription.Sessions()
         planned = transcription.plan(brief())
@@ -565,6 +532,167 @@ class SessionStore(unittest.TestCase):
         with self.assertRaises(transcription.TranscriptionRefused) as refused:
             sessions.open("one-too-many", planned, 0.0)
         self.assertIn(str(transcription.MAX_SESSIONS), str(refused.exception))
+
+
+class RacingPbx:
+    """A PBX that lets one stretch's post be held open while another tries to land ahead of it.
+
+    `post_transcript_blocking` is the one place a stretch's transcript becomes the stored one, so holding a
+    post open *there* reproduces the live race exactly: the body has already been built from the segments
+    accumulated so far, and what is being decided is which body lands last.
+    """
+
+    def __init__(self, hold: float) -> None:
+        self.hold = hold
+        self.posts: list[dict[str, object]] = []
+        self._guard = threading.Lock()
+        self.first_is_posting = threading.Event()
+        self.second_landed = threading.Event()
+
+    def provider_request(
+        self, _url: str, _body: bytes, _headers: dict[str, str]
+    ) -> tuple[int, object]:
+        return 200, {"text": "a sentence somebody said"}
+
+    def post_transcript_blocking(self, _token: str, body: dict[str, object]) -> int:
+        mine = threading.current_thread().name
+        overtaken = False
+        if mine == "first":
+            # The body above is already built. Announce that, and give the other stretch every chance to
+            # land before this one does — which is the ordering that loses a speaker when nothing stops it.
+            self.first_is_posting.set()
+            overtaken = self.second_landed.wait(timeout=self.hold)
+        segments = body["segments"]
+        assert isinstance(segments, list)
+        with self._guard:
+            self.posts.append(
+                {
+                    "who": mine,
+                    "speakers": sorted({str(segment["speaker"]) for segment in segments}),
+                    "segments": len(segments),
+                    "overtaken": overtaken,
+                }
+            )
+        if mine == "second":
+            self.second_landed.set()
+        return 204
+
+
+class PostingInTurn(unittest.TestCase):
+    """The ordering race between a call's two stretches, **forced** rather than waited for.
+
+    The mono stretch ends when the bridge detaches the tee — mid-call — so its post is refused `409` and
+    retries; the stereo stretch ends when the call does. Each post carries everything recognised so far and
+    the PBX *replaces* a call's transcript, so the post that lands last is the stored one.
+
+    **These drive the real `_recognise_and_post`, and the previous version of this test did not.** It took
+    `session.posting` in its own two closures and asserted they did not interleave — which is a test that a
+    `threading.Lock` is a lock. It passed with the lock removed from the function it exists to guard, so it
+    could never have said whether the protection was wired. Both tests below fail when it is removed.
+    """
+
+    HOLD_SECONDS = 1.0
+    """How long the first post is held open. Paid in full only when the lock holds — the second stretch is
+    then blocked and can never land, so the wait times out and the first post lands first. With nothing
+    serialising them the second post lands at once and nothing waits, so this is not a cost in the case it
+    is testing for."""
+
+    def two_stretches(self) -> tuple[transcription.Stretch, transcription.Stretch]:
+        """One call's two sockets: the greeting, and the conversation after the bridge."""
+        mono = transcription.Stretch(offset_ms=0)
+        mono.started(json.loads(start_frame(1)))
+        mono.take(struct.pack("<160h", *([900] * 160)))
+        stereo = transcription.Stretch(offset_ms=400)
+        stereo.started(json.loads(start_frame(2)))
+        stereo.take(interleaved([(1200, 900)] * 160))
+        return mono, stereo
+
+    def test_a_mono_post_held_open_until_the_stereo_one_lands_still_leaves_both_parties(self) -> None:
+        sessions = transcription.Sessions()
+        session = sessions.open("token", transcription.plan(brief()), 0.0)
+        mono, stereo = self.two_stretches()
+        pbx = RacingPbx(self.HOLD_SECONDS)
+
+        def post_the_greeting() -> None:
+            transcription._recognise_and_post(session, mono, "token", pbx)
+
+        def post_the_conversation() -> None:
+            # Not started until the greeting's body is built and its post is in flight, so the interleave
+            # is forced rather than hoped for: without the lock this one recognises, extends the session's
+            # segments and lands while the other waits, and the other then replaces it with a body that
+            # was snapshotted before the callee existed.
+            pbx.first_is_posting.wait(timeout=10)
+            transcription._recognise_and_post(session, stereo, "token", pbx)
+
+        threads = [
+            threading.Thread(target=post_the_greeting, name="first"),
+            threading.Thread(target=post_the_conversation, name="second"),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        for thread in threads:
+            self.assertFalse(thread.is_alive(), "a stretch's post never finished")
+
+        # **The claim, asserted first because it is the product's and the rest is mechanism.** The PBX
+        # replaces a call's transcript, so the post that lands last is the stored one, and it holds both
+        # parties: one segment from the greeting and both parties' from the conversation.
+        #
+        # Measured with the lock removed from `_recognise_and_post`: the conversation's post lands first
+        # with three segments, the greeting's lands second with one, and the stored transcript is the
+        # caller alone. That is the fault this guards, reproduced rather than imagined.
+        self.assertEqual(
+            pbx.posts[-1]["speakers"],
+            ["callee", "caller"],
+            f"the last post is the stored transcript and it lost a party: {pbx.posts}",
+        )
+        self.assertEqual(pbx.posts[-1]["segments"], 3, pbx.posts)
+        # The two posts, in the order their sockets closed, and the greeting's not overtaken: the lock
+        # doing the work rather than luck.
+        self.assertEqual([post["who"] for post in pbx.posts], ["first", "second"])
+        self.assertFalse(pbx.posts[0]["overtaken"], pbx.posts)
+        # And the last post is a superset of the one before it, which is what makes "the last post" and
+        # "the post with both parties in it" the same sentence.
+        self.assertEqual(pbx.posts[0]["speakers"], ["caller"])
+
+    def test_one_calls_transcription_does_not_hold_up_anothers(self) -> None:
+        # **The lock is per call, and a global one would read as the same fix.** It would also serialise
+        # every call on the deployment behind one slow recogniser, so the two posts here are of *different*
+        # calls and each must land without waiting for the other.
+        sessions = transcription.Sessions()
+        planned = transcription.plan(brief())
+        one = sessions.open("one", planned, 0.0)
+        another = sessions.open("another", planned, 0.0)
+        mono_one, _ = self.two_stretches()
+        mono_another, _ = self.two_stretches()
+        pbx = RacingPbx(self.HOLD_SECONDS)
+
+        threads = [
+            threading.Thread(
+                target=lambda: transcription._recognise_and_post(one, mono_one, "one", pbx),
+                name="first",
+            ),
+            threading.Thread(
+                target=lambda: transcription._recognise_and_post(
+                    another, mono_another, "another", pbx
+                ),
+                name="second",
+            ),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        for thread in threads:
+            self.assertFalse(thread.is_alive(), "a call's post never finished")
+        # The first call's post *was* overtaken, and that is correct here: it waited and the other call's
+        # post landed while it did. Under one global lock the other call could not have started, so this
+        # would have timed out and landed first instead — which is the assertion, keyed on which thread
+        # rather than on a position in the list.
+        held = next(post for post in pbx.posts if post["who"] == "first")
+        self.assertTrue(held["overtaken"], pbx.posts)
+        self.assertEqual([post["who"] for post in pbx.posts], ["second", "first"])
 
 
 class AgainstTheFakeProvider(unittest.TestCase):
