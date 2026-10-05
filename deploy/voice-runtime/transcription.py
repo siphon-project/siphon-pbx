@@ -221,6 +221,24 @@ def plan(brief: object) -> Plan:
     )
 
 
+def parameters_of(target: str) -> dict[str, str]:
+    """The query parameters of the address the engine dialled.
+
+    **The same hand-rolled read `runtime.session_parameters` does, and not `urllib.parse.parse_qs`.** The
+    engine substitutes the SIP Call-ID into `{call_id}` verbatim rather than escaping it, so the query is
+    not reliably a well-formed one: `parse_qs` drops blank values, reads `+` as a space and would turn a
+    token containing one into a different token. Both halves of this runtime therefore read an address the
+    same way, which is one fewer thing for the bot path and this to disagree about.
+    """
+    _, _, query = target.partition("?")
+    parameters: dict[str, str] = {}
+    for pair in query.split("&"):
+        name, _, value = pair.partition("=")
+        if name:
+            parameters[name] = urllib.parse.unquote(value)
+    return parameters
+
+
 def job_of(target: str) -> str:
     """Which job the address the engine dialled asks for.
 
@@ -228,12 +246,7 @@ def job_of(target: str) -> str:
     before transcription existed. Defaulting the other way would have made a PBX that does not send the
     parameter silently try to transcribe every bot call.
     """
-    _, _, query = target.partition("?")
-    for pair in query.split("&"):
-        name, _, value = pair.partition("=")
-        if name == "job":
-            return urllib.parse.unquote(value) or "voice"
-    return "voice"
+    return parameters_of(target).get("job") or "voice"
 
 
 @dataclass
@@ -787,9 +800,7 @@ async def serve_transcription(websocket: Any, pbx: Any, sessions: Sessions) -> N
     import asyncio
 
     await websocket.accept()
-    target = str(websocket.url)
-    parameters = urllib.parse.parse_qs(target.partition("?")[2])
-    token = (parameters.get("session") or [""])[0]
+    token = parameters_of(str(websocket.url)).get("session", "")
     if not token:
         logger.error("the engine dialled this runtime with no session in the address; closing")
         await websocket.close()

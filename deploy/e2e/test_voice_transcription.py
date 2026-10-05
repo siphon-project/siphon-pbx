@@ -86,6 +86,19 @@ class WhichJob(unittest.TestCase):
             transcription.job_of("ws://127.0.0.1:9101/voice?job=something-else"), "something-else"
         )
 
+    def test_the_session_is_read_the_same_way_the_bot_half_reads_it(self) -> None:
+        # One parser for both halves of this runtime, and not `parse_qs`: the engine substitutes a SIP
+        # Call-ID into the address verbatim, so the query is not reliably well formed, and `parse_qs`
+        # would read a `+` in a token as a space and name a call nobody has.
+        target = (
+            "ws://127.0.0.1:9101/voice?call=b2b-1%40siphon&session=0123456789abcdef&job=transcription"
+        )
+        found = transcription.parameters_of(target)
+        self.assertEqual(found["session"], "0123456789abcdef")
+        self.assertEqual(found["call"], "b2b-1@siphon")
+        self.assertEqual(found["job"], "transcription")
+        self.assertEqual(transcription.parameters_of("ws://127.0.0.1:9101/voice"), {})
+
 
 class Planning(unittest.TestCase):
     def test_a_brief_plans_to_a_recogniser_with_its_credential(self) -> None:
