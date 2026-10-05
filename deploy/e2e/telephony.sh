@@ -3201,14 +3201,18 @@ ${hosted_tee_frames:-none})"
 stop_fake_provider transcription
 hosted_provider_seen="$work/$transcribed_hosted_result"
 [ -f "$hosted_provider_seen" ] || fail "the fake provider wrote no record of what it was asked for"
-# **How many requests is two or three, and asserting otherwise is what first made this step wrong.** One
-# per party per stretch that carried any audio. The conversation is always two — the caller and the callee
-# of the stereo stretch. The mono stretch before it is the greeting, where the caller usually says nothing
-# and whose buffer is then empty and skipped; whether they got one packet in is a timing accident, and it
-# differs between the compose shapes. Measured, not guessed: the bridge shape sent 2 requests
-# (112044 + 112044 bytes) and the host-namespace shape sent 3, the extra one carrying **364 bytes** — a
-# single 20 ms frame. An `all(.audio_bytes > 1000)` therefore failed on a step that had worked perfectly,
-# because it asserted that no stretch may be short, which is not something this feature promises.
+# **How many requests is two or three, and it is a RACE rather than a property of anything.** One per party
+# per stretch that carried any audio. The conversation is always two — the caller and the callee of the
+# stereo stretch. The mono stretch before it is the greeting, where the caller usually says nothing, so its
+# buffer is empty and skipped; whether one packet got in before the bridge took the tee down is a timing
+# accident.
+#
+# **Measured on four runs, which is the only reason that is stated as a race and not as a shape
+# difference.** The bridge shape sent 2 (111724 x2). The host-namespace job sent **3** once — the extra one
+# carrying 364 bytes, a single 20 ms frame — and **2** on its very next run. So an `all(.audio_bytes >
+# 1000)` was not failing in one compose shape and passing in the other; it was flaky everywhere and the
+# host job merely lost the coin toss first. It asserted that no stretch may be short, which is not
+# something this feature promises, and the fix is to assert the conversation rather than the count.
 hosted_recogniser_requests() {
   jq -c '[.[] | select(.path == "/v1/audio/transcriptions")
     | {answered, key_presented, audio_head, audio_bytes, model, language}]' "$hosted_provider_seen"
