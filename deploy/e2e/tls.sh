@@ -205,7 +205,13 @@ sip_tls_register_challenged() {
 
 step "starting the telephony stack behind the TLS proxy"
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
-compose up --detach --build --quiet-pull
+# Pulling is its own step so it has its own exit status, and deliberately not quiet: a registry
+# failure then names the image and the registry's own reason. Folded into `up --quiet-pull` the cause
+# was suppressed and the first visible symptom was "No such image" at container-creation time, which
+# names the image but not why it is missing. --ignore-buildable leaves the locally built siphon-pbx
+# image alone, which CI loads rather than pulls.
+compose pull --ignore-buildable || fail "could not pull the stack's images"
+compose up --detach --build
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
 if [ "$host_network" = 1 ]; then
   # Bound, not published: the proxy owns the machine's own 80, 443 and 5061.
