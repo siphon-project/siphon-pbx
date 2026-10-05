@@ -431,6 +431,17 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 42,
         sql: include_str!("../migrations/0046_call_recordings.sql"),
     },
+    Migration {
+        version: 47,
+        name: "hosted transcribers",
+        // **Contracting, for the same reason 0042 was.** It makes `transcribers.endpoint` nullable, and
+        // the release before it reads that column as a non-null string twice: once showing the
+        // organisation's transcriber (`transcribers::from_row`) and once on the path that starts a
+        // transcription (`transcribers::endpoint`). So an older instance meeting a hosted transcriber
+        // fails on the row rather than ignoring it.
+        compatible_from: 47,
+        sql: include_str!("../migrations/0047_hosted_transcribers.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

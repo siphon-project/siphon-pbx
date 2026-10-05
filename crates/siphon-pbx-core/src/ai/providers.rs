@@ -1461,7 +1461,7 @@ async fn refuse_while_a_voice_bot_uses_it(
 fn still_used_by_a_voice_bot(error: tokio_postgres::Error) -> Error {
     if crate::error::is_foreign_key_violation(&error) {
         Error::Conflict(
-            "a voice bot this PBX runs started using that while it was being removed; try again"
+            "a voice bot or transcriber this PBX runs started using that while it was being removed; try again"
                 .to_owned(),
         )
     } else {
@@ -1469,9 +1469,32 @@ fn still_used_by_a_voice_bot(error: tokio_postgres::Error) -> Error {
     }
 }
 
+/// Refuse to remove the model `id` while the organisation's own transcriber names it for one of its jobs.
+///
+/// A separate sentence from the bot one rather than a shared list, because a transcriber has no name —
+/// there is one per organisation — so "which ones" is not a question here and the refusal has to say what
+/// would stop working instead of naming it. Its own guard for the same reason
+/// [`refuse_while_a_voice_bot_uses_it`] has one: the composite foreign key would refuse this anyway, as a
+/// SQLSTATE rather than as something an administrator can act on.
+async fn refuse_while_the_transcriber_uses_it(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    id: &str,
+) -> Result<()> {
+    if !crate::transcribers::uses(client, tenant, id).await? {
+        return Ok(());
+    }
+    Err(Error::Conflict(
+        "this organisation's transcriber uses that model, so removing it would leave transcription with \
+         nothing to do that job with: point the transcriber at something else first"
+            .to_owned(),
+    ))
+}
+
 /// Delete a model. Transcripts already produced keep their text: it is stored with the call, not here.
 ///
-/// Refused while a voice bot this PBX runs uses it, and the refusal names the bots.
+/// Refused while a voice bot this PBX runs uses it, and the refusal names the bots. Refused too while the
+/// organisation's own transcriber names it, which since migration 0047 is the other thing that can.
 pub async fn delete_model(
     database: &Database,
     by: Actor<'_>,
@@ -1482,6 +1505,7 @@ pub async fn delete_model(
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     refuse_while_a_voice_bot_uses_it(&transaction, tenant, id.as_str(), "uses it").await?;
+    refuse_while_the_transcriber_uses_it(&transaction, tenant, id.as_str()).await?;
     let name: String = transaction
         .query_opt(
             "DELETE FROM ai_models WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid

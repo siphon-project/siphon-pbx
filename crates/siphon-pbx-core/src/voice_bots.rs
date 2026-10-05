@@ -494,6 +494,23 @@ impl VoiceRuntime {
         &self.endpoint
     }
 
+    /// Where the media engine dials it for a call being **transcribed** rather than talked to.
+    ///
+    /// **One runtime, two jobs, so the address has to say which.** The runtime serves every hosted bot
+    /// and every hosted transcriber on the instance, and it reads what a session is for off the address
+    /// it was dialled at: the two briefs live on different routes and carry different things, so guessing
+    /// would be a pipeline built out of the wrong document. The deployment chooses the runtime's *path*
+    /// (`docker-compose.voice.yml` picks `/voice`), which is why the job cannot be a path segment and is a
+    /// query parameter instead — the same reasoning the runtime's own route comment gives for ignoring
+    /// the path.
+    ///
+    /// **A bot's address is deliberately unchanged**, built by [`Endpoint::for_call`] with no `job` in it,
+    /// so nothing about the hosted-bot path moves when this arrives. The runtime reads an address with no
+    /// `job` as a bot's, which is what every address it has ever been dialled at was.
+    pub fn for_transcription(&self, session: &str) -> String {
+        format!("{}&job=transcription", self.endpoint.for_call(session))
+    }
+
     /// Whether `presented` is this runtime's token. Constant time, as a bot secret is.
     pub fn authenticates(&self, presented: &str) -> bool {
         equal_in_constant_time(&self.token, presented)
@@ -507,15 +524,21 @@ impl fmt::Display for VoiceRuntime {
     }
 }
 
-/// Where a bot is to be reached for one call.
+/// Where a bot — or the organisation's transcriber — is to be reached for one call.
 ///
 /// Returned instead of an [`Endpoint`] so core says nothing about the deployment's own configuration: the
 /// adapter knows where the runtime is, and this knows which bots want it.
+///
+/// Shared with [`crate::transcribers::reach`] rather than copied, because it is the same question about
+/// the same two kinds reached by the same engine — the same reason that module already shares
+/// [`Endpoint`] rather than carrying a second parser. Which route of the runtime the adapter then dials
+/// is the adapter's business: see [`VoiceRuntime::for_transcription`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reach {
     /// At the address the administrator gave.
     At(Endpoint),
-    /// At the deployment's voice runtime, which serves every hosted bot on this instance.
+    /// At the deployment's own runtime, which serves every hosted bot and every hosted transcriber on
+    /// this instance.
     HostedRuntime,
 }
 
@@ -1507,7 +1530,10 @@ const RUNTIME_COLUMNS: &str = "voice_bots.kind,
 
 /// One role of the brief, from a run of columns starting at `provider`: the provider's id, kind, base URL
 /// and sealed key, then the model.
-fn runtime_role_from_row(
+/// Shared with [`crate::transcribers`], whose hosted kind builds the same role out of the same columns in
+/// the same order: one reader for the shape, so a key opened for a bot and a key opened for a transcriber
+/// cannot come to differ in how they are read.
+pub(crate) fn runtime_role_from_row(
     row: &Row,
     key: Option<&MasterKey>,
     provider: usize,
@@ -1529,7 +1555,7 @@ fn runtime_role_from_row(
 }
 
 /// A role the runtime loads into its own process: no address, no key, nothing leaving the machine.
-fn local_runtime_role(model: String) -> RuntimeRole {
+pub(crate) fn local_runtime_role(model: String) -> RuntimeRole {
     RuntimeRole {
         dialect: RuntimeDialect::Local,
         base_url: None,

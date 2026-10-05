@@ -545,7 +545,10 @@ async fn serve(
                     sip_notifier.clone(),
                 ),
                 transcription: Arc::new(
-                    siphon_pbx_control::transcription::DatabaseTranscription::new(database.clone()),
+                    siphon_pbx_control::transcription::DatabaseTranscription::new(
+                        database.clone(),
+                        voice_runtime.clone(),
+                    ),
                 ),
             };
             Some(tokio::spawn(supervisor::supervise(

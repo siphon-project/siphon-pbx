@@ -2159,3 +2159,201 @@ async fn a_prompt_spoken_from_text_reaches_the_engine_as_an_ordinary_prompt_file
 
     test.finish().await.expect("cleanup");
 }
+
+/// Where a Transcribe step points the media engine, for each kind of transcriber.
+///
+/// **This exercises the adapter, not core.** `transcribers::reach` says *which* kind, and this is the only
+/// code that turns that into an address — so deleting the hosted arm, or pointing it at the transcriber's
+/// own (absent) endpoint, is a change no core test and no actor test can see. Both directions are asserted
+/// in one test, with the endpoint kind as the control: without it, a build whose `start` always answered
+/// the runtime's address would pass the hosted half.
+#[tokio::test]
+async fn a_transcribe_step_dials_the_runtime_for_a_hosted_transcriber_and_the_address_for_theirs() {
+    use siphon_pbx_control::transcription::{DatabaseTranscription, Transcription};
+    use siphon_pbx_core::ai::providers::{
+        self, ApiKey, Capability, Hosting, ModelSettings, ProviderKind, ProviderSettings,
+    };
+    use siphon_pbx_core::transcribers::{self, TranscriberKind};
+
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let by = Actor::Operator(&operator);
+    let key = MasterKey::new([0x5a; 32]);
+
+    // An organisation's own recogniser, which is what a hosted transcriber names.
+    let provider = providers::create(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        &ProviderSettings {
+            name: "Own endpoint".to_owned(),
+            kind: ProviderKind::OpenAiCompatible,
+            hosting: Hosting::Local,
+            base_url: "http://127.0.0.1:9112".to_owned(),
+            api_key: Some(ApiKey::new("the-organisations-key")),
+        },
+    )
+    .await
+    .expect("a provider");
+    let recogniser = providers::create_model(
+        database,
+        by,
+        &tenant,
+        &ModelSettings {
+            name: "Own recogniser".to_owned(),
+            capability: Capability::SpeechToText,
+            provider_id: provider.id.clone(),
+            model: "whisper-1".to_owned(),
+            language: Some("en".to_owned()),
+        },
+    )
+    .await
+    .expect("a recogniser");
+
+    let runtime = Arc::new(
+        siphon_pbx_core::voice_bots::VoiceRuntime::new(
+            "ws://127.0.0.1:9101/voice",
+            "0123456789abcdef0123",
+        )
+        .expect("a voice runtime"),
+    );
+    let adapter = DatabaseTranscription::new(database.clone(), Some(Arc::clone(&runtime)));
+
+    // A transcriber somebody else runs: the engine is pointed at the address an administrator typed.
+    transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &siphon_pbx_core::transcribers::TranscriberSettings {
+            kind: None,
+            endpoint: Some("wss://transcribe.example.com/calls".to_owned()),
+            // No secret: an operator may not change a record that holds one, and what this test is
+            // about is the address the engine is pointed at rather than the credential.
+            secret: None,
+            speech_to_text: None,
+            local_speech_to_text: None,
+            language_model: None,
+        },
+    )
+    .await
+    .expect("a transcriber somebody else runs");
+    let theirs = adapter
+        .start(&tenant, "b2b-theirs@example.invalid", false)
+        .await
+        .expect("started")
+        .expect("an address");
+    assert!(
+        theirs.starts_with("wss://transcribe.example.com/calls?call={call_id}&session="),
+        "the engine was not pointed at the address the administrator gave: {theirs}"
+    );
+    assert!(
+        !theirs.contains("job="),
+        "somebody else's transcriber does only one job, so its address names none: {theirs}"
+    );
+
+    // And one this deployment runs: the engine is pointed at the runtime, on the route that says this
+    // session is a transcription rather than a conversation.
+    transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &siphon_pbx_core::transcribers::TranscriberSettings {
+            kind: Some(TranscriberKind::Hosted),
+            endpoint: None,
+            secret: None,
+            speech_to_text: Some(recogniser.id.clone()),
+            local_speech_to_text: None,
+            language_model: None,
+        },
+    )
+    .await
+    .expect("a transcriber this PBX runs");
+    let ours = adapter
+        .start(&tenant, "b2b-ours@example.invalid", true)
+        .await
+        .expect("started")
+        .expect("an address");
+    assert!(
+        ours.starts_with("ws://127.0.0.1:9101/voice?call={call_id}&session="),
+        "the engine was not pointed at the deployment's own runtime: {ours}"
+    );
+    assert!(
+        ours.ends_with("&job=transcription"),
+        "the runtime serves bots as well, so the address has to say which job this is: {ours}"
+    );
+    // The engine's own placeholder is left for siphon-sip to expand, on both kinds.
+    for address in [&theirs, &ours] {
+        assert!(address.contains("{call_id}"), "{address}");
+    }
+    // Two calls, two sessions: the token is not shared between them.
+    let their_token = theirs.rsplit("session=").next().expect("a token");
+    assert!(!ours.contains(their_token));
+
+    // A hosted transcriber on a deployment that runs none is a loud refusal rather than an address that
+    // reaches nothing — and no session is left behind for a call nothing will ever post for.
+    let before = transcribers::open_sessions(database, &tenant)
+        .await
+        .expect("count");
+    let without = DatabaseTranscription::new(database.clone(), None);
+    let refused = without
+        .start(&tenant, "b2b-nowhere@example.invalid", false)
+        .await
+        .expect_err("a hosted transcriber cannot be reached where nothing runs it");
+    assert!(
+        refused.to_string().contains("runs none"),
+        "the refusal has to name what is missing: {refused}"
+    );
+    assert_eq!(
+        transcribers::open_sessions(database, &tenant)
+            .await
+            .expect("count"),
+        before,
+        "a transcription that cannot be started must leave no session behind"
+    );
+    // THE CONTROL on that refusal: the same adapter with no runtime still serves somebody else's
+    // transcriber, so this is about the kind and not about the adapter being broken.
+    transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &siphon_pbx_core::transcribers::TranscriberSettings {
+            kind: None,
+            endpoint: Some("wss://transcribe.example.com/calls".to_owned()),
+            secret: None,
+            speech_to_text: None,
+            local_speech_to_text: None,
+            language_model: None,
+        },
+    )
+    .await
+    .expect("a transcriber somebody else runs");
+    assert!(
+        without
+            .start(&tenant, "b2b-theirs-again@example.invalid", false)
+            .await
+            .expect("started")
+            .is_some()
+    );
+
+    // And an organisation with none at all is answered `None`, which is what makes the step take its
+    // failed port rather than end the call.
+    transcribers::remove(database, by, &tenant)
+        .await
+        .expect("removed");
+    assert!(
+        adapter
+            .start(&tenant, "b2b-none@example.invalid", false)
+            .await
+            .expect("started")
+            .is_none()
+    );
+
+    test.finish().await.expect("cleanup");
+}

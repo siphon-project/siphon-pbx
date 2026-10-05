@@ -17,7 +17,8 @@ use serde::Serialize;
 use siphon_pbx_core::ai::transcript::Transcript;
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::transcribers::{
-    self, SessionBrief, Transcriber, TranscriberAuthentication, TranscriberSettings,
+    self, HostedTranscription, Role, SessionBrief, Transcriber, TranscriberAuthentication,
+    TranscriberKind, TranscriberSettings,
 };
 
 use crate::AppState;
@@ -34,17 +35,39 @@ fn no_store() -> [(HeaderName, HeaderValue); 1] {
     [(CACHE_CONTROL, HeaderValue::from_static("no-store"))]
 }
 
-/// What a call sends to a transcriber, in a sentence the console prints as it stands.
+/// What a transcribed call sends to a transcriber of one kind, as the console offers it.
 ///
-/// **In Rust rather than in the browser, and worded for audio rather than for text.** It is here for the
-/// reason [`siphon_pbx_core::voice_bots::Role::sends`] is: a copy in the browser is a copy that drifts
-/// from what the code actually sends. And it has to read differently from a prompt's disclosure — writing
-/// a prompt sends one sentence an administrator typed, once, while this sends both parties' voices for as
-/// long as the call lasts. Those are not the same thing to agree to.
-pub const SENDS: &str = "both parties\u{2019} voices as audio, continuously, from the moment the Transcribe step runs until the call ends \u{2014} the caller\u{2019}s and whoever answers. Nothing else about the call leaves: no number, no name and no recording is kept here.";
+/// **The sentences come from Rust rather than the browser**, for the reason an AI provider's and a voice
+/// bot's do: they describe what the code actually sends, and a copy in the browser is a copy that drifts.
+/// Both kinds' sentences are served whether or not one is configured, because the console shows them
+/// while an administrator is *choosing* a kind — the disclosure is what the choice is between.
+#[derive(Debug, Serialize)]
+pub struct KindDescription {
+    kind: TranscriberKind,
+    /// What a transcribed call sends to a transcriber of this kind.
+    sends: &'static str,
+    /// What asking for a summary sends as well.
+    summary_sends: &'static str,
+    /// Whether a transcriber of this kind can be configured here at all. False for `hosted` on a
+    /// deployment without the voice runtime, and then the console offers it greyed rather than letting a
+    /// save be refused.
+    available: bool,
+}
 
-/// What asking for a summary sends on top, which is a second provider and a second decision.
-pub const SUMMARY_SENDS: &str = "the finished transcript, as text, to whatever language model the transcriber uses. A flow step that does not ask for a summary sends none, and transcribing does not imply it.";
+/// One job of a hosted transcriber, as the console offers it.
+#[derive(Debug, Serialize)]
+pub struct RoleDescription {
+    role: Role,
+    /// What a call sends to the provider serving this role.
+    sends: &'static str,
+    /// What it sends when the runtime loads the model itself, which is nothing beyond this machine.
+    sends_when_local: &'static str,
+    /// Whether the runtime can do this job with a model of its own at all.
+    can_be_local: bool,
+    /// Whether a hosted transcriber has to name something for this job. False for the language model: an
+    /// organisation that wants no summaries names none and nothing is ever sent to one.
+    required: bool,
+}
 
 /// The organisation's transcriber as the console reads it, with the disclosure beside it.
 ///
@@ -56,21 +79,55 @@ pub struct Configured {
     /// Transcribe step takes its `failed` port.
     #[serde(skip_serializing_if = "Option::is_none")]
     transcriber: Option<Transcriber>,
-    /// What a transcribed call sends to it.
-    sends: &'static str,
-    /// What asking for a summary sends as well.
-    summary_sends: &'static str,
+    /// Whether this deployment can run transcription itself, which is the same runtime that runs a hosted
+    /// voice bot and the same configuration.
+    runs_transcription: bool,
+    /// Each kind, and what a transcribed call sends to one of it.
+    kinds: Vec<KindDescription>,
+    /// Each job a hosted transcriber names something for, and what that job sends.
+    roles: Vec<RoleDescription>,
 }
 
-/// The organisation's transcriber, and what a transcribed call would send to it.
+/// Every kind and every role, with the disclosure each carries.
+fn describe(runs_transcription: bool) -> (Vec<KindDescription>, Vec<RoleDescription>) {
+    (
+        [TranscriberKind::Endpoint, TranscriberKind::Hosted]
+            .into_iter()
+            .map(|kind| KindDescription {
+                kind,
+                sends: kind.sends(),
+                summary_sends: kind.summary_sends(),
+                available: match kind {
+                    TranscriberKind::Endpoint => true,
+                    TranscriberKind::Hosted => runs_transcription,
+                },
+            })
+            .collect(),
+        Role::ALL
+            .into_iter()
+            .map(|role| RoleDescription {
+                role,
+                sends: role.sends(),
+                sends_when_local: role.sends_when_local(),
+                can_be_local: role.can_be_local(),
+                required: role == Role::SpeechToText,
+            })
+            .collect(),
+    )
+}
+
+/// The organisation's transcriber, and what a transcribed call would send to one of either kind.
 pub async fn get(State(state): State<AppState>, acting: Acting) -> ApiResult<impl IntoResponse> {
     let transcriber = transcribers::get(&state.database, acting.organisation()).await?;
+    let runs_transcription = state.voice_runtime.is_some();
+    let (kinds, roles) = describe(runs_transcription);
     Ok((
         no_store(),
         Json(Configured {
             transcriber,
-            sends: SENDS,
-            summary_sends: SUMMARY_SENDS,
+            runs_transcription,
+            kinds,
+            roles,
         }),
     ))
 }
@@ -85,20 +142,24 @@ pub async fn set(
     if body.secret.is_some() {
         acting.may_set_a_secret()?;
     }
+    let runs_transcription = state.voice_runtime.is_some();
     let transcriber = transcribers::set(
         &state.database,
         acting.audit_actor(),
         acting.organisation(),
         state.master_key.as_deref(),
+        runs_transcription,
         &body,
     )
     .await?;
+    let (kinds, roles) = describe(runs_transcription);
     Ok((
         no_store(),
         Json(Configured {
             transcriber: Some(transcriber),
-            sends: SENDS,
-            summary_sends: SUMMARY_SENDS,
+            runs_transcription,
+            kinds,
+            roles,
         }),
     ))
 }
@@ -149,11 +210,21 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// A transcriber with no secret stored authenticates nothing, so it is refused. The alternative is an
 /// endpoint anybody may post a call's transcript to as soon as a token leaks — and a fabricated transcript
 /// of a real call is a worse thing to accept than a missing one.
-async fn authorised(
-    state: &AppState,
-    headers: &HeaderMap,
-    token: &str,
-) -> Option<transcribers::Session> {
+///
+/// **The kind decides which credential is accepted, and it decides it exclusively.** A transcriber
+/// somebody else runs is authenticated by its own secret; one this deployment runs is authenticated by the
+/// deployment's runtime token, which is the only credential a brief carrying provider keys is served to.
+/// So the runtime's token cannot open a session of somebody else's transcriber, and no transcriber secret
+/// can open one of the runtime's — swap the two arms below and both of those become possible, which is
+/// what the named tests in `tests/api.rs` fail on.
+struct Authorised {
+    session: transcribers::Session,
+    /// Whether this organisation's transcriber is one this deployment runs, and so is to be given what it
+    /// needs to recognise the call. Never inferred from the credential presented: read from the row.
+    is_the_runtime: bool,
+}
+
+async fn authorised(state: &AppState, headers: &HeaderMap, token: &str) -> Option<Authorised> {
     if from_a_browser(headers) {
         return None;
     }
@@ -193,7 +264,12 @@ async fn authorised(
         }
     };
     match authentication {
-        TranscriberAuthentication::Secret(secret) => secret.matches(presented).then_some(session),
+        TranscriberAuthentication::Secret(secret) => {
+            secret.matches(presented).then_some(Authorised {
+                session,
+                is_the_runtime: false,
+            })
+        }
         TranscriberAuthentication::NoSecret => {
             tracing::warn!(
                 organisation = %session.tenant,
@@ -202,19 +278,74 @@ async fn authorised(
             );
             None
         }
+        TranscriberAuthentication::TheRuntime => {
+            let runtime = state.voice_runtime.as_deref()?;
+            runtime.authenticates(presented).then_some(Authorised {
+                session,
+                is_the_runtime: true,
+            })
+        }
     }
 }
 
-/// What the transcriber holding this session is to do: which call, and whether to summarise it.
+/// A brief as it goes out: the session's own, plus what a transcriber this deployment runs needs to
+/// recognise the call.
+///
+/// Flattened, so the brief somebody else's transcriber reads is byte for byte what it was before this
+/// existed — a hosted one's brief is that same document with one more field, not a second shape.
+#[derive(Debug, Serialize)]
+struct ServedBrief {
+    #[serde(flatten)]
+    brief: SessionBrief,
+    /// Absent for a transcriber somebody else runs, which holds its own credentials and is never given
+    /// ours.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime: Option<HostedTranscription>,
+}
+
+/// What the transcriber holding this session is to do: which call, whether to summarise it, and — for one
+/// this deployment runs — what to recognise it with.
 pub async fn brief(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
-    let Some(session) = authorised(&state, &headers, &token).await else {
+    let Some(authorised) = authorised(&state, &headers, &token).await else {
         return nothing();
     };
-    (no_store(), Json::<SessionBrief>(session.brief)).into_response()
+    let runtime = if authorised.is_the_runtime {
+        match transcribers::runtime_configuration(
+            &state.database,
+            state.master_key.as_deref(),
+            &authorised.session.tenant,
+        )
+        .await
+        {
+            Ok(runtime) => Some(runtime),
+            Err(error) => {
+                // Loud, and then nothing: a runtime given a brief with no recogniser in it would build a
+                // pipeline out of defaults nobody chose, so it is told this session cannot be served and
+                // the call is simply not transcribed. The message names what refused; it cannot name a
+                // key, because `RuntimeKey` has no `Display` and `ApiKey` has no `Debug`.
+                tracing::error!(
+                    organisation = %authorised.session.tenant,
+                    %error,
+                    "a transcriber this PBX runs asked for a call's brief and its providers could not be read"
+                );
+                return nothing();
+            }
+        }
+    } else {
+        None
+    };
+    (
+        no_store(),
+        Json(ServedBrief {
+            brief: authorised.session.brief,
+            runtime,
+        }),
+    )
+        .into_response()
 }
 
 /// Take a transcript and store it against the call the session names.
@@ -233,7 +364,10 @@ pub async fn transcript(
     Path(token): Path<String>,
     body: Bytes,
 ) -> Response {
-    let Some(session) = authorised(&state, &headers, &token).await else {
+    let Some(session) = authorised(&state, &headers, &token)
+        .await
+        .map(|authorised| authorised.session)
+    else {
         return nothing();
     };
     let Ok(transcript) = serde_json::from_slice::<Transcript>(&body) else {

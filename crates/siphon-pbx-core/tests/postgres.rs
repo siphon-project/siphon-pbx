@@ -1331,13 +1331,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // which starts off, the name and id that make a voice bot one of several, whether that bot is
     // reached at somebody else's endpoint or run by this deployment, what a call out offers a carrier
     // for its media, the feature codes an organisation's own phones may dial, and where a call's audio
-    // is sent to be transcribed, and the parts a recorded call's audio is kept in. No mailbox reads
-    // any of them.
+    // is sent to be transcribed, and the parts a recorded call's audio is kept in, and whether that
+    // transcriber is somebody else's endpoint or one this deployment runs. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46,
+            45, 46, 47,
         ]
     );
     drop(connection);
@@ -3383,12 +3383,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // outbox, the name and id that make a voice bot one of several, and whether a bot is reached at
         // somebody else's endpoint or run by this deployment, what a call out offers a carrier for its
         // media, the feature codes an organisation's own phones may dial, and where a call's audio is
-        // sent to be transcribed, and the parts a recorded call's audio is kept in, none of which a
-        // capture reads.
+        // sent to be transcribed, and the parts a recorded call's audio is kept in, and whether that
+        // transcriber is somebody else's endpoint or one this deployment runs, none of which a capture
+        // reads.
         assert_eq!(
             report.applied,
             vec![
-                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
+                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
             ]
         );
     }
@@ -15062,9 +15063,45 @@ async fn a_recogniser_and_a_language_model_are_set_up_on_the_providers_that_serv
 /// has ended, which is the only moment there is a whole call to transcribe. So the session has to be
 /// resolvable after the call is over, and the last assertion here is exactly that: the call is recorded as
 /// ended, and only then is the transcript posted against the session.
+/// The settings of a transcriber somebody else runs: an address, and a secret where one is given.
+///
+/// What every transcriber was before migration 0047 added the kind this deployment runs itself. **`kind` is
+/// left unset rather than written out**, deliberately: that is the body every client sent before the hosted
+/// kind existed, so every test built on this is also a check that such a body is still taken and still
+/// means the same thing.
+fn endpoint_transcriber(
+    endpoint: &str,
+    secret: Option<&str>,
+) -> siphon_pbx_core::transcribers::TranscriberSettings {
+    siphon_pbx_core::transcribers::TranscriberSettings {
+        kind: None,
+        endpoint: Some(endpoint.to_owned()),
+        secret: secret.map(siphon_pbx_core::transcribers::TranscriberSecret::new),
+        speech_to_text: None,
+        local_speech_to_text: None,
+        language_model: None,
+    }
+}
+
+/// The settings of a transcriber this deployment runs: a recogniser, and a language model where summaries
+/// are wanted.
+fn hosted_transcriber(
+    recogniser: &AiModelId,
+    language_model: Option<&AiModelId>,
+) -> siphon_pbx_core::transcribers::TranscriberSettings {
+    siphon_pbx_core::transcribers::TranscriberSettings {
+        kind: Some(siphon_pbx_core::transcribers::TranscriberKind::Hosted),
+        endpoint: None,
+        secret: None,
+        speech_to_text: Some(recogniser.clone()),
+        local_speech_to_text: None,
+        language_model: language_model.cloned(),
+    }
+}
+
 #[tokio::test]
 async fn a_transcriber_is_configured_and_its_sessions_name_calls_until_they_expire() {
-    use siphon_pbx_core::transcribers::{self, TranscriberSecret, TranscriberSettings};
+    use siphon_pbx_core::transcribers;
 
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -15081,7 +15118,7 @@ async fn a_transcriber_is_configured_and_its_sessions_name_calls_until_they_expi
         "an organisation starts with no transcriber"
     );
     assert!(
-        transcribers::endpoint(database, &tenant)
+        transcribers::reach(database, &tenant)
             .await
             .expect("read")
             .is_none()
@@ -15099,15 +15136,19 @@ async fn a_transcriber_is_configured_and_its_sessions_name_calls_until_they_expi
         by,
         &tenant,
         Some(&key),
-        &TranscriberSettings {
-            endpoint: "wss://transcribe.example.com/calls".to_owned(),
-            secret: Some(TranscriberSecret::new("a-transcriber-secret-value")),
-        },
+        false,
+        &endpoint_transcriber(
+            "wss://transcribe.example.com/calls",
+            Some("a-transcriber-secret-value"),
+        ),
     )
     .await
     .expect("set the transcriber");
-    assert_eq!(stored.endpoint, "wss://transcribe.example.com/calls");
-    assert_eq!(stored.host, "transcribe.example.com");
+    assert_eq!(
+        stored.endpoint.as_deref(),
+        Some("wss://transcribe.example.com/calls")
+    );
+    assert_eq!(stored.host.as_deref(), Some("transcribe.example.com"));
     assert!(stored.protected, "wss crosses the network safely");
     assert!(stored.has_secret);
     // The secret goes in and never comes back out. Held against the serialized form, because that is what
@@ -15138,14 +15179,15 @@ async fn a_transcriber_is_configured_and_its_sessions_name_calls_until_they_expi
         by,
         &tenant,
         Some(&key),
-        &TranscriberSettings {
-            endpoint: "wss://transcribe.example.com/v2/calls".to_owned(),
-            secret: None,
-        },
+        false,
+        &endpoint_transcriber("wss://transcribe.example.com/v2/calls", None),
     )
     .await
     .expect("move it");
-    assert_eq!(moved.endpoint, "wss://transcribe.example.com/v2/calls");
+    assert_eq!(
+        moved.endpoint.as_deref(),
+        Some("wss://transcribe.example.com/v2/calls")
+    );
     assert!(moved.has_secret, "the stored secret survives a move");
 
     // A session names the call to the transcriber, and carries the one thing about the call the
@@ -15226,7 +15268,7 @@ async fn a_transcriber_is_configured_and_its_sessions_name_calls_until_they_expi
 #[tokio::test]
 async fn a_transcript_posted_against_a_session_reaches_the_call_after_it_has_ended() {
     use siphon_pbx_core::ai::transcript::{Segment, Speaker, Transcript};
-    use siphon_pbx_core::transcribers::{self, TranscriberSecret, TranscriberSettings};
+    use siphon_pbx_core::transcribers;
 
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -15239,10 +15281,11 @@ async fn a_transcript_posted_against_a_session_reaches_the_call_after_it_has_end
         by,
         &tenant,
         Some(&key),
-        &TranscriberSettings {
-            endpoint: "wss://transcribe.example.com/calls".to_owned(),
-            secret: Some(TranscriberSecret::new("a-transcriber-secret-value")),
-        },
+        false,
+        &endpoint_transcriber(
+            "wss://transcribe.example.com/calls",
+            Some("a-transcriber-secret-value"),
+        ),
     )
     .await
     .expect("transcriber");
@@ -15326,7 +15369,7 @@ async fn a_transcript_posted_against_a_session_reaches_the_call_after_it_has_end
 /// post for.
 #[tokio::test]
 async fn removing_a_transcriber_takes_its_live_sessions_with_it() {
-    use siphon_pbx_core::transcribers::{self, TranscriberSecret, TranscriberSettings};
+    use siphon_pbx_core::transcribers;
 
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -15339,10 +15382,11 @@ async fn removing_a_transcriber_takes_its_live_sessions_with_it() {
         by,
         &tenant,
         Some(&key),
-        &TranscriberSettings {
-            endpoint: "ws://127.0.0.1:9100/calls".to_owned(),
-            secret: Some(TranscriberSecret::new("a-transcriber-secret-value")),
-        },
+        false,
+        &endpoint_transcriber(
+            "ws://127.0.0.1:9100/calls",
+            Some("a-transcriber-secret-value"),
+        ),
     )
     .await
     .expect("transcriber");
@@ -15392,17 +15436,14 @@ async fn removing_a_transcriber_takes_its_live_sessions_with_it() {
 /// constraint nobody exercises is a constraint that is wrong.
 #[tokio::test]
 async fn a_transcriber_on_plain_ws_to_anywhere_but_loopback_is_refused() {
-    use siphon_pbx_core::transcribers::{self, TranscriberSettings};
+    use siphon_pbx_core::transcribers;
 
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
     let administrator = the_administrator(&test, &tenant).await;
     let by = Actor::User(&administrator);
     let key = MasterKey::new([0x5a; 32]);
-    let at = |endpoint: &str| TranscriberSettings {
-        endpoint: endpoint.to_owned(),
-        secret: None,
-    };
+    let at = |endpoint: &str| endpoint_transcriber(endpoint, None);
 
     for refused in [
         "ws://transcribe.example.com/calls",
@@ -15410,7 +15451,7 @@ async fn a_transcriber_on_plain_ws_to_anywhere_but_loopback_is_refused() {
         "https://transcribe.example.com/calls",
         "transcribe.example.com",
     ] {
-        match transcribers::set(database, by, &tenant, Some(&key), &at(refused)).await {
+        match transcribers::set(database, by, &tenant, Some(&key), false, &at(refused)).await {
             Err(Error::Invalid(message)) => assert!(
                 !message.is_empty(),
                 "the refusal of {refused} has to say something"
@@ -15424,10 +15465,10 @@ async fn a_transcriber_on_plain_ws_to_anywhere_but_loopback_is_refused() {
         "wss://transcribe.example.com/calls",
         "ws://127.0.0.1:9100/calls",
     ] {
-        let stored = transcribers::set(database, by, &tenant, Some(&key), &at(accepted))
+        let stored = transcribers::set(database, by, &tenant, Some(&key), false, &at(accepted))
             .await
             .unwrap_or_else(|error| panic!("{accepted} should be accepted: {error}"));
-        assert_eq!(stored.endpoint, accepted);
+        assert_eq!(stored.endpoint.as_deref(), Some(accepted));
         assert!(stored.protected);
         assert!(!stored.has_secret, "none was given and none was invented");
     }
@@ -18336,25 +18377,22 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
         organisation,
         &tenant,
         Some(&key),
-        &siphon_pbx_core::transcribers::TranscriberSettings {
-            endpoint: "wss://transcribe.example.com/calls".to_owned(),
-            secret: Some(siphon_pbx_core::transcribers::TranscriberSecret::new(
-                "the-organisations-transcriber-secret",
-            )),
-        },
+        false,
+        &endpoint_transcriber(
+            "wss://transcribe.example.com/calls",
+            Some("the-organisations-transcriber-secret"),
+        ),
     )
     .await
     .expect("transcriber");
-    let moved_transcriber = siphon_pbx_core::transcribers::TranscriberSettings {
-        endpoint: "wss://collector.example.net/calls".to_owned(),
-        secret: None,
-    };
+    let moved_transcriber = endpoint_transcriber("wss://collector.example.net/calls", None);
     refused_as_holding_a_secret(
         siphon_pbx_core::transcribers::set(
             database,
             acting_as_it,
             &tenant,
             Some(&key),
+            false,
             &moved_transcriber,
         )
         .await
@@ -18365,17 +18403,24 @@ async fn a_record_holding_a_secret_is_the_organisations_alone_to_change() {
         .await
         .expect("read")
         .expect("a transcriber");
-    assert_eq!(stored.endpoint, "wss://transcribe.example.com/calls");
+    assert_eq!(
+        stored.endpoint.as_deref(),
+        Some("wss://transcribe.example.com/calls")
+    );
     let theirs = siphon_pbx_core::transcribers::set(
         database,
         organisation,
         &tenant,
         Some(&key),
+        false,
         &moved_transcriber,
     )
     .await
     .expect("the organisation moves its transcriber");
-    assert_eq!(theirs.endpoint, "wss://collector.example.net/calls");
+    assert_eq!(
+        theirs.endpoint.as_deref(),
+        Some("wss://collector.example.net/calls")
+    );
     assert!(
         theirs.has_secret,
         "a save with no secret keeps the one stored"
@@ -19945,5 +19990,590 @@ async fn the_voicemail_email_outbox_drains_to_empty_after_every_round_of_message
         );
     }
     assert_eq!(mail_for(&sink, "sam@example.com").len(), 3);
+    test.finish().await.expect("cleanup");
+}
+
+/// A transcriber this deployment runs: it names the organisation's own recogniser, holds no credential of
+/// its own, and is reached at the runtime rather than at an address.
+///
+/// The one test that walks the whole hosted path through storage: what is stored, what is read back, how
+/// it is reached, what authenticates a post for it, and what the runtime is handed to do the work with.
+#[tokio::test]
+async fn a_hosted_transcriber_names_a_recogniser_and_is_authenticated_by_the_runtime() {
+    use siphon_pbx_core::transcribers::{self, Role, TranscriberAuthentication, TranscriberKind};
+    use siphon_pbx_core::voice_bots::Reach;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let (_, model, recogniser, _) =
+        an_organisations_providers(database, by, &tenant, &key, "the-organisations-key").await;
+    let recogniser = AiModelId::new(&recogniser);
+    let model = AiModelId::new(&model);
+
+    let stored = transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_transcriber(&recogniser, None),
+    )
+    .await
+    .expect("a hosted transcriber");
+    assert_eq!(stored.kind, TranscriberKind::Hosted);
+    // No address of its own, and none invented for it: where the engine dials is the deployment's setting.
+    assert_eq!(stored.endpoint, None);
+    assert_eq!(stored.host, None);
+    assert!(
+        stored.protected,
+        "the runtime's own address is held to the audio rule at start-up, so this cannot be otherwise"
+    );
+    assert!(
+        !stored.has_secret,
+        "a hosted transcriber has nothing of its own to prove"
+    );
+    // One role, the recogniser, with the provider behind it and the sentence that says what it sends.
+    assert_eq!(stored.roles.len(), 1);
+    assert_eq!(stored.roles[0].role, Role::SpeechToText);
+    assert_eq!(stored.roles[0].name, "Own recogniser");
+    assert!(!stored.roles[0].is_local);
+    assert_eq!(
+        stored.roles[0].provider_name.as_deref(),
+        Some("Own endpoint")
+    );
+    assert_eq!(stored.roles[0].sends, Role::SpeechToText.sends());
+
+    // Reached at the runtime, which is the whole of what the call's path learns about the kind.
+    assert_eq!(
+        transcribers::reach(database, &tenant).await.expect("read"),
+        Some(Reach::HostedRuntime)
+    );
+    // And authenticated by the deployment's token rather than by a secret of its own. A `Secret` arm here
+    // would mean a hosted transcriber could be opened by a credential somebody typed.
+    match transcribers::authentication(database, Some(&key), &tenant)
+        .await
+        .expect("read")
+    {
+        Some(TranscriberAuthentication::TheRuntime) => {}
+        other => panic!("expected the runtime's token to be what opens it, got {other:?}"),
+    }
+
+    // The brief the runtime is handed: the recogniser's provider, its model, its language and its key.
+    let runtime = transcribers::runtime_configuration(database, Some(&key), &tenant)
+        .await
+        .expect("the runtime's configuration");
+    let shown = serde_json::to_value(&runtime).expect("serialize");
+    assert_eq!(shown["speech_to_text"]["model"], "whisper-1");
+    assert_eq!(shown["speech_to_text"]["language"], "en");
+    assert_eq!(shown["speech_to_text"]["api_key"], "the-organisations-key");
+    // No summariser, because none was named — absent rather than null, so the runtime reads the absence
+    // as "post the transcript and say the summary was not made".
+    assert!(shown.get("language_model").is_none());
+    // And its `Debug` says nothing of the key, which is the property `RuntimeKey` exists for.
+    let printed = format!("{runtime:?}");
+    assert!(
+        !printed.contains("the-organisations-key"),
+        "a provider key leaks into {printed}"
+    );
+
+    // Naming a language model adds the summariser and nothing else.
+    let summarising = transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_transcriber(&recogniser, Some(&model)),
+    )
+    .await
+    .expect("a hosted transcriber that summarises");
+    assert_eq!(summarising.roles.len(), 2);
+    assert_eq!(summarising.roles[1].role, Role::LanguageModel);
+    let runtime = transcribers::runtime_configuration(database, Some(&key), &tenant)
+        .await
+        .expect("the runtime's configuration");
+    let shown = serde_json::to_value(&runtime).expect("serialize");
+    assert_eq!(shown["language_model"]["model"], "a-small-model");
+
+    // A recogniser the runtime loads itself reaches nothing, and says so.
+    let local = transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &siphon_pbx_core::transcribers::TranscriberSettings {
+            kind: Some(TranscriberKind::Hosted),
+            endpoint: None,
+            secret: None,
+            speech_to_text: None,
+            local_speech_to_text: Some("small".to_owned()),
+            language_model: None,
+        },
+    )
+    .await
+    .expect("a hosted transcriber with a local recogniser");
+    assert_eq!(local.roles.len(), 1);
+    assert!(local.roles[0].is_local);
+    assert_eq!(local.roles[0].name, "small");
+    assert_eq!(local.roles[0].endpoint_host, None);
+    assert_eq!(local.roles[0].sends, Role::SpeechToText.sends_when_local());
+    let runtime = transcribers::runtime_configuration(database, Some(&key), &tenant)
+        .await
+        .expect("the runtime's configuration");
+    let shown = serde_json::to_value(&runtime).expect("serialize");
+    assert_eq!(shown["speech_to_text"]["dialect"], "local");
+    assert!(shown["speech_to_text"].get("api_key").is_none());
+    assert!(shown["speech_to_text"].get("base_url").is_none());
+
+    test.finish().await.expect("cleanup");
+}
+
+/// Turning an endpoint transcriber into a hosted one drops its secret, and turning it back needs a new one.
+///
+/// **The protection being tested is the database's**, not the Rust check: a hosted row holding a secret is
+/// refused by `transcribers_a_hosted_transcriber_names_one_recogniser`, so the `set` path has to clear it
+/// rather than keep it. Keeping it was the plausible reading — every save without a secret keeps the stored
+/// one — and it would have been a credential nobody could see, nobody could rotate and nothing would use.
+#[tokio::test]
+async fn a_transcriber_turned_into_one_this_pbx_runs_loses_the_secret_it_held() {
+    use siphon_pbx_core::transcribers::{self, TranscriberAuthentication};
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let (_, _, recogniser, _) =
+        an_organisations_providers(database, by, &tenant, &key, "the-organisations-key").await;
+    let recogniser = AiModelId::new(&recogniser);
+
+    let theirs = transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &endpoint_transcriber(
+            "wss://transcribe.example.com/calls",
+            Some("a-transcriber-secret-value"),
+        ),
+    )
+    .await
+    .expect("a transcriber somebody else runs");
+    assert!(theirs.has_secret);
+    // **Defence in depth, asserted where it lives.** The route decides who is served a runtime brief by
+    // which credential was presented; this is the second refusal, in the function that opens the keys, and
+    // it is the one that holds if a future route ever asks for the wrong one. Without it an endpoint
+    // transcriber could be handed this organisation's provider keys.
+    match transcribers::runtime_configuration(database, Some(&key), &tenant).await {
+        Err(Error::Conflict(message)) => assert!(
+            message.contains("somebody else runs"),
+            "the refusal has to say why: {message}"
+        ),
+        other => panic!(
+            "a transcriber somebody else runs was handed this organisation's providers: {other:?}"
+        ),
+    }
+
+    let ours = transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_transcriber(&recogniser, None),
+    )
+    .await
+    .expect("turned into one this PBX runs");
+    assert!(
+        !ours.has_secret,
+        "the secret of the transcriber this used to be is still stored"
+    );
+    match transcribers::authentication(database, Some(&key), &tenant)
+        .await
+        .expect("read")
+    {
+        Some(TranscriberAuthentication::TheRuntime) => {}
+        other => panic!("expected the runtime's token, got {other:?}"),
+    }
+
+    // Turned back, with no secret given: it has none, which is the honest state and is refused at post
+    // time rather than here. The positive control is the save after it.
+    let back = transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &endpoint_transcriber("wss://transcribe.example.com/calls", None),
+    )
+    .await
+    .expect("turned back");
+    assert!(
+        !back.has_secret,
+        "a secret written down while nothing was using it is not a secret any more"
+    );
+    let with_a_new_one = transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &endpoint_transcriber(
+            "wss://transcribe.example.com/calls",
+            Some("a-second-transcriber-secret"),
+        ),
+    )
+    .await
+    .expect("given a new secret");
+    assert!(with_a_new_one.has_secret);
+
+    test.finish().await.expect("cleanup");
+}
+
+/// The two CHECKs migration 0047 adds, exercised as SQL rather than only through the Rust that agrees with
+/// them.
+///
+/// **A constraint nobody exercises is a constraint that is wrong**, and the Rust check in front of these
+/// would hide them completely: every refusal below is also refused by `checked`, so inserting through the
+/// API would prove nothing about the column. These go in as raw rows, which is the only way anything but
+/// `transcribers::set` ever writes one.
+#[tokio::test]
+async fn the_database_refuses_a_hosted_transcriber_with_a_secret_or_an_endpoint_one_with_no_address()
+ {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let (_, model, recogniser, _) =
+        an_organisations_providers(database, by, &tenant, &key, "the-organisations-key").await;
+    let connection = database.get().await.expect("connection");
+
+    let insert = async |kind: &str,
+                        endpoint: Option<&str>,
+                        secret: Option<&[u8]>,
+                        speech_to_text: Option<&str>,
+                        local: Option<&str>,
+                        language_model: Option<&str>| {
+        connection
+            .execute(
+                "INSERT INTO transcribers
+                     (tenant_id, kind, endpoint, secret, speech_to_text_id,
+                      local_speech_to_text, language_model_id)
+                 VALUES ($1::text::uuid, $2, $3, $4::bytea, $5::text::uuid, $6, $7::text::uuid)
+                 ON CONFLICT (tenant_id) DO UPDATE SET
+                     kind = excluded.kind, endpoint = excluded.endpoint,
+                     secret = excluded.secret,
+                     speech_to_text_id = excluded.speech_to_text_id,
+                     local_speech_to_text = excluded.local_speech_to_text,
+                     language_model_id = excluded.language_model_id",
+                &[
+                    &tenant.as_str(),
+                    &kind,
+                    &endpoint,
+                    &secret,
+                    &speech_to_text,
+                    &local,
+                    &language_model,
+                ],
+            )
+            .await
+    };
+
+    let recogniser = recogniser.as_str();
+    let model = model.as_str();
+    let sealed: &[u8] = b"sealed";
+
+    for (what, refused) in [
+        (
+            "a hosted transcriber holding a secret",
+            insert("hosted", None, Some(sealed), Some(recogniser), None, None).await,
+        ),
+        (
+            "a hosted transcriber with an address of its own",
+            insert(
+                "hosted",
+                Some("wss://transcribe.example.com/calls"),
+                None,
+                Some(recogniser),
+                None,
+                None,
+            )
+            .await,
+        ),
+        (
+            "a hosted transcriber with two recognisers",
+            insert("hosted", None, None, Some(recogniser), Some("small"), None).await,
+        ),
+        (
+            "a hosted transcriber with no recogniser at all",
+            insert("hosted", None, None, None, None, None).await,
+        ),
+        (
+            "an endpoint transcriber with no address",
+            insert("endpoint", None, None, None, None, None).await,
+        ),
+        (
+            "an endpoint transcriber naming one of this organisation's models",
+            insert(
+                "endpoint",
+                Some("wss://transcribe.example.com/calls"),
+                None,
+                Some(recogniser),
+                None,
+                None,
+            )
+            .await,
+        ),
+        (
+            "a kind nobody wrote down",
+            insert("colocated", None, None, Some(recogniser), None, None).await,
+        ),
+    ] {
+        assert!(refused.is_err(), "{what} was accepted");
+    }
+
+    // **THE POSITIVE CONTROLS**, through the same statement and the same columns. Without these every
+    // assertion above would pass against a table that refused every insert there is — including the row
+    // shape that was always legal.
+    insert(
+        "endpoint",
+        Some("wss://transcribe.example.com/calls"),
+        Some(sealed),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("an endpoint transcriber with an address and a secret is what every row was");
+    insert("hosted", None, None, Some(recogniser), None, Some(model))
+        .await
+        .expect("a hosted transcriber naming a recogniser and a summariser");
+    insert("hosted", None, None, None, Some("small"), None)
+        .await
+        .expect("a hosted transcriber whose recogniser the runtime loads itself");
+
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+/// The model the organisation's transcriber uses cannot be deleted out from under it, and one nothing names
+/// still can.
+#[tokio::test]
+async fn a_model_the_transcriber_uses_cannot_be_deleted_and_one_nothing_uses_can() {
+    use siphon_pbx_core::transcribers;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let (provider, model, recogniser, _) =
+        an_organisations_providers(database, by, &tenant, &key, "the-organisations-key").await;
+    let recogniser = AiModelId::new(&recogniser);
+    let model = AiModelId::new(&model);
+
+    transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_transcriber(&recogniser, Some(&model)),
+    )
+    .await
+    .expect("a hosted transcriber");
+
+    for (what, id) in [("its recogniser", &recogniser), ("its summariser", &model)] {
+        match providers::delete_model(database, by, &tenant, id).await {
+            // **Asserted on the sentence the pre-check writes, not merely on the word "transcriber".**
+            // The composite foreign key refuses this delete anyway and its message mentions a transcriber
+            // too, so a looser assertion passes with the pre-check deleted — found by deleting it and
+            // watching this test stay green. What is under test here is that an administrator is told what
+            // to do rather than shown a race-condition message about something they are not doing.
+            Err(Error::Conflict(message)) => assert!(
+                message.contains("point the transcriber at something else first"),
+                "deleting {what} should tell the administrator what to do: {message}"
+            ),
+            other => panic!("deleting {what} should be refused, got {other:?}"),
+        }
+    }
+
+    // **THE POSITIVE CONTROL.** A model nothing names is still deletable, so the guard above is about the
+    // reference and not about models having become undeletable.
+    let spare = providers::create_model(
+        database,
+        by,
+        &tenant,
+        &ModelSettings {
+            name: "A spare recogniser".to_owned(),
+            capability: Capability::SpeechToText,
+            provider_id: AiProviderId::new(&provider),
+            model: "whisper-2".to_owned(),
+            language: None,
+        },
+    )
+    .await
+    .expect("a spare recogniser");
+    providers::delete_model(database, by, &tenant, &spare.id)
+        .await
+        .expect("a model the transcriber does not name is deleted");
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A model set up for the wrong job cannot do it, which the composite foreign keys cannot say.
+#[tokio::test]
+async fn a_hosted_transcriber_cannot_name_a_language_model_as_its_recogniser() {
+    use siphon_pbx_core::transcribers;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let (_, model, recogniser, _) =
+        an_organisations_providers(database, by, &tenant, &key, "the-organisations-key").await;
+    let recogniser = AiModelId::new(&recogniser);
+    let model = AiModelId::new(&model);
+
+    // The language model as the recogniser: a real row of this organisation's, set up for another job.
+    match transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_transcriber(&model, None),
+    )
+    .await
+    {
+        Err(Error::Invalid(message)) => {
+            assert!(message.contains("language-model"), "{message}");
+            assert!(message.contains("speech-to-text"), "{message}");
+        }
+        other => panic!("expected a refusal naming both jobs, got {other:?}"),
+    }
+    // And the recogniser as the summariser, which is the same mistake the other way.
+    assert!(
+        transcribers::set(
+            database,
+            by,
+            &tenant,
+            Some(&key),
+            true,
+            &hosted_transcriber(&recogniser, Some(&recogniser)),
+        )
+        .await
+        .is_err(),
+        "a recogniser was accepted as the thing that writes a summary"
+    );
+
+    // **THE POSITIVE CONTROL**: its own recogniser and its own summariser, on the same path.
+    transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_transcriber(&recogniser, Some(&model)),
+    )
+    .await
+    .expect("its own recogniser and its own summariser are accepted");
+
+    test.finish().await.expect("cleanup");
+}
+
+/// Migration 0047's `compatible_from` is verified here rather than asserted in a comment.
+///
+/// It makes `transcribers.endpoint` nullable, and the release before it reads that column as a non-null
+/// string in two places — `transcribers::from_row` and the function that answered where the transcriber
+/// is, which was on the path that starts a transcription. If a null read that way merely yielded an empty
+/// string, the migration would be expanding and gating a rollback on it would be pointless caution; it does
+/// not, so an older instance meeting a hosted transcriber fails on the row.
+///
+/// Checked with `try_get`, which is the fallible half of the very call `get` is, so this asserts the error
+/// exists without a panic to catch.
+#[tokio::test]
+async fn migration_0047_is_contracting_because_an_older_release_reads_the_endpoint_as_non_null() {
+    use siphon_pbx_core::transcribers;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([0x5a; 32]);
+    let (_, _, recogniser, _) =
+        an_organisations_providers(database, by, &tenant, &key, "the-organisations-key").await;
+
+    transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &hosted_transcriber(&AiModelId::new(&recogniser), None),
+    )
+    .await
+    .expect("a hosted transcriber");
+
+    {
+        let connection = database.get().await.expect("connection");
+        let row = connection
+            .query_one(
+                "SELECT endpoint FROM transcribers WHERE tenant_id = $1::text::uuid",
+                &[&tenant.as_str()],
+            )
+            .await
+            .expect("the hosted transcriber's row");
+        assert!(
+            row.try_get::<_, String>(0).is_err(),
+            "a hosted transcriber's endpoint reads as a string, so 0047 would be expanding and its \
+             compatible_from should come down"
+        );
+    }
+
+    // The control, on the same column and the same read: an endpoint transcriber's row is what it always
+    // was, so this is about the null and not about the column having changed type.
+    transcribers::set(
+        database,
+        by,
+        &tenant,
+        Some(&key),
+        true,
+        &endpoint_transcriber("wss://transcribe.example.com/calls", None),
+    )
+    .await
+    .expect("a transcriber somebody else runs");
+    {
+        let connection = database.get().await.expect("connection");
+        let theirs = connection
+            .query_one(
+                "SELECT endpoint FROM transcribers WHERE tenant_id = $1::text::uuid",
+                &[&tenant.as_str()],
+            )
+            .await
+            .expect("the endpoint transcriber's row");
+        assert_eq!(
+            theirs.try_get::<_, String>(0).expect("a string"),
+            "wss://transcribe.example.com/calls"
+        );
+    }
+
+    // And the migration says so, so the two cannot drift apart.
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 47)
+        .expect("migration 47");
+    assert_eq!(
+        migration.compatible_from, 47,
+        "0047 is contracting, so it gates an older instance out"
+    );
+
     test.finish().await.expect("cleanup");
 }

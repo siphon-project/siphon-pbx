@@ -3056,7 +3056,23 @@ async fn a_transcriber_goes_in_through_the_api_and_says_what_a_transcribed_call_
         "{}",
         empty.body
     );
-    let sends = empty.body["sends"].as_str().expect("a sentence").to_owned();
+    // The disclosure is served per kind, because the console shows it while an administrator is *choosing*
+    // a kind: what the choice is between is where their callers' voices go.
+    let kind = |body: &serde_json::Value, wanted: &str| -> serde_json::Value {
+        body["kinds"]
+            .as_array()
+            .expect("the kinds")
+            .iter()
+            .find(|kind| kind["kind"] == wanted)
+            .unwrap_or_else(|| panic!("no {wanted} kind in {body}"))
+            .clone()
+    };
+    let theirs_kind = kind(&empty.body, "endpoint");
+    let ours_kind = kind(&empty.body, "hosted");
+    let sends = theirs_kind["sends"]
+        .as_str()
+        .expect("a sentence")
+        .to_owned();
     assert!(
         sends.contains("voices as audio") && sends.contains("continuously"),
         "the disclosure has to say that audio leaves, and that it keeps leaving: {sends}"
@@ -3065,7 +3081,7 @@ async fn a_transcriber_goes_in_through_the_api_and_says_what_a_transcribed_call_
         sends.contains("whoever answers"),
         "both parties' voices leave, not only the caller's: {sends}"
     );
-    let summary_sends = empty.body["summary_sends"]
+    let summary_sends = theirs_kind["summary_sends"]
         .as_str()
         .expect("a sentence")
         .to_owned();
@@ -3077,6 +3093,46 @@ async fn a_transcriber_goes_in_through_the_api_and_says_what_a_transcribed_call_
         sends, summary_sends,
         "audio leaving and a transcript leaving are different things to agree to"
     );
+    // **And the two kinds do not share a sentence.** They send a call's audio to materially different
+    // places and the whole value of the wording is that it says which; one shared between them would read
+    // correctly and mislead.
+    let ours = ours_kind["sends"].as_str().expect("a sentence").to_owned();
+    assert_ne!(
+        sends, ours,
+        "the two kinds of transcriber share a disclosure sentence"
+    );
+    assert!(
+        ours.contains("own runtime") && ours.contains("loopback"),
+        "the hosted wording has to say the first hop stays on this machine: {ours}"
+    );
+    assert!(
+        ours.contains("Where the audio goes next") && ours.contains("over the internet"),
+        "the hosted wording has to admit the recogniser named may be off this machine: {ours}"
+    );
+    // This deployment runs no runtime, so the hosted kind is offered as unavailable rather than being
+    // hidden: an administrator is told the feature exists and what it would need.
+    assert_eq!(empty.body["runs_transcription"], false);
+    assert_eq!(theirs_kind["available"], true);
+    assert_eq!(ours_kind["available"], false);
+    // The jobs a hosted transcriber names something for, each with what it sends.
+    let roles = empty.body["roles"].as_array().expect("the roles").clone();
+    assert_eq!(roles.len(), 2);
+    assert_eq!(roles[0]["role"], "speech_to_text");
+    assert_eq!(roles[0]["required"], true);
+    assert_eq!(roles[0]["can_be_local"], true);
+    assert_eq!(roles[1]["role"], "language_model");
+    assert_eq!(
+        roles[1]["required"], false,
+        "an organisation that wants no summaries names no language model"
+    );
+    assert_eq!(roles[1]["can_be_local"], false);
+    for role in &roles {
+        let local = role["sends_when_local"].as_str().expect("a sentence");
+        assert!(
+            local.contains("leave the host"),
+            "a local model claims to send something: {local}"
+        );
+    }
 
     let stored = app
         .json(
@@ -14445,6 +14501,417 @@ async fn a_dialog_subscription_is_given_the_extensions_state_and_forgotten_when_
         let refused = ingest.push(path, None, false, push("sub-1", 300)).await;
         assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{path}");
     }
+
+    test.finish().await.expect("cleanup");
+}
+
+/// An organisation's own recogniser, set up over the API the way the console does it, for a transcriber
+/// this deployment runs. Returns the provider's id, the recogniser's and the language model's.
+async fn an_organisations_recogniser(
+    organisation: &mut App,
+    key: &str,
+    port: u16,
+) -> (String, String, String) {
+    let provider = organisation
+        .json(
+            "POST",
+            "/api/v1/ai/providers",
+            json!({
+                "name": "Own endpoint", "kind": "openai-compatible", "hosting": "local",
+                "base_url": format!("http://127.0.0.1:{port}"), "api_key": key,
+            }),
+        )
+        .await;
+    assert_eq!(provider.status, StatusCode::CREATED, "{}", provider.body);
+    let provider_id = provider.body["id"].as_str().expect("id").to_owned();
+    let recogniser = organisation
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": "Own recogniser", "capability": "speech-to-text",
+                "provider_id": provider_id, "model": "whisper-1", "language": "en",
+            }),
+        )
+        .await;
+    assert_eq!(
+        recogniser.status,
+        StatusCode::CREATED,
+        "{}",
+        recogniser.body
+    );
+    let summariser = organisation
+        .json(
+            "POST",
+            "/api/v1/ai/models",
+            json!({
+                "name": "Own model", "capability": "language-model",
+                "provider_id": provider_id, "model": "a-small-model",
+            }),
+        )
+        .await;
+    assert_eq!(
+        summariser.status,
+        StatusCode::CREATED,
+        "{}",
+        summariser.body
+    );
+    (
+        provider_id,
+        recogniser.body["id"].as_str().expect("id").to_owned(),
+        summariser.body["id"].as_str().expect("id").to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn a_hosted_transcribers_brief_carries_its_own_organisations_key_and_never_another_organisations()
+ {
+    // **The credential half of a transcriber this deployment runs, and the isolation half, in one test.**
+    // Two organisations on one instance, each with its own provider account and its own key, each with a
+    // hosted transcriber naming it. One runtime serves both, so nothing but the session token says which
+    // call is whose.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let (other, _) = onboard_other(&mut operator, "other.test", "them@example.com").await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let other_id = tenant_of(&test, "other.test").await;
+
+    let runtime_token = "0123456789abcdef0123";
+    let mut office = office.running_voice_bots("ws://127.0.0.1:9101/voice", runtime_token);
+    let mut other = other.running_voice_bots("ws://127.0.0.1:9101/voice", runtime_token);
+
+    let (_, ours, our_summariser) =
+        an_organisations_recogniser(&mut office, "the-offices-own-key", 9109).await;
+    let (_, theirs, _) =
+        an_organisations_recogniser(&mut other, "the-other-organisations-key", 9110).await;
+
+    // Now the deployment runs transcription, the hosted kind is available and the console is told so.
+    let hosting = office.get("/api/v1/transcriber").await;
+    assert_eq!(hosting.body["runs_transcription"], true, "{}", hosting.body);
+
+    let stored = office
+        .json(
+            "PUT",
+            "/api/v1/transcriber",
+            json!({
+                "kind": "hosted",
+                "speech_to_text": ours,
+                "language_model": our_summariser,
+            }),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.body["transcriber"]["kind"], "hosted");
+    assert_eq!(stored.body["transcriber"]["has_secret"], false);
+    assert_eq!(stored.body["transcriber"]["protected"], true);
+    assert!(
+        stored.body["transcriber"].get("endpoint").is_none(),
+        "a hosted transcriber has no address of its own: {}",
+        stored.body
+    );
+    assert_eq!(
+        stored.body["transcriber"]["roles"]
+            .as_array()
+            .expect("roles")
+            .len(),
+        2
+    );
+    let theirs_stored = other
+        .json(
+            "PUT",
+            "/api/v1/transcriber",
+            json!({"kind": "hosted", "speech_to_text": theirs}),
+        )
+        .await;
+    assert_eq!(
+        theirs_stored.status,
+        StatusCode::OK,
+        "{}",
+        theirs_stored.body
+    );
+
+    let our_session =
+        open_a_transcription(&office, &office_id, "b2b-ours@example.invalid", true).await;
+    let their_session =
+        open_a_transcription(&office, &other_id, "b2b-theirs@example.invalid", false).await;
+
+    let our_brief = office
+        .as_a_bot(
+            &format!("/transcription/sessions/{our_session}"),
+            Some(runtime_token),
+            false,
+        )
+        .await;
+    assert_eq!(our_brief.status, StatusCode::OK, "{}", our_brief.body);
+    assert_eq!(our_brief.cache_control.as_deref(), Some("no-store"));
+    let their_brief = office
+        .as_a_bot(
+            &format!("/transcription/sessions/{their_session}"),
+            Some(runtime_token),
+            false,
+        )
+        .await;
+    assert_eq!(their_brief.status, StatusCode::OK, "{}", their_brief.body);
+
+    // Each brief carries its own organisation's account, and the runtime is told which provider to reach
+    // rather than left to a default.
+    for (brief, key, port) in [
+        (&our_brief.body, "the-offices-own-key", 9109),
+        (&their_brief.body, "the-other-organisations-key", 9110),
+    ] {
+        let recogniser = &brief["runtime"]["speech_to_text"];
+        assert_eq!(recogniser["dialect"], "openai-compatible", "{brief}");
+        assert_eq!(recogniser["model"], "whisper-1", "{brief}");
+        assert_eq!(recogniser["language"], "en", "{brief}");
+        assert_eq!(recogniser["api_key"], key, "{brief}");
+        assert_eq!(
+            recogniser["base_url"],
+            format!("http://127.0.0.1:{port}"),
+            "{brief}"
+        );
+        // The session's own fields are unchanged by the runtime half being there: a hosted brief is the
+        // endpoint brief with one more field, not a second shape.
+        assert!(brief["call_id"].as_str().is_some(), "{brief}");
+        assert!(brief["summarise"].is_boolean(), "{brief}");
+    }
+    assert_eq!(our_brief.body["summarise"], true);
+    assert_eq!(their_brief.body["summarise"], false);
+    // Ours names a summariser and theirs does not, so the second role is present in one and absent in the
+    // other rather than null in both.
+    assert_eq!(
+        our_brief.body["runtime"]["language_model"]["model"],
+        "a-small-model"
+    );
+    assert!(
+        their_brief.body["runtime"].get("language_model").is_none(),
+        "a summariser nobody named is in this brief: {}",
+        their_brief.body
+    );
+
+    // **Neither brief holds a trace of the other organisation's account.** Compared as whole documents, so
+    // a key appearing anywhere in one — under a role nobody read, or in a message — fails this.
+    let ours_as_text = our_brief.body.to_string();
+    let theirs_as_text = their_brief.body.to_string();
+    assert!(
+        !ours_as_text.contains("the-other-organisations-key"),
+        "another organisation's key is in this brief: {ours_as_text}"
+    );
+    assert!(
+        !theirs_as_text.contains("the-offices-own-key"),
+        "another organisation's key is in this brief: {theirs_as_text}"
+    );
+    assert!(!ours_as_text.contains("9110"), "{ours_as_text}");
+    assert!(!theirs_as_text.contains("9109"), "{theirs_as_text}");
+
+    // And the rest of the rules these routes have, on a brief that now carries a credential.
+    for (credential, origin, what) in [
+        (None, false, "no credential"),
+        (Some("not-the-runtimes-token"), false, "a wrong credential"),
+        (Some(runtime_token), true, "a request from a browser"),
+    ] {
+        let refused = office
+            .as_a_bot(
+                &format!("/transcription/sessions/{our_session}"),
+                credential,
+                origin,
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{what} was served a brief carrying a provider key"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_runtimes_token_opens_only_a_hosted_transcription_and_a_secret_only_an_endpoint_one() {
+    // **The two directions of "the kind of transcriber decides which credential is accepted".** A
+    // deployment that runs transcription holds a token that reaches briefs carrying provider keys, so that
+    // token must not be a master key over every organisation's endpoint transcribers — and a transcriber
+    // secret, which its operator typed and may have written down, must not reach a brief holding this
+    // organisation's keys.
+    //
+    // Swap the two arms of `authorised` in `routes/transcription.rs` and both halves below fail.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let runtime_token = "0123456789abcdef0123";
+    let mut office = office.running_voice_bots("ws://127.0.0.1:9101/voice", runtime_token);
+    let (_, recogniser, _) =
+        an_organisations_recogniser(&mut office, "the-offices-own-key", 9109).await;
+
+    // First half: somebody else's transcriber, with a secret of its own. The runtime's token is not it.
+    let secret = "the-organisations-transcriber-secret";
+    let theirs = office
+        .json(
+            "PUT",
+            "/api/v1/transcriber",
+            json!({"endpoint": "wss://transcribe.example.com/calls", "secret": secret}),
+        )
+        .await;
+    assert_eq!(theirs.status, StatusCode::OK, "{}", theirs.body);
+    let session =
+        open_a_transcription(&office, &office_id, "b2b-theirs@example.invalid", false).await;
+    assert_eq!(
+        office
+            .as_a_bot(
+                &format!("/transcription/sessions/{session}"),
+                Some(runtime_token),
+                false
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "the deployment's runtime token opened a session of a transcriber somebody else runs"
+    );
+    // THE POSITIVE CONTROL, on the same path and the same session: its own secret does open it, and the
+    // brief it gets carries no provider configuration at all.
+    let served = office
+        .as_a_bot(
+            &format!("/transcription/sessions/{session}"),
+            Some(secret),
+            false,
+        )
+        .await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    assert!(
+        served.body.get("runtime").is_none(),
+        "a transcriber somebody else runs was handed this organisation's providers: {}",
+        served.body
+    );
+
+    // Second half: a transcriber this deployment runs. The secret above is not a credential for it — and
+    // nothing of its own is, because the database refuses to store one.
+    let ours = office
+        .json(
+            "PUT",
+            "/api/v1/transcriber",
+            json!({"kind": "hosted", "speech_to_text": recogniser}),
+        )
+        .await;
+    assert_eq!(ours.status, StatusCode::OK, "{}", ours.body);
+    let session =
+        open_a_transcription(&office, &office_id, "b2b-ours@example.invalid", false).await;
+    assert_eq!(
+        office
+            .as_a_bot(
+                &format!("/transcription/sessions/{session}"),
+                Some(secret),
+                false
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "a transcriber secret opened a session of one this deployment runs, and that brief holds keys"
+    );
+    // THE POSITIVE CONTROL: the runtime's own token does open it, and is given what it needs.
+    let served = office
+        .as_a_bot(
+            &format!("/transcription/sessions/{session}"),
+            Some(runtime_token),
+            false,
+        )
+        .await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    assert_eq!(
+        served.body["runtime"]["speech_to_text"]["api_key"],
+        "the-offices-own-key"
+    );
+
+    // And a transcript posted as the runtime lands on the call, which is the other route the same
+    // credential has to open — a brief it can read and a transcript it cannot post would be half a feature.
+    let at = jiff::Timestamp::now();
+    siphon_pbx_core::calls::record(
+        &test.database,
+        &siphon_pbx_core::calls::CallRecord {
+            tenant: office_id.clone(),
+            sip_call_id: "b2b-ours@example.invalid".to_owned(),
+            dialled_number: "+15550100".to_owned(),
+            caller_number: "+15550142".to_owned(),
+            caller_name: "Test Caller".to_owned(),
+            caller_extension: None,
+            flow_id: None,
+            flow_version: 0,
+            started_at: at,
+            ended_at: at,
+            final_code: Some(200),
+            outcome: siphon_pbx_flow::executor::Outcome::Answered {
+                by: siphon_pbx_flow::ids::ExtensionId::from("201"),
+            },
+            trace: Vec::new(),
+            legs: Vec::new(),
+        },
+    )
+    .await
+    .expect("record the call");
+    let posted = office
+        .as_a_transcriber(
+            &format!("/transcription/sessions/{session}/transcript"),
+            Some(runtime_token),
+            json!({
+                "segments": [
+                    {"speaker": "caller", "start_ms": 0, "end_ms": 900, "text": "Hello."},
+                    {"speaker": "callee", "start_ms": 900, "end_ms": 1800, "text": "Hello to you."},
+                ],
+                "language": "en",
+            }),
+        )
+        .await;
+    assert_eq!(posted.status, StatusCode::NO_CONTENT, "{}", posted.body);
+    let listed = office
+        .get("/api/v1/calls?call_id=b2b-ours@example.invalid")
+        .await;
+    let call = listed.body[0]["id"].as_str().expect("a call id").to_owned();
+    let kept = office
+        .get(&format!("/api/v1/calls/{call}/transcript"))
+        .await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert_eq!(kept.body["segments"].as_array().expect("segments").len(), 2);
+
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_hosted_transcriber_is_refused_where_the_deployment_runs_none() {
+    // The refusal names what to deploy rather than only refusing, and the console is told the kind is
+    // unavailable so it never offers a save that cannot work.
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let (_, recogniser, _) =
+        an_organisations_recogniser(&mut office, "the-offices-own-key", 9109).await;
+
+    let read = office.get("/api/v1/transcriber").await;
+    assert_eq!(read.body["runs_transcription"], false, "{}", read.body);
+
+    let refused = office
+        .json(
+            "PUT",
+            "/api/v1/transcriber",
+            json!({"kind": "hosted", "speech_to_text": recogniser.clone()}),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert!(
+        refused.body.to_string().contains("runs no transcription"),
+        "{}",
+        refused.body
+    );
+
+    // **THE POSITIVE CONTROL**: the same organisation, the same recogniser, on a deployment that does run
+    // one. Without it this test would pass against a build that refused every hosted transcriber there is.
+    let mut running =
+        office.running_voice_bots("ws://127.0.0.1:9101/voice", "0123456789abcdef0123");
+    let accepted = running
+        .json(
+            "PUT",
+            "/api/v1/transcriber",
+            json!({"kind": "hosted", "speech_to_text": recogniser}),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    assert_eq!(accepted.body["transcriber"]["kind"], "hosted");
 
     test.finish().await.expect("cleanup");
 }
