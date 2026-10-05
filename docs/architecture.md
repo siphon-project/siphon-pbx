@@ -585,6 +585,20 @@ answer "what happens if" questions exactly.
   that bot's own secret; a hosted bot's by the deployment's voice-runtime token, which is the only credential
   that reaches a brief carrying provider keys. So the runtime's token is not a master key over other people's
   bots, and a bot secret cannot reach this organisation's keys.
+- **A transcriber has the same two kinds, in the same runtime.** An **endpoint** transcriber is a WebSocket
+  somebody else serves, with its own address, its own secret and its own recognition. A **hosted** one runs
+  in the same voice runtime a hosted bot does, has no address and no secret, and names one of the
+  organisation's own recognisers — plus, optionally, a language model for summaries, because an
+  organisation that wants only transcripts should not have to configure a provider it never reaches. A
+  flow's Transcribe step names no transcriber at all, so nothing in a published flow version can tell the
+  two apart, and the credential rule is the bot's: an endpoint transcriber's sessions are opened by its own
+  secret and a hosted one's by the runtime token, which is the only credential a brief carrying provider
+  keys is served to.
+- **What a transcribed call sends is said per kind, because the two differ in the way that matters.** An
+  endpoint transcriber takes both parties' audio off the machine. A hosted one takes it to the deployment's
+  own runtime over loopback, and then to whichever recogniser was named — which may be across the internet
+  or may be a model in the runtime's own process. The console is shown both halves before anything is
+  chosen, and no two kinds, roles or capabilities may share a wording.
 - **Transcripts.** Voicemail transcription and summaries, locally or through a configured provider.
 - **Keys.** Provider keys are entered in the UI and sealed at rest with AES-256-GCM under a master key
   generated on first start.
