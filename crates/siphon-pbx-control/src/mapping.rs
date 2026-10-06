@@ -135,17 +135,18 @@ pub enum Action {
 /// call pins the one it entered on, so a rule added afterwards cannot un-publish it.
 ///
 /// It is reached, so it says what is missing rather than that something is "not wired up". The engine is
-/// finished; one verb is not there. Ringing an agent for a queued caller is a bridging dial and works,
-/// but nothing on the control plane stops a ring under way, so a caller whose maximum wait ran out — or
-/// who pressed the breakout key — would leave an agent's phone ringing and be joined to whoever answered
-/// it next. See `siphon_pbx_flow::validate`'s `QUEUE_IS_SIMULATOR_ONLY` for the whole of it.
+/// finished; one verb is not wired. Ringing an agent for a queued caller is a bridging dial and works,
+/// but this release does not stop a ring under way, so a caller whose maximum wait ran out — or who
+/// pressed the breakout key — would leave an agent's phone ringing and be joined to whoever answered it
+/// next. siphon-sip 1.13.0 provides `cancel_dial` for exactly this; mapping `QueueAction::CancelOffer`
+/// onto it is what retires this arm. See `siphon_pbx_flow::validate`'s `QUEUE_IS_SIMULATOR_ONLY`.
 ///
 /// The call is resolved rather than left hanging: this becomes a `CommandFailed`, which the executor
 /// answers by taking the caller out of the queue and ending the call as a flow error at the queue block,
 /// with this reason in its trace.
-const NO_QUEUE: &str = "a queue cannot run on a live call in this release: the control plane has no way to stop ringing an \
-     agent, so a caller who left the line first would be joined to whoever answered next. This flow was \
-     published before that was refused at publish time";
+const NO_QUEUE: &str = "a queue cannot run on a live call in this release: ringing an agent for a queued caller works, but \
+     nothing here can stop ringing them when the caller leaves the line first, so that caller would be \
+     joined to whoever answered next. This flow was published before that was refused at publish time";
 
 /// The reason phrase for a relayed final response.
 ///
@@ -399,6 +400,12 @@ mod tests {
     /// whoever reads the trace has no publish-time message to go on and this is the whole explanation
     /// they get. Held to naming the ring (which works) and the stopping of it (which does not), because
     /// those are what tell an operator this is a release limit and not their flow.
+    ///
+    /// **It no longer claims the control plane cannot do it, and that is asserted.** siphon-sip 1.13.0
+    /// has `cancel_dial`; the gap is that this release does not send it. A refusal that blames upstream
+    /// for a verb upstream ships sends whoever reads it to the wrong repository, so the old wording is
+    /// guarded against coming back. The three positive assertions beside it are what keep that negative
+    /// from being the only thing holding the message up.
     #[test]
     fn a_queue_is_refused_with_a_reason_that_says_what_is_missing() {
         match translate(&Command::JoinQueue {
@@ -406,8 +413,12 @@ mod tests {
         }) {
             Action::Unsupported { reason } => {
                 assert!(reason.contains("queue"), "{reason}");
+                assert!(reason.contains("works"), "{reason}");
                 assert!(reason.contains("stop ringing"), "{reason}");
-                assert!(reason.contains("control plane"), "{reason}");
+                assert!(
+                    !reason.contains("control plane"),
+                    "the refusal blames the control plane for a verb it has had since 1.13.0: {reason}"
+                );
             }
             other => panic!("a queue should be refused, got {other:?}"),
         }

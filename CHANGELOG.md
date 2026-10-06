@@ -6,6 +6,34 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **siphon-sip 1.12.0 -> 1.13.0, and the control SDK 0.7.0 -> 0.8.0.** The media engine stays at
+  siphon-rtp 0.12.1, which is what 1.13.0's own real-engine jobs run against. Nothing in this PBX
+  changed behaviour: no source change was needed for the SDK bump, and the lockfile moves two version
+  numbers and their checksums with **no package added or removed**.
+
+  **Two faults this deployment hit are fixed upstream by it.** A bridged party's media ingress is now
+  pinned by **its own** profile rather than the profile of the party it was joined to, which is what
+  made a call silent in both directions when a greeting or a menu was followed by ringing a desk phone
+  behind NAT. And a re-INVITE or UPDATE relayed between the two legs now pins each party by its own
+  policy whoever re-offered, which is what made a call out lose the carrier's audio after that carrier
+  re-INVITEd from a host its media does not come from.
+
+  **Three features this PBX has refused are no longer refused upstream**, and the refusals that remain
+  are now ours rather than siphon-sip's. The docs that said otherwise are corrected in the same change,
+  because this release is what makes them untrue: `cancel_dial` is the one verb a live queue was
+  waiting on; `accept_refer` and `replace_peer` take an address-of-record target and the identity
+  arguments a dial takes, and `accept_refer {mode: "controller"}` with `complete_refer` lets a transfer
+  go out through the organisation's own outbound flow rather than around it; and `play` repeats until
+  stopped, which is what music on hold needs. **None of them is wired in this change** — a verb that is
+  available is not a feature, and each lands with the live proof its own SIPp scenario gives it.
+
+  **The queue refusal's wording changes** where it blamed the control plane for having no way to stop a
+  ring. It now says the stopping is not wired up, which is the truth from this release on. A flow with
+  a queue in it is still refused at publish, and a queue published before that refusal still ends its
+  call at the queue block.
+
 ### Added
 
 - **A transcriber this PBX runs itself, beside one somebody else runs.** The transcription page asked for a

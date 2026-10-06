@@ -473,9 +473,11 @@ pub async fn run(
                     }
                     // A part of the call's own recording has finished. Bookkeeping, not a flow event:
                     // a recording is a record of the call and not a step in it, and the flow is not
-                    // waiting for this. Note especially that on a bridge this arrives carrying
-                    // `reason: "call_ended"` on a channel that is alive and bridged — upstream's doing,
-                    // and the reason nothing here reads that reason.
+                    // waiting for this. Nothing here reads the reason, which is what makes it immune to
+                    // upstream changing it: through siphon-sip 1.12.0 a bridge forming reported
+                    // `reason: "call_ended"` on a channel that was alive and bridged, and 1.13.0 reports
+                    // `bridged` for that case instead. Had this matched on the string it would have had
+                    // to change with the release.
                     Some(CallInput::RecordingFinished {
                         ref recording_id,
                         failed,

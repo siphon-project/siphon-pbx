@@ -8,17 +8,22 @@
 //! phone sat silent for three seconds and then failed**, with nothing in our log to say a phone had
 //! asked for anything at all.
 //!
-//! **This release answers the REFER and does not carry out any transfer.** Every shape of transfer a
-//! desk phone can ask for is blocked in siphon-sip 1.12.0, each for its own reason, and the four are
-//! written up in `docs/upstream/` — so what is here is the decision and the refusal, which is what
-//! turns a three-second silence into an immediate answer and a log line naming the cause. It is
-//! deliberately not an `accept_refer`: see [`Unserved`] for what each refusal is waiting on, and note
-//! that a verb this crate cannot carry through is not added to [`crate::control::CallControl`] at all.
+//! **This release answers the REFER and does not carry out any transfer.** That was forced until
+//! siphon-sip 1.13.0, which lifts every upstream reason listed in [`Unserved`]: a REFER on a B-leg now
+//! reaches a controller, `accept_refer` and `replace_peer` take an `{aor}` target and the identity
+//! arguments a dial takes, and `accept_refer {mode: "controller"}` lets the application move the
+//! parties itself and report the outcome with `complete_refer`. **So the refusal that remains is ours,
+//! not upstream's** — the accept is unbuilt, and a refusal is the honest answer until it is. What is
+//! here is still the decision and the refusal, which is what turns a three-second silence into an
+//! immediate answer and a log line naming the cause. A verb this crate cannot carry through is not
+//! added to [`crate::control::CallControl`] at all.
 //!
 //! The seam is shaped for the accept it will become. [`verdict`] is where the policy lives and it
-//! already resolves what was asked for in full, because the authorisation half is **ours** and is not
-//! blocked by anything: the day the rail can reach a registered phone, the [`Unserved`] arm becomes an
-//! `accept_refer` and nothing above it moves.
+//! already resolves what was asked for in full, because the authorisation half is **ours** and was
+//! never blocked by anything: the rail can reach a registered phone as of 1.13.0, so the [`Unserved`]
+//! arm becomes an `accept_refer` and nothing above it moves. The outside-number case takes
+//! `mode: "controller"` rather than letting siphon dial, so the organisation's own outbound flow still
+//! decides the trunk, the presented number and whether the call is allowed at all.
 //!
 //! # Who is allowed to ask
 //!
@@ -113,44 +118,60 @@ pub enum NotEntitled {
     PhoneOfAnotherOrganisation,
 }
 
-/// What a transfer this release understands is waiting on, each in siphon-sip 1.12.0 and each written
-/// up in `docs/upstream/`.
+/// What a transfer this release understands is waiting on.
 ///
-/// Every variant is a refusal today. They are kept apart because they are four different upstream
-/// changes with four different fixes, and because the log line an operator reads should name which one
-/// they have hit rather than saying only that a transfer failed.
+/// Every variant is a refusal today, and **none of them is an upstream gap any more**: siphon-sip
+/// 1.13.0 closed all three, and each doc below records what closed it. They are kept apart because the
+/// log line an operator reads should name which shape of transfer they asked for rather than saying
+/// only that a transfer failed, and because the three become three different accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unserved {
     /// The REFER carried a `Replaces`: an attended transfer, where the phone has already spoken to the
     /// target and is handing the call over.
     ///
-    /// Refused rather than attempted. The REFER path never resolves a `Replaces` against a dialog
-    /// siphon-sip itself hosts — it rewrites the triple for the far end and sends an `INVITE` carrying
-    /// it to the `Refer-To` URI, which on a back-to-back user agent is siphon-sip's own contact. So the
-    /// attempt is a self-dial whose rewritten triple does not match siphon-sip's own registry, and the
-    /// internal re-pair that does exist is reachable only from a Python handler this deployment does
-    /// not have. Attempting it would cost the phone its three seconds and then fail anyway, having
-    /// placed a call leg on the way.
+    /// Refused because the accept is unbuilt, not because it cannot be done. Until siphon-sip 1.13.0 it
+    /// could not: the REFER path rewrote the triple for the far end and sent an `INVITE` to the
+    /// `Refer-To` URI, which on a back-to-back user agent is siphon-sip's own contact, so the attempt
+    /// was a self-dial whose rewritten triple matched nothing, and the internal re-pair was reachable
+    /// only from a Python handler this deployment does not have.
+    ///
+    /// **1.13.0 hands the decision to us instead.** An INVITE whose `Replaces` names a dialog this node
+    /// hosts arrives on `StasisStart` carrying `replaces` — the call, the channel controlling it, its
+    /// leg and the channel it is bridged with — and `TransferRequested` carries the same as
+    /// `replaces.local`. The controller moves the parties with `replace_peer` and reports with
+    /// `complete_refer`. It needs `b2bua.accept_replaces` rendered true, which is not rendered today:
+    /// without the accept built, enabling it would stop the `603` and let the INVITE arrive as an
+    /// ordinary unrelated call, which is worse than the refusal.
     AttendedTransfer,
     /// An extension of the referrer's own organisation — the ordinary thing a phone asks for, and the
     /// one this would otherwise serve today.
     ///
-    /// The rail's transfer target is a URI with no address-of-record form, so siphon-sip routes it by
-    /// Request-URI instead of resolving it against the registrar. A phone registered over a stream
-    /// transport is reachable only on the connection it holds open, which an address cannot name, and
-    /// every phone in this deployment registers over TLS. A URI aimed at the organisation's SIP domain
-    /// resolves back to this box, which is the REFER loop the intercept exists to prevent.
+    /// Until siphon-sip 1.13.0 the rail's transfer target was a URI with no address-of-record form, so
+    /// siphon-sip routed it by Request-URI instead of resolving it against the registrar — and a phone
+    /// registered over a stream transport is reachable only on the connection it holds open, which an
+    /// address cannot name, while every phone in this deployment registers over TLS.
+    ///
+    /// **1.13.0 takes an `{aor}` target** on `accept_refer` and `replace_peer`, dialled over the flow
+    /// the phone registered on and through its binding's Path, and rings **every** registered contact,
+    /// keeping the first to answer and cancelling the rest. So this is the shape that is closest to
+    /// working: what is missing is ours.
     ExtensionNeedsAnAddressOfRecord,
     /// A number outside the organisation: a call out, which this PBX pays for.
     ///
-    /// Two things block it and the identity is the smaller one. The INVITE a terminated REFER triggers
-    /// is built from the referring phone's own INVITE as a template, so it presents that phone's
-    /// extension in `From` where the carrier expects the trunk's account or a number of ours — the same
-    /// fault that made calls out fail until the trunk identity was settled per branch. And the verb
-    /// takes no identity arguments at all where a dial takes three, so there is nowhere to correct it.
-    /// Under that sits the architectural half: the transfer dials the target itself, which goes round
-    /// the organisation's outbound flow — the one place that decides which trunk a call leaves by, what
-    /// number it shows and what a call out is allowed to be. A transfer must not be a second dial plan.
+    /// Two things blocked it and the identity was the smaller one. The INVITE a terminated REFER
+    /// triggers is built from the referring phone's own INVITE as a template, so it presented that
+    /// phone's extension in `From` where the carrier expects the trunk's account or a number of ours —
+    /// the same fault that made calls out fail until the trunk identity was settled per branch — and
+    /// the verb took no identity arguments where a dial takes three, so there was nowhere to correct
+    /// it. **siphon-sip 1.13.0 gives `accept_refer` and `replace_peer` `from`, `from_display`,
+    /// `p_asserted_identity`, `privacy` and `headers`**, which closes that half.
+    ///
+    /// The architectural half stands and is **ours**: a terminated transfer dials the target itself,
+    /// going round the organisation's outbound flow — the one place that decides which trunk a call
+    /// leaves by, what number it shows and what a call out is allowed to be. A transfer must not be a
+    /// second dial plan. 1.13.0's answer to exactly this is `accept_refer {mode: "controller"}`:
+    /// siphon answers the REFER `202`, dials nothing, and waits for us to place the call through our
+    /// own outbound flow and report the result with `complete_refer`.
     OutsideNumber,
 }
 

@@ -47,13 +47,19 @@ pub const MAX_RECORDING_SECS: u32 = 14_400;
 /// is still drawn, simulated and asserted on exactly as before. What is missing is one primitive on
 /// siphon-sip's control plane.
 ///
-/// **The missing primitive.** Ringing an agent for a queued caller is a `dial {on_answer: "bridge"}` on
-/// the caller the queue already answered, and that works: the phone that answers is bridged onto the
-/// caller's anchor and the losers are cancelled by siphon-sip itself. There is no verb that **stops**
-/// such a dial. Every verb that could is the caller's own end — `hangup` on an answered call BYEs both
-/// legs — a merely-ringing branch has a `leg_id` but no control channel to address, and a second
-/// bridging dial on the same caller is refused rather than superseding the first. The engine's own
-/// `CancelOffer` therefore has nothing to carry it out.
+/// **The primitive that was missing, and now exists.** Ringing an agent for a queued caller is a
+/// `dial {on_answer: "bridge"}` on the caller the queue already answered, and that works: the phone
+/// that answers is bridged onto the caller's anchor and the losers are cancelled by siphon-sip itself.
+/// What had no verb was **stopping** such a dial — `hangup` on an answered call BYEs both legs, a
+/// merely-ringing branch has a `leg_id` but no control channel to address, and a second bridging dial
+/// on the same caller is refused rather than superseding the first — so the engine's own `CancelOffer`
+/// had nothing to carry it out.
+///
+/// **siphon-sip 1.13.0 adds `cancel_dial`**, which is exactly it: every phone still ringing is
+/// CANCELled, the dial ends `DialFailed {code: 487}`, and the caller is left answered and anchored and
+/// free to be dialled again. So this refusal is no longer an upstream gap. It stands because the
+/// adapter does not yet send that verb, and a queue that looks shipped and misconnects calls is worse
+/// than one that is refused where an operator can read why.
 ///
 /// **What that costs, which is why this is an error and not a warning.** A queue sends the caller to its
 /// failover route when the maximum wait runs out, and the breakout key takes them out of the line at any
@@ -62,13 +68,14 @@ pub const MAX_RECORDING_SECS: u32 = 14_400;
 /// into a voicemail recording, or onto a prompt. So the choice is between a queue that is refused where
 /// an operator can see it and read why, and one that looks shipped and misconnects calls.
 ///
-/// Delete this, its [`IssueCode`] and the refusal when the control plane can cancel a dial under way.
+/// Delete this, its [`IssueCode`] and the refusal in the same change that maps `QueueAction::CancelOffer`
+/// onto `cancel_dial` and proves it on a live stack — not before, and not separately: the refusal is the
+/// only thing standing between an operator and a queue that misconnects callers.
 const QUEUE_IS_SIMULATOR_ONLY: &str = "a queue runs in the simulator but not on a live call in this release, so a flow with a queue in it \
      cannot be published. Ringing an agent for a queued caller works; stopping that agent's phone \
-     ringing when the caller leaves the line first does not, because siphon-sip's control plane has no \
-     way to cancel a ring under way — so an agent who answered a moment too late would be joined to a \
-     caller already gone to the failover route or out through the breakout key. Draw and test the queue \
-     here, and send live calls to a ring group until this lands";
+     ringing when the caller leaves the line first does not — so an agent who answered a moment too \
+     late would be joined to a caller already gone to the failover route or out through the breakout \
+     key. Draw and test the queue here, and send live calls to a ring group until this lands";
 
 /// How bad an issue is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
