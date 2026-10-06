@@ -6,6 +6,27 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A caller that offers video keeps its audio.** siphon-rtp 0.12.1 -> **0.12.2**. The engine used to
+  copy a media section it does not carry into an answer **verbatim**, which is right when it relays an
+  SDP between two parties and wrong when it is the answerer: the copy named the **caller's own** port
+  as the port to send to, and mirrored the caller's own direction back at it, so a `recvonly` offer was
+  answered `recvonly` where RFC 3264 §6.1 allows only `sendonly` or `inactive`. 0.12.2 declines every
+  stream the engine did not answer with port 0, keeping the m-line in its place.
+
+  **What it cost, and why it hid.** A softphone with video enabled lost its audio on any call that was
+  answered and then bridged — a greeting or a menu followed by ringing a desk phone, which is the
+  commonest inbound call a business takes. A desk phone offering audio only was never affected. The
+  fault needs an **active** stream: a phone that offers `m=video 0` gets a verbatim copy that is
+  accidentally the correct answer, which is why turning video off was a complete workaround and why
+  nothing here caught it — every caller in the end-to-end suite offered audio alone.
+
+  A SIPp scenario now offers an active video stream and asserts, on the wire, that the answer declines
+  it **and** answers the audio on a real port. The second half is the positive control: an answer with
+  no media at all would satisfy the first.
+
+
 ### Changed
 
 - **siphon-sip 1.12.0 -> 1.13.0, and the control SDK 0.7.0 -> 0.8.0.** The media engine stays at

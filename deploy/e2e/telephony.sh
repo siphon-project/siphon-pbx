@@ -1053,6 +1053,33 @@ jq -e --arg flow "$announcement_flow" '.final_code == 200 and .flow_id == $flow
   and (.trace | map(.node) | any(. == "greeting"))' \
   <<<"$record" >/dev/null || fail "the answered call was kept as $record"
 
+step "a caller that offers video: the engine declines the video stream rather than echoing it back"
+call_id="e2e-video-declined-$run@example.invalid"
+cp "$here/invite_with_video_uac.xml" "$work/scenarios/invite_with_video_uac.xml"
+# The assertion is INSIDE the scenario: two `ereg check_it` on the 200 OK, so SIPp fails the call
+# unless the answer both declines the video with `m=video 0` and answers the audio on a real port.
+# The second is the positive control — an answer carrying no media at all would satisfy the first.
+#
+# What it guards is a fault that reached a live deployment and hid for weeks. A media section the
+# engine does not carry used to be copied into the answer verbatim, which named the CALLER's own port
+# as the port to send to and mirrored its own direction back at it (a `recvonly` offer answered
+# `recvonly`, which RFC 3264 6.1 forbids). A softphone offering video lost its audio on an
+# anchored-then-bridged call; a desk phone offering audio only never could, which is why no scenario
+# here caught it — every caller in this suite offered audio alone until this one.
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf "/scenarios/invite_with_video_uac.xml" -i "$stack_address" -p 5092 -s +15550102 -cid_str "$call_id" \
+  -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "the call offering video did not complete, or its answer did not decline the video stream"
+fi
+record="$(call_record "$call_id")"
+# The call itself still has to work: offering a stream the engine declines must not cost the caller
+# its audio path, which is the whole point.
+jq -e --arg flow "$announcement_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up"' \
+  <<<"$record" >/dev/null || fail "the call offering video was kept as $record"
+
 step "an IVR menu: the caller presses 1 and the call takes that option's branch"
 call_id="e2e-menu-$run@example.invalid"
 cp "$here/invite_menu_digit_uac.xml" "$work/scenarios/invite_menu_digit_uac.xml"
@@ -1184,6 +1211,7 @@ expected="$(jq -cn --arg run "$run" '[
   ["e2e-voicemail-hash-\($run)@example.invalid", "Voicemail line"],
   ["e2e-voicemail-limit-\($run)@example.invalid", "Voicemail line"],
   ["e2e-menu-\($run)@example.invalid", "Menu line"],
+  ["e2e-video-declined-\($run)@example.invalid", "Welcome line"],
   ["e2e-200-\($run)@example.invalid", "Welcome line"],
   ["e2e-ext-no-mailbox-\($run)@example.invalid", null],
   ["e2e-ext-\($run)@example.invalid", null],
