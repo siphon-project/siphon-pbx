@@ -42,7 +42,7 @@ export function LiveStatus() {
         ? [
             "var(--ok)",
             "live calls connected",
-            "The call service is connected. Live flows support schedules, announcements, keypad menus, ringing extensions and voicemail. Live queue handling is not implemented in this PBX release, so a flow with a queue block in it cannot be published.",
+            "The call service is connected. Live flows support schedules, announcements, keypad menus, ringing extensions, queues and voicemail.",
           ]
         : [
             "var(--warn)",

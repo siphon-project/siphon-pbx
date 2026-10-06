@@ -52,6 +52,17 @@ pub enum WhenAnswered {
     /// The caller has been answered and its media is anchored at the engine: the branch that picks up is
     /// bridged onto that anchor, and the caller hears a ringback until it does.
     BridgeOntoTheCallersAnchor,
+    /// The same bridge, with **no ringback**: the caller already has something of its own playing on that
+    /// anchor, which is what it should go on hearing while the phones alert.
+    ///
+    /// Its own case because the ringback is not opt-in. siphon-sip plays `DEFAULT_RINGBACK` on a bridging
+    /// dial whenever `ringback` is absent (`parse_ringback`, v1.13.0: `(OnAnswer::Bridge, named) =>
+    /// Ok(Some(PlayMediaSource::Tone(named.unwrap_or(DEFAULT_RINGBACK))))`), so leaving the argument out
+    /// is asking for one. A queued caller is listening to the queue's hold music, and a ringback started
+    /// over it supersedes that playback — the caller hears a ring cadence instead of the music, and then
+    /// silence for the rest of the wait once the ring is over. `ringback: false` is what stops that, and
+    /// only a bridging dial may name it at all.
+    BridgeWithoutARingback,
 }
 
 /// A verb's reply, once it arrives.
@@ -89,6 +100,20 @@ pub trait CallControl: Send + Sync + 'static {
     /// By path rather than inline, because an inline blob cannot carry a prompt of any real length —
     /// see [`crate::prompts`] for the ceiling and why it is there.
     fn play(&self, path: String) -> VerbFuture<'_>;
+    /// Play a prompt to the answered caller **over and over until something stops it**: a queue's hold
+    /// music, which is the one thing a caller hears for an unbounded length of time.
+    ///
+    /// Its own verb rather than a count on [`Self::play`], because the two differ in what follows them
+    /// and not only in how long they last. A flow's prompt is finished with
+    /// [`crate::actor::CallInput::PlaybackFinished`] and the flow steps on; this one never finishes on
+    /// its own, so nothing is ever waiting for it, and a flow that waited would wait for ever.
+    ///
+    /// `repeat: "inf"` on the control plane's `play`, which siphon-sip has constructed as
+    /// `PlayRepeat::Forever` since 1.13.0. Before that it built `PlayRepeat::Times` unconditionally and
+    /// the token was dropped by the argument reader, so the verb answered `ok` and the caller got one
+    /// pass of the music and then permanent silence — a music-on-hold that looked wired from every
+    /// vantage point except the caller's.
+    fn play_looping(&self, path: String) -> VerbFuture<'_>;
     /// Stop whatever is playing on the answered caller's leg.
     fn stop(&self) -> VerbFuture<'_>;
     /// Hang up the answered call (a BYE).
@@ -143,6 +168,27 @@ pub trait CallControl: Send + Sync + 'static {
         headers: Vec<(String, String)>,
         when_answered: WhenAnswered,
     ) -> VerbFuture<'_>;
+    /// Give up on the dial still ringing for this caller, **leaving the caller alone**: every phone is
+    /// CANCELled (RFC 3261 §9.1), each reported as a branch that failed `cancelled`, and the dial ends
+    /// `DialFailed {code: 487}` carrying `reason` as its cause. The caller is exactly as the dial found
+    /// it — answered and anchored for a bridging dial — still ours, and free to be dialled for again.
+    ///
+    /// **This is the primitive a queue cannot work without, and nothing else is it.** `hangup` ends the
+    /// caller as well as the phones; a merely-ringing branch has a leg id but no channel to address; a
+    /// second bridging dial on the same caller is refused rather than superseding the first; and letting
+    /// the ring timeout run keeps the phones ringing until it passes. So without this, a caller whose
+    /// maximum wait ran out — or who pressed the breakout key — left an agent's phone ringing, and the
+    /// agent who picked up a moment later was bridged onto a caller already somewhere else in the flow:
+    /// into a voicemail recording, or onto a prompt. siphon-sip 1.13.0.
+    ///
+    /// **An `Ok` means the dial is over, which is what makes it safe to act on.** siphon-sip holds the
+    /// reply until the dial it ended has let go of the caller and `DialFailed` has been published
+    /// (`dial_concluded`, bounded at five seconds), so after an `Ok` no answer from that dial can still
+    /// arrive. Every other outcome leaves the question open and the caller's own dial outcome is what
+    /// settles it: refused [`VerbError::Refused`] `invalid_state` when nothing is ringing any more, and
+    /// — the case this exists to be careful about — when a phone has already answered and is being
+    /// bridged, which is a caller being connected rather than a cancel that failed.
+    fn cancel_dial(&self, reason: &'static str) -> VerbFuture<'_>;
     /// Place the call out through the trunks in `legs`, trying them in order until one takes it. The
     /// outcome arrives as the same events a ring does; which family the flow reads them as is the
     /// caller's business.

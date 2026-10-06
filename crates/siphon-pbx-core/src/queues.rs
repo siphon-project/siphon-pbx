@@ -59,7 +59,13 @@ async fn checked(
     settings.name = clean_name("queue", &settings.name)?;
     within("the maximum wait", settings.max_wait_secs, 10..=7200)?;
     within("the agent ring time", settings.agent_ring_secs, 5..=300)?;
-    within("the retry pause", settings.agent_retry_secs, 0..=300)?;
+    // **A second at the least, and zero is no longer admitted.** The retry pause is how long an agent who
+    // did not take an offer is left alone, and the queue offers the caller to whoever is free the moment
+    // nobody is resting — so a pause of zero makes an agent who is already on another call free again in
+    // the same instant their phone answered busy, and the queue rings them as fast as the refusals come
+    // back. It cost nothing while a queue ran only in the simulator; on a live call it is a dial a second
+    // at best and a hot loop of them at worst, at a phone whose user is talking to somebody.
+    within("the retry pause", settings.agent_retry_secs, 1..=300)?;
     within("the wrap-up time", settings.wrap_up_secs, 0..=3600)?;
     if let Some(announcements) = &settings.announcements {
         within(

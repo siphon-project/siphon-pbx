@@ -19,6 +19,7 @@ pub mod media_intent;
 pub mod overrides;
 pub mod presence;
 pub mod prompts;
+pub mod queues;
 pub mod recordings;
 pub mod resolve;
 pub mod supervisor;

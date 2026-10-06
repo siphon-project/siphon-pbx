@@ -29,12 +29,89 @@ All notable changes to siphon-pbx are documented here. The format follows
   stopped, which is what music on hold needs. **None of them is wired in this change** — a verb that is
   available is not a feature, and each lands with the live proof its own SIPp scenario gives it.
 
-  **The queue refusal's wording changes** where it blamed the control plane for having no way to stop a
-  ring. It now says the stopping is not wired up, which is the truth from this release on. A flow with
-  a queue in it is still refused at publish, and a queue published before that refusal still ends its
-  call at the queue block.
+  **The queue refusal is gone rather than reworded.** It said the stopping of a ring was not wired up,
+  which was the truth of that release; this one wires it, so the refusal and its issue code are deleted
+  and a flow with a queue in it publishes. See the entry below.
 
 ### Added
+
+- **Call queues run on live calls.** A caller waits in a line with hold music, the queue rings the agents
+  it chose, and the agent who answers is bridged onto the caller. A flow with a queue block in it
+  publishes: `IssueCode::QueueIsSimulatorOnly` and the refusal that carried it are deleted, and so is the
+  adapter arm that ended such a call as a flow error at the queue block.
+
+  **The queue engine is unchanged, and so is the simulator.** All four strategies, wrap-up, the agent
+  retry pause, priority tiers, dynamic members, position announcements and hold music were finished and
+  tested on a logical clock; what was missing was a host for them on a real one. One test definition, two
+  backends — the simulator's 179 tests pass untouched, and the four SIPp steps run the same engine against
+  the real stack.
+
+  **A queue is the one piece of flow state that is not one call's own**, so it is driven beside the calls
+  rather than inside one: a task per organisation-and-queue owning that queue's engine, started when the
+  first caller joins and retired once its line has been empty for two minutes. It sends no control verb
+  and holds no call. Each caller's own actor is the single owner of its call, issues the verbs the queue
+  asks for, and reports back what became of them — so an offer the queue made is answered by the one place
+  that knows what happened on the wire.
+
+  **What makes this safe is `cancel_dial`, and it is the whole reason a queue was refused until now.** A
+  caller's maximum wait can run out at any instant, and the breakout key can be pressed at any instant —
+  both routinely while an agent's phone is ringing. There was no way to stop that ring without ending the
+  caller too, so the agent who picked up a moment later was bridged onto a caller who had already gone to
+  voicemail or onto a prompt. siphon-sip 1.13.0's `cancel_dial` CANCELs every phone still ringing and
+  leaves the caller answered, anchored and free to be dialled for again, and it holds its reply until the
+  dial has reported its end — so an accepted cancel means no answer from that ring can still arrive, which
+  is what lets the caller be taken out of the line.
+
+  **The race that `cancel_dial` cannot close is arbitrated rather than ignored.** siphon-sip refuses the
+  cancel once a phone has answered and its bridge is in motion, which is a caller being connected rather
+  than a cancel that failed. A failover is therefore **held** until the ring in flight has settled: an
+  agent who answered wins and the caller is connected to them, and a ring that failed releases the
+  failover. The hold is bounded by the ring's own timeout plus five seconds, because a caller with a
+  failover nothing released would be a caller with nothing driving them.
+
+  **A stopped ring's legs are written out as cancelled rather than as still ringing.** siphon-sip reports
+  each CANCELled phone as a branch that failed `cancelled`, and that report loses a race it was never
+  going to win: it arrives behind the queue's own "this caller now leaves by the failover route", and a
+  flow whose failover hangs up ends the call before the actor reads that far. The call log then showed a
+  leg alerting on a call that was over. An accepted `cancel_dial` is knowledge rather than a guess —
+  siphon-sip holds its reply until the dial has ended — so every leg still open is closed off from it, and
+  a report that does arrive in time still wins.
+
+  **Hold music loops, and the reply is read to prove it did.** `play {repeat: "inf"}` is what siphon-sip
+  1.13.0 constructs; before it the token was dropped and the verb still answered `ok`, so a caller heard
+  the music once and then silence for the rest of the wait. siphon-sip answers a `play` with the engine's
+  duration whenever the engine reported one and an endless prompt reports none, so a duration coming back
+  is logged as an error against the call rather than trusted. A queue's ring asks for **no** ringback
+  (`ringback: false`), because siphon-sip plays its default on any bridging dial that does not say
+  otherwise and a ringback over the hold music supersedes it.
+
+  **An extension's state in the directory is now its registration**, which a queue cannot work without:
+  the engine offers a caller only to a member the directory calls available, and every extension read as
+  unavailable — so a live queue would have played hold music and rung nobody at all. A member already on
+  another call is not told apart here: they are offered the caller, their phone answers busy, and the queue
+  rests them and tries the next, which is a wasted ring rather than a wrong one.
+
+- **An Extension status block answers from the registrations on a live call**, which is a second thing
+  that fell out of the change above and is worth its own line because it changes a published flow's
+  routing. The block takes its `all available` / `some available` / `none available` port from how many of
+  the extensions it names are available — and on a live call that was **every time `none available`**,
+  because nothing told the directory who was registered. It was the same shape as the queue: a block that
+  answers, with an answer that means nothing. A flow with one in it now routes the way its own simulation
+  always said it would, which for some flows is a different branch from yesterday.
+
+  **One part of a queue's announcements is not carried out, and it is said rather than quietly dropped.**
+  The announcement's own prompt plays to the waiting caller on the interval the queue asks for; the
+  caller's *place in the line* is not read out, because speaking a number needs number audio and this
+  release has none — prompts are recordings, and nothing composes one from a digit at call time. The place
+  is recorded against the call instead, the queue editor says so beside the setting, and the validator
+  warns about it at publish time on the queue's own block (`IssueCode::QueuePositionIsNotSpoken`, a
+  warning, so it never blocks a publish).
+
+  **A dynamic member still takes no live call**, for the same honest reason and with nothing pretending
+  otherwise: a member marked dynamic takes calls only while logged in to the queue, and there is no way to
+  log in to a queue in this release — no store, no API and no feature code for it. A queue whose members
+  are all dynamic therefore rings nobody live, exactly as it always has, while the simulator's scenarios
+  go on saying who is logged in.
 
 - **A transcriber this PBX runs itself, beside one somebody else runs.** The transcription page asked for a
   `wss://` address somebody else operates, which made transcription something only a deployment with a

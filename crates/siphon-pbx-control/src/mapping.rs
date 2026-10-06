@@ -4,7 +4,9 @@
 //! prompts and collect keypresses; its `dial` verb rings a registered phone while the caller stays
 //! unanswered, so a ring becomes a dial to the extensions' addresses-of-record (the actor turns the
 //! extension numbers into those, since it knows the organisation). Voicemail plays a beep and records
-//! the caller through the media engine. The queue engine still needs a live adapter.
+//! the caller through the media engine. A queue is the one block whose state is not the call's own:
+//! joining one introduces the caller to a host shared with every other caller in that line, which
+//! then asks this call for the hold music, the announcements and the rings — see [`crate::queues`].
 
 use siphon_pbx_flow::executor::{Command, DivertTo, HangupCause, TimerId, VoiceOption};
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId, VoiceBotId};
@@ -110,6 +112,24 @@ pub enum Action {
         unanswered_code: u16,
         unanswered_phrase: &'static str,
     },
+    /// Put the answered caller in one of the organisation's queues.
+    ///
+    /// The queue itself is **not** this call's: it is shared by every caller waiting in it and every
+    /// agent staffing it, so it lives beside the calls rather than inside one (see [`crate::queues`]).
+    /// What this action does is introduce the caller to it and hand over the caller's own mailbox; from
+    /// then on the queue asks this call for things — hold music, an announcement, a ring, a ring
+    /// stopped — and the call reports back what became of them.
+    JoinQueue {
+        queue: siphon_pbx_flow::ids::QueueId,
+    },
+    /// Take the caller out of the queue they are waiting in: they hung up, or pressed the breakout key.
+    ///
+    /// **Carried out before the rest of the batch, and that ordering is the whole of why it is an action
+    /// rather than bookkeeping.** The executor pushes this and then the commands of whatever the caller
+    /// is going to instead, in one batch; stopping the agents' phones has to happen before those run, or
+    /// an agent answering a moment later is bridged onto a caller who is already in a voicemail
+    /// recording.
+    LeaveQueue,
     /// Start a local timer; the executor hears about it when it fires.
     StartTimer {
         timer: TimerId,
@@ -122,31 +142,17 @@ pub enum Action {
     /// Nothing to do: the command undoes something that never started.
     Nothing,
     /// The PBX adapter cannot carry this out.
+    ///
+    /// **Nothing in this release produces one.** It was last reached by a queue, and a queue runs on a
+    /// live call now, so every flow command maps to something that really happens. The variant stays
+    /// because it is the one honest answer to "the connected siphon-sip cannot do this": it becomes a
+    /// `CommandFailed`, which ends the call as a flow error at that block with this reason in its trace
+    /// and counts the command on `siphon_pbx_flow_steps_unsupported_total` — rather than answering the
+    /// caller as though the step had worked.
     Unsupported {
         reason: &'static str,
     },
 }
-
-/// Why a queue cannot be carried out on a live call.
-///
-/// **A flow with a queue in it can no longer be published** — `IssueCode::QueueIsSimulatorOnly` refuses
-/// it where an operator can read why, rather than letting a live caller find out. So the only way to
-/// reach this is a version published before that refusal existed: a published version is immutable and a
-/// call pins the one it entered on, so a rule added afterwards cannot un-publish it.
-///
-/// It is reached, so it says what is missing rather than that something is "not wired up". The engine is
-/// finished; one verb is not wired. Ringing an agent for a queued caller is a bridging dial and works,
-/// but this release does not stop a ring under way, so a caller whose maximum wait ran out — or who
-/// pressed the breakout key — would leave an agent's phone ringing and be joined to whoever answered it
-/// next. siphon-sip 1.13.0 provides `cancel_dial` for exactly this; mapping `QueueAction::CancelOffer`
-/// onto it is what retires this arm. See `siphon_pbx_flow::validate`'s `QUEUE_IS_SIMULATOR_ONLY`.
-///
-/// The call is resolved rather than left hanging: this becomes a `CommandFailed`, which the executor
-/// answers by taking the caller out of the queue and ending the call as a flow error at the queue block,
-/// with this reason in its trace.
-const NO_QUEUE: &str = "a queue cannot run on a live call in this release: ringing an agent for a queued caller works, but \
-     nothing here can stop ringing them when the caller leaves the line first, so that caller would be \
-     joined to whoever answered next. This flow was published before that was refused at publish time";
 
 /// The reason phrase for a relayed final response.
 ///
@@ -230,7 +236,10 @@ pub fn translate(command: &Command) -> Action {
         Command::StartCallRecording { max_secs } => Action::StartCallRecording {
             max_secs: *max_secs,
         },
-        Command::JoinQueue { .. } => Action::Unsupported { reason: NO_QUEUE },
+        Command::JoinQueue { queue } => Action::JoinQueue {
+            queue: queue.clone(),
+        },
+        Command::LeaveQueue => Action::LeaveQueue,
         Command::StartTranscription { summarise } => Action::StartTranscription {
             summarise: *summarise,
         },
@@ -271,7 +280,7 @@ pub fn translate(command: &Command) -> Action {
             target: target.clone(),
             timeout_ms: *timeout_ms,
         },
-        Command::CancelRing | Command::LeaveQueue => Action::Nothing,
+        Command::CancelRing => Action::Nothing,
     }
 }
 
@@ -393,35 +402,26 @@ mod tests {
         );
     }
 
-    /// A queue is refused, and the refusal says which half is missing rather than that something is
-    /// "not wired up".
+    /// A queue is carried out, naming the queue the caller joins, and leaving it is carried out too.
     ///
-    /// Only a flow published before `IssueCode::QueueIsSimulatorOnly` existed can reach this, so
-    /// whoever reads the trace has no publish-time message to go on and this is the whole explanation
-    /// they get. Held to naming the ring (which works) and the stopping of it (which does not), because
-    /// those are what tell an operator this is a release limit and not their flow.
-    ///
-    /// **It no longer claims the control plane cannot do it, and that is asserted.** siphon-sip 1.13.0
-    /// has `cancel_dial`; the gap is that this release does not send it. A refusal that blames upstream
-    /// for a verb upstream ships sends whoever reads it to the wrong repository, so the old wording is
-    /// guarded against coming back. The three positive assertions beside it are what keep that negative
-    /// from being the only thing holding the message up.
+    /// **Both halves, because neither is any use alone.** Joining without leaving is a caller nothing
+    /// ever takes out of the line — the queue goes on ringing agents for somebody who hung up — and
+    /// leaving without joining is nothing at all. `Action::Nothing` is asserted *against* for both,
+    /// because that is what `LeaveQueue` used to be and what a queue would silently become again if
+    /// either arm were dropped: no refusal, no error, and a caller the queue never hears about.
     #[test]
-    fn a_queue_is_refused_with_a_reason_that_says_what_is_missing() {
-        match translate(&Command::JoinQueue {
-            queue: QueueId::from("sales"),
-        }) {
-            Action::Unsupported { reason } => {
-                assert!(reason.contains("queue"), "{reason}");
-                assert!(reason.contains("works"), "{reason}");
-                assert!(reason.contains("stop ringing"), "{reason}");
-                assert!(
-                    !reason.contains("control plane"),
-                    "the refusal blames the control plane for a verb it has had since 1.13.0: {reason}"
-                );
-            }
-            other => panic!("a queue should be refused, got {other:?}"),
-        }
+    fn joining_a_queue_and_leaving_it_are_both_carried_out() {
+        assert_eq!(
+            translate(&Command::JoinQueue {
+                queue: QueueId::from("sales"),
+            }),
+            Action::JoinQueue {
+                queue: QueueId::from("sales"),
+            },
+            "the queue the caller joins is what the adapter needs; a join that named none would put \
+             every caller in the same line"
+        );
+        assert_eq!(translate(&Command::LeaveQueue), Action::LeaveQueue);
     }
 
     /// A Transcribe step is carried out, and the step's own summary setting is what reaches the adapter.
@@ -474,10 +474,8 @@ mod tests {
     }
 
     #[test]
-    fn undoing_a_step_that_never_started_does_nothing() {
-        for command in [Command::CancelRing, Command::LeaveQueue] {
-            assert_eq!(translate(&command), Action::Nothing, "{command:?}");
-        }
+    fn undoing_a_ring_that_never_started_does_nothing() {
+        assert_eq!(translate(&Command::CancelRing), Action::Nothing);
     }
 
     #[test]

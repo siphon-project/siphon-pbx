@@ -2425,19 +2425,19 @@ async fn a_flow_is_built_published_and_simulated_over_the_api() {
     test.finish().await.expect("cleanup");
 }
 
-/// A flow holding a queue is refused at publish, and the very same flow still simulates.
+/// A flow holding a queue publishes, and the very same flow still simulates.
 ///
-/// **The two halves are each other's control, which is the whole value of this test.** The refusal
-/// exists so that an operator finds out where they can do something about it rather than a caller
-/// finding out on the line — and it is only tolerable because drawing and testing a queue is
-/// untouched, the simulator asking the validator nothing. A refusal that had also taken the simulator
-/// away would pass the first half on its own; a simulator that worked because nothing was refused
-/// would pass the second on its own. Only the pair says what was built.
+/// **The two halves are each other's control, which is the whole value of this test.** A queue used to
+/// be refused at publish, because nothing could stop a ring that was already under way; it runs on a
+/// live call now, and the simulator is deliberately unchanged by that — one test definition, two
+/// backends. A publish that worked because the validator had stopped looking would pass the first half
+/// on its own; a simulator that worked for a flow nobody can publish would pass the second on its own.
+/// Only the pair says what was built.
 ///
-/// The ring group at the end is the third leg: the same graph, publishable, so the 422 is about the
-/// queue rather than about this fixture.
+/// The ring group at the end is the third leg: the same graph, publishable, so neither half is passing
+/// for a reason about this fixture.
 #[tokio::test]
-async fn a_flow_with_a_queue_is_refused_at_publish_and_still_simulates() {
+async fn a_flow_with_a_queue_publishes_and_still_simulates() {
     let test = TestDatabase::migrated().await.expect("test database");
     let (_operator, mut office) = onboard(&test).await;
 
@@ -2508,34 +2508,27 @@ async fn a_flow_with_a_queue_is_refused_at_publish_and_still_simulates() {
         .await;
     assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
     assert_eq!(
-        saved.body["validation"]["issues"][0]["code"], "queue_is_simulator_only",
-        "{}",
+        saved.body["validation"]["issues"],
+        json!([]),
+        "a queue runs on a live call, so nothing is said about it: {}",
         saved.body
     );
-    assert_eq!(saved.body["validation"]["issues"][0]["node"], "waiting");
 
-    let refused = office
+    let published = office
         .json(
             "POST",
             &format!("/api/v1/flows/{flow_id}/publish"),
             json!({ "revision": 2 }),
         )
         .await;
-    assert_eq!(
-        refused.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "{}",
-        refused.body
-    );
-    assert_eq!(refused.body["result"], "refused");
-    // Nothing was published, so no version exists to be made live by mistake.
-    assert_eq!(
-        office
-            .get(&format!("/api/v1/flows/{flow_id}/versions"))
-            .await
-            .body,
-        json!([])
-    );
+    assert_eq!(published.status, StatusCode::OK, "{}", published.body);
+    assert_eq!(published.body["result"], "published");
+    // Published and live, which is what a caller on that number would now run.
+    let versions = office
+        .get(&format!("/api/v1/flows/{flow_id}/versions"))
+        .await;
+    assert_eq!(versions.body[0]["version"], 1, "{}", versions.body);
+    assert_eq!(versions.body[0]["live"], true, "{}", versions.body);
 
     // The same flow, simulated: the caller reaches the queue, waits out its 120 s and leaves through
     // the failover port. Nobody is registered in a simulation unless the scenario says so, so the

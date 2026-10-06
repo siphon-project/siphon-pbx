@@ -139,7 +139,7 @@ export function QueueEditor({
           label="Retry an agent after"
           hint="An agent who lets an offered call ring out, or is busy or unreachable when offered one, gets no call from this queue for this long. Other free agents are tried meanwhile."
         >
-          <NumberInput value={settings.agent_retry_secs} min={0} max={300} suffix="s" onChange={(value) => update({ agent_retry_secs: value ?? 0 })} />
+          <NumberInput value={settings.agent_retry_secs} min={1} max={300} suffix="s" onChange={(value) => update({ agent_retry_secs: value ?? 1 })} />
         </Field>
         <Field label="Wrap-up after a call">
           <NumberInput value={settings.wrap_up_secs} min={0} max={3600} suffix="s" onChange={(value) => update({ wrap_up_secs: value ?? 0 })} />
@@ -225,6 +225,17 @@ export function QueueEditor({
                   })
                 }
               />
+              {/* Said here because this is where somebody turns it on. The place is recorded against
+                  the call either way; what it cannot do is be read out, because speaking a number needs
+                  number audio and prompts are recordings. The flow editor repeats it as a warning at
+                  publish time, next to the queue block. */}
+              {settings.announcements.position ? (
+                <span className="hint">
+                  A caller&rsquo;s place is recorded against their call, not read out to them: speaking a
+                  number needs number audio, which this release has none of. The announcement prompt
+                  above is played on schedule as usual.
+                </span>
+              ) : null}
             </div>
           </div>
         ) : null}

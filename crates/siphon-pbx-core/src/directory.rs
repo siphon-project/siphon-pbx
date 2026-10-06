@@ -1,16 +1,40 @@
 //! The directory a flow sees, read from Postgres in one go.
 //!
 //! Validation and simulation run against a snapshot: everything a flow can name, loaded into the
-//! flow crate's [`StaticDirectory`]. Live state (registrations, queue logins) has no source yet, so
-//! every extension reads as unavailable and no dynamic member as logged in; the simulator's scenario
-//! says who is there, which is what a "what if" question needs anyway.
+//! flow crate's [`StaticDirectory`]. The simulator's scenario says who is there, overriding every
+//! extension's state, which is what a "what if" question needs anyway.
+//!
+//! **An extension's state is its registration, and that is load-bearing for queues.** Every extension
+//! used to read as [`ExtensionState::Unavailable`] here, on the grounds that live state had no source —
+//! which stopped being true once the registrar started pushing its bindings. The queue engine reads it
+//! to decide who is free: with every member unavailable, `QueueEngine::choose` returns nobody and
+//! `staffed` answers false, so a live queue would play hold music to a caller and never ring a single
+//! agent. So this is not a nicety — it is the difference between a queue that works and one that only
+//! looks as though it does.
+//!
+//! **One other block reads it, and this changes what that block does on a live call.** An Extension
+//! status block takes its `all_available` / `some_available` / `none_available` port from how many of
+//! the extensions it names are available (`Block::ExtensionStatus`), which on a live call was every
+//! time `none_available` — the same "answers, and the answer means nothing" shape. It now answers from
+//! the registrations, so such a flow routes the way its simulation always said it would.
+//!
+//! **Registered means available, and an agent already on a call is not told apart here.** The three
+//! states the flow crate has are available, busy and unavailable, and what Postgres can answer for is
+//! the third: a binding that has not lapsed. An agent who is on another call is therefore offered the
+//! caller, their phone answers `486 Busy Here`, and the queue reads that as an offer that failed and
+//! rests them for the retry pause before trying the next agent. That is a wasted ring rather than a
+//! wrong one, and it self-corrects; reading "busy" off the dialog-state store instead would be wrong
+//! in a worse direction, because that store holds nothing for an extension nobody is watching and
+//! (P51) nothing for a call the extension itself placed.
+
+use std::collections::HashSet;
 
 use siphon_pbx_flow::directory::{ExtensionState, MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, MailboxId, PromptId, ToggleId, TrunkId};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::{TenantId, organisation, queues, schedules, trunks, voice_bots};
+use crate::{TenantId, organisation, queues, registrations, schedules, trunks, voice_bots};
 
 /// Everything a flow can name, as it stands at `now`.
 pub async fn load(
@@ -18,6 +42,12 @@ pub async fn load(
     tenant: &TenantId,
     now: jiff::Timestamp,
 ) -> Result<StaticDirectory> {
+    // Before the one connection is taken, because it needs one of its own.
+    let registered: HashSet<ExtensionId> = registrations::list_extensions(database, tenant)
+        .await?
+        .into_iter()
+        .map(|registration| registration.number)
+        .collect();
     let connection = database.get().await?;
     let tenant_param = tenant.as_str();
     let mut directory = StaticDirectory::new();
@@ -29,10 +59,13 @@ pub async fn load(
         )
         .await?
     {
-        directory = directory.with_extension_state(
-            ExtensionId::from(row.get::<_, String>(0)),
-            ExtensionState::Unavailable,
-        );
+        let extension = ExtensionId::from(row.get::<_, String>(0));
+        let state = if registered.contains(&extension) {
+            ExtensionState::Available
+        } else {
+            ExtensionState::Unavailable
+        };
+        directory = directory.with_extension_state(extension, state);
     }
     for row in connection
         .query(

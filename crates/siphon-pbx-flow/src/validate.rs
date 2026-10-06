@@ -39,43 +39,23 @@ pub const MAX_MENU_TIMEOUT_MS: u32 = 60_000;
 /// not exceed rather than a default anybody should pick.
 pub const MAX_RECORDING_SECS: u32 = 14_400;
 
-/// Why a flow with a queue in it cannot be published, as the editor and the API say it.
+/// Why a caller's place in the line is not read out to them, as the editor and the API say it.
 ///
-/// **This refusal is about the live runtime, not about the flow.** The queue engine, its four
-/// strategies, wrap-up, hold music, position announcements, the agent retry pause and dynamic members
-/// are finished and run in the simulator; the simulator does not ask the validator anything, so a queue
-/// is still drawn, simulated and asserted on exactly as before. What is missing is one primitive on
-/// siphon-sip's control plane.
+/// **A warning and not an error, because the rest of the announcement works.** The announcement's own
+/// prompt is played to the waiting caller exactly as the queue asks, on exactly the interval it asks
+/// for; the caller's *place in the line* is the one part of it that cannot be spoken, because speaking a
+/// number needs number audio and there is none anywhere in this PBX. Prompts are recordings an
+/// administrator uploads or has generated from text; nothing composes one from a digit at call time, and
+/// the media engine's `play` takes a file, a stored prompt, a blob or a tone — never a number to read
+/// out. So a queue that asks for the position gets its prompt and nothing else, and the position is
+/// written to the call's own log line instead of to the caller.
 ///
-/// **The primitive that was missing, and now exists.** Ringing an agent for a queued caller is a
-/// `dial {on_answer: "bridge"}` on the caller the queue already answered, and that works: the phone
-/// that answers is bridged onto the caller's anchor and the losers are cancelled by siphon-sip itself.
-/// What had no verb was **stopping** such a dial — `hangup` on an answered call BYEs both legs, a
-/// merely-ringing branch has a `leg_id` but no control channel to address, and a second bridging dial
-/// on the same caller is refused rather than superseding the first — so the engine's own `CancelOffer`
-/// had nothing to carry it out.
-///
-/// **siphon-sip 1.13.0 adds `cancel_dial`**, which is exactly it: every phone still ringing is
-/// CANCELled, the dial ends `DialFailed {code: 487}`, and the caller is left answered and anchored and
-/// free to be dialled again. So this refusal is no longer an upstream gap. It stands because the
-/// adapter does not yet send that verb, and a queue that looks shipped and misconnects calls is worse
-/// than one that is refused where an operator can read why.
-///
-/// **What that costs, which is why this is an error and not a warning.** A queue sends the caller to its
-/// failover route when the maximum wait runs out, and the breakout key takes them out of the line at any
-/// moment — both of which can land while an agent's phone is ringing. With no way to stop that ring, the
-/// agent who picks up a moment later is bridged onto a caller who is already somewhere else in the flow:
-/// into a voicemail recording, or onto a prompt. So the choice is between a queue that is refused where
-/// an operator can see it and read why, and one that looks shipped and misconnects calls.
-///
-/// Delete this, its [`IssueCode`] and the refusal in the same change that maps `QueueAction::CancelOffer`
-/// onto `cancel_dial` and proves it on a live stack — not before, and not separately: the refusal is the
-/// only thing standing between an operator and a queue that misconnects callers.
-const QUEUE_IS_SIMULATOR_ONLY: &str = "a queue runs in the simulator but not on a live call in this release, so a flow with a queue in it \
-     cannot be published. Ringing an agent for a queued caller works; stopping that agent's phone \
-     ringing when the caller leaves the line first does not — so an agent who answered a moment too \
-     late would be joined to a caller already gone to the failover route or out through the breakout \
-     key. Draw and test the queue here, and send live calls to a ring group until this lands";
+/// It is said here rather than only in a log because here is where whoever turned the setting on will
+/// read it: beside the queue block, at the moment they publish the flow that uses it.
+const QUEUE_POSITION_IS_NOT_SPOKEN: &str = "this queue tells waiting callers their place in the line, and that place is not read out: \
+     speaking a number needs number audio, which this release has none of. The announcement's own \
+     prompt is played on schedule as usual and the caller's place is recorded against the call \
+     instead. Turn the place off to stop this being said, or leave it on for the record";
 
 /// How bad an issue is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -131,7 +111,7 @@ pub enum IssueCode {
     UnknownVoiceBot,
     AmbiguousVoiceBot,
     BotUnderATranscript,
-    QueueIsSimulatorOnly,
+    QueuePositionIsNotSpoken,
     BotUnderARecording,
 }
 
@@ -943,13 +923,29 @@ fn check_block(
             check_ring_timeout(node, block.timeout_secs, validation);
         }
         Block::Queue(block) => {
-            if directory.queue(&block.queue).is_none() {
-                validation.error(
+            match directory.queue(&block.queue) {
+                None => validation.error(
                     IssueCode::UnknownQueue,
                     here,
                     None,
                     format!("queue {} does not exist", block.queue),
-                );
+                ),
+                // Read off the queue rather than off the block, because it is the queue's own setting:
+                // the same queue reached from three flows is announced the same way in all three, and
+                // whoever publishes any of them is the person who can turn it off.
+                Some(queue) => {
+                    if queue
+                        .announcements
+                        .as_ref()
+                        .is_some_and(|announcements| announcements.position)
+                    {
+                        validation.warning(
+                            IssueCode::QueuePositionIsNotSpoken,
+                            here,
+                            QUEUE_POSITION_IS_NOT_SPOKEN.to_owned(),
+                        );
+                    }
+                }
             }
             if let Some(key) = block.breakout_key
                 && !(key.is_ascii_digit() || key == '*' || key == '#')
@@ -961,12 +957,6 @@ fn check_block(
                     format!("{key:?} is not a key: use 0-9, * or #"),
                 );
             }
-            validation.error(
-                IssueCode::QueueIsSimulatorOnly,
-                here,
-                None,
-                QUEUE_IS_SIMULATOR_ONLY.to_owned(),
-            );
         }
         // The mailbox a call resolves for itself is checked against the graph instead, by
         // `check_own_mailboxes`: there is no mailbox named here to look up.
@@ -1448,28 +1438,32 @@ mod tests {
         validation.issues.iter().map(|issue| issue.code).collect()
     }
 
+    /// The settings of the queue a [`queue_line`] flow waits in, staffed by the one extension
+    /// [`directory`] has. Split from [`directory_with_a_queue`] so a test can change one field of them
+    /// and leave the rest alone.
+    fn queue_settings() -> crate::queue::QueueSettings {
+        crate::queue::QueueSettings {
+            name: "Sales".to_owned(),
+            strategy: crate::queue::QueueStrategy::Linear,
+            max_wait_secs: 120,
+            join_when_empty: true,
+            leave_when_empty: false,
+            hold_music: None,
+            announcements: None,
+            agent_ring_secs: 20,
+            agent_retry_secs: 5,
+            wrap_up_secs: 10,
+            members: vec![crate::queue::QueueMember {
+                extension: ExtensionId::from("204"),
+                priority: 1,
+                dynamic: false,
+            }],
+        }
+    }
+
     /// The queue a [`queue_line`] flow waits in, staffed by the one extension [`directory`] has.
     fn directory_with_a_queue() -> StaticDirectory {
-        directory().with_queue(
-            "sales",
-            crate::queue::QueueSettings {
-                name: "Sales".to_owned(),
-                strategy: crate::queue::QueueStrategy::Linear,
-                max_wait_secs: 120,
-                join_when_empty: true,
-                leave_when_empty: false,
-                hold_music: None,
-                announcements: None,
-                agent_ring_secs: 20,
-                agent_retry_secs: 5,
-                wrap_up_secs: 10,
-                members: vec![crate::queue::QueueMember {
-                    extension: ExtensionId::from("204"),
-                    priority: 1,
-                    dynamic: false,
-                }],
-            },
-        )
+        directory().with_queue("sales", queue_settings())
     }
 
     /// inbound → `waiting` → voicemail, with every one of `waiting`'s ports wired to that mailbox.
@@ -1499,58 +1493,83 @@ mod tests {
         }
     }
 
-    /// A flow holding a queue cannot be published, because a live call cannot run one in this release.
+    /// A flow holding a queue publishes, exactly as the same line rung instead of queued does.
     ///
     /// **The ring group beside it is the positive control and is the whole value of this test.** It is
     /// the same graph, built by the same helper, with every one of its output ports wired to the same
-    /// mailbox — so a refusal of the queue cannot be a refusal of the fixture. Without it this would
-    /// pass identically against a validator that had started refusing every flow there is. Remove the
-    /// `QueueIsSimulatorOnly` error from `check_block` and the first half of this fails while the
-    /// second half carries on passing, which is what was watched rather than assumed.
+    /// mailbox, so neither half can pass for a reason about the fixture. Both halves are asserted as
+    /// *no errors at all* rather than as "no queue error", which is what would still have passed against
+    /// the refusal this replaced only if nothing else had been wrong with the graph.
     #[test]
-    fn a_flow_with_a_queue_cannot_be_published_while_a_ring_group_can() {
+    fn a_flow_with_a_queue_publishes_just_as_a_ring_group_does() {
         let queued = queue_line(Block::Queue(crate::model::QueueBlock {
             queue: crate::ids::QueueId::from("sales"),
-            breakout_key: None,
+            breakout_key: Some('0'),
         }));
         let validation = validate(&queued, &directory_with_a_queue());
-        assert!(
-            !validation.is_publishable(),
-            "a queue cannot be published yet: {:#?}",
-            validation.issues
+        assert_eq!(
+            validation.issues,
+            vec![],
+            "a queue runs on a live call now, so nothing is said about it at all"
         );
-        let refusal = validation
-            .with_code(IssueCode::QueueIsSimulatorOnly)
-            .next()
-            .expect("the queue's own refusal");
-        assert_eq!(refusal.severity, Severity::Error);
-        assert_eq!(refusal.node, Some(NodeId::from("waiting")));
-        // What it says has to be actionable, because an operator reads it and nothing else explains the
-        // state: which half works, which does not, and what to do instead.
-        assert!(refusal.message.contains("simulator"), "{}", refusal.message);
-        assert!(
-            refusal.message.contains("ring group"),
-            "{}",
-            refusal.message
-        );
+        assert!(validation.is_publishable());
 
-        // The control: the same line, rung rather than queued, is publishable with nothing said about it.
+        // The control: the same line, rung rather than queued, is publishable too — so "publishable"
+        // here is not a validator that has stopped checking anything.
         let rung = queue_line(Block::RingGroup(RingGroup {
             extensions: vec![ExtensionId::from("204")],
             strategy: RingStrategy::All,
             timeout_secs: 20,
         }));
-        let control = validate(&rung, &directory_with_a_queue());
+        assert_eq!(validate(&rung, &directory_with_a_queue()).issues, vec![]);
+    }
+
+    /// A queue that reads callers their place in the line says so, because that place is not spoken.
+    ///
+    /// Warning and not error, and the same queue with the place turned off says nothing — which is the
+    /// positive control: without it this would pass identically against a check that warned about every
+    /// queue there is, or about every announcement.
+    #[test]
+    fn a_queue_that_announces_a_callers_place_says_that_the_place_is_not_read_out() {
+        let with_position = |position: bool| {
+            directory().with_queue(
+                "sales",
+                crate::queue::QueueSettings {
+                    announcements: Some(crate::queue::QueueAnnouncements {
+                        every_secs: 30,
+                        position,
+                        prompt: Some(PromptId::from("welcome")),
+                    }),
+                    ..queue_settings()
+                },
+            )
+        };
+        let flow = queue_line(Block::Queue(crate::model::QueueBlock {
+            queue: crate::ids::QueueId::from("sales"),
+            breakout_key: None,
+        }));
+
+        let validation = validate(&flow, &with_position(true));
+        let issue = validation
+            .with_code(IssueCode::QueuePositionIsNotSpoken)
+            .next()
+            .expect("the warning about the unspoken place");
+        assert_eq!(issue.severity, Severity::Warning);
+        assert_eq!(issue.node, Some(NodeId::from("waiting")));
+        assert!(
+            validation.is_publishable(),
+            "a warning never blocks publishing: {:#?}",
+            validation.issues
+        );
+        // It has to say what the caller does hear and what becomes of the place, or it is a warning an
+        // operator can do nothing with.
+        assert!(issue.message.contains("prompt"), "{}", issue.message);
+        assert!(issue.message.contains("recorded"), "{}", issue.message);
+
         assert_eq!(
-            control
-                .issues
-                .iter()
-                .filter(|issue| issue.severity == Severity::Error)
-                .map(|issue| issue.code)
-                .collect::<Vec<_>>(),
-            Vec::<IssueCode>::new(),
-            "the same line rung instead of queued publishes: {:#?}",
-            control.issues
+            validate(&flow, &with_position(false)).issues,
+            vec![],
+            "the same queue announcing without the place says nothing"
         );
     }
 

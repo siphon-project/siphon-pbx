@@ -19,7 +19,7 @@ use siphon_pbx_flow::directory::StaticDirectory;
 use siphon_pbx_flow::executor::{
     CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId, VoiceOption,
 };
-use siphon_pbx_flow::ids::{ExtensionId, TrunkId, VoiceBotId};
+use siphon_pbx_flow::ids::{ExtensionId, PromptId, TrunkId, VoiceBotId};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -43,6 +43,39 @@ const UNSOLICITED: &str = "unsolicited";
 
 /// How many inputs may wait for a call's actor before the sender has to wait too.
 pub const MAILBOX_DEPTH: usize = 64;
+
+/// The cause a cancelled queue offer's `DialFailed` carries, so siphon-sip's own log and CDR say why
+/// those phones stopped ringing rather than leaving it as an ordinary `cancelled`.
+const QUEUE_OFFER_WITHDRAWN: &str = "queue_offer_withdrawn";
+/// The same, for a caller who took themselves out of the line: hung up, or pressed the breakout key.
+/// Distinct from the above because the two read nothing alike in a trace — one is the queue moving on,
+/// the other is the caller gone.
+const QUEUE_CALLER_LEFT: &str = "queue_caller_left";
+
+/// What siphon-sip says when `cancel_dial` comes too late: a phone has answered and its bridge to the
+/// caller is already in motion.
+///
+/// **Matched on the message because the reason is not reachable any other way.** siphon-sip carries a
+/// machine-readable `details.reason` of `dial_answered` beside it (`cancel_dial_refused`, v1.13.0), and
+/// `siphon-control-client` 0.8.0 keeps only the code and the message of an error reply — `reply_to_result`
+/// drops the details. So this is the same shape as [`crate::live`]'s `NO_REGISTERED_CONTACT`, for the same
+/// reason, and it is matched on the distinctive half of the prose rather than on the whole of it.
+///
+/// **Only one decision turns on it, and the default is the safe one.** Every refusal keeps the caller in
+/// hand and lets the ring's own outcome settle what happened; this one additionally stops the flow from
+/// carrying on down a branch it has already taken, because the caller is being connected to the agent.
+/// A refusal this does not recognise carries on, which is what keeps a caller from being left with nothing
+/// driving them over a message a later release reworded.
+const DIAL_ANSWERED: &str = "has answered and is being bridged";
+
+/// How long past a ring's own timeout a held failover waits before it is taken anyway.
+///
+/// A failover is held only while a ring the queue asked for is still unsettled (see
+/// [`Queued::held_failover`]), and that ring ends by itself at the timeout the queue gave it. This is the
+/// slack on top, so the hold is bounded by something that cannot fail to arrive: a caller with a failover
+/// nothing ever released would be a caller with nothing driving them, which is the one state this
+/// feature must not produce.
+const HELD_FAILOVER_SLACK: Duration = Duration::from_secs(5);
 
 /// How many random bytes name one voice session.
 ///
@@ -151,6 +184,35 @@ pub enum CallInput {
         /// transcript with holes in it is explained by this and by nothing else on the call.
         frames_dropped: u64,
     },
+    /// The queue the caller is waiting in asks for its hold music, which plays until something stops it.
+    QueueHoldMusic { prompt: PromptId },
+    /// Interrupt the hold music with an announcement and then resume it.
+    ///
+    /// **`position` is the caller's place in the line and is not read out to them**, because speaking a
+    /// number needs number audio and this release has none: prompts are recordings, and nothing composes
+    /// one from a digit at call time. It is carried all the same so the call's own log says where the
+    /// caller was, and the validator warns at publish time wherever a queue asks for it. The
+    /// announcement's own `prompt` is played exactly as asked.
+    QueueAnnounce {
+        position: Option<usize>,
+        prompt: Option<PromptId>,
+    },
+    /// Ring these agents for the caller, for at most `ring_ms`.
+    ///
+    /// `generation` names this offer. It comes back on whatever the actor reports about it, and an offer
+    /// the queue has since withdrawn carries a generation that is no longer live — which is how an agent
+    /// who answers a moment too late is kept from being joined to a caller who has gone.
+    QueueOffer {
+        generation: u64,
+        agents: Vec<ExtensionId>,
+        ring_ms: u64,
+    },
+    /// Stop ringing the agents of this offer: the caller's wait ran out, or they left the line.
+    QueueCancelOffer { generation: u64 },
+    /// The caller leaves the queue through the queue block's failover route.
+    QueueFailover {
+        reason: siphon_pbx_flow::queue::FailoverReason,
+    },
 }
 
 /// A call siphon-sip handed over, read and ready for its actor.
@@ -186,6 +248,10 @@ pub struct Services {
     /// a transcript arrives after the call has ended, so a session held in memory would be gone exactly
     /// when it was needed. See `siphon_pbx_core::transcribers`.
     pub transcription: Arc<dyn crate::transcription::Transcription>,
+    /// The queues running in this process. Shared across every call's actor, because a queue is shared
+    /// by every caller in its line and every agent staffing it — the one piece of flow state that is not
+    /// one call's own. See [`crate::queues`].
+    pub queues: Arc<crate::queues::Queues>,
 }
 
 /// How a call ended.
@@ -449,6 +515,7 @@ pub async fn run(
         voice: None,
         bot_attached: false,
         inputs,
+        queued: None,
         caller_number: handover.call.caller_number.clone(),
         caller_name: handover.call.caller_name.clone(),
         diverted: handover.call.diverted.clone(),
@@ -593,6 +660,57 @@ pub async fn run(
                         }
                         continue;
                     }
+                    // ── the queue this caller is waiting in ─────────────────────────────────────
+                    //
+                    // None of these is a flow event: the queue is not a step the executor is driving but
+                    // a line the caller is in, and what it asks for is carried out beside the flow. The
+                    // two that do reach the executor are the caller being connected to an agent and the
+                    // caller leaving by the failover route, which are the queue block's two endings.
+                    Some(CallInput::QueueHoldMusic { prompt }) => {
+                        calling.start_the_hold_music(prompt, services, &tenant).await;
+                        continue;
+                    }
+                    Some(CallInput::QueueAnnounce { position, prompt }) => {
+                        calling.announce_in_the_queue(position, prompt, services, &tenant).await;
+                        continue;
+                    }
+                    // A looping play never ends on its own, so a playback that finishes while a caller is
+                    // in a queue is the announcement's: put the music back. Ahead of the ordinary
+                    // playback handling, because the executor is parked in the queue and would absorb it.
+                    Some(CallInput::PlaybackFinished) if calling.announcing_in_a_queue() => {
+                        calling.resume_the_hold_music(services, &tenant).await;
+                        continue;
+                    }
+                    Some(CallInput::QueueOffer { generation, agents, ring_ms }) => {
+                        calling
+                            .offer_the_queued_caller(generation, agents, ring_ms, services, &tenant)
+                            .await;
+                        continue;
+                    }
+                    Some(CallInput::QueueCancelOffer { generation }) => {
+                        calling.withdraw_the_queue_offer(generation, services).await;
+                        continue;
+                    }
+                    Some(CallInput::QueueFailover { reason }) => {
+                        match calling.queue_failover(reason).await {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
+                    // The ring a queue asked for is over with nobody connected. **Never given to the
+                    // executor**: it is parked in the queue block, and a busy agent is the queue's to act
+                    // on — it rests them and tries the next — not a port for the flow to take. The only
+                    // thing that can come back to the flow here is a failover this ring was holding up.
+                    Some(
+                        CallInput::RingBusy
+                        | CallInput::RingUnavailable { .. }
+                        | CallInput::RingNoAnswer,
+                    ) if calling.dialling == Some(Dialling::QueueOffer) => {
+                        match calling.queue_offer_failed().await {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
                     Some(CallInput::RecordingFinished { failed: true, .. }) => Event::CommandFailed {
                         reason: "the media engine could not finish the voicemail recording".to_owned(),
                     },
@@ -627,7 +745,18 @@ pub async fn run(
                     None => continue,
                 }
             }
+            // A failover held while a queue's ring was unsettled, whose ring should have reported by
+            // now. Loud, because the caller has been waiting past the point they were meant to leave,
+            // and taken rather than held any longer: a failover nothing releases is a caller with
+            // nothing driving them. See `Queued::held_failover`.
+            () = sleep_until(calling.held_failover_deadline()) => {
+                match calling.take_the_held_failover().await {
+                    Some(event) => event,
+                    None => continue,
+                }
+            }
         };
+        calling.queue_offer_answered(&event).await;
         let commands = executor.handle(services.clock.now(), event, directory.as_ref());
         calling
             .carry_out(&mut executor, commands, services, &directory, &tenant)
@@ -639,6 +768,13 @@ pub async fn run(
     // still present, so "every path" is not a thing to take on trust. Idempotent, and the adapter's tests
     // assert the store is empty by the time a call is over.
     calling.release_voice(services);
+    // The same, one level up, and for a sharper reason: a queue holds the caller's own mailbox, so a
+    // caller left in a line is one the queue goes on offering to agents after the call is over. Two
+    // paths reach here without the executor having pushed `LeaveQueue` — a connected call, where this
+    // also starts the agent's wrap-up, and a call that left by the failover route — so this is the
+    // ending rather than a safety net. Its answer about the rest of a command batch means nothing here:
+    // there is no batch left to carry out.
+    let _ = calling.leave_the_queue(services).await;
 
     let ended_at = services.clock.now();
     let Some(outcome) = executor.outcome().cloned() else {
@@ -768,6 +904,8 @@ struct Calling<'a> {
     /// Whether a bridge has just formed and this call's standing media intents have to be put back.
     /// The sending half of this call's own mailbox, so a voice session's reports can be carried into it.
     inputs: mpsc::Sender<CallInput>,
+    /// The queue this caller is in, while it is in one. See [`Queued`].
+    queued: Option<Queued>,
     caller_number: String,
     caller_name: String,
     /// What the INVITE that arrived already said about the call having been diverted. A divert appends
@@ -780,6 +918,53 @@ struct Calling<'a> {
     caller_origin: CallerOrigin,
     final_code: Option<u16>,
     unsupported: Vec<&'static str>,
+}
+
+/// What this call is doing in a queue.
+///
+/// The queue itself is not here — it is shared by every caller in the line and lives in
+/// [`crate::queues`]. This is the call's own half of that conversation: the place in the line it was
+/// given, what it was told to play, the ring it has under way for the queue, and the one piece of
+/// arbitration that cannot be anywhere else.
+struct Queued {
+    /// The caller's place in the line, and the channel the queue is spoken to through.
+    waiting: crate::queues::Waiting,
+    /// The hold music now playing, so an announcement can put it back afterwards. `None` for a queue
+    /// with none configured, where the caller waits in silence — which is that queue's own setting.
+    hold_music: Option<PromptId>,
+    /// Whether an announcement is playing over the hold music, so that its end resumes it. A looping
+    /// play never ends on its own, so this is the only playback end that means anything here.
+    announcing: bool,
+    /// The agents' ring this call has under way for the queue, if any.
+    offer: Option<QueueOffer>,
+    /// **A failover the flow may not take yet, because a ring is still under way.**
+    ///
+    /// This is the arbitration that makes a live queue safe, and it has to be here rather than in the
+    /// queue: the queue asks for the offer to be withdrawn and then for the caller to leave by the
+    /// failover route, in that order, and only this side knows whether the withdrawal really stopped
+    /// the phones. An `Ok` from `cancel_dial` means the dial is over and the port can be taken; anything
+    /// else means a phone may be answering this instant, so the failover is held until the ring's own
+    /// outcome says which happened. An agent who answered wins, and the caller is connected rather than
+    /// sent to voicemail while somebody says hello to them.
+    ///
+    /// Bounded by the instant beside it, because a held failover that was never released would be a
+    /// caller with nothing driving them.
+    held_failover: Option<(siphon_pbx_flow::queue::FailoverReason, Instant)>,
+    /// The agent this caller was connected to, so the queue can start their wrap-up when the call ends.
+    connected_to: Option<ExtensionId>,
+    /// The organisation's SIP domain, read once when the caller joined: every offer builds an
+    /// address-of-record from it, and a queue whose organisation has none can ring nobody at all — which
+    /// is a flow error at the queue block rather than a caller waiting out the maximum in silence.
+    sip_domain: String,
+}
+
+/// One ring a queue asked this call to place.
+struct QueueOffer {
+    /// Which offer this is, as the queue named it. Reported back on whatever becomes of it, so an offer
+    /// the queue has withdrawn cannot be answered for.
+    generation: u64,
+    /// How long the queue asked for the phones to ring, which bounds how long a held failover waits.
+    ring_ms: u64,
 }
 
 /// A transcription under way: where the copy goes, and whether it is going there now.
@@ -804,6 +989,14 @@ enum Dialling {
     OutThroughTrunk,
     /// A divert block, whichever of the two it went to.
     Divert,
+    /// A queue offering the caller at the front of its line to the agents it chose.
+    ///
+    /// Its own family because every outcome means something different from a ring's: an answer connects
+    /// the caller and ends the flow at the queue block, and a failure is the *queue's* to act on — it
+    /// rests those agents and tries the next ones — rather than a port for the flow to take. A queue
+    /// offer that reached the ring's ports would send the caller out of the queue block the first time
+    /// an agent was busy.
+    QueueOffer,
 }
 
 /// What to do with the rest of a command batch after carrying one out.
@@ -981,6 +1174,498 @@ impl Calling<'_> {
         Some(self.answer_event())
     }
 
+    // ── the queue this caller is waiting in ─────────────────────────────────────────────────────
+
+    /// What the queue asked to be played to the waiting caller, and whether it is playing now.
+    fn queue_hold_music_is_playing(&self) -> bool {
+        self.queued
+            .as_ref()
+            .is_some_and(|queued| queued.hold_music.is_some())
+    }
+
+    /// Whether an announcement is playing over the hold music, so its end resumes it.
+    fn announcing_in_a_queue(&self) -> bool {
+        self.queued.as_ref().is_some_and(|queued| queued.announcing)
+    }
+
+    /// Start the queue's hold music, which loops until something stops it.
+    async fn start_the_hold_music(
+        &mut self,
+        prompt: PromptId,
+        services: &Services,
+        tenant: &TenantId,
+    ) {
+        let path = match services.prompts.file(tenant, &prompt).await {
+            Ok(path) => path,
+            Err(error) => {
+                // Not the call's problem: a caller waiting in silence is worse served than one hearing
+                // music and much better served than one whose call ended over it.
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %prompt,
+                    %error,
+                    "the queue's hold music could not be put where the media engine reads it; the \
+                     caller waits in silence"
+                );
+                return;
+            }
+        };
+        if let Err(error) = self.control.play_looping(path).await {
+            tracing::error!(
+                sip_call_id = self.sip_call_id,
+                %prompt,
+                %error,
+                "the queue's hold music could not be started; the caller waits in silence"
+            );
+            return;
+        }
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            prompt = prompt.as_str(),
+            "the queue's hold music is playing to the waiting caller until something stops it"
+        );
+        if let Some(queued) = &mut self.queued {
+            queued.hold_music = Some(prompt);
+            queued.announcing = false;
+        }
+    }
+
+    /// Interrupt the hold music with the queue's announcement.
+    ///
+    /// **The caller's place in the line is not read out**, and the reason is in [`CallInput::QueueAnnounce`]:
+    /// there is no number audio anywhere in this PBX to say it with. It is logged against the call instead,
+    /// and the validator warns about it at publish time, so nothing here is quietly dropped.
+    async fn announce_in_the_queue(
+        &mut self,
+        position: Option<usize>,
+        prompt: Option<PromptId>,
+        services: &Services,
+        tenant: &TenantId,
+    ) {
+        if let Some(position) = position {
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                position,
+                "the caller is this far up the queue's line; it is not read out to them because this \
+                 release has no audio to say a number with"
+            );
+        }
+        let Some(prompt) = prompt else { return };
+        let path = match services.prompts.file(tenant, &prompt).await {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %prompt,
+                    %error,
+                    "the queue's announcement could not be put where the media engine reads it; the \
+                     caller hears the hold music instead"
+                );
+                return;
+            }
+        };
+        // Stopped first, because the hold music is looping and a play over it would be superseded
+        // rather than heard. Best effort: whether something was playing does not change the flow.
+        if let Err(error) = self.control.stop().await {
+            tracing::debug!(
+                sip_call_id = self.sip_call_id,
+                %error,
+                "stopping the hold music for an announcement did not go through"
+            );
+        }
+        match self.control.play(path).await {
+            Ok(()) => {
+                if let Some(queued) = &mut self.queued {
+                    queued.announcing = true;
+                }
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    %prompt,
+                    %error,
+                    "the queue's announcement could not be played; the hold music is put back"
+                );
+                self.resume_the_hold_music(services, tenant).await;
+            }
+        }
+    }
+
+    /// Put the hold music back after an announcement.
+    async fn resume_the_hold_music(&mut self, services: &Services, tenant: &TenantId) {
+        let Some(prompt) = self.queued.as_mut().and_then(|queued| {
+            queued.announcing = false;
+            queued.hold_music.clone()
+        }) else {
+            return;
+        };
+        self.start_the_hold_music(prompt, services, tenant).await;
+    }
+
+    /// Stop whatever the queue had playing, because the caller is not waiting any more.
+    ///
+    /// Issued on every way out of a queue — connected, failover, breakout, hang-up — rather than left to
+    /// whatever the flow does next: a looping play that nothing stops goes on under the block the caller
+    /// goes to, and a queue's music inside a voicemail message is the kind of fault nobody finds until
+    /// somebody plays the message back.
+    async fn stop_the_hold_music(&mut self) {
+        if !self.queue_hold_music_is_playing() && !self.announcing_in_a_queue() {
+            return;
+        }
+        if let Err(error) = self.control.stop().await {
+            tracing::debug!(
+                sip_call_id = self.sip_call_id,
+                %error,
+                "stopping the queue's hold music did not go through"
+            );
+        }
+        if let Some(queued) = &mut self.queued {
+            queued.hold_music = None;
+            queued.announcing = false;
+        }
+    }
+
+    /// Ring the agents a queue chose for this caller.
+    ///
+    /// A bridging dial with **no ringback**: the caller was answered by the queue block and is listening
+    /// to the hold music on that anchor, and siphon-sip plays its own ringback over any bridging dial
+    /// that does not say otherwise. See [`WhenAnswered::BridgeWithoutARingback`].
+    async fn offer_the_queued_caller(
+        &mut self,
+        generation: u64,
+        agents: Vec<ExtensionId>,
+        ring_ms: u64,
+        services: &Services,
+        tenant: &TenantId,
+    ) {
+        let Some(domain) = self.queued.as_ref().map(|queued| queued.sip_domain.clone()) else {
+            tracing::debug!(
+                sip_call_id = self.sip_call_id,
+                generation,
+                "an offer arrived for a caller who is no longer in the queue"
+            );
+            return;
+        };
+        let aors = self.aors_for(&agents, &domain, services, tenant).await;
+        self.dialled_at = aors.iter().cloned().zip(agents.iter().cloned()).collect();
+        self.ringing = agents;
+        self.placing_a_dial(Dialling::QueueOffer);
+        let dialled = aors.join(", ");
+        match self
+            .control
+            .dial(
+                aors,
+                ring_ms,
+                Vec::new(),
+                WhenAnswered::BridgeWithoutARingback,
+            )
+            .await
+        {
+            Ok(()) => {
+                if let Some(queued) = &mut self.queued {
+                    queued.offer = Some(QueueOffer {
+                        generation,
+                        ring_ms,
+                    });
+                }
+            }
+            // Refused up front — no registered contact, or the caller has gone. Either way nobody is
+            // ringing, so the queue is told the offer failed and moves on to the next agents. Never a
+            // flow error: a queue is exactly the feature that copes with an agent not being there.
+            Err(error) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    dialled,
+                    generation,
+                    %error,
+                    "no phone could be rung for the agents this queue offered the caller to"
+                );
+                if let Some(queued) = &self.queued {
+                    queued.waiting.offer_failed(generation).await;
+                }
+            }
+        }
+    }
+
+    /// Stop the phones ringing for an offer the queue has withdrawn.
+    ///
+    /// **An `Ok` is the only outcome that lets the caller be taken out of the line**, and that is not a
+    /// convention of ours: siphon-sip holds the reply to `cancel_dial` until the dial it ended has
+    /// reported `DialFailed`, so after an `Ok` nothing from that ring can still answer. Every other
+    /// outcome leaves a phone that may be picking up this instant, so the offer is **kept** and whatever
+    /// the ring itself reports is what settles it — which is the conservative direction: a caller waits
+    /// a moment longer rather than being spliced into a recording while an agent says hello.
+    async fn withdraw_the_queue_offer(&mut self, generation: u64, services: &Services) {
+        let control = self.control;
+        let Some(queued) = &mut self.queued else {
+            return;
+        };
+        if queued
+            .offer
+            .as_ref()
+            .is_none_or(|offer| offer.generation != generation)
+        {
+            tracing::debug!(
+                sip_call_id = self.sip_call_id,
+                generation,
+                "a withdrawn queue offer this call does not hold; nothing to stop"
+            );
+            return;
+        }
+        match control.cancel_dial(QUEUE_OFFER_WITHDRAWN).await {
+            Ok(()) => {
+                queued.offer = None;
+                self.dialling = None;
+                let stopped = self.legs.all_ringing_cancelled(services.clock.now());
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    generation,
+                    stopped,
+                    "the agents' phones were stopped for a caller the queue has taken off the offer"
+                );
+            }
+            // The call is gone; its end is on its way and there is nothing left to stop.
+            Err(VerbError::Gone) => {
+                queued.offer = None;
+                self.dialling = None;
+            }
+            Err(error) => tracing::warn!(
+                sip_call_id = self.sip_call_id,
+                generation,
+                %error,
+                "the agents' phones could not be stopped for this caller; the ring's own outcome will \
+                 settle whether a phone answered, and the caller stays in hand until it does"
+            ),
+        }
+    }
+
+    /// The ring a queue asked for is over with nobody connected: tell the queue, and release a failover
+    /// that was waiting on it.
+    async fn queue_offer_failed(&mut self) -> Option<Event> {
+        self.dialling = None;
+        let queued = self.queued.as_mut()?;
+        let held = queued.held_failover.take();
+        if let Some(offer) = queued.offer.take() {
+            queued.waiting.offer_failed(offer.generation).await;
+        }
+        let (reason, _) = held?;
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            %reason,
+            "the ring held the caller's failover up and nobody answered it, so the caller takes the \
+             failover route now"
+        );
+        Some(self.queue_failover_event(reason).await)
+    }
+
+    /// When a held failover gives up waiting for the ring that is holding it.
+    fn held_failover_deadline(&self) -> Option<Instant> {
+        self.queued
+            .as_ref()
+            .and_then(|queued| queued.held_failover.as_ref())
+            .map(|(_, deadline)| *deadline)
+    }
+
+    /// Take a held failover whose ring never reported, so the caller is not left waiting on it.
+    async fn take_the_held_failover(&mut self) -> Option<Event> {
+        let queued = self.queued.as_mut()?;
+        let (reason, _) = queued.held_failover.take()?;
+        let generation = queued.offer.take().map(|offer| offer.generation);
+        tracing::error!(
+            sip_call_id = self.sip_call_id,
+            %reason,
+            ?generation,
+            "a ring this queue asked for never reported its outcome, so the caller's failover was held \
+             past the ring's own timeout; taking it now rather than leaving the caller with nothing \
+             driving them"
+        );
+        if let Some(generation) = generation {
+            queued.waiting.offer_failed(generation).await;
+        }
+        self.dialling = None;
+        Some(self.queue_failover_event(reason).await)
+    }
+
+    /// The caller is to leave the queue by its failover route. `None` holds it until the ring under way
+    /// is over — see [`Queued::held_failover`].
+    async fn queue_failover(
+        &mut self,
+        reason: siphon_pbx_flow::queue::FailoverReason,
+    ) -> Option<Event> {
+        let sip_call_id = self.sip_call_id;
+        if let Some(queued) = &mut self.queued
+            && let Some(offer) = &queued.offer
+        {
+            let bound = Instant::now() + Duration::from_millis(offer.ring_ms) + HELD_FAILOVER_SLACK;
+            queued.held_failover = Some((reason, bound));
+            tracing::warn!(
+                sip_call_id,
+                %reason,
+                generation = offer.generation,
+                "the caller's wait is over while an agent's phone is still ringing; holding the \
+                 failover until that ring is settled, so an agent who answers now gets the caller \
+                 rather than talking into a voicemail recording"
+            );
+            return None;
+        }
+        Some(self.queue_failover_event(reason).await)
+    }
+
+    /// Take the caller out of the line and give the flow its failover port.
+    async fn queue_failover_event(
+        &mut self,
+        reason: siphon_pbx_flow::queue::FailoverReason,
+    ) -> Event {
+        self.stop_the_hold_music().await;
+        Event::QueueFailover { reason }
+    }
+
+    /// An agent answered the ring a queue asked for: tell the queue, and drop a failover that was
+    /// waiting on it — the agent won the race, and a caller talking to a person is not sent to voicemail.
+    async fn queue_offer_answered(&mut self, event: &Event) {
+        let Event::QueueConnected { by } = event else {
+            return;
+        };
+        if self.queued.is_none() {
+            return;
+        }
+        self.stop_the_hold_music().await;
+        let Some(queued) = &mut self.queued else {
+            return;
+        };
+        if let Some((reason, _)) = queued.held_failover.take() {
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                %reason,
+                agent = by.as_str(),
+                "an agent answered as the caller's wait ran out, so the caller is connected to them \
+                 rather than sent to the queue's failover route"
+            );
+        }
+        queued.connected_to = Some(by.clone());
+        if let Some(offer) = queued.offer.take() {
+            queued
+                .waiting
+                .offer_answered(offer.generation, by.clone())
+                .await;
+        }
+    }
+
+    /// Take the caller out of the queue they are waiting in.
+    ///
+    /// **The phones are stopped here, before the rest of the command batch runs**, and that ordering is
+    /// the whole reason this is an action rather than bookkeeping. The executor pushes `LeaveQueue` and
+    /// then the commands of whatever the caller is going to instead — a voicemail greeting, a prompt — in
+    /// one batch, and `carry_out` runs them in order. Stopping the ring first is what keeps an agent who
+    /// picks up a moment later from being bridged onto a caller who is already recording a message.
+    async fn leave_the_queue(&mut self, services: &Services) -> Step {
+        if self.queued.is_none() {
+            return Step::Next;
+        }
+        let mut step = Step::Next;
+        let offer = self
+            .queued
+            .as_mut()
+            .and_then(|queued| queued.offer.take())
+            .map(|offer| offer.generation);
+        if let Some(generation) = offer {
+            match self.control.cancel_dial(QUEUE_CALLER_LEFT).await {
+                Ok(()) => {
+                    let stopped = self.legs.all_ringing_cancelled(services.clock.now());
+                    tracing::info!(
+                        sip_call_id = self.sip_call_id,
+                        generation,
+                        stopped,
+                        "the caller left the queue, so the agents' phones were stopped first"
+                    );
+                }
+                Err(VerbError::Gone) => {}
+                // **An agent answered in the instant the caller left the line, so the caller is being
+                // joined to them — and the flow has already taken its breakout port.** The two cannot
+                // both be served: there is no verb that releases one leg of a bridge, so the answer
+                // stands. What is left to decide is whether to carry on with the branch the flow took,
+                // and the answer is no: its first media verb would be issued against a call that is no
+                // longer anchored, which is a prompt played to nobody and then a flow error that hangs
+                // up two people who are talking to each other. Stopping leaves them to it, and the call
+                // ends — recorded as the caller hanging up at that branch — when they do.
+                Err(VerbError::Refused { ref message, .. }) if message.contains(DIAL_ANSWERED) => {
+                    tracing::error!(
+                        sip_call_id = self.sip_call_id,
+                        generation,
+                        "an agent answered in the instant the caller left the queue, so the caller is \
+                         connected to them and the branch the flow took is abandoned"
+                    );
+                    step = Step::Stop;
+                }
+                // Anything else: the ring was not stopped and nothing says a phone answered, so the
+                // branch the flow took carries on. Loud, because this is the one window in which a live
+                // queue can still misconnect a caller — a phone that keeps ringing and is answered after
+                // this is bridged onto a caller the flow has already sent somewhere else. Carrying on is
+                // the safe direction all the same: a caller whose flow stopped driving them over a
+                // refusal nothing can interpret would be left with nothing happening at all.
+                Err(error) => tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    generation,
+                    %error,
+                    "the caller left the queue and the agents' phones could NOT be stopped; an agent \
+                     who answers now is joined to a caller who has left the line"
+                ),
+            }
+            self.dialling = None;
+        }
+        self.stop_the_hold_music().await;
+        let Some(queued) = self.queued.take() else {
+            return step;
+        };
+        if let Some(agent) = &queued.connected_to {
+            queued.waiting.agent_call_ended(agent.clone()).await;
+        }
+        queued.waiting.left().await;
+        step
+    }
+
+    /// The addresses of record to ring these extensions at, in the order given.
+    ///
+    /// Each is the exact address-of-record its phone registered under where it has a live binding — so a
+    /// phone registered over TLS, whose address-of-record carries the transport port, is matched — and
+    /// the built `sip:<number>@<domain>` otherwise, which a dial then reports as unreachable: the right
+    /// outcome for an extension whose phone is switched off.
+    ///
+    /// One implementation for a ring block, a divert to an extension and a queue's offer, because the
+    /// question is the same one and a queue that built the address differently would reach a TLS phone
+    /// for an ordinary ring and not for a queue call.
+    async fn aors_for(
+        &self,
+        extensions: &[ExtensionId],
+        domain: &str,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Vec<String> {
+        let mut aors: Vec<String> = Vec::with_capacity(extensions.len());
+        for extension in extensions {
+            let built = format!("sip:{}@{domain}", extension.as_str());
+            let aor = match services
+                .resolver
+                .registered_aor(tenant, extension.as_str())
+                .await
+            {
+                Ok(Some(registered)) => registered,
+                Ok(None) => built,
+                Err(error) => {
+                    tracing::debug!(
+                        sip_call_id = self.sip_call_id,
+                        %error,
+                        extension = extension.as_str(),
+                        "looking up an extension's registered address-of-record failed; dialling the built one"
+                    );
+                    built
+                }
+            };
+            aors.push(aor);
+        }
+        aors
+    }
+
     /// Which extension an address-of-record was dialled for, as the ring recorded it.
     ///
     /// The control plane reports the registrar's own canonical form of the AoR, which need not be spelt
@@ -1036,19 +1721,36 @@ impl Calling<'_> {
         match self.dialling {
             Some(Dialling::Divert) => Event::DivertAnswered,
             Some(Dialling::OutThroughTrunk) => Event::DialOutAnswered,
+            // A queue's offer: the phone that answered is the agent the caller is now talking to, which
+            // is the queue block's own ending rather than a ring's answered port.
+            //
+            // **Told to the flow here and not when the queue says so**, deliberately. The engine does
+            // answer with `QueueAction::Connect`, and waiting for that round trip would leave a window in
+            // which the two are already talking and the executor is still parked in the queue — and if the
+            // queue dropped the answer as stale, that window would never close and the call would be stuck
+            // with nothing driving it. The queue is told in the same breath (`queue_offer_answered`), and
+            // its `Connect` is the bookkeeping rather than the act.
+            Some(Dialling::QueueOffer) => Event::QueueConnected {
+                by: self.phone_that_answered(),
+            },
             // A ring, and a dial this call never recorded a family for: the ring's answer is what the
             // flow has always been told, and naming the phone is the only part that is new.
-            Some(Dialling::Ring) | None => {
-                let by = self
-                    .legs
-                    .answered_aor()
-                    .and_then(|aor| self.extension_dialled_at(aor))
-                    .or_else(|| self.ringing.first())
-                    .cloned()
-                    .unwrap_or_else(|| siphon_pbx_flow::ids::ExtensionId::from(String::new()));
-                Event::RingAnswered { by }
-            }
+            Some(Dialling::Ring) | None => Event::RingAnswered {
+                by: self.phone_that_answered(),
+            },
         }
+    }
+
+    /// The extension whose phone took the dial, as the control plane named the branch that answered —
+    /// falling back to the first one dialled, which is all there is to go on for a dial that reported no
+    /// branch.
+    fn phone_that_answered(&self) -> ExtensionId {
+        self.legs
+            .answered_aor()
+            .and_then(|aor| self.extension_dialled_at(aor))
+            .or_else(|| self.ringing.first())
+            .cloned()
+            .unwrap_or_else(|| ExtensionId::from(String::new()))
     }
 
     /// Take the call's recording on the way out, with whatever part was still open closed off.
@@ -1523,32 +2225,7 @@ impl Calling<'_> {
                     Ok(domain) => domain,
                     Err(step) => return step,
                 };
-                // Dial each extension by the exact AoR its phone registered under when it has a live
-                // binding (so a TLS phone's ported AoR is matched), falling back to the built
-                // `sip:<number>@<domain>` otherwise — which a dial then reports as unreachable, the right
-                // outcome for an extension whose phone is not registered.
-                let mut aors: Vec<String> = Vec::with_capacity(targets.len());
-                for extension in &targets {
-                    let built = format!("sip:{}@{domain}", extension.as_str());
-                    let aor = match services
-                        .resolver
-                        .registered_aor(tenant, extension.as_str())
-                        .await
-                    {
-                        Ok(Some(registered)) => registered,
-                        Ok(None) => built,
-                        Err(error) => {
-                            tracing::debug!(
-                                sip_call_id = self.sip_call_id,
-                                %error,
-                                extension = extension.as_str(),
-                                "looking up an extension's registered address-of-record failed; dialling the built one"
-                            );
-                            built
-                        }
-                    };
-                    aors.push(aor);
-                }
+                let aors = self.aors_for(&targets, &domain, services, tenant).await;
                 // Which extension each address-of-record belongs to, so the branch that answers can be
                 // named by the phone that took it rather than by the first extension of the group.
                 self.dialled_at = aors.iter().cloned().zip(targets.iter().cloned()).collect();
@@ -1942,6 +2619,58 @@ impl Calling<'_> {
                 }
                 Step::Next
             }
+            // The caller joins a line shared with every other caller in it. The SIP domain is read here
+            // rather than at the first offer, so an organisation that has none ends the call as a flow
+            // error at the queue block instead of leaving a caller listening to hold music while every
+            // ring the queue asks for fails for a reason nothing in the flow can see.
+            Action::JoinQueue { queue } => {
+                let domain = match self.sip_domain(tenant, executor, services, directory).await {
+                    Ok(domain) => domain,
+                    Err(step) => return step,
+                };
+                match services
+                    .queues
+                    .join(tenant, &queue, self.inputs.clone())
+                    .await
+                {
+                    Ok(waiting) => {
+                        tracing::info!(
+                            sip_call_id = self.sip_call_id,
+                            queue = queue.as_str(),
+                            call = waiting.call().0,
+                            "the caller is waiting in a queue"
+                        );
+                        self.queued = Some(Queued {
+                            waiting,
+                            hold_music: None,
+                            announcing: false,
+                            offer: None,
+                            held_failover: None,
+                            connected_to: None,
+                            sip_domain: domain,
+                        });
+                        Step::Next
+                    }
+                    // A queue an administrator deleted between the call starting and reaching the block,
+                    // or a directory that cannot be read. Either way the caller cannot be put in a line,
+                    // and a caller in no line waits for ever with nothing driving them.
+                    Err(error) => {
+                        tracing::error!(
+                            sip_call_id = self.sip_call_id,
+                            queue = queue.as_str(),
+                            %error,
+                            "the caller could not be put in the queue"
+                        );
+                        self.fail(
+                            &format!("the caller could not be put in queue {queue}: {error}"),
+                            executor,
+                            services,
+                            directory,
+                        )
+                    }
+                }
+            }
+            Action::LeaveQueue => self.leave_the_queue(services).await,
             Action::StartTimer { timer, after_ms } => {
                 self.timers.start(timer, after_ms);
                 Step::Next
@@ -2579,6 +3308,20 @@ impl Calling<'_> {
                     reason: "unexpected media tee notification".to_owned(),
                 }
             }
+            // Everything a queue asks of a caller is carried out where it arrives, beside the flow — the
+            // arms above this in `run` intercept all four unconditionally. Reaching here is therefore an
+            // invariant broken rather than something to absorb, and loud for the same reason the two
+            // arms above are: a queue action quietly dropped is a caller whose hold music never starts,
+            // or whose agents are never rung, with nothing anywhere saying so.
+            Some(
+                CallInput::QueueHoldMusic { .. }
+                | CallInput::QueueAnnounce { .. }
+                | CallInput::QueueOffer { .. }
+                | CallInput::QueueCancelOffer { .. }
+                | CallInput::QueueFailover { .. },
+            ) => Event::CommandFailed {
+                reason: "a queue action reached the flow".to_owned(),
+            },
             None => Event::CommandFailed {
                 reason: "the control connection closed".to_owned(),
             },
@@ -2821,7 +3564,12 @@ impl Timers {
     }
 }
 
-async fn sleep_until(deadline: Option<Instant>) {
+/// Wait until `deadline`, or for ever when there is none.
+///
+/// Shared with [`crate::queues`], whose task waits on its timers the same way: a `select!` arm needs a
+/// future even when there is nothing to wait for, and `pending()` is what makes "no deadline" a branch
+/// that never fires rather than one that fires at once.
+pub(crate) async fn sleep_until(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
@@ -3253,6 +4001,7 @@ mod tests {
         RingExtension, SpokenOption, VoiceBot, VoiceMenu, port,
     };
     use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
+    use siphon_pbx_flow::queue::{QueueSettings, QueueStrategy};
 
     use crate::control::VerbFuture;
     use crate::history::RecordFuture;
@@ -3311,6 +4060,15 @@ mod tests {
         /// stretches one transcript rather than two.
         AttachTee(String),
         DetachTee,
+        /// A prompt started looping until something stops it, which is a queue's hold music and nothing
+        /// else. Its own verb rather than a flag on [`Verb::Play`], because the two are the whole
+        /// difference between music a caller hears for three minutes and one pass of it followed by
+        /// silence — the fault siphon-sip 1.13.0 fixed, and one nothing but the caller can see.
+        PlayLooping(String),
+        /// The dial still ringing was given up on, with the cause siphon-sip reports it as. The cause is
+        /// carried because it is what tells a queue's own withdrawal apart from a caller who left the
+        /// line, in siphon-sip's log and in its CDR.
+        CancelDial(&'static str),
     }
 
     /// What a scripted ring leads to, delivered as the ring event after a successful dial.
@@ -3403,6 +4161,29 @@ mod tests {
         /// What the media engine says once a tee is attached, delivered as this call's inputs: the
         /// `WsTeeStarted` / `WsTeeEnded` pair, in the order the rail sends them.
         after_tee: Vec<Vec<CallInput>>,
+        /// How `cancel_dial` answers. `None` accepts it, which is the ordinary case; the two refusals
+        /// worth scripting are a phone that has already answered and is being bridged, and a dial that
+        /// ended by itself a moment ago — both of which leave the ring's own outcome to settle what
+        /// happened, which is the whole of the actor's arbitration.
+        cancel_dial: Option<VerbError>,
+        /// What the rail reports for each cancelled dial, in order. Nothing said is the ordinary
+        /// `DialFailed {487}` after an accepted cancel, and nothing at all after a refused one.
+        after_cancel: Vec<Vec<CallInput>>,
+        /// What happens on the call while a dial's phones are ringing, delivered after the branches and
+        /// before the dial's outcome.
+        ///
+        /// Its own hook for the same reason `while_connected` is one: the phase is the point. A caller
+        /// pressing the queue's breakout key matters only in the window where an agent's phone is
+        /// already ringing, and `preload` cannot express it — an input waiting before the call's flow is
+        /// looked up ends the call before a queue is ever joined.
+        while_the_phones_ring: Vec<CallInput>,
+        /// Queue members whose phone is not registered, so the queue cannot ring them. Both of
+        /// [`QUEUE_AGENTS`] are there unless named here.
+        queue_members_away: Vec<&'static str>,
+        /// The queue is gone from the directory the host reads: one an administrator deleted between
+        /// the call starting and reaching its queue block. The executor checked it against the
+        /// snapshot the call arrived with, so this is the case only the adapter can answer for.
+        queue_deleted: bool,
     }
 
     struct FakeControl {
@@ -3425,6 +4206,7 @@ mod tests {
         dial: Result<(), VerbError>,
         ring: Option<RingResult>,
         branches: Vec<CallInput>,
+        while_the_phones_ring: Vec<CallInput>,
         while_connected: Vec<CallInput>,
         reject_refer: Result<(), VerbError>,
         answer_with_bot: Result<(), VerbError>,
@@ -3434,6 +4216,8 @@ mod tests {
         attach_tee: Result<(), VerbError>,
         detach_tee: Result<(), VerbError>,
         after_tee: Mutex<std::collections::VecDeque<Vec<CallInput>>>,
+        cancel_dial: Result<(), VerbError>,
+        cancelled_dial_reports: Mutex<std::collections::VecDeque<Vec<CallInput>>>,
     }
 
     impl FakeControl {
@@ -3455,6 +4239,7 @@ mod tests {
                 dial: plan.dial.clone().map_or(Ok(()), Err),
                 ring: plan.ring,
                 branches: plan.branches.clone(),
+                while_the_phones_ring: plan.while_the_phones_ring.clone(),
                 while_connected: plan.while_connected.clone(),
                 reject_refer: plan.reject_refer.clone().map_or(Ok(()), Err),
                 answer_with_bot: plan.answer_with_bot.clone().map_or(Ok(()), Err),
@@ -3464,6 +4249,8 @@ mod tests {
                 attach_tee: plan.attach_tee.clone().map_or(Ok(()), Err),
                 detach_tee: plan.detach_tee.clone().map_or(Ok(()), Err),
                 after_tee: Mutex::new(plan.after_tee.clone().into()),
+                cancel_dial: plan.cancel_dial.clone().map_or(Ok(()), Err),
+                cancelled_dial_reports: Mutex::new(plan.after_cancel.clone().into()),
             }
         }
 
@@ -3656,6 +4443,46 @@ mod tests {
             Box::pin(async move { result })
         }
 
+        /// **No follow-up events, and that is the fake being faithful rather than lazy.** A looping play
+        /// never finishes on its own, so a fake that delivered a `PlaybackFinished` here would be more
+        /// generous than the wire in the direction that hides a bug: the actor resumes the hold music
+        /// when a playback ends while a caller is queued, and a music that "finished" would have it
+        /// restarting the music over and over.
+        fn play_looping(&self, path: String) -> VerbFuture<'_> {
+            self.record(Verb::PlayLooping(path));
+            self.settle(self.play.clone())
+        }
+
+        fn cancel_dial(&self, reason: &'static str) -> VerbFuture<'_> {
+            self.record(Verb::CancelDial(reason));
+            let result = self.cancel_dial.clone();
+            // **Deliberately not through `settle`, and the reason is the contract.** siphon-sip holds
+            // the reply to `cancel_dial` until the dial it ended has reported `DialFailed`, so an `Ok`
+            // means the ring is over — which this delivers, because the actor's whole handling of a
+            // withdrawn offer turns on what arrives next. A refusal delivers nothing: the ring is still
+            // under way and its own outcome is what settles it, which is exactly what the actor then has
+            // to cope with.
+            let scripted = self
+                .cancelled_dial_reports
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front();
+            let follow = scripted.unwrap_or_else(|| {
+                if result.is_ok() {
+                    vec![CallInput::RingUnavailable { code: Some(487) }]
+                } else {
+                    Vec::new()
+                }
+            });
+            let events = self.events.clone();
+            Box::pin(async move {
+                for event in follow {
+                    let _ = events.send(event).await;
+                }
+                result
+            })
+        }
+
         fn play(&self, path: String) -> VerbFuture<'_> {
             self.record(Verb::Play(path));
             let result = self.play.clone();
@@ -3836,6 +4663,10 @@ mod tests {
             };
             let follow: Vec<CallInput> = if result.is_ok() {
                 let mut follow = self.branches.clone();
+                // Whatever the caller does while the phones are alerting — the breakout key of a queue
+                // they are waiting in, and nothing else so far. Before the outcome, because that is the
+                // only window in which it means anything.
+                follow.extend(self.while_the_phones_ring.clone());
                 match self.ring {
                     Some(RingResult::Answered) => {
                         follow.push(CallInput::RingAnswered);
@@ -4035,6 +4866,116 @@ mod tests {
     /// Where [`FakePrompts`] says a prompt was put, so a test names the file the engine is given.
     fn prompt_file(name: &str) -> String {
         format!("/prompts/{name}.wav")
+    }
+
+    // ── the queue a flow can put a caller in ────────────────────────────────────────────────────
+
+    /// The queue these tests use, and the two agents staffing it. Two, so a queue that rings the wrong
+    /// one is visible and so an offer that fails has somewhere to go next.
+    const QUEUE: &str = "sales";
+    const QUEUE_AGENTS: [&str; 2] = ["201", "202"];
+    /// How long a queued caller waits before the failover route. Short, because a test that had to wait
+    /// out a real minute would be a test nobody runs — the clock is paused, so this is a number of
+    /// logical seconds.
+    const QUEUE_MAX_WAIT_SECS: u32 = 30;
+    /// How long each agent's phone rings. **Longer than the maximum wait**, deliberately: that is what
+    /// makes the wait run out while a phone is still ringing, which is the race every one of these tests
+    /// is about. A ring shorter than the wait would never produce it.
+    const QUEUE_RING_SECS: u16 = 120;
+
+    fn queue_settings(strategy: siphon_pbx_flow::queue::QueueStrategy) -> QueueSettings {
+        QueueSettings {
+            name: "Sales".to_owned(),
+            strategy,
+            max_wait_secs: QUEUE_MAX_WAIT_SECS,
+            join_when_empty: true,
+            leave_when_empty: false,
+            hold_music: Some(PromptId::from("hold")),
+            announcements: None,
+            agent_ring_secs: QUEUE_RING_SECS,
+            agent_retry_secs: 5,
+            wrap_up_secs: 15,
+            members: QUEUE_AGENTS
+                .iter()
+                .map(|extension| siphon_pbx_flow::queue::QueueMember {
+                    extension: ExtensionId::from(*extension),
+                    priority: 1,
+                    dynamic: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// The directory the **queue host** reads: the queue, and which of its agents have a phone.
+    ///
+    /// Its own rather than the call's, because that is what the live host does — who is staffing a queue
+    /// changes while somebody waits, so it reads again rather than keeping the call's snapshot.
+    fn queue_directory(away: &[&str], deleted: bool) -> StaticDirectory {
+        let mut directory = StaticDirectory::new();
+        if !deleted {
+            directory = directory.with_queue(QUEUE, queue_settings(QueueStrategy::RingAll));
+        }
+        for agent in QUEUE_AGENTS {
+            let state = if away.contains(&agent) {
+                siphon_pbx_flow::directory::ExtensionState::Unavailable
+            } else {
+                siphon_pbx_flow::directory::ExtensionState::Available
+            };
+            directory = directory.with_extension_state(agent, state);
+        }
+        directory
+    }
+
+    struct FakeQueueDirectory {
+        directory: StaticDirectory,
+    }
+
+    impl crate::queues::QueueDirectory for FakeQueueDirectory {
+        fn load<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            _now: jiff::Timestamp,
+        ) -> crate::queues::DirectoryFuture<'a> {
+            let directory = self.directory.clone();
+            Box::pin(async move { Ok(directory) })
+        }
+    }
+
+    /// inbound → queue (breakout `0`) → voicemail on the failover and the breakout alike, so a caller
+    /// leaving the line either way has somewhere to go and the two can be told apart by nothing but the
+    /// path trace.
+    fn queue_flow() -> Flow {
+        flow(
+            vec![
+                node(
+                    "line",
+                    Block::Queue(siphon_pbx_flow::model::QueueBlock {
+                        queue: siphon_pbx_flow::ids::QueueId::from(QUEUE),
+                        breakout_key: Some('0'),
+                    }),
+                ),
+                node(
+                    "vm",
+                    Block::Voicemail(siphon_pbx_flow::model::Voicemail {
+                        mailbox: siphon_pbx_flow::model::VoicemailTarget::Mailbox(
+                            siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                        ),
+                    }),
+                ),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "line"),
+                edge("line", port::FAILOVER, "vm"),
+                edge("line", port::BREAKOUT, "vm"),
+            ],
+        )
+    }
+
+    /// The path a queued call is expected to take: into the line, and then wherever it leaves by.
+    fn queued_path(then: &[&str]) -> Vec<String> {
+        let mut path = vec!["inbound".to_owned(), "line".to_owned()];
+        path.extend(then.iter().map(|node| (*node).to_owned()));
+        path
     }
 
     /// The verb a prompt of this name produces.
@@ -4410,6 +5351,10 @@ mod tests {
 
     fn directory() -> StaticDirectory {
         StaticDirectory::new()
+            // The queue a flow may put a caller in. The executor checks the queue exists before it
+            // joins one; who is staffing it is the queue host's own question, read from its own
+            // directory. See `queue_directory`.
+            .with_queue(QUEUE, queue_settings(QueueStrategy::RingAll))
             .with_mailbox(
                 "inbox",
                 siphon_pbx_flow::directory::MailboxSettings::default(),
@@ -6300,6 +7245,15 @@ mod tests {
             fails: plan.transcriber_fails,
             opened: Mutex::new(Vec::new()),
         });
+        // The queue host reads a directory of its own, which is faithful rather than convenient: who is
+        // staffing a queue changes while a caller waits, so the queue reads again rather than keeping
+        // the snapshot the call arrived with.
+        let queues = Arc::new(crate::queues::Queues::new(
+            Arc::new(FakeQueueDirectory {
+                directory: queue_directory(&plan.queue_members_away, plan.queue_deleted),
+            }),
+            Arc::new(SteppingClock::new(plan.clock_step_ms)),
+        ));
         let services = Services {
             recordings: Arc::new(FakeRecordings {
                 fail: plan.save_fails,
@@ -6317,6 +7271,7 @@ mod tests {
             presence: crate::presence::Presence::new(Arc::default(), None),
             transcription: Arc::clone(&transcription)
                 as Arc<dyn crate::transcription::Transcription>,
+            queues: Arc::clone(&queues),
         };
         let summary = run(handover, &control, mailbox, sender.clone(), &services).await;
         drop(sender);
@@ -6341,6 +7296,453 @@ mod tests {
             claims: history.claims(),
             recording_parts: history.recording_parts(),
         }
+    }
+
+    // ── a caller in a queue ─────────────────────────────────────────────────────────────────────
+
+    impl Finished {
+        /// Every `cancel_dial` the call sent, by the cause siphon-sip reports it as.
+        fn cancelled_dials(&self) -> Vec<&'static str> {
+            self.verbs
+                .iter()
+                .filter_map(|verb| match verb {
+                    Verb::CancelDial(reason) => Some(*reason),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Every prompt started looping — the queue's hold music and nothing else.
+        fn looping_plays(&self) -> Vec<String> {
+            self.verbs
+                .iter()
+                .filter_map(|verb| match verb {
+                    Verb::PlayLooping(path) => Some(path.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn path(&self) -> Vec<String> {
+            self.records.first().map(visited).unwrap_or_default()
+        }
+
+        /// Each leg the call kept, as (the extension it rang, how it ended). `"ringing"` for a leg no
+        /// outcome ever arrived for, which is what a phone left alerting reads as in the call log.
+        fn legs(&self) -> Vec<(String, String)> {
+            self.records
+                .first()
+                .map(|record| {
+                    record
+                        .legs
+                        .iter()
+                        .map(|leg| {
+                            (
+                                leg.extension_number.clone().unwrap_or_default(),
+                                leg.ended.as_ref().map_or_else(
+                                    || "ringing".to_owned(),
+                                    |ended| ended.outcome.as_str().to_owned(),
+                                ),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    /// A queued caller hears the hold music **looping**, and the agents are rung as a bridging dial with
+    /// no ringback of its own.
+    ///
+    /// **Three things, because each is a different way for this to be silently wrong.** A one-pass play
+    /// is thirty seconds of music and then nothing (the fault siphon-sip 1.13.0 fixed); a connecting dial
+    /// is refused outright on a caller the queue block has answered; and a bridging dial that does not
+    /// say `ringback: false` gets siphon-sip's default ringback over the music, so the caller hears a
+    /// ring cadence instead and silence once the ring is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_caller_hears_looping_hold_music_while_the_agents_are_rung_without_a_ringback()
+    {
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                // Nobody picks up, so the caller stays in the line until the wait runs out.
+                ring: None,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.looping_plays(),
+            vec![prompt_file("hold")],
+            "the hold music loops until something stops it: {:?}",
+            finished.verbs
+        );
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .all(|verb| !matches!(verb, Verb::Play(path) if path == &prompt_file("hold"))),
+            "the hold music is never played once through: {:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            finished.dials,
+            vec![vec![
+                "sip:201@office.test".to_owned(),
+                "sip:202@office.test".to_owned()
+            ]],
+            "both free agents are rung in one dial"
+        );
+        assert_eq!(
+            finished.dial_answer_handling,
+            vec![WhenAnswered::BridgeWithoutARingback],
+            "the caller is answered and has music playing, so the dial bridges and asks for no ringback"
+        );
+    }
+
+    /// An agent answering the queue's ring connects the caller: the call is answered at the queue block,
+    /// and nothing takes the queue's failover port.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_who_answers_the_queues_ring_is_connected_to_the_caller() {
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+        assert_eq!(
+            finished.path(),
+            queued_path(&[]),
+            "the call ends at the queue block, connected, and never reaches the failover"
+        );
+        assert!(
+            finished.cancelled_dials().is_empty(),
+            "nothing was cancelled: the ring was answered, not withdrawn"
+        );
+        // The hold music is stopped when the two are joined, or it goes on playing under their
+        // conversation. A looping play nothing stops is the whole hazard of using one.
+        assert!(
+            finished.verbs.contains(&Verb::Stop),
+            "the hold music is stopped when the caller is connected: {:?}",
+            finished.verbs
+        );
+    }
+
+    /// **The fault the publish refusal existed for, and the proof it is fixed.** The caller's wait runs
+    /// out while an agent's phone is still ringing: the phones are stopped, with the cause that says why,
+    /// and only then does the caller take the failover route.
+    ///
+    /// The ring is twice the wait, so the wait cannot run out after the ring has ended — which would make
+    /// this pass without any cancel at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_that_runs_out_stops_the_agents_phones_before_the_caller_leaves_the_line() {
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                // The phones ring and nobody answers, so the ring is still under way when the wait ends.
+                ring: None,
+                // The agent is rung as a leg of its own, which is what the rail reports and what the
+                // call log shows. Without it there is no leg to be left ringing and the assertion
+                // below would hold against a release that never recorded one.
+                branches: vec![branch_created("queue-offer", "sip:201@office.test")],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.cancelled_dials(),
+            vec![QUEUE_OFFER_WITHDRAWN],
+            "the ring was stopped, and the cause says the queue withdrew the offer: {:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            finished.path(),
+            queued_path(&["vm"]),
+            "and only then does the caller go to the failover route"
+        );
+        // The order is the point: a failover taken before the phones stopped is exactly the
+        // misconnection this feature exists to not have.
+        let stopped = finished
+            .verbs
+            .iter()
+            .position(|verb| matches!(verb, Verb::CancelDial(_)))
+            .expect("the ring was stopped");
+        let recorded = finished
+            .verbs
+            .iter()
+            .position(|verb| matches!(verb, Verb::Record))
+            .expect("the voicemail the failover leads to");
+        assert!(
+            stopped < recorded,
+            "the phones stopped before the caller reached voicemail: {:?}",
+            finished.verbs
+        );
+        // **And the agent's leg says it was cancelled rather than left ringing.** Written from the
+        // accepted cancel rather than waited for: siphon-sip's own branch report arrives behind the
+        // queue's failover, and a flow whose failover hangs up ends the call before the actor reads it —
+        // which left a row in the call log saying a phone was alerting on a call that was over.
+        assert_eq!(
+            finished.legs(),
+            vec![(
+                QUEUE_AGENTS[0].to_owned(),
+                LegOutcome::Cancelled.as_str().to_owned()
+            )],
+            "the agent's leg is recorded as cancelled"
+        );
+    }
+
+    /// The breakout key takes the caller out of the line, and stops the agents' phones **before** the
+    /// block the caller goes to runs.
+    ///
+    /// Carried out inside the command batch rather than afterwards, which is the only ordering that
+    /// works: the executor pushes `LeaveQueue` and the breakout branch's commands together.
+    #[tokio::test(start_paused = true)]
+    async fn the_breakout_key_stops_the_agents_phones_before_the_caller_goes_anywhere() {
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: None,
+                branches: vec![branch_created("queue-offer", "sip:201@office.test")],
+                // Pressed while the agents are ringing, which is the only moment that matters.
+                while_the_phones_ring: vec![CallInput::Digit { key: '0' }],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.cancelled_dials(),
+            vec![QUEUE_CALLER_LEFT],
+            "the cause says the caller left the line, not that the queue withdrew the offer: {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.path(), queued_path(&["vm"]));
+        let stopped = finished
+            .verbs
+            .iter()
+            .position(|verb| matches!(verb, Verb::CancelDial(_)))
+            .expect("the ring was stopped");
+        let recorded = finished
+            .verbs
+            .iter()
+            .position(|verb| matches!(verb, Verb::Record))
+            .expect("the voicemail the breakout leads to");
+        assert!(
+            stopped < recorded,
+            "the phones stopped before the breakout branch ran: {:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            finished.legs(),
+            vec![(
+                QUEUE_AGENTS[0].to_owned(),
+                LegOutcome::Cancelled.as_str().to_owned()
+            )]
+        );
+    }
+
+    /// **An agent who answers in the instant the caller's wait runs out gets the caller**, rather than
+    /// the caller being sent to voicemail while somebody says hello to them.
+    ///
+    /// This is the window `cancel_dial` cannot close and nothing else can either: siphon-sip refuses the
+    /// cancel `invalid_state` once a phone has answered and is being bridged. So the actor keeps the
+    /// offer, holds the failover, and lets the ring's own outcome settle it — and the outcome is an
+    /// answer, so the call ends answered at the queue block and never reaches the failover port.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_answering_as_the_wait_runs_out_gets_the_caller_rather_than_voicemail() {
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: None,
+                // What siphon-sip answers when a phone has answered and its bridge is in motion.
+                cancel_dial: Some(VerbError::Refused {
+                    code: "InvalidState".to_owned(),
+                    message: "a phone has answered and is being bridged to the caller".to_owned(),
+                }),
+                // And then that phone's answer arrives, as it would on the wire.
+                after_cancel: vec![vec![
+                    CallInput::RingAnswered,
+                    CallInput::Ended {
+                        reason: "bye".to_owned(),
+                    },
+                ]],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.cancelled_dials(),
+            vec![QUEUE_OFFER_WITHDRAWN],
+            "the cancel was sent and refused, which is the case this exists for"
+        );
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Answered),
+            "the agent answered, so the caller is connected to them"
+        );
+        assert_eq!(
+            finished.path(),
+            queued_path(&[]),
+            "the held failover was dropped in favour of the answer, so voicemail is never reached"
+        );
+        assert!(
+            !finished.verbs.contains(&Verb::Record),
+            "nothing recorded a message over a caller who is talking to an agent: {:?}",
+            finished.verbs
+        );
+    }
+
+    /// The same window, the other way: the cancel is refused because the ring had just ended by itself,
+    /// so the failover is held and then taken when that ring reports it failed.
+    ///
+    /// **The positive control for the test above.** Without it, "the failover is dropped" could be a
+    /// failover that is simply never taken — a caller left with nothing driving them, which is worse than
+    /// the fault being fixed. Here the same refusal leads to the failover, because the ring failed rather
+    /// than answering.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_failover_is_taken_once_the_ring_holding_it_reports_that_nobody_answered() {
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: None,
+                cancel_dial: Some(VerbError::Refused {
+                    code: "InvalidState".to_owned(),
+                    message: "no dial is ringing for this call".to_owned(),
+                }),
+                after_cancel: vec![vec![CallInput::RingNoAnswer]],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.cancelled_dials(), vec![QUEUE_OFFER_WITHDRAWN]);
+        assert_eq!(
+            finished.path(),
+            queued_path(&["vm"]),
+            "the ring reported no answer, so the failover the cancel's refusal held is taken"
+        );
+    }
+
+    /// An agent who answers in the instant the caller presses the breakout key keeps the caller, and the
+    /// branch the flow took is abandoned rather than played into a call that is being bridged.
+    ///
+    /// The window the max-wait path arbitrates by holding its failover cannot be arbitrated that way here:
+    /// the flow has already left the queue block by the time the ring is stopped, because the keypress and
+    /// the leaving are one batch. So what is left to decide is whether to carry on, and carrying on means
+    /// a prompt played to nobody and then a flow error that hangs up two people who are talking.
+    ///
+    /// **The positive control is the step above**, where the same refusal with a message naming a ring
+    /// that had simply ended carries on and reaches voicemail. Without it this would pass against an
+    /// adapter that abandoned the branch on every refusal there is, which is a caller left in silence.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_answering_as_the_breakout_key_is_pressed_keeps_the_caller() {
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: None,
+                while_the_phones_ring: vec![CallInput::Digit { key: '0' }],
+                cancel_dial: Some(VerbError::Refused {
+                    code: "InvalidState".to_owned(),
+                    message: "a phone has answered and is being bridged to the caller".to_owned(),
+                }),
+                // The two of them talk, and the call ends when they hang up.
+                after_cancel: vec![vec![CallInput::Ended {
+                    reason: "bye".to_owned(),
+                }]],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.cancelled_dials(), vec![QUEUE_CALLER_LEFT]);
+        assert!(
+            !finished.verbs.contains(&Verb::Record),
+            "nothing recorded a message over a caller who is talking to an agent: {:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::CallerHungUp),
+            "the call lived until the two of them hung up"
+        );
+    }
+
+    /// A queue nobody is staffing rings nobody at all, and the caller leaves by the failover route when
+    /// the wait runs out rather than being left with nothing driving them.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_whose_agents_have_no_phone_rings_nobody_and_fails_over() {
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                queue_members_away: QUEUE_AGENTS.to_vec(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.dials,
+            Vec::<Vec<String>>::new(),
+            "no phone is registered, so nothing is rung"
+        );
+        assert!(
+            finished.cancelled_dials().is_empty(),
+            "and nothing is cancelled, because nothing was ringing"
+        );
+        assert_eq!(finished.path(), queued_path(&["vm"]));
+    }
+
+    /// A queue the organisation does not have ends the call as a flow error at the queue block, rather
+    /// than leaving the caller in no line at all.
+    ///
+    /// The executor refuses a block naming an unknown queue by itself, so this is the narrower case the
+    /// adapter has to answer for: a queue the *host* cannot find, which is one deleted between the call
+    /// starting and reaching the block.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_the_host_cannot_find_ends_the_call_as_a_flow_error() {
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                queue_deleted: true,
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::FlowError));
+        assert_eq!(
+            finished.path(),
+            queued_path(&[]),
+            "it fails at the queue block, which is where an operator reads the reason"
+        );
+        let error = finished
+            .records
+            .first()
+            .map(|record| format!("{:?}", record.outcome))
+            .unwrap_or_default();
+        assert!(
+            error.contains("could not be put in queue"),
+            "the trace says what went wrong: {error}"
+        );
+        // Resolved rather than left hanging, which is the rule a queue block must not break.
+        assert_eq!(finished.summary.final_code, Some(200));
+        assert!(finished.verbs.contains(&Verb::Hangup));
     }
 
     // ── recording a call ────────────────────────────────────────────────────────────────────────

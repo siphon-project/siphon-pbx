@@ -67,7 +67,7 @@ use siphon_pbx_core::{
     AiModelId, AiProviderId, AiVoiceId, ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId,
     base64url, directory, instances, password, prompts, queues, sessions, sip_credentials, totp,
 };
-use siphon_pbx_flow::directory::Directory;
+use siphon_pbx_flow::directory::{Directory, ExtensionState};
 use siphon_pbx_flow::executor::{Outcome, Step, TraceEntry};
 use siphon_pbx_flow::ids::{
     ExtensionId, MailboxId, NodeId, PortId, PromptId, QueueId, ScheduleId, ToggleId,
@@ -13590,6 +13590,125 @@ async fn an_extension_registers_and_deregisters() {
         None
     );
 
+    test.finish().await.expect("cleanup");
+}
+
+/// A queue's retry pause may not be zero, and a second is admitted.
+///
+/// **It is the one setting a live queue turns into a hot loop.** The pause is how long an agent who did
+/// not take an offer is left alone, and the engine offers the caller to whoever is free the moment nobody
+/// is resting — so with zero, an agent on another call is free again in the instant their phone answered
+/// busy, and the queue rings them as fast as the refusals come back. Harmless while a queue ran only in
+/// the simulator; a dial a second at best on a live call.
+///
+/// The one-second case beside it is the positive control: without it this would pass against a check that
+/// had started refusing every queue there is.
+#[tokio::test]
+async fn a_queues_retry_pause_may_not_be_zero() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let with_pause = |seconds: u16| QueueSettings {
+        name: format!("Sales {seconds}"),
+        strategy: QueueStrategy::LeastRecent,
+        max_wait_secs: 180,
+        join_when_empty: true,
+        leave_when_empty: false,
+        hold_music: None,
+        announcements: None,
+        agent_ring_secs: 20,
+        agent_retry_secs: seconds,
+        wrap_up_secs: 15,
+        members: Vec::new(),
+    };
+    match queues::create(database, by, &tenant, &with_pause(0)).await {
+        Err(Error::Invalid(reason)) => assert!(
+            reason.contains("the retry pause") && reason.contains("between 1"),
+            "{reason}"
+        ),
+        other => panic!("a retry pause of zero should be refused, got {other:?}"),
+    }
+    queues::create(database, by, &tenant, &with_pause(1))
+        .await
+        .expect("a pause of one second is a pause");
+    test.finish().await.expect("cleanup");
+}
+
+/// An extension whose phone is registered reads as **available** in the directory a flow runs against,
+/// and one whose phone is not reads as unavailable.
+///
+/// **A queue cannot ring anybody without this**, which is why it is a test of its own and not a line in
+/// the registration test above. `QueueEngine::choose` only offers a caller to a member the directory
+/// calls available and `staffed` only counts one it does not call unavailable, so while every extension
+/// read as unavailable here — which it did, on the grounds that live state had no source — a live queue
+/// would have played hold music to a caller and rung nobody at all, for ever.
+///
+/// The deregister at the end is the positive control: without it this would pass identically against a
+/// directory that called every extension available, which is wrong in the other direction and would
+/// have a queue ringing phones that are switched off.
+#[tokio::test]
+async fn a_registered_extension_is_available_in_the_directory_and_an_unregistered_one_is_not() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let alex = ExtensionId::from("201");
+
+    // `set_up` gives the organisation its extensions; none of their phones has registered yet.
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        seen.extension_state(&alex),
+        ExtensionState::Unavailable,
+        "nothing has registered, so nothing is available"
+    );
+
+    registrations::record_extension(
+        database,
+        &tenant,
+        "201",
+        "sip:201@sip.office.test:5061",
+        &[Binding {
+            contact: "sip:201@192.0.2.50:5061;transport=tls".to_owned(),
+            source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
+            expires_secs: 3600,
+        }],
+    )
+    .await
+    .expect("record");
+
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        seen.extension_state(&alex),
+        ExtensionState::Available,
+        "a phone with a live binding is somebody a queue can ring"
+    );
+    // And an extension of the same organisation whose phone has not registered is not, in the same
+    // snapshot — so "available" is read per extension rather than being a property of the read.
+    assert_eq!(
+        seen.extension_state(&ExtensionId::from("202")),
+        ExtensionState::Unavailable
+    );
+
+    registrations::record_extension(
+        database,
+        &tenant,
+        "201",
+        "sip:201@sip.office.test:5061",
+        &[],
+    )
+    .await
+    .expect("deregister");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        seen.extension_state(&alex),
+        ExtensionState::Unavailable,
+        "the binding is gone, so the phone is not there to ring"
+    );
     test.finish().await.expect("cleanup");
 }
 

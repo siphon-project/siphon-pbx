@@ -4963,6 +4963,339 @@ api_call GET /extensions |
   jq -e --arg number "$code_extension" 'all(.[]; .number != $number)' >/dev/null ||
   fail "the feature code's own extension $code_extension outlived its step"
 
+step "a call queue: the caller waits with hold music, an agent is rung, and the one who answers is bridged onto the caller"
+# **THE STEP A LIVE QUEUE EXISTS FOR, and the first of four that are one feature between them.** A queue is
+# the only block whose state is not the call's own — several callers wait in one line and several agents
+# staff it — so it is driven by a host beside the calls, which asks each caller's own actor for the hold
+# music, the rings and the stopping of them. What that costs is everything below: four steps, because a
+# queue has four endings and three of them are only reachable by the thing that used to be impossible.
+#
+# Four queues rather than one, each with the one caller it serves. Not tidiness: a queue's engine remembers
+# which agents are wrapping up and which are resting after an offer they did not take, so one queue across
+# four steps would have the agent of step two unavailable in step three for a reason that has nothing to do
+# with what step three is testing. Each queue also keeps the settings it started with, so they are
+# independent in both directions.
+#
+# **The agents' extensions are derived rather than written down**, with the `max + 1` idiom the steps above
+# use, and the registration is the queue's own: a registration is shared state for the whole run, and a
+# second binding on an extension another step rings makes *that* step fork to a port nobody is listening on.
+#
+# **`max + 1` is not enough here, and finding out cost a run.** The steps above that derive an extension
+# also *delete* it, so the number comes free again and `max + 1` hands out one a step earlier in this
+# same run already authenticated with — and siphon-sip's database auth backend caches an extension's
+# HA1 for five minutes, keyed on the realm and the user rather than on the row. So a fresh credential
+# for a recycled number is checked against the deleted extension's hash and the phone gets a second
+# 401, which reads exactly like a product fault. Ten clear of the live range is a number no step has
+# used, and both are derived from one read so they cannot collide with each other either.
+queue_highest="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max end')"
+[ -n "$queue_highest" ] || fail "no numeric extension to derive free ones from for the queue"
+queue_agent="$((queue_highest + 10))"
+queue_nobody="$((queue_highest + 11))"
+api_call POST /extensions "$(jq -cn --arg number "$queue_agent" \
+  '{number: $number, name: "Queue agent", voicemail: false}')" >/dev/null
+queue_agent_password="$(api_call POST "/extensions/$queue_agent/credential" | jq -r .password)"
+[ -n "$queue_agent_password" ] && [ "$queue_agent_password" != null ] ||
+  fail "no credential was issued for the queue's agent $queue_agent"
+# A second extension that is deliberately never registered: a queue nobody staffs is one of the four
+# endings, and it cannot be told from a queue whose agent happens to be busy unless the member really has
+# no phone.
+api_call POST /extensions "$(jq -cn --arg number "$queue_nobody" \
+  '{number: $number, name: "Nobody", voicemail: false}')" >/dev/null
+register_phone office.test "$queue_agent" "$queue_agent_password" 30s 5093 || {
+  tail -n 40 "$work/sipp-register-$queue_agent-5093.log" >&2
+  fail "the queue's agent $queue_agent did not register"
+}
+# The binding has to have reached siphon-pbx before any of this runs, for two reasons rather than one: an
+# offer dials the address-of-record the phone registered under, and — new with a live queue — the queue
+# reads the registrations to decide who is free at all. An agent whose binding has not arrived is one the
+# queue will not ring, and the caller would wait out the maximum with the phone sitting idle.
+queue_agent_registered=""
+for _ in $(seq 40); do
+  queue_agent_registered="$(api_call GET /extensions/registrations |
+    jq -r --arg number "$queue_agent" '[.[] | select(.number == $number) |
+      select((.contacts | length) >= 1) | .number] | first // empty')"
+  if [ -n "$queue_agent_registered" ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ -n "$queue_agent_registered" ] ||
+  fail "the queue's agent $queue_agent never reached siphon-pbx as registered, so the queue would ring \
+nobody and every step below would be measuring the wrong thing"
+
+# create_queue <name> <max wait secs> <agent ring secs> <join when empty> <member extension>: the queue,
+# with hold music. Wrap-up and the retry pause are zero: both are real queue behaviour and both are
+# already covered by the engine's own tests on a logical clock, and a real fifteen-second wrap-up here
+# would only make the step after this one wait for it.
+create_queue() {
+  api_call POST /queues "$(jq -cn --arg name "$1" --argjson wait "$2" --argjson ring "$3" \
+    --argjson empty "$4" --arg member "$5" --arg music "$prompt_id" '{
+      name: $name, strategy: "ring_all", max_wait_secs: $wait, join_when_empty: $empty,
+      leave_when_empty: false, hold_music: $music, agent_ring_secs: $ring, agent_retry_secs: 1,
+      wrap_up_secs: 0, members: [{extension: $member, priority: 1}]
+    }')" | jq -r .id
+}
+
+# queue_flow <number> <queue id> <breakout key or ""> : inbound -> the line -> a hang-up per port, so the
+# port a caller left by is the node its record names and the three endings cannot be confused.
+queue_flow() {
+  local number="$1" queue="$2" breakout="$3"
+  # The breakout's own hang-up is added only where there is a breakout key, node and edge together: a
+  # block nothing can reach is a warning, and `publish_flow` holds a flow to saying nothing at all.
+  publish_flow "$(jq -cn --arg number "$number" --arg queue "$queue" --arg breakout "$breakout" '{
+    name: ("Queue line " + $number),
+    nodes: ([
+      {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: [$number]}},
+      {id: "line", position: {x: 200, y: 0}, block: ({type: "queue", queue: $queue}
+        + (if $breakout == "" then {} else {breakout_key: $breakout} end))},
+      {id: "gave-up", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+    ] + (if $breakout == "" then []
+         else [{id: "pressed", position: {x: 400, y: 120}, block: {type: "hang_up"}}] end)),
+    edges: ([{from: "inbound", port: "next", to: "line"},
+             {from: "line", port: "failover", to: "gave-up"}]
+            + (if $breakout == "" then [] else [{from: "line", port: "breakout", to: "pressed"}] end))
+  }')"
+}
+
+answered_queue="$(create_queue "Answered" 120 60 true "$queue_agent")"
+[ -n "$answered_queue" ] && [ "$answered_queue" != null ] || fail "the answered queue was not created"
+answered_queue_flow="$(queue_flow "+15550130" "$answered_queue" "")"
+
+cp "$here/phone_answers_bridged_uas.xml" "$work/scenarios/phone_answers_bridged_uas.xml"
+cp "$here/phone_rings_on_uas.xml" "$work/scenarios/phone_rings_on_uas.xml"
+cp "$here/invite_prompt_then_ring_uac.xml" "$work/scenarios/invite_prompt_then_ring_uac.xml"
+cp "$here/invite_answered_uac.xml" "$work/scenarios/invite_answered_uac.xml"
+cp "$here/invite_menu_digit_uac.xml" "$work/scenarios/invite_menu_digit_uac.xml"
+cp "$here/menu_digit_one.pcap" "$work/scenarios/menu_digit_one.pcap"
+
+hold_music_before="$(logged siphon-pbx "the queue's hold music is playing to the waiting caller")"
+queue_agent_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5093 -mi "$stack_address" -mp 6150 \
+  -m 1 -timeout 120s)"
+call_id="e2e-queue-answered-$run@example.invalid"
+# The caller's own ladder is the prompt-then-ring one, and that is not an accident: a queue answers the
+# caller before anybody is rung, so the phone that picks up is BRIDGED onto that answer rather than
+# connected to a waiting caller. The scenario's `recv INVITE` for the bridge has no `optional`, so a run in
+# which no agent was ever rung fails there instead of reporting a connected call.
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_prompt_then_ring_uac.xml \
+  -i "$stack_address" -p 5094 -mi "$stack_address" -mp 6154 \
+  -s +15550130 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$queue_agent_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
+  fail "a queued caller was not bridged onto the agent who answered"
+fi
+docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+jq -e --arg flow "$answered_queue_flow" --arg agent "$queue_agent" '.flow_id == $flow
+  and .final_code == 200 and .outcome.outcome == "answered" and .outcome.by == $agent' <<<"$record" >/dev/null ||
+  fail "the answered queue call was kept as $record"
+# The call ended AT the queue block: the agent answering is the queue's own ending, not the failover port
+# and not a ring's answered port (a queue block has neither).
+jq -e '[.trace[] | select(.step == "entered") | .node] == ["inbound", "line"]' <<<"$record" >/dev/null ||
+  fail "a queued caller connected to an agent should end at the queue block: $(jq -c .trace <<<"$record")"
+# The agent was rung as a leg of its own, under its own Call-ID, and answered. One leg: the queue offers
+# the caller at the front of the line to the agents it chose, and this queue has one.
+jq -e --arg agent "$queue_agent" --arg call "$call_id" '(.legs | length) == 1
+  and .legs[0].extension_number == $agent and .legs[0].outcome == "answered"
+  and .legs[0].sip_call_id != $call' <<<"$record" >/dev/null ||
+  fail "the queue did not ring its agent as a leg of its own: $(jq -c .legs <<<"$record")"
+# The hold music really ran, and the engine really armed it as endless. The pair is the assertion: the
+# first line says the loop was started, and the absence of the second says siphon-sip constructed an
+# endless play rather than dropping the `inf` token and arming one that ends — which is how a caller on
+# hold came to hear the music once and then silence, with nothing anywhere saying so.
+[ "$(logged siphon-pbx "the queue's hold music is playing to the waiting caller")" \
+  -gt "$hold_music_before" ] || fail "no hold music was started for the queued caller"
+[ "$(logged siphon-pbx "the media engine armed a playback that ends")" -eq 0 ] ||
+  fail "the hold music was armed as a playback that ends, so a waiting caller hears it once and then \
+silence"
+
+step "a queued caller whose wait runs out: the agent's phone is stopped ringing first, and only then does the caller take the failover route"
+# **THE RACE THE PUBLISH REFUSAL EXISTED FOR.** A queue's maximum wait can run out at any instant, routinely
+# while an agent's phone is ringing — and with no way to stop that ring, the agent who picked up a moment
+# later was bridged onto a caller who was already somewhere else in the flow: into a voicemail recording, or
+# onto a prompt. siphon-sip 1.13.0's `cancel_dial` is the primitive, and this is where it is proven against
+# the real stack.
+#
+# **The agent's scenario is the proof and it cannot pass vacuously**: `phone_rings_on_uas.xml` alerts, never
+# answers, and then *waits for a CANCEL*, failing the run if none arrives inside sixty seconds. So "the
+# phone stopped ringing" is read off the wire at the phone rather than inferred from our own log.
+#
+# The ring is thirty times the wait, deliberately: a ring shorter than the wait would end by itself
+# before the maximum passed, and this whole step would pass with no cancel sent at all. Both numbers sit
+# at the edge of what a queue admits — ten seconds is the shortest wait and three hundred the longest
+# ring (`queues::checked`) — because the shortest wait is what keeps this step short.
+impatient_queue="$(create_queue "Impatient" 10 300 true "$queue_agent")"
+[ -n "$impatient_queue" ] && [ "$impatient_queue" != null ] || fail "the impatient queue was not created"
+impatient_queue_flow="$(queue_flow "+15550131" "$impatient_queue" "")"
+queue_agent_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_rings_on_uas.xml \
+  -i "$stack_address" -p 5093 -mi "$stack_address" -mp 6150 \
+  -m 1 -timeout 120s)"
+call_id="e2e-queue-maxwait-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_answered_uac.xml \
+  -i "$stack_address" -p 5095 -mi "$stack_address" -mp 6158 \
+  -s +15550131 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$queue_agent_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
+  fail "a queued caller whose wait ran out was not hung up through the failover route"
+fi
+# The phone's own run is what says it stopped ringing: its scenario ends on the CANCEL and the ACK for the
+# 487 it answers with. A non-zero exit here is a phone that was left ringing.
+# `docker wait` prints the container's exit status, so the status is read straight from it
+# rather than through a file.
+queue_agent_exit="$(docker wait "$queue_agent_container" 2>/dev/null || echo 1)"
+if [ "$queue_agent_exit" != 0 ]; then
+  docker logs "$queue_agent_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
+  fail "the agent's phone was not CANCELled when the caller's wait ran out (its scenario exited \
+$queue_agent_exit), so an agent answering a moment later would have been joined to a caller who had gone"
+fi
+docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+jq -e --arg flow "$impatient_queue_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "hung_up" and .outcome.node == "gave-up"' <<<"$record" >/dev/null ||
+  fail "the caller whose wait ran out was kept as $record"
+# The leg says what happened to the phone, and it says cancelled rather than declined: the phone never
+# refused the call, siphon-sip stopped it.
+jq -e --arg agent "$queue_agent" '(.legs | length) == 1 and .legs[0].extension_number == $agent
+  and .legs[0].outcome == "cancelled"' <<<"$record" >/dev/null ||
+  fail "the agent's leg is not recorded as cancelled: $(jq -c .legs <<<"$record")"
+# Nothing answered, which is the other half of "no misconnection": a leg answered here would be the very
+# fault this step exists to show cannot happen.
+jq -e 'all(.legs[]; .outcome != "answered")' <<<"$record" >/dev/null ||
+  fail "an agent answered a caller who had left the line: $(jq -c .legs <<<"$record")"
+# And siphon-sip was told *why*, in the cause that distinguishes a queue withdrawing its offer from a
+# caller leaving the line — which is the whole of what the next step changes. Read through
+# `logged_field`, not `logged`: the cause arrives as a tracing field (`reason=...`) and `logged` cannot
+# match one, silently, in both directions.
+[ "$(logged_field siphon-sip "queue_offer_withdrawn")" -ge 1 ] ||
+  fail "siphon-sip was not told why the dial was cancelled, so its own log and CDR cannot say"
+
+step "a queued caller who presses the breakout key: the same ring is stopped, under its own cause, before the caller goes anywhere"
+# The second way a caller leaves a line with a phone ringing, and the one with the sharper ordering: the
+# flow leaves the queue block in the same breath as it is told about the keypress, and the commands of
+# whatever the caller is going to instead are in the same batch. So the ring has to be stopped *inside*
+# that batch — an agent answering between the breakout and the next block's first verb is the same
+# misconnection by another route.
+#
+# The maximum wait is long and the ring is long, so the keypress is the only thing that can end this wait.
+# The cause siphon-sip is given differs from the step above, which is how the two are told apart in its
+# log and its CDR: one is the queue withdrawing an offer, the other is the caller gone.
+breakout_queue="$(create_queue "Breakout" 120 300 true "$queue_agent")"
+[ -n "$breakout_queue" ] && [ "$breakout_queue" != null ] || fail "the breakout queue was not created"
+breakout_queue_flow="$(queue_flow "+15550132" "$breakout_queue" "1")"
+caller_left_before="$(logged_field siphon-sip "queue_caller_left")"
+queue_agent_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_rings_on_uas.xml \
+  -i "$stack_address" -p 5093 -mi "$stack_address" -mp 6150 \
+  -m 1 -timeout 120s)"
+call_id="e2e-queue-breakout-$run@example.invalid"
+# The IVR menu's own caller: it answers, waits for the audio to be running, and sends digit 1 as RFC 4733.
+# Reused rather than copied because what it does is exactly what a queued caller pressing the breakout key
+# does — and the breakout key is 1 for that reason.
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_menu_digit_uac.xml \
+  -i "$stack_address" -p 5097 -mi "$stack_address" -mp 6162 \
+  -s +15550132 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$queue_agent_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
+  fail "a queued caller who pressed the breakout key did not leave the line"
+fi
+# `docker wait` prints the container's exit status, so the status is read straight from it
+# rather than through a file.
+queue_agent_exit="$(docker wait "$queue_agent_container" 2>/dev/null || echo 1)"
+if [ "$queue_agent_exit" != 0 ]; then
+  docker logs "$queue_agent_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
+  fail "the agent's phone was not CANCELled when the caller pressed the breakout key (its scenario \
+exited $queue_agent_exit)"
+fi
+docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+# The breakout port and not the failover one, which is the discrimination this step buys: both leave the
+# line with a phone ringing, and only the node says which happened.
+jq -e --arg flow "$breakout_queue_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "hung_up" and .outcome.node == "pressed"
+  and (.trace | any(.node == "line" and .step == "left" and .port == "breakout"))' <<<"$record" >/dev/null ||
+  fail "the breakout keypress did not take the queue's breakout port: $record"
+jq -e --arg agent "$queue_agent" '(.legs | length) == 1 and .legs[0].extension_number == $agent
+  and .legs[0].outcome == "cancelled"' <<<"$record" >/dev/null ||
+  fail "the agent's leg is not recorded as cancelled after the breakout: $(jq -c .legs <<<"$record")"
+[ "$(logged_field siphon-sip "queue_caller_left")" -gt "$caller_left_before" ] ||
+  fail "siphon-sip was not told the ring was stopped because the caller left the line"
+
+step "a queue nobody is staffing: the caller is turned away at once, with nothing rung at all"
+# The fourth ending, and the control for the three above: a queue that admits nobody when it is unstaffed
+# sends the caller straight out of its failover port. It is the one shape in which NO ring is placed, so it
+# is what says the three steps above were really ringing somebody — and it is the one that depends on a
+# queue reading who is registered at all, which is the directory change this feature needed.
+unstaffed_queue="$(create_queue "Unstaffed" 120 60 false "$queue_nobody")"
+[ -n "$unstaffed_queue" ] && [ "$unstaffed_queue" != null ] || fail "the unstaffed queue was not created"
+unstaffed_queue_flow="$(queue_flow "+15550133" "$unstaffed_queue" "")"
+call_id="e2e-queue-unstaffed-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_answered_uac.xml \
+  -i "$stack_address" -p 5099 -mi "$stack_address" -mp 6166 \
+  -s +15550133 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  fail "a caller reaching an unstaffed queue was not turned away through its failover route"
+fi
+record="$(call_record "$call_id")"
+jq -e --arg flow "$unstaffed_queue_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "hung_up" and .outcome.node == "gave-up"
+  and (.legs | length) == 0' <<<"$record" >/dev/null ||
+  fail "the unstaffed queue's caller was kept as $record"
+# **And the refusal is really gone.** A queue used to map to a step the adapter could not carry out, which
+# ended the call as a flow error and counted itself here. Four queue calls have run above; this counter is
+# the one place that says none of them was refused, and it is read after them rather than before.
+[ "$(metric 'siphon_pbx_flow_steps_unsupported_total{command="join_queue"}')" = 0 ] ||
+  fail "a queue was still reported as a step this release cannot carry out"
+# Retire what these four steps added, so nothing after them inherits a registration or a number. The
+# order is the dependency order and is not negotiable: a queue a published flow names cannot be deleted
+# and an extension a queue names cannot either, both refused 409 with the user named — so the flows go
+# first, then the queues, then the extensions. Read through `office_status_for` rather than `api_call`:
+# this script runs under `set -e`, and a refusal there would abort the run inside its own cleanup.
+for queue_flow_id in "$answered_queue_flow" "$impatient_queue_flow" "$breakout_queue_flow" \
+  "$unstaffed_queue_flow"; do
+  office_status_for DELETE "/flows/$queue_flow_id" >/dev/null
+done
+for queue_id in "$answered_queue" "$impatient_queue" "$breakout_queue" "$unstaffed_queue"; do
+  office_status_for DELETE "/queues/$queue_id" >/dev/null
+done
+for queue_extension in "$queue_agent" "$queue_nobody"; do
+  office_status_for DELETE "/extensions/$queue_extension" >/dev/null
+done
+# Deleting the agent's extension takes its registration with it, which is what keeps the registrar's
+# per-extension ceiling a property of the run rather than of the order the steps happen to be in.
+for _ in $(seq 20); do
+  if [ -z "$(api_call GET /extensions/registrations |
+    jq -r --arg number "$queue_agent" '[.[] | select(.number == $number)] | first // empty')" ]; then
+    break
+  fi
+  sleep 0.5
+done
+api_call GET /extensions | jq -e --arg agent "$queue_agent" --arg nobody "$queue_nobody" \
+  'all(.[]; .number != $agent and .number != $nobody)' >/dev/null ||
+  fail "the queue's own extensions outlived its steps"
+
 step "a forgotten password is reset from the command line: that account's sessions end and the new password signs in"
 [ "$(office_status /session)" = 200 ] || fail "the administrator was not signed in before the reset"
 [ "$(operator_status /operator/session)" = 200 ] || fail "the operator was not signed in before the reset"

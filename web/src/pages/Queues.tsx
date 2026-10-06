@@ -29,14 +29,19 @@ export function Queues() {
         }
       />
       <div className="page stack">
-        <div className="notice warn">
-          <Icon name="warning" />
+        {/* What a queue does on a live call, and the two parts of it that do not. Kept as a notice
+            rather than dropped with the release refusal it used to carry: a dynamic member taking no
+            live call, and a caller's place not being read out, are both settings an administrator can
+            turn on here and would otherwise find out about from a caller. */}
+        <div className="notice info">
+          <Icon name="queue" />
           <span>
-            You can configure queues and test them in simulated flows. Live queue handling is not implemented in this
-            PBX release, so a flow with a queue block in it cannot be published. Ringing an agent for a queued caller
-            works; stopping that agent&rsquo;s phone ringing when the caller leaves the line first does not, and an
-            agent answering a moment too late would be joined to a caller already gone. Send live calls to a ring
-            group meanwhile.
+            A queue holds callers in line with hold music, rings the agents you list and connects the one who answers.
+            Two things on this page do not reach a live call yet: a <strong>dynamic</strong> member takes calls only
+            while logged in to the queue, and there is no way to log in to one, so a queue of dynamic members rings
+            nobody. And telling callers their <strong>place in the line</strong> records it against the call without
+            reading it out — speaking a number needs number audio this release does not have. Both work in the
+            simulator.
           </span>
         </div>
         {!directory.loaded ? (

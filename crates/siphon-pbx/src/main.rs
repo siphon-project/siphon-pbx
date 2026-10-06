@@ -550,6 +550,14 @@ async fn serve(
                         voice_runtime.clone(),
                     ),
                 ),
+                // One per process, shared by every call's actor: a queue is the one piece of flow state
+                // several calls are in at once, so it is held here rather than built per call.
+                queues: Arc::new(siphon_pbx_control::queues::Queues::new(
+                    Arc::new(siphon_pbx_control::queues::DatabaseDirectory::new(
+                        database.clone(),
+                    )),
+                    Arc::new(SystemClock),
+                )),
             };
             Some(tokio::spawn(supervisor::supervise(
                 settings,

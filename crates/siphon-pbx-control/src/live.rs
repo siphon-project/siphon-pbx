@@ -1,6 +1,7 @@
 //! The one place that talks to the control-plane client: a handed-over call's verbs and events.
 
 use siphon_control_client::proto::sip::{BridgeRole, SipEvent};
+use siphon_control_client::sip::PlayRepeat;
 use siphon_control_client::{
     Call, CallEvent, ControlError, ControlErrorCode, PlayOptions, PlaySource,
 };
@@ -85,6 +86,35 @@ impl CallControl for LiveCall {
         })
     }
 
+    fn play_looping(&self, path: String) -> VerbFuture<'_> {
+        Box::pin(async move {
+            let reply = self
+                .call
+                .command("play", looping_play_arguments(&path))
+                .await
+                .map_err(verb_error)?;
+            // **The reply is read, and that is what makes a silent failure loud.** siphon-sip answers a
+            // `play` with the engine's own `duration_ms` whenever the engine reported one, and an endless
+            // prompt reports none (`play_accept`, v1.13.0; `engine/play.rs`: "an uncapped endless one — a
+            // `repeat_times: inf` prompt — reports none"). So a duration coming back means the engine
+            // armed a playback that ends, which is the fault siphon-sip 1.13.0 fixed: before it, the
+            // `inf` token was dropped by the argument reader and the verb still answered `ok`, so a
+            // caller on hold heard the music once and then silence for the rest of their wait. Nothing
+            // else anywhere notices that — not the verb, not the call, not the log — which is why it is
+            // checked here rather than trusted.
+            if let Some(duration_ms) = reply.get("duration_ms").and_then(serde_json::Value::as_u64)
+            {
+                warn!(
+                    duration_ms,
+                    "the hold music was asked for on a loop and the media engine armed a playback that \
+                     ends, so the caller will hear it once and then silence; this siphon-sip is not \
+                     constructing an endless play"
+                );
+            }
+            Ok(())
+        })
+    }
+
     fn stop(&self) -> VerbFuture<'_> {
         Box::pin(async move { self.call.stop().await.map_err(verb_error) })
     }
@@ -127,6 +157,19 @@ impl CallControl for LiveCall {
                 )
                 .await
                 .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
+    fn cancel_dial(&self, reason: &'static str) -> VerbFuture<'_> {
+        Box::pin(async move {
+            // The SDK's typed verb, not a hand-built frame: it is the one place the argument shape and
+            // the `reason` default are written down, and `siphon-control-client` has carried it since
+            // 0.8.0. The reply is held by siphon-sip until the cancelled dial has reported `DialFailed`,
+            // so awaiting this is awaiting the dial's end.
+            self.call
+                .cancel_dial(Some(reason))
+                .await
                 .map_err(verb_error)
         })
     }
@@ -761,6 +804,16 @@ fn tee_arguments(ws_uri: &str) -> serde_json::Value {
     })
 }
 
+/// The `play` arguments for a prompt that runs until something stops it: a queue's hold music.
+///
+/// `repeat` is serialised from the proto crate's own [`PlayRepeat::Forever`] rather than written as the
+/// `"inf"` token, so the one place the token is spelt is the contract both sides share.
+fn looping_play_arguments(path: &str) -> serde_json::Value {
+    let mut arguments = serde_json::json!({ "file": path });
+    arguments["repeat"] = serde_json::json!(PlayRepeat::Forever);
+    arguments
+}
+
 /// The `dial` arguments for ringing `aors` as B-legs, for at most `timeout_ms`.
 ///
 /// Always anchored at siphon-rtp: the phone is offered the relay's address and the transport a desk
@@ -810,10 +863,23 @@ fn ring_arguments(
 /// which reads as a dead call and gets hung up on. Which cadence a country expects is not a decision to
 /// make here with nothing to read it from, so `true` takes whichever preset siphon-sip ships as its
 /// default.
+///
+/// **A queue's offer names `false`, and naming it is not the same as leaving it out.** siphon-sip plays
+/// its default ringback on any bridging dial whose `ringback` is absent, so silence has to be asked for:
+/// a queued caller already has the queue's hold music on that anchor, and a ringback started over it
+/// supersedes the music for the ring and leaves nothing playing afterwards. `false` is refused on a
+/// connecting dial, which is why it rides a case of its own rather than a flag on both.
 fn apply_when_answered(arguments: &mut serde_json::Value, when_answered: WhenAnswered) {
-    if when_answered == WhenAnswered::BridgeOntoTheCallersAnchor {
-        arguments["on_answer"] = serde_json::json!("bridge");
-        arguments["ringback"] = serde_json::json!(true);
+    match when_answered {
+        WhenAnswered::ConnectTheWaitingCaller => {}
+        WhenAnswered::BridgeOntoTheCallersAnchor => {
+            arguments["on_answer"] = serde_json::json!("bridge");
+            arguments["ringback"] = serde_json::json!(true);
+        }
+        WhenAnswered::BridgeWithoutARingback => {
+            arguments["on_answer"] = serde_json::json!("bridge");
+            arguments["ringback"] = serde_json::json!(false);
+        }
     }
 }
 
@@ -1215,6 +1281,26 @@ mod tests {
         assert_eq!(anchor_profile(CallerOrigin::Elsewhere), ANCHOR_PROFILE);
     }
 
+    /// The hold music asks for the token the engine reads as endless, and asks for it by the name the
+    /// contract spells rather than by a string of ours.
+    ///
+    /// **The token is the whole feature.** `repeat: 2` plays twice; an absent `repeat` plays once and
+    /// answers `ok`, which a caller on hold hears as music followed by silence for the rest of their
+    /// wait. So this asserts the wire value and not merely that something was named.
+    #[test]
+    fn hold_music_asks_the_engine_to_play_until_it_is_stopped() {
+        assert_eq!(
+            looping_play_arguments("/prompts/hold.wav"),
+            serde_json::json!({ "file": "/prompts/hold.wav", "repeat": "inf" })
+        );
+        // And an ordinary prompt does not, or every announcement in every flow would run for ever.
+        assert!(
+            !serde_json::to_string(&serde_json::json!(PlayRepeat::Times(1)))
+                .unwrap_or_default()
+                .contains("inf")
+        );
+    }
+
     #[test]
     fn a_ring_is_anchored_at_the_relay() {
         let arguments = ring_arguments(
@@ -1278,6 +1364,39 @@ mod tests {
             serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_PROFILE)
         );
         assert_eq!(arguments["strategy"], "parallel");
+    }
+
+    /// A queue's offer bridges and asks for **no** ringback, because the caller already has the queue's
+    /// hold music on that anchor.
+    ///
+    /// **`ringback: false` is asserted as present, not merely as not-true.** siphon-sip plays its default
+    /// ringback on any bridging dial whose `ringback` is absent (`parse_ringback`, v1.13.0: an absent
+    /// value yields `DEFAULT_RINGBACK`), so leaving the argument out is asking for one — and a ringback
+    /// started over the hold music supersedes it, so the caller hears a ring cadence for the ring and
+    /// nothing at all afterwards. The ordinary bridging ring beside it is the control: that one does want
+    /// one, so this is not a test that no dial ever asks for a ringback.
+    #[test]
+    fn a_queues_offer_bridges_and_asks_for_no_ringback_where_an_ordinary_ring_asks_for_one() {
+        let offered = ring_arguments(
+            &["sip:202@office.test".to_owned()],
+            20_000,
+            &[],
+            WhenAnswered::BridgeWithoutARingback,
+        );
+        assert_eq!(offered["on_answer"], serde_json::json!("bridge"));
+        assert_eq!(
+            offered["ringback"],
+            serde_json::json!(false),
+            "a queued caller keeps its hold music: {offered}"
+        );
+
+        let rung = ring_arguments(
+            &["sip:202@office.test".to_owned()],
+            20_000,
+            &[],
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+        );
+        assert_eq!(rung["ringback"], serde_json::json!(true));
     }
 
     #[test]

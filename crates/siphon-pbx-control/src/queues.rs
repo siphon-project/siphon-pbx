@@ -1,0 +1,1223 @@
+//! The live host for the queue engine: one task per queue, driving the calls waiting in it.
+//!
+//! **A queue is the one thing in a flow that is not one call's state.** Several callers wait in it and
+//! several agents staff it, and what happens to one caller depends on the others: who is at the front,
+//! which agent is resting, whether anybody is free at all. So it cannot live inside a call's actor, and
+//! it must not be a lock several actors take either — `siphon_pbx_flow::queue::QueueEngine` is a state
+//! machine whose inputs are ordered, and ordered inputs are what a task with a mailbox gives you.
+//!
+//! So: **one task per (organisation, queue)**, owning that queue's engine, created when the first caller
+//! joins and retired when the line has been empty for a while. Exactly the shape a call's actor has, one
+//! level up.
+//!
+//! **The host drives no call.** It never sends a control verb, holds no
+//! [`crate::control::CallControl`] and knows nothing about SIP. The engine answers with
+//! [`QueueAction`]s, and the host turns each into a message to the mailbox of the call it names; that
+//! call's own actor is the single owner of its state and is what issues the verb. The actor then reports
+//! back what became of it — an offer answered, an offer that failed — so the engine's view of its agents
+//! follows what really happened on the wire.
+//!
+//! **The clock is injected and the timers are real.** The engine has no clock: every input takes the
+//! moment it happened, and every wait it asks for arrives as `QueueAction::StartTimer {after_ms}`, which
+//! this host turns into a deadline on its own task. That is what makes one engine deterministic in the
+//! simulator, on a logical clock, and correct here on a real one.
+//!
+//! **The generation counter is the guard against a misconnected caller**, and it is carried over from the
+//! simulator's `apply_queue` rather than invented: the counter is bumped on both `Offer` and
+//! `CancelOffer`, so an answer arriving from an offer that has since been withdrawn is recognised as
+//! stale and dropped instead of being read as a caller who has left the line being connected. The other
+//! half of that guard is in the call's actor, which will not report an answer for an offer it no longer
+//! holds. The two are deliberately both there: the host's guard protects the queue's own bookkeeping and
+//! the actor's protects the caller, and neither covers the other's window.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use siphon_pbx_core::TenantId;
+use siphon_pbx_core::db::Database;
+use siphon_pbx_flow::directory::{Directory, StaticDirectory};
+use siphon_pbx_flow::ids::{ExtensionId, QueueId};
+use siphon_pbx_flow::queue::{CallKey, QueueAction, QueueEngine, QueueTimerId};
+use tokio::sync::{Mutex, mpsc};
+use tokio::time::Instant;
+
+use crate::actor::{CallInput, sleep_until};
+use crate::clock::Clock;
+
+/// How many messages may wait for one queue's task before the sender has to wait too.
+///
+/// Larger than a call's own mailbox because a queue's is shared: every caller waiting in it and every
+/// agent whose call ends reports here.
+const MAILBOX_DEPTH: usize = 256;
+
+/// How often a queue with callers in it looks at its agents again.
+///
+/// The engine wakes itself when an agent it already knows about stops resting, but it cannot know about
+/// an agent who **registers** while somebody waits: nothing on the control plane says so, and the
+/// directory it reads is a snapshot. Without this tick a caller who arrived while the office was
+/// unstaffed would wait out the whole maximum even though somebody came back thirty seconds later.
+const LOOK_AGAIN_EVERY: Duration = Duration::from_secs(2);
+
+/// How long a snapshot of the directory is good for.
+///
+/// Reloaded rather than taken once, because who is free is the question the engine asks of it most and
+/// the answer changes while a caller waits. A second is short enough that an agent who hangs up is
+/// offered the next caller promptly, and long enough that a burst of engine inputs costs one query.
+const SNAPSHOT_GOOD_FOR: Duration = Duration::from_secs(1);
+
+/// How long a queue with nobody in it is kept before its task retires.
+///
+/// Not zero, and not for tidiness: the engine remembers which agents are wrapping up and which are
+/// resting after an offer they did not take, and throwing that away the moment the line empties would
+/// offer the next caller to an agent who is still writing up the last one. Bounded, so an idle
+/// deployment holds nothing.
+const IDLE_GRACE: Duration = Duration::from_secs(120);
+
+/// Names one waiting call, process-wide.
+///
+/// Process-wide rather than per queue so a key is never ambiguous in a log line, and so one caller in
+/// two queues could never look like two callers in one.
+static NEXT_CALL_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// Which organisation's queue a task is for.
+type Key = (TenantId, QueueId);
+
+/// The queues running in this process, by organisation and queue.
+type Registry = Arc<Mutex<HashMap<Key, mpsc::Sender<Message>>>>;
+
+/// A directory read, once it arrives.
+pub type DirectoryFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<StaticDirectory, siphon_pbx_core::Error>>
+            + Send
+            + 'a,
+    >,
+>;
+
+/// Reads the directory a queue's engine judges its agents by.
+///
+/// A trait so the host can be tested without a database, and because this is the only I/O a queue does:
+/// everything else it knows comes from the calls reporting to it.
+pub trait QueueDirectory: Send + Sync + 'static {
+    fn load<'a>(&'a self, tenant: &'a TenantId, now: jiff::Timestamp) -> DirectoryFuture<'a>;
+}
+
+/// Reads it from Postgres, which is where an extension's registration and a queue's settings live.
+#[derive(Clone)]
+pub struct DatabaseDirectory {
+    database: Database,
+}
+
+impl DatabaseDirectory {
+    pub fn new(database: Database) -> Self {
+        Self { database }
+    }
+}
+
+impl QueueDirectory for DatabaseDirectory {
+    fn load<'a>(&'a self, tenant: &'a TenantId, now: jiff::Timestamp) -> DirectoryFuture<'a> {
+        Box::pin(async move { siphon_pbx_core::directory::load(&self.database, tenant, now).await })
+    }
+}
+
+/// Something that happened to a queue, delivered to its task.
+#[derive(Debug)]
+enum Message {
+    /// A caller arrives, with the mailbox the queue reaches them on.
+    Join {
+        call: CallKey,
+        inputs: mpsc::Sender<CallInput>,
+    },
+    /// A caller is out of the line: they hung up, pressed the breakout key, or were connected.
+    Left { call: CallKey },
+    /// One of the offered agents answered. `generation` is which offer, so an answer from one already
+    /// withdrawn is recognised rather than read as a caller being connected.
+    OfferAnswered {
+        call: CallKey,
+        generation: u64,
+        agent: ExtensionId,
+    },
+    /// Nobody took the offer: every phone was busy, unreachable, or rang out.
+    OfferFailed { call: CallKey, generation: u64 },
+    /// An agent's queue call ended, so their wrap-up starts.
+    AgentCallEnded { agent: ExtensionId },
+}
+
+/// Every live queue in this process.
+pub struct Queues {
+    live: Registry,
+    source: Arc<dyn QueueDirectory>,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for Queues {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Queues").finish_non_exhaustive()
+    }
+}
+
+impl Queues {
+    pub fn new(source: Arc<dyn QueueDirectory>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            live: Arc::new(Mutex::new(HashMap::new())),
+            source,
+            clock,
+        }
+    }
+
+    /// How many queues are running. For the leak test: a deployment whose lines are all empty holds
+    /// nothing after the idle grace.
+    pub async fn running(&self) -> usize {
+        self.live.lock().await.len()
+    }
+
+    /// Put a call in `queue`, reaching it on `inputs`.
+    ///
+    /// Answers with the handle the call's actor speaks to that queue through. The queue's own actions —
+    /// hold music, the first offer, the maximum-wait timer — arrive on `inputs` rather than here: this
+    /// returns as soon as the task has the caller.
+    ///
+    /// Fails when the queue is not one of the organisation's, or when the directory cannot be read.
+    /// Both end the call as a flow error at the queue block, which is right: a caller put in no line at
+    /// all would wait for ever with nothing driving them.
+    pub async fn join(
+        &self,
+        tenant: &TenantId,
+        queue: &QueueId,
+        inputs: mpsc::Sender<CallInput>,
+    ) -> Result<Waiting, siphon_pbx_core::Error> {
+        let call = CallKey(NEXT_CALL_KEY.fetch_add(1, Ordering::Relaxed));
+        // Twice, because a task that is retiring takes itself out of the registry only after it has
+        // stopped reading its mailbox: a sender that was in the map a moment ago can refuse. The second
+        // attempt is against a task this join started itself, so it cannot refuse the same way.
+        for attempt in 0..2u8 {
+            let messages = self.task_for(tenant, queue).await?;
+            if messages
+                .send(Message::Join {
+                    call,
+                    inputs: inputs.clone(),
+                })
+                .await
+                .is_ok()
+            {
+                return Ok(Waiting {
+                    call,
+                    queue: queue.clone(),
+                    messages,
+                });
+            }
+            tracing::debug!(
+                organisation = %tenant,
+                queue = queue.as_str(),
+                attempt,
+                "the queue's task was retiring as a caller joined it; starting it again"
+            );
+            self.live
+                .lock()
+                .await
+                .remove(&(tenant.clone(), queue.clone()));
+        }
+        Err(siphon_pbx_core::Error::Invalid(format!(
+            "queue {queue} could not be reached"
+        )))
+    }
+
+    /// The task for one queue, started if it is not running.
+    async fn task_for(
+        &self,
+        tenant: &TenantId,
+        queue: &QueueId,
+    ) -> Result<mpsc::Sender<Message>, siphon_pbx_core::Error> {
+        let key = (tenant.clone(), queue.clone());
+        // Read before the lock is taken, so nothing is awaited while it is held.
+        let now = self.clock.now();
+        let snapshot = self.source.load(tenant, now).await?;
+        let Some(settings) = snapshot.queue(queue).cloned() else {
+            return Err(siphon_pbx_core::Error::NotFound("queue"));
+        };
+        let mut live = self.live.lock().await;
+        if let Some(messages) = live.get(&key) {
+            return Ok(messages.clone());
+        }
+        let (messages, mailbox) = mpsc::channel(MAILBOX_DEPTH);
+        live.insert(key, messages.clone());
+        // The settings are taken once, as the task starts, and the callers already waiting keep them: a
+        // line somebody joined under one maximum wait is not re-timed under another halfway through. A
+        // change an administrator makes is picked up the next time the queue's task starts.
+        let task = QueueTask {
+            engine: QueueEngine::new(queue.clone(), settings),
+            tenant: tenant.clone(),
+            queue: queue.clone(),
+            callers: BTreeMap::new(),
+            timers: BTreeMap::new(),
+            offer: 0,
+            source: Arc::clone(&self.source),
+            clock: Arc::clone(&self.clock),
+            snapshot: Arc::new(snapshot),
+            snapshot_at: Instant::now(),
+            look_again_at: None,
+            idle_since: Some(Instant::now()),
+        };
+        tokio::spawn(run(task, mailbox, messages.clone(), Arc::clone(&self.live)));
+        Ok(messages)
+    }
+}
+
+/// One call's place in one queue: what that call's actor speaks to the queue through.
+#[derive(Debug, Clone)]
+pub struct Waiting {
+    call: CallKey,
+    queue: QueueId,
+    messages: mpsc::Sender<Message>,
+}
+
+impl Waiting {
+    /// The key the queue knows this caller by, for a log line.
+    pub fn call(&self) -> CallKey {
+        self.call
+    }
+
+    /// One of the offered agents answered, and the caller is being joined to them.
+    pub async fn offer_answered(&self, generation: u64, agent: ExtensionId) {
+        self.tell(Message::OfferAnswered {
+            call: self.call,
+            generation,
+            agent,
+        })
+        .await;
+    }
+
+    /// Nobody took the offer.
+    pub async fn offer_failed(&self, generation: u64) {
+        self.tell(Message::OfferFailed {
+            call: self.call,
+            generation,
+        })
+        .await;
+    }
+
+    /// The caller is out of the line.
+    pub async fn left(&self) {
+        self.tell(Message::Left { call: self.call }).await;
+    }
+
+    /// The call this caller was connected to has ended, so the agent's wrap-up starts.
+    pub async fn agent_call_ended(&self, agent: ExtensionId) {
+        self.tell(Message::AgentCallEnded { agent }).await;
+    }
+
+    /// A queue whose task has retired hears nothing, and that is not the call's problem: a task retires
+    /// only once its line is empty and nothing is timed, so there is nothing left for it to act on.
+    async fn tell(&self, message: Message) {
+        if self.messages.send(message).await.is_err() {
+            tracing::debug!(
+                queue = self.queue.as_str(),
+                call = self.call.0,
+                "the queue's task has retired; there is nothing left for it to be told"
+            );
+        }
+    }
+}
+
+/// One queue, with its engine, its callers and its timers.
+struct QueueTask {
+    engine: QueueEngine,
+    tenant: TenantId,
+    queue: QueueId,
+    /// The mailbox of each caller waiting in this queue.
+    callers: BTreeMap<CallKey, mpsc::Sender<CallInput>>,
+    /// Every timer the engine has asked for and not cancelled, by when it is due.
+    timers: BTreeMap<QueueTimerId, Instant>,
+    /// Which offer is live. Bumped on every offer **and** every withdrawal, so anything arriving from a
+    /// withdrawn offer carries a generation that is no longer this one.
+    offer: u64,
+    source: Arc<dyn QueueDirectory>,
+    clock: Arc<dyn Clock>,
+    snapshot: Arc<StaticDirectory>,
+    snapshot_at: Instant,
+    /// When to look at the agents again, while anybody is waiting.
+    look_again_at: Option<Instant>,
+    /// Since when the line has been empty with nothing timed.
+    idle_since: Option<Instant>,
+}
+
+impl QueueTask {
+    /// The directory, reloaded when the one in hand is stale.
+    ///
+    /// A read that fails keeps the snapshot it had rather than failing the queue: the alternative is
+    /// every waiting caller losing their place because a connection was busy, and a snapshot a second
+    /// or two old still says who is registered.
+    async fn directory(&mut self) -> Arc<StaticDirectory> {
+        if self.snapshot_at.elapsed() < SNAPSHOT_GOOD_FOR {
+            return Arc::clone(&self.snapshot);
+        }
+        match self.source.load(&self.tenant, self.clock.now()).await {
+            Ok(fresh) => {
+                self.snapshot = Arc::new(fresh);
+                self.snapshot_at = Instant::now();
+            }
+            Err(error) => tracing::warn!(
+                organisation = %self.tenant,
+                queue = self.queue.as_str(),
+                %error,
+                "a queue could not read who is staffing it; judging its agents by the snapshot it has"
+            ),
+        }
+        Arc::clone(&self.snapshot)
+    }
+
+    /// Carry out what the engine asked for: tell each caller it names what to do.
+    ///
+    /// **A caller whose actor has gone is taken out of the line here**, which is why this is a loop over
+    /// batches rather than over one. A call's actor always says it is leaving — `leave_the_queue` is the
+    /// last thing it does — so the only way a mailbox is closed with the caller still in the line is a
+    /// task that was aborted, at shutdown. Leaving them there costs the callers *behind* them: the engine
+    /// offers only the front of the line, so a caller nobody can reach holds the line up until their
+    /// maximum wait runs out, which may be two hours. Taking them out produces actions of its own — the
+    /// next caller's offer — which is what the second pass carries out.
+    async fn carry_out(&mut self, actions: Vec<QueueAction>) {
+        let mut pending = actions;
+        while !pending.is_empty() {
+            let batch = std::mem::take(&mut pending);
+            let mut gone: Vec<CallKey> = Vec::new();
+            self.carry_out_once(batch, &mut gone).await;
+            for call in gone {
+                let directory = self.directory().await;
+                let now = self.clock.now();
+                pending.extend(self.engine.leave(call, now, directory.as_ref()));
+            }
+        }
+        self.settle();
+    }
+
+    /// One batch of actions, collecting the callers whose mailbox is closed.
+    async fn carry_out_once(&mut self, actions: Vec<QueueAction>, gone: &mut Vec<CallKey>) {
+        let ring_ms = u64::from(self.engine.settings().agent_ring_secs) * 1000;
+        for action in actions {
+            match action {
+                QueueAction::StartHoldMusic { call, prompt } => {
+                    self.tell(call, CallInput::QueueHoldMusic { prompt }, gone)
+                        .await;
+                }
+                QueueAction::Announce {
+                    call,
+                    position,
+                    prompt,
+                } => {
+                    self.tell(call, CallInput::QueueAnnounce { position, prompt }, gone)
+                        .await;
+                }
+                QueueAction::Offer { call, agents } => {
+                    self.offer += 1;
+                    let generation = self.offer;
+                    tracing::info!(
+                        organisation = %self.tenant,
+                        queue = self.queue.as_str(),
+                        call = call.0,
+                        generation,
+                        agents = agents.len(),
+                        "offering the caller at the front of the queue to its free agents"
+                    );
+                    self.tell(
+                        call,
+                        CallInput::QueueOffer {
+                            generation,
+                            agents,
+                            ring_ms,
+                        },
+                        gone,
+                    )
+                    .await;
+                }
+                QueueAction::CancelOffer { call } => {
+                    // The generation being withdrawn is the one that is live; bumping after naming it
+                    // is what makes anything still to come from it stale.
+                    let generation = self.offer;
+                    self.offer += 1;
+                    self.tell(call, CallInput::QueueCancelOffer { generation }, gone)
+                        .await;
+                }
+                // **Nothing to send, because the joining has already happened.** The caller's actor rang
+                // the agents with `dial {on_answer: "bridge"}`, so the phone that answered was bridged
+                // onto the caller by siphon-sip itself the moment it picked up — which is also what told
+                // this queue the offer was answered. There is no second act of connecting them, and a
+                // verb here would be one the caller does not need. What is left is the bookkeeping.
+                QueueAction::Connect { call, agent } => {
+                    tracing::info!(
+                        organisation = %self.tenant,
+                        queue = self.queue.as_str(),
+                        call = call.0,
+                        agent = agent.as_str(),
+                        "a queued caller is connected to an agent"
+                    );
+                    self.callers.remove(&call);
+                }
+                QueueAction::Failover { call, reason } => {
+                    tracing::info!(
+                        organisation = %self.tenant,
+                        queue = self.queue.as_str(),
+                        call = call.0,
+                        %reason,
+                        "a queued caller leaves through the queue block's failover route"
+                    );
+                    self.tell(call, CallInput::QueueFailover { reason }, gone)
+                        .await;
+                    self.callers.remove(&call);
+                }
+                QueueAction::StartTimer { timer, after_ms } => {
+                    self.timers
+                        .insert(timer, Instant::now() + Duration::from_millis(after_ms));
+                }
+                QueueAction::CancelTimer { timer } => {
+                    self.timers.remove(&timer);
+                }
+            }
+        }
+    }
+
+    /// Send one caller something, noting them as gone if their mailbox is closed.
+    async fn tell(&mut self, call: CallKey, input: CallInput, gone: &mut Vec<CallKey>) {
+        let Some(mailbox) = self.callers.get(&call) else {
+            tracing::debug!(
+                queue = self.queue.as_str(),
+                call = call.0,
+                ?input,
+                "a queue action names a caller this queue no longer holds"
+            );
+            return;
+        };
+        if mailbox.send(input).await.is_err() {
+            // The call is over and its actor went without saying so, which is the one way a caller could
+            // be left in a line nothing takes them out of. See [`Self::carry_out`].
+            tracing::warn!(
+                queue = self.queue.as_str(),
+                call = call.0,
+                "a queued call's actor has gone without leaving the queue; taking the caller out of the \
+                 line so the callers behind them are not held up"
+            );
+            self.callers.remove(&call);
+            gone.push(call);
+        }
+    }
+
+    /// Keep the two things the loop waits on up to date: when to look at the agents again, and since
+    /// when there has been nothing at all to do.
+    fn settle(&mut self) {
+        if self.engine.waiting().is_empty() {
+            self.look_again_at = None;
+            if self.timers.is_empty() {
+                let _ = self.idle_since.get_or_insert_with(Instant::now);
+            } else {
+                self.idle_since = None;
+            }
+        } else {
+            self.idle_since = None;
+            let _ = self
+                .look_again_at
+                .get_or_insert_with(|| Instant::now() + LOOK_AGAIN_EVERY);
+        }
+    }
+
+    /// The timer that is due first, if any.
+    fn next_timer(&self) -> Option<Instant> {
+        self.timers.values().min().copied()
+    }
+
+    /// The timer due at or before `now`, taken out of the set.
+    fn take_due(&mut self, now: Instant) -> Option<QueueTimerId> {
+        let due = self
+            .timers
+            .iter()
+            .find(|(_, deadline)| **deadline <= now)
+            .map(|(timer, _)| *timer)?;
+        self.timers.remove(&due);
+        Some(due)
+    }
+}
+
+/// Drive one queue until its line has been empty long enough to retire it.
+async fn run(
+    mut task: QueueTask,
+    mut mailbox: mpsc::Receiver<Message>,
+    own: mpsc::Sender<Message>,
+    registry: Registry,
+) {
+    let key = (task.tenant.clone(), task.queue.clone());
+    tracing::debug!(
+        organisation = %task.tenant,
+        queue = task.queue.as_str(),
+        "a queue is running"
+    );
+    loop {
+        let retire_at = task.idle_since.map(|since| since + IDLE_GRACE);
+        tokio::select! {
+            message = mailbox.recv() => {
+                let Some(message) = message else { break };
+                let directory = task.directory().await;
+                let now = task.clock.now();
+                let actions = match message {
+                    Message::Join { call, inputs } => {
+                        task.callers.insert(call, inputs);
+                        task.idle_since = None;
+                        let actions = task.engine.join(call, now, directory.as_ref());
+                        tracing::info!(
+                            organisation = %task.tenant,
+                            queue = task.queue.as_str(),
+                            call = call.0,
+                            waiting = task.engine.waiting().len(),
+                            "a caller joined the queue"
+                        );
+                        actions
+                    }
+                    Message::Left { call } => {
+                        task.callers.remove(&call);
+                        task.engine.leave(call, now, directory.as_ref())
+                    }
+                    Message::OfferAnswered { call, generation, agent } => {
+                        if generation != task.offer {
+                            // The whole point of the counter. The offer this answer belongs to was
+                            // withdrawn — the caller's wait ran out, or they pressed the breakout key —
+                            // so the engine must not be told that a caller it no longer has is talking
+                            // to an agent, and the next caller in the line must not be held up by it.
+                            tracing::warn!(
+                                organisation = %task.tenant,
+                                queue = task.queue.as_str(),
+                                call = call.0,
+                                agent = agent.as_str(),
+                                generation,
+                                live = task.offer,
+                                "an agent answered an offer this queue had already withdrawn; it is \
+                                 not recorded as the queued caller being connected"
+                            );
+                            continue;
+                        }
+                        task.engine.offer_answered(call, agent, now, directory.as_ref())
+                    }
+                    Message::OfferFailed { call, generation } => {
+                        if generation != task.offer {
+                            tracing::debug!(
+                                queue = task.queue.as_str(),
+                                call = call.0,
+                                generation,
+                                live = task.offer,
+                                "an offer this queue had already withdrawn reports that it failed"
+                            );
+                            continue;
+                        }
+                        task.engine.offer_failed(call, now, directory.as_ref())
+                    }
+                    Message::AgentCallEnded { agent } => {
+                        task.engine.agent_call_ended(&agent, now, directory.as_ref())
+                    }
+                };
+                task.carry_out(actions).await;
+            }
+            () = sleep_until(task.next_timer()) => {
+                let Some(timer) = task.take_due(Instant::now()) else { continue };
+                let directory = task.directory().await;
+                let now = task.clock.now();
+                let actions = task.engine.timer_fired(timer, now, directory.as_ref());
+                task.carry_out(actions).await;
+            }
+            // Somebody may have registered since the line formed, which nothing on the control plane
+            // says. See [`LOOK_AGAIN_EVERY`].
+            () = sleep_until(task.look_again_at) => {
+                task.look_again_at = Some(Instant::now() + LOOK_AGAIN_EVERY);
+                let directory = task.directory().await;
+                let now = task.clock.now();
+                let actions = task.engine.agents_changed(now, directory.as_ref());
+                task.carry_out(actions).await;
+            }
+            () = sleep_until(retire_at) => break,
+        }
+    }
+    // Out of the registry only if the sender there is still this task's: a join that raced the retire
+    // may already have put a newer task's sender in its place, and removing that would leave the
+    // callers of a running queue unreachable.
+    let mut live = registry.lock().await;
+    if live
+        .get(&key)
+        .is_some_and(|messages| messages.same_channel(&own))
+    {
+        live.remove(&key);
+    }
+    drop(live);
+    drop(mailbox);
+    tracing::debug!(
+        organisation = %task.tenant,
+        queue = task.queue.as_str(),
+        "a queue with nobody in it has retired"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siphon_pbx_flow::directory::ExtensionState;
+    use siphon_pbx_flow::ids::PromptId;
+    use siphon_pbx_flow::queue::{
+        FailoverReason, QueueAnnouncements, QueueMember, QueueSettings, QueueStrategy,
+    };
+
+    const TENANT: &str = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b";
+
+    /// Hands out a directory a test can change while a queue is running, which is what lets an agent
+    /// turn up mid-wait: nothing on the control plane says one has, so the only way a queue can find
+    /// out is by reading again.
+    struct FakeDirectory {
+        directory: std::sync::Mutex<StaticDirectory>,
+        reads: AtomicU64,
+    }
+
+    impl FakeDirectory {
+        fn new(directory: StaticDirectory) -> Self {
+            Self {
+                directory: std::sync::Mutex::new(directory),
+                reads: AtomicU64::new(0),
+            }
+        }
+
+        /// Change what the next read answers.
+        fn change(&self, change: impl FnOnce(StaticDirectory) -> StaticDirectory) {
+            let mut held = self
+                .directory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *held = change(held.clone());
+        }
+    }
+
+    impl QueueDirectory for FakeDirectory {
+        fn load<'a>(&'a self, _tenant: &'a TenantId, _now: jiff::Timestamp) -> DirectoryFuture<'a> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let directory = self
+                .directory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            Box::pin(async move { Ok(directory) })
+        }
+    }
+
+    /// A clock that moves with the test's own, which is what the engine needs rather than a convenience.
+    ///
+    /// **A frozen clock makes a queue stand still and it does not look like it.** Every rest the engine
+    /// keeps is a timestamp — an agent rested until `now + the retry pause`, an agent wrapping up until
+    /// `now + the wrap-up` — and it compares them against the `now` it is handed. Fed the same instant
+    /// for ever, an agent who was rested a second ago is still resting, so the recheck the engine asks
+    /// for finds nobody free, asks for another, and the caller waits out the maximum while a free phone
+    /// sits there. Written down because it cost a test: the stale-answer case below needs a second offer
+    /// to the same agent, and with a fixed clock there never was one.
+    struct TickingClock {
+        base: jiff::Timestamp,
+        origin: Instant,
+    }
+
+    impl TickingClock {
+        /// Built inside the runtime, so `Instant::now()` is the test's paused clock.
+        fn new() -> Self {
+            Self {
+                base: "2026-10-06T09:00:00Z"
+                    .parse()
+                    .unwrap_or(jiff::Timestamp::UNIX_EPOCH),
+                origin: Instant::now(),
+            }
+        }
+    }
+
+    impl Clock for TickingClock {
+        fn now(&self) -> jiff::Timestamp {
+            let elapsed = i64::try_from(self.origin.elapsed().as_millis()).unwrap_or(i64::MAX);
+            self.base
+                .checked_add(jiff::SignedDuration::from_millis(elapsed))
+                .unwrap_or(self.base)
+        }
+    }
+
+    fn settings(strategy: QueueStrategy, members: &[&str]) -> QueueSettings {
+        QueueSettings {
+            name: "Sales".to_owned(),
+            strategy,
+            max_wait_secs: 60,
+            join_when_empty: true,
+            leave_when_empty: false,
+            hold_music: Some(PromptId::from("hold")),
+            announcements: None,
+            agent_ring_secs: 20,
+            agent_retry_secs: 5,
+            wrap_up_secs: 15,
+            members: members
+                .iter()
+                .map(|extension| QueueMember {
+                    extension: ExtensionId::from(*extension),
+                    priority: 1,
+                    dynamic: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// A deployment with one queue, whose members are registered unless `away` names them.
+    fn a_queue(settings: QueueSettings, away: &[&str]) -> (Arc<Queues>, Arc<FakeDirectory>) {
+        let mut directory = StaticDirectory::new().with_queue("sales", settings.clone());
+        for member in &settings.members {
+            let state = if away.contains(&member.extension.as_str()) {
+                ExtensionState::Unavailable
+            } else {
+                ExtensionState::Available
+            };
+            directory = directory.with_extension_state(member.extension.clone(), state);
+        }
+        let source = Arc::new(FakeDirectory::new(directory));
+        let queues = Arc::new(Queues::new(
+            Arc::clone(&source) as Arc<dyn QueueDirectory>,
+            Arc::new(TickingClock::new()),
+        ));
+        (queues, source)
+    }
+
+    /// Everything a caller was told, up to the moment nothing more arrives.
+    async fn told(mailbox: &mut mpsc::Receiver<CallInput>) -> Vec<CallInput> {
+        let mut seen = Vec::new();
+        while let Ok(Some(input)) =
+            tokio::time::timeout(Duration::from_millis(50), mailbox.recv()).await
+        {
+            seen.push(input);
+        }
+        seen
+    }
+
+    fn tenant() -> TenantId {
+        TenantId::new(TENANT)
+    }
+
+    /// The generation of the offer in `told`, if there is one.
+    fn offered(told: &[CallInput]) -> Option<(u64, Vec<String>)> {
+        told.iter().find_map(|input| match input {
+            CallInput::QueueOffer {
+                generation, agents, ..
+            } => Some((
+                *generation,
+                agents
+                    .iter()
+                    .map(|agent| agent.as_str().to_owned())
+                    .collect(),
+            )),
+            _ => None,
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_joining_is_told_to_play_hold_music_and_to_ring_the_free_agents() {
+        let (queues, _) = a_queue(settings(QueueStrategy::RingAll, &["201", "202"]), &[]);
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let told = told(&mut mailbox).await;
+        assert!(
+            told.contains(&CallInput::QueueHoldMusic {
+                prompt: PromptId::from("hold")
+            }),
+            "{told:?}"
+        );
+        let (generation, agents) = offered(&told).expect("an offer");
+        assert_eq!(generation, 1);
+        assert_eq!(agents, vec!["201".to_owned(), "202".to_owned()]);
+        // The ring is the queue's own, so a caller is not rung at an agent for longer than the queue
+        // says. Carried per offer because that is the only place the actor can read it.
+        assert!(
+            told.iter().any(|input| matches!(
+                input,
+                CallInput::QueueOffer {
+                    ring_ms: 20_000,
+                    ..
+                }
+            )),
+            "{told:?}"
+        );
+        waiting.left().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_registered_leaves_the_caller_waiting_and_rings_nobody() {
+        // `join_when_empty` is true, so the caller is admitted — and must not be offered to an agent
+        // whose phone is not registered, because a dial at one reaches nothing.
+        let (queues, _) = a_queue(settings(QueueStrategy::Linear, &["201"]), &["201"]);
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let told = told(&mut mailbox).await;
+        assert_eq!(offered(&told), None, "{told:?}");
+        assert!(
+            told.contains(&CallInput::QueueHoldMusic {
+                prompt: PromptId::from("hold")
+            }),
+            "the caller still waits with hold music: {told:?}"
+        );
+        waiting.left().await;
+    }
+
+    /// The caller's wait runs out while an agent's phone is ringing: the offer is withdrawn first and
+    /// the failover follows, in that order, on the one mailbox.
+    ///
+    /// **The order is the whole assertion.** The actor stops the phones when it is told to withdraw the
+    /// offer, and it may only take the failover port once that has been settled; a failover delivered
+    /// first would be a caller leaving the line with the agents still ringing, which is the fault this
+    /// feature exists to not have.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_that_runs_out_withdraws_the_offer_before_the_failover() {
+        let mut settings = settings(QueueStrategy::Linear, &["201"]);
+        settings.max_wait_secs = 30;
+        // Longer than the wait, so the ring is still under way when the maximum passes. That is the
+        // race, and a ring shorter than the wait would never produce it.
+        settings.agent_ring_secs = 120;
+        let (queues, _) = a_queue(settings, &[]);
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let _waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let joined = told(&mut mailbox).await;
+        let (generation, _) = offered(&joined).expect("an offer");
+
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let after = told(&mut mailbox).await;
+        let order: Vec<&CallInput> = after
+            .iter()
+            .filter(|input| {
+                matches!(
+                    input,
+                    CallInput::QueueCancelOffer { .. } | CallInput::QueueFailover { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                &CallInput::QueueCancelOffer { generation },
+                &CallInput::QueueFailover {
+                    reason: FailoverReason::MaxWait
+                },
+            ],
+            "the offer is withdrawn before the caller leaves: {after:?}"
+        );
+    }
+
+    /// An agent answering an offer the queue has already withdrawn is not recorded as the caller being
+    /// connected — and the proof is that the same report **is** acted on when it carries the live
+    /// generation.
+    ///
+    /// **The shape is the whole of why the counter exists, and the obvious shape does not need it.** When
+    /// the caller leaves the line the engine has already taken the waiter out, so `offer_answered` finds
+    /// nothing and the engine drops a late answer by itself — a test of that passes with this guard
+    /// deleted, which is how a decorative guard gets written. What the engine cannot tell apart is **two
+    /// offers for the same caller to the same agent**: a ring that times out, the agent rested and then
+    /// offered again. The engine checks the waiter's current offer and that agent is in it, so a late
+    /// answer from the first ring is accepted against the second — and the caller is recorded as
+    /// connected to an agent whose phone was CANCELled and is sitting idle. Only the generation
+    /// distinguishes them, which is measured here by deleting the check and watching this fail.
+    ///
+    /// The caller is still in the line afterwards, and the maximum wait is what proves it: a caller the
+    /// queue had recorded as connected is out of the line and never hears from it again.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_from_a_withdrawn_offer_is_dropped_while_a_live_one_connects() {
+        let mut twice_offered = settings(QueueStrategy::Linear, &["201"]);
+        twice_offered.max_wait_secs = 60;
+        twice_offered.agent_ring_secs = 20;
+        twice_offered.agent_retry_secs = 1;
+        let (queues, _) = a_queue(twice_offered, &[]);
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let (first_offer, _) = offered(&told(&mut mailbox).await).expect("the first offer");
+
+        // The ring times out and the offer is withdrawn. Two advances rather than one, because the rest
+        // the engine asks for is timed from the moment the host carries it out: a single jump past both
+        // would set the recheck a second after the jump, not during it.
+        tokio::time::advance(Duration::from_secs(21)).await;
+        let withdrawn = told(&mut mailbox).await;
+        assert!(
+            withdrawn.contains(&CallInput::QueueCancelOffer {
+                generation: first_offer
+            }),
+            "the ring timed out, so the offer is withdrawn: {withdrawn:?}"
+        );
+
+        // The agent's second of rest passes and the same caller is offered to the same agent again.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let (second_offer, agents) = offered(&told(&mut mailbox).await).expect("the second offer");
+        assert_eq!(agents, vec!["201".to_owned()]);
+        assert_ne!(first_offer, second_offer);
+
+        // The phone of the FIRST ring answers, late. Nothing but the generation says which ring it
+        // belongs to: the agent is the second ring's agent too.
+        waiting
+            .offer_answered(first_offer, ExtensionId::from("201"))
+            .await;
+        let _ = told(&mut mailbox).await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let after = told(&mut mailbox).await;
+        assert!(
+            after.contains(&CallInput::QueueFailover {
+                reason: FailoverReason::MaxWait
+            }),
+            "the caller was still in the line, so the stale answer was not taken for a connection: \
+             {after:?}"
+        );
+
+        // The control: the same report, carrying the generation of the offer that is live, really does
+        // connect. A second caller joining afterwards is offered 202 and not 201, because 201 is on a
+        // call — which is only true if the answer was acted on.
+        let (queues, _) = a_queue(settings(QueueStrategy::Linear, &["201", "202"]), &[]);
+        let (first, mut first_mailbox) = mpsc::channel(32);
+        let answering = queues
+            .join(&tenant(), &QueueId::from("sales"), first)
+            .await
+            .expect("the caller joins");
+        let (live, agents) = offered(&told(&mut first_mailbox).await).expect("an offer");
+        assert_eq!(agents, vec!["201".to_owned()]);
+        answering
+            .offer_answered(live, ExtensionId::from("201"))
+            .await;
+        let (second, mut second_mailbox) = mpsc::channel(32);
+        let next = queues
+            .join(&tenant(), &QueueId::from("sales"), second)
+            .await
+            .expect("the caller joins");
+        assert_eq!(
+            offered(&told(&mut second_mailbox).await).map(|(_, agents)| agents),
+            Some(vec!["202".to_owned()]),
+            "201 is talking to the first caller, so the next caller gets 202"
+        );
+        next.left().await;
+    }
+
+    /// An offer nobody takes rests that agent and the next one is tried, with no caller left waiting on
+    /// a phone that has stopped ringing.
+    #[tokio::test(start_paused = true)]
+    async fn an_offer_that_fails_moves_on_to_the_next_agent() {
+        let (queues, _) = a_queue(settings(QueueStrategy::Linear, &["201", "202"]), &[]);
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let (generation, agents) = offered(&told(&mut mailbox).await).expect("an offer");
+        assert_eq!(agents, vec!["201".to_owned()]);
+        waiting.offer_failed(generation).await;
+        assert_eq!(
+            offered(&told(&mut mailbox).await).map(|(_, agents)| agents),
+            Some(vec!["202".to_owned()])
+        );
+        waiting.left().await;
+    }
+
+    /// A caller the queue admits with nobody staffing it is sent straight to the failover route when the
+    /// queue says so, rather than waiting out the maximum.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_nobody_staffs_turns_the_caller_away_at_once_when_configured_to() {
+        let mut closed = settings(QueueStrategy::Linear, &["201"]);
+        closed.join_when_empty = false;
+        let (queues, _) = a_queue(closed, &["201"]);
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let _waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        assert_eq!(
+            told(&mut mailbox).await,
+            vec![CallInput::QueueFailover {
+                reason: FailoverReason::Empty
+            }]
+        );
+    }
+
+    /// An announcement reaches the caller with the place it could not speak carried beside the prompt,
+    /// so the call's own log can record it.
+    #[tokio::test(start_paused = true)]
+    async fn an_announcement_carries_its_prompt_and_the_callers_place() {
+        let mut announcing = settings(QueueStrategy::Linear, &["201"]);
+        announcing.announcements = Some(QueueAnnouncements {
+            every_secs: 10,
+            position: true,
+            prompt: Some(PromptId::from("thanks")),
+        });
+        // Nobody free, so the caller stays at the front long enough to be announced to.
+        let (queues, _) = a_queue(announcing, &["201"]);
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let _waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let _ = told(&mut mailbox).await;
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(
+            told(&mut mailbox)
+                .await
+                .contains(&CallInput::QueueAnnounce {
+                    position: Some(1),
+                    prompt: Some(PromptId::from("thanks")),
+                })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_that_does_not_exist_refuses_the_join() {
+        let (queues, _) = a_queue(settings(QueueStrategy::Linear, &["201"]), &[]);
+        let (inputs, _mailbox) = mpsc::channel(32);
+        let error = queues
+            .join(&tenant(), &QueueId::from("support"), inputs)
+            .await
+            .expect_err("no such queue");
+        assert!(
+            matches!(error, siphon_pbx_core::Error::NotFound(_)),
+            "{error}"
+        );
+    }
+
+    /// A queue nobody is waiting in retires, and the process holds nothing for it afterwards.
+    ///
+    /// The steady-state leak test this crate asks of every per-call store, one level up.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_queue_retires_and_the_process_holds_nothing() {
+        let (queues, _) = a_queue(settings(QueueStrategy::Linear, &["201"]), &[]);
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        let _ = told(&mut mailbox).await;
+        assert_eq!(queues.running().await, 1);
+        waiting.left().await;
+        // Drained first, so the task has really taken the caller out of the line before time moves: the
+        // idle grace is counted from the moment the line emptied, and advancing before that is processed
+        // would start it after the advance rather than before it.
+        let _ = told(&mut mailbox).await;
+        // Past the idle grace, with nothing timed: the task goes and takes its registry entry with it.
+        tokio::time::advance(IDLE_GRACE + Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            queues.running().await,
+            0,
+            "a deployment with every line empty holds no queue"
+        );
+    }
+
+    /// A caller whose actor has gone is taken out of the line, so the caller behind them is offered an
+    /// agent instead of waiting out a maximum behind somebody nothing can reach.
+    ///
+    /// The only way this happens is a call task that was aborted — every ordinary ending leaves the queue
+    /// — but the cost is borne by the *other* callers, which is what makes it worth handling rather than
+    /// leaving to the maximum wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_whose_call_has_gone_stops_holding_the_line_up() {
+        // One agent, so only the front of the line can be offered anybody: the second caller being
+        // offered is possible only once the first is out of the way. The maximum wait is two hours,
+        // which is what the caller behind would otherwise be waiting.
+        let mut long_wait = settings(QueueStrategy::Linear, &["201"]);
+        long_wait.max_wait_secs = 7200;
+        long_wait.agent_ring_secs = 5;
+        long_wait.agent_retry_secs = 1;
+        let (queues, _) = a_queue(long_wait, &[]);
+        let (first, mut first_mailbox) = mpsc::channel(32);
+        let _abandoned = queues
+            .join(&tenant(), &QueueId::from("sales"), first)
+            .await
+            .expect("the first caller joins");
+        assert!(
+            offered(&told(&mut first_mailbox).await).is_some(),
+            "the first caller is at the front and is offered the agent"
+        );
+        let (second, mut second_mailbox) = mpsc::channel(32);
+        let behind = queues
+            .join(&tenant(), &QueueId::from("sales"), second)
+            .await
+            .expect("the second caller joins");
+        assert_eq!(
+            offered(&told(&mut second_mailbox).await),
+            None,
+            "the second caller waits behind the first"
+        );
+
+        // The first caller's actor goes without saying so, which is what an aborted task looks like.
+        drop(first_mailbox);
+        // A closed mailbox is noticed when something is sent to it, and the ring timing out is the next
+        // thing the queue sends that caller. Two advances with a drain between them, because the rest
+        // the agent takes is timed from the moment the host carries it out: jumping past both at once
+        // would put the recheck after the jump rather than inside it.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let _ = told(&mut second_mailbox).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            offered(&told(&mut second_mailbox).await).map(|(_, agents)| agents),
+            Some(vec!["201".to_owned()]),
+            "the caller behind is offered the agent once the abandoned caller is out of the line"
+        );
+        behind.left().await;
+    }
+
+    /// A caller joining a queue whose task has just retired gets a new one rather than an error.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_whose_task_retired_is_started_again_by_the_next_caller() {
+        let (queues, _) = a_queue(settings(QueueStrategy::Linear, &["201"]), &[]);
+        let (first, mut first_mailbox) = mpsc::channel(32);
+        let waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), first)
+            .await
+            .expect("the caller joins");
+        let _ = told(&mut first_mailbox).await;
+        waiting.left().await;
+        let _ = told(&mut first_mailbox).await;
+        tokio::time::advance(IDLE_GRACE + Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+
+        let (second, mut second_mailbox) = mpsc::channel(32);
+        let again = queues
+            .join(&tenant(), &QueueId::from("sales"), second)
+            .await
+            .expect("the next caller joins a queue that had retired");
+        assert!(offered(&told(&mut second_mailbox).await).is_some());
+        again.left().await;
+    }
+
+    /// An agent who registers while somebody waits is offered that caller, rather than the caller
+    /// waiting out the whole maximum.
+    ///
+    /// **This is the one thing the engine cannot do for itself**, and the reason the host looks again on
+    /// a tick: the engine wakes itself only for an agent it already knows is resting, and nothing on the
+    /// control plane says a phone has registered. With the tick removed the first assertion still holds
+    /// and the second fails, which is what was watched.
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_who_turns_up_while_somebody_waits_is_offered_the_caller() {
+        let mut only_201 = settings(QueueStrategy::Linear, &["201"]);
+        only_201.max_wait_secs = 600;
+        let (queues, source) = a_queue(only_201, &["201"]);
+        let (inputs, mut mailbox) = mpsc::channel(32);
+        let waiting = queues
+            .join(&tenant(), &QueueId::from("sales"), inputs)
+            .await
+            .expect("the caller joins");
+        assert_eq!(
+            offered(&told(&mut mailbox).await),
+            None,
+            "201's phone is not registered, so there is nobody to ring"
+        );
+
+        source.change(|directory| directory.with_extension_state("201", ExtensionState::Available));
+        tokio::time::advance(LOOK_AGAIN_EVERY + SNAPSHOT_GOOD_FOR + Duration::from_secs(1)).await;
+        assert_eq!(
+            offered(&told(&mut mailbox).await).map(|(_, agents)| agents),
+            Some(vec!["201".to_owned()]),
+            "the queue looked again and found 201"
+        );
+        waiting.left().await;
+    }
+}

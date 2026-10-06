@@ -689,7 +689,9 @@ fn needs_the_organisations_own_data(code: IssueCode) -> bool {
         // the directory.
         | IssueCode::BotUnderATranscript
         | IssueCode::BotUnderARecording
-        | IssueCode::QueueIsSimulatorOnly => false,
+        // The caller's place in a queue's line not being read out is a fact about this release's prompt
+        // library, not about the organisation's data: it is the queue's own setting either way.
+        | IssueCode::QueuePositionIsNotSpoken => false,
     }
 }
 
@@ -1533,7 +1535,7 @@ mod tests {
             IssueCode::InstantCycle,
             IssueCode::OutOfRange,
             IssueCode::MixedDirections,
-            IssueCode::QueueIsSimulatorOnly,
+            IssueCode::QueuePositionIsNotSpoken,
             IssueCode::NoExtensions,
             IssueCode::NoTrunks,
         ] {

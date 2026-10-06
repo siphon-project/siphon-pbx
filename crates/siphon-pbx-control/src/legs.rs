@@ -87,6 +87,44 @@ impl Legs {
         }
     }
 
+    /// Note that every leg still ringing was stopped, and say how many were.
+    ///
+    /// **For a dial this side gave up on, whose branch reports lose a race with the call's own end.**
+    /// `cancel_dial` CANCELs each phone and siphon-sip reports each as a branch that failed `cancelled`,
+    /// so the outcome does arrive — but it arrives on the mailbox *behind* the queue's own "this caller
+    /// now leaves by the failover route", and a flow whose failover hangs up ends the call before the
+    /// actor has read that far. The leg is then written out as still ringing: a row in the call log that
+    /// says a phone was left alerting on a call that is over, which is the one thing it is not.
+    ///
+    /// Said from this side's own knowledge rather than from the event, which is sound because an accepted
+    /// `cancel_dial` *is* the knowledge: siphon-sip holds its reply until the dial has ended, and the
+    /// phone's 487 is what ends it. A report that does arrive in time still wins — [`Self::ended`] keeps
+    /// the first outcome — so this only ever fills in what the race would have left blank.
+    pub fn all_ringing_cancelled(&mut self, at: jiff::Timestamp) -> usize {
+        let open: Vec<String> = self
+            .order
+            .iter()
+            .filter(|leg_id| {
+                self.legs
+                    .get(*leg_id)
+                    .is_some_and(|leg| leg.ended.is_none())
+            })
+            .cloned()
+            .collect();
+        for leg_id in &open {
+            self.ended(
+                leg_id,
+                LegEnd {
+                    outcome: LegOutcome::Cancelled,
+                    code: None,
+                    reason: None,
+                    at,
+                },
+            );
+        }
+        open.len()
+    }
+
     /// The address-of-record of the leg that answered, when one has.
     pub fn answered_aor(&self) -> Option<&str> {
         self.order

@@ -165,11 +165,16 @@ stack test restarts siphon-sip the way a crash would and checks that.
 
 siphon-sip 1.9.0 takes calls and registrations with no routing script and anchors a handed-over call's
 media on siphon-rtp, so a flow answers the caller and plays prompts to it. What the control plane still
-does not do: ring a phone while keeping the caller unanswered and in the controller's hands, relay a
-phone's hold on a controlled call, record, and drive a queue. Until those land, a step that needs one is
-reported to the flow as a command the connected siphon-sip could not carry out, and the call ends as a
-flow error its trace explains. Nothing here pretends otherwise: no answering callers first to imitate a
-dial, and no 200 with nothing behind it.
+does not do: relay a phone's hold on a controlled call, and conference three parties. Until those land, a
+step that needs one is reported to the flow as a command the connected siphon-sip could not carry out, and
+the call ends as a flow error its trace explains. Nothing here pretends otherwise: no answering callers
+first to imitate a dial, and no 200 with nothing behind it.
+
+Ringing a phone for an unanswered caller landed in 1.11.1 (`dial {on_answer}`), recording in 1.10.0, and
+the last thing a queue was waiting on — stopping a ring without ending the caller — in 1.13.0
+(`cancel_dial`). **No flow command maps to an unsupported step in this release**, which is why
+`siphon_pbx_flow_steps_unsupported_total` reads zero on a healthy deployment rather than being a counter
+nobody looks at.
 
 On siphon-sip 1.9.0 that means:
 - a number no flow owns gets 404 where the call came from a peer this system has a relationship with —
@@ -191,8 +196,9 @@ On siphon-sip 1.9.0 that means:
 - a flow that hangs up before answering gets 480, not a 6xx, so a trunk can still try elsewhere;
 - an announcement or an IVR menu answers the call (200), plays its prompt on the media anchored at the
   engine, and an IVR menu branches on the key the caller presses;
-- a step that needs a live queue gets 500, and the call's trace names the
-  missing capability;
+- a caller reaches a queue, waits in it with looping hold music, and is bridged onto the agent who
+  answers; the caller's maximum wait and the breakout key both stop the agents' phones ringing first
+  (`cancel_dial`, siphon-sip 1.13.0) so that nobody is joined to a caller who has left the line;
 - a call that arrives while siphon-pbx is not connected is left to siphon-sip's own control-loss policy.
 
 Phones register through the credential view above; over TLS, they reach the stack through the TLS proxy
@@ -519,6 +525,21 @@ timestamped events (a key was pressed, a phone answered, a timer fired) and answ
 (answer, play, ring, record, join a queue, start a timer, hang up). A call queue is shared by every call
 waiting in it, so it has its own engine of the same kind: callers in line, agents offered the caller at
 the front.
+
+Live, that engine gets a host of its own — one task per organisation-and-queue, started when the first
+caller joins and retired once the line has been empty for a while. **It drives no call.** The engine
+answers with actions naming a caller, the host sends each to that caller's own actor, and the actor issues
+the verb and reports back what became of it: the actor stays the single owner of its call's state, and the
+queue's view of its agents follows what really happened on the wire. The one piece of arbitration that
+cannot live in the queue lives in the actor: a caller whose wait runs out while an agent's phone is
+ringing has its failover **held** until that ring has settled, so an agent who answers in the same
+instant gets the caller rather than talking into the voicemail the caller was about to reach.
+
+A queue's periodic announcement plays its prompt; the caller's place in the line is recorded against the
+call and **not read out**, because speaking a number needs number audio this release does not have, and
+the validator warns at publish time wherever a queue asks for it. A dynamic member takes calls only while
+logged in to the queue, and there is no way to log in to one yet, so a queue of dynamic members rings
+nobody on a live call.
 
 - the **live** adapter maps commands to control-plane verbs and control-plane events back to engine
   events;
