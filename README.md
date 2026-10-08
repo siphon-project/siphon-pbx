@@ -119,6 +119,10 @@ The server keeps its own `deploy/.env`, which holds its address and its settings
 what is copied, so a deploy cannot overwrite it. The script's header lists what to put in it the first
 time, and refuses to run without it.
 
+That file also decides whether the voice runtime is deployed. When its `COMPOSE_FILE` names
+`docker-compose.voice.yml`, the script builds the runtime image as well and ships it whenever the server
+does not already hold that build; when it does not, nothing about the runtime is built or copied.
+
 Two things it will tell you rather than let you find out later: the media engine publishes amd64 images
 only, so an arm64 host cannot run this stack; and starting restarts the SIP service even when only the
 application changed, because the configuration is re-rendered on every start, so phones re-register

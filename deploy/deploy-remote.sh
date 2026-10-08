@@ -28,6 +28,16 @@
 # The .env holds secrets, lives only on the server, and is never in the repo or in this archive.
 # This script does not touch it.
 #
+# To run voice bots on the host itself, name the voice layer in the server's COMPOSE_FILE, after the
+# telephony layer:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.telephony.yml:docker-compose.voice.yml:docker-compose.tls.yml
+#
+# This script reads that line. When the voice layer is named it builds the voice runtime image here
+# too and ships it with the rest; when it is not, nothing about the runtime is built or copied.
+# SIPHON_PBX_VOICE_LOCAL_MODELS=1 in the same file builds it with the models that run in its own
+# process, which is gigabytes larger.
+#
 # The host needs docker and the compose plugin, ports 80 and 443 open to the world for
 # certificates, 5061 for TLS phones, and whatever UDP media window you configure.
 
@@ -68,6 +78,27 @@ LOCAL_ARCH=$(uname -m)
 ssh "$TARGET" 'command -v docker >/dev/null' || die "docker is not on the host"
 ssh "$TARGET" "sudo test -f $REMOTE_DIR/deploy/.env" || die "$REMOTE_DIR/deploy/.env is missing; see the header of this script"
 
+# ---------------------------------------------------------------------------
+# The voice runtime is a second image, and the stack is started with --no-build,
+# so a host whose COMPOSE_FILE names the voice layer runs whatever runtime image
+# was last loaded onto it. Unless it is shipped here, a change to the runtime
+# never arrives and a host enabling the layer for the first time has no image to
+# start at all. The server's own settings decide, since they are what compose
+# will read.
+# ---------------------------------------------------------------------------
+REMOTE_COMPOSE_FILE=$(ssh "$TARGET" "sudo grep -oP '(?<=^COMPOSE_FILE=).*' $REMOTE_DIR/deploy/.env" || true)
+VOICE=no
+case ":$REMOTE_COMPOSE_FILE:" in
+    *:docker-compose.voice.yml:*) VOICE=yes ;;
+esac
+VOICE_LOCAL_MODELS=$(ssh "$TARGET" "sudo grep -oP '(?<=^SIPHON_PBX_VOICE_LOCAL_MODELS=).*' $REMOTE_DIR/deploy/.env" || true)
+VOICE_LOCAL_MODELS=${VOICE_LOCAL_MODELS:-0}
+if [ "$VOICE" = yes ]; then
+    echo "the host runs the voice layer (local models: $VOICE_LOCAL_MODELS); its runtime image ships too"
+else
+    echo "the host does not name the voice layer; the voice runtime is not built or shipped"
+fi
+
 WORK=$(mktemp -d)
 CHECKOUT="$WORK/src"
 # The checkout is a git worktree, so removing the directory is not enough: git keeps its own record
@@ -98,6 +129,30 @@ LAYERS=$(docker image inspect "siphon-pbx:$SHORT" --format '{{range .RootFS.Laye
 say "copying to $TARGET ($(du -h "$WORK/image.tar" | cut -f1))"
 scp -q "$WORK/image.tar" "$TARGET:/tmp/siphon-pbx-$SHORT.tar"
 scp -q "$WORK/deploy.tar" "$TARGET:/tmp/deploy-$SHORT.tar"
+
+# ---------------------------------------------------------------------------
+# The voice runtime, from the same clean checkout. It changes far less often
+# than the application and is the larger image, so it is copied only when the
+# host does not already hold these exact layers. A rebuild of unchanged inputs
+# comes out of the build cache with the same layers; a machine with no cache
+# builds new ones and ships them, which costs a copy and is never wrong.
+# ---------------------------------------------------------------------------
+SHIP_VOICE=no
+KEPT_VOICE=no
+if [ "$VOICE" = yes ]; then
+    say "building siphon-pbx-voice-runtime:$SHORT from the same checkout"
+    docker build --build-arg "WITH_LOCAL_MODELS=$VOICE_LOCAL_MODELS" --tag "siphon-pbx-voice-runtime:$SHORT" "$CHECKOUT/deploy/voice-runtime"
+    VOICE_LAYERS=$(docker image inspect "siphon-pbx-voice-runtime:$SHORT" --format '{{range .RootFS.Layers}}{{println .}}{{end}}')
+    HELD_VOICE_LAYERS=$(ssh "$TARGET" "sudo docker image inspect siphon-pbx-voice-runtime:local --format '{{range .RootFS.Layers}}{{println .}}{{end}}' 2>/dev/null" || true)
+    if [ "$VOICE_LAYERS" = "$HELD_VOICE_LAYERS" ]; then
+        echo "the host already holds this voice runtime; not copying it again"
+    else
+        SHIP_VOICE=yes
+        docker save --output "$WORK/voice.tar" "siphon-pbx-voice-runtime:$SHORT"
+        say "copying the voice runtime to $TARGET ($(du -h "$WORK/voice.tar" | cut -f1))"
+        scp -q "$WORK/voice.tar" "$TARGET:/tmp/siphon-pbx-voice-runtime-$SHORT.tar"
+    fi
+fi
 
 # ---------------------------------------------------------------------------
 # Back up before anything changes. A release may carry a database migration and
@@ -133,6 +188,20 @@ say "installing the deploy files"
 ssh "$TARGET" "sudo tar -xf /tmp/deploy-$SHORT.tar -C $REMOTE_DIR"
 ssh "$TARGET" "sudo docker tag siphon-pbx:$SHORT siphon-pbx:local"
 
+if [ "$SHIP_VOICE" = yes ]; then
+    say "loading the voice runtime"
+    ssh "$TARGET" "sudo docker load --input /tmp/siphon-pbx-voice-runtime-$SHORT.tar"
+    LOADED_VOICE_LAYERS=$(ssh "$TARGET" "sudo docker image inspect siphon-pbx-voice-runtime:$SHORT --format '{{range .RootFS.Layers}}{{println .}}{{end}}'")
+    [ "$VOICE_LAYERS" = "$LOADED_VOICE_LAYERS" ] || die "the loaded voice runtime does not match what was built here"
+    echo "layers match the local build"
+    # Kept under a name of its own before :local moves, so a rollback of the runtime is one retag
+    # away as the application's is. Nothing to keep on a host enabling the layer for the first time.
+    if ssh "$TARGET" "sudo docker tag siphon-pbx-voice-runtime:local siphon-pbx-voice-runtime:before-$SHORT 2>/dev/null"; then
+        KEPT_VOICE=yes
+    fi
+    ssh "$TARGET" "sudo docker tag siphon-pbx-voice-runtime:$SHORT siphon-pbx-voice-runtime:local"
+fi
+
 # ---------------------------------------------------------------------------
 # Starting. Note this restarts the SIP service even when only the application
 # changed, because the config is re-rendered on every start and the SIP service
@@ -157,7 +226,17 @@ if [ -n "$PUBLIC_URL" ]; then
 fi
 
 say "cleaning up"
-ssh "$TARGET" "rm -f /tmp/siphon-pbx-$SHORT.tar /tmp/deploy-$SHORT.tar"
+ssh "$TARGET" "rm -f /tmp/siphon-pbx-$SHORT.tar /tmp/deploy-$SHORT.tar /tmp/siphon-pbx-voice-runtime-$SHORT.tar"
+
+if [ "$SHIP_VOICE" = yes ] && [ "$KEPT_VOICE" = yes ]; then
+    cat <<EOF
+
+A new voice runtime went out with this deploy. To put the previous one back:
+
+  ssh $TARGET 'sudo docker tag siphon-pbx-voice-runtime:before-$SHORT siphon-pbx-voice-runtime:local'
+  ssh $TARGET 'cd $REMOTE_DIR/deploy && sudo docker compose up -d --no-build'
+EOF
+fi
 
 cat <<EOF
 

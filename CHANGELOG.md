@@ -33,6 +33,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   A step on a call with no audio yet now takes its next port and the copy starts the moment the call is
   answered, before the greeting plays. A copy the engine really refuses is not asked for again.
 
+- **`deploy/deploy-remote.sh` ships the voice runtime to a host that runs it.** The stack is started
+  without building, and the script built and copied the application image alone, so a host whose
+  `COMPOSE_FILE` names the voice layer kept whatever runtime image had last been loaded onto it by
+  hand: a change to the runtime never arrived, and a host enabling the layer for the first time had
+  no image to start. The script now reads the server's own `COMPOSE_FILE`; when the voice layer is
+  named it builds the runtime from the same clean checkout (with the local models if the server's
+  `SIPHON_PBX_VOICE_LOCAL_MODELS` asks for them), copies it only when the host does not already hold
+  those layers, checks the loaded layers against the build and keeps the previous runtime tagged for
+  a rollback. A host that does not name the layer is deployed exactly as before.
+
 - **A model for the flow copilot can be set up in the console.** The copilot takes only a model set up
   for drafting call flows, and the AI providers page offered a recogniser or a language model and
   nothing else, so the Copilot tab said no model was set up beside a provider listed as able to serve
