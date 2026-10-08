@@ -1405,6 +1405,7 @@ mod tests {
             &["sip:202@office.test".to_owned()],
             20_000,
             &[],
+            None,
             WhenAnswered::BridgeWithoutARingback,
         );
         assert_eq!(offered["on_answer"], serde_json::json!("bridge"));
@@ -1418,6 +1419,7 @@ mod tests {
             &["sip:202@office.test".to_owned()],
             20_000,
             &[],
+            None,
             WhenAnswered::BridgeOntoTheCallersAnchor,
         );
         assert_eq!(rung["ringback"], serde_json::json!(true));

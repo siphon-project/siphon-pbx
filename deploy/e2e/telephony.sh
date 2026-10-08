@@ -5146,6 +5146,7 @@ if ! docker run --rm $(sipp_network) \
   docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
   fail "a queued caller was not bridged onto the agent who answered"
 fi
+phone_passed "$queue_agent_container" "an agent rung by a queue is shown the caller at the organisation's domain"
 docker rm --force "$queue_agent_container" >/dev/null 2>&1 || true
 record="$(call_record "$call_id")"
 jq -e --arg flow "$answered_queue_flow" --arg agent "$queue_agent" '.flow_id == $flow

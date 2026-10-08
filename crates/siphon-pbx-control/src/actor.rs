@@ -1353,12 +1353,16 @@ impl Calling<'_> {
         self.ringing = agents;
         self.placing_a_dial(Dialling::QueueOffer);
         let dialled = aors.join(", ");
+        // An agent's phone is shown the queued caller the way any rung phone is. This is a bridging
+        // dial, the one path on which siphon-sip once presented the caller's own From host.
+        let presented = PresentedCaller::at(&self.caller_number, &self.caller_name, &domain);
         match self
             .control
             .dial(
                 aors,
                 ring_ms,
                 Vec::new(),
+                presented,
                 WhenAnswered::BridgeWithoutARingback,
             )
             .await
@@ -7502,6 +7506,33 @@ mod tests {
             "the hold music is stopped when the caller is connected: {:?}",
             finished.verbs
         );
+    }
+
+    #[tokio::test]
+    async fn an_agent_rung_by_a_queue_is_shown_the_caller_at_the_organisations_own_domain() {
+        // A queue's offer is a bridging dial, the path on which an unnamed caller was once presented
+        // at the host its own side wrote in From.
+        let finished = run_call(
+            Lookup::Live(queue_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let presented = presented_callers(&finished);
+        assert!(!presented.is_empty(), "the queue rang nobody");
+        for caller in presented {
+            assert_eq!(
+                caller,
+                Some(PresentedCaller {
+                    uri: "sip:+15550142@office.test".to_owned(),
+                    display: "Test Caller".to_owned(),
+                })
+            );
+        }
     }
 
     /// **The fault the publish refusal existed for, and the proof it is fixed.** The caller's wait runs
