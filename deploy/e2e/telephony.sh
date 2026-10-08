@@ -407,6 +407,23 @@ fail() {
   exit 1
 }
 
+# A rung phone's own verdict on the call it took, read from its exit status and nowhere else.
+#
+# SIPp carries on with a call whose check failed: the phone still answers, the caller's half still
+# passes, and the only thing that says so is the phone's own exit status. A phone started detached and
+# then removed therefore asserts nothing, however many checks its scenario holds — which is how a check
+# for the From host a phone is shown passed against a release that showed it the wrong one. Every step
+# that starts a phone it expects to finish its call ends with this, before the container is removed.
+phone_passed() { # <container> <what the phone was there to check>
+  local status
+  status="$(timeout 60 docker wait "$1" 2>/dev/null || echo "did not finish")"
+  if [ "$status" != 0 ]; then
+    docker logs "$1" 2>&1 | tail -n 40 >&2 || true
+    docker rm --force "$1" >/dev/null 2>&1 || true
+    fail "a rung phone failed its own checks (exit: $status): $2"
+  fi
+}
+
 finish() {
   local status=$?
   # The carrier SIPp runs detached and outside the compose project, so `compose down` never reaches it.
@@ -3947,8 +3964,9 @@ group_flow="$(publish_flow '{
 cp "$here/phone_answers_uas.xml" "$work/scenarios/phone_answers_uas.xml"
 cp "$here/invite_ring_answered_uac.xml" "$work/scenarios/invite_ring_answered_uac.xml"
 # The phone binds the port its own registration names, which the register run above has just freed. Not
-# --rm: its log is read if the call fails, and a container removing itself races that. Its exit code is not
-# what proves anything — the caller's 200 and the legs on the record are.
+# --rm: its log is read if the call fails, and a container removing itself races that. Its exit code is
+# read too (`phone_passed`): the caller's 200 and the legs on the record say the call happened, and only
+# the phone can say what it was shown.
 #
 # This is the first step here with two SIPp runs up at once, so their media ports have to be kept apart by
 # FOUR and not by one: SIPp reserves audio RTP, audio RTCP, video RTP and video RTCP per call from the
@@ -3970,6 +3988,7 @@ if ! docker run --rm $(sipp_network) \
   docker rm --force "$phone_container" >/dev/null 2>&1 || true
   fail "the call to the ring group was not answered by the phone that was listening"
 fi
+phone_passed "$phone_container" "rung directly, it is shown the caller at the organisation's own domain"
 docker rm --force "$phone_container" >/dev/null 2>&1 || true
 record="$(call_record "$call_id")"
 # The answer names the phone that took it, not the first of the group.
@@ -4060,12 +4079,7 @@ fi
 # check failed and only says so in its exit status, so a phone that answered while being shown the
 # caller's From host leaves the caller's half green. Run against siphon-sip 1.13.0 this is the line that
 # fails; without it that release passed this step with the check in place.
-phone_status="$(timeout 60 docker wait "$phone_container" 2>/dev/null || echo "did not finish")"
-if [ "$phone_status" != 0 ]; then
-  docker logs "$phone_container" 2>&1 | tail -n 40 >&2 || true
-  docker rm --force "$phone_container" >/dev/null 2>&1 || true
-  fail "the phone rung after a prompt failed its own checks (exit: $phone_status): it is shown the caller, never the caller's From host"
-fi
+phone_passed "$phone_container" "rung after a prompt, it is shown the caller at the organisation's domain and never at the caller's own From host"
 docker rm --force "$phone_container" >/dev/null 2>&1 || true
 record="$(call_record "$call_id")"
 # The greeting was reached and so was the ring, and the ring is what answered the call. A flow that
@@ -4130,6 +4144,7 @@ if ! docker run --rm $(sipp_network) \
   kill "$lamp" 2>/dev/null || true
   fail "the call the busy lamp was meant to watch did not complete"
 fi
+phone_passed "$phone_container" "the watched extension's phone, rung after a prompt"
 docker rm --force "$phone_container" >/dev/null 2>&1 || true
 # The watcher asserts the whole sequence itself: an idle document first, then early with
 # direction="recipient", then confirmed, then terminated, then the subscription's own end.
@@ -4300,6 +4315,7 @@ if ! docker run --rm $(sipp_network) \
   docker rm --force "$phone_container" "$other_container" >/dev/null 2>&1 || true
   fail "a prompt followed by a ring group did not bridge the phone that answered"
 fi
+phone_passed "$phone_container" "the member of a ring group that answered after a prompt"
 docker rm --force "$phone_container" "$other_container" >/dev/null 2>&1 || true
 record="$(call_record "$call_id")"
 jq -e --arg flow "$group_prompt_flow" '.flow_id == $flow and .final_code == 200
@@ -4591,6 +4607,7 @@ if ! docker run --rm $(sipp_network) \
   docker rm --force "$recorded_phone" >/dev/null 2>&1 || true
   fail "the recorded call to a phone was not set up and bridged"
 fi
+phone_passed "$recorded_phone" "rung on a recorded call"
 docker rm --force "$recorded_phone" >/dev/null 2>&1 || true
 
 record="$(call_record "$call_id")"
