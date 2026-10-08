@@ -188,6 +188,9 @@
 #   a flow with no transcribe step   nothing is copied at all, with the same transcriber still configured
 #                                      and the call reaching a published flow that answers it — so the
 #                                      absence is the step's and not a call that never got anywhere
+#   a transcribe step run first      the step at the top of a flow, before anything has answered: it takes
+#                                      its next port, the copy starts at the answer, and the bridge puts it
+#                                      back. Its failed port hangs up, so the port is on the wire
 #   a transcriber this PBX runs      the same conversation, with the deployment's own voice runtime on the
 #                                      other end of the engine's socket instead of a service somebody else
 #                                      runs. The call's assertions are deliberately the step above's — both
@@ -460,6 +463,9 @@ finish() {
   fi
   if [ -n "${transcribed_carrier:-}" ]; then
     docker rm --force "$transcribed_carrier" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${early_carrier:-}" ]; then
+    docker rm --force "$early_carrier" >/dev/null 2>&1 || true
   fi
   if [ -n "${hosted_carrier:-}" ]; then
     docker rm --force "$hosted_carrier" >/dev/null 2>&1 || true
@@ -3395,6 +3401,102 @@ printf '   (stretches %s; engine handed %s frames; recogniser took %s bytes of a
   "$hosted_tee_frames" \
   "$(jq '[.[] | select(.path == "/v1/audio/transcriptions") | .audio_bytes] | add' "$hosted_provider_seen")" \
   "$(jq -c '[.[] | select(.path == "/v1/audio/transcriptions") | .audio_bytes]' "$hosted_provider_seen")"
+
+step "a transcribe step at the top of a flow, before anything answers: the copy starts at the answer and the step is not failed"
+# **Where an author puts the step to have the whole call transcribed, and the shape that failed on a real
+# call.** Every flow above transcribes *after* a greeting has answered. Here the step runs first, on a call
+# nothing has answered, so the engine has no audio to copy. That used to be read as a refusal: the flow took
+# the step's failed port — and the intent it left behind was asked for again at the bridge, so the call was
+# transcribed after the flow had been told it was not.
+#
+# The failed port hangs up, so which port the step took is on the wire rather than only in a trace: the
+# caller's scenario below completes only if the call went on to its greeting and its carrier.
+start_fake_provider "provider-transcribe-first-$run.json" --transcript "Is this the sales desk?"
+early_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" '{
+  name: "Transcribed from the top",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550183"]}},
+    {id: "listen", position: {x: 200, y: 0}, block: {type: "transcribe", summarise: false}},
+    {id: "greeting", position: {x: 400, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "onward", position: {x: 600, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}},
+    {id: "bye", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "listen"},
+    {from: "listen", port: "next", to: "greeting"},
+    {from: "listen", port: "failed", to: "bye"},
+    {from: "greeting", port: "next", to: "onward"}
+  ]
+}')")"
+[ -n "$early_flow" ] || fail "the transcribe-first flow was not published"
+
+early_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6092 \
+  -m 10 -timeout 120s)"
+
+call_id="e2e-transcribed-from-the-top-$run@example.invalid"
+early_waiting_before="$(logged siphon-pbx "the copy for the transcriber starts when it is answered")"
+early_started_before="$(logged siphon-pbx "the copy of its audio the flow asked for earlier is on its way")"
+early_reissues_before="$(logged siphon-pbx "the copy of the call's audio is running again")"
+early_refusals_before="$(logged siphon-pbx "the call's audio could not be copied to the transcriber")"
+early_stored_before="$(logged siphon-pbx "a call's transcript was stored")"
+
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transcribed_uac.xml \
+  -i "$stack_address" -p 5078 -mi "$stack_address" -mp 6078 \
+  -s +15550183 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$early_carrier" 2>&1 | tail -n 30 >&2
+  docker rm --force "$early_carrier" >/dev/null 2>&1 || true
+  stop_fake_provider transcribe-first || true
+  fail "the call whose flow transcribes from the top did not complete: on the step's failed port it is \
+hung up before its greeting"
+fi
+
+early_transcript_stored=""
+for _ in $(seq 90); do
+  if [ "$(logged siphon-pbx "a call's transcript was stored")" -gt "$early_stored_before" ]; then
+    early_transcript_stored=1
+    break
+  fi
+  sleep 1
+done
+docker rm --force "$early_carrier" >/dev/null 2>&1 || true
+stop_fake_provider transcribe-first
+[ -n "$early_transcript_stored" ] || {
+  compose logs --no-color voice-runtime 2>&1 | tail -n 60 >&2
+  fail "no transcript was stored for a call whose flow asked for one before it was answered"
+}
+
+# The step waited rather than failed, the copy started at the answer, and the bridge put it back.
+[ "$(logged siphon-pbx "the copy for the transcriber starts when it is answered")" -gt "$early_waiting_before" ] ||
+  fail "siphon-pbx did not report holding the copy until the call had audio"
+[ "$(logged siphon-pbx "the copy of its audio the flow asked for earlier is on its way")" -gt "$early_started_before" ] ||
+  fail "siphon-pbx did not report starting the held copy once the call was answered"
+[ "$(logged siphon-pbx "the copy of the call's audio is running again")" -gt "$early_reissues_before" ] ||
+  fail "siphon-pbx did not report re-starting the copy after the two parties were joined"
+# The negative, with the three positives above beside it: this line is what the fault logged.
+[ "$(logged siphon-pbx "the call's audio could not be copied to the transcriber")" -eq "$early_refusals_before" ] ||
+  fail "the engine was asked to copy the audio of a call that had none, and refused"
+
+early_record="$(call_record "$call_id")"
+jq -e '.trace | any(.node == "listen" and .step == "left" and .port == "next")' \
+  <<<"$early_record" >/dev/null ||
+  fail "the transcribe step did not take its next port: \
+$(jq -c '[.trace[] | select(.node == "listen")]' <<<"$early_record")"
+# And the order the flow ran in, so "next" is not a step that simply came after the greeting anyway.
+jq -e '[.trace[] | select(.step == "entered") | .node] | index("listen") < index("greeting")' \
+  <<<"$early_record" >/dev/null ||
+  fail "the transcribe step did not run before the greeting, so this step proves nothing"
+early_id="$(jq -r .id <<<"$early_record")"
+api_call GET "/calls/$early_id/transcript" >"$work/early-transcript-$run.json"
+python3 "$here/transcript_check.py" "$work/early-transcript-$run.json" --callee-after-the-start ||
+  fail "the stored transcript is not a transcript of this conversation (the faults are above)"
 
 step "a block of numbers, claimed without a row per number: a number inside it reaches the flow, one outside it does not"
 # What an organisation acquiring a block of numbers needs. The flow names no number at all: it claims the

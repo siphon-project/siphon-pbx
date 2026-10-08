@@ -23,6 +23,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   from that entry failed. The same ring with nothing before it showed siphon-sip's own address. Both
   now do. An end-to-end caller sends a From host of its own and the rung phone asserts it never sees it.
 
+- **A Transcribe step at the top of a flow transcribes the call, and "not transcribed" means it.** A
+  step that ran before anything had answered the call asked the media engine to copy audio the call did
+  not have yet. The engine refused, the flow took the step's failed port, and the request it left behind
+  was made again when the caller was put through — so the call was transcribed after the flow had been
+  told it was not, and whatever an author hung off that port ran on a transcribed call. Found on a real
+  call, whose path read "the call is not being transcribed" above a transcript of it.
+
+  A step on a call with no audio yet now takes its next port and the copy starts the moment the call is
+  answered, before the greeting plays. A copy the engine really refuses is not asked for again.
+
 - **A model for the flow copilot can be set up in the console.** The copilot takes only a model set up
   for drafting call flows, and the AI providers page offered a recogniser or a language model and
   nothing else, so the Copilot tab said no model was set up beside a provider listed as able to serve

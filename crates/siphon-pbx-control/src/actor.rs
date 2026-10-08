@@ -759,6 +759,11 @@ pub async fn run(
             }
         };
         calling.queue_offer_answered(&event).await;
+        // The one place a copy asked for before the call had audio is started. Every way a call comes to
+        // have audio passes through here before the flow acts on it: an anchored answer is followed by the
+        // executor's own wait for the media path, which fires before the first prompt, and a dial's answer
+        // is the event in hand.
+        calling.start_a_waiting_copy().await;
         let commands = executor.handle(services.clock.now(), event, directory.as_ref());
         calling
             .carry_out(&mut executor, commands, services, &directory, &tenant)
@@ -2936,6 +2941,24 @@ impl Calling<'_> {
                 );
             }
         };
+        if !self.answered {
+            // Nothing has answered the call, so the engine has no audio to copy and would refuse the verb
+            // as a call it cannot find. That is not the step failing: a Transcribe step at the top of a
+            // flow is how an author asks for the whole call, and the whole call starts at its answer. So
+            // the intent is kept and the copy is started the moment there is audio — see
+            // `start_a_waiting_copy`.
+            self.media.tee = Some(media_intent::Tee::waiting(ws_uri));
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                summarise,
+                "the call has no audio yet, so the copy for the transcriber starts when it is answered"
+            );
+            return Step::Restart(executor.handle(
+                services.clock.now(),
+                Event::TranscriptionStarted,
+                directory,
+            ));
+        }
         // Started through the same `MediaIntents::reattach` a bridge uses, rather than having its own
         // attach path: starting the first copy and starting a later one are the same operation against
         // whatever session the call has now, and one of them having its own code is how the two drift
@@ -2978,6 +3001,10 @@ impl Calling<'_> {
                     %error,
                     "the call's audio could not be copied to the transcriber"
                 );
+                // The flow is about to be told the call is not transcribed, so it must not be: an intent
+                // left behind here is asked for again at the next bridge, and whatever the author hung off
+                // the failed port then runs on a call that is being transcribed after all.
+                self.media.tee = None;
                 self.not_transcribed(
                     &format!("the media engine would not copy the call's audio: {error}"),
                     executor,
@@ -2985,6 +3012,39 @@ impl Calling<'_> {
                     directory,
                 )
             }
+        }
+    }
+
+    /// Start the copy a Transcribe step asked for before the call had audio, now that it is answered.
+    ///
+    /// Called from the call's loop before each event reaches the flow, which is before a greeting plays
+    /// on an anchored answer and as a dial's answer arrives on a call no prompt answered. Nothing to do on
+    /// every other call.
+    ///
+    /// **It cannot take the step's failed port, because the flow left that step long ago.** A refusal here
+    /// is logged loudly and the intent dropped, so the bridge does not ask again, and the call carries on.
+    async fn start_a_waiting_copy(&mut self) {
+        if !self.answered {
+            return;
+        }
+        match self.media.start_a_waiting_tee(self.control).await {
+            None => {}
+            Some(media_intent::Reattached::Tee) => tracing::info!(
+                sip_call_id = self.sip_call_id,
+                "the call is answered, so the copy of its audio the flow asked for earlier is on its way \
+                 to the transcriber"
+            ),
+            Some(media_intent::Reattached::Lost { what, reason }) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    what,
+                    reason,
+                    "the call is NOT being transcribed: the flow asked before the call was answered and \
+                     the media engine would not start the copy once it was"
+                );
+                self.media.tee = None;
+            }
+            Some(media_intent::Reattached::Recording { .. }) => {}
         }
     }
 
@@ -4620,8 +4680,22 @@ mod tests {
         }
 
         fn attach_tee(&self, ws_uri: String) -> VerbFuture<'_> {
+            // **As strict as the wire, which this fake was not.** siphon-sip has nowhere to attach a tee
+            // on a call nothing has answered and refuses the verb as a call it cannot find; a fake that
+            // took it anyway is how a Transcribe step at the top of a flow passed here and failed on the
+            // first real call. A dial counts as audio because its answer is what the tests script next.
+            let has_audio = self.verbs().iter().any(|verb| {
+                matches!(
+                    verb,
+                    Verb::Answer(_) | Verb::AnswerWithBot(..) | Verb::Dial(..)
+                )
+            });
             self.record(Verb::AttachTee(ws_uri));
-            let result = self.attach_tee.clone();
+            let result = if has_audio {
+                self.attach_tee.clone()
+            } else {
+                Err(VerbError::Gone)
+            };
             // What the rail sends back for a tee the engine took: the shape it settled on, and later what
             // it counted. **Scripted per attach, not once per call, and that is the whole point of the
             // queue**: a tee on the anchored leg is caller-only mono and the one after the bridge is
@@ -6479,6 +6553,203 @@ mod tests {
                  {summarise})"
             );
         }
+    }
+
+    /// Start transcribing, **then** the greeting, then ring a group: the step at the top of the flow, which
+    /// is where an author puts it to have the whole call transcribed, and before anything has answered.
+    fn transcribe_then_greeting_then_ring(extensions: &[&str]) -> Flow {
+        flow(
+            vec![
+                node(
+                    "listen",
+                    Block::Transcribe(siphon_pbx_flow::model::Transcribe { summarise: false }),
+                ),
+                node(
+                    "welcome",
+                    Block::Announcement(Announcement {
+                        prompt: PromptId::from("welcome"),
+                    }),
+                ),
+                node(
+                    "desk",
+                    Block::RingGroup(siphon_pbx_flow::model::RingGroup {
+                        extensions: extensions.iter().map(|at| ExtensionId::from(*at)).collect(),
+                        strategy: siphon_pbx_flow::model::RingStrategy::All,
+                        timeout_secs: 20,
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "listen"),
+                edge("listen", port::NEXT, "welcome"),
+                // The failed port ends the call, so which port the step took is visible in whether the
+                // greeting played at all.
+                edge("listen", port::FAILED, "bye"),
+                edge("welcome", port::NEXT, "desk"),
+                edge("desk", port::NO_ANSWER, "bye"),
+                edge("desk", port::BUSY, "bye"),
+                edge("desk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transcribe_step_before_anything_answers_starts_its_copy_when_the_call_is_answered() {
+        // Found on a real call: the step ran 20 ms in, before the greeting had answered, the engine had
+        // nothing to copy and refused, and the flow took the failed port — while the intent it left
+        // behind was re-applied at the bridge, so the call was transcribed after the flow had been told
+        // it was not. A call with no audio yet is not a failure; it is a copy that starts at the answer.
+        let finished = run_call(
+            Lookup::Live(transcribe_then_greeting_then_ring(&["201"])),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                after_tee: vec![
+                    {
+                        let mut events = tee_on_one_leg();
+                        events.push(tee_taken_down_by_the_bridge());
+                        events
+                    },
+                    tee_on_the_conversation(),
+                ],
+                branches: a_phone_answers_and_the_caller_hangs_up(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        // The step took `next`: the greeting played and the phone was rung. On the failed port neither
+        // happens, which is what makes this more than an absence of a note.
+        assert_eq!(finished.prompts_played, vec![PromptId::from("welcome")]);
+        assert_eq!(finished.dials, vec![vec!["sip:201@office.test".to_owned()]]);
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            !format!("{:?}", record.trace).contains("not being transcribed"),
+            "a call with no audio yet is not a call that cannot be transcribed: {:#?}",
+            record.trace
+        );
+        // Nothing is asked of the engine before the answer, the copy starts straight after it and
+        // **before the greeting plays**, so the greeting is covered, and it is put back after the bridge
+        // as on any other call. The prompt is in the order on purpose: a copy started at the next event
+        // instead would still sit between the answer and the dial, and would have missed the greeting.
+        let order: Vec<&Verb> = finished
+            .verbs
+            .iter()
+            .filter(|verb| {
+                matches!(
+                    verb,
+                    Verb::Answer(_) | Verb::AttachTee(_) | Verb::Play(_) | Verb::Dial(..)
+                )
+            })
+            .collect();
+        assert!(
+            matches!(
+                order.as_slice(),
+                [
+                    Verb::Answer(_),
+                    Verb::AttachTee(_),
+                    Verb::Play(_),
+                    Verb::Dial(..),
+                    Verb::AttachTee(_)
+                ]
+            ),
+            "answer, copy, greeting, dial, copy again — got {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.transcription_sessions.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transcribe_step_before_a_ring_that_connects_starts_its_copy_at_the_answer() {
+        // No greeting at all: the caller is answered by the phone that picks up, so there is no anchored
+        // answer to hang the copy off and the dial's own answer is the first moment there is audio.
+        let finished = run_call(
+            Lookup::Live(flow(
+                vec![
+                    node(
+                        "listen",
+                        Block::Transcribe(siphon_pbx_flow::model::Transcribe { summarise: false }),
+                    ),
+                    node(
+                        "desk",
+                        Block::RingGroup(siphon_pbx_flow::model::RingGroup {
+                            extensions: vec![ExtensionId::from("201")],
+                            strategy: siphon_pbx_flow::model::RingStrategy::All,
+                            timeout_secs: 20,
+                        }),
+                    ),
+                    node("bye", Block::HangUp),
+                ],
+                vec![
+                    edge("inbound", port::NEXT, "listen"),
+                    edge("listen", port::NEXT, "desk"),
+                    edge("listen", port::FAILED, "bye"),
+                    edge("desk", port::NO_ANSWER, "bye"),
+                    edge("desk", port::BUSY, "bye"),
+                    edge("desk", port::UNAVAILABLE, "bye"),
+                ],
+            )),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                after_tee: vec![tee_on_the_conversation()],
+                branches: vec![
+                    branch_created("leg-1", "sip:201@office.test"),
+                    branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
+                    CallInput::Ended {
+                        reason: "bye".to_owned(),
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let order: Vec<&Verb> = finished
+            .verbs
+            .iter()
+            .filter(|verb| matches!(verb, Verb::AttachTee(_) | Verb::Dial(..)))
+            .collect();
+        assert!(
+            matches!(order.as_slice(), [Verb::Dial(..), Verb::AttachTee(_)]),
+            "the copy starts once the phone has answered, and only once: {:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_the_engine_refused_is_not_asked_for_again_at_the_bridge() {
+        // The other half of the same fault: the step took its failed port and left the intent behind, so
+        // the bridge asked for the copy again. A flow told the call is not transcribed must be right
+        // about that — whatever it hangs off that port runs on a call that then is.
+        let finished = run_call(
+            Lookup::Live(greeting_then_transcribe_then_ring(&["201"], false)),
+            handover(Some(NUMBER)),
+            Plan {
+                transcriber: Some(TRANSCRIBER),
+                attach_tee: Some(VerbError::Refused {
+                    code: "unavailable".to_owned(),
+                    message: "dial wss://transcribe.example.invalid/calls: connection refused"
+                        .to_owned(),
+                }),
+                branches: a_phone_answers_and_the_caller_hangs_up(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.tee_addresses.len(),
+            1,
+            "tried once at the step and never again: {:?}",
+            finished.verbs
+        );
+        // The control: the bridge did happen, so the second attempt had its chance.
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::Answered));
     }
 
     #[tokio::test(start_paused = true)]

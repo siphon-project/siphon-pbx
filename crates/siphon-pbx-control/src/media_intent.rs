@@ -164,6 +164,14 @@ pub struct Tee {
     /// same `tee-<call-id>` tag — so a re-issue detaches first whenever this is true rather than leaning
     /// on the engine's documented replace.
     pub attached: bool,
+    /// Whether the flow asked for the copy before the call had any audio, so it has yet to be started.
+    ///
+    /// A Transcribe step at the top of a flow runs before anything has answered the call, and the engine
+    /// has nothing to attach a tee to until something does. That is not a refusal: the copy starts at the
+    /// answer. It is a flag of its own rather than read off `attached`, which is also false between a
+    /// bridge taking a tee down and the session's replacement putting it back — and starting one in that
+    /// window would be a second attach beside the one about to happen.
+    pub waiting_for_audio: bool,
 }
 
 impl Tee {
@@ -171,6 +179,15 @@ impl Tee {
         Self {
             ws_uri,
             attached: false,
+            waiting_for_audio: false,
+        }
+    }
+
+    /// A copy asked for on a call that has no audio yet, to be started when it has.
+    pub fn waiting(ws_uri: String) -> Self {
+        Self {
+            waiting_for_audio: true,
+            ..Self::new(ws_uri)
         }
     }
 }
@@ -244,6 +261,16 @@ impl MediaIntents {
             }
             outcomes
         })
+    }
+
+    /// Start the copy a flow asked for before the call had any audio, now that it has.
+    ///
+    /// `None` when nothing is waiting, which is every call but the one whose Transcribe step ran before
+    /// its answer. Only the tee: a recording asked for that early is refused at its own step and leaves
+    /// no intent behind, so there is never one waiting.
+    pub async fn start_a_waiting_tee(&mut self, control: &dyn CallControl) -> Option<Reattached> {
+        let tee = self.tee.as_mut().filter(|tee| tee.waiting_for_audio)?;
+        Some(reattach_tee(tee, control).await)
     }
 
     /// Note that the part the engine was writing has finished, and keep it for importing.
@@ -330,6 +357,9 @@ async fn reattach_recording(
 /// talking to. The detach is never fatal — it exists to make room for the attach, and the attach is what
 /// anything waiting actually cares about.
 async fn reattach_tee(tee: &mut Tee, control: &dyn CallControl) -> Reattached {
+    // Whoever asks first settles it: a copy is no longer waiting once it has been asked for, whether the
+    // answer or a bridge got there first and whether or not the engine took it.
+    tee.waiting_for_audio = false;
     if tee.attached {
         if let Err(error) = control.detach_tee().await {
             tracing::warn!(
