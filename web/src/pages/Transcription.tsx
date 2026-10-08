@@ -1,7 +1,7 @@
 // Transcription: where a transcribed call's audio goes, and what crosses that address.
 //
-// **This page is mostly a disclosure, and that is deliberate.** The setting is small; the rest of the
-// screen says what making it means. Transcribing sends both parties' voices for as long as the call lasts,
+// **The disclosure sits inside the form, above the fields it is about.** The setting is small; that
+// sentence says what making it means. Transcribing sends both parties' voices for as long as the call lasts,
 // which is a materially bigger thing to agree to than writing a prompt — that sends one sentence an
 // administrator typed, once.
 //
@@ -39,7 +39,7 @@ import {
 export function Transcription() {
   const [read, setRead] = useState<TranscriberSettingsRead | null>(null);
   const [models, setModels] = useState<AiModel[]>([]);
-  const [form, setForm] = useState<TranscriberForm>(blankTranscriberForm);
+  const [form, setForm] = useState<TranscriberForm>(() => blankTranscriberForm());
   const [saving, setSaving] = useState(false);
   const [removing, setRemoving] = useState(false);
 
@@ -48,7 +48,11 @@ export function Transcription() {
       const [answer, available] = await Promise.all([api.transcriber.get(), api.ai.models()]);
       setRead(answer);
       setModels(available);
-      setForm(answer.transcriber ? formFor(answer.transcriber) : blankTranscriberForm());
+      setForm(
+        answer.transcriber
+          ? formFor(answer.transcriber)
+          : blankTranscriberForm(answer.runs_transcription),
+      );
     } catch (error) {
       toastError(error);
     }
@@ -73,7 +77,11 @@ export function Transcription() {
     try {
       const answer = await api.transcriber.set(transcriberSettings(form));
       setRead(answer);
-      setForm(answer.transcriber ? formFor(answer.transcriber) : blankTranscriberForm());
+      setForm(
+        answer.transcriber
+          ? formFor(answer.transcriber)
+          : blankTranscriberForm(answer.runs_transcription),
+      );
       toast(stored ? "Transcriber saved" : "Transcriber set up");
     } catch (error) {
       toastError(error);
@@ -108,74 +116,60 @@ export function Transcription() {
         }
         actions={
           stored ? (
-            <button className="button subtle" type="button" onClick={() => setRemoving(true)}>
+            <button className="btn danger" type="button" onClick={() => setRemoving(true)}>
               Remove
             </button>
           ) : undefined
         }
       />
       <div className="page stack">
-        {/* The disclosure, first and before the form, so it is read before anything is chosen rather
-            than after. The server's own sentences, for the kind currently chosen. */}
-        <div className="notice warn">
-          <Icon name="warning" />
-          <span>
-            {describedKind ? (
-              <>
-                On a call a flow transcribes, this is sent <b>{describedKind.sends}</b>
-                {stored?.host ? (
-                  <>
-                    {" "}
-                    It goes to <span className="mono">{stored.host}</span>.
-                  </>
-                ) : null}
-              </>
-            ) : (
-              "Reading what a transcribed call would send…"
-            )}
-          </span>
-        </div>
-        {describedKind ? (
-          <div className="notice info">
-            <Icon name="warning" />
-            <span>
-              Asking for a summary sends <b>{describedKind.summary_sends}</b> A flow&rsquo;s transcribe
-              step is where that is asked for, per flow.
-            </span>
-          </div>
-        ) : null}
-        <div className="notice info">
-          <Icon name="flows" />
-          <span>
-            Setting this up does not transcribe anything on its own. A call is transcribed only where the{" "}
-            <Link to="/flows">flow</Link> it ran through has a transcribe step in it, and a flow without
-            one sends nothing anywhere. There is no setting that turns transcription on for calls
-            generally.
-          </span>
-        </div>
-        <div className="card stack">
-          <Field
-            label="Who transcribes"
-            hint="A service somebody else runs holds its own credentials and its own recogniser. One this PBX runs uses this organisation's own, and needs no address and no secret."
-          >
-            <div className="row">
+        <div className="card panel stack" style={{ maxWidth: 760 }}>
+          {/* Not a `Field`: that is a `<label>`, and a label around two buttons presses the first one
+              whenever its text is clicked. */}
+          <div className="field">
+            <span className="label">Who transcribes</span>
+            <div className="seg">
               {(read?.kinds ?? []).map((kind) => (
-                <label className="choice" key={kind.kind}>
-                  <input
-                    type="radio"
-                    name="transcriber-kind"
-                    checked={form.kind === kind.kind}
-                    disabled={!kind.available}
-                    onChange={() => chooseKind(kind.kind)}
-                  />
-                  <span>
-                    {kind.kind === "hosted" ? "This PBX runs it" : "Somebody else runs it"}
-                    {kind.available ? null : " (the voice runtime is not deployed)"}
-                  </span>
-                </label>
+                <button
+                  key={kind.kind}
+                  type="button"
+                  className={form.kind === kind.kind ? "on" : ""}
+                  disabled={!kind.available}
+                  onClick={() => chooseKind(kind.kind)}
+                >
+                  {kind.kind === "hosted" ? "This PBX" : "A service somebody else runs"}
+                </button>
               ))}
             </div>
-          </Field>
+            <span className="hint">
+              {runsTranscription
+                ? "This PBX hears the call with one of this organisation's own recognisers, or a model it loads itself, and needs no address and no secret. A service somebody else runs holds its own credentials and its own recogniser."
+                : "This deployment was installed without the voice runtime, so it cannot transcribe a call itself yet. Whoever operates it adds the voice layer to the stack; until then a transcriber has to be a service somebody else runs."}
+            </span>
+          </div>
+          {/* The disclosure, before the fields it is about, so it is read before anything is typed
+              rather than after. The server's own sentences, for the kind currently chosen. */}
+          <div className="notice warn">
+            <Icon name="warning" />
+            {describedKind ? (
+              <div className="stack-tight">
+                <span>
+                  On a call a flow transcribes, this is sent <b>{describedKind.sends}</b>
+                  {stored?.host ? (
+                    <>
+                      {" "}
+                      It goes to <span className="mono">{stored.host}</span>.
+                    </>
+                  ) : null}
+                </span>
+                <span>
+                  Asking for a summary sends <b>{describedKind.summary_sends}</b>
+                </span>
+              </div>
+            ) : (
+              <span>Reading what a transcribed call would send…</span>
+            )}
+          </div>
           {form.kind === "endpoint" ? (
             <>
               <Field
@@ -183,6 +177,7 @@ export function Transcription() {
                 hint="The WebSocket address the media engine streams a copy of the call's audio to: both parties, interleaved, so a transcript can say who said what. wss:// anywhere, or ws:// only to a loopback address written out."
               >
                 <input
+                  className="input mono"
                   type="text"
                   value={form.endpoint}
                   placeholder="wss://transcribe.example.com/calls"
@@ -198,6 +193,7 @@ export function Transcription() {
                 }
               >
                 <input
+                  className="input mono"
                   type="password"
                   value={form.secret}
                   autoComplete="new-password"
@@ -213,6 +209,7 @@ export function Transcription() {
                 hint={recogniser ? recogniser.sends : undefined}
               >
                 <select
+                  className="select"
                   value={form.speechToText}
                   onChange={(event) =>
                     setForm({
@@ -245,6 +242,7 @@ export function Transcription() {
                   }
                 >
                   <input
+                    className="input mono"
                     type="text"
                     value={form.localSpeechToText}
                     placeholder="small"
@@ -263,6 +261,7 @@ export function Transcription() {
                 }
               >
                 <select
+                  className="select"
                   value={form.languageModel}
                   onChange={(event) => setForm({ ...form, languageModel: event.target.value })}
                 >
@@ -284,10 +283,12 @@ export function Transcription() {
               <span>{warning}</span>
             </div>
           ) : null}
-          {problem ? <div className="field-error">{problem}</div> : null}
-          <div className="row end">
+          <div className="panel-foot" style={{ marginTop: 4, alignItems: "center" }}>
+            <span className="faint" style={{ marginRight: "auto", fontSize: 12.5 }}>
+              {problem}
+            </span>
             <button
-              className="button primary"
+              className="btn primary"
               type="button"
               disabled={saving || problem !== null}
               onClick={() => void save()}
@@ -296,6 +297,12 @@ export function Transcription() {
             </button>
           </div>
         </div>
+        <span className="hint" style={{ maxWidth: 760 }}>
+          Setting this up does not transcribe anything on its own. A call is transcribed only where the{" "}
+          <Link to="/flows">flow</Link> it ran through has a transcribe step in it; a flow without one
+          sends nothing anywhere, and there is no setting that turns transcription on for calls
+          generally.
+        </span>
       </div>
       {removing ? (
         <Confirm

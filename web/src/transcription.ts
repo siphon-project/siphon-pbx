@@ -58,9 +58,14 @@ export const MAX_ENDPOINT_LENGTH = 512;
 /** The longest identifier of a model the runtime loads itself, matching the column. */
 export const MAX_LOCAL_MODEL_LENGTH = 128;
 
-export function blankTranscriberForm(): TranscriberForm {
+/** The form before anything is stored.
+ *
+ * It starts on the kind this deployment runs wherever the deployment can run one, because that is the
+ * kind that keeps a call's audio on this machine: sending it elsewhere should be chosen, not left as it
+ * was found. Where nothing here runs one it starts on the only kind that can be saved. */
+export function blankTranscriberForm(runsTranscription = false): TranscriberForm {
   return {
-    kind: "endpoint",
+    kind: runsTranscription ? "hosted" : "endpoint",
     endpoint: "",
     secret: "",
     speechToText: "",

@@ -159,6 +159,14 @@ describe("a transcriber's secret", () => {
 });
 
 describe("a transcriber this deployment runs", () => {
+  it("is what a new form starts on where the deployment can run one, and not where it cannot", () => {
+    // Starting on the kind that keeps the audio on this machine means sending it elsewhere is something
+    // an administrator chooses rather than something they have to notice and undo.
+    expect(blankTranscriberForm(true).kind).toBe("hosted");
+    // And never where nothing runs it: a form starting on a kind that cannot be saved opens on a refusal.
+    expect(blankTranscriberForm(false).kind).toBe("endpoint");
+  });
+
   it("needs no address and no secret, and is refused where nothing runs it", () => {
     expect(problemHere(ours())).toBeNull();
     const refused = transcriberProblem(ours(), false, false);

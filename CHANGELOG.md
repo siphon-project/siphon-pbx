@@ -16,6 +16,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   machine, because it sends none: that is now read from the server's description of the capability
   rather than assumed from the model not being a voice.
 
+- **The Transcription page is laid out like the rest of the console.** It was written against class
+  names the stylesheet never defined, so its buttons, inputs and the choice of who transcribes were the
+  browser's own. It is one card now, with what a transcribed call sends stated once above the fields
+  rather than in three banners above the form. A new transcriber starts on **This PBX** wherever the
+  deployment can run one, so sending a call's audio elsewhere is something an administrator chooses;
+  where it cannot, the page says what is missing instead of greying the option out with no reason.
+
 - **A caller that offers video keeps its audio.** siphon-rtp 0.12.1 -> **0.12.2**. The engine used to
   copy a media section it does not carry into an answer **verbatim**, which is right when it relays an
   SDP between two parties and wrong when it is the answerer: the copy named the **caller's own** port
