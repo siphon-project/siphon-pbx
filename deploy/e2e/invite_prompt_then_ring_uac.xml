@@ -19,6 +19,11 @@
   The 200 to the bridge answers with the same codec the call was set up on: the re-offer is the engine's
   description of this leg, not the phone's, so nothing about the phone's own negotiation reaches here.
 
+  The From host is a name of the caller's own side, deliberately not this machine's address: every SIPp
+  here shares one address with the stack, so a From at `[local_ip]` could not tell a rung phone that was
+  shown the caller's host from one that was shown siphon-sip's. `phone_answers_bridged_uas.xml` asserts
+  the phone never sees this name.
+
     -s <number>    the dialled number, the Request-URI's user part
     -cid_str <id>  the Call-ID, so the test can look the call and its legs up afterwards
 -->
@@ -29,7 +34,7 @@
 
 INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
 Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+From: "Test Caller" <sip:+15550142@caller-side.invalid>;tag=[pid]SIPpTag00[call_number]
 To: <sip:[service]@[remote_ip]>
 Call-ID: [call_id]
 CSeq: 1 INVITE
@@ -66,7 +71,7 @@ a=rtpmap:0 PCMU/8000
 
 ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
 [last_Via:]
-From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+From: "Test Caller" <sip:+15550142@caller-side.invalid>;tag=[pid]SIPpTag00[call_number]
 To: <sip:[service]@[remote_ip]>[peer_tag_param]
 Call-ID: [call_id]
 CSeq: 1 ACK
@@ -121,7 +126,7 @@ a=rtpmap:0 PCMU/8000
 
 BYE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
 Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+From: "Test Caller" <sip:+15550142@caller-side.invalid>;tag=[pid]SIPpTag00[call_number]
 To: <sip:[service]@[remote_ip]>[peer_tag_param]
 Call-ID: [call_id]
 CSeq: 2 BYE

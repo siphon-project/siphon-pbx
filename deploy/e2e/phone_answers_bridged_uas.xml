@@ -34,6 +34,13 @@
     <action>
       <ereg regexp="m=audio" search_in="msg" check_it_inverse="true" assign_to="offerless" />
       <log message="rung as a call of its own, offerless: [$offerless]" />
+      <!-- The caller is shown, but not the host its own side wrote in From (a carrier's address, on a
+           call in from a trunk). A desk phone that is shown it cannot call back from its call log, and
+           siphon-sip presented it on this path alone until 1.13.1. The control for this inverted check
+           is in `invite_prompt_then_ring_uac.xml`, which sends that name. -->
+      <ereg regexp="caller-side\.invalid" search_in="hdr" header="From:"
+            check_it_inverse="true" assign_to="caller_host_shown" />
+      <log message="shown the caller's own From host: [$caller_host_shown]" />
     </action>
   </recv>
 

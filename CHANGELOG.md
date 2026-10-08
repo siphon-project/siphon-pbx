@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A phone rung after a greeting is no longer shown the caller's carrier.** siphon-sip 1.13.0 ->
+  **1.13.1**. A ring that follows a prompt or a menu is placed as a call of its own and bridged to the
+  caller, and on that path siphon-sip presented the caller's `From` whole, host included: the phone's
+  display and call log named the caller at the address of whoever delivered the call, and calling back
+  from that entry failed. The same ring with nothing before it showed siphon-sip's own address. Both
+  now do. An end-to-end caller sends a From host of its own and the rung phone asserts it never sees it.
+
 - **A model for the flow copilot can be set up in the console.** The copilot takes only a model set up
   for drafting call flows, and the AI providers page offered a recogniser or a language model and
   nothing else, so the Copilot tab said no model was set up beside a provider listed as able to serve
