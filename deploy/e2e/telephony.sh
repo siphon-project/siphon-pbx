@@ -4056,6 +4056,16 @@ if ! docker run --rm $(sipp_network) \
   docker rm --force "$phone_container" >/dev/null 2>&1 || true
   fail "a prompt followed by a ring did not reach the phone and bridge it to the caller"
 fi
+# The phone's own verdict, which the caller's cannot stand in for: SIPp carries on with a call whose
+# check failed and only says so in its exit status, so a phone that answered while being shown the
+# caller's From host leaves the caller's half green. Run against siphon-sip 1.13.0 this is the line that
+# fails; without it that release passed this step with the check in place.
+phone_status="$(timeout 60 docker wait "$phone_container" 2>/dev/null || echo "did not finish")"
+if [ "$phone_status" != 0 ]; then
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2 || true
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "the phone rung after a prompt failed its own checks (exit: $phone_status): it is shown the caller, never the caller's From host"
+fi
 docker rm --force "$phone_container" >/dev/null 2>&1 || true
 record="$(call_record "$call_id")"
 # The greeting was reached and so was the ring, and the ring is what answered the call. A flow that
