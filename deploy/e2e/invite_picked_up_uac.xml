@@ -7,7 +7,7 @@
 
     INVITE -> (100) -> 180 (the phone that was rung is alerting)
            -> 200 (the pickup's own answer, with the engine's SDP, so this leg is anchored)
-           -> ACK -> audio
+           -> ACK
            -> re-INVITE (the bridge joining this leg to the phone that grabbed it) -> 200 -> ACK
            -> audio across the pair -> BYE -> 200
 
@@ -22,9 +22,16 @@
 
   **Plain RTP on both halves, which is what makes the audio provable.** The phone that picks the call up
   in this step is a SIPp too, so neither side is SRTP, the relay decodes neither, and siphon-rtp's own
-  per-leg counters say whether the sound crossed. Audio is played twice: once before the bridge, which
-  gives the anchor something to count, and once after it, which is the only stretch that says a
-  *picked-up* call carries sound.
+  per-leg counters say whether the sound crossed.
+
+  **Audio is played only AFTER the bridge, and nothing at all may sit between the ACK and the bridge's
+  re-INVITE.** Two reasons, the second found the hard way. The bridge retires the anchor's media session
+  and negotiates a fresh pair, so a burst played before it is not counted by the figures this step reads
+  anyway. And the re-INVITE can arrive in the same poll cycle as this ACK leaves — measured at 889 ms into
+  the call, 1 ms after the 200 — so a `nop` between the two is a race SIPp loses by aborting the call on
+  an unexpected message rather than by waiting: it was the `play_pcap_audio` that used to sit here. Every
+  step from the ACK to the bridge is therefore a `recv`, which is the only state in which SIPp will hold a
+  message that arrives early.
 
     -s <number>    the extension to call, the Request-URI's user part
     -cid_str <id>  the Call-ID, so the step can look the call and its legs up afterwards
@@ -86,10 +93,8 @@ Content-Length: 0
 ]]>
   </send>
 
-  <!-- Audio onto the anchor, so the leg has something of this party's before the bridge forms. -->
-  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
-
-  <!-- The bridge, joining this leg to the phone that picked the call up. -->
+  <!-- The bridge, joining this leg to the phone that picked the call up. Directly after the ACK on
+       purpose: see the note above on why nothing may sit between the two. -->
   <recv request="INVITE" timeout="60000" crlf="true">
     <action>
       <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="bridged" />
