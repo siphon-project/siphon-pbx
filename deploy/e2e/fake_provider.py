@@ -163,17 +163,35 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, status: int, body: object) -> None:
         self._answer(status, json.dumps(body).encode("utf-8"), "application/json")
 
-    def _refuse_a_wrong_key(self, path: str, presented: str) -> bool:
-        """Answer 401 unless the key is the one the organisation configured.
+    def _the_key_is_wrong(self, presented: str) -> bool:
+        """Whether the credential presented is not the one the organisation configured.
 
         **This is what makes the credential leg a test rather than a hope.** Take the key out of the brief
         and every one of these answers 401, the pipeline pushes an error frame, the runtime reports
         `failed` and the call takes the flow's unavailable port — which is a named failure rather than a
         call that merely sounds wrong.
+
+        Separate from [`_refuse_a_wrong_key`] so a caller can **record the request before the answer
+        leaves**; see there for why that ordering is the whole point.
         """
         expected = self.provider.arguments.expect_key
-        if not expected or presented == expected:
-            return False
+        return bool(expected) and presented != expected
+
+    def _refuse_a_wrong_key(self, path: str) -> None:
+        """Answer 401, having already recorded the request.
+
+        **Call this last, after `provider.record`, and the reason is a race this used to lose.** The
+        answer and `/seen` are served on different threads of a `ThreadingHTTPServer`, so a client that
+        posts, reads its 401 and then asks `/seen` can be answered before this handler's thread has
+        recorded anything — one entry where there should be two, with nothing wrong anywhere. The
+        serving paths already recorded before they answered; this one sent the 401 first and recorded
+        after, which is the only unordered pair of the four.
+
+        Read in the code and matched to a failure, **not reproduced by timing**: CI lost it once, with
+        the served request recorded and the refused one missing, which is the signature and nothing
+        else here produces it. Hammering it locally only ever broke the harness's own keep-alive, so
+        the ordering is the evidence rather than a count of attempts.
+        """
         self.log_message("refusing %s: the credential presented is not the configured one", path)
         self._json(
             401,
@@ -184,7 +202,6 @@ class Handler(BaseHTTPRequestHandler):
                 }
             },
         )
-        return True
 
     def do_GET(self) -> None:  # noqa: N802 - the base class spells it this way
         if self.path.startswith("/seen"):
@@ -235,9 +252,10 @@ class Handler(BaseHTTPRequestHandler):
         # that the flow's options reached it as an enumeration rather than as prose.
         entry["messages"] = request.get("messages")
         entry["system"] = _system_of(request)
-        if self._refuse_a_wrong_key("/v1/chat/completions", presented):
+        if self._the_key_is_wrong(presented):
             entry["answered"] = 401
             self.provider.record(entry)
+            self._refuse_a_wrong_key("/v1/chat/completions")
             return
         arguments = self.provider.arguments
         choosing = (
@@ -329,10 +347,11 @@ class Handler(BaseHTTPRequestHandler):
         the same. What the harness needs to know is that a whole call's audio actually arrived, as a WAV,
         under the model the organisation configured, so those three are recorded.
         """
-        if self._refuse_a_wrong_key("/v1/audio/transcriptions", presented):
+        if self._the_key_is_wrong(presented):
             entry["answered"] = 401
             entry.update(_multipart_fields(body, self.headers.get("content-type") or ""))
             self.provider.record(entry)
+            self._refuse_a_wrong_key("/v1/audio/transcriptions")
             return
         entry["answered"] = 200
         entry.update(_multipart_fields(body, self.headers.get("content-type") or ""))
@@ -368,9 +387,10 @@ class Handler(BaseHTTPRequestHandler):
         entry["voice"] = request.get("voice")
         entry["model"] = request.get("model")
         entry["spoken"] = request.get("input")
-        if self._refuse_a_wrong_key("/v1/audio/speech", presented):
+        if self._the_key_is_wrong(presented):
             entry["answered"] = 401
             self.provider.record(entry)
+            self._refuse_a_wrong_key("/v1/audio/speech")
             return
         entry["answered"] = 200
         self.provider.record(entry)
