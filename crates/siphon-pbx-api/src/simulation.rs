@@ -25,7 +25,7 @@ use siphon_pbx_flow::queue::QueueAction;
 use siphon_pbx_flow::schedule::ZoneName;
 use siphon_pbx_flow::sim::{
     AttachmentAnswer, BotAnswer, DEFAULT_MAX_CALL_MS, KeyPress, OutsideAnswer, OverrideAnswer,
-    Phone, Scenario, SimulationError, simulate as simulate_call,
+    Phone, PickUpAnswer, Scenario, SimulationError, simulate as simulate_call,
 };
 use siphon_pbx_flow::validate::{Validation, validate};
 use tokio::sync::Semaphore;
@@ -76,6 +76,16 @@ pub struct SimulateRequest {
     override_writes: Option<OverrideAnswer>,
     #[serde(default)]
     queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
+    /// Which extensions have a call ringing at them for a Pick up block to take, longest-ringing first.
+    /// Nothing said means the office is quiet, so a pickup takes its `nothing_ringing` port — the
+    /// honest default, since it is what a code pressed on a quiet afternoon does.
+    #[serde(default)]
+    ringing_elsewhere: Vec<ExtensionId>,
+    /// What happens when a Pick up block tries to take one of those calls over. Nothing said takes it,
+    /// which is the ordinary case; a refusal or silence is how a scenario takes the block's `failed`
+    /// port.
+    #[serde(default)]
+    pickups: Option<PickUpAnswer>,
     /// What the carrier does with a call placed out through a trunk.
     #[serde(default)]
     outside: Option<OutsideAnswer>,
@@ -196,6 +206,8 @@ pub(crate) async fn run(
         recording: request.recording,
         override_writes: request.override_writes,
         queue_logins: request.queue_logins,
+        ringing_elsewhere: request.ringing_elsewhere,
+        pickups: request.pickups,
         outside: request.outside,
         bot: request.bot,
         max_call_ms: DEFAULT_MAX_CALL_MS,

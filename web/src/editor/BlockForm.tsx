@@ -980,6 +980,53 @@ function Settings({
       );
     }
 
+    case "pick_up":
+      return (
+        <>
+          <Field
+            label="Whose call"
+            hint="Reached by a feature code in practice: dialled bare it takes any, and with an extension after it, that one's."
+          >
+            <div className="seg" style={{ marginBottom: 8 }}>
+              <button
+                type="button"
+                className={block.from.kind === "any_extension" ? "on" : ""}
+                onClick={() => onChange({ ...block, from: { kind: "any_extension" } })}
+              >
+                Anyone's
+              </button>
+              <button
+                type="button"
+                className={block.from.kind === "extension" ? "on" : ""}
+                onClick={() => onChange({ ...block, from: { kind: "extension", extension: "" } })}
+              >
+                One extension's
+              </button>
+            </div>
+            {block.from.kind === "extension" ? (
+              directory.extensions.length ? (
+                <select
+                  className="select"
+                  value={block.from.extension}
+                  onChange={(event) => onChange({ ...block, from: { kind: "extension", extension: event.target.value } })}
+                >
+                  <option value="">Choose an extension…</option>
+                  {directory.extensions.map((extension) => (
+                    <option key={extension.number} value={extension.number}>
+                      {extension.number} · {extension.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <Missing what="extensions" to="/extensions" />
+              )
+            ) : (
+              <div className="faint">Whichever call has been ringing longest.</div>
+            )}
+          </Field>
+        </>
+      );
+
     case "ring_extension":
       return (
         <>

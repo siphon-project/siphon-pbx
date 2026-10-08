@@ -12,7 +12,7 @@ use crate::directory::{Directory, VoiceBotChoice, choose_voice_bot};
 use crate::ids::{ExtensionId, NodeId, PortId, VoiceBotId};
 use crate::model::{
     Block, BlockKind, DivertTarget, Flow, Inbound, IvrMenu, MatchVariable, Node, NumberRange,
-    NumericNumber, Ringing, ValueSource, VoicemailTarget, port, variable,
+    NumericNumber, PickUpFrom, Ringing, ValueSource, VoicemailTarget, port, variable,
 };
 
 /// The longest a ring or menu timeout may be configured to, in seconds.
@@ -846,6 +846,15 @@ fn check_block(
             check_extension(node, &block.extension, directory, validation);
             check_ring_timeout(node, block.timeout_secs, validation);
         }
+        // A directed pickup names an extension and is checked like any other reference to one. Group
+        // pickup names nobody, so there is nothing here to be wrong: which calls it may take is settled
+        // at the moment it runs, by the organisation the picking phone's own registration belongs to.
+        Block::PickUp(block) => match &block.from {
+            PickUpFrom::AnyExtension => {}
+            PickUpFrom::Extension { extension } => {
+                check_extension(node, extension, directory, validation);
+            }
+        },
         Block::DialOut(block) => {
             if block.trunks.is_empty() {
                 validation.error(

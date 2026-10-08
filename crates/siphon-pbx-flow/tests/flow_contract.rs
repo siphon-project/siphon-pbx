@@ -61,6 +61,10 @@ fn samples() -> Vec<Value> {
                 "max_secs": 60,
                 "options": [ { "port": "sales", "description": "buying something new" },
                              { "port": "support", "description": "" } ] }),
+        // Both arms of a pickup's target, because they are two policies rather than a field that may be
+        // absent: one takes a named extension's call and the other takes whatever is ringing.
+        json!({ "type": "pick_up", "from": { "kind": "any_extension" } }),
+        json!({ "type": "pick_up", "from": { "kind": "extension", "extension": "201" } }),
         json!({ "type": "ring_extension", "extension": "204", "timeout_secs": 20 }),
         json!({ "type": "ring_group", "extensions": ["201", "202"], "strategy": "sequential", "timeout_secs": 15 }),
         json!({ "type": "queue", "queue": "sales", "breakout_key": null }),

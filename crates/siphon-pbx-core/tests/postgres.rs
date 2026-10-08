@@ -1364,13 +1364,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in, the
     // voice bot the operator provides, whether a new organisation starts with a flow to it, what a bot
     // is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens, the
-    // language an invite was issued in, and the token and trunk of a call placed through the API. No mailbox
-    // reads any of them.
+    // language an invite was issued in, the token and trunk of a call placed through the API, and the second
+    // thing a feature code may do. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
         ]
     );
     drop(connection);
@@ -3422,13 +3422,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // person sees, the IMS lines an extension is reached through, the theme a brand's pages open in,
         // the voice bot the operator provides, whether a new organisation starts with a flow to it, what a
         // bot is told about a call, the IMS registrations of an IMS line's devices, the operator's own tokens,
-        // the language an invite was issued in, and the token and trunk of a call placed through the API, none
-        // of which a capture reads.
+        // the language an invite was issued in, the token and trunk of a call placed through the API, and the
+        // second thing a feature code may do, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
+                48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
             ]
         );
     }
@@ -4680,6 +4680,237 @@ async fn two_organisations_hold_the_same_feature_code_and_each_reaches_only_its_
 
 /// A code may not name another organisation's override, which is the cross-organisation reach this
 /// feature must not have: dialling `*72` on one desk must not be able to close somebody else's office.
+/// **A pickup code carries its target in the digits dialled after it**, which is what lets one row
+/// serve every extension of the organisation.
+///
+/// `*8` takes whatever is ringing and `*8201` takes 201's call, and both are the same stored row. The
+/// control that makes this about the argument rather than about the code is the exact match beside it:
+/// the same lookup for `*8` finds the same row with no argument at all.
+#[tokio::test]
+async fn a_pickup_code_reaches_the_extension_dialled_after_it() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+
+    feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*8".to_owned(),
+            name: "Pick up".to_owned(),
+            action: FeatureAction::PickUp,
+            confirmation: None,
+        },
+    )
+    .await
+    .expect("the code is claimed");
+
+    let group = feature_codes::lookup_dialled(database, &tenant, "*8")
+        .await
+        .expect("lookup")
+        .expect("the code dialled as it stands");
+    assert_eq!(group.code.action, FeatureAction::PickUp);
+    assert_eq!(group.argument, None, "nothing was dialled after the code");
+
+    let directed = feature_codes::lookup_dialled(database, &tenant, "*8201")
+        .await
+        .expect("lookup")
+        .expect("the code with an extension after it");
+    assert_eq!(directed.code.code, "*8", "the row found is the stored code");
+    assert_eq!(directed.argument.as_deref(), Some("201"));
+
+    // The remainder has to be a number an extension could have. Without that, `*8` would answer for
+    // anything at all that starts with it.
+    for dialled in ["*80", "*81234567", "*8*9"] {
+        let found = feature_codes::lookup_dialled(database, &tenant, dialled)
+            .await
+            .expect("lookup");
+        let argument = found.and_then(|dialled| dialled.argument);
+        assert!(
+            argument.is_none(),
+            "{dialled} must not resolve to an extension: {argument:?}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// **A code whose action takes no argument is never prefix-matched**, which is the whole of what makes
+/// the matching safe: `*721` must not find `*72` and put the office into night service.
+///
+/// The pair is the test. The same dialled shape — a stored code plus digits — resolves for a pickup
+/// code and not for a toggle code, so this measures `FeatureAction::takes_an_argument` rather than a
+/// lookup that happens to refuse everything.
+#[tokio::test]
+async fn a_mis_keyed_digit_after_a_toggle_code_reaches_nothing() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let night = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+
+    for settings in [
+        FeatureCodeSettings {
+            code: "*72".to_owned(),
+            name: "Night service on".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: night.id.clone(),
+                state: ToggleSetting::On,
+            },
+            confirmation: None,
+        },
+        FeatureCodeSettings {
+            code: "*8".to_owned(),
+            name: "Pick up".to_owned(),
+            action: FeatureAction::PickUp,
+            confirmation: None,
+        },
+    ] {
+        feature_codes::create(database, by, &tenant, &settings)
+            .await
+            .expect("the code is claimed");
+    }
+
+    assert!(
+        feature_codes::lookup_dialled(database, &tenant, "*721")
+            .await
+            .expect("lookup")
+            .is_none(),
+        "a digit keyed after a toggle code must reach nothing at all, never the toggle"
+    );
+    assert_eq!(
+        feature_codes::lookup_dialled(database, &tenant, "*81")
+            .await
+            .expect("lookup")
+            .and_then(|dialled| dialled.argument),
+        None,
+        "one digit is not an extension number, so it names nobody"
+    );
+    // And the control: the same shape with digits that *are* an extension number does resolve, so the
+    // refusals above are about the action and the remainder, not about prefix matching being broken.
+    assert_eq!(
+        feature_codes::lookup_dialled(database, &tenant, "*812")
+            .await
+            .expect("lookup")
+            .and_then(|dialled| dialled.argument)
+            .as_deref(),
+        Some("12"),
+        "two digits after a pickup code name an extension, so the prefix match does work"
+    );
+
+    // An exact code wins over a prefix of it, so an organisation may still claim `*8201` for something
+    // of its own.
+    feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*8201".to_owned(),
+            name: "Night service off".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: night.id.clone(),
+                state: ToggleSetting::Off,
+            },
+            confirmation: None,
+        },
+    )
+    .await
+    .expect("the longer code is claimed");
+    let exact = feature_codes::lookup_dialled(database, &tenant, "*8201")
+        .await
+        .expect("lookup")
+        .expect("the exact code");
+    assert_eq!(exact.code.code, "*8201", "an exact code beats a prefix");
+    assert_eq!(exact.argument, None);
+    test.finish().await.expect("cleanup");
+}
+
+/// A pickup code cannot announce anything, refused by the API's own check and by the database behind
+/// it — and the control beside it is a toggle code, which may.
+#[tokio::test]
+async fn a_pickup_code_cannot_carry_a_confirmation_prompt() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let prompt = prompts::create(database, by, &tenant, "Closed", &wav(1200))
+        .await
+        .expect("prompt");
+    let night = toggles::create(
+        database,
+        by,
+        &tenant,
+        &ToggleSettings {
+            name: "Night service".to_owned(),
+            on: false,
+        },
+    )
+    .await
+    .expect("toggle");
+
+    let error = feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*8".to_owned(),
+            name: "Pick up".to_owned(),
+            action: FeatureAction::PickUp,
+            confirmation: Some(prompt.id.clone()),
+        },
+    )
+    .await
+    .expect_err("a pickup cannot announce anything");
+    assert!(matches!(error, Error::Invalid(_)), "{error:?}");
+
+    // The control: the same prompt on a code that does something and hangs up is accepted, so the
+    // refusal above is about the pickup and not about the prompt.
+    feature_codes::create(
+        database,
+        by,
+        &tenant,
+        &FeatureCodeSettings {
+            code: "*72".to_owned(),
+            name: "Night service on".to_owned(),
+            action: FeatureAction::SetToggle {
+                toggle: night.id.clone(),
+                state: ToggleSetting::On,
+            },
+            confirmation: Some(prompt.id.clone()),
+        },
+    )
+    .await
+    .expect("a toggle code may announce what it did");
+
+    // And the database holds the same rule, so a direct insert cannot store one either. Checked
+    // against the live constraint rather than asserted in a comment.
+    let connection = database.get().await.expect("connection");
+    let refused = connection
+        .execute(
+            "INSERT INTO feature_codes (tenant_id, code, name, action, confirmation)
+             VALUES ($1::text::uuid, '#8', 'Grab', 'pick_up', $2::text::uuid)",
+            &[&tenant.as_str(), &prompt.id.as_str()],
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "the database must refuse a pickup code with a confirmation"
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_feature_code_cannot_name_another_organisations_override() {
     let (test, tenant, _) = set_up().await;

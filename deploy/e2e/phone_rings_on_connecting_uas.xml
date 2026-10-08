@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A phone rung for a caller that is **still waiting**, which never picks up and is stopped: it alerts, and
+  something else ends the dial, so it gets a CANCEL.
+
+    recv INVITE (with the caller's own SDP) -> 180 -> recv CANCEL -> 200 (to the CANCEL) -> 487 -> recv ACK
+
+  **Why it is not `phone_rings_on_uas.xml`, and this is the whole reason the file exists.** That one is
+  the other phone of a *bridging* dial, and it asserts the INVITE carries **no** SDP — which is right
+  there, because siphon-sip places each phone of a bridging dial as a call of its own and anchors it. A
+  **connecting** dial is the opposite shape: the caller has not been answered, so the phone is offered the
+  caller's own description and the INVITE carries it. Reusing the bridging scenario here fails on that
+  check before the phone has sent anything, and the whole step then reads as "the phone never alerted"
+  when it alerted perfectly. That cost a run.
+
+  So the SDP is asserted **present**, positively, rather than being ignored: it is the one thing on this
+  wire that says which kind of dial rang this phone, and a step that meant to exercise the connecting
+  shape would otherwise pass against the bridging one.
+
+  The log line is what a step waits on to know the phone is really alerting. The call being live is not
+  the same fact — a call is handed over before its flow has reached its ring block — and only the phone
+  knows it is ringing.
+
+  The 487 names `CSeq: 1 INVITE` outright. `[last_CSeq:]` would reflect the CANCEL's method, and the
+  INVITE it terminates is this dialog's first request. Everything else is reflected: a CANCEL carries the
+  INVITE's own Via branch, From, To and Call-ID (RFC 3261 §9.1).
+-->
+<scenario name="A phone rung for a waiting caller, alerting until something stops the dial">
+
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <ereg regexp="m=audio" search_in="msg" check_it="true" assign_to="offered" />
+      <log message="rung for a waiting caller, offered its media: [$offered]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=ringing[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The dial is ended by something other than this phone: a pickup took the call, a queue withdrew the
+       offer, the caller gave up. Required, with no `optional`, because a phone left ringing on after
+       somebody else took its call is the fault a step using this scenario is there to catch. -->
+  <recv request="CANCEL" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=ringing[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 487 Request Terminated
+[last_Via:]
+[last_From:]
+[last_To:];tag=ringing[call_number]
+[last_Call-ID:]
+CSeq: 1 INVITE
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+</scenario>

@@ -37,6 +37,14 @@ export interface SpokenOption {
 
 export type RingStrategy = "all" | "sequential";
 
+/**
+ * Whose ringing call a Pick up block takes.
+ *
+ * `any_extension` is group pickup: whatever is ringing, longest-ringing first. `extension` is directed
+ * pickup, which takes that extension's call and nobody else's.
+ */
+export type PickUpFrom = { kind: "any_extension" } | { kind: "extension"; extension: string };
+
 /** The form a number goes out in, which is the carrier's choice rather than the caller's. */
 export type NumberForm =
   | { form: "e164" }
@@ -152,6 +160,9 @@ export type Block =
   // once it has several, which the validator refuses at publish and the executor sends out `unavailable`.
   | { type: "voice_bot"; bot: string | null; instructions: string; max_secs: number }
   | { type: "voice_menu"; bot: string | null; instructions: string; options: SpokenOption[]; max_secs: number }
+  // A pickup's target is two policies rather than an optional extension: one takes a named extension's
+  // call and refuses anybody else's, the other takes whatever is ringing.
+  | { type: "pick_up"; from: PickUpFrom }
   | { type: "ring_extension"; extension: string; timeout_secs: number }
   | { type: "ring_group"; extensions: string[]; strategy: RingStrategy; timeout_secs: number }
   | { type: "queue"; queue: string; breakout_key: string | null }
@@ -212,6 +223,10 @@ export function ports(block: Block): string[] {
     // and sends anything else out of no_match.
     case "voice_menu":
       return [...block.options.map((option) => option.port), "no_match", "unavailable"];
+    // No port for having taken the call, as a ring has none for being answered: the two parties are
+    // talking and there is nothing left for the flow to decide.
+    case "pick_up":
+      return ["nothing_ringing", "failed"];
     case "ring_extension":
     case "ring_group":
     case "divert":

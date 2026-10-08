@@ -8,6 +8,42 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **Call pickup: a phone can take a call ringing on somebody else's desk.** A new **Pick up** block,
+  reached in practice by a feature code: `*8` takes whichever call has been ringing longest anywhere in
+  the organisation, and `*8201` takes the call ringing at 201 — the form a desk phone's busy-lamp pickup
+  key is configured with. One stored code serves every extension, because the target comes from the
+  digits dialled after it rather than from the row.
+
+  Taking a call does three things in one act, and none of them is useful without the others: the phones
+  that were ringing are stopped (`cancel_dial`, whose reply siphon-sip holds until the ring has really
+  ended, so nothing from it can still answer), the phone that dialled the code is answered and anchored,
+  and the two are joined. That last step waits out the offer/answer exchange the second one just created
+  — a caller answered microseconds earlier has not ACKed yet, and a bridge may not collide with an
+  exchange in flight (RFC 3261 §14.1) — so it is retried briefly rather than given up on. The call that was ringing is the **anchor** of that pairing, deliberately: the
+  anchor keeps its media session, so a recording or a transcript of the call somebody grabs survives the
+  grab, and `ChannelBridged` on its own channel is what puts them back.
+
+  **The picked-up call records exactly as a ring that extension answered**, naming the phone that took
+  it, with the leg that was rung kept as cancelled. So "who grabbed that call" is answered by the call
+  log rather than by a second record, and the picker's own call names the code it dialled.
+
+  Three outcomes, and telling them apart is the whole of being honest about it. The call is taken, which
+  takes no port at all: the two are talking and the flow is over, exactly as it is when a ring is
+  answered. **Nothing was ringing** is the ordinary answer to a code pressed hopefully, and it has its
+  own port — the phone is never answered on that path, so nobody is billed for it. And there was a call
+  and it could not be taken, which is `failed`, with the reason in the call's trace. An office told
+  "there is nothing to pick up" when something was ringing would be the one answer here that misleads,
+  which is why those last two are not one port.
+
+  Who may do it is the same question a transfer asks, asked with the same type: the call's own caller,
+  authorised by the registrar. A carrier reaching a Pick up block an administrator drew into an inbound
+  flow, and a registered phone of another organisation, are both refused — and neither ever reaches one
+  of the organisation's ringing calls. One organisation's calls are invisible to another's.
+
+  Proven end to end against the real stack: a caller rung at one desk, the code dialled at another while
+  it alerts, the first desk's own `CANCEL` read off that phone's exit status, and audio crossing in both
+  directions on the engine's own per-leg counters.
+
 - **An organisation's own backend can ask the PBX to place a call** that one of its voice bots or extensions
   takes on answer: `POST /api/v1/calls` with an API token carrying the new `calls:originate` scope, and a body
   of `{"to": "<number>", "destination": {"voice_bot": "<id>", "instructions": "..."} | {"extension": "<number>"}}`.

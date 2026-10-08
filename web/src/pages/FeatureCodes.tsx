@@ -70,13 +70,18 @@ export function FeatureCodes() {
     });
   };
 
+  // The action, narrowed once, so the fields below it can read the settings an override code has and a
+  // pickup code does not. Narrowing inside each handler instead would not survive the closure.
+  const setsAToggle = editing !== null && editing.action.kind === "set_toggle" ? editing.action : null;
+
   // What the save button is allowed to be pressed for. The server checks all of this again; this is so
   // the operator is not told about it by a toast after a round trip.
   const ready =
     editing !== null &&
     isFeatureCode(editing.code) &&
     editing.name.trim() !== "" &&
-    editing.action.toggle !== "";
+    // A pickup names nobody: whose call it takes comes from the digits dialled after the code.
+    (editing.action.kind === "pick_up" || editing.action.toggle !== "");
 
   return (
     <>
@@ -142,13 +147,44 @@ export function FeatureCodes() {
                 onChange={(event) => setEditing({ ...editing, name: event.target.value })}
               />
             </Field>
+            <Field label="What it does" hint="A code either sets one of your switches or picks up a ringing call.">
+              <div className="seg">
+                <button
+                  type="button"
+                  className={editing.action.kind === "set_toggle" ? "on" : ""}
+                  onClick={() => setEditing({ ...editing, action: { kind: "set_toggle", toggle: "", state: "on" } })}
+                >
+                  Set an override
+                </button>
+                <button
+                  type="button"
+                  className={editing.action.kind === "pick_up" ? "on" : ""}
+                  onClick={() => setEditing({ ...editing, action: { kind: "pick_up" }, confirmation: null })}
+                >
+                  Pick up a call
+                </button>
+              </div>
+            </Field>
+            {editing.action.kind === "pick_up" ? (
+              <div className="notice info">
+                <Icon name="keypad" />
+                <span>
+                  Dialled on its own, it takes whichever call has been ringing longest. Dialled with an extension after
+                  it — <span className="mono">{editing.code || "*8"}201</span> — it takes the call ringing at that
+                  extension, which is what a busy-lamp key sends. It cannot announce anything: taking the call puts the
+                  two people straight through to each other.
+                </span>
+              </div>
+            ) : null}
+            {setsAToggle ? (
+              <>
             <Field label="Override" hint="The switch it sets. Flows branch on it with an Override block.">
               {directory.toggles.length ? (
                 <select
                   className="select"
-                  value={editing.action.toggle}
+                  value={setsAToggle.toggle}
                   onChange={(event) =>
-                    setEditing({ ...editing, action: { ...editing.action, toggle: event.target.value } })
+                    setEditing({ ...editing, action: { ...setsAToggle, toggle: event.target.value } })
                   }
                 >
                   <option value="">Pick an override…</option>
@@ -166,9 +202,9 @@ export function FeatureCodes() {
               )}
             </Field>
             <Field
-              label="What it does"
+              label="Which way"
               hint={
-                editing.action.state === "flip"
+                setsAToggle.state === "flip"
                   ? "Two people dialling it in the same minute leave the switch where it started. Two codes, on and off, are safer."
                   : "Dialling it twice leaves the switch where it is, which is what makes it safe to repeat."
               }
@@ -178,8 +214,8 @@ export function FeatureCodes() {
                   <button
                     key={state}
                     type="button"
-                    className={editing.action.state === state ? "on" : ""}
-                    onClick={() => setEditing({ ...editing, action: { ...editing.action, state } })}
+                    className={setsAToggle.state === state ? "on" : ""}
+                    onClick={() => setEditing({ ...editing, action: { ...setsAToggle, state } })}
                   >
                     {state === "flip" ? "Flip it" : `Turn it ${state}`}
                   </button>
@@ -203,6 +239,8 @@ export function FeatureCodes() {
                 ))}
               </select>
             </Field>
+              </>
+            ) : null}
             <div className="row">
               <button className="btn primary" type="button" disabled={!ready || saving} onClick={() => void save()}>
                 {claimed === null ? "Claim it" : "Save"}
@@ -227,7 +265,10 @@ export function FeatureCodes() {
             <div className="loading">Loading…</div>
           ) : directory.featureCodes.length === 0 ? (
             <Empty title="No feature codes yet">
-              <span>Claim one and your phones can dial it to flip an override without opening the console.</span>
+              <span>
+                Claim one and your phones can dial it to flip an override, or to grab a call ringing on somebody
+                else's desk, without opening the console.
+              </span>
             </Empty>
           ) : (
             <table className="table">
@@ -249,10 +290,12 @@ export function FeatureCodes() {
                     <td>{code.name}</td>
                     <td>{describeFeatureCode(code, directory.toggles)}</td>
                     <td className="faint">
-                      {code.confirmation
-                        ? (directory.prompts.find((prompt) => prompt.id === code.confirmation)?.name ??
-                          "a prompt that no longer exists")
-                        : "none"}
+                      {code.action.kind === "pick_up"
+                        ? "not available"
+                        : code.confirmation
+                          ? (directory.prompts.find((prompt) => prompt.id === code.confirmation)?.name ??
+                            "a prompt that no longer exists")
+                          : "none"}
                     </td>
                     <td className="actions">
                       <button className="link" type="button" onClick={() => edit(code)}>

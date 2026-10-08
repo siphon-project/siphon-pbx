@@ -151,6 +151,20 @@
 #                                      quietly negotiated plain RTP. The callee's own direction is NOT
 #                                      proven here — SIPp cannot encrypt, so this phone sends no media and
 #                                      the second part is the caller mixed against its silence
+#   a call picked up at another desk  a caller is rung at one extension and a second phone dials the
+#                                      pickup code while it is still alerting. Three things have to come
+#                                      out of that at once, and any two of them without the third is a
+#                                      pickup that looks like it worked: the desk that was rung gets a
+#                                      CANCEL (read off that phone's own exit status, so a pickup that
+#                                      left it ringing on fails here), the caller is answered and
+#                                      re-INVITEd onto the phone that grabbed it, and the engine's own
+#                                      per-leg counters show audio crossing in BOTH directions. The call
+#                                      log then reads exactly as a ring that extension answered, with the
+#                                      rung leg kept as cancelled, and the picker's own call names the
+#                                      code it dialled. Then the same code with nothing ringing, which has
+#                                      to take the block's nothing-ringing port and NOT its failed one —
+#                                      and which is also what proves the registry drained when the ring
+#                                      ended, since a stale offer would be claimed here instead
 #   a trunk that registers, added     it registers with the carrier while the stack runs: no re-render,
 #     through the API                   no restart of siphon-sip, one binding and not two, and a digest a
 #                                      fake registrar verifies against the password only the database
@@ -5985,6 +5999,300 @@ done
 api_call GET /extensions |
   jq -e --arg number "$code_extension" 'all(.[]; .number != $number)' >/dev/null ||
   fail "the feature code's own extension $code_extension outlived its step"
+
+step "call pickup: a call ringing at one desk is taken at another, the phone that was rung is stopped, and the two talk"
+# **THE STEP CALL PICKUP EXISTS FOR, and the one thing no unit test can reach: a pickup is one call
+# commanding another.** A caller is rung at one extension; while it is still ringing, a second phone dials
+# the pickup code; and what has to come out of that is three things at once — the phone that was rung
+# stopped ringing, the caller answered, and the two joined with audio crossing. Any two of the three
+# without the last is a pickup that looks like it worked.
+#
+# **The rung phone's own exit status is the proof it was stopped.** `phone_rings_on_connecting_uas.xml`
+# alerts, waits for a CANCEL, answers it and sends a 487; `phone_passed` then reads its verdict. A step
+# that only asserted the caller's side would pass against a pickup that joined the two and left the other
+# desk ringing on, which is the worst outcome of the three: somebody picks up a call that is already
+# somewhere else.
+#
+# **That scenario and NOT the bridging dial's `phone_rings_on_uas.xml`**, which asserts an *offerless*
+# INVITE: this ring has nothing before it, so the caller is still waiting and the phone is offered the
+# caller's own media. Reusing the bridging one here failed on that check before the phone had sent
+# anything, and the step then read as "the phone never alerted" while it had alerted perfectly. One run.
+#
+# **Both parties are SIPp on plain RTP, which is what makes the audio provable.** A pickup to one of the
+# organisation's real phones could not be measured this far — the phone profile offers RTP/SAVP and SIPp
+# cannot encrypt — so the pair here is a carrier-shaped caller and a registered phone that answers plain,
+# and siphon-rtp's own per-leg counters say whether the sound crossed.
+#
+# Two extensions of its own, derived ten clear of the live range and from one read, for the reason the
+# queue step records at length: the steps above both derive *and delete* extensions, so `max + 1` can hand
+# back a number this run has already authenticated with, and siphon-sip's database auth backend caches an
+# extension's HA1 for five minutes keyed on the realm and the user rather than on the row.
+pickup_highest="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max end')"
+[ -n "$pickup_highest" ] || fail "no numeric extension to derive free ones from for the pickup"
+pickup_rung="$((pickup_highest + 20))"
+pickup_picker="$((pickup_highest + 21))"
+for pickup_pair in "$pickup_rung:Rung at this desk" "$pickup_picker:Picks it up"; do
+  api_call POST /extensions "$(jq -cn --arg number "${pickup_pair%%:*}" --arg name "${pickup_pair#*:}" \
+    '{number: $number, name: $name, voicemail: false}')" >/dev/null
+done
+pickup_rung_password="$(api_call POST "/extensions/$pickup_rung/credential" | jq -r .password)"
+pickup_picker_password="$(api_call POST "/extensions/$pickup_picker/credential" | jq -r .password)"
+[ -n "$pickup_rung_password" ] && [ "$pickup_rung_password" != null ] &&
+  [ -n "$pickup_picker_password" ] && [ "$pickup_picker_password" != null ] ||
+  fail "no credentials were issued for the pickup's two extensions"
+
+# The code. One row serves every extension: dialled bare it takes whatever is ringing, and with an
+# extension after it, that one's call.
+api_call POST /feature-codes '{"code": "*8", "name": "Pick up", "action": {"kind": "pick_up"}}' >/dev/null ||
+  fail "*8 was not claimed as a pickup code"
+# A pickup code cannot announce anything — taking the call puts the two people straight through — and the
+# API refuses one that tries, so a field nothing reads cannot be stored.
+[ "$(office_status_for POST /feature-codes "$(jq -cn --arg prompt "$code_prompt" \
+  '{code: "#8", name: "Pick up and say so", confirmation: $prompt, action: {kind: "pick_up"}}')")" = 422 ] ||
+  fail "a pickup code was allowed to carry a confirmation prompt"
+
+# Both phones register from the very ports they will use: the rung one is dialled at the address-of-record
+# it registered under, and the picker's feature code is found only for a call tied to its own live binding.
+register_phone office.test "$pickup_rung" "$pickup_rung_password" 30s 5104 || {
+  tail -n 40 "$work/sipp-register-$pickup_rung-5104.log" >&2
+  fail "the pickup's rung extension $pickup_rung did not register"
+}
+register_phone office.test "$pickup_picker" "$pickup_picker_password" 30s 5106 || {
+  tail -n 40 "$work/sipp-register-$pickup_picker-5106.log" >&2
+  fail "the pickup's picking extension $pickup_picker did not register"
+}
+# Both bindings have to have reached siphon-pbx before the calls: the ring dials the address-of-record the
+# rung phone registered under, and the code is resolved against the picker's own registration.
+for pickup_binding in "$pickup_rung:5104" "$pickup_picker:5106"; do
+  pickup_seen=""
+  for _ in $(seq 40); do
+    pickup_seen="$(api_call GET /extensions/registrations |
+      jq -r --arg number "${pickup_binding%%:*}" --arg port ":${pickup_binding#*:};" \
+        '[.[] | select(.number == $number) | .contacts[] | .source // empty |
+          select(contains($port))] | first // empty')"
+    if [ -n "$pickup_seen" ]; then
+      break
+    fi
+    sleep 0.5
+  done
+  [ -n "$pickup_seen" ] ||
+    fail "the binding for extension ${pickup_binding%%:*} from port ${pickup_binding#*:} never reached \
+siphon-pbx, so every assertion below would be measuring the wrong thing"
+done
+
+# A flow that rings the one extension for a full minute, so the pickup lands while the phone is alerting
+# rather than racing a ring timeout. A flow rather than a directly-dialled extension: the caller here is a
+# carrier-shaped source, and an auto-rung extension is reached only through the organisation's own SIP
+# domain in the Request-URI.
+pickup_flow="$(publish_flow "$(jq -cn --arg extension "$pickup_rung" '{
+  name: "Rings one desk, picked up at another",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550134"]}},
+    {id: "desk", position: {x: 200, y: 0},
+     block: {type: "ring_extension", extension: $extension, timeout_secs: 60}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [{from: "inbound", port: "next", to: "desk"},
+          {from: "desk", port: "no_answer", to: "bye"},
+          {from: "desk", port: "busy", to: "bye"},
+          {from: "desk", port: "unavailable", to: "bye"}]
+}')")"
+
+cp "$here/phone_rings_on_connecting_uas.xml" "$work/scenarios/phone_rings_on_connecting_uas.xml"
+cp "$here/invite_picked_up_uac.xml" "$work/scenarios/invite_picked_up_uac.xml"
+cp "$here/invite_picks_up_uac.xml" "$work/scenarios/invite_picks_up_uac.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+
+# The desk that is rung and never answers. Detached, because it has to be alerting while the pickup is
+# dialled.
+pickup_rung_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_rings_on_connecting_uas.xml \
+  -i "$stack_address" -p 5104 -mi "$stack_address" -mp 6186 \
+  -m 1 -timeout 120s)"
+# The caller, also detached: it has to be ringing while the code is dialled, and it is the party whose
+# audio the counters below are read over.
+pickup_call="e2e-picked-up-$run@example.invalid"
+pickup_caller_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_picked_up_uac.xml \
+  -i "$stack_address" -p 5105 -mi "$stack_address" -mp 6190 \
+  -s +15550134 -cid_str "$pickup_call" \
+  -m 1 -timeout 120s -timeout_error "$stack_address:5060")"
+
+pickup_failed() {
+  for pickup_container in "$pickup_caller_container" "$pickup_rung_container"; do
+    docker logs "$pickup_container" 2>&1 | tail -n 30 >&2 || true
+    docker rm --force "$pickup_container" >/dev/null 2>&1 || true
+  done
+  fail "$1"
+}
+
+# **The ring has to be under way before the code is dialled.** A `*8` that arrives first finds nothing
+# ringing and takes the block's `nothing_ringing` port, which is a different outcome and a later
+# assertion, so the whole step would be measuring something else.
+#
+# Waited on through siphon-sip's own live-call list, which is where a *branch* shows: the call appears the
+# moment it is handed over, and a branch only once the flow has reached its ring block, so the branch is
+# the fact that means a phone is being rung. The step above that reads this list is the precedent.
+#
+# **Not read from the phone's own log, which was the first attempt and cannot work**: a SIPp `<log>`
+# action goes to its log *file* and needs `-trace_logs`, so it never reaches `docker logs` and `said`
+# answers 0 for ever. Nothing else in this harness reads a `<log>` line, which is why nothing else has
+# met it. That the phone really alerted is proven anyway, twice and on the wire: the caller's scenario
+# *requires* the 180 this phone sends, and the phone's own scenario requires the CANCEL that stops it.
+pickup_ringing=""
+for _ in $(seq 60); do
+  pickup_ringing="$(operator_call GET /operator/system/calls |
+    jq -c --arg id "$pickup_call" 'first(.value[] | select(.call_id == $id)) // empty')"
+  if [ -n "$pickup_ringing" ] && [ "$(jq '.branches | length' <<<"$pickup_ringing")" -ge 1 ]; then
+    break
+  fi
+  sleep 0.5
+done
+[ -n "$pickup_ringing" ] && [ "$(jq '.branches | length' <<<"$pickup_ringing")" -ge 1 ] ||
+  pickup_failed "no phone was being rung for the call to be picked up, so there was nothing to pick up"
+
+engine_lines_before="$(engine_log | wc -l)"
+
+# ── THE PICKUP. The second phone dials the code and is joined to the caller.
+printf 'SEQUENTIAL\n%s;office.test\n' "$pickup_picker" >"$work/scenarios/pickup.csv"
+pickup_picker_call="e2e-picks-up-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_picks_up_uac.xml -inf /scenarios/pickup.csv \
+  -i "$stack_address" -p 5106 -mi "$stack_address" -mp 6194 \
+  -s '*8' -cid_str "$pickup_picker_call" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$pickup_picker_call.log" 2>&1; then
+  tail -n 40 "$work/sipp-$pickup_picker_call.log" >&2
+  pickup_failed "dialling the pickup code did not take the ringing call"
+fi
+
+# **The phone that was rung was stopped, read off its own exit status.** Its scenario waits for a CANCEL
+# and answers it, so this is the wire saying the phones were stopped rather than left ringing on while
+# somebody else took the call.
+phone_passed "$pickup_rung_container" \
+  "the desk a picked-up call was ringing at is CANCELled rather than left ringing"
+docker rm --force "$pickup_rung_container" >/dev/null 2>&1 || true
+# The caller's own half: answered, re-INVITEd by the bridge, audio, then its BYE.
+pickup_caller_status="$(timeout 120 docker wait "$pickup_caller_container" 2>/dev/null || echo "did not finish")"
+if [ "$pickup_caller_status" != 0 ]; then
+  docker logs "$pickup_caller_container" 2>&1 | tail -n 40 >&2 || true
+  docker rm --force "$pickup_caller_container" >/dev/null 2>&1 || true
+  fail "the picked-up caller failed its own checks (exit: $pickup_caller_status)"
+fi
+docker rm --force "$pickup_caller_container" >/dev/null 2>&1 || true
+
+# **THE AUDIO, from the engine's own per-leg counters: the only oracle on this machine that says the two
+# parties could hear each other.** Everything above is the ladder, and a pickup that joined two legs with
+# no sound between them would pass all of it.
+#
+# **Each party's leg is identified by its own media socket, not by `near` / `far`.** Three engine sessions
+# exist in this window — the picked-up caller's anchor, the picking phone's anchor, and the pair the
+# bridge makes — and the first two are single-leg, so a `leg="near"` read across the lot could take a
+# counter from the wrong session. The two sockets are unambiguous, and reading them is also the stronger
+# assertion: it says the pair that carried audio was these two parties and not some other pairing. The
+# same identification the call-out step makes, where the carrier's socket names the leg.
+#
+# The last line for each socket is the one wanted. A party's anchored session is deleted when the bridge
+# forms and reports its counters then; the pair's own session reports at teardown, which is later.
+pickup_legs=""
+for _ in $(seq 30); do
+  pickup_legs="$(engine_log | tail -n +"$((engine_lines_before + 1))" | grep -E 'leg="(near|far)"' || true)"
+  if printf '%s\n' "$pickup_legs" | grep -q 'leg="far"'; then
+    break
+  fi
+  sleep 1
+done
+printf '%s\n' "$pickup_legs" | grep -q 'leg="far"' ||
+  fail "siphon-rtp reported no two-leg call for the pickup: $pickup_legs"
+# <media port> <counter>: that party's own leg, last reported. The dots of the address are escaped
+# because this is a regular expression, where an unescaped one matches any character.
+pickup_field() {
+  printf '%s\n' "$pickup_legs" | grep "remote=${stack_address//./\\.}:$1\\b" |
+    grep -o "$2=[0-9]\+" | cut -d= -f2 | tail -n 1
+}
+pickup_caller_in="$(pickup_field 6190 packets_in)"
+pickup_caller_out="$(pickup_field 6190 packets_out)"
+pickup_picker_in="$(pickup_field 6194 packets_in)"
+pickup_picker_out="$(pickup_field 6194 packets_out)"
+[ -n "$pickup_caller_in" ] && [ -n "$pickup_caller_out" ] &&
+  [ -n "$pickup_picker_in" ] && [ -n "$pickup_picker_out" ] ||
+  fail "siphon-rtp reported no leg at one of the two parties' own media sockets, so the pair this step \
+read is not the pair it joined: $pickup_legs"
+# Both parties sent, and the relay carried each one's audio to the other. All four, because any three of
+# them hold for a pair that can only be heard in one direction.
+[ "$pickup_caller_in" -gt 0 ] ||
+  fail "no audio from the picked-up caller reached the relay: $pickup_legs"
+[ "$pickup_picker_in" -gt 0 ] ||
+  fail "no audio from the phone that picked the call up reached the relay: $pickup_legs"
+[ "$pickup_caller_out" -gt 0 ] ||
+  fail "the relay carried nothing to the picked-up caller, so it could not hear the phone that took \
+its call: $pickup_legs"
+[ "$pickup_picker_out" -gt 0 ] ||
+  fail "the relay carried nothing to the phone that picked the call up, so it could not hear the \
+caller: $pickup_legs"
+printf '   (the picked-up pair: the caller sent %s and was sent %s; the phone that took it sent %s and was sent %s)\n' \
+  "$pickup_caller_in" "$pickup_caller_out" "$pickup_picker_in" "$pickup_picker_out"
+
+# The call log, on both sides. The picked-up call reads exactly as a ring that extension answered would —
+# answered, by the phone that took it — which is what makes a grabbed call indistinguishable in the log
+# from one that was simply answered, and is the one thing an operator needs from it.
+record="$(call_record "$pickup_call")"
+jq -e --arg flow "$pickup_flow" --arg by "$pickup_picker" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "answered" and .outcome.by == $by' <<<"$record" >/dev/null ||
+  fail "the picked-up call was kept as $record"
+# And the leg that was rung is kept with what really became of it: cancelled, not answered.
+jq -e --arg rung "$pickup_rung" '(.legs | length) == 1 and .legs[0].extension_number == $rung
+  and .legs[0].outcome == "cancelled"' <<<"$record" >/dev/null ||
+  fail "the desk a picked-up call was ringing at is not kept as cancelled: $(jq -c .legs <<<"$record")"
+# The picker's own call says which extension dialled the code and which code it was, so "who grabbed that
+# call" is answered by the call log rather than by a second table.
+record="$(call_record "$pickup_picker_call")"
+jq -e --arg number "$pickup_picker" '.caller_extension == $number and .dialled_number == "*8"
+  and .final_code == 200 and .outcome.outcome == "answered"' <<<"$record" >/dev/null ||
+  fail "the pickup's own call was kept as $record"
+jq -e --arg rung "$pickup_rung" 'any(.trace[];
+  .step == "note" and (.text | test("ringing at " + $rung + " was picked up")))' <<<"$record" >/dev/null ||
+  fail "the pickup's trace does not say whose call was taken: $(jq -c .trace <<<"$record")"
+
+# ── NOTHING RINGING, which is the ordinary answer to a hopeful `*8` and a different port from a pickup
+# that failed. It also proves the registry drained: the ring above ended, so there is nothing left to
+# claim — and a pickup that could still claim a call nobody is ringing would fail here rather than
+# reaching this port.
+pickup_quiet_call="e2e-pickup-quiet-$run@example.invalid"
+sed 's/EXPECTED_STATUS/480/' "$here/invite_final_uac.xml" >"$work/scenarios/invite_pickup_quiet.xml"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_pickup_quiet.xml -i "$stack_address" -p 5106 \
+  -s '*8' -cid_str "$pickup_quiet_call" \
+  -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$work/sipp-$pickup_quiet_call.log" 2>&1; then
+  tail -n 40 "$work/sipp-$pickup_quiet_call.log" >&2
+  fail "dialling the pickup code with nothing ringing did not end the call at its nothing-ringing port"
+fi
+record="$(call_record "$pickup_quiet_call")"
+# The `nothing_ringing` port, and never `failed`: an office told "there is nothing to pick up" when there
+# was, or told nothing when the room really was quiet, is the one answer here that misleads.
+jq -e '.outcome.outcome == "hung_up" and .final_code == 480' <<<"$record" >/dev/null ||
+  fail "a pickup with nothing ringing was kept as $record"
+jq -e '.trace | any(.node == "action" and .step == "left" and .port == "nothing_ringing")' \
+  <<<"$record" >/dev/null ||
+  fail "a pickup with nothing ringing did not leave by that port: $(jq -c .trace <<<"$record")"
+jq -e '[.trace[] | select(.step == "left") | .port] | index("failed") == null' <<<"$record" >/dev/null ||
+  fail "a pickup with nothing ringing left by the failed port, which says the system fumbled a call that \
+was there: $(jq -c .trace <<<"$record")"
+# Nothing was answered for it either: a code pressed in a quiet office must not bill the phone that
+# pressed it. The 480 above is a hang-up before any answer, which is what says so.
+[ "$(logged siphon-pbx "nothing was ringing for this organisation")" -ge 1 ] ||
+  fail "siphon-pbx did not record that there was nothing to pick up"
+
+# Retire what this step added, so no later step inherits the bindings or the extensions.
+for pickup_extension in "$pickup_rung" "$pickup_picker"; do
+  office_status_for DELETE "/extensions/$pickup_extension" >/dev/null
+done
+api_call DELETE "/feature-codes/$(uri_encoded '*8')" >/dev/null ||
+  fail "the pickup code was not given up"
 
 step "a call queue: the caller waits with hold music, an agent is rung, and the one who answers is bridged onto the caller"
 # **THE STEP A LIVE QUEUE EXISTS FOR, and the first of four that are one feature between them.** A queue is

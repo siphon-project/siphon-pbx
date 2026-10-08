@@ -62,4 +62,20 @@ describe("what a feature code does, in words", () => {
     const orphan = code({ action: { kind: "set_toggle", toggle: "gone", state: "on" } });
     expect(describeFeatureCode(orphan, [NIGHT])).toBe("turns an override that no longer exists on");
   });
+
+  /**
+   * A pickup code names nobody, and the sentence has to say both of its forms: the same code dialled
+   * bare and dialled with an extension after it are different calls, which nothing else in the console
+   * would tell an operator.
+   */
+  it("says that a pickup code takes a ringing call, in both of the forms it is dialled", () => {
+    const pickup = code({ code: "*8", name: "Pick up", action: { kind: "pick_up" } });
+    const words = describeFeatureCode(pickup, [NIGHT]);
+    expect(words).toContain("picks up a ringing call");
+    expect(words).toContain("rung longest");
+    expect(words).toContain("extension after it");
+    // And it reads nothing about an override, which is the mistake a shared sentence would make.
+    expect(words).not.toContain("Night service");
+    expect(words).not.toContain("no longer exists");
+  });
 });

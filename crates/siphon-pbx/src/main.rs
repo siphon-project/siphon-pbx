@@ -712,6 +712,9 @@ async fn serve(
                     )),
                     Arc::new(SystemClock),
                 )),
+                // The same reasoning, one feature along: which of the organisation's calls are ringing
+                // is not any one call's own state, and a pickup is one call reaching another.
+                ringing: Arc::new(siphon_pbx_control::ringing::RingingCalls::new()),
             };
             let slot = Arc::new(siphon_pbx_control::originate::ControlSlot::default());
             let originator = siphon_pbx_control::originate::Originator::new(

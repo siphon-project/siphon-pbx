@@ -22,8 +22,8 @@ use crate::ids::{
 };
 use crate::model::{
     Block, BlockKind, CallerId, DivertReason, DivertTarget, Flow, IvrMenu, MailboxOwner,
-    OwnMailbox, RejectCause, RingStrategy, Ringing, ToggleSetting, ValueSource, VoicemailTarget,
-    port, variable,
+    OwnMailbox, PickUpFrom, RejectCause, RingStrategy, Ringing, ToggleSetting, ValueSource,
+    VoicemailTarget, port, variable,
 };
 use crate::numbers;
 use crate::queue::FailoverReason;
@@ -175,6 +175,19 @@ pub const OVERRIDE_SET_MS: u64 = 2_000;
 /// It is **not** the same decision as what to do when it fails, which is the block's `failed` port and
 /// the author's to make: a flow may well carry on unrecorded, and a flow that must not may hang up there.
 pub const RECORDING_START_MS: u64 = 2_000;
+
+/// How long the flow waits for a pickup to be carried out before giving up on it.
+///
+/// Much longer than the other backstops here, and for a reason that is in the mechanism rather than in
+/// anybody's taste: taking a ringing call over means stopping the phones that were rung *first*, and the
+/// control plane holds its answer to that until the ring it ended has reported — bounded upstream at
+/// five seconds — before this call can be answered and the two parties joined. So anything under that
+/// would give up on pickups that were going to succeed.
+///
+/// It is a backstop against an adapter that never answers at all, not a budget: a pickup that works
+/// reports in well under a second, and what this prevents is a caller left listening to nothing with no
+/// block driving the call.
+pub const PICK_UP_MS: u64 = 10_000;
 /// One option a voice block offers, as the executor hands it to the backend.
 ///
 /// Both halves travel, because both are needed and for different things: the port is what the executor
@@ -248,6 +261,17 @@ pub enum Command {
         toggle: ToggleId,
         state: ToggleSetting,
     },
+    /// Take over a call that is ringing elsewhere in the organisation and join this caller to it.
+    ///
+    /// Answered with [`Event::CallPickedUp`] naming whose call was taken, with
+    /// [`Event::NothingToPickUp`] when no call of the organisation was ringing, or with
+    /// [`Event::CommandFailed`] when one was and could not be taken.
+    ///
+    /// **Three things have to happen for one of these and the adapter does them in one act**, because
+    /// none of them is separately useful and a half-done pickup is a caller joined to nobody: the phones
+    /// that were ringing are stopped, this caller is answered and anchored, and the two are joined. See
+    /// `siphon_pbx_control::ringing`.
+    PickUpACall { from: PickUpFrom },
     /// Start recording the call itself, one part at a time, each part running at most `max_secs`.
     ///
     /// Answered by [`Event::CallRecordingStarted`] once the media engine is writing, or by
@@ -415,6 +439,21 @@ pub enum Event {
     OverrideSet {
         on: bool,
     },
+    /// The ringing call was taken over, and this caller is now talking to whoever was calling `from`.
+    ///
+    /// `from` is the extension the taken call was ringing, which is who the pickup took it *from* — the
+    /// one fact the call's own trace needs and the one a directed pickup was aimed at. For a group
+    /// pickup it is whichever extension the chosen call happened to be ringing, so the trace says what
+    /// `*8` actually did rather than only that it did something.
+    CallPickedUp {
+        from: ExtensionId,
+    },
+    /// No call of the organisation was ringing, so there was nothing to take.
+    ///
+    /// The ordinary answer to a pickup code pressed hopefully, and its own event rather than a
+    /// [`Self::CommandFailed`]: nothing went wrong, so the block leaves through `nothing_ringing` and
+    /// the flow says what the caller hears.
+    NothingToPickUp,
     TranscriptionStarted,
     /// The call is not being transcribed, and this is why: nothing is configured to do it, the media
     /// engine refused, or nothing answered in [`TRANSCRIPTION_START_MS`]. The call is unaffected and
@@ -580,6 +619,11 @@ enum Phase {
     /// Waiting for the transcription to be attached. The call is up and the two parties can talk; this
     /// only holds the flow's next step, and only for [`TRANSCRIPTION_START_MS`].
     SettingAnOverride {
+        node: NodeId,
+        timer: TimerId,
+    },
+    /// Waiting for a ringing call to be taken over, for at most [`PICK_UP_MS`].
+    PickingUpACall {
         node: NodeId,
         timer: TimerId,
     },
@@ -849,6 +893,9 @@ impl CallExecutor {
                     }
                     Phase::SettingAnOverride { node, timer } => {
                         self.setting_an_override_event(node, timer, event, now, directory, out);
+                    }
+                    Phase::PickingUpACall { node, timer } => {
+                        self.picking_up_event(node, timer, event, now, directory, out);
                     }
                     Phase::AnnouncingTheRecording { node } => {
                         self.recording_notice_event(node, event, now, out);
@@ -1209,6 +1256,24 @@ impl CallExecutor {
                         directory,
                         out,
                     );
+                    return;
+                }
+                // No `ensure_answered`, deliberately, although a pickup that succeeds does end up with
+                // this caller answered: the answer is the adapter's to make *as part of* joining the two
+                // parties, and only once it knows there is a call to join. Answering here would bill a
+                // caller who pressed `*8` with nothing ringing, and would leave a flow taking the
+                // `nothing_ringing` port on an answered call — where a later ring has to bridge rather
+                // than connect. The same reasoning as the Set override block above, reached from the
+                // other side.
+                Block::PickUp(block) => {
+                    out.push(Command::PickUpACall {
+                        from: block.from.clone(),
+                    });
+                    let timer = self.start_timer(PICK_UP_MS, out);
+                    self.phase = Phase::PickingUpACall {
+                        node: node.id.clone(),
+                        timer,
+                    };
                     return;
                 }
                 Block::RingExtension(block) => {
@@ -1658,6 +1723,57 @@ impl CallExecutor {
                 self.exit(&node, port::FAILED, reason, now, directory, out);
             }
             _ => self.phase = Phase::SettingAnOverride { node, timer },
+        }
+    }
+
+    /// Waiting for a ringing call to be taken over.
+    fn picking_up_event(
+        &mut self,
+        node: NodeId,
+        timer: TimerId,
+        event: Event,
+        now: Timestamp,
+        directory: &dyn Directory,
+        out: &mut Vec<Command>,
+    ) {
+        match event {
+            // The two parties are talking, so this is the end of the flow for the same reason a ring
+            // that answers is: there is nothing left for it to decide. Recorded as a connection rather
+            // than as a note, so the call log says who the picked-up caller ended up with exactly as it
+            // does for a ring.
+            Event::CallPickedUp { from } => {
+                out.push(Command::CancelTimer { timer });
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call ringing at {from} was picked up"),
+                    },
+                );
+                self.outcome = Some(Outcome::Answered { by: from });
+                self.phase = Phase::Connected;
+            }
+            Event::NothingToPickUp => {
+                out.push(Command::CancelTimer { timer });
+                let reason = "nothing was ringing".to_owned();
+                self.exit(&node, port::NOTHING_RINGING, reason, now, directory, out);
+            }
+            // Nothing answered at all. The same exit as a pickup that was refused, and the reason says
+            // which it was — but **not** the same exit as nothing ringing, deliberately: a caller who
+            // pressed `*8` with the office quiet and one whose pickup broke are different facts, and an
+            // office that announces the first would be announcing it over a call it had failed to take.
+            Event::TimerFired { timer: fired } if fired == timer => {
+                let reason = format!("nothing answered within {PICK_UP_MS} ms");
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call could not be picked up: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+            }
+            _ => self.phase = Phase::PickingUpACall { node, timer },
         }
     }
 
@@ -2661,6 +2777,11 @@ impl CallExecutor {
             // with the adapter, and whoever dialled the code meant it. Hanging up before the
             // confirmation arrives does not withdraw the intent, so the switch still moves.
             | Phase::SettingAnOverride { node, .. }
+            // Nothing to undo and nothing to cancel either: the pickup is already with the adapter, and
+            // a phone that hung up the instant after pressing the code has not withdrawn it. If the
+            // pickup lands, the ringing call finds itself joined to a party that has gone — which the
+            // bridge's own peer-hangup policy ends, the same way it ends any call whose far side leaves.
+            | Phase::PickingUpACall { node, .. }
             | Phase::AnnouncingTheRecording { node }
             | Phase::StartingTheRecording { node, .. }
             | Phase::Announcement { node }
@@ -2735,6 +2856,21 @@ impl CallExecutor {
                     Some(&node),
                     Step::Note {
                         text: format!("the override was not set: {reason}"),
+                    },
+                );
+                self.exit(&node, port::FAILED, reason, now, directory, out);
+                return;
+            }
+            // A call was there to take and it was not taken: the phones could not be stopped, the party
+            // went away while the pickup was under way, or this caller may not pick that call up. The
+            // block's `failed` port, never `nothing_ringing` — telling a caller "nothing is ringing"
+            // when something was and the system fumbled it is the one answer here that is a lie.
+            Phase::PickingUpACall { node, .. } => {
+                self.record(
+                    now,
+                    Some(&node),
+                    Step::Note {
+                        text: format!("the call could not be picked up: {reason}"),
                     },
                 );
                 self.exit(&node, port::FAILED, reason, now, directory, out);
@@ -2863,6 +2999,7 @@ impl CallExecutor {
                 ..
             }) => Some(*timer),
             Phase::Transcribing { timer, .. }
+            | Phase::PickingUpACall { timer, .. }
             | Phase::SettingAnOverride { timer, .. }
             | Phase::StartingTheRecording { timer, .. } => Some(*timer),
             Phase::Voice(state) => Some(state.timer),

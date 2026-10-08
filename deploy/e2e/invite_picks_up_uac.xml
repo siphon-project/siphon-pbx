@@ -1,0 +1,143 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  One of the organisation's own phones **dialling the pickup code**: it takes a call ringing on somebody
+  else's desk and ends up talking to whoever was calling.
+
+    INVITE <the code> -> (100) -> 200 (siphon-pbx answering and anchoring this phone so it can be joined)
+                      -> ACK
+                      -> re-INVITE (the bridge's offer, carrying the picked-up caller's media) -> 200
+                      -> ACK -> audio
+                      -> BYE (the caller hung up and the bridge took this leg with it) -> 200
+
+  **This leg is the bridge's `with` side, so it is re-INVITEd first**, before the caller it is being
+  joined to. The call being picked up is the anchor, deliberately: the anchor keeps its media session and
+  whatever is attached to it, so a recording or a transcript of the call somebody grabs survives the
+  grab.
+
+  **The re-INVITE is not optional.** It is the only thing on this phone's wire that says the pickup found
+  a call and joined it, rather than answering this phone and leaving it on its own — which a 200 followed
+  by silence would look exactly like from here.
+
+  **The BYE is not optional either, and it asserts the peer-hangup policy.** A bridged pair behaves like
+  one call, so when the party that was picked up hangs up this leg is hung up too. A pickup that left this
+  phone holding a dead call afterwards would pass without it.
+
+    -s <code>      the feature code to dial, the Request-URI's user part
+    -cid_str <id>  the Call-ID, so the step can look this call up afterwards
+
+  The From is the extension at the organisation's own SIP domain: a feature code is found only for a call
+  from a live registration of that organisation, and this phone registered from this very port.
+-->
+<scenario name="A phone dialling the pickup code and taking a ringing call">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Picker" <sip:[field0]@[field1]>;tag=[pid]SIPpTag01[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:[field0]@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=picker 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+
+  <!-- siphon-pbx answering this phone, which it does only once it has a ringing call in hand to join it
+       to. A code pressed with nothing ringing is never answered at all, which is the other scenario's
+       assertion rather than this one's. -->
+  <recv response="200" rtd="true" rrs="true" timeout="60000">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="anchored_answer" />
+      <log message="answered for the pickup, anchored: [$anchored_answer]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Picker" <sip:[field0]@[field1]>;tag=[pid]SIPpTag01[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The bridge's offer, carrying the media of the call being picked up. -->
+  <recv request="INVITE" timeout="60000" crlf="true">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="bridged" />
+      <log message="joined to the call that was ringing: [$bridged]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[field0]@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=picker 53655765 2353687638 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv request="ACK" timeout="20000" />
+
+  <!-- This side's half of the conversation, so the engine's counters for the pair have traffic in both
+       directions rather than only the caller's. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <!-- The party that was picked up hangs up, and a bridged pair behaves like one call, so this leg is
+       hung up with it. -->
+  <recv request="BYE" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

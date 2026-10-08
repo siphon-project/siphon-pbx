@@ -4472,6 +4472,97 @@ async fn a_feature_code_is_claimed_changed_and_given_up_and_is_never_another_org
     test.finish().await.expect("cleanup");
 }
 
+/// A pickup code is claimed with no settings of its own, and cannot carry a confirmation prompt.
+///
+/// **The pair is the test.** "A pickup code with a prompt is refused" would pass against an API that
+/// refused every prompt, so the same prompt on a code that *does* something and hangs up is accepted
+/// beside it — and a pickup code with no prompt is accepted too, so the refusal is about the
+/// combination rather than about either half.
+#[tokio::test]
+async fn a_pickup_code_carries_no_settings_and_cannot_announce_anything() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+
+    let toggle = office
+        .json(
+            "POST",
+            "/api/v1/toggles",
+            json!({ "name": "Night service", "on": false }),
+        )
+        .await
+        .body["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let upload = office
+        .builder("POST", "/api/v1/prompts?name=Closed")
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .body(Body::from(wav()))
+        .unwrap();
+    let uploaded = office.send(upload).await;
+    assert_eq!(uploaded.status, StatusCode::CREATED, "{}", uploaded.body);
+    let prompt = uploaded.body["id"].as_str().expect("id").to_owned();
+
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/feature-codes",
+            json!({ "code": "*8", "name": "Pick up", "action": { "kind": "pick_up" } }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["action"]["kind"], "pick_up");
+    // No toggle and no state: whose call a pickup takes comes from the digits dialled after the code,
+    // so there is nothing about it to store. A field here would be one nothing reads.
+    assert_eq!(created.body["action"]["toggle"], json!(null));
+    assert_eq!(created.body["action"]["state"], json!(null));
+    assert_eq!(created.body["confirmation"], json!(null));
+
+    let announcing = office
+        .json(
+            "POST",
+            "/api/v1/feature-codes",
+            json!({
+                "code": "#8",
+                "name": "Pick up and say so",
+                "confirmation": prompt,
+                "action": { "kind": "pick_up" }
+            }),
+        )
+        .await;
+    assert_eq!(
+        announcing.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        announcing.body
+    );
+    // The refusal says why rather than only that it was wrong, which is what the form reads back.
+    assert!(
+        announcing.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("joins the two people")),
+        "{}",
+        announcing.body
+    );
+
+    // The control: the same prompt on a code that does something and hangs up is accepted.
+    let allowed = office
+        .json(
+            "POST",
+            "/api/v1/feature-codes",
+            json!({
+                "code": "*72",
+                "name": "Night service on",
+                "confirmation": prompt,
+                "action": { "kind": "set_toggle", "toggle": toggle, "state": "on" }
+            }),
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::CREATED, "{}", allowed.body);
+    assert_eq!(allowed.body["confirmation"], json!(prompt));
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn every_toggle_names_the_flows_of_its_own_organisation_that_use_it() {
     let test = TestDatabase::migrated().await.expect("test database");

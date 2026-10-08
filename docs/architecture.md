@@ -591,8 +591,9 @@ which has no I/O, no clock and no dependency on the SIP stack or the control pla
 - **Blocks.** Entry points (inbound number, internal extension, feature code); routing (time
   schedule with holiday calendar and a feature-code override, override toggle, **set override**,
   variable set and switch, extension status, divert, language); media and people (announcement, IVR
-  menu, ring extension, ring group, queue, voicemail, park, conference, record with consent, dial
-  external); integration (webhook, sub-flow); AI (agent, intent classification); and hang up.
+  menu, ring extension, ring group, **pick up**, queue, voicemail, park, conference, record with
+  consent, dial external); integration (webhook, sub-flow); AI (agent, intent classification); and hang
+  up.
 - **A divert carries its own signalling.** Forwarding a call to an extension or to a number outside
   puts `History-Info` (RFC 7044) and `Diversion` (RFC 5806) on the leg it places, naming which of the
   organisation's parties forwarded the call and why, as an RFC 4458 cause code and an RFC 5806 reason
@@ -636,6 +637,14 @@ which has no I/O, no clock and no dependency on the SIP stack or the control pla
   thing on that path that has checked a credential; the Request-URI's host is spoofable, and a code
   reachable that way would let anybody on the internet put an office into night service.
 
+  **Some codes carry a target in the digits after them, and only some may.** `*8` picks up whatever is
+  ringing and `*8201` picks up 201's call: one stored row, and which call it takes comes from what was
+  dialled. So the lookup takes the exact code first and then the longest stored code that is a prefix of
+  what was dialled — but a prefix matches **only** for an action that says it takes an argument, and only
+  when the remainder is a number an extension could have. Without the first of those, `*721` would find
+  `*72` and put the office into night service on one mis-keyed digit; without the second, `*8` would
+  answer for anything at all beginning with it.
+
 ### Executor, queues and the two clocks
 
 Each call has an executor: a state machine that owns the call's flow state and variables. It is fed
@@ -658,6 +667,27 @@ call and **not read out**, because speaking a number needs number audio this rel
 the validator warns at publish time wherever a queue asks for it. A dynamic member takes calls only while
 logged in to the queue, and there is no way to log in to one yet, so a queue of dynamic members rings
 nobody on a live call.
+
+**Call pickup is the other thing that reaches past one call, and it is built the same way.** A phone
+dialling `*8` has to find a *different* call — one still ringing somewhere in the same organisation — stop
+the phones that were rung for it, and be joined to the party on the other end. Nothing in a single call's
+own state can answer "what else is ringing", so a registry sits beside the calls as a queue's host does: a
+call registers the extensions it is ringing while it rings, and what it leaves behind is **its own
+mailbox** and never its state. A pickup is then one message to that mailbox and one answer back, and every
+verb is issued by the actor that owns the call it acts on.
+
+The three things a pickup does are done in one act by the call being taken over, because none of them is
+useful alone: the phones are stopped first, then the caller is answered, then the two calls are joined with
+the picked-up call as the **anchor** — the leg that keeps its media session, so a recording or a transcript
+of the call somebody grabs survives the grab. A pickup that could not stop the phones is refused back to
+the phone that asked rather than pushed past: an agent picking up a moment later would otherwise be bridged
+onto a caller who is already somewhere else. The picked-up call then records exactly as a ring that
+extension answered, which is what makes the call log the answer to "who grabbed that call".
+
+This registry is deliberately **not** the busy-lamp store. That one holds dialogs siphon-sip reports for
+the phones watching them, and a dialog cannot be commanded; it is also populated only on a deployment that
+can push a NOTIFY, and it never sees a call an extension places. Building pickup on it would make the
+feature depend on a subscription somebody's phone may or may not have made.
 
 - the **live** adapter maps commands to control-plane verbs and control-plane events back to engine
   events;

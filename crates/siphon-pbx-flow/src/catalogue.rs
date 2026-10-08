@@ -190,6 +190,14 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 then: &[port::NO_MATCH, port::UNAVAILABLE],
             },
         ),
+        BlockKind::PickUp => (
+            "Pick up",
+            Family::People,
+            "Take over a call ringing somewhere else.",
+            PortRule::Fixed {
+                ports: &[port::NOTHING_RINGING, port::FAILED],
+            },
+        ),
         BlockKind::RingExtension => (
             "Ring extension",
             Family::People,

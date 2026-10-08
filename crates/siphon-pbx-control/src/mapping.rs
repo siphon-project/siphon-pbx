@@ -93,6 +93,15 @@ pub enum Action {
         toggle: ToggleId,
         state: ToggleSetting,
     },
+    /// Take over a call ringing elsewhere in the organisation, and join this caller to it.
+    ///
+    /// **Reaches a different call, which no other action here does.** Every other action is about the
+    /// leg the adapter is holding; this one finds a *second* call through the registry of ringing calls
+    /// and asks that call's own actor to be taken over. The verbs are issued there, by the only thing
+    /// that owns that call's state. See [`crate::ringing`] and [`crate::pickup`].
+    PickUpACall {
+        from: siphon_pbx_flow::model::PickUpFrom,
+    },
     /// Start copying this call's audio to the organisation's transcriber, and whether its flow asked for
     /// the transcript to be summarised as well.
     ///
@@ -182,6 +191,7 @@ pub fn translate(command: &Command) -> Action {
             toggle: toggle.clone(),
             state: *state,
         },
+        Command::PickUpACall { from } => Action::PickUpACall { from: from.clone() },
         // Ending a call is a BYE once it is answered and a final response before that; the adapter,
         // which knows whether the call was answered, decides. 480 rather than a 6xx before answer: a
         // 6xx is global and would stop an upstream trunk trying elsewhere (RFC 3261 §21.6).

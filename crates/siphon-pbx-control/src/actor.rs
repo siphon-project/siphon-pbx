@@ -56,6 +56,21 @@ const QUEUE_OFFER_WITHDRAWN: &str = "queue_offer_withdrawn";
 /// Distinct from the above because the two read nothing alike in a trace — one is the queue moving on,
 /// the other is the caller gone.
 const QUEUE_CALLER_LEFT: &str = "queue_caller_left";
+/// The same, for a ring stopped because another phone of the organisation picked the call up. Its own
+/// cause so siphon-sip's log and CDR distinguish a phone that was grabbed from a caller who gave up: the
+/// phones that stopped ringing here did so because the call was answered, by somebody else.
+const PICKED_UP: &str = "picked_up";
+
+/// How long a pickup's bridge waits for an offer/answer exchange to settle before giving up on it.
+///
+/// Generous against a real phone's round trip — tens of milliseconds over the internet against
+/// microseconds on loopback — and far inside the flow's own [`siphon_pbx_flow::executor::PICK_UP_MS`]
+/// deadline, so a pickup that is going to work is never cut off by this and one that is not still
+/// reports in time. See `Calling::join_the_two_calls`.
+const BRIDGE_SETTLE_MS: u64 = 2_000;
+/// How long each attempt waits before trying again. Short enough that a loopback pickup is not
+/// noticeably slowed, long enough that this is not a spin.
+const BRIDGE_SETTLE_STEP_MS: u64 = 25;
 
 /// What siphon-sip says when `cancel_dial` comes too late: a phone has answered and its bridge to the
 /// caller is already in motion.
@@ -218,6 +233,56 @@ pub enum CallInput {
     QueueFailover {
         reason: siphon_pbx_flow::queue::FailoverReason,
     },
+    /// **Another call of the same organisation is taking this ringing call over** — call pickup. Sent by
+    /// that call's actor through [`crate::ringing`], never by the control plane.
+    ///
+    /// The whole of the pickup happens here, in this call's own actor, because this is the only thing
+    /// that may issue a verb for this call: the phones ringing for it are stopped, the caller is
+    /// answered and anchored if it was not already, and the two calls are joined with this one as the
+    /// anchor — which is what makes a recording or a transcript of this call survive the pickup.
+    ///
+    /// `by` is the extension that took it, which becomes the extension this call records as having
+    /// answered; `channel` is the picking call's own leg on the control plane, which is what `bridge`
+    /// addresses. `answer` carries back whether it happened, so the picking call can tell its own phone
+    /// rather than guess — it is waiting on this, and an answer that never arrives is a caller left
+    /// listening to nothing.
+    PickUpByAnotherPhone {
+        by: ExtensionId,
+        channel: String,
+        answer: PickUpAnswered,
+    },
+}
+
+/// Where a pickup's answer goes: back to the call that asked for it.
+///
+/// A wrapper rather than a bare channel because [`CallInput`] is `Clone`, `PartialEq` and `Eq`, which
+/// the tests around it rely on and no channel type implements. A bounded sender of depth one carries
+/// exactly one answer, equality is channel identity (two handles to one answer are equal, two different
+/// answers are not), and cloning gives a second handle to the same answer rather than a second answer —
+/// which is the honest meaning of copying this.
+#[derive(Debug, Clone)]
+pub struct PickUpAnswered(mpsc::Sender<Result<(), String>>);
+
+impl PartialEq for PickUpAnswered {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+
+impl Eq for PickUpAnswered {}
+
+impl PickUpAnswered {
+    /// The sending half, and the receiving half the asking call waits on.
+    pub fn new() -> (Self, mpsc::Receiver<Result<(), String>>) {
+        let (sender, receiver) = mpsc::channel(1);
+        (Self(sender), receiver)
+    }
+
+    /// Say how the pickup went. Answers whether anybody was still listening, which is the asking call
+    /// having gone — nothing to act on, since its own deadline has already told its phone something.
+    pub async fn send(self, outcome: Result<(), String>) -> bool {
+        self.0.send(outcome).await.is_ok()
+    }
 }
 
 /// A call siphon-sip handed over, read and ready for its actor.
@@ -257,6 +322,10 @@ pub struct Services {
     /// by every caller in its line and every agent staffing it — the one piece of flow state that is not
     /// one call's own. See [`crate::queues`].
     pub queues: Arc<crate::queues::Queues>,
+    /// Which of the organisation's calls are ringing now, so one call can take another over. Shared
+    /// across every call's actor for the same reason the queues are: "what else is ringing" is not a
+    /// question one call's own state can answer. See [`crate::ringing`].
+    pub ringing: Arc<crate::ringing::RingingCalls>,
 }
 
 /// How a call ended.
@@ -578,6 +647,7 @@ pub async fn run(
         bot_attached: false,
         inputs,
         queued: None,
+        alerting: None,
         caller_number: handover.call.caller_number.clone(),
         caller_name: handover.call.caller_name.clone(),
         diverted: handover.call.diverted.clone(),
@@ -589,12 +659,36 @@ pub async fn run(
         unsupported: Vec::new(),
     };
     calling
-        .carry_out(&mut executor, first, services, &directory, &tenant)
+        .carry_out(
+            &mut executor,
+            first,
+            services,
+            &directory,
+            &tenant,
+            caller_extension.as_ref(),
+        )
         .await;
     while !executor.is_finished() {
         let event = tokio::select! {
             input = mailbox.recv() => {
+                // **One hook for "the ring is over", before anything that might `continue` past it.**
+                // Every outcome of a ring arrives here, and several of the arms below return early, so a
+                // deregistration written into them would be the one that was easy to forget — and
+                // forgetting it leaves a call in the pickup registry that nobody is ringing, which a
+                // later `*8` would claim and fail to take.
+                calling.note_whether_the_ring_is_over(input.as_ref()).await;
                 match input {
+                    // Another phone of the organisation is taking this ringing call over. Answered here
+                    // and not given to the flow: this call's flow is parked at its ring, and what
+                    // happens to it afterwards is exactly what a ring that was answered produces — so
+                    // the pickup reports its own answer and then hands the flow the same event an
+                    // answer would have.
+                    Some(CallInput::PickUpByAnotherPhone { by, channel, answer }) => {
+                        match calling.taken_over_by_another_phone(by, channel, answer, services).await {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
                     // The engine's session for the call has been replaced, so ask for everything the
                     // call wants attached to its audio again. Not a flow event: the flow has nothing to
                     // decide about it, and by this point it has usually already parked at its connected
@@ -835,7 +929,14 @@ pub async fn run(
         calling.start_a_waiting_copy().await;
         let commands = executor.handle(services.clock.now(), event, directory.as_ref());
         calling
-            .carry_out(&mut executor, commands, services, &directory, &tenant)
+            .carry_out(
+                &mut executor,
+                commands,
+                services,
+                &directory,
+                &tenant,
+                caller_extension.as_ref(),
+            )
             .await;
     }
 
@@ -851,6 +952,12 @@ pub async fn run(
     // ending rather than a safety net. Its answer about the rest of a command batch means nothing here:
     // there is no batch left to carry out.
     let _ = calling.leave_the_queue(services).await;
+
+    // And out of the registry of ringing calls, which the ring's own outcome normally does. This is the
+    // backstop for the ending that arrives without one: a caller who hung up while the phones rang. An
+    // entry left behind is a call a later `*8` would claim and then fail to take, with nothing saying
+    // why, so it is taken out on every path off this function.
+    calling.ring_is_over().await;
 
     let ended_at = services.clock.now();
     let Some(outcome) = executor.outcome().cloned() else {
@@ -982,6 +1089,13 @@ struct Calling<'a> {
     inputs: mpsc::Sender<CallInput>,
     /// The queue this caller is in, while it is in one. See [`Queued`].
     queued: Option<Queued>,
+    /// This call's entry in the registry of ringing calls, while a ring of it is under way.
+    ///
+    /// Held only for the length of a ring, which is the only time another phone could pick it up: taken
+    /// out when the ring ends however it ends, and taken out by the call's own teardown as a backstop.
+    /// A queue's offer registers one too — an agent's phone ringing is a phone somebody may grab — and
+    /// the same field serves both, since a call has one ring under way at a time.
+    alerting: Option<crate::ringing::Alerting>,
     caller_number: String,
     caller_name: String,
     /// What the INVITE that arrived already said about the call having been diverted. A divert appends
@@ -1106,6 +1220,381 @@ impl Calling<'_> {
     fn placing_a_dial(&mut self, kind: Dialling) {
         self.dialling = Some(kind);
         self.dial_answer_reported = false;
+    }
+
+    /// Take over a call ringing elsewhere in the organisation, on behalf of the phone that dialled the
+    /// code.
+    ///
+    /// **Three answers, and they are three different facts**, which is why the Pick up block has two
+    /// ports and a success that takes neither: the call was taken (the two are talking, the flow is
+    /// over), nothing was ringing (`nothing_ringing`, the ordinary answer to a hopeful `*8`), or there
+    /// was a call and it could not be taken (`failed`). Reporting the third as the second would tell an
+    /// office the room was quiet while a phone was going.
+    ///
+    /// Everything done to the *other* call happens in that call's own actor. This side settles three
+    /// things, **in this order**: whether the asking party may do this at all, which ringing call it
+    /// gets, and only then that its own caller is answered and anchored — which it has to be, because
+    /// `bridge` joins two answered legs. Answering any earlier would bill and answer every hopeful `*8`
+    /// pressed in a quiet office, and would leave a flow taking `nothing_ringing` on an answered call,
+    /// where a later ring has to bridge rather than connect.
+    async fn pick_up_a_ringing_call(
+        &mut self,
+        from: siphon_pbx_flow::model::PickUpFrom,
+        caller_extension: Option<&ExtensionId>,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+        tenant: &TenantId,
+    ) -> Step {
+        use siphon_pbx_flow::model::PickUpFrom;
+
+        // Who is asking, as this call already knows them — never as anything the asking party wrote.
+        // The same question a transfer asks, asked with the same type. See `crate::pickup`.
+        let asker = crate::transfer::Referrer::Caller {
+            origin: self.caller_origin,
+            extension: caller_extension,
+        };
+        let by = match crate::pickup::verdict(&asker) {
+            crate::pickup::Verdict::PickUp(extension) => extension.clone(),
+            crate::pickup::Verdict::Refuse(cause) => {
+                // Loud, because this is the gate that keeps a stranger out of somebody else's live
+                // call, and because a flow that sends `failed` somewhere quiet makes the log all there
+                // is.
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    cause = cause.why(),
+                    "a call that may not pick anything up reached a Pick up block"
+                );
+                return self.verb_refused_the_pickup(
+                    "this call may not pick up a call of the organisation",
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+        };
+        let at = match &from {
+            PickUpFrom::AnyExtension => None,
+            PickUpFrom::Extension { extension } => Some(extension.clone()),
+        };
+        let Some(claimed) = services.ringing.claim(tenant, at.as_ref()).await else {
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                by = by.as_str(),
+                at = at.as_ref().map(ExtensionId::as_str),
+                "nothing was ringing for this organisation, so there was nothing to pick up"
+            );
+            return Step::Restart(executor.handle(
+                services.clock.now(),
+                Event::NothingToPickUp,
+                directory,
+            ));
+        };
+        let taken_from = claimed.from().cloned();
+        // The registry's own name for the call being taken, so the two calls' log lines can be joined up:
+        // this one says which call it claimed, and the other says it was picked up.
+        let claimed_key = claimed.key();
+        // **Answered here, after a call has been claimed and before it is asked, and the order is the
+        // whole of why this is not at the top of the function.** `bridge` joins two *answered* legs, so
+        // a caller that is still waiting cannot be joined to anything — but answering before the claim
+        // would bill and answer every hopeful `*8` pressed in a quiet office, and leave the flow taking
+        // `nothing_ringing` on an answered call, where a later ring has to bridge rather than connect.
+        // So: claim, then answer, then ask.
+        if !self.answered {
+            if let Err(error) = self.control.answer_anchored(self.caller_origin).await {
+                // The call that was claimed is left ringing on its own ring timeout: it was never asked,
+                // so nothing about it has moved. Out of the registry, though — the claim took it — which
+                // costs it only its availability to a second `*8` for the seconds it has left.
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    by = by.as_str(),
+                    %error,
+                    "this phone could not be answered, so the call it claimed was not taken"
+                );
+                return self.verb_refused_the_pickup(
+                    &format!("the phone that dialled the code could not be answered: {error}"),
+                    executor,
+                    services,
+                    directory,
+                );
+            }
+            self.answered = true;
+            self.anchored = true;
+            self.final_code = Some(200);
+        }
+        // This call's own channel, which is what the other call's `bridge` addresses. The other way
+        // round — this call bridging to that one — would make *this* call the anchor, and the anchor is
+        // the leg whose media session and attachments survive: a recording or a transcript of the call
+        // being picked up has to be the one that is kept.
+        let channel = self.control.channel_id().to_owned();
+        match claimed.ask_to_be_taken_over(by.clone(), channel).await {
+            Ok(Ok(())) => {
+                // Bridged to the party that was being rung for, so there is no anchor left for a further
+                // ring to bridge onto — the same state a dial that answered leaves a call in.
+                self.anchored = false;
+                let from = taken_from.unwrap_or_else(|| ExtensionId::from(String::new()));
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    by = by.as_str(),
+                    from = from.as_str(),
+                    ringing = %claimed_key,
+                    "this phone picked up a call that was ringing elsewhere in the organisation"
+                );
+                Step::Restart(executor.handle(
+                    services.clock.now(),
+                    Event::CallPickedUp { from },
+                    directory,
+                ))
+            }
+            // There was a call and it was not taken. The reason is the other actor's own, which is where
+            // the verbs were issued, so it travels into this flow's trace rather than being replaced.
+            Ok(Err(reason)) => {
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    by = by.as_str(),
+                    reason,
+                    ringing = %claimed_key,
+                    "a call was ringing and could not be picked up"
+                );
+                self.verb_refused_the_pickup(&reason, executor, services, directory)
+            }
+            // The ringing call's actor has gone: it ended between the claim and the message. A race
+            // nothing can close, and the `failed` port rather than `nothing_ringing` because something
+            // was ringing when this call looked.
+            Err(gone) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    by = by.as_str(),
+                    "the call that was ringing ended before it could be picked up"
+                );
+                self.verb_refused_the_pickup(&gone.to_string(), executor, services, directory)
+            }
+        }
+    }
+
+    /// The pickup did not happen: the block's `failed` port, with the reason in the call's own trace.
+    ///
+    /// Never [`Self::fail`]: whoever dialled the code is still on the phone and is owed an answer, and
+    /// the block has a port for exactly this where the flow says what they hear.
+    fn verb_refused_the_pickup(
+        &mut self,
+        reason: &str,
+        executor: &mut CallExecutor,
+        services: &Services,
+        directory: &StaticDirectory,
+    ) -> Step {
+        Step::Restart(executor.handle(
+            services.clock.now(),
+            Event::CommandFailed {
+                reason: reason.to_owned(),
+            },
+            directory,
+        ))
+    }
+
+    /// Put this call into the registry of ringing calls, so another phone of the organisation can take
+    /// it over.
+    ///
+    /// Called from the ring sites rather than from [`Self::placing_a_dial`], although that function
+    /// exists to stop the per-site assignments drifting apart, because the two are not the same
+    /// question: every dial goes through there including a call **out**, and a call out rings a
+    /// carrier. What is registered here is a ring of the organisation's own extensions, which is the
+    /// only thing a pickup could sensibly take.
+    ///
+    /// A ring that replaces one already registered takes the earlier entry out first, so a sequential
+    /// ring group moving to its next member leaves exactly one entry rather than one per member.
+    async fn now_ringing(
+        &mut self,
+        extensions: Vec<ExtensionId>,
+        services: &Services,
+        tenant: &TenantId,
+    ) {
+        if extensions.is_empty() {
+            return;
+        }
+        self.ring_is_over().await;
+        self.alerting = Some(
+            services
+                .ringing
+                .ringing(tenant, extensions, self.inputs.clone())
+                .await,
+        );
+    }
+
+    /// Take this call out of the registry of ringing calls: nothing is ringing for it any more.
+    ///
+    /// Idempotent, and called from more places than strictly need it — the ring's own outcome, the
+    /// call's teardown, a pickup that has already claimed it. That is deliberate: an entry left behind
+    /// is a call a later `*8` would claim and then fail to take, so this errs towards being called
+    /// twice rather than once.
+    async fn ring_is_over(&mut self) {
+        if let Some(alerting) = self.alerting.take() {
+            alerting.stopped().await;
+        }
+    }
+
+    /// Whether `input` is the end of the ring this call had under way, and if so, stop offering it for
+    /// pickup.
+    ///
+    /// Reads the input's shape and nothing else, so a new ring outcome added to [`CallInput`] has to be
+    /// classified here. Note that a pickup's own arrival is **not** one of these: the pickup claimed the
+    /// entry out of the registry itself, and this call takes itself out again on its way to answering.
+    async fn note_whether_the_ring_is_over(&mut self, input: Option<&CallInput>) {
+        if self.alerting.is_some() && is_the_end_of_a_ring(input) {
+            self.ring_is_over().await;
+        }
+    }
+
+    /// Another phone of the organisation is taking this ringing call over.
+    ///
+    /// **The whole of a pickup happens here**, because this is the only thing that may issue a verb for
+    /// this call, and the three things it does are useless apart: a stop with no join leaves a caller
+    /// listening to nothing, and a join with no stop leaves the phones that were rung ringing on for an
+    /// agent who would be bridged onto a caller already somewhere else.
+    ///
+    ///   1. **Stop the phones.** `cancel_dial`, whose `Ok` means the dial is over — siphon-sip holds the
+    ///      reply until it has reported — so after it nothing from that ring can still answer. Any other
+    ///      outcome is refused back to the picking phone rather than carried on with: a phone may be
+    ///      picking up this instant, and bridging over the top of that is how two people end up on one
+    ///      caller.
+    ///   2. **Answer and anchor the caller**, if the flow had not already. A caller that was still
+    ///      waiting has to be answered before it can be joined to anything, and that answer is the
+    ///      pickup's rather than the flow's — which is why the Pick up block does not answer its own
+    ///      caller either.
+    ///   3. **Join the two**, with *this* call as the anchor, so this call keeps its media session and
+    ///      whatever is attached to it. The `ChannelBridged` that follows arrives on this channel as the
+    ///      anchor's own copy, which is what puts a recording or a transcript of this call back.
+    ///
+    /// Answers the flow event a successful pickup produced, and **nothing at all for a failure** — which
+    /// is a decision, not an omission.
+    ///
+    /// A pickup that fails leaves the flow to the ring's own outcome, because that outcome is already on
+    /// its way: an accepted `cancel_dial` is held by siphon-sip until the dial it ended has published
+    /// `DialFailed`, so by the time this returns the report exists and will reach the mailbox. The flow
+    /// is therefore driven onward either way and the call cannot be left parked at its ring block.
+    ///
+    /// **An earlier version of this sent `RingNoAnswer` here, to be safe, and that was wrong.** It
+    /// pre-empted a real report with a guess: the wire's own cause for a cancelled dial is a `487`, which
+    /// the flow takes out of its *unavailable* port, so the guess would have sent some calls out of a
+    /// port the ring never chose. What caught it was requiring the test to fail without the change —
+    /// it passed either way, because the mechanism was already there.
+    async fn taken_over_by_another_phone(
+        &mut self,
+        by: ExtensionId,
+        channel: String,
+        answer: PickUpAnswered,
+        services: &Services,
+    ) -> Option<Event> {
+        let outcome = self.carry_out_the_pickup(channel, services).await;
+        let event = match &outcome {
+            Ok(()) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    by = by.as_str(),
+                    "this call was picked up by another phone of the organisation"
+                );
+                // The same event a ring answering produces, naming the phone that took it. So the call
+                // records as answered by that extension and the flow parks exactly as it would have.
+                Some(Event::RingAnswered { by })
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    by = by.as_str(),
+                    reason,
+                    "this call could not be picked up; the ring's own outcome settles where it goes"
+                );
+                None
+            }
+        };
+        // Told either way, and before anything else: the picking call is waiting on this, and a phone
+        // left listening to nothing while its deadline runs out is the failure a pickup must not have.
+        if !answer.send(outcome).await {
+            tracing::debug!(
+                sip_call_id = self.sip_call_id,
+                "the phone that asked to pick this call up has gone"
+            );
+        }
+        event
+    }
+
+    /// Steps 1 to 3 of [`Self::taken_over_by_another_phone`], with the reason for the first one that did
+    /// not happen.
+    async fn carry_out_the_pickup(
+        &mut self,
+        channel: String,
+        services: &Services,
+    ) -> Result<(), String> {
+        // Out of the registry whatever happens next: this call is being dealt with, and leaving it
+        // offered would let a second `*8` claim it while the first is mid-pickup.
+        self.ring_is_over().await;
+        match self.control.cancel_dial(PICKED_UP).await {
+            Ok(()) => {
+                self.dialling = None;
+                let stopped = self.legs.all_ringing_cancelled(services.clock.now());
+                tracing::debug!(
+                    sip_call_id = self.sip_call_id,
+                    stopped,
+                    "the phones ringing for this call were stopped so it could be picked up"
+                );
+            }
+            // Nothing is ringing any more. Either a phone has just answered — in which case the caller
+            // is being connected to it and must not be taken from under it — or the ring ended a moment
+            // ago. Both are "too late", and both are told to the picking phone rather than smoothed
+            // over. The ring's own outcome is still on its way, so the flow is left to it.
+            Err(error) => {
+                return Err(format!(
+                    "the phones ringing for it could not be stopped: {error}"
+                ));
+            }
+        }
+        if !self.answered {
+            self.control
+                .answer_anchored(self.caller_origin)
+                .await
+                .map_err(|error| format!("the caller could not be answered: {error}"))?;
+            self.answered = true;
+            self.anchored = true;
+            self.final_code = Some(200);
+        }
+        self.join_the_two_calls(channel).await?;
+        // Bridged to the phone that took it, so there is no anchor left for a further ring to bridge
+        // onto — the same state a dial that answered leaves the call in.
+        self.anchored = false;
+        Ok(())
+    }
+
+    /// Join this call to the phone that picked it up, waiting out the offer/answer exchange this very
+    /// pickup created.
+    ///
+    /// **A bridge may not collide with an exchange that has not settled** (RFC 3261 §14.1), and the
+    /// commonest such exchange here is the one issued three lines earlier: `answer_anchored` has sent
+    /// the caller its `200` and the caller's ACK has not arrived yet. That is not a rare race — measured
+    /// on a loopback stack, `answer_local` and the refused `bridge` were **246 microseconds** apart, so
+    /// the collision is the rule and not the exception, and a single attempt fails every pickup of a
+    /// caller that was still waiting.
+    ///
+    /// So this does what siphon-sip's own refusal says to do: *"retry once it settles"*. Bounded, short,
+    /// and on the typed code rather than on the message — the repository's rule about not reading a
+    /// refusal's prose. `invalid_state` also covers a leg that has not answered and one already bridged,
+    /// and retrying those costs at most [`BRIDGE_SETTLE_MS`] before the honest refusal is reported; it
+    /// cannot turn either of them into a success.
+    async fn join_the_two_calls(&self, channel: String) -> Result<(), String> {
+        let mut waited = 0;
+        loop {
+            match self.control.bridge(channel.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(ref error)
+                    if error.is_a_state_a_retry_could_get_past() && waited < BRIDGE_SETTLE_MS =>
+                {
+                    tokio::time::sleep(Duration::from_millis(BRIDGE_SETTLE_STEP_MS)).await;
+                    waited += BRIDGE_SETTLE_STEP_MS;
+                }
+                Err(error) => {
+                    return Err(format!("the two calls could not be joined: {error}"));
+                }
+            }
+        }
     }
 
     fn when_answered(&self) -> WhenAnswered {
@@ -1752,8 +2241,11 @@ impl Calling<'_> {
         };
         let aors = self.aors_for(&agents, &domain, services, tenant).await;
         self.dialled_at = aors.iter().cloned().zip(agents.iter().cloned()).collect();
-        self.ringing = agents;
+        self.ringing = agents.clone();
         self.placing_a_dial(Dialling::QueueOffer);
+        // An agent's phone ringing is a phone somebody in the room may grab, so a queue's offer is
+        // offered for pickup exactly as an ordinary ring is.
+        self.now_ringing(agents, services, tenant).await;
         let dialled = aors.join(", ");
         // An agent's phone is shown the queued caller the way any rung phone is. This is a bridging
         // dial, the one path on which siphon-sip once presented the caller's own From host.
@@ -2418,13 +2910,24 @@ impl Calling<'_> {
         services: &Services,
         directory: &StaticDirectory,
         tenant: &TenantId,
+        // `caller_extension` is which extension of this organisation placed the call, when one of its
+        // phones did. Carried down rather than kept on the actor so there is one source of it: the
+        // resolution that settled who is calling. A pickup is authorised by it, as a transfer is.
+        caller_extension: Option<&ExtensionId>,
     ) {
         let mut queue = commands;
         let mut index = 0;
         while index < queue.len() {
             let command = queue[index].clone();
             match self
-                .perform(&command, executor, services, directory, tenant)
+                .perform(
+                    &command,
+                    executor,
+                    services,
+                    directory,
+                    tenant,
+                    caller_extension,
+                )
                 .await
             {
                 Step::Next => index += 1,
@@ -2445,6 +2948,7 @@ impl Calling<'_> {
         services: &Services,
         directory: &StaticDirectory,
         tenant: &TenantId,
+        caller_extension: Option<&ExtensionId>,
     ) -> Step {
         match translate(command) {
             Action::Beep => {
@@ -2738,7 +3242,7 @@ impl Calling<'_> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let rung: Vec<RingTarget> = rung.into_iter().map(|(target, _)| target).collect();
-                self.ringing = targets;
+                self.ringing = targets.clone();
                 self.placing_a_dial(Dialling::Ring);
                 let when_answered = self.when_answered();
                 let presented = domain.as_deref().and_then(|domain| {
@@ -2756,6 +3260,10 @@ impl Calling<'_> {
                         directory,
                     ));
                 }
+                // Registered only once there is something to ring: an extension with neither an IMS
+                // line nor a SIP domain rings nothing, and an entry for it would be a call a later
+                // pickup claims and then cannot take.
+                self.now_ringing(targets, services, tenant).await;
                 match self
                     .control
                     .dial(rung, timeout_ms, Vec::new(), presented, when_answered)
@@ -3000,8 +3508,12 @@ impl Calling<'_> {
                         RingTarget::Ims(_) => Vec::new(),
                         RingTarget::Aor(_) => headers,
                     };
-                    self.ringing = vec![extension];
+                    self.ringing = vec![extension.clone()];
                     self.placing_a_dial(Dialling::Divert);
+                    // A call forwarded to one of the organisation's own extensions is ringing that
+                    // phone, so it is as pickable as a ring is. A divert to a number outside registers
+                    // nothing: no phone of ours is ringing for it.
+                    self.now_ringing(vec![extension], services, tenant).await;
                     let when_answered = self.when_answered();
                     let presented =
                         PresentedCaller::at(&self.caller_number, &self.caller_name, &domain);
@@ -3199,6 +3711,19 @@ impl Calling<'_> {
                         )
                     }
                 }
+            }
+            // The one action that reaches another call. Everything it does to *that* call happens in
+            // that call's own actor; this side chooses which call, answers its own caller, and reports.
+            Action::PickUpACall { from } => {
+                self.pick_up_a_ringing_call(
+                    from,
+                    caller_extension,
+                    executor,
+                    services,
+                    directory,
+                    tenant,
+                )
+                .await
             }
             Action::End {
                 unanswered_code,
@@ -4013,6 +4538,12 @@ impl Calling<'_> {
             ) => Event::CommandFailed {
                 reason: "a queue action reached the flow".to_owned(),
             },
+            // Likewise: the arm in `run` takes every pickup request unconditionally, because the
+            // asking call is waiting on an answer and this is not a decision the flow makes. Reaching
+            // here would be a pickup nobody ever answered, so it is loud rather than absorbed.
+            Some(CallInput::PickUpByAnotherPhone { .. }) => Event::CommandFailed {
+                reason: "a request to pick this call up reached the flow".to_owned(),
+            },
             None => Event::CommandFailed {
                 reason: "the control connection closed".to_owned(),
             },
@@ -4358,6 +4889,31 @@ fn caller_id_headers(caller_id: &CallerId) -> Vec<(String, String)> {
     }
 }
 
+/// Whether this input is the end of the ring a call had under way, so the call stops being one another
+/// phone could pick up.
+///
+/// **A function rather than a `matches!` inside the actor, because what it has to stay in step with is a
+/// list that grows.** Every ring outcome belongs here, and one added to [`CallInput`] and not added here
+/// would leave a call offered for pickup for the rest of its life — claimable by a `*8` that would then
+/// find nothing ringing and fail. A pure function can be held to the whole list by a test; a `matches!`
+/// buried in an `async` method could only be read.
+///
+/// `None` is the mailbox closed, which is siphon-sip gone: nothing is ringing for us any more either.
+fn is_the_end_of_a_ring(input: Option<&CallInput>) -> bool {
+    match input {
+        None => true,
+        Some(
+            CallInput::RingAnswered
+            | CallInput::RingBusy
+            | CallInput::RingUnavailable { .. }
+            | CallInput::RingNoAnswer
+            // The call itself is over, which ends any ring it had with it.
+            | CallInput::Ended { .. },
+        ) => true,
+        Some(_) => false,
+    }
+}
+
 fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Answer => "answer",
@@ -4366,6 +4922,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::StopPlayback => "stop_playback",
         Command::StartTranscription { .. } => "start_transcription",
         Command::SetOverride { .. } => "set_override",
+        Command::PickUpACall { .. } => "pick_up_a_call",
         Command::Ring { .. } => "ring",
         Command::DialOut { .. } => "dial_out",
         Command::Divert { .. } => "divert",
@@ -4395,6 +4952,12 @@ fn command_arguments(command: &Command) -> String {
         Command::PlayTone { tone } => format!("tone={tone:?}"),
         Command::StartTranscription { summarise } => format!("summarise={summarise}"),
         Command::SetOverride { toggle, state } => format!("toggle={toggle} state={state:?}"),
+        Command::PickUpACall { from } => match from {
+            siphon_pbx_flow::model::PickUpFrom::AnyExtension => "from=anyone".to_owned(),
+            siphon_pbx_flow::model::PickUpFrom::Extension { extension } => {
+                format!("from={extension}")
+            }
+        },
         Command::StartCallRecording { max_secs } => format!("max_secs={max_secs}"),
         Command::Ring {
             targets,
@@ -4720,6 +5283,9 @@ mod tests {
         Stop,
         Hangup,
         Reject(u16, &'static str),
+        /// The channel this call was joined to. Carried because which channel a bridge names is the
+        /// whole of whether the two parties that meet are the right two.
+        Bridge(String),
         /// The reason siphon-sip was given for abandoning the call. Carried because the reason is what
         /// reaches siphon-sip's log and CDR, and the CDR is the only trace a dropped call leaves there.
         Drop(&'static str),
@@ -4903,6 +5469,25 @@ mod tests {
         /// the call starting and reaching its queue block. The executor checked it against the
         /// snapshot the call arrived with, so this is the case only the adapter can answer for.
         queue_deleted: bool,
+        /// How `bridge` answers. `None` accepts it, which is the ordinary case; a refusal is a leg that
+        /// has gone or one in the wrong state, which is what a pickup arriving a moment too late gets.
+        bridge: Option<VerbError>,
+        /// How many of the first `bridge` attempts are refused `invalid_state` before one is accepted.
+        ///
+        /// The live shape: a pickup answers the caller and bridges it microseconds later, so the
+        /// caller's ACK has not arrived and siphon-sip refuses the collision (RFC 3261 §14.1) until it
+        /// has. One is enough to tell a retrying implementation from one that gives up.
+        bridge_collides_first: u32,
+        /// Extensions of the organisation with a call ringing at them, put into the shared registry
+        /// before this call runs — the other calls a Pick up block could take over.
+        ///
+        /// Each stands in for another call's actor: the harness answers its request to be taken over
+        /// with [`Self::pickups_refuse`] and records what it was asked. Longest-ringing first, which is
+        /// the order they are registered in and so the order group pickup chooses in.
+        ringing_elsewhere: Vec<&'static str>,
+        /// Why those calls refuse to be taken over. `None` lets each be taken, which is the ordinary
+        /// case; `Some` is the other call having gone, or its phones not stopping in time.
+        pickups_refuse: Option<&'static str>,
     }
 
     struct FakeControl {
@@ -4943,6 +5528,9 @@ mod tests {
         sessions: Option<Arc<VoiceSessions>>,
         /// The brief behind each address the engine was told to dial for a bot, in order.
         briefs: Mutex<Vec<SessionBrief>>,
+        bridge: Result<(), VerbError>,
+        /// Counted down by each refused `bridge`, so the attempt after the last one is accepted.
+        bridge_collisions: Mutex<u32>,
     }
 
     impl FakeControl {
@@ -5006,6 +5594,8 @@ mod tests {
                 cancelled_dial_reports: Mutex::new(plan.after_cancel.clone().into()),
                 sessions: None,
                 briefs: Mutex::new(Vec::new()),
+                bridge: plan.bridge.clone().map_or(Ok(()), Err),
+                bridge_collisions: Mutex::new(plan.bridge_collides_first),
             }
         }
 
@@ -5138,6 +5728,41 @@ mod tests {
     }
 
     impl CallControl for FakeControl {
+        /// A fixed name, because what the fake is asked about a channel is never its own: a bridge
+        /// names the *other* call's, and this is what the other call is given.
+        fn channel_id(&self) -> &str {
+            "ch-this-call"
+        }
+
+        fn bridge(&self, with: String) -> VerbFuture<'_> {
+            self.record(Verb::Bridge(with));
+            let colliding = {
+                let mut left = self
+                    .bridge_collisions
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let colliding = *left > 0;
+                *left = left.saturating_sub(1);
+                colliding
+            };
+            // The glare siphon-sip really answers with while an offer/answer exchange is outstanding,
+            // spelt the way `live.rs` really spells it — the Debug form of the client's own enum, not
+            // the wire's `invalid_state`. Writing the wire's spelling here is what made the first
+            // version of the retry pass its tests and never fire on a real stack.
+            let result = if colliding {
+                Err(VerbError::Refused {
+                    code: "InvalidState".to_owned(),
+                    message:
+                        "leg already has a re-INVITE outstanding (RFC 3261 §14.1) — retry once \
+                              it settles"
+                            .to_owned(),
+                })
+            } else {
+                self.bridge.clone()
+            };
+            Box::pin(async move { result })
+        }
+
         fn record_start(
             &self,
             _path: String,
@@ -8419,6 +9044,9 @@ mod tests {
         transcription_sessions: Vec<(String, bool)>,
         /// Every recording part stored, as (call id, position, measured length in ms).
         recording_parts: Vec<(String, i32, u64)>,
+        /// What each call registered as ringing elsewhere was asked, as (the extension that asked, the
+        /// channel it gave). Empty unless the plan put something in the pickup registry.
+        pickups_asked: Vec<(ExtensionId, String)>,
     }
 
     async fn call(lookup: Lookup, handover: Handover) -> Finished {
@@ -8481,6 +9109,59 @@ mod tests {
             }),
             Arc::new(SteppingClock::new(plan.clock_step_ms)),
         ));
+        // The other calls of the organisation that are ringing, each standing in for an actor of its
+        // own: a task that takes the request to be taken over, records it and answers it. That is
+        // exactly the seam the live path uses, so a test driving it exercises the mailbox round trip
+        // rather than reaching past it.
+        let ringing = Arc::new(crate::ringing::RingingCalls::new());
+        let pickups_asked = Arc::new(Mutex::new(Vec::new()));
+        let mut standing_in = Vec::new();
+        for extension in &plan.ringing_elsewhere {
+            let (inputs, mut their_mailbox) = mpsc::channel(4);
+            ringing
+                .ringing(
+                    &TenantId::new(TENANT),
+                    vec![ExtensionId::from(*extension)],
+                    inputs,
+                )
+                .await;
+            let asked = Arc::clone(&pickups_asked);
+            let refuse = plan.pickups_refuse;
+            // The picking call's own mailbox, so a pickup that lands can be ended the way the wire ends
+            // one. A picked-up call is bridged, and a bridged pair behaves like one call: the party that
+            // was picked up hanging up takes this leg with it (`on_peer_hangup: "hangup"`). That is the
+            // only thing that ends such a call on this side — the flow has parked at `Connected` — so
+            // without it the test would wait for ever on a call that is working.
+            let ends = sender.clone();
+            standing_in.push(tokio::spawn(async move {
+                while let Some(input) = their_mailbox.recv().await {
+                    if let CallInput::PickUpByAnotherPhone {
+                        by,
+                        channel,
+                        answer,
+                    } = input
+                    {
+                        asked
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((by, channel));
+                        let outcome = match refuse {
+                            Some(reason) => Err(reason.to_owned()),
+                            None => Ok(()),
+                        };
+                        let taken = outcome.is_ok();
+                        answer.send(outcome).await;
+                        if taken {
+                            let _ = ends
+                                .send(CallInput::Ended {
+                                    reason: "bye".to_owned(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }));
+        }
         let services = Services {
             recordings: Arc::new(FakeRecordings {
                 fail: plan.save_fails,
@@ -8499,9 +9180,14 @@ mod tests {
             transcription: Arc::clone(&transcription)
                 as Arc<dyn crate::transcription::Transcription>,
             queues: Arc::clone(&queues),
+            ringing: Arc::clone(&ringing),
         };
         let summary = run(handover, &control, mailbox, sender.clone(), &services).await;
         drop(sender);
+        // The calls standing in for other actors go when the test does.
+        for task in standing_in {
+            task.abort();
+        }
         Finished {
             summary,
             // A session store that has not drained by the time a call is over is a leak, and every call
@@ -8527,7 +9213,551 @@ mod tests {
             records: history.records(),
             claims: history.claims(),
             recording_parts: history.recording_parts(),
+            pickups_asked: pickups_asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         }
+    }
+
+    // ── call pickup ─────────────────────────────────────────────────────────────────────────────
+
+    /// inbound → ring 201 → voicemail on every way the ring can end, which is the commonest office flow
+    /// there is. Used by the pickup tests that have to show where a call goes when the ring it was in is
+    /// over: a flow whose ports lead to a hang-up could not tell "the flow carried on" from "the flow
+    /// was left parked", because both end the test the same way.
+    fn ring_into_voicemail_flow() -> Flow {
+        flow(
+            vec![
+                node(
+                    "desk",
+                    Block::RingExtension(RingExtension {
+                        extension: ExtensionId::from("201"),
+                        timeout_secs: 20,
+                    }),
+                ),
+                node(
+                    "vm",
+                    Block::Voicemail(siphon_pbx_flow::model::Voicemail {
+                        mailbox: siphon_pbx_flow::model::VoicemailTarget::Mailbox(
+                            siphon_pbx_flow::ids::MailboxId::from("inbox"),
+                        ),
+                    }),
+                ),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "desk"),
+                edge("desk", port::NO_ANSWER, "vm"),
+                edge("desk", port::BUSY, "vm"),
+                edge("desk", port::UNAVAILABLE, "vm"),
+            ],
+        )
+    }
+
+    /// What a pickup feature code runs, as the resolver builds it: take a call over, and hang up on
+    /// either of the two ways it does not happen.
+    fn pick_up_flow(from: siphon_pbx_flow::model::PickUpFrom) -> Flow {
+        flow(
+            vec![
+                node(
+                    "take",
+                    Block::PickUp(siphon_pbx_flow::model::PickUp { from }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "take"),
+                edge("take", port::NOTHING_RINGING, "bye"),
+                edge("take", port::FAILED, "bye"),
+            ],
+        )
+    }
+
+    /// A resolver that answers as the live one does for a call **one of the organisation's own phones
+    /// placed**, which is the only way a feature code is ever reached: the registrar settled who is
+    /// calling, so the resolution carries that extension.
+    fn dialled_by_a_phone_of_ours(flow: Flow, extension: &str) -> FakeResolver {
+        FakeResolver {
+            caller: CallerOrigin::RegisteredPhone,
+            caller_extension: Some(ExtensionId::from(extension)),
+            ..FakeResolver::new(Lookup::Live(flow))
+        }
+    }
+
+    /// **The whole of a pickup on the side of the call being taken over, driven through the mailbox the
+    /// live path uses.**
+    ///
+    /// The three verbs have to be these three in this order: the phones stopped first (an agent who
+    /// picks up a moment later would otherwise be bridged onto a caller already somewhere else), the
+    /// caller answered, and only then the two joined. And the answer goes back to the phone that asked,
+    /// which is what stops it waiting out its own deadline.
+    #[tokio::test]
+    async fn a_ringing_call_is_stopped_answered_and_joined_when_another_phone_picks_it_up() {
+        let (answer, mut answered) = PickUpAnswered::new();
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some("+15550100")),
+            Plan {
+                // Nothing settles the ring: the pickup is what ends it, which is the live case.
+                ring: None,
+                while_the_phones_ring: vec![
+                    CallInput::PickUpByAnotherPhone {
+                        by: ExtensionId::from("202"),
+                        channel: "ch-picker".to_owned(),
+                        answer,
+                    },
+                    CallInput::Ended {
+                        reason: "bye".to_owned(),
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+
+        let order: Vec<&Verb> = finished
+            .verbs
+            .iter()
+            .filter(|verb| {
+                matches!(
+                    verb,
+                    Verb::CancelDial(_) | Verb::Answer(_) | Verb::Bridge(_)
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                &Verb::CancelDial(PICKED_UP),
+                &Verb::Answer(CallerOrigin::RegisteredPhone),
+                &Verb::Bridge("ch-picker".to_owned()),
+            ],
+            "the phones stop, then the caller is answered, then the two are joined: {:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            answered.try_recv(),
+            Ok(Ok(())),
+            "the phone that asked has to be told, or it waits out its own deadline"
+        );
+        // The call records as answered by the phone that took it, which is what makes a picked-up call
+        // indistinguishable in the log from a ring that extension answered.
+        assert_eq!(
+            finished.records.first().map(|record| &record.outcome),
+            Some(&Outcome::Answered {
+                by: ExtensionId::from("202")
+            })
+        );
+    }
+
+    /// **The bridge waits out the offer/answer exchange the pickup itself just created, and without that
+    /// no pickup of a waiting caller would ever work.**
+    ///
+    /// `answer_anchored` sends the caller its `200` and the bridge follows microseconds later — measured
+    /// at 246 µs apart on a loopback stack — so the caller's ACK has not arrived and siphon-sip refuses
+    /// the collision (RFC 3261 §14.1) until it has. This scripts that refusal on the first attempt and
+    /// requires the pickup to succeed anyway. It is not a tolerance test: with the retry removed this
+    /// fails, and the live run it was written from failed in exactly this way.
+    #[tokio::test]
+    async fn a_bridge_refused_while_the_answer_settles_is_tried_again_rather_than_given_up_on() {
+        let (answer, mut answered) = PickUpAnswered::new();
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some("+15550100")),
+            Plan {
+                ring: None,
+                bridge_collides_first: 1,
+                while_the_phones_ring: vec![
+                    CallInput::PickUpByAnotherPhone {
+                        by: ExtensionId::from("202"),
+                        channel: "ch-picker".to_owned(),
+                        answer,
+                    },
+                    CallInput::Ended {
+                        reason: "bye".to_owned(),
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+
+        assert_eq!(
+            answered.try_recv(),
+            Ok(Ok(())),
+            "a bridge refused while the answer settled must be retried, not reported as a failure"
+        );
+        // Twice, which is what says it was retried rather than accepted first time.
+        assert_eq!(
+            finished
+                .verbs
+                .iter()
+                .filter(|verb| matches!(verb, Verb::Bridge(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            finished.records.first().map(|record| &record.outcome),
+            Some(&Outcome::Answered {
+                by: ExtensionId::from("202")
+            })
+        );
+    }
+
+    /// A collision that never settles is reported rather than retried for ever — **and the call whose
+    /// phones were stopped for it goes where the RING's own report sends it, not where the pickup
+    /// guesses.**
+    ///
+    /// That second half is the point, and it is the assertion that caught a wrong "fix". A pickup that
+    /// fails has ended the ring, so for a moment it looks as though the flow must be told something or
+    /// be left parked. It must not: an accepted `cancel_dial` is held until `DialFailed` has been
+    /// published, so the report is already on its way — a `487`, which this flow takes out of its
+    /// **unavailable** port. Sending `RingNoAnswer` here "to be safe" would send the call out of a port
+    /// the ring never chose, and asserting the *port* rather than merely "it did not get stuck" is what
+    /// tells the two apart: the no-answer and unavailable ports both lead to this flow's mailbox.
+    #[tokio::test]
+    async fn a_pickup_that_fails_after_stopping_the_phones_leaves_no_stuck_call() {
+        let (answer, mut answered) = PickUpAnswered::new();
+        let finished = run_call(
+            Lookup::Live(ring_into_voicemail_flow()),
+            handover(Some("+15550100")),
+            Plan {
+                ring: None,
+                // More collisions than the window allows attempts, so it can only end by giving up.
+                bridge_collides_first: u32::MAX,
+                while_the_phones_ring: vec![CallInput::PickUpByAnotherPhone {
+                    by: ExtensionId::from("202"),
+                    channel: "ch-picker".to_owned(),
+                    answer,
+                }],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            matches!(answered.try_recv(), Ok(Err(_))),
+            "a bridge that never settles has to be reported to the phone that asked"
+        );
+        // It really did try more than once, which is what tells this from a single attempt.
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .filter(|verb| matches!(verb, Verb::Bridge(_)))
+                .count()
+                > 1,
+            "{:?}",
+            finished.verbs
+        );
+        // **And the call carried on to its mailbox.** Nothing here scripts the call's end — no `Ended` is
+        // delivered — so it ends only because the flow kept running. A flow left parked at its ring block
+        // would hang this test rather than fail it, which is the shape of that bug; the message is what
+        // says the call was driven to its end instead.
+        assert!(
+            matches!(
+                finished.records.first().map(|record| &record.outcome),
+                Some(Outcome::VoicemailLeft { .. })
+            ),
+            "the call was left with nothing driving it: {:?}",
+            finished.records.first().map(|record| &record.outcome)
+        );
+        // **By the ring's own port**, which is what says the pickup added no outcome of its own. A `487`
+        // is the cause a cancelled dial carries and the flow takes it out of `unavailable`; this flow's
+        // no-answer port leads to the same mailbox, so only the port tells them apart.
+        let ports: Vec<String> = finished
+            .records
+            .first()
+            .map(|record| {
+                record
+                    .trace
+                    .iter()
+                    .filter_map(|entry| match &entry.step {
+                        siphon_pbx_flow::executor::Step::Left { port, .. } => {
+                            Some(port.to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            ports.contains(&port::UNAVAILABLE.to_owned()),
+            "the call should have left the ring by the port its own 487 chose: {ports:?}"
+        );
+        assert!(
+            !ports.contains(&port::NO_ANSWER.to_owned()),
+            "the pickup sent an outcome of its own, overriding the ring's: {ports:?}"
+        );
+    }
+
+    /// A pickup that arrives a moment too late is refused back to the phone that asked, and the ringing
+    /// call is left exactly as it was — still ringing, not answered, not joined to anything.
+    ///
+    /// The pair with the test above is what proves the ordering is load-bearing rather than incidental:
+    /// the same input against a `cancel_dial` siphon-sip refuses produces no answer and no bridge.
+    #[tokio::test]
+    async fn a_pickup_whose_phones_cannot_be_stopped_is_refused_and_joins_nothing() {
+        let (answer, mut answered) = PickUpAnswered::new();
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some("+15550100")),
+            Plan {
+                // What siphon-sip answers when a phone has already answered and is being bridged: the
+                // one case a pickup must never push past.
+                cancel_dial: Some(VerbError::Refused {
+                    code: "invalid_state".to_owned(),
+                    message: "a phone has answered and is being bridged".to_owned(),
+                }),
+                ring: Some(RingResult::Answered),
+                while_the_phones_ring: vec![CallInput::PickUpByAnotherPhone {
+                    by: ExtensionId::from("202"),
+                    channel: "ch-picker".to_owned(),
+                    answer,
+                }],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Bridge(_))),
+            "nothing may be joined to a call whose phones are still ringing: {:?}",
+            finished.verbs
+        );
+        assert!(
+            matches!(answered.try_recv(), Ok(Err(_))),
+            "the phone that asked must be told it did not happen"
+        );
+        // And the ring's own outcome still settles the call, which is the conservative direction: the
+        // agent who answered gets the caller.
+        assert_eq!(
+            finished.records.first().map(|record| &record.outcome),
+            Some(&Outcome::Answered {
+                by: ExtensionId::from("201")
+            })
+        );
+    }
+
+    /// **The picking side, through the registry: the channel the other call is given is this call's
+    /// own.**
+    ///
+    /// That is the one value a pickup cannot get wrong quietly — a bridge naming the wrong channel joins
+    /// the wrong two parties — and nothing else in this suite reads it.
+    #[tokio::test]
+    async fn a_pickup_code_asks_the_ringing_call_to_join_this_calls_own_channel() {
+        let finished = run_call_with(
+            // One of the organisation's own phones placed the call, which is what a feature code is
+            // only ever reached by.
+            dialled_by_a_phone_of_ours(
+                pick_up_flow(siphon_pbx_flow::model::PickUpFrom::AnyExtension),
+                "202",
+            ),
+            handover(Some("*8")),
+            Plan {
+                ringing_elsewhere: vec!["201"],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+
+        assert_eq!(
+            finished.pickups_asked,
+            vec![(ExtensionId::from("202"), "ch-this-call".to_owned())],
+            "the ringing call is asked by the extension that dialled the code, and given this call's \
+             own channel to join"
+        );
+        assert_eq!(
+            finished.records.first().map(|record| &record.outcome),
+            Some(&Outcome::Answered {
+                by: ExtensionId::from("201")
+            }),
+            "the call ends connected to whoever was ringing"
+        );
+    }
+
+    /// A directed pickup aimed at an extension that is not ringing takes `nothing_ringing` and asks
+    /// nobody, while the same code dialled bare takes the call that is there.
+    ///
+    /// The pair is the test: without the second half, a directed pickup that silently fell back to
+    /// "whatever is ringing" would pass the first.
+    #[tokio::test]
+    async fn a_directed_pickup_asks_nobody_when_that_extension_is_not_ringing() {
+        let aimed_elsewhere = run_call_with(
+            dialled_by_a_phone_of_ours(
+                pick_up_flow(siphon_pbx_flow::model::PickUpFrom::Extension {
+                    extension: ExtensionId::from("203"),
+                }),
+                "202",
+            ),
+            handover(Some("*8203")),
+            Plan {
+                ringing_elsewhere: vec!["201"],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            aimed_elsewhere.pickups_asked.is_empty(),
+            "201's call must not be asked by a pickup aimed at 203"
+        );
+        assert!(
+            !aimed_elsewhere
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Answer(_))),
+            "a pickup that finds nothing must not answer its caller: {:?}",
+            aimed_elsewhere.verbs
+        );
+
+        let group = run_call_with(
+            dialled_by_a_phone_of_ours(
+                pick_up_flow(siphon_pbx_flow::model::PickUpFrom::AnyExtension),
+                "202",
+            ),
+            handover(Some("*8")),
+            Plan {
+                ringing_elsewhere: vec!["201"],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            group.pickups_asked.len(),
+            1,
+            "the same ringing call must be takeable by group pickup, or the assertions above prove \
+             nothing"
+        );
+    }
+
+    /// **A call that is not one of the organisation's own phones may not pick anything up**, and the
+    /// ringing call is never even asked.
+    ///
+    /// The pair with the test above is the whole gate: the same flow and the same ringing call, and the
+    /// only difference is where the call came from.
+    #[tokio::test]
+    async fn a_carrier_reaching_a_pick_up_block_asks_nobody_and_takes_the_failed_port() {
+        let finished = run_call_with(
+            // A carrier delivering a call to a flow an administrator drew a Pick up block into: the
+            // resolution carries no extension of ours, because there is none.
+            FakeResolver {
+                caller: CallerOrigin::Elsewhere,
+                caller_extension: None,
+                ..FakeResolver::new(Lookup::Live(pick_up_flow(
+                    siphon_pbx_flow::model::PickUpFrom::AnyExtension,
+                )))
+            },
+            handover(Some("+15550100")),
+            Plan {
+                ringing_elsewhere: vec!["201"],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished.pickups_asked.is_empty(),
+            "a carrier must never reach one of the organisation's ringing calls"
+        );
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Bridge(_))),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    /// **Every ring outcome ends the ring, and nothing else does.**
+    ///
+    /// The list is what has to stay in step: an outcome added to [`CallInput`] and not classified here
+    /// would leave the call offered for pickup for the rest of its life, claimable by a `*8` that then
+    /// finds nothing ringing and fails. So this reads every variant that names a ring, and a sample of
+    /// the ones that do not — including the pickup's own arrival, which must NOT count: the claim has
+    /// already taken the entry out, and reading it as the end here would be the clearing happening twice
+    /// rather than once.
+    #[test]
+    fn exactly_the_outcomes_of_a_ring_are_the_end_of_one() {
+        for over in [
+            CallInput::RingAnswered,
+            CallInput::RingBusy,
+            CallInput::RingUnavailable { code: Some(486) },
+            CallInput::RingNoAnswer,
+            CallInput::Ended {
+                reason: "bye".to_owned(),
+            },
+        ] {
+            assert!(
+                is_the_end_of_a_ring(Some(&over)),
+                "{over:?} ends the ring and must take the call out of the pickup registry"
+            );
+        }
+        // The mailbox closing is siphon-sip gone, which ends every ring there was.
+        assert!(is_the_end_of_a_ring(None));
+
+        // And the ones that are not. The positive controls above are what make these mean something:
+        // a classifier that answered `false` for everything would pass this half alone.
+        let (answer, _waiting) = PickUpAnswered::new();
+        for carries_on in [
+            CallInput::Digit { key: '1' },
+            CallInput::PlaybackFinished,
+            CallInput::MediaSessionReplaced { anchored: true },
+            CallInput::QueueCancelOffer { generation: 1 },
+            CallInput::PickUpByAnotherPhone {
+                by: ExtensionId::from("202"),
+                channel: "ch-picker".to_owned(),
+                answer,
+            },
+        ] {
+            assert!(
+                !is_the_end_of_a_ring(Some(&carries_on)),
+                "{carries_on:?} is not a ring outcome"
+            );
+        }
+    }
+
+    /// A ringing call that refuses to be taken over sends this call out of `failed`, with the other
+    /// call's own reason in the trace rather than a sentence of this side's.
+    #[tokio::test]
+    async fn a_pickup_the_ringing_call_refuses_takes_the_failed_port_with_its_reason() {
+        let finished = run_call_with(
+            dialled_by_a_phone_of_ours(
+                pick_up_flow(siphon_pbx_flow::model::PickUpFrom::AnyExtension),
+                "202",
+            ),
+            handover(Some("*8")),
+            Plan {
+                ringing_elsewhere: vec!["201"],
+                pickups_refuse: Some("the phones ringing for it could not be stopped"),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.pickups_asked.len(), 1, "it was asked");
+        let trace = finished
+            .records
+            .first()
+            .map(|record| record.trace.clone())
+            .unwrap_or_default();
+        assert!(
+            trace.iter().any(|entry| matches!(
+                &entry.step,
+                siphon_pbx_flow::executor::Step::Note { text }
+                    if text.contains("the phones ringing for it could not be stopped")
+            )),
+            "the other call's reason belongs in this call's trace: {trace:?}"
+        );
     }
 
     // ── a caller in a queue ─────────────────────────────────────────────────────────────────────

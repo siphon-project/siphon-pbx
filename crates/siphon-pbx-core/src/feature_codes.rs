@@ -107,12 +107,34 @@ pub enum FeatureAction {
         /// the three states rather than a storage copy and a mapping between the two.
         state: ToggleSetting,
     },
+    /// Take over a call ringing elsewhere in the organisation — call pickup.
+    ///
+    /// **No fields, and whose call is taken is not stored here.** The code `*8` takes whatever is
+    /// ringing; `*8201` takes the call ringing at 201. So the target comes from the digits dialled after
+    /// the code (see [`Dialled::argument`]) rather than from the row, which is what lets one code serve
+    /// every extension of the organisation. A per-extension row would be one code to create per desk,
+    /// and a busy-lamp key sends exactly the dialled form.
+    PickUp,
 }
 
 impl FeatureAction {
     fn kind(&self) -> &'static str {
         match self {
             Self::SetToggle { .. } => "set_toggle",
+            Self::PickUp => "pick_up",
+        }
+    }
+
+    /// Whether digits dialled after the code are part of what it means.
+    ///
+    /// **This is the whole of what makes a prefix match safe**, and it is a property of the action
+    /// rather than a setting: a pickup code reaches one of many extensions, so `*8201` has to find
+    /// `*8`, while `*721` must NOT find `*72` and flip night mode — a mis-keyed digit would otherwise
+    /// put the office into night service. So only an action that says so here may consume a remainder.
+    pub fn takes_an_argument(&self) -> bool {
+        match self {
+            Self::SetToggle { .. } => false,
+            Self::PickUp => true,
         }
     }
 }
@@ -163,6 +185,7 @@ fn from_row(row: &tokio_postgres::Row) -> Result<FeatureCode> {
                 state: parse_state(state)?,
             }
         }
+        "pick_up" => FeatureAction::PickUp,
         other => {
             return Err(Error::Corrupt {
                 what: "feature code",
@@ -185,6 +208,7 @@ fn action_columns(action: &FeatureAction) -> (Option<&str>, Option<&'static str>
         FeatureAction::SetToggle { toggle, state } => {
             (Some(toggle.as_str()), Some(state_as_str(*state)))
         }
+        FeatureAction::PickUp => (None, None),
     }
 }
 
@@ -197,6 +221,25 @@ fn check_action(action: &FeatureAction) -> Result<()> {
                 Err(Error::NotFound("toggle"))
             }
         }
+        FeatureAction::PickUp => Ok(()),
+    }
+}
+
+/// A pickup code may not have a confirmation prompt, and refusing it is the honest answer rather than
+/// accepting a field nothing reads.
+///
+/// A code that *does* something and hangs up can announce it. A pickup joins two people who are then
+/// talking to each other, so there is no moment at which a prompt could be played to the person who
+/// dialled it without playing it into their conversation. The database holds the same rule, so a direct
+/// insert cannot store one either.
+fn check_confirmation_suits(action: &FeatureAction, confirmation: Option<&PromptId>) -> Result<()> {
+    match (action, confirmation) {
+        (FeatureAction::PickUp, Some(_)) => Err(Error::Invalid(
+            "a pickup code cannot announce anything: taking the call joins the two people, so there \
+             is nothing to play it to"
+                .to_owned(),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -253,6 +296,73 @@ pub async fn lookup(
     row.as_ref().map(from_row).transpose()
 }
 
+/// A feature code as it was dialled: the code, and the digits the caller added after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dialled {
+    pub code: FeatureCode,
+    /// The digits after the code, for an action that takes them. `None` for a code dialled exactly as
+    /// it is stored, which is every code of an action that takes no argument.
+    pub argument: Option<String>,
+}
+
+/// What the organisation's feature codes make of `dialled`, the string a phone actually sent.
+///
+/// [`lookup`] answers for the code alone. This answers for what was dialled, which is not the same
+/// thing once a code may carry a target: `*8` and `*8201` are the same feature aimed at different
+/// people, and only the dialled string says which.
+///
+/// **Exact first, then the longest code that is a prefix of it.** Exact wins so an organisation that
+/// wants `*8201` to mean something of its own can say so, and the longest prefix wins so `*8` and `*81`
+/// can both exist without the shorter one swallowing the other's calls.
+///
+/// **A prefix only ever matches for an action that says it takes an argument**
+/// ([`FeatureAction::takes_an_argument`]), and the remainder has to be a number an extension could
+/// have. Both halves matter: without the first, `*721` would find `*72` and flip night mode on a
+/// mis-keyed digit; without the second, `*8` would answer for `*8999999999`.
+pub async fn lookup_dialled(
+    database: &Database,
+    tenant: &TenantId,
+    dialled: &str,
+) -> Result<Option<Dialled>> {
+    // The same gate as `lookup`, and for the same reason: this is consulted before the number lookup on
+    // every call, and nothing not shaped like a code can be one. A prefix match cannot widen that — a
+    // code starts with `*` or `#`, so anything that one is a prefix of starts with the same character.
+    if !is_feature_code(dialled) {
+        return Ok(None);
+    }
+    let connection = database.get().await?;
+    // Every code of the organisation that `dialled` starts with, longest first — at most a handful of
+    // rows, since the table holds one row per feature an organisation has. One query rather than one
+    // per candidate length, so a dialled code costs the same whatever its length.
+    let rows = connection
+        .query(
+            &format!(
+                "SELECT {COLUMNS} FROM feature_codes
+                 WHERE tenant_id = $1::text::uuid AND left($2, length(code)) = code
+                 ORDER BY length(code) DESC"
+            ),
+            &[&tenant.as_str(), &dialled],
+        )
+        .await?;
+    for row in &rows {
+        let code = from_row(row)?;
+        if code.code == dialled {
+            return Ok(Some(Dialled {
+                code,
+                argument: None,
+            }));
+        }
+        let remainder = &dialled[code.code.len()..];
+        if code.action.takes_an_argument() && crate::extensions::check_number(remainder).is_ok() {
+            return Ok(Some(Dialled {
+                code,
+                argument: Some(remainder.to_owned()),
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// Claim a code for the organisation.
 pub async fn create(
     database: &Database,
@@ -264,6 +374,7 @@ pub async fn create(
     let name = clean_name("feature code", &settings.name)?;
     check_action(&settings.action)?;
     check_confirmation(settings.confirmation.as_ref())?;
+    check_confirmation_suits(&settings.action, settings.confirmation.as_ref())?;
     let (toggle, state) = action_columns(&settings.action);
     let confirmation = settings.confirmation.as_ref().map(PromptId::as_str);
     let mut connection = database.get().await?;
@@ -321,6 +432,7 @@ pub async fn update(
     let name = clean_name("feature code", &settings.name)?;
     check_action(&settings.action)?;
     check_confirmation(settings.confirmation.as_ref())?;
+    check_confirmation_suits(&settings.action, settings.confirmation.as_ref())?;
     let (toggle, state) = action_columns(&settings.action);
     let confirmation = settings.confirmation.as_ref().map(PromptId::as_str);
     let mut connection = database.get().await?;

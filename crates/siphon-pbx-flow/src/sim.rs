@@ -17,7 +17,7 @@ use crate::executor::{
     CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId, TraceEntry,
 };
 use crate::ids::{ExtensionId, MailboxId, PromptId, QueueId, ScheduleId, ToggleId, TrunkId};
-use crate::model::Flow;
+use crate::model::{Flow, PickUpFrom};
 use crate::numbers::NumberPlan;
 use crate::queue::{
     CallKey, FailoverReason, QueueAction, QueueEngine, QueueSettings, QueueTimerId,
@@ -125,6 +125,21 @@ pub struct Scenario {
     /// Which dynamic members are logged in to which queue. `None` takes the directory's logins.
     #[serde(default)]
     pub queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
+    /// Extensions of the organisation that have a call ringing at them *now*, which a Pick up block
+    /// could take over — longest-ringing first, which is the order group pickup chooses in.
+    ///
+    /// A list rather than a set, because the order is what group pickup's own rule is about, and an
+    /// unordered scenario could not say which of two ringing calls `*8` must take.
+    #[serde(default)]
+    pub ringing_elsewhere: Vec<ExtensionId>,
+    /// What happens when the flow tries to take one of those calls over. `None` takes it, which is the
+    /// ordinary case; the other two take the block's `failed` port.
+    ///
+    /// Its own enum rather than [`AttachmentAnswer`], although the three cases are the same three, for
+    /// the reason [`OverrideAnswer`] has one: a scenario reads as a description of the world, and
+    /// answering a pickup with something called an attachment answer would describe the wrong thing.
+    #[serde(default)]
+    pub pickups: Option<PickUpAnswer>,
     /// What the carrier does with a call placed out through a trunk. Nothing said means the far end
     /// never picks up, the way an extension not in `phones` cannot be reached.
     #[serde(default)]
@@ -171,6 +186,21 @@ pub enum OverrideAnswer {
     /// Nothing answers at all, so the flow's own deadline is what ends the wait. A separate case from a
     /// refusal for the same reason the transcription answer gives one: a backend that has gone quiet is
     /// exactly what [`crate::executor::OVERRIDE_SET_MS`] is for, and a scenario that only ever tested a
+    /// refusal would leave that deadline unproven.
+    Never,
+}
+
+/// What the backend does when the flow tries to take a ringing call over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum PickUpAnswer {
+    /// There was a call and it could not be taken, and this is the reason the flow shows. The phones
+    /// could not be stopped, the caller went away while the pickup was under way, or the picking phone
+    /// may not take that call.
+    Refused { reason: String },
+    /// Nothing answers at all, so the flow's own deadline is what ends the wait. A separate case from a
+    /// refusal for the same reason the override answer gives one: a backend that has gone quiet is
+    /// exactly what [`crate::executor::PICK_UP_MS`] is for, and a scenario that only ever tested a
     /// refusal would leave that deadline unproven.
     Never,
 }
@@ -262,6 +292,11 @@ enum Pending {
     },
     /// The backend's answer to a request to set an override, written or refused.
     OverrideSettled {
+        event: Event,
+    },
+    /// The backend's answer to a request to take a ringing call over: taken, nothing ringing, or
+    /// refused. One slot for all three, carrying the event already built.
+    PickUpSettled {
         event: Event,
     },
     CallerHangsUp,
@@ -375,6 +410,12 @@ struct World<'scenario> {
     /// rather than a shortcut — the live directory is a snapshot taken when the call started, so an
     /// Override block *later in the same call* reads the position the toggle had when the call began.
     overrides: BTreeMap<ToggleId, bool>,
+    /// The calls still ringing elsewhere in the organisation, longest-ringing first.
+    ///
+    /// Kept and taken from rather than read off the scenario each time, because a call that has been
+    /// picked up is not ringing any more: a flow that picks up twice must find nothing the second time,
+    /// which is the property that stops two pickups being joined to one caller.
+    ringing_elsewhere: Vec<ExtensionId>,
 }
 
 impl<'scenario> World<'scenario> {
@@ -643,6 +684,38 @@ impl<'scenario> World<'scenario> {
                         Some(OverrideAnswer::Never) => {}
                     }
                 }
+                // Which call `*8` takes is the whole of what this block decides, so the choice is made
+                // here rather than being something the scenario answers: the scenario says what is
+                // ringing and in what order, and this applies group pickup's rule to it. The answer
+                // below is only about whether taking it works.
+                Command::PickUpACall { from } => {
+                    let chosen = match from {
+                        PickUpFrom::AnyExtension => self.ringing_elsewhere.first().cloned(),
+                        PickUpFrom::Extension { extension } => self
+                            .ringing_elsewhere
+                            .iter()
+                            .find(|ringing| *ringing == extension)
+                            .cloned(),
+                    };
+                    let event = match (chosen, &self.scenario.pickups) {
+                        // Nothing ringing beats every answer below it: a backend that would have
+                        // refused is never asked, because there was nothing to ask it about.
+                        (None, _) => Some(Event::NothingToPickUp),
+                        (Some(from), None) => {
+                            self.ringing_elsewhere.retain(|ringing| ringing != &from);
+                            Some(Event::CallPickedUp { from })
+                        }
+                        (Some(_), Some(PickUpAnswer::Refused { reason })) => {
+                            Some(Event::CommandFailed {
+                                reason: reason.clone(),
+                            })
+                        }
+                        (Some(_), Some(PickUpAnswer::Never)) => None,
+                    };
+                    if let Some(event) = event {
+                        self.schedule(now, Pending::PickUpSettled { event });
+                    }
+                }
                 // The same shape as a transcript's, and for the same reason: a control verb with no
                 // media behind it answers in the same instant, so nothing about the call's timing moves.
                 Command::StartCallRecording { .. } => match &self.scenario.recording {
@@ -859,7 +932,9 @@ impl<'scenario> World<'scenario> {
                     Pending::Timer(timer) => (!self.cancelled_timers.contains(&timer))
                         .then_some(Delivery::Call(Event::TimerFired { timer })),
                     Pending::AttachmentSettled { event } => Some(Delivery::Call(event)),
-                    Pending::OverrideSettled { event } => Some(Delivery::Call(event)),
+                    Pending::OverrideSettled { event } | Pending::PickUpSettled { event } => {
+                        Some(Delivery::Call(event))
+                    }
                     Pending::RecordingFinished {
                         generation,
                         started,
@@ -1039,6 +1114,7 @@ pub fn simulate(
         waiting_in: None,
         queue_log: Vec::new(),
         overrides: BTreeMap::new(),
+        ringing_elsewhere: scenario.ringing_elsewhere.clone(),
     };
     for press in &scenario.keys {
         let at = world.at(press.at_ms)?;

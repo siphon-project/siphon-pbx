@@ -67,6 +67,7 @@
         { "$ref": "#/$defs/IvrMenu" },
         { "$ref": "#/$defs/VoiceBot" },
         { "$ref": "#/$defs/VoiceMenu" },
+        { "$ref": "#/$defs/PickUp" },
         { "$ref": "#/$defs/RingExtension" },
         { "$ref": "#/$defs/RingGroup" },
         { "$ref": "#/$defs/Queue" },
@@ -359,6 +360,35 @@
           "minimum": 1,
           "maximum": 600,
           "description": "How long to wait for the caller to be understood before taking unavailable."
+        }
+      }
+    },
+    "PickUp": {
+      "type": "object",
+      "description": "Take over a call ringing somewhere else in the organisation. A call that is taken over leaves the flow, as an answered ring does. Output ports: nothing_ringing, failed.",
+      "required": ["type", "from"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "pick_up" },
+        "from": {
+          "description": "Whose ringing call to take: whatever is ringing, longest-ringing first, or the call ringing at one named extension.",
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["kind"],
+              "additionalProperties": false,
+              "properties": { "kind": { "const": "any_extension" } }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "extension"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "extension" },
+                "extension": { "$ref": "#/$defs/Id", "description": "An extension number." }
+              }
+            }
+          ]
         }
       }
     },

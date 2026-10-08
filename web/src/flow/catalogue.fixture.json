@@ -161,6 +161,19 @@
       "type": "ivr_menu"
     },
     {
+      "description": "Take over a call ringing somewhere else.",
+      "family": "people",
+      "name": "Pick up",
+      "ports": {
+        "ports": [
+          "nothing_ringing",
+          "failed"
+        ],
+        "rule": "fixed"
+      },
+      "type": "pick_up"
+    },
+    {
       "description": "Ring one person.",
       "family": "people",
       "name": "Ring extension",

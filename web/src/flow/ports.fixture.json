@@ -296,6 +296,31 @@
   },
   {
     "block": {
+      "from": {
+        "kind": "any_extension"
+      },
+      "type": "pick_up"
+    },
+    "ports": [
+      "nothing_ringing",
+      "failed"
+    ]
+  },
+  {
+    "block": {
+      "from": {
+        "extension": "201",
+        "kind": "extension"
+      },
+      "type": "pick_up"
+    },
+    "ports": [
+      "nothing_ringing",
+      "failed"
+    ]
+  },
+  {
+    "block": {
       "extension": "204",
       "timeout_secs": 20,
       "type": "ring_extension"

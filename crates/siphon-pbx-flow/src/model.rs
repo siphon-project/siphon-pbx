@@ -40,6 +40,7 @@ pub mod port {
     pub const REJECTED: &str = "rejected";
     pub const NO_ROUTE: &str = "no_route";
     pub const FAILED: &str = "failed";
+    pub const NOTHING_RINGING: &str = "nothing_ringing";
 }
 
 /// A call flow: one entry block and everything reachable from it.
@@ -120,6 +121,9 @@ pub enum Block {
     /// Ask the caller what they want in their own words, and branch on which of a declared set of
     /// options they asked for.
     VoiceMenu(VoiceMenu),
+    /// Take over a call that is ringing somewhere else in the organisation. A call that is taken over
+    /// ends the flow, exactly as a ring that is answered does.
+    PickUp(PickUp),
     /// Ring one extension. A call that is answered ends the flow.
     RingExtension(RingExtension),
     /// Ring several extensions, together or one after another.
@@ -157,6 +161,7 @@ pub enum BlockKind {
     IvrMenu,
     VoiceBot,
     VoiceMenu,
+    PickUp,
     RingExtension,
     RingGroup,
     Queue,
@@ -170,7 +175,7 @@ pub enum BlockKind {
 
 impl BlockKind {
     /// Every kind of block, in the order the editor lists them.
-    pub const ALL: [BlockKind; 23] = [
+    pub const ALL: [BlockKind; 24] = [
         Self::Inbound,
         Self::Outbound,
         Self::Destination,
@@ -183,6 +188,7 @@ impl BlockKind {
         Self::Divert,
         Self::Announcement,
         Self::IvrMenu,
+        Self::PickUp,
         Self::RingExtension,
         Self::RingGroup,
         Self::Queue,
@@ -213,6 +219,7 @@ impl BlockKind {
             Self::IvrMenu => "ivr_menu",
             Self::VoiceBot => "voice_bot",
             Self::VoiceMenu => "voice_menu",
+            Self::PickUp => "pick_up",
             Self::RingExtension => "ring_extension",
             Self::RingGroup => "ring_group",
             Self::Queue => "queue",
@@ -272,6 +279,9 @@ impl BlockKind {
             Self::Announcement
             | Self::IvrMenu
             | Self::Voicemail
+            // Taking over a ringing call answers and anchors this caller and then joins the two
+            // parties at the engine, which is the engine holding the audio of both.
+            | Self::PickUp
             | Self::RingExtension
             | Self::RingGroup
             | Self::Queue
@@ -321,6 +331,7 @@ impl Block {
             Self::IvrMenu(_) => BlockKind::IvrMenu,
             Self::VoiceBot(_) => BlockKind::VoiceBot,
             Self::VoiceMenu(_) => BlockKind::VoiceMenu,
+            Self::PickUp(_) => BlockKind::PickUp,
             Self::RingExtension(_) => BlockKind::RingExtension,
             Self::RingGroup(_) => BlockKind::RingGroup,
             Self::Queue(_) => BlockKind::Queue,
@@ -400,6 +411,13 @@ impl Block {
             Self::RingExtension(_) | Self::RingGroup(_) | Self::Divert(_) => {
                 fixed(&[port::NO_ANSWER, port::BUSY, port::UNAVAILABLE])
             }
+            // No port for having taken the call, for the same reason a ring has none for being
+            // answered: the two parties are talking and there is nothing left for the flow to decide.
+            // The two that are here are the two ways it does not happen, and they are deliberately
+            // separate — "nobody was ringing" is the ordinary answer to a pickup code pressed
+            // hopefully, and an office wants to say so, while `failed` is the call that was there and
+            // could not be taken.
+            Self::PickUp(_) => fixed(&[port::NOTHING_RINGING, port::FAILED]),
             Self::DialOut(_) => {
                 fixed(&[port::NO_ANSWER, port::BUSY, port::REJECTED, port::NO_ROUTE])
             }
@@ -833,6 +851,41 @@ pub struct VoiceMenu {
     pub options: Vec<SpokenOption>,
     /// How long to wait for the caller to be understood before taking `unavailable`.
     pub max_secs: u16,
+}
+
+/// Take over a call that is ringing somewhere else in the organisation.
+///
+/// **This is the call-pickup feature, and it is one block rather than two.** Directed pickup ("the call
+/// ringing at 201") and group pickup ("whatever is ringing") differ only in which ringing call is
+/// chosen, and everything after that choice — stopping the phones that were rung, answering this
+/// caller, joining the two — is identical. Two blocks would be two copies of that.
+///
+/// The usual way to reach it is a feature code: a phone dials `*8` and takes whatever is ringing, or
+/// `*8201` and takes the call ringing at 201, which is what a busy-lamp key sends. See
+/// `siphon_pbx_core::feature_codes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickUp {
+    /// Whose ringing call to take.
+    pub from: PickUpFrom,
+}
+
+/// Which ringing call a [`PickUp`] takes.
+///
+/// A tagged enum rather than an optional extension, because the two arms are different *policies* and
+/// not a present-or-absent setting: one takes a named extension's call and refuses to take anybody
+/// else's, the other takes whatever is ringing. An `Option` would read as "a default", and the default
+/// would be the wider of the two.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PickUpFrom {
+    /// Whatever is ringing in the organisation, longest-ringing first — group pickup.
+    ///
+    /// Bounded to the organisation and never beyond it: the call taken is one of the organisation whose
+    /// registration the picking phone belongs to, which the executor is run against.
+    AnyExtension,
+    /// The call ringing at one named extension — directed pickup.
+    Extension { extension: ExtensionId },
 }
 
 /// Ring one extension.
@@ -1311,6 +1364,13 @@ impl Block {
             Self::IvrMenu(block) => std::iter::once(Reference::Prompt(&block.prompt))
                 .chain(block.invalid_prompt.as_ref().map(Reference::Prompt))
                 .collect(),
+            // A directed pickup names the extension whose call it takes, so an extension that has been
+            // deleted is caught at publish exactly as a ring's would be. Group pickup names nobody —
+            // there is no id in it to go stale.
+            Self::PickUp(block) => match &block.from {
+                PickUpFrom::AnyExtension => Vec::new(),
+                PickUpFrom::Extension { extension } => vec![Reference::Extension(extension)],
+            },
             Self::RingExtension(block) => vec![Reference::Extension(&block.extension)],
             Self::RingGroup(block) => block.extensions.iter().map(Reference::Extension).collect(),
             Self::Queue(block) => vec![Reference::Queue(&block.queue)],

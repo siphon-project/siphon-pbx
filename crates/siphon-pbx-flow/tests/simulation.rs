@@ -16,8 +16,8 @@ use jiff::Timestamp;
 use siphon_pbx_flow::directory::{MailboxSettings, StaticDirectory};
 use siphon_pbx_flow::executor::{
     CallExecutor, CallInfo, Command, DivertTo, Event, HangupCause, MEDIA_SETTLE_MS,
-    OVERRIDE_SET_MS, Outcome, RECORDING_START_MS, Step, TRANSCRIPTION_START_MS, TimerId,
-    VOICEMAIL_BEEP_GAP_MS, VoiceOption,
+    OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS, Step, TRANSCRIPTION_START_MS,
+    TimerId, VOICEMAIL_BEEP_GAP_MS, VoiceOption,
 };
 use siphon_pbx_flow::ids::TrunkId;
 use siphon_pbx_flow::ids::{
@@ -26,10 +26,10 @@ use siphon_pbx_flow::ids::{
 use siphon_pbx_flow::model::{
     Announcement, Block, BlockKind, CallerId, DialOut, Divert, DivertReason, DivertTarget,
     DivertToExtension, DivertToNumber, Edge, ExtensionStatus, Flow, FlowDirection, Inbound,
-    IvrMenu, IvrOption, MatchCase, MatchVariable, Matcher, Node, Override, Position, QueueBlock,
-    RecordCall, Reject, RejectCause, RingExtension, RingGroup, RingStrategy, SetOverride,
-    SetVariable, SpokenOption, TimeSchedule, ToggleSetting, Transcribe, ValueSource, VoiceBot,
-    VoiceMenu, Voicemail, VoicemailTarget, port, variable,
+    IvrMenu, IvrOption, MatchCase, MatchVariable, Matcher, Node, Override, PickUp, PickUpFrom,
+    Position, QueueBlock, RecordCall, Reject, RejectCause, RingExtension, RingGroup, RingStrategy,
+    SetOverride, SetVariable, SpokenOption, TimeSchedule, ToggleSetting, Transcribe, ValueSource,
+    VoiceBot, VoiceMenu, Voicemail, VoicemailTarget, port, variable,
 };
 use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
 use siphon_pbx_flow::queue::{QueueAction, QueueMember, QueueSettings, QueueStrategy};
@@ -37,7 +37,7 @@ use siphon_pbx_flow::schedule::{
     ClockTime, Day, Holiday, HolidayHours, OverrideReset, Schedule, ScheduleOutcome,
     ScheduleOverride, WeeklyRule, ZoneName,
 };
-use siphon_pbx_flow::sim::{AttachmentAnswer, OverrideAnswer};
+use siphon_pbx_flow::sim::{AttachmentAnswer, OverrideAnswer, PickUpAnswer};
 use siphon_pbx_flow::sim::{
     BEEP_MS, BotAnswer, KeyPress, OutsideAnswer, Phone, PhoneState, Scenario, Simulation, simulate,
 };
@@ -319,6 +319,8 @@ fn scenario(start: &str) -> Scenario {
         override_writes: None,
         recording: None,
         queue_logins: None,
+        ringing_elsewhere: Vec::new(),
+        pickups: None,
         outside: None,
         bot: None,
         max_call_ms: 3_600_000,
@@ -2589,6 +2591,290 @@ fn set_override_takes_the_failed_port_when_nothing_answers_at_all() {
     assert_eq!(
         elapsed_ms(&simulation, &scenario),
         i128::from(OVERRIDE_SET_MS + MEDIA_SETTLE_MS + INVALID_MS)
+    );
+}
+
+// ── pick up ─────────────────────────────────────────────────────────────────────────────────────
+
+/// What a pickup feature code runs: take a call over, and say something on each of the two ways it does
+/// not happen.
+///
+/// An **outbound** flow, because that is the only way a pickup is ever reached: somebody's own phone
+/// dials a code. The two ports go to two different announcements, so a test tells the outcomes apart by
+/// which one was reached rather than by the absence of one.
+fn pick_up_flow(from: PickUpFrom) -> Arc<Flow> {
+    Build::outbound()
+        .node("take", Block::PickUp(PickUp { from }))
+        .wire("in", port::NEXT, "take")
+        .node("quiet", announcement_block("closed"))
+        .wire("take", port::NOTHING_RINGING, "quiet")
+        .node("sorry", announcement_block("invalid"))
+        .wire("take", port::FAILED, "sorry")
+        .finish()
+}
+
+/// The success case, which has no port: the two parties are talking, so the flow is over.
+///
+/// It ends `Answered` by whoever the call was taken *from*, which is the same outcome a ring that
+/// answers produces — the one thing the call log needs is who the caller ended up with.
+#[test]
+fn a_directed_pickup_takes_the_call_ringing_at_the_extension_it_names() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.ringing_elsewhere = vec![ExtensionId::from("201")];
+    let simulation = run(
+        pick_up_flow(PickUpFrom::Extension {
+            extension: ExtensionId::from("201"),
+        }),
+        &scenario,
+    );
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        }
+    );
+
+    let commands: Vec<&Command> = simulation
+        .commands
+        .iter()
+        .map(|timed| &timed.command)
+        .collect();
+    // Asked for before anything is answered: a caller who pressed the code with nothing ringing must
+    // not be billed for it, and a flow taking `nothing_ringing` must still be able to ring somebody.
+    assert_eq!(
+        commands[0],
+        &Command::PickUpACall {
+            from: PickUpFrom::Extension {
+                extension: ExtensionId::from("201")
+            }
+        }
+    );
+    assert!(
+        matches!(commands[1], Command::StartTimer { after_ms, .. } if *after_ms == PICK_UP_MS),
+        "{commands:?}"
+    );
+    assert!(
+        matches!(commands[2], Command::CancelTimer { .. }),
+        "the deadline must be called off the moment the pickup lands: {commands:?}"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::Answer)),
+        "the adapter answers as part of joining the two parties, not the flow: {commands:?}"
+    );
+    assert!(
+        simulation.trace.iter().any(|entry| matches!(
+            &entry.step,
+            Step::Note { text } if text == "the call ringing at 201 was picked up"
+        )),
+        "the trace must say whose call was taken: {:?}",
+        simulation.trace
+    );
+}
+
+/// Group pickup takes the **longest-ringing** call, which is what makes `*8` fair in a room where two
+/// phones are going at once.
+///
+/// The positive control is in the pair: the same two ringing calls in the opposite order are taken the
+/// other way round, so this measures the rule rather than a store that always answers 201.
+#[test]
+fn group_pickup_takes_the_longest_ringing_call_whichever_that_is() {
+    for order in [["201", "202"], ["202", "201"]] {
+        let mut scenario = scenario(WEDNESDAY_1728);
+        scenario.ringing_elsewhere = order.iter().map(|at| ExtensionId::from(*at)).collect();
+        let simulation = run(pick_up_flow(PickUpFrom::AnyExtension), &scenario);
+        assert_eq!(
+            simulation.outcome,
+            Outcome::Answered {
+                by: ExtensionId::from(order[0])
+            },
+            "{order:?}"
+        );
+    }
+}
+
+/// A directed pickup aimed at an extension that is **not** ringing takes `nothing_ringing`, even while
+/// another extension of the organisation is.
+///
+/// This is the whole difference between the two targets, and it needs the pair to show it: the same
+/// world, the same ringing call, and group pickup takes it where a directed pickup at somebody else
+/// does not. Without the control, a directed pickup that quietly fell back to "whatever is ringing"
+/// would pass a test that only asserted the group case.
+#[test]
+fn a_directed_pickup_does_not_take_somebody_elses_ringing_call() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.ringing_elsewhere = vec![ExtensionId::from("201")];
+
+    let aimed_elsewhere = run(
+        pick_up_flow(PickUpFrom::Extension {
+            extension: ExtensionId::from("202"),
+        }),
+        &scenario,
+    );
+    assert_eq!(
+        ended_at_node(&aimed_elsewhere),
+        "end:quiet:next",
+        "a pickup aimed at 202 must not take 201's call"
+    );
+
+    let group = run(pick_up_flow(PickUpFrom::AnyExtension), &scenario);
+    assert_eq!(
+        group.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        },
+        "the same ringing call must be takeable by group pickup, or the test above proves nothing"
+    );
+}
+
+/// Nothing ringing at all: the ordinary answer to a code pressed hopefully, and it costs the caller
+/// nothing but the announcement.
+#[test]
+fn a_pickup_with_nothing_ringing_takes_the_nothing_ringing_port() {
+    let scenario = scenario(WEDNESDAY_1728);
+    let simulation = run(pick_up_flow(PickUpFrom::AnyExtension), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:quiet:next");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(MEDIA_SETTLE_MS + CLOSED_MS),
+        "a pickup that finds nothing must not hold the caller for the deadline"
+    );
+}
+
+/// A call that was there and could not be taken: the `failed` port, **not** `nothing_ringing`.
+///
+/// The two are deliberately different ports, and the pair is what proves it: the same flow with the
+/// same ringing call reaches two different announcements depending only on whether the pickup worked.
+/// An implementation that folded a refusal into "nothing was ringing" would tell the office the room
+/// was quiet while a phone was going.
+#[test]
+fn a_pickup_that_is_refused_takes_the_failed_port_and_not_nothing_ringing() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.ringing_elsewhere = vec![ExtensionId::from("201")];
+    scenario.pickups = Some(PickUpAnswer::Refused {
+        reason: "the caller hung up".to_owned(),
+    });
+    let simulation = run(pick_up_flow(PickUpFrom::AnyExtension), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:sorry:next");
+    assert!(
+        simulation.trace.iter().any(|entry| matches!(
+            &entry.step,
+            Step::Note { text } if text == "the call could not be picked up: the caller hung up"
+        )),
+        "the reason belongs in the trace: {:?}",
+        simulation.trace
+    );
+}
+
+/// Nothing answers at all, which is what the deadline is for. A separate test from the refusal because
+/// a backend that has gone quiet is a different fault from one that said no.
+#[test]
+fn a_pickup_nothing_answers_takes_the_failed_port_after_the_deadline() {
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.ringing_elsewhere = vec![ExtensionId::from("201")];
+    scenario.pickups = Some(PickUpAnswer::Never);
+    let simulation = run(pick_up_flow(PickUpFrom::AnyExtension), &scenario);
+    assert_eq!(ended_at_node(&simulation), "end:sorry:next");
+    assert_eq!(
+        elapsed_ms(&simulation, &scenario),
+        i128::from(PICK_UP_MS + MEDIA_SETTLE_MS + INVALID_MS),
+        "the caller waits exactly the deadline and is then told something"
+    );
+}
+
+/// The same call cannot be picked up twice, which is the property that stops two phones being joined to
+/// one caller.
+#[test]
+fn a_call_that_has_been_picked_up_is_not_there_to_pick_up_again() {
+    let flow = Build::outbound()
+        .node(
+            "first",
+            Block::PickUp(PickUp {
+                from: PickUpFrom::AnyExtension,
+            }),
+        )
+        .wire("in", port::NEXT, "first")
+        // Reached only if the first pickup did not take the call, which is what this is here to rule
+        // out: the flow ends at the first one on success, so arriving here at all is the failure.
+        .node(
+            "second",
+            Block::PickUp(PickUp {
+                from: PickUpFrom::AnyExtension,
+            }),
+        )
+        .wire("first", port::NOTHING_RINGING, "second")
+        .wire("first", port::FAILED, "second")
+        .node("done", Block::HangUp)
+        .wire("second", port::NOTHING_RINGING, "done")
+        .wire("second", port::FAILED, "done")
+        .finish();
+    let mut scenario = scenario(WEDNESDAY_1728);
+    scenario.ringing_elsewhere = vec![ExtensionId::from("201")];
+    let simulation = run(flow, &scenario);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("201")
+        },
+        "the first pickup takes the call and the flow is over"
+    );
+    assert_eq!(
+        simulation
+            .commands
+            .iter()
+            .filter(|timed| matches!(timed.command, Command::PickUpACall { .. }))
+            .count(),
+        1,
+        "only one pickup was ever asked for"
+    );
+}
+
+/// A directed pickup naming an extension the organisation does not have is refused at publish, the way
+/// every other reference to a missing extension is. Group pickup names nobody, so it has nothing to be
+/// wrong — and that pair is the test.
+#[test]
+fn a_pickup_naming_an_extension_that_does_not_exist_is_refused_at_publish() {
+    // Built without the builder's own validation, which is what refuses it: this is the one flow here
+    // that is supposed not to publish.
+    let unpublishable = Build::outbound()
+        .node(
+            "take",
+            Block::PickUp(PickUp {
+                from: PickUpFrom::Extension {
+                    extension: ExtensionId::from("999"),
+                },
+            }),
+        )
+        .wire("in", port::NEXT, "take")
+        .finish_as_stored();
+    let missing = validate(&unpublishable, &directory());
+    assert!(
+        missing
+            .issues
+            .iter()
+            .any(|issue| issue.code == IssueCode::UnknownExtension),
+        "{:?}",
+        missing.issues
+    );
+    assert!(!missing.is_publishable());
+
+    let group = validate(&pick_up_flow(PickUpFrom::AnyExtension), &directory());
+    assert!(
+        group.is_publishable(),
+        "group pickup names nobody and must publish: {:?}",
+        group.issues
+    );
+    let named = validate(
+        &pick_up_flow(PickUpFrom::Extension {
+            extension: ExtensionId::from("201"),
+        }),
+        &directory(),
+    );
+    assert!(
+        named.is_publishable(),
+        "a pickup naming an extension that exists must publish: {:?}",
+        named.issues
     );
 }
 

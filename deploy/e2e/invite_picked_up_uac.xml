@@ -1,0 +1,151 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A caller whose call is **picked up by a phone it was never rung on**: it rings, somebody else's desk
+  grabs it, and the two end up talking.
+
+    INVITE -> (100) -> 180 (the phone that was rung is alerting)
+           -> 200 (the pickup's own answer, with the engine's SDP, so this leg is anchored)
+           -> ACK -> audio
+           -> re-INVITE (the bridge joining this leg to the phone that grabbed it) -> 200 -> ACK
+           -> audio across the pair -> BYE -> 200
+
+  **The 180 is NOT optional, and that is the point of the ladder.** A pickup only means anything while a
+  phone is ringing, so a run in which nothing ever alerted is a run in which there was nothing to pick
+  up — and this scenario fails there rather than reporting a call that connected for some other reason.
+
+  **The re-INVITE is not optional either.** It is the bridge, and it is the only thing on this leg's wire
+  that says the pickup reached the media rather than only the signalling. A pickup that answered this
+  caller and joined it to nothing would otherwise pass: a 200 followed by silence looks the same from
+  here as a 200 followed by a conversation.
+
+  **Plain RTP on both halves, which is what makes the audio provable.** The phone that picks the call up
+  in this step is a SIPp too, so neither side is SRTP, the relay decodes neither, and siphon-rtp's own
+  per-leg counters say whether the sound crossed. Audio is played twice: once before the bridge, which
+  gives the anchor something to count, and once after it, which is the only stretch that says a
+  *picked-up* call carries sound.
+
+    -s <number>    the extension to call, the Request-URI's user part
+    -cid_str <id>  the Call-ID, so the step can look the call and its legs up afterwards
+-->
+<scenario name="A caller rung at one desk and picked up at another">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+
+  <!-- A phone really is ringing for this call. Required: with nothing alerting there would be nothing
+       for another desk to pick up, and every assertion below it would be about a different call. -->
+  <recv response="180" timeout="30000" />
+
+  <!-- The pickup's own answer. It comes from siphon-pbx answering and anchoring this leg so it can be
+       joined to the phone that grabbed the call — not from the rung phone, which never picks up. -->
+  <recv response="200" rtd="true" rrs="true" timeout="60000">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="anchored_answer" />
+      <log message="answered by the pickup, anchored: [$anchored_answer]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Audio onto the anchor, so the leg has something of this party's before the bridge forms. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <!-- The bridge, joining this leg to the phone that picked the call up. -->
+  <recv request="INVITE" timeout="60000" crlf="true">
+    <action>
+      <ereg regexp="m=audio" search_in="body" check_it="true" assign_to="bridged" />
+      <log message="the pickup's bridge re-offered this leg: [$bridged]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687638 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv request="ACK" timeout="20000" />
+
+  <!-- The conversation. This is the stretch the engine's counters for the pair are read over, and the
+       only one that says a picked-up call carries sound in both directions. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+  <pause milliseconds="4000" />
+
+  <!-- This party ends the call, so the teardown is the same whatever the far end does next — and so the
+       phone that picked it up is left to be hung up by the bridge's own peer-hangup policy, which it
+       asserts for itself. -->
+  <send retrans="500">
+    <![CDATA[
+
+BYE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>

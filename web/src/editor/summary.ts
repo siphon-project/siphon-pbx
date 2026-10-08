@@ -58,6 +58,10 @@ export function blockTitle(block: Block, directory: Directory): string {
       return promptName(directory, block.prompt);
     case "ivr_menu":
       return promptName(directory, block.prompt);
+    case "pick_up":
+      return block.from.kind === "extension"
+        ? `Pick up ${extensionLabel(directory, block.from.extension)}`
+        : "Pick up any call";
     case "ring_extension":
       return extensionLabel(directory, block.extension);
     case "ring_group":
@@ -146,6 +150,9 @@ export function blockParams(block: Block, directory: Directory): string[] {
         `${block.options.length} spoken options`,
         `up to ${block.max_secs} s`,
       ]);
+    // Nothing to say beyond the title, which already names whose call it takes.
+    case "pick_up":
+      return [];
     case "ring_extension":
       return [`${block.timeout_secs} s`];
     case "ring_group":

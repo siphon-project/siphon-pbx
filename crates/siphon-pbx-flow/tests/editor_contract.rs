@@ -59,6 +59,11 @@ fn samples() -> Vec<Value> {
         // A menu with no option left, so the editor and the model agree that what is left is the two
         // ports the block owns — the shape an author passes through while deleting the last one.
         json!({ "type": "voice_menu", "instructions": "Ask.", "max_secs": 60, "options": [] }),
+        // Both arms of a pickup's target. The editor draws the same two ports for either, so the point
+        // of having both is the payload: the web's copy of the model has to take a target that names an
+        // extension and one that names nobody.
+        json!({ "type": "pick_up", "from": { "kind": "any_extension" } }),
+        json!({ "type": "pick_up", "from": { "kind": "extension", "extension": "201" } }),
         json!({ "type": "ring_extension", "extension": "204", "timeout_secs": 20 }),
         json!({ "type": "ring_group", "extensions": ["201", "202"], "strategy": "sequential", "timeout_secs": 15 }),
         json!({ "type": "queue", "queue": "sales", "breakout_key": null }),

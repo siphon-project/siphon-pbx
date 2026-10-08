@@ -563,6 +563,19 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 61,
         sql: include_str!("../migrations/0061_originated_calls.sql"),
     },
+    Migration {
+        version: 62,
+        name: "pick up codes",
+        // **Contracting.** It widens `feature_codes.action` to admit `pick_up`, and the release before
+        // this one reads that column through `feature_codes::from_row`, which turns a kind it does not
+        // know into `Error::Corrupt` rather than skipping the row. One such row therefore stops an older
+        // release rendering the organisation's feature-code list at all. Migration 0044's own comment
+        // makes that exact argument about `audit_log`'s `actor_kind` and declines to widen it for that
+        // reason, so the same verdict is taken here. The file itself says why that differs from how 48
+        // classified the same shape, and why the stricter reading is the safe one.
+        compatible_from: 62,
+        sql: include_str!("../migrations/0062_pick_up_codes.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

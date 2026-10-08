@@ -26,8 +26,8 @@ use siphon_pbx_core::{
 use siphon_pbx_flow::directory::{Directory, StaticDirectory};
 use siphon_pbx_flow::ids::{ExtensionId, NodeId, PortId};
 use siphon_pbx_flow::model::{
-    Announcement, Block, Edge, Flow, Inbound, Node, Position, RingExtension, SetOverride,
-    Voicemail, VoicemailTarget, port,
+    Announcement, Block, Edge, Flow, Inbound, Node, PickUp, PickUpFrom, Position, RingExtension,
+    SetOverride, Voicemail, VoicemailTarget, port,
 };
 
 // `CallerOrigin` lives with the control plane, because that is where it is acted on.
@@ -434,8 +434,12 @@ impl DatabaseResolver {
                     caller_extension: Some(extension.clone()),
                     ims: Some(session.clone()),
                 };
-                if let Some(code) = feature_codes::lookup(&self.database, &tenant, number).await? {
-                    return Ok(live(None, 0, feature_code_flow(&code), directory));
+                // The same lookup a registered phone's dial gets, so an IMS line's `*8201` aims at 201
+                // exactly as a desk phone's does.
+                if let Some(dialled) =
+                    feature_codes::lookup_dialled(&self.database, &tenant, number).await?
+                {
+                    return Ok(live(None, 0, feature_code_flow(&dialled), directory));
                 }
                 if let Some(claimed) = flows::live_for_number(&self.database, number).await? {
                     let directory = if claimed.tenant == tenant {
@@ -613,14 +617,18 @@ impl FlowResolver for DatabaseResolver {
             // falls through to the number lookup, where `*72` matches nothing and the call is refused
             // exactly as it is today.
             if let Some((tenant, extension)) = &caller
-                && let Some(code) = feature_codes::lookup(&self.database, tenant, number).await?
+                && let Some(dialled) =
+                    feature_codes::lookup_dialled(&self.database, tenant, number).await?
             {
                 let directory = directory::load(&self.database, tenant, now).await?;
-                let flow = feature_code_flow(&code);
+                let flow = feature_code_flow(&dialled);
                 tracing::info!(
                     organisation = %tenant,
                     extension = extension.as_str(),
-                    code = code.code.as_str(),
+                    code = dialled.code.code.as_str(),
+                    // What was dialled after the code, for an action that takes a target. Logged
+                    // because `*8` and `*8201` are one row and two very different calls.
+                    argument = dialled.argument.as_deref(),
                     "a registered phone dialled one of the organisation's feature codes"
                 );
                 return Ok(Resolution::Live {
@@ -928,7 +936,11 @@ fn own_extension(
 /// handover rather than from the flow, so it still says `*72` — and with the calling extension the
 /// resolution carries, that is the whole answer to "who put us in night mode at 18:03" without a second
 /// log to keep.
-fn feature_code_flow(code: &feature_codes::FeatureCode) -> Flow {
+/// `dialled` carries the digits typed after the code, for an action whose target they are: `*8201`
+/// becomes a pickup aimed at 201 where `*8` becomes one aimed at whoever is ringing. So one stored row
+/// serves every extension of the organisation, and the dialled string is what says which one.
+fn feature_code_flow(dialled: &feature_codes::Dialled) -> Flow {
+    let code = &dialled.code;
     let node = |id: &str, block: Block| Node {
         id: NodeId::from(id),
         position: Position::default(),
@@ -943,13 +955,37 @@ fn feature_code_flow(code: &feature_codes::FeatureCode) -> Flow {
     // The stored state *is* the block's state: both name `siphon_pbx_flow::model::ToggleSetting`, so
     // there is nothing to translate and nothing that can drift between how a code is stored and what
     // the block it runs does.
-    let action = match &code.action {
-        feature_codes::FeatureAction::SetToggle { toggle, state } => {
+    //
+    // The ports wired below come with the block, because the two actions have different ones: setting a
+    // switch carries on through `next`, while a pickup that worked has no port at all — the two people
+    // are talking and the flow is over — so its two are the two ways it did not happen.
+    let (action, carries_on, endings) = match &code.action {
+        feature_codes::FeatureAction::SetToggle { toggle, state } => (
             Block::SetOverride(SetOverride {
                 toggle: toggle.clone(),
                 state: *state,
-            })
-        }
+            }),
+            Some(port::NEXT),
+            vec![port::FAILED],
+        ),
+        feature_codes::FeatureAction::PickUp => (
+            Block::PickUp(PickUp {
+                from: match &dialled.argument {
+                    Some(extension) => PickUpFrom::Extension {
+                        extension: ExtensionId::from(extension.clone()),
+                    },
+                    None => PickUpFrom::AnyExtension,
+                },
+            }),
+            // Nothing to carry on to: a pickup that worked leaves two people talking, which is the end
+            // of the flow. Both of its ports are endings, and both hang up — on a desk phone that is
+            // the call ending the instant it was dialled, the universal convention for "there was
+            // nothing there". Deliberately not announced: a prompt is refused on a pickup code at the
+            // API and in the database, because the one outcome worth announcing is the one where the
+            // caller is already talking to somebody.
+            None,
+            vec![port::NOTHING_RINGING, port::FAILED],
+        ),
     };
     let mut nodes = vec![
         node("dialled", Block::Outbound),
@@ -957,20 +993,24 @@ fn feature_code_flow(code: &feature_codes::FeatureCode) -> Flow {
         node("done", Block::HangUp),
     ];
     let mut edges = vec![edge("dialled", port::NEXT, "action")];
-    match &code.confirmation {
-        Some(prompt) => {
+    match (carries_on, &code.confirmation) {
+        (Some(onward), Some(prompt)) => {
             nodes.push(node(
                 "confirmation",
                 Block::Announcement(Announcement {
                     prompt: prompt.clone(),
                 }),
             ));
-            edges.push(edge("action", port::NEXT, "confirmation"));
+            edges.push(edge("action", onward, "confirmation"));
             edges.push(edge("confirmation", port::NEXT, "done"));
         }
-        None => edges.push(edge("action", port::NEXT, "done")),
+        (Some(onward), None) => edges.push(edge("action", onward, "done")),
+        // An action with nothing to carry on to, and a confirmation it cannot have.
+        (None, _) => {}
     }
-    edges.push(edge("action", port::FAILED, "done"));
+    for ending in endings {
+        edges.push(edge("action", ending, "done"));
+    }
     Flow {
         name: format!("Feature code {}", code.code),
         nodes,
@@ -1117,6 +1157,85 @@ mod tests {
         } else {
             directory
         }
+    }
+
+    /// **The flow a dialled pickup code runs, and the digits after the code are what pick the target.**
+    ///
+    /// The pair is the test: the same stored row, dialled bare and dialled with an extension after it,
+    /// builds two different blocks. One stored code therefore serves every extension, and a resolver
+    /// that ignored the argument would build the same flow for both — which would make `*8201` take
+    /// whatever was ringing instead of 201's call.
+    #[test]
+    fn a_dialled_pickup_code_aims_at_the_extension_dialled_after_it() {
+        let code = feature_codes::FeatureCode {
+            code: "*8".to_owned(),
+            name: "Pick up".to_owned(),
+            action: feature_codes::FeatureAction::PickUp,
+            confirmation: None,
+            created_at: jiff::Timestamp::from_second(1_760_000_000).expect("a timestamp"),
+        };
+        let target = |argument: Option<&str>| {
+            let dialled = feature_codes::Dialled {
+                code: code.clone(),
+                argument: argument.map(str::to_owned),
+            };
+            feature_code_flow(&dialled)
+                .nodes
+                .iter()
+                .find_map(|node| match &node.block {
+                    Block::PickUp(block) => Some(block.from.clone()),
+                    _ => None,
+                })
+                .expect("a pick up block")
+        };
+        assert_eq!(target(None), PickUpFrom::AnyExtension);
+        assert_eq!(
+            target(Some("201")),
+            PickUpFrom::Extension {
+                extension: ExtensionId::from("201")
+            }
+        );
+    }
+
+    /// Both of a pickup's ports lead somewhere, and neither of them is a `next` the block does not have.
+    ///
+    /// A port left unwired is a caller with nothing driving them, and the two a pickup has are the two
+    /// ways it does not happen — so a synthesised flow that wired a `next` instead would leave both of
+    /// them dangling while reading as complete. Driven through the validator rather than by reading the
+    /// edges, because the validator is what an author's own flow is held to.
+    #[test]
+    fn a_dialled_pickup_code_wires_both_of_the_ports_it_has() {
+        let flow = feature_code_flow(&feature_codes::Dialled {
+            code: feature_codes::FeatureCode {
+                code: "*8".to_owned(),
+                name: "Pick up".to_owned(),
+                action: feature_codes::FeatureAction::PickUp,
+                confirmation: None,
+                created_at: jiff::Timestamp::from_second(1_760_000_000).expect("a timestamp"),
+            },
+            argument: None,
+        });
+        let validation = siphon_pbx_flow::validate::validate(&flow, &directory_with(false));
+        assert_eq!(validation.issues, vec![]);
+        for port in [port::NOTHING_RINGING, port::FAILED] {
+            assert!(
+                flow.next(
+                    &NodeId::from("action"),
+                    &siphon_pbx_flow::ids::PortId::from(port)
+                )
+                .is_some(),
+                "{port} leads nowhere"
+            );
+        }
+        // And nothing claims a `next`, which this block has not got: an edge on a port the block does
+        // not draw is never taken, so it would read as wired and do nothing.
+        assert!(
+            flow.next(
+                &NodeId::from("action"),
+                &siphon_pbx_flow::ids::PortId::from(port::NEXT)
+            )
+            .is_none()
+        );
     }
 
     #[test]

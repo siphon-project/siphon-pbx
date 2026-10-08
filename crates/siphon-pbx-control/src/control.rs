@@ -31,6 +31,30 @@ pub enum VerbError {
     Connection(String),
 }
 
+/// The refusal that means "the leg is addressable, and in the wrong state for this verb **right now**".
+///
+/// **Spelt once, here, and never at a call site.** `live.rs` fills [`VerbError::Refused`]'s `code` with
+/// the *Debug* form of the control client's own error enum, which writes this one `InvalidState` — not
+/// the `invalid_state` the wire uses. So a literal anywhere else is a second spelling of a value this
+/// crate does not own, and the wrong one of the two matches nothing while reading perfectly. That is not
+/// hypothetical: the pickup's bridge retry was first written against the wire's spelling, the fake in
+/// its unit tests was written to agree with it, both passed, and the retry never fired once on a real
+/// stack. `the_state_a_retry_could_get_past_is_the_one_the_client_really_sends` in `live.rs` is what
+/// binds this string to the client's own value.
+const A_STATE_A_RETRY_COULD_GET_PAST: &str = "InvalidState";
+
+impl VerbError {
+    /// Whether this is siphon-sip saying the verb cannot be carried out *yet*, as opposed to not at all.
+    ///
+    /// The one refusal a caller may sensibly try again: a leg with an offer/answer exchange still in
+    /// flight (RFC 3261 §14.1 glare) is in exactly that state, and siphon-sip's own message for it says
+    /// to retry once it settles. It also covers states a retry cannot help with — a leg that has not
+    /// answered, one already bridged — so a caller still has to bound its attempts.
+    pub fn is_a_state_a_retry_could_get_past(&self) -> bool {
+        matches!(self, Self::Refused { code, .. } if code == A_STATE_A_RETRY_COULD_GET_PAST)
+    }
+}
+
 /// Where the caller already is when a dial is placed, and so what the phone that answers is joined to.
 ///
 /// A caller **still waiting** is *connected*: siphon-sip answers it with the winning branch's own answer
@@ -71,6 +95,42 @@ pub type RecordingFuture<'a> = Pin<Box<dyn Future<Output = Result<String, VerbEr
 
 /// What the adapter can do to one handed-over call.
 pub trait CallControl: Send + Sync + 'static {
+    /// The control plane's own name for this call's leg: the address every verb for it is sent to.
+    ///
+    /// Needed because [`Self::bridge`] is the one verb that names **two** calls, so one of them has to
+    /// be named by something other than "the call this is being sent on". Opaque here — it is
+    /// siphon-sip's string and nothing in this crate parses it — and it travels only from the call that
+    /// owns it to the call it is to be joined to.
+    fn channel_id(&self) -> &str;
+    /// Join this call to `with`, another call **this same connection owns**, so the two parties can
+    /// talk to each other.
+    ///
+    /// This call is the *anchor*: it keeps its media session, and `with`'s own is retired once the pair
+    /// forms. Which way round that is matters and is not a formality — the anchor is the one whose
+    /// recording and transcription attachments are re-applied afterwards, driven from the
+    /// `ChannelBridged` this call receives (see [`crate::media_intent`]) — so the call with something to
+    /// keep is the one that issues this.
+    ///
+    /// **Both calls must be answered**, and each keeps the media profile it was answered under: no
+    /// `profile` is named, so the offer each leg gets is shaped by the profile that leg was anchored
+    /// with and each party's ingress is pinned by its own policy. That is what makes a bridge between
+    /// one of our own phones behind NAT and a carrier work in both directions without a flag that would
+    /// be right for one of them and wrong for the other.
+    ///
+    /// **The reply is the local action, not the outcome**: it means the media has been re-pointed and
+    /// the first re-INVITE is on the wire. Either party can still refuse it, which arrives as a
+    /// `ChannelBridged` or `BridgeFailed` event on both channels. An `Ok` here is therefore not proof
+    /// that audio meets — but it *is* proof that nothing was refused outright, which is what the caller
+    /// of this needs before it tells a phone the pickup worked.
+    ///
+    /// Either party hanging up ends the other, which is the right policy for two people who are now on
+    /// one call: siphon-sip's own default (`on_peer_hangup: "hangup"`) and the same one a bridging dial
+    /// uses, so nothing is named here either.
+    ///
+    /// Refused `invalid_state` when a leg has not answered, is already bridged or has a re-INVITE of its
+    /// own outstanding; `not_found` for a call that has gone; `forbidden` for a channel belonging to
+    /// another application, which cannot happen here because both calls are ours.
+    fn bridge(&self, with: String) -> VerbFuture<'_>;
     fn record_start(&self, path: String, max_secs: u32) -> RecordingFuture<'_>;
     fn record_stop(&self, recording_id: &str) -> VerbFuture<'_>;
     /// Answer the caller with its media anchored at the engine, so prompts play to it and its

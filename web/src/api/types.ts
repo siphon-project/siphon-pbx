@@ -1459,8 +1459,16 @@ export interface FlowUse {
   live: boolean;
 }
 
-/** What a dialled feature code does. */
-export type FeatureAction = { kind: "set_toggle"; toggle: string; state: "on" | "off" | "flip" };
+/**
+ * What a dialled feature code does.
+ *
+ * A pickup carries no settings: `*8` takes whatever is ringing and `*8201` takes 201's call, so whose
+ * call is taken comes from the digits dialled after the code rather than from the row. One code
+ * therefore serves every extension of the organisation.
+ */
+export type FeatureAction =
+  | { kind: "set_toggle"; toggle: string; state: "on" | "off" | "flip" }
+  | { kind: "pick_up" };
 
 /**
  * A dialled string that is a feature rather than a destination.

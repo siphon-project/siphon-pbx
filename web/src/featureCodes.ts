@@ -29,8 +29,15 @@ export function isFeatureCode(code: string): boolean {
  * nothing still dials, so an operator reading the list needs to see that rather than a bare uuid.
  */
 export function describeFeatureCode(code: FeatureCode, toggles: Toggle[]): string {
-  const toggle = toggles.find((candidate) => candidate.id === code.action.toggle);
+  // Read once, so the narrowing below survives into the closure underneath it.
+  const action = code.action;
+  if (action.kind === "pick_up") {
+    // Both forms, because they are one code and an operator reading the list has to know that dialling
+    // the code with an extension after it is a different call from dialling it bare.
+    return "picks up a ringing call — dialled alone, whichever has rung longest; with an extension after it, that one's";
+  }
+  const toggle = toggles.find((candidate) => candidate.id === action.toggle);
   const name = toggle ? `“${toggle.name}”` : "an override that no longer exists";
-  if (code.action.state === "flip") return `flips ${name}`;
-  return `turns ${name} ${code.action.state}`;
+  if (action.state === "flip") return `flips ${name}`;
+  return `turns ${name} ${action.state}`;
 }

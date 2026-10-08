@@ -38,6 +38,7 @@ export const CATALOGUE: BlockInfo[] = [
   { type: "divert", name: "Divert", family: "route", icon: "divert", description: "Forward the call to an extension or a number outside." },
   { type: "announcement", name: "Announcement", family: "prompt", icon: "speaker", description: "Play a prompt, then carry on." },
   { type: "ivr_menu", name: "IVR menu", family: "prompt", icon: "keypad", description: "Play a menu and branch on the key pressed." },
+  { type: "pick_up", name: "Pick up", family: "people", icon: "phone", description: "Take over a call ringing somewhere else." },
   { type: "ring_extension", name: "Ring extension", family: "people", icon: "phone", description: "Ring one person." },
   { type: "ring_group", name: "Ring group", family: "people", icon: "people", description: "Ring several people, together or in turn." },
   { type: "queue", name: "Queue", family: "people", icon: "queue", description: "Wait in line for the next free agent." },
@@ -121,6 +122,10 @@ export function newBlock(
         invalid_prompt: null,
         options: [{ port: "option_1", digits: "1" }],
       };
+    // The wider of the two to start with, deliberately: a new block that named the first extension in
+    // the directory would be aimed at somebody nobody chose.
+    case "pick_up":
+      return { type, from: { kind: "any_extension" } };
     case "ring_extension":
       return { type, extension: first.extension ?? "", timeout_secs: 20 };
     case "ring_group":

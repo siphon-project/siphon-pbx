@@ -32,6 +32,24 @@ impl LiveCall {
 }
 
 impl CallControl for LiveCall {
+    fn channel_id(&self) -> &str {
+        self.call.channel_id()
+    }
+
+    fn bridge(&self, with: String) -> VerbFuture<'_> {
+        Box::pin(async move {
+            // No `on_peer_hangup` and no `profile`: the SDK leaves both out, which takes siphon-sip's
+            // own defaults — either party hanging up ends the other, and each leg keeps the media
+            // profile it was answered under. Both are what a pickup wants, and naming either would be
+            // pinning a copy of a default here. See `CallControl::bridge`.
+            self.call
+                .bridge(&with, None)
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
     fn record_start(&self, path: String, max_secs: u32) -> RecordingFuture<'_> {
         Box::pin(async move {
             let reply = self
@@ -1923,6 +1941,48 @@ mod tests {
                 message: "already answered".to_owned(),
             }
         );
+    }
+
+    /// **The refusal a retry could get past is the one the client really sends.**
+    ///
+    /// `VerbError::is_a_state_a_retry_could_get_past` carries one spelling of a value this crate does not
+    /// own: `verb_error` above fills `code` with the *Debug* form of the client's enum, which writes it
+    /// `InvalidState`, while the wire and siphon-sip's own documentation say `invalid_state`. Both read
+    /// perfectly and only one matches. So the predicate is driven here through the real mapping from the
+    /// client's own variant, rather than compared against a literal: this is the only place in the crate
+    /// that may name `ControlErrorCode`, and therefore the only place that can hold the two together.
+    ///
+    /// Written after the pickup's bridge retry was built against the other spelling. Its unit tests
+    /// passed — the fake had been written to agree with the mistake — and on a real stack the retry never
+    /// fired once, so every pickup of a caller that was still waiting failed on the first collision.
+    #[test]
+    fn the_state_a_retry_could_get_past_is_the_one_the_client_really_sends() {
+        let refused = verb_error(ControlError::Command {
+            code: ControlErrorCode::InvalidState,
+            message: "leg already has a re-INVITE outstanding (RFC 3261 §14.1)".to_owned(),
+        });
+        assert!(
+            refused.is_a_state_a_retry_could_get_past(),
+            "the retry will never fire: {refused:?}"
+        );
+        // And the controls, so this is about that one code rather than a predicate that says yes to
+        // everything. `NotFound` is excluded here because `verb_error` maps it to `Gone` rather than to a
+        // refusal at all.
+        for other in [
+            ControlErrorCode::BadRequest,
+            ControlErrorCode::Forbidden,
+            ControlErrorCode::Unavailable,
+            ControlErrorCode::UnsupportedVerb,
+        ] {
+            let refused = verb_error(ControlError::Command {
+                code: other,
+                message: "no".to_owned(),
+            });
+            assert!(
+                !refused.is_a_state_a_retry_could_get_past(),
+                "{other:?} is not a state that settles: {refused:?}"
+            );
+        }
     }
 
     #[test]
