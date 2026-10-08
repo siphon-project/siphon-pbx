@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A model for the flow copilot can be set up in the console.** The copilot takes only a model set up
+  for drafting call flows, and the AI providers page offered a recogniser or a language model and
+  nothing else, so the Copilot tab said no model was set up beside a provider listed as able to serve
+  one. Drafting is now a third choice there, under its own name and with its own sentence about what
+  it sends. A model set up only for drafting no longer raises the notice about call content leaving the
+  machine, because it sends none: that is now read from the server's description of the capability
+  rather than assumed from the model not being a voice.
+
 - **A caller that offers video keeps its audio.** siphon-rtp 0.12.1 -> **0.12.2**. The engine used to
   copy a media section it does not carry into an answer **verbatim**, which is right when it relays an
   SDP between two parties and wrong when it is the answerer: the copy named the **caller's own** port

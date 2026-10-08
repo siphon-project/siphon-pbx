@@ -47,6 +47,11 @@ export const CAPABILITIES: { value: AiCapability; label: string; what: string }[
     label: "A language model",
     what: "Summarising a call's transcript, where the Transcribe step asks for a summary.",
   },
+  {
+    value: "flow-copilot",
+    label: "Drafting call flows",
+    what: "Drafting a flow from a description, in the flow editor's Copilot tab.",
+  },
 ];
 
 export function capabilityLabel(capability: AiCapability): string {
@@ -54,8 +59,31 @@ export function capabilityLabel(capability: AiCapability): string {
 }
 
 /** The capabilities a model can be set up for. Speaking is not one: a voice carries a voice identifier
- *  beside its model and lives in the prompt editor, so it has a list of its own. */
-export const MODEL_CAPABILITIES: AiCapability[] = ["speech-to-text", "language-model"];
+ *  beside its model and lives in the prompt editor, so it has a list of its own.
+ *
+ *  Drafting is one, and is not the language model under another name: the copilot takes only a model set
+ *  up for drafting, because what it sends is the organisation's directory and not a transcript, and the
+ *  two are agreed to separately. */
+export const MODEL_CAPABILITIES: AiCapability[] = ["speech-to-text", "language-model", "flow-copilot"];
+
+/** When a model set up for `capability` is used at all, to print after what it sends. A recogniser and
+ *  a language model are reached only by a call; the copilot's model is reached by no call. */
+export function usedWhen(capability: AiCapability): string {
+  if (capability === "flow-copilot") {
+    return "It happens only when someone asks the copilot to draft a flow, and no call uses it.";
+  }
+  if (capability === "text-to-speech") return "It happens only when a prompt is written.";
+  return "It happens only on a call whose flow has a Transcribe step in it.";
+}
+
+/** Whether using `model` sends something that came off a call, as the server describes its capability.
+ *  True while the catalogue has not answered: the stronger notice is the one to show when unsure. */
+export function modelSendsCallContent(model: AiModel, kinds: AiProviderKindDescription[]): boolean {
+  return (
+    capabilitiesOf(model.provider_kind, kinds).find((candidate) => candidate.capability === model.capability)
+      ?.sends_call_content ?? true
+  );
+}
 
 export const HOSTINGS: { value: AiProviderHosting; label: string; hint: string }[] = [
   {
@@ -354,7 +382,11 @@ export function modelProblems(
   }
   if (!form.model.trim()) problems.push("Give the provider's model identifier.");
   if (form.language.trim() !== "" && !takesALanguage(form.capability)) {
-    problems.push("A language model takes the transcript in whatever language it is already in.");
+    problems.push(
+      form.capability === "flow-copilot"
+        ? "A model that drafts flows takes no language."
+        : "A language model takes the transcript in whatever language it is already in.",
+    );
   }
   if (form.language.trim() !== "" && !/^[A-Za-z0-9-]+$/.test(form.language.trim())) {
     problems.push("A language is a tag such as nl or en-GB.");

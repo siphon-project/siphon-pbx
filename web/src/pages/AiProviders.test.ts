@@ -50,6 +50,14 @@ describe("the AI providers page", () => {
     expect(page.toLowerCase()).not.toContain("every call is transcribed");
   });
 
+  /** Drafting is the fourth thing a provider can be set up for, and the only one of the model kinds that
+   *  no call ever reaches. The page has to say so, or the Transcribe sentence reads as covering it. */
+  it("says what the flow copilot sends, and that no call uses it", () => {
+    const page = markup();
+    expect(page).toContain("drafting a call flow sends what you type in the copilot");
+    expect(page).toContain("used only when someone asks the copilot for a draft");
+  });
+
   it("offers to add a provider from the moment the page opens", () => {
     expect(markup()).toContain("Add a provider");
   });

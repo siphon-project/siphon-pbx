@@ -44,6 +44,7 @@ import {
   MODEL_CAPABILITIES,
   modelForm,
   modelProblems,
+  modelSendsCallContent,
   modelSettings,
   needsAVoiceIdentifier,
   PROVIDER_KINDS,
@@ -52,6 +53,7 @@ import {
   providerSettings,
   speechUrl,
   takesALanguage,
+  usedWhen,
   voiceForm,
   voiceProblems,
   voiceSettings,
@@ -127,8 +129,8 @@ export function AiProviders() {
   // Whether anything configured would send something off a call rather than something typed here. It is
   // read off the server's own description of each provider's capabilities, and it is what decides whether
   // this page shows the stronger notice.
-  const sendsCallContent =
-    loaded && models.length > 0 && models.some((model) => model.capability !== "text-to-speech");
+  // A model set up only for drafting flows sends none, and must not raise it.
+  const sendsCallContent = loaded && models.some((model) => modelSendsCallContent(model, kinds));
 
   return (
     <>
@@ -151,16 +153,18 @@ export function AiProviders() {
           <Icon name="lock" />
           <span>
             Nothing here is required, and a PBX with no provider records and uploads prompts exactly as it always did. A
-            provider can be set up for three different things, and <b>what leaves this machine is not the same for each
+            provider can be set up for four different things, and <b>what leaves this machine is not the same for each
             of them</b>: speaking a prompt sends the text you type, recognising speech sends the recorded audio of a call,
-            and a language model sends what was said on it. Each is listed with the address it goes to, below and again
-            when you set one up. A prompt that has been written is stored here like any other, so playing it needs no
-            network at all.
+            a language model sends what was said on it, and drafting a call flow sends what you type in the copilot
+            beside this organisation's directory. Each is listed with the address it goes to, below and again when you
+            set one up. A prompt that has been written is stored here like any other, so playing it needs no network at
+            all.
             <br />
             <br />
             Setting something up here does not start it. A recogniser and a language model are used only by a call whose
             flow has a <b>Transcribe</b> step in it, and putting that step in a flow is what turns it on — for that flow
-            and no other.
+            and no other. A model for drafting call flows is used only when someone asks the copilot for a draft, and no
+            call ever reaches it.
           </span>
         </div>
         {sendsCallContent ? (
@@ -334,7 +338,8 @@ export function AiProviders() {
               <span>
                 A recogniser turns a call's audio into a transcript, and a language model can summarise that transcript.
                 Neither does anything until a flow has a <b>Transcribe</b> step in it. One of each is enough: a step names
-                no model, it uses the organisation's.
+                no model, it uses the organisation's. A model for drafting call flows is set up here too, and is what
+                the flow editor's Copilot tab asks.
               </span>
             </Empty>
           ) : (
@@ -355,7 +360,9 @@ export function AiProviders() {
                   <tr key={model.id}>
                     <td style={{ fontWeight: 500 }}>{model.name}</td>
                     <td>
-                      <span className="pill warn">{capabilityLabel(model.capability)}</span>
+                      <span className={modelSendsCallContent(model, kinds) ? "pill warn" : "pill idle"}>
+                        {capabilityLabel(model.capability)}
+                      </span>
                     </td>
                     <td className="muted">{model.provider_name}</td>
                     <td className="mono faint" style={{ fontSize: 12 }}>
@@ -392,7 +399,7 @@ export function AiProviders() {
             <div className="panel-foot" style={{ padding: "12px 18px" }}>
               <button className="btn small" type="button" onClick={() => setEditingModel({ stored: null })}>
                 <Icon name="plus" size={13} strokeWidth={1.8} />
-                Add a recogniser or a language model
+                Add a recogniser, a language model or a drafting model
               </button>
             </div>
           ) : null}
@@ -437,7 +444,11 @@ export function AiProviders() {
       {removingModel ? (
         <Confirm
           title={`Remove “${removingModel.name}”?`}
-          message="Transcripts already made keep their text. A flow with a Transcribe step in it will report that there is nothing set up to do it with until another is added."
+          message={
+            removingModel.capability === "flow-copilot"
+              ? "Flows already drafted are untouched. The copilot will say there is no model set up for drafting until another is added."
+              : "Transcripts already made keep their text. A flow with a Transcribe step in it will report that there is nothing set up to do it with until another is added."
+          }
           confirm="Remove"
           onConfirm={() => void removeModel(removingModel)}
           onClose={() => setRemovingModel(null)}
@@ -772,7 +783,7 @@ function ModelEditor({
 
   return (
     <Modal
-      title={stored ? `Change “${stored.name}”` : "Add a recogniser or a language model"}
+      title={stored ? `Change “${stored.name}”` : "Add a recogniser, a language model or a drafting model"}
       onClose={onClose}
       width={560}
     >
@@ -835,8 +846,7 @@ function ModelEditor({
           <div className="notice warn">
             <Icon name="warning" />
             <span>
-              Using this sends <b>{sends}</b> to <span className="mono">{url}</span>. It happens only on a call whose
-              flow has a Transcribe step in it.
+              Using this sends <b>{sends}</b> to <span className="mono">{url}</span>. {usedWhen(form.capability)}
             </span>
           </div>
         ) : null}

@@ -22,6 +22,7 @@ import {
   MODEL_CAPABILITIES,
   modelForm,
   modelProblems,
+  modelSendsCallContent,
   modelSettings,
   needsAVoiceIdentifier,
   PROVIDER_KINDS,
@@ -31,6 +32,7 @@ import {
   speechUrl,
   takesALanguage,
   textProblems,
+  usedWhen,
   voiceForm,
   voiceProblems,
   voiceSettings,
@@ -66,8 +68,17 @@ function reasons(path: string): AiCapabilityDescription {
   };
 }
 
+function drafts(path: string): AiCapabilityDescription {
+  return {
+    capability: "flow-copilot",
+    path,
+    sends: "what you type in the copilot, and this organisation's own directory.",
+    sends_call_content: false,
+  };
+}
+
 /** The catalogue as the API answers it: one kind whose model names the voice, two that take an
- *  identifier beside it, and the fourth that only serves a language model. */
+ *  identifier beside it, and the fourth that only serves a language model and the copilot. */
 const KINDS: AiProviderKindDescription[] = [
   {
     kind: "cartesia",
@@ -88,13 +99,14 @@ const KINDS: AiProviderKindDescription[] = [
       { ...speaks(), path: "/v1/audio/speech" },
       recognises("/v1/audio/transcriptions"),
       reasons("/v1/chat/completions"),
+      drafts("/v1/chat/completions"),
     ],
     needs_a_voice_identifier: true,
   },
   {
     kind: "anthropic",
     default_base_url: "https://api.anthropic.com",
-    capabilities: [reasons("/v1/messages")],
+    capabilities: [reasons("/v1/messages"), drafts("/v1/messages")],
     needs_a_voice_identifier: false,
   },
 ];
@@ -373,7 +385,10 @@ describe("what a provider can be set up for", () => {
       "text-to-speech",
       "speech-to-text",
     ]);
-    expect(capabilitiesOf("anthropic", KINDS).map((candidate) => candidate.capability)).toEqual(["language-model"]);
+    expect(capabilitiesOf("anthropic", KINDS).map((candidate) => candidate.capability)).toEqual([
+      "language-model",
+      "flow-copilot",
+    ]);
     // A kind the catalogue has not sent yet serves nothing, rather than everything.
     expect(capabilitiesOf("deepgram", [])).toEqual([]);
     expect(kindServes("deepgram", "speech-to-text", KINDS)).toBe(true);
@@ -381,11 +396,47 @@ describe("what a provider can be set up for", () => {
     expect(kindServes("anthropic", "text-to-speech", KINDS)).toBe(false);
   });
 
-  it("only speaking sends something that did not come off a call, which is the whole disclosure", () => {
+  it("speaking and drafting send what was typed here, and the other two send what came off a call", () => {
     const sending = KINDS.flatMap((kind) => kind.capabilities);
     for (const capability of sending) {
-      expect(capability.sends_call_content, capability.capability).toBe(capability.capability !== "text-to-speech");
+      expect(capability.sends_call_content, capability.capability).toBe(
+        capability.capability === "speech-to-text" || capability.capability === "language-model",
+      );
     }
+  });
+
+  /** The copilot refuses any model that is not set up for drafting, so a console that cannot set one up
+   *  leaves the copilot saying "no model" beside a provider that serves it. That is how this was found. */
+  it("lets a model be set up for drafting call flows, under a name of its own", () => {
+    expect(MODEL_CAPABILITIES).toContain("flow-copilot");
+    expect(capabilityLabel("flow-copilot")).toBe("Drafting call flows");
+    // Not the language model's label: the two send different things and are agreed to separately.
+    expect(capabilityLabel("flow-copilot")).not.toBe(capabilityLabel("language-model"));
+    const drafting = blankModelForm(
+      [stored({ id: "speaks" }), stored({ id: "reasoning", kind: "anthropic" })],
+      KINDS,
+      "flow-copilot",
+    );
+    expect(drafting.providerId).toBe("reasoning");
+    expect(modelProblems({ ...drafting, name: "Drafter", model: "a-model" }, [stored({ id: "reasoning", kind: "anthropic" })], KINDS)).toEqual([]);
+    expect(modelSettings({ ...drafting, name: "Drafter", model: "a-model" }).capability).toBe("flow-copilot");
+  });
+
+  it("says when each capability is used, and never ties drafting to a call", () => {
+    expect(usedWhen("speech-to-text")).toContain("Transcribe step");
+    expect(usedWhen("language-model")).toContain("Transcribe step");
+    expect(usedWhen("flow-copilot")).toContain("copilot");
+    expect(usedWhen("flow-copilot")).not.toContain("Transcribe");
+    expect(usedWhen("flow-copilot")).not.toContain("call whose");
+  });
+
+  it("reads whether a model sends call content off the server's description, not off its own guess", () => {
+    const drafter: AiModel = { ...storedModel, capability: "flow-copilot", provider_kind: "anthropic" };
+    expect(modelSendsCallContent(drafter, KINDS)).toBe(false);
+    expect(modelSendsCallContent(storedModel, KINDS)).toBe(true);
+    expect(modelSendsCallContent({ ...storedModel, capability: "language-model" }, KINDS)).toBe(true);
+    // Before the catalogue has loaded nothing is known, and the stronger notice is the safe answer.
+    expect(modelSendsCallContent(drafter, [])).toBe(true);
   });
 
   it("names each capability, and says what a model set up for it is for", () => {
@@ -393,6 +444,7 @@ describe("what a provider can be set up for", () => {
       "text-to-speech",
       "speech-to-text",
       "language-model",
+      "flow-copilot",
     ]);
     expect(capabilityLabel("speech-to-text")).toBe("Recognising speech");
     expect(capabilityLabel("language-model")).toBe("A language model");
@@ -404,7 +456,7 @@ describe("what a provider can be set up for", () => {
     const recognising = CAPABILITIES.find((candidate) => candidate.value === "speech-to-text");
     expect(recognising?.what).toContain("Transcribe step");
     // Speaking is not something a model is set up for: a voice covers it.
-    expect(MODEL_CAPABILITIES).toEqual(["speech-to-text", "language-model"]);
+    expect(MODEL_CAPABILITIES).toEqual(["speech-to-text", "language-model", "flow-copilot"]);
   });
 
   it("shows the whole URL each capability goes to, which is not the same path for each", () => {

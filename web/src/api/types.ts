@@ -714,7 +714,7 @@ export type AiProviderKind = "cartesia" | "deepgram" | "openai-compatible" | "an
 
 /** What a provider is set up to do. A provider is a kind *and* a capability: the pair decides which
  *  path a call goes to and, the part that matters to whoever agrees to it, what leaves the machine. */
-export type AiCapability = "text-to-speech" | "speech-to-text" | "language-model";
+export type AiCapability = "text-to-speech" | "speech-to-text" | "language-model" | "flow-copilot";
 
 /** One capability of one kind: where a call goes, and what it takes with it. Both come from the
  *  server, so no claim about what is sent is written out a second time in the browser. */
