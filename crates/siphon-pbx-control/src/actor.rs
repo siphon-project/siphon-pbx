@@ -26,7 +26,9 @@ use tokio::time::Instant;
 use crate::clock::Clock;
 use siphon_pbx_flow::model::CallerId;
 
-use crate::control::{CallControl, CallerOrigin, OutboundLeg, VerbError, WhenAnswered};
+use crate::control::{
+    CallControl, CallerOrigin, OutboundLeg, PresentedCaller, VerbError, WhenAnswered,
+};
 use crate::diversion;
 use crate::history::CallHistory;
 use crate::incoming::IncomingCall;
@@ -1556,9 +1558,11 @@ impl Calling<'_> {
                 self.placing_a_dial(Dialling::Ring);
                 let dialled = aors.join(", ");
                 let when_answered = self.when_answered();
+                let presented =
+                    PresentedCaller::at(&self.caller_number, &self.caller_name, &domain);
                 match self
                     .control
-                    .dial(aors, timeout_ms, Vec::new(), when_answered)
+                    .dial(aors, timeout_ms, Vec::new(), presented, when_answered)
                     .await
                 {
                     Ok(()) => Step::Next,
@@ -1735,9 +1739,11 @@ impl Calling<'_> {
                     self.ringing = vec![extension];
                     self.placing_a_dial(Dialling::Divert);
                     let when_answered = self.when_answered();
+                    let presented =
+                        PresentedCaller::at(&self.caller_number, &self.caller_name, &domain);
                     match self
                         .control
-                        .dial(vec![aor], timeout_ms, headers, when_answered)
+                        .dial(vec![aor], timeout_ms, headers, presented, when_answered)
                         .await
                     {
                         Ok(()) => Step::Next,
@@ -3287,7 +3293,12 @@ mod tests {
         /// reach the caller. The headers matter for a divert: they are the whole of what tells the phone
         /// whose call it is being handed. The last is what decides whether the phone is rung at all: a
         /// connecting dial on a caller a prompt has answered is refused outright.
-        Dial(Vec<String>, Vec<(String, String)>, WhenAnswered),
+        Dial(
+            Vec<String>,
+            Vec<(String, String)>,
+            Option<PresentedCaller>,
+            WhenAnswered,
+        ),
         /// The branches as the adapter built them, identity fields and all, where the caller is, and how
         /// the answer reaches it: what the dial verb carries is the whole point of a call out, the
         /// caller's origin decides the media profile both its legs are anchored under, and a call out
@@ -3506,7 +3517,7 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::Dial(aors, _headers, _when_answered) => Some(aors),
+                    Verb::Dial(aors, _headers, _presented, _when_answered) => Some(aors),
                     _ => None,
                 })
                 .collect()
@@ -3518,7 +3529,7 @@ mod tests {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::Dial(_aors, headers, _when_answered) => Some(headers),
+                    Verb::Dial(_aors, headers, _presented, _when_answered) => Some(headers),
                     _ => None,
                 })
                 .collect()
@@ -3814,9 +3825,10 @@ mod tests {
             aors: Vec<String>,
             _timeout_ms: u64,
             headers: Vec<(String, String)>,
+            presented: Option<PresentedCaller>,
             when_answered: WhenAnswered,
         ) -> VerbFuture<'_> {
-            self.record(Verb::Dial(aors, headers, when_answered));
+            self.record(Verb::Dial(aors, headers, presented, when_answered));
             self.dial_result()
         }
     }
@@ -4883,7 +4895,7 @@ mod tests {
             .verbs
             .iter()
             .find_map(|verb| match verb {
-                Verb::Dial(_aors, headers, _) => Some(headers.clone()),
+                Verb::Dial(_aors, headers, _, _) => Some(headers.clone()),
                 _ => None,
             })
             .expect("a ring was placed");
@@ -4921,6 +4933,63 @@ mod tests {
             finished.dial_headers,
             vec![Vec::<(String, String)>::new()],
             "a ring is not a divert"
+        );
+    }
+
+    /// Who each ring showed its phones as calling.
+    fn presented_callers(finished: &Finished) -> Vec<Option<PresentedCaller>> {
+        finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::Dial(_aors, _headers, presented, _) => Some(presented.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_rung_phone_is_shown_the_caller_at_the_organisations_own_domain() {
+        // Left unnamed, siphon-sip presents the caller at its own advertised address, so a desk phone
+        // shows and keeps a number at an IP address. The organisation's domain is the host a call back
+        // to that entry has to be placed at to arrive here.
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            presented_callers(&finished),
+            vec![Some(PresentedCaller {
+                uri: "sip:+15550142@office.test".to_owned(),
+                display: "Test Caller".to_owned(),
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_phone_a_call_is_diverted_to_is_shown_the_caller_the_same_way() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(divert_to_extension_flow())),
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            presented_callers(&finished),
+            vec![Some(PresentedCaller {
+                uri: "sip:+15550142@office.test".to_owned(),
+                display: "Test Caller".to_owned(),
+            })]
         );
     }
 

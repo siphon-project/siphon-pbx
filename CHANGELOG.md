@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A rung phone is shown the caller at the organisation's own SIP domain.** A ring, a ring group and a
+  divert to an extension now name who is calling on every branch: the caller's number at the
+  organisation's domain, with the caller's display name. Left unnamed, siphon-sip presents the caller
+  at its own advertised address, which is all it can do, so a desk phone showed and kept in its call
+  log a number at an IP address. A caller whose number cannot be written into a URI as it stands is
+  still left to siphon-sip. The end-to-end phone rung after a prompt asserts the domain it is shown.
+
 - **A phone rung after a greeting is no longer shown the caller's carrier.** siphon-sip 1.13.0 ->
   **1.13.1**. A ring that follows a prompt or a menu is placed as a call of its own and bridged to the
   caller, and on that path siphon-sip presented the caller's `From` whole, host included: the phone's

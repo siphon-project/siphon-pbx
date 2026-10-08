@@ -11,7 +11,8 @@ use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
 use crate::control::{
-    CallControl, CallerOrigin, OutboundLeg, RecordingFuture, VerbError, VerbFuture, WhenAnswered,
+    CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RecordingFuture, VerbError,
+    VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
@@ -117,13 +118,20 @@ impl CallControl for LiveCall {
         aors: Vec<String>,
         timeout_ms: u64,
         headers: Vec<(String, String)>,
+        presented: Option<PresentedCaller>,
         when_answered: WhenAnswered,
     ) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
                 .command(
                     "dial",
-                    ring_arguments(&aors, timeout_ms, &headers, when_answered),
+                    ring_arguments(
+                        &aors,
+                        timeout_ms,
+                        &headers,
+                        presented.as_ref(),
+                        when_answered,
+                    ),
                 )
                 .await
                 .map(|_reply| ())
@@ -773,15 +781,28 @@ fn tee_arguments(ws_uri: &str) -> serde_json::Value {
 /// `headers` are the ones every branch carries: none for an ordinary ring, the diversion headers for a
 /// divert to an extension. They go at the dial level rather than per target, because every contact of
 /// the address-of-record is the same phone being forwarded the same call.
+///
+/// `presented` goes on each target rather than on the dial. A dial-level `from` is also recorded on the
+/// call by siphon-sip, as the host later legs of that call present, and nothing clears it: a ring that
+/// went unanswered would leave the organisation's domain behind for a call out placed afterwards. A
+/// target's own identity is that branch's alone.
 fn ring_arguments(
     aors: &[String],
     timeout_ms: u64,
     headers: &[(String, String)],
+    presented: Option<&PresentedCaller>,
     when_answered: WhenAnswered,
 ) -> serde_json::Value {
     let targets: Vec<serde_json::Value> = aors
         .iter()
-        .map(|aor| serde_json::json!({ "aor": aor }))
+        .map(|aor| match presented {
+            Some(caller) => serde_json::json!({
+                "aor": aor,
+                "from": caller.uri,
+                "from_display": caller.display,
+            }),
+            None => serde_json::json!({ "aor": aor }),
+        })
         .collect();
     // siphon-sip's dial timeout is whole seconds, at least one; round up so a sub-second ring is not
     // truncated to zero.
@@ -1221,6 +1242,7 @@ mod tests {
             &["sip:201@office.test".to_owned()],
             20_000,
             &[],
+            None,
             WhenAnswered::ConnectTheWaitingCaller,
         );
         assert_eq!(
@@ -1243,6 +1265,7 @@ mod tests {
             ],
             20_000,
             &[],
+            None,
             WhenAnswered::ConnectTheWaitingCaller,
         );
         assert_eq!(
@@ -1261,6 +1284,7 @@ mod tests {
             &["sip:201@office.test".to_owned()],
             20_000,
             &[],
+            None,
             WhenAnswered::BridgeOntoTheCallersAnchor,
         );
         assert_eq!(
@@ -1288,6 +1312,7 @@ mod tests {
             &["sip:201@office.test".to_owned()],
             20_000,
             &[],
+            None,
             WhenAnswered::ConnectTheWaitingCaller,
         );
         assert!(arguments.get("on_answer").is_none(), "{arguments}");
@@ -1342,9 +1367,55 @@ mod tests {
             &["sip:201@office.test".to_owned()],
             400,
             &[],
+            None,
             WhenAnswered::ConnectTheWaitingCaller,
         );
         assert_eq!(arguments["timeout"], 1);
+    }
+
+    #[test]
+    fn every_rung_phone_is_shown_the_caller_named_on_its_own_branch() {
+        let caller = PresentedCaller {
+            uri: "sip:+15550142@office.test".to_owned(),
+            display: "Test Caller".to_owned(),
+        };
+        let arguments = ring_arguments(
+            &[
+                "sip:201@office.test".to_owned(),
+                "sip:202@office.test".to_owned(),
+            ],
+            20_000,
+            &[],
+            Some(&caller),
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+        );
+        assert_eq!(
+            arguments["targets"],
+            serde_json::json!([
+                {"aor": "sip:201@office.test", "from": "sip:+15550142@office.test", "from_display": "Test Caller"},
+                {"aor": "sip:202@office.test", "from": "sip:+15550142@office.test", "from_display": "Test Caller"},
+            ])
+        );
+        // Not on the dial: siphon-sip keeps a dial-level `from` on the call for the legs that follow.
+        assert!(arguments.get("from").is_none(), "{arguments}");
+        assert!(arguments.get("from_display").is_none(), "{arguments}");
+    }
+
+    #[test]
+    fn a_caller_with_no_display_name_is_presented_with_an_empty_one_rather_than_none_named() {
+        // The field is written even when empty: a `from` named without it is a different request.
+        let caller = PresentedCaller {
+            uri: "sip:+15550142@office.test".to_owned(),
+            display: String::new(),
+        };
+        let arguments = ring_arguments(
+            &["sip:201@office.test".to_owned()],
+            20_000,
+            &[],
+            Some(&caller),
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
+        assert_eq!(arguments["targets"][0]["from_display"], "");
     }
 
     #[test]

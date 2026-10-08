@@ -41,6 +41,12 @@
       <ereg regexp="caller-side\.invalid" search_in="hdr" header="From:"
             check_it_inverse="true" assign_to="caller_host_shown" />
       <log message="shown the caller's own From host: [$caller_host_shown]" />
+      <!-- And shown it at the organisation's own SIP domain, which siphon-pbx names on each branch. Left
+           unnamed the host is siphon-sip's advertised address: a desk phone then shows and keeps a
+           number at an IP address, where the domain is the host a call back has to be placed at. -->
+      <ereg regexp="@office\.test&gt;" search_in="hdr" header="From:"
+            check_it="true" assign_to="caller_at_our_domain" />
+      <log message="shown the caller at the organisation's domain: [$caller_at_our_domain]" />
     </action>
   </recv>
 

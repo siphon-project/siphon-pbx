@@ -136,11 +136,15 @@ pub trait CallControl: Send + Sync + 'static {
     ///
     /// `headers` ride on every branch. Empty for an ordinary ring; a divert to an extension puts the
     /// diversion headers there, so the phone can show whose call it is forwarding.
+    ///
+    /// `presented` is who each phone is shown as calling. See [`PresentedCaller`] for why it is named
+    /// rather than left to siphon-sip, and for the one case where it is `None`.
     fn dial(
         &self,
         aors: Vec<String>,
         timeout_ms: u64,
         headers: Vec<(String, String)>,
+        presented: Option<PresentedCaller>,
         when_answered: WhenAnswered,
     ) -> VerbFuture<'_>;
     /// Place the call out through the trunks in `legs`, trying them in order until one takes it. The
@@ -295,6 +299,56 @@ pub enum CallerOrigin {
     Elsewhere,
 }
 
+/// Who a rung phone of the organisation is shown as calling: the caller's own number, at the
+/// organisation's own SIP domain.
+///
+/// **Named rather than left to siphon-sip, because only siphon-pbx knows the domain.** Left alone,
+/// siphon-sip presents the caller's `From` with its host replaced by its own advertised address, which
+/// hides the caller's side and is all it can do: a desk phone then shows, and keeps in its call log, a
+/// number at an IP address. The organisation's domain is the one host at which that number means
+/// something to the phone, because a call placed back to it arrives here and takes the outbound flow.
+///
+/// The display name travels with it explicitly, empty included: siphon-sip drops the caller's display
+/// name from a leg that names a `from` unless one is named too, and an empty one presents none.
+///
+/// A ring names none at all (`None` at the call site) when the caller's number cannot be written into
+/// a URI as it stands, an empty one above all. siphon-sip's own presentation is then the better answer
+/// than a URI built from a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentedCaller {
+    /// `sip:<caller's number>@<the organisation's SIP domain>`.
+    pub uri: String,
+    /// The caller's display name, empty when it sent none.
+    pub display: String,
+}
+
+impl PresentedCaller {
+    /// The caller `number`, named `name`, as a phone of the organisation at `domain` is shown it.
+    ///
+    /// `None` when the number is empty or holds anything beyond what a telephone number or an
+    /// extension is written with: this builds a URI by hand, and a user part needing escapes is not
+    /// worth guessing at when leaving the field out has a sound meaning of its own.
+    pub fn at(number: &str, name: &str, domain: &str) -> Option<Self> {
+        let writable = !number.is_empty()
+            && number
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || "+-_.*#".contains(character));
+        if !writable || domain.is_empty() {
+            return None;
+        }
+        Some(Self {
+            uri: format!("sip:{number}@{domain}"),
+            // siphon-sip writes the name between double quotes as it is given, so the two characters
+            // that would end or escape that quoting, and anything that would end the header, are left
+            // out rather than trusted.
+            display: name
+                .chars()
+                .filter(|character| !matches!(character, '"' | '\\') && !character.is_control())
+                .collect(),
+        })
+    }
+}
+
 /// One attempt at placing a call out: the number as the carrier wants it, the trunk to send it to,
 /// the identity the branch presents, and the headers it carries (a diverted call's history).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,4 +374,45 @@ pub struct OutboundLeg {
     /// What this branch's carrier takes for its media, from its own trunk. It decides half of the
     /// media profile the dial names; the caller's origin decides the other half.
     pub carrier_media: siphon_pbx_core::trunks::CarrierMedia,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PresentedCaller;
+
+    #[test]
+    fn a_caller_is_presented_at_the_organisations_domain_with_its_name() {
+        assert_eq!(
+            PresentedCaller::at("+15550142", "Test Caller", "office.test"),
+            Some(PresentedCaller {
+                uri: "sip:+15550142@office.test".to_owned(),
+                display: "Test Caller".to_owned(),
+            })
+        );
+        // An extension calling another is the same shape.
+        assert_eq!(
+            PresentedCaller::at("202", "", "office.test").map(|caller| caller.uri),
+            Some("sip:202@office.test".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_number_that_cannot_be_written_into_a_uri_names_nobody() {
+        // The control beside these is the test above: the same call with a writable number is named.
+        for number in ["", "bob smith", "a@b", "1;x=y", "100%", "<1>"] {
+            assert_eq!(
+                PresentedCaller::at(number, "Test Caller", "office.test"),
+                None,
+                "{number:?}"
+            );
+        }
+        assert_eq!(PresentedCaller::at("+15550142", "Test Caller", ""), None);
+    }
+
+    #[test]
+    fn a_display_name_cannot_close_the_quotes_it_is_written_between() {
+        let caller = PresentedCaller::at("+15550142", "A \"B\" \\ C\r\nVia: x", "office.test")
+            .expect("the number is writable");
+        assert_eq!(caller.display, "A B  CVia: x");
+    }
 }
