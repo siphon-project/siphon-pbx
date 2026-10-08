@@ -125,6 +125,26 @@ impl Legs {
         open.len()
     }
 
+    /// The extension of the organisation the leg that answered was dialled at, when it was dialled at
+    /// one.
+    ///
+    /// **Who the party on the other side of an answered call is, as far as this call can say.** A
+    /// transfer the *caller* asks for hands that party over, so this is the number the phone it is
+    /// handed to is shown — and `None`, for a carrier a call out reached, is the honest answer rather
+    /// than a near miss: the request URI a call out was placed with is a number as the carrier wanted
+    /// it written, not a number anybody can call back.
+    pub fn answered_extension(&self) -> Option<&str> {
+        self.order
+            .iter()
+            .filter_map(|leg_id| self.legs.get(leg_id))
+            .find(|leg| {
+                leg.ended
+                    .as_ref()
+                    .is_some_and(|ended| ended.outcome == LegOutcome::Answered)
+            })
+            .and_then(|leg| leg.extension_number.as_deref())
+    }
+
     /// The address-of-record of the leg that answered, when one has.
     pub fn answered_aor(&self) -> Option<&str> {
         self.order
@@ -136,6 +156,25 @@ impl Legs {
                     .is_some_and(|ended| ended.outcome == LegOutcome::Answered)
             })
             .and_then(|leg| leg.aor.as_deref())
+    }
+
+    /// The extension this call dialled the leg standing on `sip_call_id` at, when it dialled one.
+    ///
+    /// **This is the whole of how a transfer from a party the call *dialled* is authorised.** A REFER
+    /// from such a leg names its own dialog's Call-ID, which is the `leg_sip_call_id` the leg's
+    /// `DialBranch` carried, so this is what turns "some leg of this call asked" into "this extension
+    /// of this organisation asked". There is nothing of the asking party's to believe: the number
+    /// comes from the address-of-record *we* resolved out of the directory and dialled.
+    ///
+    /// `None` for a leg that is not one of the organisation's extensions — a carrier a call out
+    /// reached, which has no extension number — and for one this call never created or no longer
+    /// holds. Both refuse, which is the safe direction: a leg whose record was dropped past the cap is
+    /// one this call cannot say anything about.
+    pub fn extension_of(&self, sip_call_id: &str) -> Option<&str> {
+        self.legs
+            .values()
+            .find(|leg| leg.sip_call_id == sip_call_id)
+            .and_then(|leg| leg.extension_number.as_deref())
     }
 
     /// How many legs are held.

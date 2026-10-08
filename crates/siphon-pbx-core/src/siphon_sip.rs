@@ -871,11 +871,21 @@ struct ApiBan<'a> {
 ///
 /// `accept_replaces` is deliberately left at its default (off), so an INVITE carrying `Replaces` is
 /// declined `603` rather than taking over the dialog it names. It is the transferee half of attended
-/// transfer, and siphon-sip documents the thing that makes it safe as a proxy-digest challenge in an
-/// `@b2bua.on_invite` handler — a Python script, which this PBX does not have. Worse, on a control-plane
-/// deployment enabling it buys nothing: the takeover runs only when a script admitted the INVITE, and
-/// with no script the call is handed to the control plane as an ordinary new one, so the knob would
-/// silence the `603` without performing the transfer. Written up as siphon-sip P19.
+/// transfer, and it stays off because **enabling it without the accept built is worse than the
+/// refusal**: with no Python `@b2bua.on_invite` handler the in-process takeover is skipped by design
+/// (`invite.rs`'s gate excludes `CallAction::None`, which is exactly what a script-free deployment
+/// yields), so the INVITE is handed to the control plane as an **ordinary new call** — the `603` stops
+/// and nothing takes its place, which is a stranger's INVITE arriving as a call to route rather than a
+/// transfer being refused.
+///
+/// **This is no longer the whole reason, and the rest of it is the one that decides.** siphon-sip
+/// 1.13.0 does give a controller what it needs to perform the takeover itself: `StasisStart` carries a
+/// `replaces` member naming the hosted dialog, and `TransferRequested` carries the same as
+/// `replaces.local`. What it does not give is a way to reach the party that has to **stay** —
+/// `replaces.local.bridged_with` is built from `call.bridge`, a control-plane bridge between two calls,
+/// so it is `null` for an ordinary two-leg consultation call, which is the shape an attended transfer
+/// always has. So the flag is turned on in the same release that can act on it and not before. See
+/// `siphon_pbx_control::transfer::Unserved::AttendedTransfer`, and siphon-sip P19 for the gate itself.
 #[derive(Serialize)]
 struct B2bua {
     default_header_policy: &'static str,
@@ -2848,10 +2858,15 @@ mod tests {
     #[test]
     fn a_dialog_takeover_is_not_accepted_from_anything_that_reaches_the_listener() {
         // `b2bua.accept_replaces` stays absent (off), so an INVITE carrying Replaces is declined 603
-        // rather than ending someone else's call. What siphon-sip documents as making it safe is a
-        // proxy-digest challenge in a Python `@b2bua.on_invite` handler, and there is no script here; the
-        // takeover is also gated on a script admitting the INVITE, so enabling it on a control-plane
-        // deployment would silence the 603 without performing the transfer (siphon-sip P19).
+        // rather than ending someone else's call. The takeover is gated on a script admitting the
+        // INVITE and there is no script here, so enabling it on a control-plane deployment would
+        // silence the 603 and let the INVITE arrive as an ordinary unrelated call — worse than the
+        // refusal (siphon-sip P19).
+        //
+        // **This is the pin on the attended half of desk-phone transfer, so it is not a loose end.**
+        // The release that can carry an attended transfer out is the release that turns this on; what
+        // it is waiting for is in `siphon_pbx_control::transfer::Unserved::AttendedTransfer`. A blind
+        // transfer needs none of it: no INVITE with a `Replaces` arrives for one.
         let config = rendered();
         assert!(config["b2bua"].get("accept_replaces").is_none());
     }

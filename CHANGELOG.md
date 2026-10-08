@@ -6,6 +6,45 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A desk phone's transfer is carried out.** Pressing transfer on a phone has always reached
+  siphon-pbx as a pending `REFER`; until now every one of them was declined. A **blind** transfer is
+  now placed: to an extension of the referrer's own organisation, by ringing the address-of-record the
+  registrar keyed that phone under — the only form that reaches a phone registered over TLS through the
+  proxy — and to a number outside the organisation by **routing it through that organisation's own
+  outbound flow**, so the trunk the call leaves by, the number it shows and whether the destination may
+  be called at all are decided where they are decided for a call a phone dials itself. The leg is built
+  by the same code a Dial out block's is. A transfer is not a second dial plan, and one the outbound
+  flow places no call for is refused rather than sent out another way.
+
+  Both parties of a call may ask. The transfer an office actually makes — a phone handing on a call it
+  **answered** — arrives on the caller's channel naming the leg it came from, which siphon-sip 1.13.0
+  made possible; before it, such a REFER reached no controller at all and got an immediate `603`.
+
+  Entitlement is unchanged in kind and never reads anything the asking party wrote: the call's own
+  caller is authorised by the registrar, and a party the call dialled by what it was dialled at. A
+  carrier, a phone of another organisation, and a carrier leg of a call out are each refused `403`, each
+  with its own cause in the log. A target that cannot be rung — a colleague's phone that is switched
+  off, a trunk that has gone — is answered `480` at once rather than left to the decision deadline, and
+  the call carries on untouched either way.
+
+  **Known limit: a transferred call's record does not name where it went.** The leg the transfer rang
+  is placed by siphon-sip on the REFER rather than by a dial, so no `DialBranch` names it and it is not
+  one of the call's legs; the record holds the call up to the transfer — the flow it ran, the phone that
+  answered, and that answer as its outcome. siphon-sip does report the move, on the surviving channel
+  (`PeerReplaced`, carrying the new leg's Call-ID and `origin: "refer"`), and reading that event is
+  ours and unbuilt. Until it is, "who transferred this call, and to whom" is answered by the log line
+  for the transfer, which carries the `Refer-To` and the referring extension.
+
+  **An attended transfer (one carrying a `Replaces`) is still refused, upstream.** It asks for the party
+  staying on this call to be joined to the party staying on the consultation call, and the only control
+  verb that joins two live dialogs addresses a channel that an ordinary two-leg consultation call does
+  not have. It is declined `603` with siphon-pbx's own reason phrase — never approximated by re-dialling
+  somebody who is already on the line — and `b2bua.accept_replaces` stays off, because turning it on
+  without the takeover built would stop the refusal and let the transferee's INVITE arrive as an
+  ordinary unrelated call.
+
 ### Fixed
 
 - **A rung phone is shown the caller at the organisation's own SIP domain.** A ring, a ring group and a

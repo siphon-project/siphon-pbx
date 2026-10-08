@@ -1,0 +1,303 @@
+//! Where a transfer to a number outside the organisation goes, decided by the organisation's own
+//! outbound flow.
+//!
+//! **A transfer must not be a second dial plan.** Which trunk a call leaves by, what number it shows
+//! and whether the destination is allowed at all are decided in exactly one place — the flow an
+//! administrator published for the calls their phones place — and a transfer out is one of those
+//! calls. The alternative, which siphon-sip's own terminated transfer does when a controller tells it
+//! nothing, is to build the new leg from the referring phone's own INVITE: that presents the phone's
+//! extension to the carrier (which a carrier keying on the `From` user does not recognise), leaves
+//! the trunk to whatever route a bare URI resolves to, and asks nobody whether the call was permitted.
+//!
+//! So the number is run through the real flow, by the one executor, exactly as a phone dialling it
+//! would be. What comes back is the flow's own routing decision, which the caller turns into the same
+//! `OutboundLeg` an `Action::DialOut` is turned into.
+//!
+//! # Why reading the flow's first commands is enough, and what it refuses
+//!
+//! [`siphon_pbx_flow::executor::CallExecutor::start`] runs the flow from its entry through every step
+//! that needs nothing from the call — a `Match`, a `Schedule`, a `Set override` — and stops at the
+//! first one that waits. An outbound flow's whole job is to reach a `Dial out`, so for every shape
+//! that routes a call out without talking to the caller first, that decision is in the commands
+//! `start` returns and the transfer can be placed inside the REFER's decision deadline with no
+//! second round trip.
+//!
+//! A flow that does anything *else* first — answers the caller, plays it a notice, offers it a menu —
+//! has that command come back instead, and the transfer is refused ([`Routed::NotPlaced`]). That is
+//! the honest answer rather than a limitation worked around: the party being transferred is already
+//! in a conversation, and answering or playing to them is not something a transfer may do to them.
+//! A flow that routes the number to a hang-up or a rejection is refused by the same arm, which is the
+//! toll gate doing its job — "this organisation does not call that number" is a decision the flow
+//! makes, and a transfer may not go round it.
+//!
+//! Nothing here touches the database or the clock beyond the instant it is given, so it is a pure
+//! function over the flow document, and every arm of it is tested against a flow built in the test.
+
+use std::sync::Arc;
+
+use jiff::Timestamp;
+use siphon_pbx_flow::directory::Directory;
+use siphon_pbx_flow::executor::{CallExecutor, CallInfo, Command};
+use siphon_pbx_flow::ids::TrunkId;
+use siphon_pbx_flow::model::{CallerId, Flow};
+
+/// What the organisation's outbound flow decided about a transfer target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Routed {
+    /// The flow places the call out: through these trunks, in order, presenting this identity.
+    OutThroughTrunks {
+        trunks: Vec<TrunkId>,
+        /// The number as the flow wrote it for the carrier, which is not always the number asked for:
+        /// the block's own number form may have rewritten it.
+        number: String,
+        caller_id: CallerId,
+    },
+    /// The flow does not place this call out, so the transfer is not carried out. `why` names what it
+    /// did instead, for the log; it is this side's own wording and carries nothing the asking party
+    /// sent.
+    NotPlaced { why: &'static str },
+}
+
+/// What the organisation's outbound flow does with `number`, for a transfer whose surviving party is
+/// `caller_number`.
+///
+/// `caller_number` is the party that stays on the call — the one who will be talking to the
+/// transferred-to number — because that is who the flow's own `Match` blocks and its "show the
+/// caller's number" caller-ID setting are about. It is not the referring phone: the referrer is
+/// leaving.
+pub fn route_a_transfer_out(
+    flow: &Arc<Flow>,
+    directory: &dyn Directory,
+    number: &str,
+    caller_number: &str,
+    now: Timestamp,
+) -> Routed {
+    let call = CallInfo {
+        caller_number: caller_number.to_owned(),
+        caller_name: String::new(),
+        dialled_number: number.to_owned(),
+    };
+    let (_executor, commands) = CallExecutor::start(Arc::clone(flow), call, now, directory);
+    // The first command that is not bookkeeping. A timer is the executor arming its own clock and says
+    // nothing about where the call goes, so it is passed over rather than read as "the flow did
+    // something else" — otherwise a flow that happened to arm one before dialling would be refused.
+    for command in commands {
+        match command {
+            Command::StartTimer { .. } | Command::CancelTimer { .. } => continue,
+            Command::DialOut {
+                trunks,
+                number,
+                caller_id,
+                ..
+            } => {
+                return Routed::OutThroughTrunks {
+                    trunks,
+                    number,
+                    caller_id,
+                };
+            }
+            other => {
+                return Routed::NotPlaced {
+                    why: what_it_did_instead(&other),
+                };
+            }
+        }
+    }
+    // No command at all: a flow whose entry leads nowhere, which the validator refuses to publish, so
+    // this is a version published before that check or one whose entry block is the whole flow.
+    Routed::NotPlaced {
+        why: "the organisation's outbound flow does nothing with it",
+    }
+}
+
+/// What to say in the log about a flow that did something other than place the call out.
+///
+/// One phrase per command family rather than per command, because what the reader needs is "the flow
+/// wanted to talk to the caller" or "the flow refused the number", not the name of a block.
+fn what_it_did_instead(command: &Command) -> &'static str {
+    match command {
+        Command::Hangup { .. } => {
+            "the organisation's outbound flow does not place a call to that number: it ends the call \
+             instead, which is the answer a transfer must not go round"
+        }
+        Command::Answer
+        | Command::Play { .. }
+        | Command::PlayTone { .. }
+        | Command::StopPlayback => {
+            "the organisation's outbound flow answers the caller and plays to it before placing the \
+             call, which cannot be done to a party who is already in a conversation"
+        }
+        Command::Divert { .. } => {
+            "the organisation's outbound flow diverts that number rather than placing it out, and a \
+             transfer has no second party to divert"
+        }
+        _ => {
+            "the organisation's outbound flow does something other than place a call to that number \
+             before it reaches a trunk"
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siphon_pbx_flow::directory::StaticDirectory;
+    use siphon_pbx_flow::ids::{NodeId, PortId, PromptId};
+    use siphon_pbx_flow::model::{Announcement, Block, DialOut, Edge, Node, Position, port};
+    use siphon_pbx_flow::numbers::{NumberForm, NumberPlan};
+
+    fn at() -> Timestamp {
+        "2026-10-08T09:00:00Z".parse().expect("a timestamp")
+    }
+
+    /// The organisation's directory. **The number plan is load-bearing**: a `Dial out` block reads the
+    /// dialled number against it and places nothing without one, which is the executor's own rule and
+    /// the reason a directory with no plan would make every one of these tests report `NotPlaced` for
+    /// the wrong reason.
+    fn directory() -> StaticDirectory {
+        StaticDirectory::new().with_number_plan(NumberPlan {
+            country_code: "99".to_owned(),
+            national_prefix: "0".to_owned(),
+            international_prefix: "00".to_owned(),
+            emergency_numbers: vec!["112".to_owned()],
+            premium_prefixes: Vec::new(),
+        })
+    }
+
+    fn node(id: &str, block: Block) -> Node {
+        Node {
+            id: NodeId::from(id),
+            position: Position::default(),
+            label: None,
+            block,
+        }
+    }
+
+    fn edge(from: &str, to: &str) -> Edge {
+        Edge {
+            from: NodeId::from(from),
+            port: PortId::from(port::NEXT),
+            to: NodeId::from(to),
+        }
+    }
+
+    fn dial_out(caller_id: CallerId) -> Block {
+        Block::DialOut(DialOut {
+            trunks: vec![TrunkId::from("main")],
+            number: NumberForm::AsDialled,
+            caller_id,
+            ring_secs: 30,
+        })
+    }
+
+    /// The ordinary outbound flow: a call a phone places goes out over one trunk.
+    fn flow_that_dials(caller_id: CallerId) -> Arc<Flow> {
+        Arc::new(Flow {
+            name: "Calls going out".to_owned(),
+            nodes: vec![
+                node("start", Block::Outbound),
+                node("carrier", dial_out(caller_id)),
+            ],
+            edges: vec![edge("start", "carrier")],
+        })
+    }
+
+    #[test]
+    fn a_transfer_out_takes_the_trunk_and_the_identity_the_outbound_flow_names() {
+        assert_eq!(
+            route_a_transfer_out(
+                &flow_that_dials(CallerId::Trunk),
+                &directory(),
+                "+15550199",
+                "+15550142",
+                at()
+            ),
+            Routed::OutThroughTrunks {
+                trunks: vec![TrunkId::from("main")],
+                number: "+15550199".to_owned(),
+                caller_id: CallerId::Trunk,
+            }
+        );
+    }
+
+    /// The caller the flow is run for is the party that **stays**, so a flow that shows the caller's
+    /// own number shows that party's and not the referrer's. Asserted as the policy the flow chose
+    /// rather than as a number, because turning the policy into a number is the adapter's half.
+    #[test]
+    fn the_identity_policy_comes_back_for_the_surviving_party() {
+        assert_eq!(
+            route_a_transfer_out(
+                &flow_that_dials(CallerId::Caller),
+                &directory(),
+                "+15550199",
+                "+15550142",
+                at()
+            ),
+            Routed::OutThroughTrunks {
+                trunks: vec![TrunkId::from("main")],
+                number: "+15550199".to_owned(),
+                caller_id: CallerId::Caller,
+            }
+        );
+    }
+
+    /// A flow that refuses the number refuses the transfer, which is the toll gate working.
+    ///
+    /// The positive control is the test above: the same function over a flow that *does* dial reaches
+    /// `OutThroughTrunks`, so this is about the flow's decision and not about every input being
+    /// refused.
+    #[test]
+    fn a_number_the_outbound_flow_hangs_up_on_is_not_transferred_to() {
+        let flow = Arc::new(Flow {
+            name: "Nothing goes out".to_owned(),
+            nodes: vec![node("start", Block::Outbound), node("stop", Block::HangUp)],
+            edges: vec![edge("start", "stop")],
+        });
+        let Routed::NotPlaced { why } =
+            route_a_transfer_out(&flow, &directory(), "+15550199", "+15550142", at())
+        else {
+            panic!("a flow that hangs up must not place a transfer");
+        };
+        assert!(why.contains("ends the call"), "{why}");
+    }
+
+    /// A flow that answers and plays before dialling refuses the transfer too, and for its own reason:
+    /// the party being transferred is already in a conversation.
+    #[test]
+    fn an_outbound_flow_that_talks_to_the_caller_first_does_not_place_a_transfer() {
+        let flow = Arc::new(Flow {
+            name: "Notice first".to_owned(),
+            nodes: vec![
+                node("start", Block::Outbound),
+                node(
+                    "notice",
+                    Block::Announcement(Announcement {
+                        prompt: PromptId::from("notice"),
+                    }),
+                ),
+                node("carrier", dial_out(CallerId::Trunk)),
+            ],
+            edges: vec![edge("start", "notice"), edge("notice", "carrier")],
+        });
+        let Routed::NotPlaced { why } =
+            route_a_transfer_out(&flow, &directory(), "+15550199", "+15550142", at())
+        else {
+            panic!("a flow that answers first must not place a transfer");
+        };
+        assert!(why.contains("answers the caller"), "{why}");
+    }
+
+    /// A flow with nothing in it is refused rather than panicking or dialling nowhere.
+    #[test]
+    fn an_outbound_flow_with_no_entry_places_nothing() {
+        let flow = Arc::new(Flow {
+            name: "Empty".to_owned(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        });
+        assert!(matches!(
+            route_a_transfer_out(&flow, &directory(), "+15550199", "+15550142", at()),
+            Routed::NotPlaced { .. }
+        ));
+    }
+}

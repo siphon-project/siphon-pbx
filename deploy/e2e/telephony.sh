@@ -4434,18 +4434,25 @@ jq -e '(.legs | length) == 2
 jq -e '.legs | map(select(.extension_number == "203"))[0] | .outcome == "cancelled"' <<<"$record" >/dev/null ||
   fail "the phone stopped because another was bridged is not recorded as cancelled: $(jq -c .legs <<<"$record")"
 
-step "a phone presses transfer: the REFER is answered at once, and a party with no registration behind it is answered differently"
-# The pair is the step. Every transfer is declined in this release — no shape of it can be served, for
-# four reasons written up in docs/upstream — so "a transfer is refused" is true of every input and would
-# pass just as well against a release with the whole decision deleted. What distinguishes them is the
-# status: a phone of the organisation gets past the entitlement gate and is refused for the capability
-# (603), and a caller with no live registration behind its source is refused for that (403). Run the
-# second alone and this step proves nothing.
+step "a transfer that is refused: the one with no registration behind it and the one nothing can carry out are answered differently"
+# The pair is the step, and what makes it a pair has changed now that a transfer is carried out. "A
+# transfer is refused" used to be true of every input, so the two halves had to be told apart by their
+# status; they still are, and there is now a third fact beside them — the steps below carry an identical
+# blind Refer-To out. So this proves the two refusals, and those prove this is not a release that refuses
+# everything.
 #
-# The two differ in ONE thing: whether the port the INVITE comes from holds a registration. Same address,
-# same flow, same dialled number, same Refer-To. That is also exactly how a transfer is authorised — by
-# the connection the signalling arrived on, which is how an outbound call is authorised, because a
-# transfer target may be a chargeable destination and this must not become a second gate.
+#   * the STRANGER sends a blind REFER from a port with no registration behind it and is refused 403,
+#     before anything about the target is looked at;
+#   * the ATTENDED one sends the same Refer-To with a `Replaces` from a port that DOES hold a
+#     registration, gets past the entitlement gate, and is refused 603 for the one shape of transfer
+#     this release cannot carry out. See docs/upstream: the party that has to stay on the consultation
+#     call cannot be addressed by any verb.
+#
+# The entitlement half differs from the served steps below in ONE thing: whether the port the INVITE
+# comes from holds a registration. Same address, same flow, same dialled number. That is also exactly
+# how a transfer is authorised — by the connection the signalling arrived on, which is how an outbound
+# call is authorised, because a transfer target may be a chargeable destination and this must not become
+# a second gate.
 #
 # It reuses 202's binding from the ring-group steps above (port 5081, free again now those runs have
 # ended) rather than registering anybody. 201 already sits on the registrar's max_contacts: 3 in this
@@ -4460,9 +4467,16 @@ step "a phone presses transfer: the REFER is answered at once, and a party with 
 # one would have failed to reach it. `status` and `name` are the script's too. Only `call_id` and
 # `record` are shared deliberately, the way every step above reuses them.
 transfer_declines_before="$(logged siphon-pbx "a phone asked to transfer this call and it was declined")"
-for transfer_shape in entitled:5081:603:"Transfer Not Available" stranger:5087:403:"Transfer Forbidden"; do
+for transfer_shape in attended:5081:603:"Transfer Not Available" stranger:5087:403:"Transfer Forbidden"; do
   IFS=: read -r transfer_case caller_port expected_status expected_reason <<<"$transfer_shape"
+  # The `Replaces` is what makes one of the two an attended transfer, and it names a dialog nothing
+  # hosts: the refusal is on the header being there at all, so what it points at decides nothing.
+  transfer_replaces=""
+  if [ "$transfer_case" = attended ]; then
+    transfer_replaces="?Replaces=consult-$run%40example.invalid%3Bto-tag%3Done%3Bfrom-tag%3Dtwo"
+  fi
   sed -e "s/EXPECTED_STATUS/$expected_status/g" -e "s/EXPECTED_REASON/$expected_reason/g" \
+    -e "s#REFER_REPLACES#$transfer_replaces#" \
     -e "s#REFER_TARGET#sip:203@office.test#" \
     "$here/invite_transfer_uac.xml" >"$work/scenarios/invite_transfer_$transfer_case.xml"
   call_id="e2e-transfer-$transfer_case-$run@example.invalid"
@@ -4493,6 +4507,256 @@ transfer_declines_after="$(logged siphon-pbx "a phone asked to transfer this cal
 [ "$transfer_declines_after" -ge "$((transfer_declines_before + 2))" ] ||
   fail "siphon-pbx logged $transfer_declines_before then $transfer_declines_after declined transfers, so \
 it did not decide both of them"
+
+step "a phone transfers the call it answered to another extension: the other party is moved onto it and the transferor is released"
+# **THE TRANSFER AN OFFICE ACTUALLY MAKES, and the only step here that exercises it.** A phone handing on
+# a call it ANSWERED is a B-leg of a dial, whose REFER travels on a dialog with a Call-ID siphon-sip
+# generated; before siphon-sip 1.13.0 the interception was keyed on that Call-ID, no channel stood on it,
+# and the request fell to the Python rail for an immediate 603 with no event. It now arrives on the
+# caller's channel saying which leg asked, and that is what authorises it: the leg was dialled at an
+# extension of this organisation, which is a fact about what we dialled rather than a claim of the
+# asking party's. The refusal step above is the control for the authorisation; this is the control for
+# the refusal.
+#
+# Three parties, so the transfer has a survivor and a destination:
+#   * a carrier caller on +15550116, which is the party that STAYS and which has to take the re-INVITE
+#     that moves it (invite_transferred_uac.xml says why that recv is not optional);
+#   * the transferor, which the flow rings, answers, and then REFERs;
+#   * the target, rung by the transfer itself at the address-of-record the registrar keyed it under —
+#     which is the whole reason the `{aor}` target form matters, and the reason no transfer to an
+#     extension shipped before 1.13.0 took one: a plain URI reaches no phone registered over a stream
+#     transport, so an internal transfer built on one would pass in a harness and fail in the office.
+#
+# Two extensions are derived rather than named: the suite's numbering moves, 201 is already at the
+# registrar's max_contacts in this run, and 202 and 203 hold bindings the step above reuses.
+transfer_from="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$transfer_from" ] || fail "no numeric extension to derive the transferor's from"
+transfer_to=$((transfer_from + 1))
+for transfer_extension in "$transfer_from" "$transfer_to"; do
+  api_call POST /extensions "$(jq -cn --arg number "$transfer_extension" \
+    '{number: $number, name: ("Transfer " + $number), voicemail: false}')" >/dev/null
+done
+transfer_from_password="$(api_call POST "/extensions/$transfer_from/credential" | jq -r .password)"
+transfer_to_password="$(api_call POST "/extensions/$transfer_to/credential" | jq -r .password)"
+register_phone office.test "$transfer_from" "$transfer_from_password" 30s 5100 || {
+  tail -n 40 "$work/sipp-register-$transfer_from-5100.log" >&2
+  fail "the transferring phone did not register"
+}
+register_phone office.test "$transfer_to" "$transfer_to_password" 30s 5101 || {
+  tail -n 40 "$work/sipp-register-$transfer_to-5101.log" >&2
+  fail "the transfer target's phone did not register"
+}
+transfer_flow="$(publish_flow "$(jq -cn --arg extension "$transfer_from" '{
+  name: "Transfer line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550116"]}},
+    {id: "desk", position: {x: 200, y: 0}, block: {type: "ring_extension",
+      extension: $extension, timeout_secs: 30}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "desk"},
+    {from: "desk", port: "no_answer", to: "bye"},
+    {from: "desk", port: "busy", to: "bye"},
+    {from: "desk", port: "unavailable", to: "bye"}
+  ]
+}')")"
+cp "$here/invite_transferred_uac.xml" "$work/scenarios/invite_transferred_uac.xml"
+cp "$here/phone_answers_uas.xml" "$work/scenarios/phone_answers_uas.xml"
+# The sipfrag the terminating NOTIFY has to carry. A 2xx in it is the only message in the whole ladder
+# that says the transfer SUCCEEDED — RFC 3515 section 2.4.4 makes the 202 mean "accepted for processing"
+# and nothing more — so a scenario that stopped at the 202 would pass against a controller that accepted
+# the REFER and then did nothing at all.
+sed -e "s#REFER_TARGET#sip:$transfer_to@office.test#" \
+  -e 's#EXPECTED_SIPFRAG#SIP/2\\.0 200#' \
+  "$here/phone_transfers_uas.xml" >"$work/scenarios/phone_transfers_to_an_extension_uas.xml"
+transferor_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_transfers_to_an_extension_uas.xml \
+  -i "$stack_address" -p 5100 -mi "$stack_address" -mp 6170 \
+  -m 1 -timeout 180s)"
+target_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_uas.xml \
+  -i "$stack_address" -p 5101 -mi "$stack_address" -mp 6174 \
+  -m 1 -timeout 180s)"
+call_id="e2e-transfer-internal-$run@example.invalid"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_uac.xml \
+  -i "$stack_address" -p 5102 -mi "$stack_address" -mp 6178 \
+  -s +15550116 -cid_str "$call_id" \
+  -m 1 -timeout 180s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$transferor_container" 2>&1 | tail -n 40 >&2
+  docker logs "$target_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$transferor_container" "$target_container" >/dev/null 2>&1 || true
+  fail "the party that stays on a transferred call was not moved onto the target"
+fi
+# Both phones' own verdicts, read from their exit statuses and nowhere else: SIPp carries on with a call
+# whose check failed, so a detached phone nobody waits on asserts nothing however many checks it holds.
+# The transferor's scenario is where the 202, the terminating sipfrag and its own release are asserted;
+# the target's is where being rung at all is.
+phone_passed "$transferor_container" "the phone that transferred the call it answered"
+phone_passed "$target_container" "the extension a transfer was handed to"
+docker rm --force "$transferor_container" "$target_container" >/dev/null 2>&1 || true
+# siphon-pbx decided it, rather than siphon-sip's deadline having answered: the accept and the decline are
+# two different lines, and only one of them may be here.
+[ "$(logged siphon-pbx "a phone asked to transfer this call and the transfer was placed")" -ge 1 ] ||
+  fail "siphon-pbx did not record placing the transfer to an extension"
+[ "$(logged siphon-pbx "a phone asked to transfer this call and it was declined")" \
+  -eq "$transfer_declines_after" ] ||
+  fail "a transfer that was carried out was also logged as declined"
+record="$(call_record "$call_id")"
+# **MEASURED, and it is the limitation this feature ships with: the record does not name where the
+# call went.** The leg the transfer rang is placed by siphon-sip on the REFER rather than by a `dial`,
+# so it is not one of this call's branches and no `DialBranch` names it. What the record holds is the
+# call up to the transfer: the flow it ran, the phone that answered, and that answer as its outcome.
+# siphon-sip does report the move on the surviving channel (`PeerReplaced`, carrying the new leg's
+# Call-ID), and reading that event is ours and unbuilt — written into the CHANGELOG rather than papered
+# over here. Where this transfer went is proven by the target phone's own verdict above, which is a
+# stronger fact than a row would be.
+#
+# Asserted as an exact outcome rather than as "a leg exists": `.outcome.by` being the phone that
+# answered is what distinguishes a transfer from a call that merely rang and was never handed on.
+jq -e --arg flow "$transfer_flow" --arg from "$transfer_from" \
+  '.flow_id == $flow and .final_code == 200
+   and .outcome.outcome == "answered" and .outcome.by == $from
+   and ([.legs[] | select(.extension_number == $from) | .outcome] == ["answered"])' <<<"$record" >/dev/null ||
+  fail "the transferred call was kept as $record"
+
+step "a phone transfers a call to an outside number: the organisation's own outbound flow chooses the trunk and the number shown"
+# **THE ARCHITECTURAL CLAIM OF THE FEATURE, on the wire.** A transfer out is a call this PBX pays for, so
+# it may not be a second dial plan: which trunk it leaves by, what number it shows and whether the
+# destination is called at all are read out of the flow an administrator published for the calls their own
+# phones place. The assertions below read the INVITE the SIPp carrier itself received — not anything
+# siphon-pbx logged about what it meant to send — and both of the things they check are the flow's own
+# choices rather than anything derivable from the Refer-To.
+#
+# A dedicated outbound flow, presenting a FIXED number: the one this suite published earlier shows the
+# trunk's own number, which an address-authenticated trunk has no account for, so the From would fall back
+# to whatever the framework puts there and the assertion would be about nothing. It is set as the
+# organisation's outbound flow for this step and the original is put back afterwards.
+transfer_out_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" '{
+  name: "Calls going out for a transfer",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "fixed", number: "+15550119"}, ring_secs: 30}}
+  ],
+  edges: [{from: "start", port: "next", to: "carrier"}]
+}')")"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$transfer_out_flow" '{flow_id: $flow}')" >/dev/null
+transfer_out_line="$(publish_flow "$(jq -cn --arg extension "$transfer_from" '{
+  name: "Transfer out line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550117"]}},
+    {id: "desk", position: {x: 200, y: 0}, block: {type: "ring_extension",
+      extension: $extension, timeout_secs: 30}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "desk"},
+    {from: "desk", port: "no_answer", to: "bye"},
+    {from: "desk", port: "busy", to: "bye"},
+    {from: "desk", port: "unavailable", to: "bye"}
+  ]
+}')")"
+sed -e "s#REFER_TARGET#sip:+15550118@office.test#" \
+  -e 's#EXPECTED_SIPFRAG#SIP/2\\.0 200#' \
+  "$here/phone_transfers_uas.xml" >"$work/scenarios/phone_transfers_out_uas.xml"
+# The carrier writes what it received into its own directory, which is how the INVITE is read back. Its
+# earlier logs are cleared first, or `transferred_invite` would hand back the divert step's INVITE.
+rm -f "$work"/carrier/carrier_uas_*_messages.log
+carrier_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/carrier:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/carrier_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 180s -trace_msg)"
+register_phone office.test "$transfer_from" "$transfer_from_password" 30s 5100 || {
+  tail -n 40 "$work/sipp-register-$transfer_from-5100.log" >&2
+  docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+  fail "the transferring phone did not register again for the transfer out"
+}
+transferor_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_transfers_out_uas.xml \
+  -i "$stack_address" -p 5100 -mi "$stack_address" -mp 6170 \
+  -m 1 -timeout 180s)"
+call_id="e2e-transfer-out-$run@example.invalid"
+engine_lines_before="$(engine_log | wc -l)"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_uac.xml \
+  -i "$stack_address" -p 5103 -mi "$stack_address" -mp 6182 \
+  -s +15550117 -cid_str "$call_id" \
+  -m 1 -timeout 180s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$transferor_container" 2>&1 | tail -n 40 >&2
+  docker logs "$carrier_container" 2>&1 | tail -n 40 >&2
+  docker rm --force "$transferor_container" "$carrier_container" >/dev/null 2>&1 || true
+  fail "the party that stays on a call transferred outside was not moved onto the carrier"
+fi
+transferred_invite="$(diverted_invite)"
+phone_passed "$transferor_container" "the phone that transferred a call to an outside number"
+docker rm --force "$transferor_container" >/dev/null 2>&1 || true
+# **The trunk.** The carrier only ever listens on the port this trunk names, so an INVITE reaching it at
+# all is the transfer having left by the trunk the flow chose rather than by wherever the Refer-To's host
+# resolves — which is `office.test`, this PBX's own domain, and would have gone nowhere near a carrier.
+grep -qE "^INVITE sip:\+15550118@${stack_address//./\\.}(:5090)? SIP/2\.0\$" <<<"$transferred_invite" ||
+  fail "the transfer out did not reach the carrier as a call to the dialled number: $transferred_invite"
+# **The number shown**, which is the flow's own choice and nothing the transfer could have derived: the
+# Refer-To named +15550118 and the caller is +15550142, so +15550119 can only have come from the outbound
+# flow's caller-ID setting. Asserted in both headers the identity work put it in.
+grep -qE '^From: .*<sip:\+15550119@' <<<"$transferred_invite" ||
+  fail "the transfer out did not present the number its outbound flow chose: $transferred_invite"
+grep -qE '^P-Asserted-Identity: <sip:\+15550119@' <<<"$transferred_invite" ||
+  fail "the transfer out asserted no identity: $transferred_invite"
+# And the audio crossed the pair the transfer made. Both remaining parties are plain RTP — the caller and
+# the SIPp carrier — so the relay neither decodes nor re-keys, and its own per-leg counters are what say
+# whether a transferred call carries sound rather than merely connecting. A transfer to one of our own
+# phones cannot be proven this far: the `phone` profile offers RTP/SAVP and SIPp cannot encrypt.
+transfer_legs=""
+for _ in $(seq 40); do
+  transfer_legs="$(engine_log | tail -n +"$((engine_lines_before + 1))" |
+    grep -E 'leg="(near|far)"' || true)"
+  if printf '%s\n' "$transfer_legs" | grep -q 'leg="far"'; then
+    break
+  fi
+  sleep 1
+done
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+printf '%s\n' "$transfer_legs" | grep -q 'leg="far"' ||
+  fail "siphon-rtp reported no two-leg call for the transferred call: $transfer_legs"
+transfer_leg_field() {
+  printf '%s\n' "$transfer_legs" | grep "leg=\"$1\"" | grep -o "$2=[0-9]\+" | cut -d= -f2 | tail -n 1
+}
+transfer_far_in="$(transfer_leg_field far packets_in)"
+transfer_far_out="$(transfer_leg_field far packets_out)"
+[ -n "$transfer_far_in" ] && [ -n "$transfer_far_out" ] ||
+  fail "siphon-rtp's per-leg summary is missing the counters this step reads: $transfer_legs"
+[ "$transfer_far_in" -gt 0 ] ||
+  fail "the carrier a transfer reached sent no media, so the reverse direction proves nothing: \
+$transfer_legs"
+[ "$transfer_far_out" -gt 0 ] ||
+  fail "the relay forwarded none of the surviving party's media to the carrier a transfer reached: \
+$transfer_legs"
+printf '   (the transferred pair: carrier received %s, sent %s)\n' \
+  "$transfer_far_out" "$transfer_far_in"
+record="$(call_record "$call_id")"
+# The call up to the transfer, for the reason the step above gives: the leg a terminated transfer
+# places is siphon-sip's own and is not one of this call's branches. Where this one went is proven by
+# the INVITE the carrier received, which is what the trunk assertions above read.
+jq -e --arg flow "$transfer_out_line" --arg from "$transfer_from" \
+  '.flow_id == $flow and .final_code == 200
+   and .outcome.outcome == "answered" and .outcome.by == $from
+   and ([.legs[] | select(.extension_number == $from) | .outcome] == ["answered"])' <<<"$record" >/dev/null ||
+  fail "the call transferred outside was kept as $record"
+# The organisation's own outbound flow goes back to the one the rest of this run published, so nothing
+# after this step is placing calls out through a flow it did not set.
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 step "a recorded call joined to a plain-RTP carrier: the recording carries on across the bridge as a second part, and both parts hold audio"
 # **THE STEP THIS FEATURE EXISTS FOR.** A recording is attached to the media engine's session for a call,
 # and bridging a second party onto an answered caller REPLACES that session: siphon-sip mints a fresh

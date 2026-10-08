@@ -165,7 +165,8 @@ stack test restarts siphon-sip the way a crash would and checks that.
 
 siphon-sip 1.9.0 takes calls and registrations with no routing script and anchors a handed-over call's
 media on siphon-rtp, so a flow answers the caller and plays prompts to it. What the control plane still
-does not do: relay a phone's hold on a controlled call, and conference three parties. Until those land, a
+does not do: relay a phone's hold on a controlled call, conference three parties, and join two dialogs it
+already hosts (which is the attended half of transfer, below). Until those land, a
 step that needs one is reported to the flow as a command the connected siphon-sip could not carry out, and
 the call ends as a flow error its trace explains. Nothing here pretends otherwise: no answering callers
 first to imitate a dial, and no 200 with nothing behind it.
@@ -200,6 +201,40 @@ On siphon-sip 1.9.0 that means:
   answers; the caller's maximum wait and the breakout key both stop the agents' phones ringing first
   (`cancel_dial`, siphon-sip 1.13.0) so that nobody is joined to a caller who has left the line;
 - a call that arrives while siphon-pbx is not connected is left to siphon-sip's own control-loss policy.
+
+A desk phone's **transfer** is carried out rather than refused, on siphon-sip 1.13.0 and later: a blind
+transfer to an extension of the referrer's own organisation rings that extension's registered
+address-of-record — the only form that reaches a phone registered over TLS through the proxy — and a blind
+transfer to a number outside the organisation is **routed by that organisation's own outbound flow**, so
+the trunk the call leaves by, the number it shows and whether the destination may be called at all are
+decided in the one place that decides them for a call a phone dials itself. A transfer is not a second
+dial plan, and a transfer the flow places no call for is refused rather than sent out some other way.
+
+A transferred call's **record does not name where the call went**, and that is a gap of ours rather than a
+property of transfers. The leg a transfer rings is placed by siphon-sip on the REFER rather than by a
+`dial`, so no `DialBranch` names it and it is not one of the call's legs; what the record holds is the call
+up to the transfer — the flow it ran, the phone that answered, and that answer as its outcome. siphon-sip
+*does* report the move on the surviving channel (`PeerReplaced`, carrying the new leg's Call-ID and
+`origin: "refer"`), and reading that event is unbuilt. Until it is, which call was transferred and to whom
+is answered by the log line the transfer writes, carrying the `Refer-To` and the referring extension.
+
+A transfer is authorised the way a call out is and never by anything the asking party wrote. The call's own
+caller is authorised by the registrar — which live binding its INVITE's source belongs to — and a party the
+call **dialled** by what it was dialled at, since a ring resolves an extension of this organisation out of
+the directory and dials the registrar's own key for its phone. A carrier, a phone of another organisation,
+and a carrier leg of a call out are each refused, each with its own cause in the log and a status on the
+wire that says only that the request was refused.
+
+**The attended transfer is the one shape still refused, and it is refused upstream.** A phone that has
+spoken to the target first sends a `Replaces`, which asks for the party staying on this call to be joined
+to the party staying on the consultation call. siphon-sip 1.13.0 names the dialog (`replaces.local`) and
+offers `accept_refer {mode: "controller"}` for an application to move the parties itself, but the only verb
+that joins two live dialogs addresses a **channel**, and the field that would name the consultation call's
+surviving channel (`bridged_with`) is read from a control-plane bridge between two calls — so it is empty
+for an ordinary two-leg consultation call, which is what one always is. It is therefore declined `603` with
+siphon-pbx's own reason phrase rather than approximated by re-dialling a party who is already on the line,
+and `b2bua.accept_replaces` stays off, because enabling it without the takeover built lets the transferee's
+INVITE arrive as an ordinary unrelated call. Written up for upstream.
 
 Phones register through the credential view above; over TLS, they reach the stack through the TLS proxy
 covered below.

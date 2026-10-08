@@ -114,6 +114,23 @@ pub type VoiceBotFuture<'a> = Pin<
 pub type TrunkRouteFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<TrunkRoute>, siphon_pbx_core::Error>> + Send + 'a>>;
 
+/// An organisation's published outbound flow, once it has been looked up.
+pub type OutboundFlowFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<OutboundFlow>, siphon_pbx_core::Error>> + Send + 'a>>;
+
+/// The flow an organisation's own phones' outgoing calls take, as published.
+///
+/// Read whole rather than as a routing answer, because the thing that routes it is the one executor
+/// every other call goes through: see [`crate::transfer_route`] for what reads this and why a transfer
+/// out may not decide anything for itself.
+#[derive(Debug, Clone)]
+pub struct OutboundFlow {
+    pub flow_id: FlowId,
+    pub version: i32,
+    pub flow: Arc<Flow>,
+    pub directory: Arc<StaticDirectory>,
+}
+
 /// How to reach a trunk, and who the call says it is coming from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrunkRoute {
@@ -173,6 +190,26 @@ pub trait FlowResolver: Send + Sync + 'static {
     /// Where a call placed through this trunk is sent, and the identity it presents. The request
     /// URI keeps the dialled number's shape. `None` when the trunk no longer exists.
     fn trunk_route<'a>(&'a self, tenant: &'a TenantId, trunk: &'a str) -> TrunkRouteFuture<'a>;
+    /// The organisation's published outbound flow, for routing a call out that no INVITE of its own
+    /// arrived for: a transfer to a number outside the organisation.
+    ///
+    /// `None` when the organisation has named no outbound flow, or has named one that was never
+    /// published. Both mean the same thing to a transfer — this organisation places no calls out — and
+    /// both are logged by the caller rather than being told apart here, because the difference is a
+    /// configuration fault an administrator sees in the console either way.
+    ///
+    /// **Not folded into [`Self::resolve`], although that is where an ordinary call out finds the same
+    /// flow.** `resolve` answers "what does this *call* enter", and settles who is calling from the
+    /// registrar as part of it; a transfer has no INVITE of its own and its authorisation was settled
+    /// before this is asked ([`crate::transfer::verdict`]). Reaching for `resolve` here would ask the
+    /// registrar a second question about a party it has already answered for, and would make the
+    /// transfer's routing depend on a source address that belongs to the referrer rather than to the
+    /// party being transferred.
+    ///
+    /// `now` is the call's own instant, for the directory snapshot the flow runs against — the same
+    /// reason [`Self::resolve`] takes one, and what keeps a schedule in an outbound flow reading the
+    /// clock the call carries rather than one this layer reads for itself.
+    fn outbound_flow<'a>(&'a self, tenant: &'a TenantId, now: Timestamp) -> OutboundFlowFuture<'a>;
     /// Where one named bot of the organisation is, for a voice block to hand the caller's audio to.
     ///
     /// **Which bot is settled before this is asked**, by `siphon_pbx_flow::directory::choose_voice_bot`,
@@ -484,6 +521,24 @@ impl FlowResolver for DatabaseResolver {
                     )),
                 },
             }
+        })
+    }
+
+    fn outbound_flow<'a>(&'a self, tenant: &'a TenantId, now: Timestamp) -> OutboundFlowFuture<'a> {
+        Box::pin(async move {
+            let Some(flow_id) = organisation::outbound_flow(&self.database, tenant).await? else {
+                return Ok(None);
+            };
+            let Some(live) = flows::live_by_id(&self.database, tenant, &flow_id).await? else {
+                return Ok(None);
+            };
+            let directory = directory::load(&self.database, tenant, now).await?;
+            Ok(Some(OutboundFlow {
+                flow_id,
+                version: live.version,
+                flow: Arc::new(live.document),
+                directory: Arc::new(directory),
+            }))
         })
     }
 

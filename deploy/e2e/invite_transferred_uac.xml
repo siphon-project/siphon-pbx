@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A carrier delivering a call that is then **transferred away from the party it was connected to**: this
+  is the side that stays. INVITE, 200, ACK, audio, then the re-INVITE that moves it onto whoever the
+  transfer reached, then its own BYE.
+
+    -s <number>    the dialled number, the Request-URI's user part
+    -cid_str <id>  the Call-ID, so the step can look the call up afterwards
+
+  **The re-INVITE is the whole reason this is not `carrier_uas.xml`'s caller or `invite_ring_uac.xml`.**
+  A terminated transfer re-anchors the surviving pair: siphon-sip mints a fresh engine session for the
+  two parties that remain and re-offers it to each of them (RFC 3261 section 14). A scenario with no
+  `recv` for that re-INVITE abandons the call over an unexpected request, and the stack then reads the
+  abandonment as this party hanging up — so the transfer looks as though the caller left, a few
+  milliseconds after the target answered. That exact trap cost two live runs on the bridging dial, and
+  it is recorded in the harness for the same reason here: nothing about it reads as a missing `recv`.
+
+  It is **not** optional, deliberately. A transfer that did not re-anchor the survivor is a transfer that
+  did not happen to this party's media, and an optional `recv` would pass either way — which is how a
+  scenario comes to assert the SIP ladder of a transfer whose audio went nowhere.
+
+  The answer to the re-INVITE repeats this party's own media description unchanged, which is what a
+  carrier does when the offer it is given names the same codec: the relay's address has moved, this
+  side's has not.
+
+  **Plain RTP on both halves, and that is what makes the audio provable.** This party and the carrier a
+  transfer out reaches are both plain RTP, so the relay decodes neither and siphon-rtp's own per-leg
+  counters say whether the audio crossed. A transfer to one of the organisation's phones cannot be
+  proven that far — the `phone` profile offers RTP/SAVP and SIPp cannot encrypt — so that case asserts
+  the ladder and the legs, and this one asserts the audio.
+-->
+<scenario name="A carrier call that is transferred, from the side that stays on it">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="183" optional="true" />
+  <recv response="180" optional="true" />
+
+  <recv response="200" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Audio, so the relay has something of this party's to carry across the transfer. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+
+  <!-- The transfer moving this party onto the new one. -->
+  <recv request="INVITE" timeout="60000" crlf="true" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687638 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0 101
+a=rtpmap:0 PCMU/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+]]>
+  </send>
+
+  <recv request="ACK" timeout="20000" />
+
+  <!-- More audio, now across the pair the transfer made: this is the stretch the engine's counters for
+       the new session are read over, and the only one that says the transferred call carries sound. -->
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+  <pause milliseconds="4000" />
+
+  <!-- This party ends the call, so the teardown — and so the engine's per-leg summary the step reads —
+       is the same whatever the far end does next. -->
+  <send retrans="500">
+    <![CDATA[
+
+BYE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>

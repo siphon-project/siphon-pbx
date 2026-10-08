@@ -8,11 +8,16 @@
     -s <number>    the dialled number, the Request-URI's user part
     -cid_str <id>  the Call-ID, so the test can look the call up afterwards
 
-  Three placeholders the step substitutes, as `subscribe_refused_uac.xml` does:
+  Four placeholders the step substitutes, as `subscribe_refused_uac.xml` does:
 
     EXPECTED_STATUS  the final response the REFER must get
     EXPECTED_REASON  its reason phrase, matched exactly
     REFER_TARGET     the Refer-To URI
+    REFER_REPLACES   `?Replaces=...` for an attended transfer, or nothing for a blind one. An
+                     attended transfer is the one shape of transfer this release refuses for
+                     want of the capability rather than for want of entitlement, so it is what
+                     the 603 half of this scenario's pair is driven with; the identical blind
+                     Refer-To is carried out, which is what stops the pair being a placebo.
 
   **The reason phrase is the whole point of matching it, and it is not decoration.** siphon-sip holds a
   controlled call's REFER un-answered and declines it `603 Decline` itself once the decision deadline
@@ -98,7 +103,7 @@ To: <sip:[service]@[remote_ip]>[peer_tag_param]
 Call-ID: [call_id]
 CSeq: 2 REFER
 Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
-Refer-To: <REFER_TARGET>
+Refer-To: <REFER_TARGETREFER_REPLACES>
 Referred-By: <sip:+15550142@[local_ip]>
 Max-Forwards: 70
 User-Agent: siphon-pbx-e2e

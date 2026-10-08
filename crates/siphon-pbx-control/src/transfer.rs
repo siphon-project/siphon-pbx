@@ -1,4 +1,4 @@
-//! What a phone asked for when it pressed transfer, and what this release does about it.
+//! What a phone asked for when it pressed transfer, and what is done about it.
 //!
 //! A desk phone transfers a call by sending an in-dialog `REFER` (RFC 3515). siphon-sip holds it
 //! un-answered, raises it on the control plane, and waits for `accept_refer` or `reject_refer`; a
@@ -8,39 +8,61 @@
 //! phone sat silent for three seconds and then failed**, with nothing in our log to say a phone had
 //! asked for anything at all.
 //!
-//! **This release answers the REFER and does not carry out any transfer.** That was forced until
-//! siphon-sip 1.13.0, which lifts every upstream reason listed in [`Unserved`]: a REFER on a B-leg now
-//! reaches a controller, `accept_refer` and `replace_peer` take an `{aor}` target and the identity
-//! arguments a dial takes, and `accept_refer {mode: "controller"}` lets the application move the
-//! parties itself and report the outcome with `complete_refer`. **So the refusal that remains is ours,
-//! not upstream's** — the accept is unbuilt, and a refusal is the honest answer until it is. What is
-//! here is still the decision and the refusal, which is what turns a three-second silence into an
-//! immediate answer and a log line naming the cause. A verb this crate cannot carry through is not
-//! added to [`crate::control::CallControl`] at all.
+//! **This release carries out a blind transfer.** To an extension of the referrer's own organisation,
+//! and to a number outside it. The one shape whose *capability* is still missing is the attended
+//! transfer, for a reason recorded on [`Unserved::AttendedTransfer`] that is upstream's and was found
+//! by reading siphon-sip 1.13.1 rather than inferred; beside it, a party who may not ask is refused
+//! ([`NotEntitled`]) and a transfer that was allowed and could not be placed is answered as such
+//! ([`Refusal::NotPlaced`]) — three different facts, three different statuses.
 //!
-//! The seam is shaped for the accept it will become. [`verdict`] is where the policy lives and it
-//! already resolves what was asked for in full, because the authorisation half is **ours** and was
-//! never blocked by anything: the rail can reach a registered phone as of 1.13.0, so the [`Unserved`]
-//! arm becomes an `accept_refer` and nothing above it moves. The outside-number case takes
-//! `mode: "controller"` rather than letting siphon dial, so the organisation's own outbound flow still
-//! decides the trunk, the presented number and whether the call is allowed at all.
+//! [`verdict`] is the whole decision, and it is pure: it reads state the call's actor is already
+//! holding plus the directory snapshot it loaded when the call started, so a REFER is not a way to make
+//! this process do a query and the decision cannot run out of deadline.
 //!
 //! # Who is allowed to ask
 //!
 //! A transfer target may be a number outside the organisation, and that is an outbound call somebody
-//! else pays for. So a transfer is authorised exactly as an outbound call already is — by the
-//! connection the signalling arrived on, settled by the registrar — and never by anything the asking
-//! party wrote. See [`Referrer`].
+//! else pays for. So a transfer is authorised exactly as an outbound call already is — never by
+//! anything the asking party wrote — and [`Referrer`] has one arm per party that can ask, because the
+//! two have different authority behind them:
 //!
-//! Nothing here touches the database. The whole decision reads state the call's actor is already
-//! holding plus the directory snapshot it loaded when the call started, which is what makes it fit
-//! inside a three-second deadline with room to spare, and what keeps a REFER from being a way to make
-//! this process do a query.
+//!   * the call's own **caller** is authorised by the registrar, which said which live binding the
+//!     INVITE's source belongs to. That is the only thing in a SIP call that says who is calling.
+//!   * a party the call **dialled** is authorised by what we dialled it at. A ring resolves an
+//!     extension of this organisation to the address-of-record the registrar keyed its phone under and
+//!     dials that, so a leg standing at one of those is an extension of this organisation by
+//!     construction — there is no claim of the asking party's to believe.
+//!
+//! A `From` header and a Request-URI host are the sender's to write, so neither decides anything here;
+//! the same rule is what keeps a stranger from ringing an extension by addressing it at an
+//! organisation's SIP domain.
+//!
+//! # Why the referring leg has to be read at all
+//!
+//! Until siphon-sip 1.13.0 a REFER reached a controller only on the leg its channel was bound to —
+//! the caller's — because the interception was keyed on the REFER's own Call-ID and a dial's B-leg
+//! travels on a Call-ID siphon-sip generated. 1.13.0 resolves it through the call instead
+//! (`src/dispatcher/b2bua/refer.rs`, `controlling_channel`), so the commonest office transfer of all
+//! finally arrives: a phone handing on a call it **answered**. It arrives on the caller's channel with
+//! `referrer_leg: "b"`, which is why [`Requested::leg`] exists and why it is not cosmetic — reading a
+//! dialled leg's REFER as the caller's would authorise it against the wrong party.
 
 use siphon_pbx_flow::directory::Directory;
 use siphon_pbx_flow::ids::ExtensionId;
 
 use crate::control::CallerOrigin;
+
+/// Which party of the call sent the REFER.
+///
+/// siphon-sip settles this by dialog identity rather than by which socket the request came from
+/// (`call.request_direction`), and says so in `TransferRequested`'s `referrer_leg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferrerLeg {
+    /// The party the call came from: the caller, whose channel siphon-pbx holds.
+    Caller,
+    /// A party the call dialled — a phone a ring reached, or a carrier a call out reached.
+    Dialled,
+}
 
 /// What siphon-sip says a phone asked for, read off a `TransferRequested` event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,34 +73,50 @@ pub struct Requested {
     /// an *attended* transfer rather than a blind one. The triple itself is not kept: no arm here can
     /// act on it, and carrying identifiers we cannot use would read as though something did.
     pub attended: bool,
-    /// The From-tag of the referring dialog, when siphon-sip knew it.
-    ///
-    /// **Carried for the log and never for the decision.** There is nothing here to check it against:
-    /// the control plane surfaces a REFER only on the leg its channel is bound to, so the one that
-    /// reaches us is always the caller's own, and the caller is who [`Referrer`] already describes. A
-    /// tag compared against nothing is not a check, so it is not made to look like one.
+    /// The From-tag of the referring dialog, when siphon-sip knew it. Carried for the log.
     pub from_tag: Option<String>,
+    /// Which party asked. See [`ReferrerLeg`].
+    pub leg: ReferrerLeg,
+    /// The Call-ID of the dialog the REFER arrived on.
+    ///
+    /// For [`ReferrerLeg::Dialled`] this is the leg's own Call-ID — the `leg_sip_call_id` its
+    /// `DialBranch` named — and it is the only thing that says *which* of the call's legs asked. A
+    /// ring group rings several phones and one of them answers; without this there would be no way to
+    /// tell the one that pressed transfer from the ones that did not, and so no way to authorise it.
+    /// `None` only from a siphon-sip that predates the field.
+    pub dialog: Option<String>,
 }
 
 /// Who asked, as the call already knows them — never as the REFER claims.
 ///
-/// Both fields come from one lookup the call has already done: the registrar was asked which live
-/// binding the INVITE's source belongs to, which is the only thing in a SIP call that says who is
-/// calling. A `From` header and a Request-URI host are the sender's to write, so neither appears here;
-/// the same rule is what keeps a stranger from ringing an extension by addressing it at an
-/// organisation's SIP domain.
+/// One arm per party that can ask, because what makes each of them entitled is a different fact. See
+/// the module docs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Referrer<'a> {
-    /// Whether the INVITE came from the source address of a live registration — one of the system's
-    /// own phones, rather than a carrier or a stranger.
-    pub origin: CallerOrigin,
-    /// The extension of **this call's own organisation** whose phone placed the call.
-    ///
-    /// `None` is two different things and both refuse: a call from anywhere else, and a registered
-    /// phone belonging to a *different* organisation. The second is why [`CallerOrigin`] alone is not
-    /// the gate — that phone is a registered phone to the media relay and a stranger to this
-    /// organisation's extensions, and letting it transfer would be a transfer across tenants.
-    pub extension: Option<&'a ExtensionId>,
+pub enum Referrer<'a> {
+    /// The call's own caller asked.
+    Caller {
+        /// Whether the INVITE came from the source address of a live registration — one of the
+        /// system's own phones, rather than a carrier or a stranger.
+        origin: CallerOrigin,
+        /// The extension of **this call's own organisation** whose phone placed the call.
+        ///
+        /// `None` is two different things and both refuse: a call from anywhere else, and a registered
+        /// phone belonging to a *different* organisation. The second is why [`CallerOrigin`] alone is
+        /// not the gate — that phone is a registered phone to the media relay and a stranger to this
+        /// organisation's extensions, and letting it transfer would be a transfer across tenants.
+        extension: Option<&'a ExtensionId>,
+    },
+    /// A party this call dialled asked.
+    Dialled {
+        /// The extension of this organisation the leg was dialled at, when it was dialled at one.
+        ///
+        /// `None` is a leg that is not one of the organisation's phones: a carrier a call out reached,
+        /// which asking us to transfer is asking us to place a call on the say-so of whoever is at the
+        /// other end of a trunk. It is also a leg this call no longer holds — a ring group's loser,
+        /// whose record was dropped past the leg cap — and both refuse, because neither is a party
+        /// this call can say is one of its own extensions.
+        extension: Option<&'a ExtensionId>,
+    },
 }
 
 /// Where the other party would be sent, once the `Refer-To` has been resolved against the
@@ -88,7 +126,7 @@ pub enum Asked {
     /// An extension of the referrer's own organisation. Nobody pays for this one.
     ToExtension(ExtensionId),
     /// Anything else: a number outside the organisation, which is a call out and so a call somebody
-    /// pays for. The number is kept as it was asked for, unnormalised, because it is only logged.
+    /// pays for.
     Outside(String),
 }
 
@@ -104,9 +142,7 @@ pub enum Unusable {
 ///
 /// Distinct from [`Unserved`] on purpose, and answered with a different SIP status, because the two
 /// are different facts about a call: one says the request was refused, the other says it was accepted
-/// as a request and cannot be carried out. A single code for both would make the entitlement gate
-/// untestable — every transfer is refused in this release, so a test that only watched for a refusal
-/// would pass just as well with the gate deleted.
+/// as a request and cannot be carried out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotEntitled {
     /// The call did not come from any live registration: a carrier, or a stranger. A carrier that
@@ -116,90 +152,103 @@ pub enum NotEntitled {
     /// A registered phone, but of another organisation. It may well be entitled to transfer a call of
     /// its own; it is not entitled to transfer one of this organisation's.
     PhoneOfAnotherOrganisation,
+    /// A leg this call dialled that is not one of the organisation's extensions — a carrier a call out
+    /// reached — or one the call no longer holds a record of.
+    ///
+    /// Its own variant rather than [`Self::NotARegisteredPhone`] because the two are refused on
+    /// different evidence: that one reads the registrar, this one reads what this call itself dialled.
+    /// Folding them together would make the dialled-leg gate untestable against the caller's.
+    NotAnExtensionThisCallRang,
 }
 
-/// What a transfer this release understands is waiting on.
-///
-/// Every variant is a refusal today, and **none of them is an upstream gap any more**: siphon-sip
-/// 1.13.0 closed all three, and each doc below records what closed it. They are kept apart because the
-/// log line an operator reads should name which shape of transfer they asked for rather than saying
-/// only that a transfer failed, and because the three become three different accepts.
+/// What a transfer this release understands is still waiting on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unserved {
     /// The REFER carried a `Replaces`: an attended transfer, where the phone has already spoken to the
     /// target and is handing the call over.
     ///
-    /// Refused because the accept is unbuilt, not because it cannot be done. Until siphon-sip 1.13.0 it
-    /// could not: the REFER path rewrote the triple for the far end and sent an `INVITE` to the
-    /// `Refer-To` URI, which on a back-to-back user agent is siphon-sip's own contact, so the attempt
-    /// was a self-dial whose rewritten triple matched nothing, and the internal re-pair was reachable
-    /// only from a Python handler this deployment does not have.
+    /// **Upstream, and for a different reason than before 1.13.0.** The releases up to 1.12.0 blocked
+    /// it by rewriting the triple for the far end and dialling the `Refer-To`, which on a back-to-back
+    /// user agent is siphon-sip's own contact — a self-dial whose rewritten triple matched nothing.
+    /// 1.13.0 hands the decision to a controller instead: `TransferRequested` carries `replaces.local`
+    /// naming the dialog the triple points at, and `accept_refer {mode: "controller"}` lets the
+    /// application move the parties itself and report with `complete_refer`.
     ///
-    /// **1.13.0 hands the decision to us instead.** An INVITE whose `Replaces` names a dialog this node
-    /// hosts arrives on `StasisStart` carrying `replaces` — the call, the channel controlling it, its
-    /// leg and the channel it is bridged with — and `TransferRequested` carries the same as
-    /// `replaces.local`. The controller moves the parties with `replace_peer` and reports with
-    /// `complete_refer`. It needs `b2bua.accept_replaces` rendered true, which is not rendered today:
-    /// without the accept built, enabling it would stop the `603` and let the INVITE arrive as an
-    /// ordinary unrelated call, which is worse than the refusal.
+    /// **What it cannot do is reach the party that has to stay.** An attended transfer joins the
+    /// survivor of *this* call to the survivor of the *consultation* call, and the only verb that
+    /// joins two existing dialogs is `bridge {with: <channel>}`, which addresses a channel.
+    /// `replaces.local.bridged_with` is the one field that could name that channel, and it is built
+    /// from `call.bridge` (`src/dispatcher/b2bua/refer.rs`, `hosted_dialog`, read at `v1.13.1`) — a
+    /// control-plane bridge between two *calls*. A consultation call is an ordinary two-leg call, not
+    /// a bridge of two calls, so the field is `null` for exactly the shape an attended transfer always
+    /// has. `replace_peer` is no answer either: it *dials* a fresh target rather than adopting a live
+    /// dialog, so using it would ring the consultation party a second time while they are already on
+    /// the line.
+    ///
+    /// Refused rather than approximated, and `b2bua.accept_replaces` is deliberately still not
+    /// rendered: enabling it stops siphon-sip's own `603` and lets the transferee's INVITE arrive as an
+    /// ordinary unrelated call, which is worse than this refusal. Written up for upstream in
+    /// `docs/upstream/`.
     AttendedTransfer,
-    /// An extension of the referrer's own organisation — the ordinary thing a phone asks for, and the
-    /// one this would otherwise serve today.
-    ///
-    /// Until siphon-sip 1.13.0 the rail's transfer target was a URI with no address-of-record form, so
-    /// siphon-sip routed it by Request-URI instead of resolving it against the registrar — and a phone
-    /// registered over a stream transport is reachable only on the connection it holds open, which an
-    /// address cannot name, while every phone in this deployment registers over TLS.
-    ///
-    /// **1.13.0 takes an `{aor}` target** on `accept_refer` and `replace_peer`, dialled over the flow
-    /// the phone registered on and through its binding's Path, and rings **every** registered contact,
-    /// keeping the first to answer and cancelling the rest. So this is the shape that is closest to
-    /// working: what is missing is ours.
-    ExtensionNeedsAnAddressOfRecord,
-    /// A number outside the organisation: a call out, which this PBX pays for.
-    ///
-    /// Two things blocked it and the identity was the smaller one. The INVITE a terminated REFER
-    /// triggers is built from the referring phone's own INVITE as a template, so it presented that
-    /// phone's extension in `From` where the carrier expects the trunk's account or a number of ours —
-    /// the same fault that made calls out fail until the trunk identity was settled per branch — and
-    /// the verb took no identity arguments where a dial takes three, so there was nowhere to correct
-    /// it. **siphon-sip 1.13.0 gives `accept_refer` and `replace_peer` `from`, `from_display`,
-    /// `p_asserted_identity`, `privacy` and `headers`**, which closes that half.
-    ///
-    /// The architectural half stands and is **ours**: a terminated transfer dials the target itself,
-    /// going round the organisation's outbound flow — the one place that decides which trunk a call
-    /// leaves by, what number it shows and what a call out is allowed to be. A transfer must not be a
-    /// second dial plan. 1.13.0's answer to exactly this is `accept_refer {mode: "controller"}`:
-    /// siphon answers the REFER `202`, dials nothing, and waits for us to place the call through our
-    /// own outbound flow and report the result with `complete_refer`.
-    OutsideNumber,
 }
 
-/// What this release does about a transfer a phone asked for.
-///
-/// Three outcomes rather than two, and each answered with its own SIP status, so each is
-/// distinguishable from the others on the wire by whoever is proving that the gate above it works.
+/// Carry the transfer out: who the other party is handed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Carry {
+    /// Ring this extension of the referrer's own organisation and hand the other party to whoever
+    /// answers. Nobody pays for it, so there is nothing further to decide.
+    ToExtension(ExtensionId),
+    /// Hand the other party to a number outside the organisation.
+    ///
+    /// **Routed by the organisation's own outbound flow and by nothing else.** The number is kept
+    /// exactly as it was asked for, because that flow is what turns it into a trunk, a request URI and
+    /// a presented identity — the same flow a phone dialling the number itself would take. A transfer
+    /// must not be a second dial plan: see [`crate::transfer_route`].
+    Outside(String),
+}
+
+/// What is done about a transfer a phone asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
+    /// Carry it out.
+    Carry(Carry),
+    /// Answer the REFER with a final non-2xx, and say why in our own log.
+    Refuse(Refusal),
+}
+
+/// Why a transfer is refused.
+///
+/// Three kinds rather than one, and each answered with its own SIP status, so each is distinguishable
+/// from the others on the wire by whoever is proving that the gate above it works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
     /// The `Refer-To` names nobody to transfer to.
     Unusable(Unusable),
     /// The asking party may not transfer this call.
     NotEntitled(NotEntitled),
-    /// The asking party is entitled and what they asked for is understood — and this release cannot
-    /// carry it out. `asked` is kept so the log says what was wanted rather than only that something
-    /// was.
+    /// The asking party is entitled and what they asked for is understood — and it cannot be carried
+    /// out. `asked` is kept so the log says what was wanted rather than only that something was.
     Unserved { asked: Asked, gap: Unserved },
+    /// Entitled, understood, carried as far as placing it — and the placement did not happen.
+    ///
+    /// Never produced by [`verdict`], which is pure: this is what the attempt itself answers with, so
+    /// a phone that is switched off, a trunk that has gone, and an outbound flow that refuses the
+    /// number all reach the referrer as an answer of their own rather than as a capability gap or as
+    /// three seconds of silence. **Its own status, and a retryable one**, because that is what it is:
+    /// the extension exists and the organisation does place calls, and in a minute the phone may be on
+    /// again. Telling a phone `603` here would say "nobody anywhere will ever accept this".
+    NotPlaced { asked: Asked },
 }
 
-/// The final response a verdict is answered with, and the reason phrase that goes beside it.
+/// The final response a refusal is answered with, and the reason phrase that goes beside it.
 ///
 /// The phrase is deliberately coarse — one per status, not one per cause. It travels to whoever asked,
 /// and which of our policies refused them is not theirs to read; the precise cause goes to our own log
 /// instead. It is also what distinguishes our answer from the deadline's: siphon-sip's own default is
 /// `603 Decline`, so a `603` carrying this phrase is proof on the wire that siphon-pbx decided rather
 /// than that three seconds elapsed.
-impl Verdict {
-    /// The SIP status this verdict is answered with.
+impl Refusal {
+    /// The SIP status this refusal is answered with.
     pub fn code(&self) -> u16 {
         match self {
             // RFC 3261 §21.4.1: the request could not be understood. The REFER parsed — siphon-sip
@@ -212,6 +261,9 @@ impl Verdict {
             // and answers it, and a phone told "not implemented" by the thing that just sent it a 202
             // on other calls is being misinformed. Not a 4xx either — a retry cannot help.
             Self::Unserved { .. } => 603,
+            // RFC 3261 §21.4.19: the target is not available *now*. The one refusal here a retry can
+            // get past, so it is the one that is not a 6xx.
+            Self::NotPlaced { .. } => 480,
         }
     }
 
@@ -224,6 +276,7 @@ impl Verdict {
             // says which of the two answered. A scenario that cannot tell them apart would pass just
             // as well against a release that answers nothing at all.
             Self::Unserved { .. } => "Transfer Not Available",
+            Self::NotPlaced { .. } => "Transfer Target Unavailable",
         }
     }
 
@@ -241,28 +294,29 @@ impl Verdict {
                 "the call came from a registered phone of another organisation, which may not transfer \
                  this organisation's calls"
             }
+            Self::NotEntitled(NotEntitled::NotAnExtensionThisCallRang) => {
+                "the party that asked is a leg this call dialled that is not one of the \
+                 organisation's extensions, so nothing about it says it may place a call we pay for"
+            }
             Self::Unserved {
                 gap: Unserved::AttendedTransfer,
                 ..
             } => {
-                "an attended transfer carries a Replaces, and siphon-sip never resolves one against a \
-                 dialog it hosts itself: it rewrites the triple for the far end and dials the Refer-To, \
-                 which on a back-to-back user agent is siphon-sip itself"
+                "an attended transfer has to join the party that stays on this call to the party that \
+                 stays on the consultation call, and the only verb that joins two live dialogs \
+                 addresses a channel that an ordinary two-leg consultation call does not have"
             }
-            Self::Unserved {
-                gap: Unserved::ExtensionNeedsAnAddressOfRecord,
-                ..
+            Self::NotPlaced {
+                asked: Asked::ToExtension(_),
             } => {
-                "the control plane's transfer target is a URI with no address-of-record form, so it \
-                 cannot reach a phone registered over a stream transport, which is every phone here"
+                "the transfer was allowed and could not be placed: most often an extension with no \
+                 phone registered at it, which is one that is switched off"
             }
-            Self::Unserved {
-                gap: Unserved::OutsideNumber,
-                ..
+            Self::NotPlaced {
+                asked: Asked::Outside(_),
             } => {
-                "a transfer out would present the referring extension to the carrier instead of the \
-                 trunk's own identity, and would place the call without the organisation's outbound \
-                 flow deciding anything about it"
+                "the transfer was allowed and could not be placed: the organisation's own outbound \
+                 flow does not place a call to that number, or no trunk of it could be reached"
             }
         }
     }
@@ -284,28 +338,46 @@ pub fn verdict(
     directory: &dyn Directory,
 ) -> Verdict {
     let Some(target) = crate::incoming::uri_user(&requested.refer_to).flatten() else {
-        return Verdict::Unusable(Unusable::NamesNobody);
+        return Verdict::Refuse(Refusal::Unusable(Unusable::NamesNobody));
     };
 
-    // Who is asking, decided first and from the registrar alone. Which extension it is does not change
-    // the verdict — the organisation whose extensions the target is looked up in is already this call's
-    // — so the entitled arm only has to establish that there is one. The number itself reaches the log
-    // from the caller's own record, beside the call it belongs to.
-    match (referrer.origin, referrer.extension) {
-        (CallerOrigin::RegisteredPhone, Some(_)) => {}
+    // Who is asking, decided first and from what the call already knows. Which extension it is does
+    // not change the verdict — the organisation whose extensions the target is looked up in is already
+    // this call's — so each arm only has to establish that there is one.
+    match referrer {
+        Referrer::Caller {
+            origin: CallerOrigin::RegisteredPhone,
+            extension: Some(_),
+        } => {}
         // A registered phone whose extension is not one of this organisation's: in this organisation
         // it is a stranger holding a credential somewhere else.
-        (CallerOrigin::RegisteredPhone, None) => {
-            return Verdict::NotEntitled(NotEntitled::PhoneOfAnotherOrganisation);
+        Referrer::Caller {
+            origin: CallerOrigin::RegisteredPhone,
+            extension: None,
+        } => {
+            return Verdict::Refuse(Refusal::NotEntitled(
+                NotEntitled::PhoneOfAnotherOrganisation,
+            ));
         }
-        (CallerOrigin::Elsewhere, _) => {
-            return Verdict::NotEntitled(NotEntitled::NotARegisteredPhone);
+        Referrer::Caller {
+            origin: CallerOrigin::Elsewhere,
+            ..
+        } => {
+            return Verdict::Refuse(Refusal::NotEntitled(NotEntitled::NotARegisteredPhone));
+        }
+        Referrer::Dialled {
+            extension: Some(_), ..
+        } => {}
+        Referrer::Dialled { extension: None } => {
+            return Verdict::Refuse(Refusal::NotEntitled(
+                NotEntitled::NotAnExtensionThisCallRang,
+            ));
         }
     }
 
-    // What was asked for, which is resolved for every request even where it cannot change the answer:
-    // it is what the log line says, and "a transfer was refused" without it is the entry that sends
-    // somebody to a capture to find out what the phone wanted.
+    // What was asked for, resolved against the organisation the referring phone belongs to, which is
+    // the directory this runs against. The host in the `Refer-To` decides nothing: it is the asking
+    // party's to write.
     let asked = match directory.has_extension(&ExtensionId::from(target.clone())) {
         true => Asked::ToExtension(ExtensionId::from(target)),
         false => Asked::Outside(target),
@@ -313,16 +385,15 @@ pub fn verdict(
     // An attended transfer is refused on what it carries rather than on where it points: the `Replaces`
     // is the whole of what cannot be served, so the target above is reported and not acted on.
     if requested.attended {
-        return Verdict::Unserved {
+        return Verdict::Refuse(Refusal::Unserved {
             asked,
             gap: Unserved::AttendedTransfer,
-        };
+        });
     }
-    let gap = match &asked {
-        Asked::ToExtension(_) => Unserved::ExtensionNeedsAnAddressOfRecord,
-        Asked::Outside(_) => Unserved::OutsideNumber,
-    };
-    Verdict::Unserved { asked, gap }
+    Verdict::Carry(match asked {
+        Asked::ToExtension(extension) => Carry::ToExtension(extension),
+        Asked::Outside(number) => Carry::Outside(number),
+    })
 }
 
 #[cfg(test)]
@@ -342,6 +413,8 @@ mod tests {
             refer_to: refer_to.to_owned(),
             attended: false,
             from_tag: Some("a-leg-tag".to_owned()),
+            leg: ReferrerLeg::Caller,
+            dialog: None,
         }
     }
 
@@ -352,16 +425,31 @@ mod tests {
         }
     }
 
-    /// 201, a phone of this organisation: the one party entitled to transfer.
+    /// 201, a phone of this organisation that placed the call: one of the two parties entitled to
+    /// transfer.
     fn our_phone(extension: &ExtensionId) -> Referrer<'_> {
-        Referrer {
+        Referrer::Caller {
             origin: CallerOrigin::RegisteredPhone,
             extension: Some(extension),
         }
     }
 
+    /// A phone of this organisation that this call rang and that answered: the other one.
+    fn phone_we_rang(extension: &ExtensionId) -> Referrer<'_> {
+        Referrer::Dialled {
+            extension: Some(extension),
+        }
+    }
+
+    fn carrier() -> Referrer<'static> {
+        Referrer::Caller {
+            origin: CallerOrigin::Elsewhere,
+            extension: None,
+        }
+    }
+
     #[test]
-    fn a_phone_of_the_organisation_transferring_to_an_extension_is_entitled_and_unserved() {
+    fn a_phone_of_the_organisation_transferring_to_an_extension_is_carried_out() {
         let own = ExtensionId::from("201");
         assert_eq!(
             verdict(
@@ -369,10 +457,24 @@ mod tests {
                 &our_phone(&own),
                 &directory()
             ),
-            Verdict::Unserved {
-                asked: Asked::ToExtension(ExtensionId::from("203")),
-                gap: Unserved::ExtensionNeedsAnAddressOfRecord,
-            }
+            Verdict::Carry(Carry::ToExtension(ExtensionId::from("203")))
+        );
+    }
+
+    /// The transfer an office actually makes: a phone that **answered** a call hands it on. It reaches
+    /// us on the caller's channel with the referring leg named, and it is authorised by what this call
+    /// dialled rather than by the registrar.
+    #[test]
+    fn a_phone_this_call_rang_may_transfer_the_call_it_answered() {
+        let answered = ExtensionId::from("202");
+        let requested = Requested {
+            leg: ReferrerLeg::Dialled,
+            dialog: Some("b-leg@siphon".to_owned()),
+            ..blind("sip:203@office.test")
+        };
+        assert_eq!(
+            verdict(&requested, &phone_we_rang(&answered), &directory()),
+            Verdict::Carry(Carry::ToExtension(ExtensionId::from("203")))
         );
     }
 
@@ -385,97 +487,142 @@ mod tests {
                 &our_phone(&own),
                 &directory()
             ),
-            Verdict::Unserved {
-                asked: Asked::Outside("+15550199".to_owned()),
-                gap: Unserved::OutsideNumber,
-            }
+            Verdict::Carry(Carry::Outside("+15550199".to_owned()))
         );
     }
 
-    /// The positive control the entitlement gate needs, and the whole reason the two refusals carry
-    /// different statuses.
+    /// The positive control the entitlement gate needs, and the whole reason a refusal and a transfer
+    /// carry different statuses.
     ///
-    /// Every transfer is refused in this release, so "a party that may not transfer is refused" is true
-    /// of every input and proves nothing on its own. This asserts the pair: the identical Refer-To from
-    /// a phone of the organisation reaches `Unserved` (403 never, 603 always) and from a carrier
-    /// reaches `NotEntitled` (403). Delete the entitlement arm and both collapse onto one verdict, and
-    /// both halves of this fail together.
+    /// "A party that may not transfer is refused" is worth nothing on its own unless the same request
+    /// from an entitled party is *carried out*, which is what this asserts beside it. Delete the
+    /// entitlement arm and the carrier's verdict becomes the phone's, and this fails on the comparison.
     #[test]
-    fn a_transfer_is_refused_for_a_carrier_where_the_same_one_is_entitled_for_our_own_phone() {
+    fn a_transfer_is_refused_for_a_carrier_where_the_same_one_is_carried_out_for_our_own_phone() {
         let own = ExtensionId::from("201");
         let request = blind("sip:203@office.test");
 
-        let entitled = verdict(&request, &our_phone(&own), &directory());
-        let carrier = verdict(
-            &request,
-            &Referrer {
-                origin: CallerOrigin::Elsewhere,
-                extension: None,
-            },
-            &directory(),
-        );
-
         assert_eq!(
-            entitled,
-            Verdict::Unserved {
-                asked: Asked::ToExtension(ExtensionId::from("203")),
-                gap: Unserved::ExtensionNeedsAnAddressOfRecord,
-            },
+            verdict(&request, &our_phone(&own), &directory()),
+            Verdict::Carry(Carry::ToExtension(ExtensionId::from("203"))),
             "a phone of the organisation must get past the entitlement gate"
         );
+        let Verdict::Refuse(refusal) = verdict(&request, &carrier(), &directory()) else {
+            panic!("a carrier must be stopped by the entitlement gate");
+        };
         assert_eq!(
-            carrier,
-            Verdict::NotEntitled(NotEntitled::NotARegisteredPhone),
-            "a carrier must be stopped by it"
+            refusal,
+            Refusal::NotEntitled(NotEntitled::NotARegisteredPhone)
         );
-        assert_ne!(
-            entitled.code(),
-            carrier.code(),
-            "the two must be distinguishable on the wire, or no scenario can tell a refused transfer \
-             from an unserved one"
-        );
-        assert_eq!(carrier.code(), 403);
-        assert_eq!(entitled.code(), 603);
+        assert_eq!(refusal.code(), 403);
     }
 
-    /// The same pair for the cross-tenant case, which `CallerOrigin` alone cannot see.
+    /// The same pair for the cross-tenant case, which [`CallerOrigin`] alone cannot see.
     ///
     /// A phone of another organisation is `RegisteredPhone` exactly as ours is — that is what the media
     /// relay needs to know — and differs only in having no extension *here*. So this is the arm that
-    /// would survive a gate written as `origin == RegisteredPhone`, and it is asserted beside the
-    /// entitled case for the same reason as above.
+    /// would survive a gate written as `origin == RegisteredPhone`.
     #[test]
     fn a_registered_phone_of_another_organisation_may_not_transfer_this_organisations_call() {
         let own = ExtensionId::from("201");
         let request = blind("sip:203@office.test");
 
-        let stranger = verdict(
+        let Verdict::Refuse(refusal) = verdict(
             &request,
-            &Referrer {
+            &Referrer::Caller {
                 origin: CallerOrigin::RegisteredPhone,
                 extension: None,
             },
             &directory(),
-        );
+        ) else {
+            panic!("a phone of another organisation must be refused");
+        };
         assert_eq!(
-            stranger,
-            Verdict::NotEntitled(NotEntitled::PhoneOfAnotherOrganisation)
+            refusal,
+            Refusal::NotEntitled(NotEntitled::PhoneOfAnotherOrganisation)
         );
-        assert_eq!(stranger.code(), 403);
-        assert_ne!(
-            stranger.code(),
-            verdict(&request, &our_phone(&own), &directory()).code(),
+        assert_eq!(refusal.code(), 403);
+        assert!(
+            matches!(
+                verdict(&request, &our_phone(&own), &directory()),
+                Verdict::Carry(_)
+            ),
             "a phone of this organisation must not be refused the way one of another's is"
         );
+    }
+
+    /// A carrier leg of a call out may not transfer, where the phone leg of a ring may — and the pair
+    /// is the test, for the same reason as above.
+    ///
+    /// This is the arm a gate written as "the referrer is a dialled leg, so we dialled it, so it is
+    /// ours" would let through: we dial carriers too, and a carrier asking us to transfer is asking us
+    /// to pay for a call on the say-so of whoever is at the other end of a trunk.
+    #[test]
+    fn a_carrier_leg_of_a_call_out_may_not_transfer_where_a_rung_phone_may() {
+        let rung = ExtensionId::from("202");
+        let requested = Requested {
+            leg: ReferrerLeg::Dialled,
+            dialog: Some("b-leg@siphon".to_owned()),
+            ..blind("sip:+15550199@office.test")
+        };
+
+        let Verdict::Refuse(refusal) = verdict(
+            &requested,
+            &Referrer::Dialled { extension: None },
+            &directory(),
+        ) else {
+            panic!("a dialled leg that is not an extension of ours must be refused");
+        };
+        assert_eq!(
+            refusal,
+            Refusal::NotEntitled(NotEntitled::NotAnExtensionThisCallRang)
+        );
+        assert_eq!(refusal.code(), 403);
+        assert_eq!(
+            verdict(&requested, &phone_we_rang(&rung), &directory()),
+            Verdict::Carry(Carry::Outside("+15550199".to_owned())),
+            "a phone this call rang must get past the same gate"
+        );
+    }
+
+    /// The two unentitled parties are refused with the same status and for **different** reasons, so
+    /// the log can say which gate stopped them while the wire tells them nothing either way.
+    #[test]
+    fn the_two_ways_of_not_being_entitled_are_told_apart_in_the_log_and_not_on_the_wire() {
+        let request = blind("sip:203@office.test");
+        let caller = match verdict(&request, &carrier(), &directory()) {
+            Verdict::Refuse(refusal) => refusal,
+            other => panic!("{other:?}"),
+        };
+        let dialled = match verdict(
+            &request,
+            &Referrer::Dialled { extension: None },
+            &directory(),
+        ) {
+            Verdict::Refuse(refusal) => refusal,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(caller.code(), dialled.code());
+        assert_eq!(caller.reason(), dialled.reason());
+        assert_ne!(caller.why(), dialled.why());
     }
 
     #[test]
     fn an_attended_transfer_is_refused_on_its_replaces_whatever_it_names() {
         let own = ExtensionId::from("201");
         // Both an internal extension and an outside number: the Replaces is the whole of what cannot
-        // be served, so the target must not change the gap that is named.
+        // be served, so the target must not change the gap that is named. And both of these are
+        // *carried out* when the same Refer-To arrives without a Replaces, which is the control that
+        // makes this about the Replaces rather than about the target.
         for refer_to in ["sip:203@office.test", "sip:+15550199@office.test"] {
-            let Verdict::Unserved { gap, .. } =
+            assert!(
+                matches!(
+                    verdict(&blind(refer_to), &our_phone(&own), &directory()),
+                    Verdict::Carry(_)
+                ),
+                "{refer_to} must be carried out without a Replaces"
+            );
+            let Verdict::Refuse(Refusal::Unserved { gap, .. }) =
                 verdict(&attended(refer_to), &our_phone(&own), &directory())
             else {
                 panic!("{refer_to} should be entitled and unserved");
@@ -489,10 +636,6 @@ mod tests {
     /// which extensions exist.
     #[test]
     fn entitlement_is_settled_before_anything_about_the_target_is_read() {
-        let carrier = Referrer {
-            origin: CallerOrigin::Elsewhere,
-            extension: None,
-        };
         // An extension that exists, one that does not, and an attended transfer: one answer for all
         // three, so nothing about the directory leaks into what an unentitled party is told.
         let codes: Vec<u16> = [
@@ -501,7 +644,10 @@ mod tests {
             attended("sip:203@office.test"),
         ]
         .iter()
-        .map(|request| verdict(request, &carrier, &directory()).code())
+        .map(|request| match verdict(request, &carrier(), &directory()) {
+            Verdict::Refuse(refusal) => refusal.code(),
+            other => panic!("{other:?}"),
+        })
         .collect();
         assert_eq!(codes, vec![403, 403, 403]);
     }
@@ -510,16 +656,17 @@ mod tests {
     fn a_refer_to_that_names_nobody_is_unusable_rather_than_a_transfer_to_nowhere() {
         let own = ExtensionId::from("201");
         for refer_to in ["sip:office.test", "sip:office.test:5060"] {
+            let Verdict::Refuse(refusal) =
+                verdict(&blind(refer_to), &our_phone(&own), &directory())
+            else {
+                panic!("{refer_to} names nobody and must be refused");
+            };
             assert_eq!(
-                verdict(&blind(refer_to), &our_phone(&own), &directory()),
-                Verdict::Unusable(Unusable::NamesNobody),
+                refusal,
+                Refusal::Unusable(Unusable::NamesNobody),
                 "{refer_to}"
             );
-            assert_eq!(
-                verdict(&blind(refer_to), &our_phone(&own), &directory()).code(),
-                400,
-                "{refer_to}"
-            );
+            assert_eq!(refusal.code(), 400, "{refer_to}");
         }
     }
 
@@ -536,10 +683,7 @@ mod tests {
         ] {
             assert_eq!(
                 verdict(&blind(refer_to), &our_phone(&own), &directory()),
-                Verdict::Unserved {
-                    asked: Asked::Outside(expected.to_owned()),
-                    gap: Unserved::OutsideNumber,
-                },
+                Verdict::Carry(Carry::Outside(expected.to_owned())),
                 "{refer_to}"
             );
         }
@@ -561,38 +705,23 @@ mod tests {
         ] {
             assert_eq!(
                 verdict(&blind(refer_to), &our_phone(&own), &directory()),
-                Verdict::Unserved {
-                    asked: Asked::ToExtension(ExtensionId::from("203")),
-                    gap: Unserved::ExtensionNeedsAnAddressOfRecord,
-                },
+                Verdict::Carry(Carry::ToExtension(ExtensionId::from("203"))),
                 "{refer_to}"
             );
         }
     }
 
-    /// Every verdict answers with a final response, and each kind with its own: a REFER left without
+    /// Every refusal answers with a final response, and each kind with its own: a REFER left without
     /// one is the three-second silence this module exists to end.
     #[test]
-    fn every_verdict_carries_a_final_response_a_reason_and_a_cause() {
+    fn every_refusal_carries_a_final_response_a_reason_and_a_cause() {
         let own = ExtensionId::from("201");
-        let verdicts = [
+        let refusals: Vec<Refusal> = [
             verdict(&blind("sip:office.test"), &our_phone(&own), &directory()),
+            verdict(&blind("sip:203@office.test"), &carrier(), &directory()),
             verdict(
                 &blind("sip:203@office.test"),
-                &Referrer {
-                    origin: CallerOrigin::Elsewhere,
-                    extension: None,
-                },
-                &directory(),
-            ),
-            verdict(
-                &blind("sip:203@office.test"),
-                &our_phone(&own),
-                &directory(),
-            ),
-            verdict(
-                &blind("sip:+15550199@office.test"),
-                &our_phone(&own),
+                &Referrer::Dialled { extension: None },
                 &directory(),
             ),
             verdict(
@@ -600,23 +729,27 @@ mod tests {
                 &our_phone(&own),
                 &directory(),
             ),
-        ];
-        for verdict in &verdicts {
+        ]
+        .into_iter()
+        .map(|verdict| match verdict {
+            Verdict::Refuse(refusal) => refusal,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+        for refusal in &refusals {
             assert!(
-                (300..700).contains(&verdict.code()),
-                "{verdict:?} must be answered with a final non-2xx"
+                (300..700).contains(&refusal.code()),
+                "{refusal:?} must be answered with a final non-2xx"
             );
-            assert!(!verdict.reason().is_empty(), "{verdict:?}");
-            assert!(!verdict.why().is_empty(), "{verdict:?}");
+            assert!(!refusal.reason().is_empty(), "{refusal:?}");
+            assert!(!refusal.why().is_empty(), "{refusal:?}");
+            // And none of them is siphon-sip's own deadline default, which is what makes an answer
+            // provable on the wire.
+            assert_ne!(refusal.reason(), "Decline", "{refusal:?}");
         }
-        // The reason phrase is coarse on purpose: one per status, so it says nothing about which
-        // policy refused. The cause is what differs, and it goes to our log.
-        assert_eq!(verdicts[2].reason(), verdicts[3].reason());
-        assert_ne!(verdicts[2].why(), verdicts[3].why());
-        // And none of them is siphon-sip's own deadline default, which is what makes an answer
-        // provable on the wire.
-        for verdict in &verdicts {
-            assert_ne!(verdict.reason(), "Decline", "{verdict:?}");
-        }
+        // The three kinds are three statuses, so a scenario can tell them apart.
+        assert_eq!(refusals[0].code(), 400);
+        assert_eq!(refusals[1].code(), 403);
+        assert_eq!(refusals[3].code(), 603);
     }
 }

@@ -258,11 +258,12 @@ pub trait CallControl: Send + Sync + 'static {
     /// Decline the REFER a phone is waiting on, with this final response.
     ///
     /// A transfer a phone asks for reaches siphon-pbx as a pending REFER that siphon-sip holds
-    /// un-answered; it is **this verb or nothing**, because a controller that answers neither has the
-    /// REFER declined `603 Decline` for it when the decision deadline expires — three seconds of
+    /// un-answered; it is this verb or [`Self::accept_refer_to_aor`] /
+    /// [`Self::accept_refer_out`] **or nothing**, because a controller that answers none of them has
+    /// the REFER declined `603 Decline` for it when the decision deadline expires — three seconds of
     /// silence on the phone and not a word in our own log about a transfer having been asked for.
     /// Which is what every transfer from every phone used to get. See [`crate::transfer`] for the
-    /// decision this carries out and for why no release yet accepts one.
+    /// decision these carry out.
     ///
     /// `reason` rides the status line, and it is deliberately not siphon-sip's own `"Decline"`: the two
     /// are otherwise the same response, so a distinct phrase is the only thing on the wire that
@@ -272,6 +273,51 @@ pub trait CallControl: Send + Sync + 'static {
     /// is gone. That is not an error to act on: the phone has its answer either way, and the one thing
     /// a late second answer must not do is put a second final response on a transaction that is over.
     fn reject_refer(&self, code: u16, reason: &'static str) -> VerbFuture<'_>;
+    /// Carry out the transfer a phone asked for: ring every phone registered at `aor` and hand the
+    /// call's **other** party to whichever answers.
+    ///
+    /// siphon-sip answers the REFER `202`, dials the address-of-record over the flow its phone
+    /// registered on and through the Path its binding carries, keeps the first contact to answer and
+    /// CANCELs the rest, re-anchors it with the surviving party, releases the referrer's leg and
+    /// reports the whole outcome to the referrer on the REFER's own subscription. Which party survives
+    /// is siphon-sip's to work out, not ours: it knows which leg the REFER arrived on.
+    ///
+    /// **The address-of-record form is what makes this reach a desk phone at all.** Every phone in this
+    /// deployment registers over TLS through a proxy and is reachable only on the connection it holds
+    /// open, which no address can name — so a transfer target given as a plain URI reaches nothing. The
+    /// `{aor}` target arrived in siphon-sip 1.13.0; before it, this verb could not serve an internal
+    /// transfer at all, which is why none was shipped rather than one that would pass CI and fail in
+    /// the office.
+    ///
+    /// `presented` is who the rung phone is shown as calling, for the reason a ring names one
+    /// ([`PresentedCaller`]): the party being handed over, at the organisation's own SIP domain, so the
+    /// phone shows and keeps a number that means something when it is called back.
+    ///
+    /// Refused `not_found` when nobody is registered at `aor` — the extension exists and its phone is
+    /// switched off — which reaches this crate as [`VerbError::TargetNotFound`] and is answered to the
+    /// phone rather than left to the deadline. Also `not_found` when no REFER is pending any more.
+    fn accept_refer_to_aor(
+        &self,
+        aor: String,
+        presented: Option<PresentedCaller>,
+    ) -> VerbFuture<'_>;
+    /// Carry out the transfer a phone asked for by placing the call out through `leg`, and hand the
+    /// call's other party to it.
+    ///
+    /// The same verb as [`Self::accept_refer_to_aor`] with a trunk's leg in place of a phone's: the
+    /// request URI, the next hop, the `From`, the asserted identity and the headers are all the ones
+    /// [`Self::dial_out`] would have used, because they were built by the same code from the same
+    /// routing decision — the organisation's own outbound flow. Nothing about where this call goes or
+    /// what it shows is left to siphon-sip, which without them would build the new leg from the
+    /// referring phone's own INVITE and present that phone's extension to the carrier.
+    ///
+    /// `survivor` is where the party that **stays** came from, and it picks the media profile exactly
+    /// as it does for a call out: the pairing the transfer creates has that party on one side and the
+    /// carrier on the other, and one of our own phones signals a LAN address it never sends from.
+    ///
+    /// One leg, not a hunt: the control plane's transfer takes a single target, so a flow naming
+    /// several trunks is tried at the first that resolves. The caller says so in its log.
+    fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_>;
     /// Take the bot off the call and put the caller back on the media engine's own pipeline, so prompts,
     /// keypresses, recording and a dial work on it again.
     ///

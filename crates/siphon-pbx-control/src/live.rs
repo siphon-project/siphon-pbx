@@ -1,7 +1,7 @@
 //! The one place that talks to the control-plane client: a handed-over call's verbs and events.
 
 use siphon_control_client::proto::sip::{BridgeRole, SipEvent};
-use siphon_control_client::sip::PlayRepeat;
+use siphon_control_client::sip::{PlayRepeat, TransferDial, TransferTarget};
 use siphon_control_client::{
     Call, CallEvent, ControlError, ControlErrorCode, PlayOptions, PlaySource,
 };
@@ -229,6 +229,39 @@ impl CallControl for LiveCall {
         })
     }
 
+    fn accept_refer_to_aor(
+        &self,
+        aor: String,
+        presented: Option<PresentedCaller>,
+    ) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .accept_refer_dialling(
+                    Some(&TransferTarget::Aor(aor)),
+                    Some(TERMINATE),
+                    Some(siphon_pbx_core::siphon_sip::PHONE_PROFILE),
+                    &transfer_dial_to_a_phone(presented.as_ref()),
+                )
+                .await
+                .map_err(verb_error)
+        })
+    }
+
+    fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
+        Box::pin(async move {
+            let profile = outbound_profile(survivor, leg.carrier_media);
+            self.call
+                .accept_refer_dialling(
+                    Some(&TransferTarget::Uri(leg.uri.clone())),
+                    Some(TERMINATE),
+                    Some(profile),
+                    &transfer_dial_to_a_carrier(&leg),
+                )
+                .await
+                .map_err(verb_error)
+        })
+    }
+
     fn detach_bot(&self) -> VerbFuture<'_> {
         Box::pin(async move {
             self.call
@@ -302,9 +335,91 @@ const BRIDGE_FAILED: &str = "bridge_failed";
 /// bridge fails and phones are still ringing.
 const RINGBACK: &str = "ringback";
 
+/// The `accept_refer` mode in which **siphon-sip dials the target** and joins it to the party that
+/// stays, reporting the whole outcome to the referrer on the REFER's own subscription.
+///
+/// Named rather than left to the default, although the default is this: `b2bua.default_refer_mode`
+/// decides what an unnamed mode means (`resolved_default_refer_mode`, siphon-sip v1.13.1), and that is
+/// a deployment-wide setting, while which mode a transfer needs is a property of this verb's
+/// arguments. The other modes are not alternatives here — `transparent` relays the REFER and dials
+/// nothing, and refuses every identity argument and the `{aor}` target with it, and `controller` dials
+/// nothing and refuses the same arguments, leaving the whole move to be built out of `unbridge`,
+/// `bridge` and `replace_peer` with the referrer's leg released at the wrong moment if the ordering is
+/// got wrong. Terminate mode is the one that takes a routing decision from the controller and carries
+/// it out, which is exactly the division of labour this feature wants: we decide where the call goes
+/// and what it shows, siphon-sip moves the parties.
+const TERMINATE: &str = "terminate";
+
+/// What a transfer to one of the organisation's own phones presents, and nothing else.
+///
+/// No `next_hop`: an `{aor}` target is reached over the flow its phone registered on, and siphon-sip
+/// refuses the two together. No asserted identity either — that is for a trusted carrier hop, and a
+/// desk phone is neither.
+///
+/// The display name travels with the URI, empty included, for the reason a ring's does: siphon-sip
+/// drops the caller's own display name from a leg that names a `from` unless one is named too.
+fn transfer_dial_to_a_phone(presented: Option<&PresentedCaller>) -> TransferDial {
+    match presented {
+        Some(caller) => TransferDial {
+            from: Some(caller.uri.clone()),
+            from_display: Some(caller.display.clone()),
+            ..TransferDial::default()
+        },
+        None => TransferDial::default(),
+    }
+}
+
+/// What a transfer out presents to the carrier: exactly what [`outbound_arguments`] puts on a call
+/// out's own target, built from the same [`OutboundLeg`].
+///
+/// `next_hop` is what makes the INVITE leave by the trunk the organisation's outbound flow chose
+/// rather than by wherever the request URI happens to resolve, and `from` is what a carrier keying its
+/// account lookup on the `From` user needs. Left unset, siphon-sip builds the leg from the referring
+/// phone's own INVITE, which presents an extension — the fault that made calls out fail until the
+/// trunk identity was settled per branch, arriving by a second door.
+fn transfer_dial_to_a_carrier(leg: &OutboundLeg) -> TransferDial {
+    TransferDial {
+        next_hop: Some(leg.next_hop.clone()),
+        from: leg.from.clone(),
+        p_asserted_identity: leg.p_asserted_identity.clone(),
+        headers: leg.headers.clone(),
+        ..TransferDial::default()
+    }
+}
+
 /// Whether a playback event is siphon-sip's own ringback rather than something the flow asked for.
 fn is_the_ringback(payload: &serde_json::Value) -> bool {
     payload.get("origin").and_then(serde_json::Value::as_str) == Some(RINGBACK)
+}
+
+/// Which party of the call a `TransferRequested` says pressed transfer.
+///
+/// siphon-sip writes `"a"` for the party the call came from and `"b"` for the party it was connected
+/// to, settled by dialog identity rather than by which socket the REFER arrived on
+/// (`call.request_direction`, v1.13.1).
+///
+/// **An absent or unrecognised value reads as the caller**, which is what every REFER that could reach
+/// a controller before siphon-sip 1.13.0 was: the interception was keyed on the REFER's own Call-ID,
+/// and only the caller's dialog has the Call-ID a channel stands on. So the fallback is the behaviour
+/// of the release that had no field, and it is the safe direction — the caller's entitlement is
+/// settled by the registrar, which is the stronger of the two tests, and a dialled leg misread as the
+/// caller would be checked against the registration of a party that is not it. Logged rather than
+/// taken quietly, because on the pinned siphon-sip it should never happen.
+fn referrer_leg(leg: Option<&str>, channel: &str) -> crate::transfer::ReferrerLeg {
+    match leg {
+        Some("b") => crate::transfer::ReferrerLeg::Dialled,
+        Some("a") => crate::transfer::ReferrerLeg::Caller,
+        other => {
+            tracing::warn!(
+                channel,
+                referrer_leg = other,
+                "a transfer request did not say which party of the call asked for it; reading it as \
+                 the caller's, which is what every transfer that reached a controller before \
+                 siphon-sip 1.13.0 was"
+            );
+            crate::transfer::ReferrerLeg::Caller
+        }
+    }
 }
 
 /// The branch a `DialBranch`, `DialAnswered` or `DialBranchFailed` payload names.
@@ -595,12 +710,15 @@ fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
         // nothing on this path waits for anything.
         //
         // Typed, which is this function's whole subject: the SDK has carried this variant since 0.5.0
-        // and still does at 0.7.0, with `TransferRequestedPayload` byte-identical across the bump.
+        // and still does at 0.8.0, which added `referrer_leg` and `referrer_sip_call_id` to
+        // `TransferRequestedPayload`.
         SipEvent::TransferRequested => match event.transfer_requested() {
             Some(payload) => Some(CallInput::TransferRequested(crate::transfer::Requested {
                 refer_to: payload.refer_to,
                 attended: payload.replaces.is_some(),
                 from_tag: payload.from_tag,
+                leg: referrer_leg(payload.referrer_leg.as_deref(), channel),
+                dialog: payload.referrer_sip_call_id,
             })),
             // The event arrived and could not be read, which is still a phone waiting on an answer.
             // Reported as a transfer naming nobody rather than dropped, so the actor declines it in
@@ -615,6 +733,8 @@ fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
                     refer_to: String::new(),
                     attended: false,
                     from_tag: None,
+                    leg: crate::transfer::ReferrerLeg::Caller,
+                    dialog: None,
                 }))
             }
         },
@@ -1802,11 +1922,15 @@ mod tests {
     /// variant it parses to and the arm, rather than any one of the three.
     #[test]
     fn a_phone_pressing_transfer_reaches_the_flow_through_the_mapping_the_rail_really_uses() {
-        // Upstream's own `TransferRequestedPayload` field names, which are byte-identical at 0.5.0 and
-        // 0.7.0: `refer_to`, `replaces`, `from_tag`.
+        // Upstream's own `TransferRequestedPayload` field names: `refer_to`, `replaces`, `from_tag`,
+        // and — since siphon-sip 1.13.0 and SDK 0.8.0 — `referrer_leg` and `referrer_sip_call_id`.
         let blind = event(
             "TransferRequested",
-            serde_json::json!({"refer_to": "sip:203@office.test", "from_tag": "caller-tag"}),
+            serde_json::json!({
+                "refer_to": "sip:203@office.test",
+                "from_tag": "caller-tag",
+                "referrer_leg": "a",
+            }),
         );
         assert!(
             !matches!(blind.kind, SipEvent::Other(_)),
@@ -1818,10 +1942,52 @@ mod tests {
                 refer_to: "sip:203@office.test".to_owned(),
                 attended: false,
                 from_tag: Some("caller-tag".to_owned()),
+                leg: crate::transfer::ReferrerLeg::Caller,
+                dialog: None,
             })),
             "a REFER must reach the actor, or the phone waits out the decision deadline for a 603 \
              nobody decided"
         );
+
+        // **The transfer an office actually makes, and the fields that make it authorisable.** A phone
+        // handing on a call it ANSWERED is a B-leg REFER: it arrives on the caller's channel, says so
+        // with `referrer_leg: "b"`, and names its own dialog's Call-ID — which is the only thing that
+        // says which of the call's legs asked. Read as the caller's it would be authorised against the
+        // registration of a party that is not it, so both fields are asserted rather than the event
+        // merely arriving.
+        let answered = event(
+            "TransferRequested",
+            serde_json::json!({
+                "refer_to": "sip:+15550199@office.test",
+                "from_tag": "phone-tag",
+                "referrer_leg": "b",
+                "referrer_sip_call_id": "b-leg-7@siphon",
+            }),
+        );
+        assert_eq!(
+            input_for(&answered, "channel-1"),
+            Some(CallInput::TransferRequested(crate::transfer::Requested {
+                refer_to: "sip:+15550199@office.test".to_owned(),
+                attended: false,
+                from_tag: Some("phone-tag".to_owned()),
+                leg: crate::transfer::ReferrerLeg::Dialled,
+                dialog: Some("b-leg-7@siphon".to_owned()),
+            })),
+            "a REFER from the party the call was connected to must arrive as that party's"
+        );
+
+        // A siphon-sip that predates the field reads as the caller's, which is what every REFER that
+        // could reach a controller before 1.13.0 was.
+        let Some(CallInput::TransferRequested(old)) = input_for(
+            &event(
+                "TransferRequested",
+                serde_json::json!({"refer_to": "sip:203@office.test"}),
+            ),
+            "channel-1",
+        ) else {
+            panic!("a payload without a referrer leg must still reach the actor");
+        };
+        assert_eq!(old.leg, crate::transfer::ReferrerLeg::Caller);
 
         // A Refer-To carrying a Replaces is the same event and a different transfer, and the one field
         // that says so is read rather than the triple, which no arm can act on.
@@ -1852,9 +2018,58 @@ mod tests {
                 refer_to: String::new(),
                 attended: false,
                 from_tag: None,
+                leg: crate::transfer::ReferrerLeg::Caller,
+                dialog: None,
             })),
             "an unreadable transfer request must still be answered"
         );
+    }
+
+    /// The two arguments a transfer to a carrier carries that a `dial` to one carries, and nothing
+    /// else: the trunk's next hop and the identity the organisation's outbound flow chose.
+    ///
+    /// **Without them siphon-sip builds the new leg from the referring phone's own INVITE**, which
+    /// presents that phone's extension to the carrier and leaves the route to whatever the request URI
+    /// resolves to — the fault that made calls out fail until the trunk identity was settled per
+    /// branch, arriving by a second door. So this asserts the frame rather than that the verb was sent.
+    #[test]
+    fn a_transfer_out_presents_the_trunks_own_identity_and_leaves_by_the_trunk() {
+        let leg = OutboundLeg {
+            carrier_media: trunks::CarrierMedia::Plain,
+            uri: "sip:+15550199@carrier.test".to_owned(),
+            next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
+            from: Some("sip:account@carrier.test".to_owned()),
+            p_asserted_identity: Some("sip:+15550123@office.test".to_owned()),
+            headers: vec![("X-Reason".to_owned(), "transfer".to_owned())],
+        };
+        let dial = transfer_dial_to_a_carrier(&leg);
+        assert_eq!(dial.next_hop.as_deref(), Some(leg.next_hop.as_str()));
+        assert_eq!(dial.from, leg.from);
+        assert_eq!(dial.p_asserted_identity, leg.p_asserted_identity);
+        assert_eq!(dial.headers, leg.headers);
+        // Nothing invented beside them: an `{aor}` would be refused with a `next_hop`, and a privacy
+        // token anonymises the `From` the carrier keys on — a withheld caller rides a header instead,
+        // which is already in `headers` above because `outbound_leg` put it there.
+        assert_eq!(dial.privacy, None);
+        assert_eq!(dial.number_policy, None);
+        assert_eq!(dial.format, None);
+    }
+
+    /// A transfer to one of our own phones names the party being handed over, at the organisation's
+    /// own domain, and never a next hop: an `{aor}` is reached over the flow its phone registered on,
+    /// and siphon-sip refuses the two together.
+    #[test]
+    fn a_transfer_to_a_phone_names_the_caller_and_no_next_hop() {
+        let presented = PresentedCaller::at("+15550142", "Test Caller", "office.test")
+            .expect("the number is writable");
+        let dial = transfer_dial_to_a_phone(Some(&presented));
+        assert_eq!(dial.from.as_deref(), Some("sip:+15550142@office.test"));
+        assert_eq!(dial.from_display.as_deref(), Some("Test Caller"));
+        assert_eq!(dial.next_hop, None);
+        assert_eq!(dial.p_asserted_identity, None);
+        // A caller whose number cannot be written into a URI names nobody, and siphon-sip's own
+        // presentation is then the better answer than one built from a guess.
+        assert_eq!(transfer_dial_to_a_phone(None), TransferDial::default());
     }
 
     #[test]

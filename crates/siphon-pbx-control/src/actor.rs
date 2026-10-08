@@ -595,7 +595,13 @@ pub async fn run(
                     // way, so there is no flow state to move and nothing for the executor to decide.
                     Some(CallInput::TransferRequested(requested)) => {
                         calling
-                            .answer_the_transfer(requested, caller_extension.as_ref(), directory.as_ref())
+                            .answer_the_transfer(
+                                requested,
+                                caller_extension.as_ref(),
+                                directory.as_ref(),
+                                services,
+                                &tenant,
+                            )
                             .await;
                         continue;
                     }
@@ -1040,32 +1046,91 @@ impl Calling<'_> {
         }
     }
 
-    /// Answer the REFER a phone is waiting on.
+    /// Answer the REFER a phone is waiting on, carrying out the transfer where it can be.
     ///
     /// **Answering is the whole of what this must not fail to do.** siphon-sip holds the REFER
     /// un-answered for `control.limits.handoff_deadline_ms` — three seconds, as this deployment renders
-    /// it — and then declines it `603` with nothing said about why. So every path here sends a final
-    /// response, and every path logs the cause: a transfer that failed and left no trace of having been
-    /// asked for is the state this replaced.
+    /// it — and then declines it `603` with nothing said about why. So every path here ends in a final
+    /// response or in an accept, and every path logs what happened: a transfer that failed and left no
+    /// trace of having been asked for is the state this replaced.
     ///
     /// The decision itself is [`crate::transfer::verdict`], which is pure and reads no database — the
     /// registrar was asked who is calling when the call started, and the directory snapshot came with
     /// the flow. A REFER is therefore not a way to make this process do a query, and the decision
     /// cannot run out of deadline.
     ///
-    /// No arm accepts one in this release. Which arm refused, and what it was waiting on upstream, is
-    /// [`crate::transfer::Unserved`].
+    /// What the two accepting arms do afterwards *does* read storage (the phone's registered
+    /// address-of-record, or the organisation's outbound flow and the trunk behind it) because there is
+    /// no way to place the call without it. Both are a lookup by primary key, and a failure in either
+    /// is answered to the phone rather than left to the deadline. The one shape still refused is the
+    /// attended transfer: see [`crate::transfer::Unserved`].
     async fn answer_the_transfer(
         &mut self,
         requested: crate::transfer::Requested,
         caller_extension: Option<&ExtensionId>,
         directory: &StaticDirectory,
+        services: &Services,
+        tenant: &TenantId,
     ) {
-        let referrer = crate::transfer::Referrer {
-            origin: self.caller_origin,
-            extension: caller_extension,
+        // Who is asking, as this call already knows them. Which arm is built decides what authorises
+        // the transfer, so it follows the leg the rail named and never the other way about.
+        let dialled_extension = match requested.leg {
+            crate::transfer::ReferrerLeg::Caller => None,
+            crate::transfer::ReferrerLeg::Dialled => requested
+                .dialog
+                .as_deref()
+                .and_then(|dialog| self.legs.extension_of(dialog))
+                .map(ExtensionId::from),
         };
-        let verdict = crate::transfer::verdict(&requested, &referrer, directory);
+        let referrer = match requested.leg {
+            crate::transfer::ReferrerLeg::Caller => crate::transfer::Referrer::Caller {
+                origin: self.caller_origin,
+                extension: caller_extension,
+            },
+            crate::transfer::ReferrerLeg::Dialled => crate::transfer::Referrer::Dialled {
+                extension: dialled_extension.as_ref(),
+            },
+        };
+        // Which extension asked, for the log: the caller's own on a caller's REFER, the leg's on a
+        // dialled one. A transfer nobody can be named for is still logged, with this absent.
+        let asking = match requested.leg {
+            crate::transfer::ReferrerLeg::Caller => caller_extension,
+            crate::transfer::ReferrerLeg::Dialled => dialled_extension.as_ref(),
+        };
+        let refusal = match crate::transfer::verdict(&requested, &referrer, directory) {
+            crate::transfer::Verdict::Refuse(refusal) => Some(refusal),
+            // An internal transfer: ring the extension's registered address-of-record and let
+            // siphon-sip hand the other party over. The address-of-record is the registrar's own key
+            // for the phone, which is the only thing that reaches a contact registered over TLS behind
+            // a proxy — resolved by the same resolver a ring uses, so there is no second idea of how
+            // an extension is reached.
+            crate::transfer::Verdict::Carry(crate::transfer::Carry::ToExtension(extension)) => {
+                let survivor = self.surviving_party(requested.leg);
+                self.transfer_to_an_extension(&extension, &survivor, asking, services, tenant)
+                    .await
+            }
+            // A transfer out, which this PBX pays for: routed by the organisation's own outbound flow
+            // and by nothing else.
+            crate::transfer::Verdict::Carry(crate::transfer::Carry::Outside(number)) => {
+                let survivor = self.surviving_party(requested.leg);
+                self.transfer_out(&number, &survivor.0, asking, services, tenant)
+                    .await
+            }
+        };
+        let Some(refusal) = refusal else {
+            // One line per transfer that was carried out, at info and with the call's own context: a
+            // phone's user pressed a button and the call they were on left them, so this is what says
+            // where it went. The outcome the referrer is told arrives on the REFER's own subscription
+            // and is siphon-sip's to report.
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                refer_to = requested.refer_to,
+                referring_extension = asking.map(ExtensionId::as_str),
+                referring_leg = ?requested.leg,
+                "a phone asked to transfer this call and the transfer was placed"
+            );
+            return;
+        };
         // One line, at info, carrying what was asked and why it was refused. A phone's user is
         // standing there having pressed a button that did nothing, so this is the line that says what
         // happened; at debug it would be absent on exactly the deployment somebody is asking about.
@@ -1073,15 +1138,16 @@ impl Calling<'_> {
             sip_call_id = self.sip_call_id,
             refer_to = requested.refer_to,
             attended = requested.attended,
-            referring_extension = caller_extension.map(ExtensionId::as_str),
+            referring_extension = asking.map(ExtensionId::as_str),
             referring_dialog = requested.from_tag.as_deref(),
-            code = verdict.code(),
-            why = verdict.why(),
+            referring_leg = ?requested.leg,
+            code = refusal.code(),
+            why = refusal.why(),
             "a phone asked to transfer this call and it was declined"
         );
         if let Err(error) = self
             .control
-            .reject_refer(verdict.code(), verdict.reason())
+            .reject_refer(refusal.code(), refusal.reason())
             .await
         {
             // The phone is owed an answer and did not get ours. Not the call's problem — the call
@@ -1090,10 +1156,266 @@ impl Calling<'_> {
             tracing::warn!(
                 sip_call_id = self.sip_call_id,
                 %error,
-                code = verdict.code(),
+                code = refusal.code(),
                 "declining the transfer failed; siphon-sip's own decision deadline will answer the \
                  phone instead"
             );
+        }
+    }
+
+    /// The number of the party a transfer **leaves on the call** — never the referrer's.
+    ///
+    /// A transfer hands over the party that did *not* ask for it, so which of the call's two parties
+    /// that is depends on which one asked, and nothing else on this path can work it out. It is the
+    /// number the transferred-to phone is shown as calling and the number the outbound flow is run for,
+    /// so taking the referrer's would show a transferred-to colleague the number of the person who
+    /// transferred them — and put that number in their phone's call log as who to ring back.
+    ///
+    /// Empty where this call cannot name the party: a carrier a call out reached, whose request URI is
+    /// a number as that carrier wanted it written rather than one anybody can call back. An empty one
+    /// is what [`PresentedCaller::at`] declines to build a URI from, so siphon-sip's own presentation
+    /// applies, which is the better answer than a guess.
+    ///
+    /// The display name rides with it and only with the caller's number: it is the name the caller's
+    /// own `From` carried, and lending it to a party the call dialled would name the wrong person on
+    /// the transferred-to phone's display.
+    fn surviving_party(&self, referrer: crate::transfer::ReferrerLeg) -> (String, String) {
+        match referrer {
+            // A party the call dialled asked, so the caller stays.
+            crate::transfer::ReferrerLeg::Dialled => {
+                (self.caller_number.clone(), self.caller_name.clone())
+            }
+            // The caller asked, so the party it is connected to stays — the leg that answered.
+            crate::transfer::ReferrerLeg::Caller => (
+                self.legs
+                    .answered_extension()
+                    .unwrap_or_default()
+                    .to_owned(),
+                String::new(),
+            ),
+        }
+    }
+
+    /// Hand the call's other party to an extension of the organisation. `None` when it was placed; a
+    /// refusal to answer the phone with otherwise.
+    ///
+    /// `survivor` is the number and display name of the party being handed over, which the rung phone
+    /// is shown as calling. See [`Self::surviving_party`] for why it is not the caller's
+    /// unconditionally.
+    ///
+    /// The refusal that comes back here is a target siphon-sip could not ring — most often an
+    /// extension whose phone is switched off, which answers `not_found` because the address-of-record
+    /// has no registered contact. It is answered to the referrer rather than left to the deadline, and
+    /// the log line beside it names the extension: that is the difference between "my transfer did
+    /// nothing" and "that phone is not on".
+    async fn transfer_to_an_extension(
+        &mut self,
+        extension: &ExtensionId,
+        survivor: &(String, String),
+        asking: Option<&ExtensionId>,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Option<crate::transfer::Refusal> {
+        let unplaced = || {
+            Some(crate::transfer::Refusal::NotPlaced {
+                asked: crate::transfer::Asked::ToExtension(extension.clone()),
+            })
+        };
+        let Some(domain) = services.resolver.sip_domain(tenant).await.ok().flatten() else {
+            tracing::warn!(
+                sip_call_id = self.sip_call_id,
+                extension = extension.as_str(),
+                "a transfer names an extension whose organisation has no SIP domain, so there is no \
+                 address-of-record to ring"
+            );
+            return unplaced();
+        };
+        // The registrar's own key for the phone, else the built address-of-record: the same two steps
+        // a ring takes, in the same order, through the same resolver.
+        let built = format!("sip:{}@{domain}", extension.as_str());
+        let aor = match services
+            .resolver
+            .registered_aor(tenant, extension.as_str())
+            .await
+        {
+            Ok(Some(registered)) => registered,
+            Ok(None) => built,
+            Err(error) => {
+                tracing::debug!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    %error,
+                    "the registered address-of-record could not be read for a transfer; ringing the \
+                     built one"
+                );
+                built
+            }
+        };
+        // Who the rung phone is shown as calling: the party being handed over, named at the
+        // organisation's own domain for the reason a ring names one. The display name is the caller's
+        // own and travels only with the caller's number — a party the call dialled has no display name
+        // of ours to show, and lending it the caller's would name the wrong person.
+        let presented = PresentedCaller::at(&survivor.0, &survivor.1, &domain);
+        match self
+            .control
+            .accept_refer_to_aor(aor.clone(), presented)
+            .await
+        {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    referring_extension = asking.map(ExtensionId::as_str),
+                    aor,
+                    %error,
+                    "the transfer to an extension could not be placed"
+                );
+                unplaced()
+            }
+        }
+    }
+
+    /// Hand the call's other party to a number outside the organisation, through the organisation's
+    /// own outbound flow. `None` when it was placed; a refusal to answer the phone with otherwise.
+    ///
+    /// **The flow decides everything about this call and this method decides nothing.** Which trunk,
+    /// what number is shown, and whether the destination is called at all are read out of the flow
+    /// ([`crate::transfer_route`]); the leg is then built by [`outbound_leg`], which is the function an
+    /// `Action::DialOut` uses, so a transfer out and a dialled call out present identically to the
+    /// carrier. A transfer must not be a second dial plan.
+    ///
+    /// `survivor` is the number of the party being handed over — never the referrer's. It is who the
+    /// flow is run for, because that is whose number a "show the caller" caller-ID setting means and
+    /// what a `Match` on the caller is about; see [`Self::surviving_party`].
+    async fn transfer_out(
+        &mut self,
+        number: &str,
+        survivor: &str,
+        asking: Option<&ExtensionId>,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Option<crate::transfer::Refusal> {
+        let unplaced = || {
+            Some(crate::transfer::Refusal::NotPlaced {
+                asked: crate::transfer::Asked::Outside(number.to_owned()),
+            })
+        };
+        let now = services.clock.now();
+        let flow = match services.resolver.outbound_flow(tenant, now).await {
+            Ok(Some(flow)) => flow,
+            Ok(None) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    number,
+                    referring_extension = asking.map(ExtensionId::as_str),
+                    "a phone asked to transfer a call to a number outside the organisation, which has \
+                     no published outbound flow to route it; declining the transfer"
+                );
+                return unplaced();
+            }
+            Err(error) => {
+                tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    number,
+                    %error,
+                    "the organisation's outbound flow could not be read to route a transfer out"
+                );
+                return unplaced();
+            }
+        };
+        // The flow is run for the party that **stays** on the call, because that is who will be
+        // talking to the number and whose own number a "show the caller" policy means.
+        let (trunks, number_out, caller_id) = match crate::transfer_route::route_a_transfer_out(
+            &flow.flow,
+            flow.directory.as_ref(),
+            number,
+            survivor,
+            now,
+        ) {
+            crate::transfer_route::Routed::OutThroughTrunks {
+                trunks,
+                number,
+                caller_id,
+            } => (trunks, number, caller_id),
+            crate::transfer_route::Routed::NotPlaced { why } => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    number,
+                    referring_extension = asking.map(ExtensionId::as_str),
+                    version = flow.version,
+                    why,
+                    "a transfer to a number outside the organisation was declined by that \
+                     organisation's own outbound flow"
+                );
+                return unplaced();
+            }
+        };
+        let local_domain = services.resolver.sip_domain(tenant).await.ok().flatten();
+        // The first trunk that still exists. A transfer places one leg — the control plane's transfer
+        // takes a single target where a dial takes a list — so a flow naming several is a list this can
+        // only try the head of, and it says so rather than appearing to try them all.
+        let mut placed = None;
+        for trunk in &trunks {
+            match services.resolver.trunk_route(tenant, trunk.as_str()).await {
+                Ok(Some(route)) => {
+                    placed = Some(outbound_leg(
+                        &number_out,
+                        route,
+                        &caller_id,
+                        survivor,
+                        local_domain.as_deref(),
+                    ));
+                    break;
+                }
+                Ok(None) => tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    trunk = trunk.as_str(),
+                    "a transfer out names a trunk that no longer exists; skipping it"
+                ),
+                Err(error) => tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    trunk = trunk.as_str(),
+                    %error,
+                    "a trunk could not be looked up to place a transfer out"
+                ),
+            }
+        }
+        let Some(leg) = placed else {
+            tracing::info!(
+                sip_call_id = self.sip_call_id,
+                number = number_out,
+                "no trunk of the organisation's outbound flow can be reached to place this transfer"
+            );
+            return unplaced();
+        };
+        if trunks.len() > 1 {
+            tracing::warn!(
+                sip_call_id = self.sip_call_id,
+                trunks = trunks.len(),
+                next_hop = leg.next_hop,
+                "the outbound flow routing this transfer names several trunks, and a transfer places \
+                 one leg: it goes out through the first that resolves, with no fallback"
+            );
+        }
+        let next_hop = leg.next_hop.clone();
+        // Where the party that stays came from, which picks the media profile of the pairing the
+        // transfer creates: one of our own phones needs the source hint, a carrier does not. The
+        // caller's own origin is what names it — see [`Self::caller_origin`] and the note on
+        // `accept_refer_out`.
+        match self.control.accept_refer_out(leg, self.caller_origin).await {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    number = number_out,
+                    referring_extension = asking.map(ExtensionId::as_str),
+                    next_hop,
+                    %error,
+                    "the transfer out could not be placed"
+                );
+                unplaced()
+            }
         }
     }
 
@@ -4130,6 +4452,17 @@ mod tests {
         /// the wire that distinguishes our answer from the `603 Decline` siphon-sip sends itself when
         /// the decision deadline expires.
         RejectRefer(u16, &'static str),
+        /// A transfer carried out to one of the organisation's own phones: the address-of-record rung,
+        /// and who that phone is shown as calling. Both are carried because both are the feature: the
+        /// address-of-record is the only form that reaches a phone registered over TLS behind a proxy,
+        /// and the presented caller is the party being handed over rather than the referrer.
+        AcceptReferToAor(String, Option<PresentedCaller>),
+        /// A transfer carried out to a number outside the organisation: the leg as the adapter built it
+        /// from the organisation's own outbound flow, and where the party that stays came from. The
+        /// whole leg is carried because every field of it is a decision the outbound flow made — the
+        /// trunk, the request URI, the `From` and the asserted number — and a transfer that invented
+        /// any of them would be the second dial plan this feature exists not to be.
+        AcceptReferOut(OutboundLeg, CallerOrigin),
         /// A copy of the call's audio started, to this address. The address is carried because the
         /// session token is in it, and the same token either side of a bridge is what makes the two
         /// stretches one transcript rather than two.
@@ -4225,6 +4558,10 @@ mod tests {
         /// survive it: the phone goes unanswered by us and siphon-sip's own deadline answers it, which
         /// is not the call's problem and must not be made into one.
         reject_refer: Option<VerbError>,
+        /// The rail refuses to carry out the transfer. Its own field again, and the one that matters
+        /// most: the ordinary case is a target with no registered contact (a colleague's phone that is
+        /// switched off), which must reach the referrer as its own answer rather than as silence.
+        accept_refer: Option<VerbError>,
         /// Where the organisation's transcriber is. `None` is an organisation that has configured none,
         /// which is the ordinary state and makes a Transcribe step take its failed port.
         transcriber: Option<&'static str>,
@@ -4284,6 +4621,7 @@ mod tests {
         while_the_phones_ring: Vec<CallInput>,
         while_connected: Vec<CallInput>,
         reject_refer: Result<(), VerbError>,
+        accept_refer: Result<(), VerbError>,
         answer_with_bot: Result<(), VerbError>,
         attach_bot: Result<(), VerbError>,
         detach_bot: Result<(), VerbError>,
@@ -4317,6 +4655,7 @@ mod tests {
                 while_the_phones_ring: plan.while_the_phones_ring.clone(),
                 while_connected: plan.while_connected.clone(),
                 reject_refer: plan.reject_refer.clone().map_or(Ok(()), Err),
+                accept_refer: plan.accept_refer.clone().map_or(Ok(()), Err),
                 answer_with_bot: plan.answer_with_bot.clone().map_or(Ok(()), Err),
                 attach_bot: plan.attach_bot.clone().map_or(Ok(()), Err),
                 detach_bot: plan.detach_bot.clone().map_or(Ok(()), Err),
@@ -4515,6 +4854,27 @@ mod tests {
             // something the rail does not do — and would hide the very thing the refusal test asserts,
             // that the call survives.
             let result = self.reject_refer.clone();
+            Box::pin(async move { result })
+        }
+
+        /// **Not through `settle` either, and for the same reason.** A transfer that was placed leaves
+        /// this call to be ended by siphon-sip once the parties have been moved — the referrer's leg is
+        /// released and the survivor goes on with somebody else — so a fake that delivered the call's
+        /// end here would model a teardown the accept does not itself cause, and would hide what the
+        /// transfer tests assert: that nothing else about the call was touched.
+        fn accept_refer_to_aor(
+            &self,
+            aor: String,
+            presented: Option<PresentedCaller>,
+        ) -> VerbFuture<'_> {
+            self.record(Verb::AcceptReferToAor(aor, presented));
+            let result = self.accept_refer.clone();
+            Box::pin(async move { result })
+        }
+
+        fn accept_refer_out(&self, leg: OutboundLeg, survivor: CallerOrigin) -> VerbFuture<'_> {
+            self.record(Verb::AcceptReferOut(leg, survivor));
+            let result = self.accept_refer.clone();
             Box::pin(async move { result })
         }
 
@@ -5106,6 +5466,9 @@ mod tests {
         /// others, exactly as the store does — a fake that answered for any id could not catch a call
         /// handed to a bot the flow did not name.
         voice_bots: Vec<(&'static str, &'static str)>,
+        /// The organisation's published outbound flow, which is what routes a transfer to a number
+        /// outside it. `None` is an organisation that publishes none.
+        outbound_flow: Option<Flow>,
     }
 
     impl FakeResolver {
@@ -5123,7 +5486,15 @@ mod tests {
                 caller: CallerOrigin::RegisteredPhone,
                 caller_extension: None,
                 voice_bots: Vec::new(),
+                outbound_flow: None,
             }
+        }
+
+        /// The organisation publishes this flow for the calls its own phones place, which is also what
+        /// routes a transfer to a number outside it.
+        fn placing_calls_out_through(mut self, flow: Flow) -> Self {
+            self.outbound_flow = Some(flow);
+            self
         }
 
         /// The call was placed by the registered phone of this extension of the organisation.
@@ -5202,6 +5573,24 @@ mod tests {
     }
 
     impl FlowResolver for FakeResolver {
+        fn outbound_flow<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            _now: jiff::Timestamp,
+        ) -> crate::resolve::OutboundFlowFuture<'a> {
+            Box::pin(async move {
+                Ok(self
+                    .outbound_flow
+                    .clone()
+                    .map(|flow| crate::resolve::OutboundFlow {
+                        flow_id: FlowId::new(FLOW),
+                        version: 3,
+                        flow: Arc::new(flow),
+                        directory: Arc::new(directory()),
+                    }))
+            })
+        }
+
         fn voice_bot<'a>(
             &'a self,
             _tenant: &'a TenantId,
@@ -5457,6 +5846,11 @@ mod tests {
             )
             .with_extension_mailbox("201", "vm-201")
             .with_extension("201", true)
+            // 202 exists as an extension and has no mailbox, which is what the comment above means and
+            // what makes it the second party a transfer can be handed to: a transfer target has to be
+            // an extension of the organisation to be one at all, and with one extension there is no
+            // such thing as transferring to a colleague.
+            .with_extension("202", true)
             // Two bots, so a flow naming one is shown to reach that one rather than the only one there
             // is. Which bot a voice block resolves to is settled against this snapshot, before the
             // adapter looks an endpoint up.
@@ -9256,12 +9650,41 @@ mod tests {
         assert_eq!(finished.summary.final_code, Some(200));
     }
 
-    /// A phone pressing transfer on a call that is up, as the control plane delivers it.
+    /// The **caller** of a call that is up pressing transfer, as the control plane delivers it.
     fn pressed_transfer(refer_to: &str) -> CallInput {
         CallInput::TransferRequested(crate::transfer::Requested {
             refer_to: refer_to.to_owned(),
             attended: false,
             from_tag: Some("caller-tag".to_owned()),
+            leg: crate::transfer::ReferrerLeg::Caller,
+            dialog: None,
+        })
+    }
+
+    /// The party the call was **connected to** pressing transfer: a phone handing on a call it
+    /// answered, which is the transfer an office actually makes.
+    ///
+    /// `dialog` is the leg's own Call-ID, which is what [`crate::legs::Legs::extension_of`] matches to
+    /// say which extension asked. The spelling is `branch_created`'s, because that is what the rail
+    /// reports for the leg and the two have to agree or the transfer is authorised against nobody.
+    fn pressed_transfer_from_the_leg(leg: &str, refer_to: &str) -> CallInput {
+        CallInput::TransferRequested(crate::transfer::Requested {
+            refer_to: refer_to.to_owned(),
+            attended: false,
+            from_tag: Some("phone-tag".to_owned()),
+            leg: crate::transfer::ReferrerLeg::Dialled,
+            dialog: Some(format!("b2b-{leg}@example.invalid")),
+        })
+    }
+
+    /// The same as [`pressed_transfer`] with a `Replaces`: an attended transfer.
+    fn pressed_attended_transfer(refer_to: &str) -> CallInput {
+        CallInput::TransferRequested(crate::transfer::Requested {
+            attended: true,
+            ..match pressed_transfer(refer_to) {
+                CallInput::TransferRequested(requested) => requested,
+                other => panic!("{other:?}"),
+            }
         })
     }
 
@@ -9277,15 +9700,57 @@ mod tests {
             .collect()
     }
 
+    /// The addresses of record a call's transfers were carried out to, with who the rung phone was
+    /// shown as calling.
+    fn transfers_to_a_phone(finished: &Finished) -> Vec<(String, Option<PresentedCaller>)> {
+        finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::AcceptReferToAor(aor, presented) => Some((aor.clone(), presented.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The legs a call's transfers out were placed on, with where the party that stayed came from.
+    fn transfers_out(finished: &Finished) -> Vec<(OutboundLeg, CallerOrigin)> {
+        finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::AcceptReferOut(leg, survivor) => Some((leg.clone(), *survivor)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// A call that one of the organisation's phones placed, answered, and then transferred.
     async fn transferred(resolver: FakeResolver, refer_to: &str) -> Finished {
+        transferred_by(resolver, pressed_transfer(refer_to), Plan::default()).await
+    }
+
+    /// The same, with the transfer request and the rest of the plan given.
+    ///
+    /// The ring's own leg is scripted, because a transfer from the party the call was connected to is
+    /// looked up against it — without a branch there is no leg to recognise. A `plan` that names its
+    /// own branches **keeps them**, and that is not a nicety: struct-update syntax lets a default set
+    /// here win silently over what the caller passed, which is how a test asking for an *answered* leg
+    /// came to run against one that had only been created. The failure was a presented caller of
+    /// `None`, which reads as a product fault and was a harness one.
+    async fn transferred_by(resolver: FakeResolver, pressed: CallInput, plan: Plan) -> Finished {
+        let branches = match plan.branches.is_empty() {
+            true => vec![branch_created("leg-1", "sip:201@office.test")],
+            false => plan.branches.clone(),
+        };
         run_call_with(
             resolver,
             handover(Some(NUMBER)),
             Plan {
                 ring: Some(RingResult::Answered),
-                while_connected: vec![pressed_transfer(refer_to)],
-                ..Plan::default()
+                branches,
+                while_connected: vec![pressed],
+                ..plan
             },
             FakeHistory::default(),
         )
@@ -9294,35 +9759,43 @@ mod tests {
 
     /// The entitlement gate, with the control that keeps it from being a placebo.
     ///
-    /// No transfer is carried out in this release, so "a party that may not transfer is refused" is
-    /// true of every input and would pass with the gate deleted. What distinguishes the two is the
-    /// status: a phone of the organisation gets past entitlement and is refused for the capability
-    /// (`603`), a carrier is refused for *being* a carrier (`403`). Delete the entitlement arm in
-    /// `transfer::verdict` and both become one status, and this fails on the comparison rather than on
-    /// either half alone.
+    /// "A party that may not transfer is refused" proves nothing on its own: it is true of a release
+    /// that refuses everybody, which is what this one replaced. What makes it an entitlement gate is
+    /// that the **identical** request from a phone of the organisation is *carried out* — so both
+    /// halves are here, and deleting the entitlement arm in `transfer::verdict` makes the carrier's
+    /// call place a transfer, which fails the second half.
     ///
     /// A carrier asking us to transfer a call is asking this PBX to place one, which is the same
     /// question the outbound gate answers — so it is answered the same way, from the registrar.
     #[tokio::test]
     async fn a_phone_of_the_organisation_may_ask_to_transfer_a_call_where_a_carrier_may_not() {
         let ours = transferred(
-            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
-            "sip:201@office.test",
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("201")
+                .with_registered_aor("sip:202@office.test:5061"),
+            "sip:202@office.test",
         )
         .await;
         let carrier = transferred(
             FakeResolver::new(Lookup::Live(ring_flow())).called_in_from_elsewhere(),
-            "sip:201@office.test",
+            "sip:202@office.test",
         )
         .await;
 
-        assert_eq!(declines(&ours), vec![(603, "Transfer Not Available")]);
+        assert_eq!(
+            transfers_to_a_phone(&ours)
+                .into_iter()
+                .map(|(aor, _)| aor)
+                .collect::<Vec<_>>(),
+            vec!["sip:202@office.test:5061".to_owned()],
+            "a phone of the organisation must have its transfer carried out"
+        );
+        assert!(declines(&ours).is_empty(), "{:?}", declines(&ours));
         assert_eq!(declines(&carrier), vec![(403, "Transfer Forbidden")]);
-        assert_ne!(
-            declines(&ours),
-            declines(&carrier),
-            "the two must not be answered alike, or no test here can tell the entitlement gate from \
-             the capability refusal"
+        assert!(
+            transfers_to_a_phone(&carrier).is_empty(),
+            "a carrier's transfer must not be placed: {:?}",
+            carrier.verbs
         );
     }
 
@@ -9330,44 +9803,279 @@ mod tests {
     ///
     /// This is the arm a gate written as `origin == CallerOrigin::RegisteredPhone` would let through:
     /// that phone is a registered phone in exactly the sense the media relay means, and differs only in
-    /// having no extension in *this* organisation. Paired with our own phone's answer for the same
+    /// having no extension in *this* organisation. Paired with our own phone's transfer for the same
     /// reason as above.
     #[tokio::test]
     async fn a_registered_phone_of_another_organisation_may_not_transfer_this_organisations_call() {
         let theirs = transferred(
             FakeResolver::new(Lookup::Live(ring_flow()))
                 .placed_by_a_phone_of_another_organisation(),
-            "sip:201@office.test",
+            "sip:202@office.test",
         )
         .await;
         let ours = transferred(
             FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
-            "sip:201@office.test",
+            "sip:202@office.test",
         )
         .await;
         assert_eq!(declines(&theirs), vec![(403, "Transfer Forbidden")]);
-        assert_eq!(declines(&ours), vec![(603, "Transfer Not Available")]);
+        assert!(transfers_to_a_phone(&theirs).is_empty());
+        assert_eq!(transfers_to_a_phone(&ours).len(), 1);
+        assert!(declines(&ours).is_empty());
     }
 
-    /// Transferring to a number the organisation does not own is a call out, and is refused as such.
+    /// **The transfer an office actually makes**: a phone that answered a call hands it on, which
+    /// reaches us as a REFER from the party the call was *connected to*.
     ///
-    /// Beside the extension case in the same test, because the two refusals carry the same status and
-    /// only differ in which upstream gap they are waiting on: asserting one alone would not show that
-    /// the classification runs at all.
+    /// Beside the arm that would let a carrier leg through, because they are the same shape from this
+    /// side — both are "a leg this call dialled asked" — and only one of them is one of the
+    /// organisation's phones. The carrier case is a leg whose Call-ID this call holds no extension for,
+    /// which is what a dial out's leg is.
     #[tokio::test]
-    async fn a_transfer_out_and_a_transfer_to_an_extension_are_both_declined_for_now() {
-        for refer_to in ["sip:201@office.test", "sip:+15550199@office.test"] {
-            let finished = transferred(
-                FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
-                refer_to,
-            )
-            .await;
-            assert_eq!(
-                declines(&finished),
-                vec![(603, "Transfer Not Available")],
-                "{refer_to}"
-            );
-        }
+    async fn the_phone_that_answered_may_transfer_the_call_where_a_dialled_carrier_may_not() {
+        // No `with_registered_aor` here, deliberately: the ring then dials the built
+        // `sip:201@office.test`, which is what `branch_created` names the leg with, and the two have to
+        // agree for the leg to be recognised as 201's at all. Which form an accepted transfer rings is
+        // the subject of its own test below.
+        let phone = transferred_by(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
+            pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(
+            transfers_to_a_phone(&phone)
+                .into_iter()
+                .map(|(aor, _)| aor)
+                .collect::<Vec<_>>(),
+            vec!["sip:202@office.test".to_owned()],
+            "the phone that answered must be able to hand the call on"
+        );
+
+        // The same REFER naming a leg this call has no extension for: a carrier a call out reached.
+        // It is refused, and the refusal is the one that reads the leg rather than the registrar.
+        let carrier_leg = transferred_by(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
+            pressed_transfer_from_the_leg("leg-9", "sip:202@office.test"),
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(declines(&carrier_leg), vec![(403, "Transfer Forbidden")]);
+        assert!(
+            transfers_to_a_phone(&carrier_leg).is_empty(),
+            "a leg this call cannot name an extension for must not transfer: {:?}",
+            carrier_leg.verbs
+        );
+    }
+
+    /// A transfer to an extension rings the address-of-record the **registrar** keyed the phone under.
+    ///
+    /// The registrar's own form carries the transport port a phone registered over TLS is reachable on,
+    /// which the built `sip:<number>@<domain>` does not — the same fault that made an ext-to-ext ring
+    /// fail until the AoR was stored.
+    #[tokio::test]
+    async fn a_transfer_to_an_extension_rings_its_registered_address_and_shows_the_party_handed_over()
+     {
+        let finished = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("201")
+                .with_registered_aor("sip:202@office.test:5061"),
+            "sip:202@office.test",
+        )
+        .await;
+        let placed = transfers_to_a_phone(&finished);
+        let [(aor, _)] = placed.as_slice() else {
+            panic!("expected one transfer, got {:?}", finished.verbs);
+        };
+        assert_eq!(
+            aor, "sip:202@office.test:5061",
+            "the registrar's own address-of-record is the only form that reaches a phone on TLS"
+        );
+    }
+
+    /// **The phone a transfer rings is shown the party being handed to it — which is never the
+    /// referrer, and which of the call's two parties that is depends on who asked.**
+    ///
+    /// A desk phone shows what is in `From` and keeps it in its call log as who to ring back, so this
+    /// decides whether a transferred-to colleague can call the caller back or only the person who
+    /// transferred them. The pair is the test: the two referrers are the same transfer to the same
+    /// extension differing in one thing, and a release that read the caller's number either way — or
+    /// the answered leg's either way — passes exactly one half of it.
+    #[tokio::test]
+    async fn the_phone_a_transfer_rings_is_shown_whichever_party_stays_on_the_call() {
+        // No `with_registered_aor`, so the ring dials the built `sip:201@office.test` — which is what
+        // the branch below names it with, and the two have to agree or the leg is one this call can say
+        // nothing about. Which form an accepted transfer rings is its own test above.
+        let resolver = || FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201");
+        // The ring's own leg, answered, so the call really has a second party for the caller's own
+        // transfer to hand over.
+        let answered = || {
+            vec![
+                branch_created("leg-1", "sip:201@office.test"),
+                branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
+            ]
+        };
+        let shown = |finished: &Finished| {
+            transfers_to_a_phone(finished)
+                .into_iter()
+                .map(|(_, presented)| {
+                    presented.map_or_else(
+                        || "nobody".to_owned(),
+                        |caller| format!("{} ({})", caller.uri, caller.display),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // The CALLER asks: the party that stays is the extension this call rang, so that is who the
+        // transfer's own target is shown. Its display name is empty — the name this call holds is the
+        // caller's, and lending it to another party would name the wrong person.
+        let by_the_caller = transferred_by(
+            resolver(),
+            pressed_transfer("sip:202@office.test"),
+            Plan {
+                branches: answered(),
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            shown(&by_the_caller),
+            vec!["sip:201@office.test ()".to_owned()],
+            "the caller's own transfer hands over the party it was connected to"
+        );
+
+        // The PARTY THE CALL RANG asks: the caller stays, so the caller is who is shown, with the
+        // display name its own `From` carried.
+        let by_the_phone = transferred_by(
+            resolver(),
+            pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+            Plan {
+                branches: answered(),
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            shown(&by_the_phone),
+            vec!["sip:+15550142@office.test (Test Caller)".to_owned()],
+            "a transfer by the phone that answered hands the caller over"
+        );
+    }
+
+    /// A transfer to a number outside the organisation goes out through the trunk **its own outbound
+    /// flow** chose, presenting what that flow chose, and is refused when the flow places no call.
+    ///
+    /// The pair is the test. Carried out, the leg is byte-for-byte what an `Action::DialOut` down the
+    /// same flow would have built — the trunk's next hop, the identity the carrier keys on, the
+    /// asserted number — which is what "a transfer is not a second dial plan" means in practice. With
+    /// no published outbound flow the same request is refused, so this cannot pass against a release
+    /// that dials the `Refer-To` and hopes.
+    #[tokio::test]
+    async fn a_transfer_out_leaves_by_the_trunk_the_outbound_flow_chose_and_is_refused_without_one()
+    {
+        let routed = transferred_by(
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("201")
+                .placing_calls_out_through(dial_out_flow(CallerId::Trunk)),
+            pressed_transfer("sip:+15550199@office.test"),
+            Plan::default(),
+        )
+        .await;
+        let placed = transfers_out(&routed);
+        let [(leg, survivor)] = placed.as_slice() else {
+            panic!("expected one transfer out, got {:?}", routed.verbs);
+        };
+        // The request URI keeps the dialled number's shape and names the trunk's host, port and all —
+        // the same URI `outbound_leg` builds for a call out, because it is the same function.
+        assert_eq!(leg.uri, "sip:+15550199@carrier.test:5060");
+        assert_eq!(leg.next_hop, "sip:carrier.test:5060;transport=udp");
+        assert_eq!(
+            leg.from.as_deref(),
+            Some("sip:account@carrier.test"),
+            "the trunk's own account is what the carrier looks its endpoint up by"
+        );
+        assert_eq!(*survivor, CallerOrigin::RegisteredPhone);
+        assert!(declines(&routed).is_empty(), "{:?}", declines(&routed));
+
+        // The control: the same request from the same phone, for an organisation that publishes no
+        // outbound flow. Nothing is placed, and the phone is answered rather than left waiting.
+        let unrouted = transferred(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
+            "sip:+15550199@office.test",
+        )
+        .await;
+        assert!(
+            transfers_out(&unrouted).is_empty(),
+            "a transfer out with no outbound flow to route it must not be placed: {:?}",
+            unrouted.verbs
+        );
+        assert_eq!(
+            declines(&unrouted),
+            vec![(480, "Transfer Target Unavailable")]
+        );
+    }
+
+    /// An attended transfer is still refused, and told apart from both the carried-out blind one and
+    /// from an unentitled party.
+    ///
+    /// The whole point of its own status: the blind transfer of the identical `Refer-To` is *placed*,
+    /// so this cannot pass against a release that refuses everything, and it is a `603` rather than the
+    /// `403` an unentitled party gets, so it cannot pass against one whose entitlement gate swallowed
+    /// it. See `transfer::Unserved::AttendedTransfer` for what it is waiting on.
+    #[tokio::test]
+    async fn an_attended_transfer_is_refused_where_the_same_blind_one_is_carried_out() {
+        let resolver = || {
+            FakeResolver::new(Lookup::Live(ring_flow()))
+                .placed_by("201")
+                .with_registered_aor("sip:202@office.test:5061")
+        };
+        let attended = transferred_by(
+            resolver(),
+            pressed_attended_transfer("sip:202@office.test"),
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(declines(&attended), vec![(603, "Transfer Not Available")]);
+        assert!(
+            transfers_to_a_phone(&attended).is_empty(),
+            "an attended transfer must not be placed as though it were blind: {:?}",
+            attended.verbs
+        );
+
+        let blind = transferred(resolver(), "sip:202@office.test").await;
+        assert_eq!(transfers_to_a_phone(&blind).len(), 1);
+        assert!(declines(&blind).is_empty());
+    }
+
+    /// A target siphon-sip cannot ring — the ordinary case of a colleague whose phone is off — is
+    /// answered to the referrer at once, with the retryable status rather than the final one.
+    ///
+    /// The pair again: the same transfer against a rail that accepts it is carried out, so this is
+    /// about the refusal reaching the phone rather than about everything being refused. And the status
+    /// differs from the attended refusal's on purpose — a phone that is off may be on in a minute.
+    #[tokio::test]
+    async fn a_transfer_to_a_phone_that_is_not_registered_is_answered_as_unavailable() {
+        let off = transferred_by(
+            FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
+            pressed_transfer("sip:202@office.test"),
+            Plan {
+                accept_refer: Some(VerbError::TargetNotFound(
+                    "no registered contact for sip:202@office.test".to_owned(),
+                )),
+                ..Plan::default()
+            },
+        )
+        .await;
+        assert_eq!(declines(&off), vec![(480, "Transfer Target Unavailable")]);
+        assert_eq!(
+            transfers_to_a_phone(&off).len(),
+            1,
+            "the transfer must have been attempted before it was answered as unavailable"
+        );
+        // The call is untouched by it: the two parties are still talking.
+        assert!(!off.verbs.contains(&Verb::Hangup), "{:?}", off.verbs);
+        assert_eq!(off.summary.ending, Ending::Flow(FlowEnding::Answered));
     }
 
     /// Declining a transfer leaves the call exactly as it was, and the **absence of a `BYE`** is what
@@ -9384,9 +10092,12 @@ mod tests {
     /// working call as a flow error.
     #[tokio::test]
     async fn declining_a_transfer_leaves_the_call_up_without_hanging_it_up() {
-        let finished = transferred(
+        // An attended transfer, because that is the shape still refused: the point of this test is
+        // what a refusal does to the call, so it has to be driven down a path that refuses.
+        let finished = transferred_by(
             FakeResolver::new(Lookup::Live(ring_flow())).placed_by("201"),
-            "sip:201@office.test",
+            pressed_attended_transfer("sip:202@office.test"),
+            Plan::default(),
         )
         .await;
         assert_eq!(declines(&finished).len(), 1);
@@ -9426,7 +10137,7 @@ mod tests {
             handover(Some(NUMBER)),
             Plan {
                 ring: Some(RingResult::Answered),
-                while_connected: vec![pressed_transfer("sip:201@office.test")],
+                while_connected: vec![pressed_attended_transfer("sip:202@office.test")],
                 reject_refer: Some(VerbError::Refused {
                     code: "invalid_state".to_owned(),
                     message: "no pending transfer for this call".to_owned(),

@@ -1,0 +1,216 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A registered desk phone that answers what the PBX rings it and then **hands the call on**: 100, 180,
+  200 with SRTP, the ACK, and then an in-dialog REFER (RFC 3515) naming a transfer target.
+
+  **This is the transfer an office actually makes, and the one that reached no controller at all before
+  siphon-sip 1.13.0.** A phone transferring a call it ANSWERED is a B-leg of a `dial`, whose REFER
+  travels on a dialog with a Call-ID siphon-sip generated; the interception used to be keyed on that
+  Call-ID, which no channel stands on, so the request fell to the Python rail, found no handler, and got
+  an immediate 603 with nothing emitted. 1.13.0 resolves it through the call instead and reports it on
+  the caller's channel with `referrer_leg: "b"`. So this scenario is the live proof of the authorisation
+  path that reads which leg asked, which nothing else here exercises.
+
+    -cid_str <id>    unused by this scenario; the ring arrives on a Call-ID siphon-sip generated
+
+  Two placeholders the step substitutes:
+
+    REFER_TARGET     the Refer-To URI
+    EXPECTED_SIPFRAG the status line the terminating NOTIFY must carry, matched exactly
+
+  **It answers SRTP, because the PBX offers a phone nothing else** — every ring is anchored under the
+  `phone` media profile, whose transport is RTP/SAVP both ways, so an answer without an `a=crypto` line
+  is refused by the media engine and the call concludes 500. The key is RFC 4568's own example and this
+  phone sends no media: SIPp cannot encrypt, so what this proves is the ladder and the legs. The audio
+  across a transfer is proven by the transfer-out step, where both remaining parties are plain RTP.
+
+  **The in-dialog REFER is built from the INVITE's own headers, swapped.** A request this phone sends
+  down the dialog goes to the caller's Contact (the remote target), presents the INVITE's `To` as its
+  `From` with this phone's tag, and the INVITE's `From` as its `To` with the tag it already carries —
+  RFC 3261 section 12.2.1.1. `[last_To:]` and friends reflect the received header whole, name included,
+  which is the wrong direction for a request, so the three URIs are captured with `ereg` instead.
+
+  **The NOTIFY ladder is the assertion, not decoration.** RFC 3515 section 2.4.4 makes the 202 mean
+  "accepted for processing" and nothing more, so a scenario that stopped there would pass against a
+  controller that accepted the REFER and then did nothing at all. The outcome arrives afterwards on the
+  implicit subscription: a non-terminating sipfrag NOTIFY first, then the terminating one carrying the
+  real status. Both are answered, because a NOTIFY left unanswered is retransmitted at us.
+
+  **The BYE at the end is part of the proof too.** A terminated transfer releases the referrer's leg
+  once the target has answered, so this phone being hung up is what says the transfer went through
+  rather than merely having been accepted.
+-->
+<scenario name="A registered phone answers a ring and then transfers the call">
+
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <!-- The dialog's three URIs, for the in-dialog REFER below. `search_in="hdr"` hands back the
+           header's value without its name, which is what a request we build needs.
+           **No capture groups, and that is not a style choice: SIPp treats a variable referenced
+           only once as a fatal error** ("Variable $x is referenced 1 times!") and exits before it
+           binds its port — so the group-and-whole-match pair that an `assign_to` list produces
+           leaves the whole-match variable unused and kills the scenario. The container then dies in
+           milliseconds, nothing answers the ring, and the step fails thirty seconds later as a dial
+           that timed out: a harness fault wearing a product fault's clothes. Each pattern therefore
+           matches exactly what it wants. -->
+      <ereg regexp="sip:[^&gt;]*" search_in="hdr" header="Contact:"
+            check_it="true" assign_to="remote_target" />
+      <ereg regexp="(.*)" search_in="hdr" header="From:" check_it="true" assign_to="caller" />
+      <ereg regexp="sip:[^&gt;;]*" search_in="hdr" header="To:"
+            check_it="true" assign_to="local_uri" />
+      <!-- Shown the caller at the organisation's own SIP domain, which siphon-pbx names on each
+           branch. The same assertion `phone_answers_uas.xml` makes, kept here because this phone is
+           rung down the same path and a regression would show on both. -->
+      <ereg regexp="@office\.test&gt;" search_in="hdr" header="From:"
+            check_it="true" assign_to="caller_at_our_domain" />
+      <log message="rung by [$caller_at_our_domain], remote target [$remote_target]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 100 Trying
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=transferor[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=transferor[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+User-Agent: siphon-pbx-e2e-phone
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=phone 4351 4351 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/SAVP 0
+a=rtpmap:0 PCMU/8000
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:PS1uQCVeeCFCanVmcjpPywjNWhcYD0mXXtxaVBR/
+]]>
+  </send>
+
+  <recv request="ACK" rtd="true" />
+
+  <!-- Long enough that the call is genuinely up and the two parties are joined, so the REFER arrives
+       on a confirmed dialog rather than one still being set up. -->
+  <pause milliseconds="2000" />
+
+  <!-- The transfer. In-dialog on the leg the ring created, in the direction this phone sends. -->
+  <send retrans="500">
+    <![CDATA[
+
+REFER [$remote_target] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: <[$local_uri]>;tag=transferor[call_number]
+To: [$caller]
+[last_Call-ID:]
+CSeq: 2 REFER
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Refer-To: <REFER_TARGET>
+Referred-By: <[$local_uri]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e-phone
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Accepted for processing, inside the decision deadline: siphon-sip declines a REFER nobody
+       answered after `control.limits.handoff_deadline_ms` (three seconds here), so a 202 arriving at
+       all is already the controller having decided, and arriving in time is what keeps a deadline from
+       looking like one. -->
+  <recv response="202" timeout="2500" />
+
+  <!-- The first sipfrag NOTIFY: the transfer is under way. Answered, or it is retransmitted at us. -->
+  <recv request="NOTIFY" timeout="20000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The terminating one, carrying what actually happened. This is the only message in the ladder
+       that says the transfer succeeded, which is why it is the one with a check on it. -->
+  <recv request="NOTIFY" timeout="60000">
+    <action>
+      <ereg regexp="EXPECTED_SIPFRAG" search_in="msg" check_it="true" assign_to="outcome" />
+      <log message="the transfer concluded: [$outcome]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- The transferor's own leg is released once the target has answered, so this is what says the
+       parties were really moved rather than the REFER merely having been accepted. -->
+  <recv request="BYE" timeout="30000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>
