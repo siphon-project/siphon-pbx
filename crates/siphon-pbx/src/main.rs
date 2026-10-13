@@ -54,7 +54,7 @@ use siphon_pbx_core::db::Database;
 use siphon_pbx_core::live_calls::LiveCalls;
 use siphon_pbx_core::migrate::{MIGRATIONS, MigrationError, latest_version, migrate};
 use siphon_pbx_core::{
-    hostnames, instances, message_waiting, operators, password, sip_credentials, system,
+    branding, hostnames, instances, message_waiting, operators, password, sip_credentials, system,
     trunk_hosts, trunks, voicemail_email,
 };
 use tokio::sync::watch;
@@ -203,20 +203,22 @@ fn main() -> ExitCode {
         },
         Command::InitTelephony { secrets, config } => {
             let address = std::env::var("SIPHON_PBX_SIP_ADDRESS").unwrap_or_default();
-            // Reading the trunk networks is best-effort: it must never stop the base configuration
-            // from rendering. On a fresh database the trunks table does not exist yet (this runs before
-            // migrations), and the database may be unreachable; either way, render none.
-            let trunk_networks = match tokio::runtime::Builder::new_current_thread()
+            // Reading the trunk networks and the brand is best-effort: it must never stop the base
+            // configuration from rendering. On a fresh database neither table exists yet (this runs
+            // before migrations), and the database may be unreachable; either way, render no trunk
+            // networks and the stock SIP product.
+            let stored = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
-                Ok(runtime) => runtime.block_on(trunk_networks_from_database()),
+                Ok(runtime) => runtime.block_on(stored_rendering_inputs()),
                 Err(error) => {
                     eprintln!(
-                        "cannot start a runtime to read the trunk networks, so the abuse controls \
-                         will not exempt the carriers: {error}"
+                        "cannot start a runtime to read the trunk networks and the brand, so the abuse \
+                         controls will not exempt the carriers and siphon-sip is rendered with the stock \
+                         SIP product: {error}"
                     );
-                    Vec::new()
+                    StoredRenderingInputs::default()
                 }
             };
             // Which networks may name a phone's real address on the proxy's hop. Not best-effort: a
@@ -235,8 +237,9 @@ fn main() -> ExitCode {
                 &telephony::Namespace::from_environment(),
                 &address,
                 proxy_cidrs,
-                trunk_networks,
+                stored.trunk_networks,
                 telephony::apiban_api_key(),
+                stored.sip_product,
             ) {
                 Ok(written) => {
                     let path = config.join(telephony::CONFIG_FILE);
@@ -817,14 +820,25 @@ async fn shutdown_signal() {
     tracing::info!("shutting down");
 }
 
-/// What init-telephony still reads out of the trunks table: every network a trunk is configured at,
-/// which the rendered abuse controls exempt because a carrier cannot clear its own ban score.
+/// What init-telephony reads out of the database, each part best-effort.
+#[derive(Default)]
+struct StoredRenderingInputs {
+    /// Every network a trunk is configured at, which the rendered abuse controls exempt because a carrier
+    /// cannot clear its own ban score. Empty when they could not be read.
+    trunk_networks: Vec<String>,
+    /// The brand's SIP product as stored, `None` when it could not be read: no database, or no `branding`
+    /// table yet. `telephony::sip_product` checks it again and decides what is rendered.
+    sip_product: Option<String>,
+}
+
+/// Read what init-telephony renders from the database, over one connection.
 ///
 /// Best-effort, and it needs no master key. The trunks siphon-sip registers to are **not** read here
 /// any more: they are served to siphon-sip by the running server over `/internal/registrants`, which
 /// is what lets a trunk added or deleted in the UI be followed without re-rendering this file and
-/// restarting siphon-sip.
-async fn trunk_networks_from_database() -> Vec<String> {
+/// restarting siphon-sip. The brand is read here because siphon-sip has no way to be told its name
+/// after it starts.
+async fn stored_rendering_inputs() -> StoredRenderingInputs {
     let config = match Config::load(
         std::env::var_os("SIPHON_PBX_CONFIG")
             .map(PathBuf::from)
@@ -834,26 +848,31 @@ async fn trunk_networks_from_database() -> Vec<String> {
         Ok(config) => config,
         Err(error) => {
             eprintln!(
-                "cannot load the configuration to read the trunk networks; rendering none: {error}"
+                "cannot load the configuration to read the trunk networks and the brand; rendering \
+                 none and the stock SIP product: {error}"
             );
-            return Vec::new();
+            return StoredRenderingInputs::default();
         }
     };
     let database = match Database::new(&config.database) {
         Ok(database) => database,
         Err(error) => {
             eprintln!(
-                "cannot reach the database to read the trunk networks; rendering none: {error}"
+                "cannot reach the database to read the trunk networks and the brand; rendering none \
+                 and the stock SIP product: {error}"
             );
-            return Vec::new();
+            return StoredRenderingInputs::default();
         }
     };
     if database.wait_until_reachable(5).await.is_err() {
-        eprintln!("the database was not reachable to read the trunk networks; rendering none");
-        return Vec::new();
+        eprintln!(
+            "the database was not reachable to read the trunk networks and the brand; rendering none \
+             and the stock SIP product"
+        );
+        return StoredRenderingInputs::default();
     }
     // Without this the carrier can be banned by the abuse controls and inbound calling stops.
-    match trunks::peer_networks(&database).await {
+    let trunk_networks = match trunks::peer_networks(&database).await {
         Ok(networks) => networks,
         Err(error) => {
             eprintln!(
@@ -862,6 +881,20 @@ async fn trunk_networks_from_database() -> Vec<String> {
             );
             Vec::new()
         }
+    };
+    // An older schema has no branding table, and that is an ordinary reason to send the stock product.
+    let sip_product = match branding::get(&database).await {
+        Ok(brand) => Some(brand.sip_product),
+        Err(error) => {
+            eprintln!(
+                "cannot read the brand, so siphon-sip is rendered with the stock SIP product: {error}"
+            );
+            None
+        }
+    };
+    StoredRenderingInputs {
+        trunk_networks,
+        sip_product,
     }
 }
 

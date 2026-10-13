@@ -24,12 +24,18 @@
 //! One more is an operator's alone: the APIBAN key, read from `SIPHON_PBX_APIBAN_KEY`. It is optional and
 //! most deployments have none, so unset renders no `security.apiban` block and leaves the abuse controls
 //! as they are. See [`apiban_api_key`].
+//!
+//! And one is the deployment's brand: what siphon-sip calls itself in its `Server` and `User-Agent`
+//! headers, read from the database like the trunk networks. siphon-sip reads it at start only, so a brand
+//! saved in the console reaches the wire on the next render and restart, which every deploy is. See
+//! [`sip_product`].
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
+use siphon_pbx_core::branding::{DEFAULT_SIP_PRODUCT, check_sip_product};
 use siphon_pbx_core::config::DEFAULT_CONTROL_APP;
 use siphon_pbx_core::siphon_sip::{Telephony, render};
 
@@ -134,7 +140,9 @@ pub enum Written {
 /// proxy opens the re-encrypted SIP hop from (see [`sip_tls_proxy_cidrs`]). `trunk_networks` are the
 /// networks the configured trunks are reached at or send from, which the abuse controls exempt because a
 /// carrier cannot clear its own ban score. `apiban_api_key` is the community blocklist's key if the
-/// deployment has one (see [`apiban_api_key`]); `None` renders no such block.
+/// deployment has one (see [`apiban_api_key`]); `None` renders no such block. `stored_sip_product` is the
+/// brand's SIP product as the database holds it, `None` when it could not be read (see [`sip_product`]).
+#[allow(clippy::too_many_arguments)]
 pub fn init(
     secrets: &Path,
     config_directory: &Path,
@@ -143,6 +151,7 @@ pub fn init(
     sip_tls_proxy_cidrs: Vec<String>,
     trunk_networks: Vec<String>,
     apiban_api_key: Option<String>,
+    stored_sip_product: Option<String>,
 ) -> Result<Written, String> {
     // Best effort: an installation without the token serves no carriers and registers to no trunk.
     let internal_token = secret(secrets, "registration_token").ok();
@@ -204,6 +213,7 @@ pub fn init(
         trunk_networks,
         // Blank is dropped by the renderer, so an unset variable and no variable are one thing.
         apiban_api_key,
+        sip_product: sip_product(stored_sip_product),
     };
     let document = render(&telephony).map_err(|error| error.to_string())?;
 
@@ -417,6 +427,35 @@ fn attached_networks(table: &str) -> Vec<String> {
     networks
 }
 
+/// What siphon-sip calls itself on the wire, given the brand's SIP product as the database holds it.
+///
+/// `None` — no database, no `branding` table yet (this runs before migrations, so a first start and an
+/// older schema both look like this), or no row — is the stock product, which is what an unbranded
+/// deployment has always sent. Best-effort like the trunk networks beside it: the brand must never stop
+/// siphon-sip from starting.
+///
+/// A stored value is checked again with the check it was saved through. One that fails it should not exist,
+/// so it is said out loud and the stock product is rendered instead of it: the alternative is handing
+/// siphon-sip a header that peers running the same scanner list drop every request on, or refusing to
+/// render at all and taking every phone with it. Said on stderr rather than through `tracing`, because this
+/// one-shot command installs no subscriber and everything else it reports goes there too.
+pub fn sip_product(stored: Option<String>) -> String {
+    let Some(stored) = stored else {
+        return DEFAULT_SIP_PRODUCT.to_owned();
+    };
+    match check_sip_product(&stored) {
+        Ok(product) => product,
+        Err(error) => {
+            eprintln!(
+                "error: the brand's stored SIP product {stored:?} is not one siphon-sip may call \
+                 itself ({error}); rendering the stock {DEFAULT_SIP_PRODUCT:?} instead. Save the brand \
+                 again in the operator console's Branding page"
+            );
+            DEFAULT_SIP_PRODUCT.to_owned()
+        }
+    }
+}
+
 fn secret(secrets: &Path, name: &str) -> Result<String, String> {
     let path = secrets.join(name);
     let value = std::fs::read_to_string(&path).map_err(|error| {
@@ -508,6 +547,7 @@ mod tests {
                 proxy_cidrs(),
                 Vec::new(),
                 None,
+                None,
             ),
             Ok(Written::Created)
         );
@@ -547,6 +587,7 @@ mod tests {
             sip_tls_proxy_cidrs: proxy_cidrs(),
             trunk_networks: Vec::new(),
             apiban_api_key: None,
+            sip_product: "SIPhon PBX".to_owned(),
         }
     }
 
@@ -562,6 +603,7 @@ mod tests {
             "192.0.2.10",
             proxy_cidrs(),
             Vec::new(),
+            None,
             None,
         )
         .expect("init");
@@ -587,6 +629,7 @@ mod tests {
             "192.0.2.10",
             proxy_cidrs(),
             carriers.clone(),
+            None,
             None,
         )
         .expect("init");
@@ -621,6 +664,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             Some(FAKE_APIBAN_KEY.to_owned()),
+            None,
         )
         .expect("init");
         let written = scratch.written();
@@ -653,12 +697,89 @@ mod tests {
                 proxy_cidrs(),
                 Vec::new(),
                 key.clone(),
+                None,
             )
             .expect("init");
             let written = scratch.written();
             assert!(!written.contains("apiban"), "{key:?} rendered:\n{written}");
             assert_eq!(written, render(&rendered_telephony()).expect("render"));
         }
+    }
+
+    /// A brand's SIP product, as the database would hand it over.
+    const BRANDED: &str = "Example-Voice/7.3 (office)";
+
+    /// What `init` writes for a stored SIP product, everything else as [`rendered_telephony`].
+    fn written_with_stored_product(name: &str, stored: Option<String>) -> String {
+        let scratch = Scratch::new(name).with_secrets();
+        init(
+            &scratch.secrets(),
+            &scratch.config(),
+            &Namespace::from_environment(),
+            "192.0.2.10",
+            proxy_cidrs(),
+            Vec::new(),
+            None,
+            stored,
+        )
+        .expect("init");
+        scratch.written()
+    }
+
+    #[test]
+    fn the_brands_sip_product_reaches_the_file_siphon_sip_reads() {
+        // The whole wiring in one process: a stored product comes out the other side as both headers, and
+        // by the renderer's own path rather than one of its own.
+        let written = written_with_stored_product("brand", Some(BRANDED.to_owned()));
+        assert!(
+            written.contains(&format!("server_header: {BRANDED}")),
+            "{written}"
+        );
+        assert!(
+            written.contains(&format!("user_agent_header: {BRANDED}")),
+            "{written}"
+        );
+        let expected = render(&Telephony {
+            sip_product: BRANDED.to_owned(),
+            ..rendered_telephony()
+        })
+        .expect("render");
+        assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_brand_that_cannot_be_read_renders_the_file_this_stack_always_rendered() {
+        // A first start and an older schema both have no branding table when this runs, so None is the
+        // common case, and it must not move a byte.
+        let written = written_with_stored_product("brand-unread", None);
+        assert_eq!(written, render(&rendered_telephony()).expect("render"));
+        assert!(written.contains("server_header: SIPhon PBX"), "{written}");
+    }
+
+    #[test]
+    fn a_stored_sip_product_siphon_sip_must_not_send_renders_the_stock_one_instead() {
+        // A value the save would have refused: a scanner signature, which peers drop every request on, and
+        // two that are not a product list at all. Each renders the stock product rather than stopping the
+        // render, which would take every phone with it.
+        for stored in ["Office/1 (friendly-scanner)", "Example:PBX", "   "] {
+            let written = written_with_stored_product("brand-invalid", Some(stored.to_owned()));
+            assert_eq!(
+                written,
+                render(&rendered_telephony()).expect("render"),
+                "{stored:?}"
+            );
+            // Not the whole file: the scanner list itself names that signature, which is the point.
+            assert!(written.contains("server_header: SIPhon PBX\n"), "{written}");
+        }
+        // The positive control: the same path with a product the save accepts renders that product, so
+        // the stock product above is the fallback and not simply all this path ever writes.
+        assert_eq!(sip_product(Some(BRANDED.to_owned())), BRANDED);
+        assert_eq!(sip_product(Some(format!("  {BRANDED} "))), BRANDED);
+        assert_eq!(sip_product(None), "SIPhon PBX");
+        assert_eq!(
+            sip_product(Some("Office/1 (friendly-scanner)".to_owned())),
+            "SIPhon PBX"
+        );
     }
 
     /// The claim the live deployment rests on: neither address variable set renders exactly the addresses
@@ -719,6 +840,7 @@ mod tests {
             "127.0.77.1",
             proxy_cidrs(),
             Vec::new(),
+            None,
             None,
         )
         .expect("init");
@@ -830,6 +952,7 @@ mod tests {
                 proxy_cidrs(),
                 Vec::new(),
                 None,
+                None,
             ),
             Ok(Written::Created)
         );
@@ -841,6 +964,7 @@ mod tests {
                 "192.0.2.10",
                 proxy_cidrs(),
                 Vec::new(),
+                None,
                 None,
             ),
             Ok(Written::Unchanged)
@@ -856,6 +980,7 @@ mod tests {
                 vec!["198.51.100.0/24".to_owned()],
                 Vec::new(),
                 None,
+                None,
             ),
             Ok(Written::Replaced)
         );
@@ -868,6 +993,7 @@ mod tests {
                 "198.51.100.7",
                 proxy_cidrs(),
                 Vec::new(),
+                None,
                 None,
             ),
             Ok(Written::Replaced)
@@ -893,6 +1019,7 @@ mod tests {
             proxy_cidrs(),
             Vec::new(),
             None,
+            None,
         )
         .expect_err("no secrets yet");
         assert!(error.contains("sip_auth_password"), "{error}");
@@ -912,6 +1039,7 @@ mod tests {
                     proxy_cidrs(),
                     Vec::new(),
                     None,
+                    None,
                 )
                 .is_err(),
                 "{address:?}"
@@ -930,6 +1058,7 @@ mod tests {
             "192.0.2.10",
             vec!["192.0.2.7".to_owned()],
             Vec::new(),
+            None,
             None,
         )
         .expect_err("a bare address is not a CIDR");

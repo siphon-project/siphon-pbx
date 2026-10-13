@@ -268,6 +268,16 @@ pub struct Telephony {
     /// box-wide blocklist. It lands in the rendered file in the clear, which is why that file is written
     /// to its owner alone on a volume only siphon-sip mounts, like the control token beside it.
     pub apiban_api_key: Option<String>,
+    /// What siphon-sip calls itself in its `Server` and `User-Agent` headers: the deployment's brand, as
+    /// `branding::Brand::sip_product`. Every phone and every carrier reads it, and nothing reads it from
+    /// anywhere else, so it is what a deployment sold under another name is called on the wire.
+    ///
+    /// Checked again here with `branding::check_sip_product`, the check the brand was saved through, and
+    /// nothing is rendered if it fails. The one failure that matters is a scanner signature: siphon-sip
+    /// drops, in silence, every request whose `User-Agent` carries one, so a product string carrying one
+    /// would have this box's own registrations and calls dropped by every peer running the same list.
+    /// The caller decides what to render instead; `init-telephony` falls back to the stock product.
+    pub sip_product: String,
 }
 
 /// Why siphon-sip's configuration could not be rendered.
@@ -299,6 +309,8 @@ pub enum RenderError {
         "the admin API needs a token: siphon-sip treats an empty one as no authentication at all, which would leave every registration, live call and ban readable by anything that can reach the port, and would make it refuse to serve the log tail"
     )]
     NoAdminToken,
+    #[error("the SIP product {value:?} is not one siphon-sip may call itself: {reason}")]
+    SipProduct { value: String, reason: String },
 }
 
 /// Why siphon-sip would refuse `value` as its `advertised_address`, or `None` if it would take it.
@@ -353,8 +365,9 @@ fn advertised_address_fault(value: &str) -> Option<&'static str> {
     None
 }
 
-/// What siphon-sip calls itself in its `Server` and `User-Agent` headers, and the stock brand's SIP
-/// product string (`branding::DEFAULT_SIP_PRODUCT`).
+/// The stock brand's SIP product string (`branding::DEFAULT_SIP_PRODUCT`): what siphon-sip calls itself
+/// in its `Server` and `User-Agent` headers until a deployment is branded, and whenever a stored brand
+/// cannot be read. What is rendered is [`Telephony::sip_product`].
 pub const PRODUCT: &str = "SIPhon PBX";
 
 /// How often siphon-sip re-reads what siphon-pbx provisions it with: the carriers a call may go out
@@ -664,7 +677,7 @@ struct Document<'a> {
     script: Script<'a>,
     auth: Auth<'a>,
     registrar: Registrar,
-    server: ServerIdentity,
+    server: ServerIdentity<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     registrant: Option<Registrant<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1018,9 +1031,9 @@ struct RegistrarLiveness {
 /// they are talking to, not the SIP stack inside it. See [`INSTANCE_ID`] for the third field, which
 /// nothing on the wire reads and the media engine does.
 #[derive(Serialize)]
-struct ServerIdentity {
-    server_header: &'static str,
-    user_agent_header: &'static str,
+struct ServerIdentity<'a> {
+    server_header: &'a str,
+    user_agent_header: &'a str,
     instance_id: &'static str,
 }
 
@@ -1560,6 +1573,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         ("admin API listen address", &telephony.admin_listen),
         ("admin API token", &telephony.admin_token),
         ("TLS listen address", &telephony.tls_listen),
+        ("SIP product", &telephony.sip_product),
     ];
     for domain in &telephony.local_domains {
         fields.push(("local domain", domain));
@@ -1607,6 +1621,14 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
     if telephony.admin_token.trim().is_empty() {
         return Err(RenderError::NoAdminToken);
     }
+    // Trimmed by the check, so what reaches the header is exactly what was checked.
+    let sip_product =
+        crate::branding::check_sip_product(&telephony.sip_product).map_err(|error| {
+            RenderError::SipProduct {
+                value: telephony.sip_product.clone(),
+                reason: error.to_string(),
+            }
+        })?;
     if telephony.sip_tls_proxy_cidrs.is_empty() {
         return Err(RenderError::NoProxyNetworks);
     }
@@ -1688,8 +1710,8 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             },
         },
         server: ServerIdentity {
-            server_header: PRODUCT,
-            user_agent_header: PRODUCT,
+            server_header: &sip_product,
+            user_agent_header: &sip_product,
             instance_id: INSTANCE_ID,
         },
         registrant,
@@ -1876,6 +1898,7 @@ mod tests {
             sip_tls_proxy_cidrs: vec!["192.0.2.7/32".to_owned()],
             trunk_networks: Vec::new(),
             apiban_api_key: None,
+            sip_product: crate::branding::DEFAULT_SIP_PRODUCT.to_owned(),
         }
     }
 
@@ -2675,6 +2698,90 @@ mod tests {
         assert_eq!(text(&config["server"]["user_agent_header"]), "SIPhon PBX");
     }
 
+    /// The `server:` block exactly as the renderer writes it, from the line naming the block to the line
+    /// before the next top-level key.
+    fn server_block(text: &str) -> String {
+        let start = text
+            .find("\nserver:\n")
+            .unwrap_or_else(|| panic!("no server block in:\n{text}"))
+            + 1;
+        let block = &text[start..];
+        let end = block
+            .match_indices('\n')
+            .map(|(index, _)| index + 1)
+            .find(|&index| {
+                block[index..]
+                    .chars()
+                    .next()
+                    .is_some_and(|character| !character.is_whitespace())
+            })
+            .unwrap_or(block.len());
+        block[..end].to_owned()
+    }
+
+    #[test]
+    fn the_stock_brand_renders_the_server_block_it_always_rendered() {
+        // An unbranded deployment must not notice branding exists: the bytes below are what every
+        // release before it wrote, as literals, so moving the default cannot move this expectation.
+        let text = render(&telephony()).unwrap_or_else(|error| panic!("render: {error}"));
+        assert_eq!(
+            server_block(&text),
+            "server:\n  server_header: SIPhon PBX\n  user_agent_header: SIPhon PBX\n  instance_id: siphon-pbx\n"
+        );
+    }
+
+    #[test]
+    fn a_branded_deployment_names_itself_on_the_wire_by_its_brand() {
+        let document = render(&Telephony {
+            sip_product: "Example-Voice/7.3 (office)".to_owned(),
+            ..telephony()
+        })
+        .unwrap_or_else(|error| panic!("render: {error}"));
+        let config: Value =
+            serde_yaml_ng::from_str(&document).unwrap_or_else(|error| panic!("not YAML: {error}"));
+        assert_eq!(
+            text(&config["server"]["server_header"]),
+            "Example-Voice/7.3 (office)"
+        );
+        assert_eq!(
+            text(&config["server"]["user_agent_header"]),
+            "Example-Voice/7.3 (office)"
+        );
+        // And the stock name is nowhere left in the identity a peer reads.
+        assert!(!server_block(&document).contains("SIPhon"), "{document}");
+    }
+
+    #[test]
+    fn a_sip_product_that_is_a_scanner_signature_is_never_rendered() {
+        // A peer running siphon-sip's own list would drop this box's every request in silence, which is a
+        // deployment taken off the air by its own name. The save refuses it; this is the second gate,
+        // for a value that reached the renderer some other way.
+        for product in [
+            "Office/1 (friendly-scanner)",
+            "SIPVicious-Office/2",
+            "",
+            "Example:PBX",
+        ] {
+            let error = render(&Telephony {
+                sip_product: product.to_owned(),
+                ..telephony()
+            })
+            .expect_err(product);
+            assert!(
+                matches!(&error, RenderError::SipProduct { value, .. } if value == product),
+                "{product:?}: {error}"
+            );
+        }
+        // The positive control: the same field, a product siphon-sip may call itself, renders.
+        assert!(
+            render(&Telephony {
+                sip_product: "Office/1 (scanner-free)".to_owned(),
+                ..telephony()
+            })
+            .is_ok()
+        );
+    }
+
     #[test]
     fn a_call_whose_bye_never_arrives_is_ended_by_a_session_timer() {
         // The block's presence is the setting: siphon-sip holds `session_timer` as an Option and
@@ -2794,8 +2901,20 @@ mod tests {
         // signature that appears inside a product string takes that product off the air. The shapes a
         // real `User-Agent` comes in: our own, the harness's, a desk phone naming a model and a
         // firmware, a softphone with a version, a switch on the far end of a trunk.
+        // The product is read back from the rendered file rather than from the constant, so what is
+        // checked is what a peer is sent, for the stock brand and for a branded one.
+        let branded = render(&Telephony {
+            sip_product: "Example-Voice/7.3 (office)".to_owned(),
+            ..telephony()
+        })
+        .unwrap_or_else(|error| panic!("render: {error}"));
+        let branded: Value =
+            serde_yaml_ng::from_str(&branded).unwrap_or_else(|error| panic!("not YAML: {error}"));
         for product in [
-            PRODUCT,
+            text(&config["server"]["server_header"]),
+            text(&config["server"]["user_agent_header"]),
+            text(&branded["server"]["server_header"]),
+            text(&branded["server"]["user_agent_header"]),
             "siphon-pbx-e2e",
             "siphon-pbx-e2e-phone",
             "Deskphone T40 fw 96.2.1",

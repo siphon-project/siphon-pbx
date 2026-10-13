@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  An OPTIONS to siphon-sip, and the name it answers with. What a carrier's health probe or a phone's
+  keepalive reads back, and so what a deployment is called on the wire.
+
+  telephony.sh writes EXPECTED_SERVER: the whole Server line as a regular expression over the message, the
+  control characters that end the line before it and end this one on either side, so a Server header that
+  merely contains the brand (or still carries the stock name beside it) fails. Over the whole message
+  rather than search_in="hdr", because this SIPp never matches `^` against a header's value (measured: the
+  value is " <product>" and `^ ?<product>` finds nothing), so a header value cannot be anchored at its
+  start. A failed check_it does not stop SIPp from finishing the call; it shows only in SIPp's exit
+  status, which is why the step reads that and nothing else.
+-->
+<scenario name="OPTIONS names the server">
+
+  <send retrans="500">
+    <![CDATA[
+
+OPTIONS sip:[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: <sip:probe@[local_ip]:[local_port]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[remote_ip]:[remote_port]>
+Call-ID: [call_id]
+CSeq: 1 OPTIONS
+Contact: <sip:probe@[local_ip]:[local_port];transport=[transport]>
+Accept: application/sdp
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" timeout="5000">
+    <action>
+      <ereg regexp="EXPECTED_SERVER" search_in="msg" check_it="true" assign_to="server" />
+    </action>
+  </recv>
+
+  <Reference variables="server" />
+
+</scenario>

@@ -32,6 +32,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   without `X-Requested-With` is refused with "changing requests must carry the X-Requested-With header";
   the header's value is still `siphon-pbx`.
 
+- **The brand's SIP product is what siphon-sip calls itself on the wire**, in `Server` and
+  `User-Agent`, from the next telephony render and restart (any deploy): siphon-sip reads it at start
+  only and has no verb to be told it later. A stored value is checked again at render; one that fails
+  (a scanner signature above all, which peers would drop every request on) is reported on stderr and the
+  stock product is rendered instead. An unbranded deployment renders a byte-identical `server:` block.
+
 - **A desk phone's transfer is carried out.** Pressing transfer on a phone has always reached
   siphon-pbx as a pending `REFER`; until now every one of them was declined. A **blind** transfer is
   now placed: to an extension of the referrer's own organisation, by ringing the address-of-record the

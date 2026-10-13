@@ -1226,8 +1226,69 @@ wait_for_logged siphon-pbx "control: handshake complete" $((handshakes + 1))
 compose run --rm --no-deps telephony-ready || fail "the stack did not answer again after siphon-sip restarted"
 place_call +15550100 480 "e2e-480-after-sip-restart-$run@example.invalid"
 
+# options_server <expected Server value> <local port>: an OPTIONS to siphon-sip, passing only when the
+# answer's Server header is exactly the value. SIPp finishes a call whose check_it failed and says so only
+# in its exit status, so the exit status is what this returns.
+options_server() {
+  local expected="$1" port_local="$2" pattern
+  # Escaped for the scenario's POSIX regular expression, then for sed's replacement, then anchored.
+  pattern="$(printf '%s' "$expected" | sed 's/[].()*+?^$|\\{}[]/\\&/g')"
+  # The whole line: the CR LF before it, the header name, the value and nothing else up to its own CR.
+  pattern="[[:cntrl:]]Server:[[:space:]]*${pattern}[[:cntrl:]]"
+  sed "s|EXPECTED_SERVER|$(printf '%s' "$pattern" | sed 's/[&|\\]/\\&/g')|" \
+    "$here/options_server_uac.xml" >"$work/scenarios/options_server_uac.xml"
+  docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/options_server_uac.xml -i "$stack_address" -p "$port_local" \
+    -m 1 -timeout 15s -timeout_error "$stack_address:5060" >"$work/sipp-options-$port_local.log" 2>&1
+}
+
+# siphon-sip reads what it calls itself once, at start, from the file init-telephony renders, and has no
+# verb to be told it afterwards. So the brand is saved through the operator API the console uses, the file
+# is rendered again exactly as a deploy renders it, and siphon-sip restarted onto it — the operator's own
+# sequence, nothing faked. Placed straight after the step above restarts siphon-sip anyway, so it costs no
+# registration a later step relies on. The brand stays set for the rest of the run: the trunk step reads it
+# back off the REGISTER the carrier receives.
+step "a brand saved in the console is what siphon-sip calls itself on the wire, from the next render"
+brand_product="Example-Voice/7.3 (e2e-$run)"
+# The stock name first, so the check below is seen to pass for the right value before it is seen to fail
+# for the wrong one.
+options_server "SIPhon PBX" 5074 || {
+  tail -n 40 "$work/sipp-options-5074.log" >&2
+  fail "an unbranded siphon-sip did not answer OPTIONS as the stock product"
+}
+branding_body="$(operator_call GET /operator/branding | jq -c --arg product "$brand_product" \
+  '{product_name, accent, gradient_start, gradient_end, show_release, sip_product: $product}')"
+saved_product="$(operator_call PUT /operator/branding "$branding_body" | jq -r '.sip_product')"
+[ "$saved_product" = "$brand_product" ] || fail "the brand was not saved: it reads \"$saved_product\""
+rendered="$(compose run --rm --no-deps -T init-telephony 2>&1)" || {
+  printf '%s\n' "$rendered" >&2
+  fail "init-telephony could not render siphon-sip's configuration again"
+}
+case "$rendered" in
+*"replaced "*) ;;
+*) fail "rendering again after a new brand did not replace siphon-sip's configuration: $rendered" ;;
+esac
+engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
+handshakes="$(logged siphon-pbx "control: handshake complete")"
+docker restart "$(compose ps --quiet siphon-sip)" >/dev/null
+wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
+wait_for_logged siphon-pbx "control: handshake complete" $((handshakes + 1))
+compose run --rm --no-deps telephony-ready || fail "the stack did not answer again after the rebrand"
+options_server "$brand_product" 5074 || {
+  tail -n 40 "$work/sipp-options-5074.log" >&2
+  fail "siphon-sip did not answer OPTIONS as the brand \"$brand_product\""
+}
+# The control that makes the two passes mean something: the stock name is now refused by the same check,
+# so a check that passed whatever the header said would have failed here.
+if options_server "SIPhon PBX" 5074; then
+  fail "siphon-sip still answers OPTIONS as the stock product after the rebrand"
+fi
+place_call +15550100 480 "e2e-480-after-rebrand-$run@example.invalid"
+
 step "the call log lists the calls flows took, newest first, and neither the refused nor the dropped one"
 expected="$(jq -cn --arg run "$run" '[
+  ["e2e-480-after-rebrand-\($run)@example.invalid", "Closed line"],
   ["e2e-480-after-sip-restart-\($run)@example.invalid", "Closed line"],
   ["e2e-480-again-\($run)@example.invalid", "Closed line"],
   ["e2e-voicemail-hangup-\($run)@example.invalid", "Voicemail line"],
@@ -5150,6 +5211,12 @@ done
   fail "the credential siphon-sip registered with is not the trunk's"
 [ "$(said "$registrar_container" "digest=unsupported")" -eq 0 ] ||
   fail "the registrar could not check the digest siphon-sip sent"
+# The User-Agent half of what the branding step checked on Server: a carrier sees the deployment's brand,
+# saved in the console earlier in this run, and not the stock name.
+[ "$(said "$registrar_container" "user_agent=$brand_product")" -ge 1 ] || {
+  docker logs "$registrar_container" 2>&1 | tail -n 30 >&2
+  fail "the trunk registered with a User-Agent other than the brand \"$brand_product\""
+}
 # And siphon-sip says so itself, and siphon-pbx knows: the registration state an administrator reads on
 # the Trunks page, which arrives the whole way round through the script's push.
 wait_for_logged siphon-sip "registered successfully" $((registrations + 1))

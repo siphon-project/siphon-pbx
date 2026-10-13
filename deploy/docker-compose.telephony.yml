@@ -98,7 +98,9 @@ services:
       # clear a ban score of its own. Best-effort: a fresh database (no trunks table yet, before
       # migrations) renders none. No master key here any more - the trunks siphon-sip registers to are
       # served to it by the running siphon-pbx over /internal/registrants, which unseals in-process, so
-      # nothing sealed has to be opened to render this file.
+      # nothing sealed has to be opened to render this file. It reads the brand's SIP product the same
+      # way, which is what siphon-sip calls itself in Server and User-Agent; none stored, or no table yet,
+      # renders the stock product.
       SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
       SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
       # Which networks the TLS proxy reaches siphon-sip from, as CIDRs: the only addresses siphon-sip

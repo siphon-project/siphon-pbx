@@ -176,6 +176,9 @@ def serve(arguments: argparse.Namespace) -> None:
             f"username={parameters.get('username', '')}",
             f"call_id={header(message, 'Call-ID') or ''}",
             f"cseq={header(message, 'CSeq') or ''}",
+            # Last, because it is the one value with spaces in it: what the PBX called itself, which
+            # is the deployment's brand.
+            f"user_agent={header(message, 'User-Agent') or ''}",
         )
         if state == "ok":
             # Accepted. One line per granted binding, so the shell can count them: two would mean the
