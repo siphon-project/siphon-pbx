@@ -11,6 +11,7 @@ import type { BrandSettings, Branding, StatusBrand } from "./api/types";
 export const STOCK_BRAND: StatusBrand = {
   product_name: "SIPhon PBX",
   accent: "#4f46e5",
+  accent_dark: null,
   gradient_start: "#0ea5e9",
   gradient_end: "#6366f1",
   has_mark: false,
@@ -23,11 +24,16 @@ export function isHexColour(value: string): boolean {
   return /^#[0-9a-fA-F]{6}$/.test(value);
 }
 
-/** The custom properties a brand sets. The hover and soft accents and the tube are derived from these in
- *  app.css, under `:root` and under `.brand-scope`, so a preview scoped to one element derives its own. */
-export function brandTokens(brand: Pick<StatusBrand, "accent" | "gradient_start" | "gradient_end">): Record<string, string> {
+/** The custom properties a brand sets. app.css takes the theme's accent from them and derives the hover and
+ *  soft accents and the tube, under `:root` and under any element marked with a theme, so a preview scoped to
+ *  one element derives its own.
+ *
+ *  Without a dark accent, `--brand-accent-dark` is `initial`: the value CSS treats as unset, so the dark
+ *  theme derives its accent from `--brand-accent`, rather than inheriting a dark accent from the page. */
+export function brandTokens(brand: Pick<StatusBrand, "accent" | "accent_dark" | "gradient_start" | "gradient_end">): Record<string, string> {
   return {
-    "--accent": brand.accent,
+    "--brand-accent": brand.accent,
+    "--brand-accent-dark": brand.accent_dark ?? "initial",
     "--tube-start": brand.gradient_start,
     "--tube-end": brand.gradient_end,
     // Written out as well: index.html's inline style sets `--tube` itself, and an element's own style wins.
@@ -40,6 +46,7 @@ export function brandFrom(branding: Branding): StatusBrand {
   return {
     product_name: branding.product_name,
     accent: branding.accent,
+    accent_dark: branding.accent_dark,
     gradient_start: branding.gradient_start,
     gradient_end: branding.gradient_end,
     has_mark: branding.mark !== null,
@@ -48,11 +55,13 @@ export function brandFrom(branding: Branding): StatusBrand {
   };
 }
 
-/** Only what an operator edits, out of what the Branding page reads. */
+/** Only what an operator edits, out of what the Branding page reads. An empty dark accent is none, as the
+ *  server reads it. */
 export function settingsOf(branding: BrandSettings): BrandSettings {
   return {
     product_name: branding.product_name,
     accent: branding.accent,
+    accent_dark: branding.accent_dark?.trim() ? branding.accent_dark : null,
     gradient_start: branding.gradient_start,
     gradient_end: branding.gradient_end,
     sip_product: branding.sip_product,

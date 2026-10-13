@@ -15453,6 +15453,7 @@ fn example_brand() -> Value {
     json!({
         "product_name": "Example Voice",
         "accent": "#0f766e",
+        "accent_dark": "#5eead4",
         "gradient_start": "#14b8a6",
         "gradient_end": "#0f766e",
         "sip_product": "Example-Voice/1.0 (office)",
@@ -15742,6 +15743,17 @@ async fn only_an_operator_sets_the_brand_and_a_user_or_nobody_is_refused_on_the_
         "{}",
         refused.body
     );
+    let mut dim = example_brand();
+    dim["accent_dark"] = json!("#0f766e");
+    let refused = operator.json("PUT", "/api/v1/operator/branding", dim).await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("lighter dark accent")),
+        "{}",
+        refused.body
+    );
     let mut scanner = example_brand();
     scanner["sip_product"] = json!("friendly-scanner/1");
     assert_eq!(
@@ -15780,6 +15792,7 @@ async fn the_status_carries_the_brand_on_the_operator_address_and_a_hostname_and
     let expected = json!({
         "product_name": "Example Voice",
         "accent": "#0f766e",
+        "accent_dark": "#5eead4",
         "gradient_start": "#14b8a6",
         "gradient_end": "#0f766e",
         "has_mark": false,
@@ -15788,6 +15801,22 @@ async fn the_status_carries_the_brand_on_the_operator_address_and_a_hostname_and
     });
     assert_eq!(operator.get("/api/v1/status").await.body["brand"], expected);
     assert_eq!(office.get("/api/v1/status").await.body["brand"], expected);
+    // A client that sends no dark accent, as one written before it existed, leaves the dark theme to derive
+    // one, and the status says so with a null rather than leaving the field out.
+    let mut without = example_brand();
+    without
+        .as_object_mut()
+        .expect("an object")
+        .remove("accent_dark");
+    let saved = operator
+        .json("PUT", "/api/v1/operator/branding", without)
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["accent_dark"], Value::Null);
+    assert_eq!(
+        office.get("/api/v1/status").await.body["brand"]["accent_dark"],
+        Value::Null
+    );
     // A host that is no site is told nothing, the brand included, and gets no mark either.
     let mut elsewhere = operator.at("elsewhere.test");
     assert_eq!(

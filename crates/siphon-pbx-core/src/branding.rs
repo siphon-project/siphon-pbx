@@ -12,6 +12,10 @@
 //!   still be a name: no control characters, at most [`MAX_PRODUCT_NAME_CHARS`]);
 //! - the colours go into an inline style, so they are strictly `#rrggbb`, and the accent is the
 //!   background of the primary button's white text, so it must reach WCAG's 4.5:1 against white;
+//! - the dark theme's accent, when one is given, is both the dark text's ground on the primary button and
+//!   the colour of links on the dark surfaces, so it must reach 4.5:1 against each of them. While none is
+//!   given the stylesheet derives one from the accent (mixed with 65% white in OKLab), which reaches that
+//!   for every accent this module takes;
 //! - the SIP product string goes into `Server` and `User-Agent`, so it follows RFC 3261's `server-val`
 //!   grammar and must not carry a scanner signature siphon-sip drops requests on;
 //! - the mark is served to browsers, so its type is read from its own bytes, never from what the client
@@ -47,6 +51,11 @@ pub const MAX_SIP_PRODUCT_CHARS: usize = 128;
 pub const MAX_MARK_BYTES: usize = 256 * 1024;
 /// The contrast white text must reach on the accent: WCAG 2 level AA for normal text.
 pub const MINIMUM_ACCENT_CONTRAST: f64 = 4.5;
+/// The dark theme's text on the accent (`--on-accent` there), which a dark accent must carry.
+pub const DARK_ON_ACCENT: &str = "#0a0f1e";
+/// The dark theme's ground and surfaces (`--bg`, `--surface`, `--surface-2`), which a dark accent is read
+/// on as link text.
+pub const DARK_GROUNDS: [&str; 3] = ["#0a0f1e", "#111a2e", "#16203a"];
 
 /// Why a brand was refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -67,6 +76,11 @@ pub enum BrandError {
         MINIMUM_ACCENT_CONTRAST
     )]
     AccentTooLight { accent: String, ratio: f64 },
+    #[error(
+        "the dark accent {accent} reaches only {ratio:.2}:1 against the dark theme's text and surfaces, and it needs {}:1 to be read on them; choose a lighter dark accent, or leave it empty to derive one",
+        MINIMUM_ACCENT_CONTRAST
+    )]
+    DarkAccentUnreadable { accent: String, ratio: f64 },
     #[error("the SIP product is empty")]
     SipProductEmpty,
     #[error("the SIP product is longer than {} characters", MAX_SIP_PRODUCT_CHARS)]
@@ -139,6 +153,12 @@ impl Colour {
     pub fn contrast_with_white(&self) -> f64 {
         1.05 / (self.relative_luminance() + 0.05)
     }
+
+    /// The WCAG 2 contrast ratio of this colour and `other`, either on the other, from 1 to 21.
+    pub fn contrast_with(&self, other: &Colour) -> f64 {
+        let (first, second) = (self.relative_luminance(), other.relative_luminance());
+        (first.max(second) + 0.05) / (first.min(second) + 0.05)
+    }
 }
 
 impl TryFrom<String> for Colour {
@@ -163,6 +183,9 @@ pub struct BrandSettings {
     pub product_name: String,
     /// The primary button, links and selection.
     pub accent: String,
+    /// The same in the dark theme, or `None` (or empty) to derive it from `accent`.
+    #[serde(default)]
+    pub accent_dark: Option<String>,
     /// The gradient of the logo tile and the brand's lines.
     pub gradient_start: String,
     pub gradient_end: String,
@@ -178,6 +201,7 @@ impl BrandSettings {
         Self {
             product_name: DEFAULT_PRODUCT_NAME.to_owned(),
             accent: DEFAULT_ACCENT.to_owned(),
+            accent_dark: None,
             gradient_start: DEFAULT_GRADIENT_START.to_owned(),
             gradient_end: DEFAULT_GRADIENT_END.to_owned(),
             sip_product: DEFAULT_SIP_PRODUCT.to_owned(),
@@ -191,6 +215,7 @@ impl BrandSettings {
 pub struct CheckedSettings {
     pub product_name: String,
     pub accent: Colour,
+    pub accent_dark: Option<Colour>,
     pub gradient_start: Colour,
     pub gradient_end: Colour,
     pub sip_product: String,
@@ -202,6 +227,7 @@ pub fn check(settings: &BrandSettings) -> std::result::Result<CheckedSettings, B
     Ok(CheckedSettings {
         product_name: check_product_name(&settings.product_name)?,
         accent: check_accent(&settings.accent)?,
+        accent_dark: check_accent_dark(settings.accent_dark.as_deref())?,
         gradient_start: check_colour("gradient start", &settings.gradient_start)?,
         gradient_end: check_colour("gradient end", &settings.gradient_end)?,
         sip_product: check_sip_product(&settings.sip_product)?,
@@ -243,6 +269,28 @@ pub fn check_accent(value: &str) -> std::result::Result<Colour, BrandError> {
         });
     }
     Ok(accent)
+}
+
+/// The dark theme's accent: `None` for none given (absent, or nothing but spaces), so the stylesheet derives
+/// one; otherwise a colour that reaches [`MINIMUM_ACCENT_CONTRAST`] against the dark theme's text on the
+/// accent and against each of its grounds, where it is read as link text.
+pub fn check_accent_dark(value: Option<&str>) -> std::result::Result<Option<Colour>, BrandError> {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let accent = check_colour("dark accent", value)?;
+    let ratio = std::iter::once(DARK_ON_ACCENT)
+        .chain(DARK_GROUNDS)
+        .filter_map(Colour::parse)
+        .map(|other| accent.contrast_with(&other))
+        .fold(f64::INFINITY, f64::min);
+    if ratio < MINIMUM_ACCENT_CONTRAST {
+        return Err(BrandError::DarkAccentUnreadable {
+            accent: accent.as_str().to_owned(),
+            ratio,
+        });
+    }
+    Ok(Some(accent))
 }
 
 /// The SIP product string, trimmed: RFC 3261's `server-val *(LWS server-val)`, where a `server-val` is a
@@ -451,6 +499,8 @@ impl Mark {
 pub struct Brand {
     pub product_name: String,
     pub accent: Colour,
+    /// The dark theme's accent, or `None` to derive it from `accent`.
+    pub accent_dark: Option<Colour>,
     pub gradient_start: Colour,
     pub gradient_end: Colour,
     pub sip_product: String,
@@ -467,6 +517,7 @@ impl Brand {
         Self {
             product_name: DEFAULT_PRODUCT_NAME.to_owned(),
             accent: Colour(DEFAULT_ACCENT.to_owned()),
+            accent_dark: None,
             gradient_start: Colour(DEFAULT_GRADIENT_START.to_owned()),
             gradient_end: Colour(DEFAULT_GRADIENT_END.to_owned()),
             sip_product: DEFAULT_SIP_PRODUCT.to_owned(),
@@ -481,6 +532,7 @@ impl Brand {
         PublicBrand {
             product_name: self.product_name.clone(),
             accent: self.accent.clone(),
+            accent_dark: self.accent_dark.clone(),
             gradient_start: self.gradient_start.clone(),
             gradient_end: self.gradient_end.clone(),
             has_mark: self.mark.is_some(),
@@ -496,6 +548,7 @@ impl Brand {
 pub struct PublicBrand {
     pub product_name: String,
     pub accent: Colour,
+    pub accent_dark: Option<Colour>,
     pub gradient_start: Colour,
     pub gradient_end: Colour,
     pub has_mark: bool,
@@ -505,7 +558,7 @@ pub struct PublicBrand {
 
 const COLUMNS: &str =
     "product_name, accent, gradient_start, gradient_end, sip_product, show_release,
-    mark_content_type, mark_sha256, octet_length(mark)::bigint, revision";
+    mark_content_type, mark_sha256, octet_length(mark)::bigint, revision, accent_dark";
 
 fn stored_colour(value: String) -> Result<Colour> {
     Colour::parse(&value).ok_or_else(|| Error::Corrupt {
@@ -534,6 +587,10 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Brand> {
     Ok(Brand {
         product_name: row.get(0),
         accent: stored_colour(row.get(1))?,
+        accent_dark: row
+            .get::<_, Option<String>>(10)
+            .map(stored_colour)
+            .transpose()?,
         gradient_start: stored_colour(row.get(2))?,
         gradient_end: stored_colour(row.get(3))?,
         sip_product: row.get(4),
@@ -619,7 +676,7 @@ pub async fn save(
         .query_one(
             &format!(
                 "UPDATE branding SET product_name = $1, accent = $2, gradient_start = $3,
-                     gradient_end = $4, sip_product = $5, show_release = $6,
+                     gradient_end = $4, sip_product = $5, show_release = $6, accent_dark = $7,
                      revision = revision + 1, updated_at = now()
                  RETURNING {COLUMNS}"
             ),
@@ -630,6 +687,7 @@ pub async fn save(
                 &checked.gradient_end.as_str(),
                 &checked.sip_product,
                 &checked.show_release,
+                &checked.accent_dark.as_ref().map(Colour::as_str),
             ],
         )
         .await?;
@@ -731,7 +789,7 @@ mod tests {
             .and_then(|block| block.split('}').next())
             .unwrap_or_else(|| panic!("app.css has a :root block"));
         assert!(
-            root.contains(&format!("--accent: {DEFAULT_ACCENT};")),
+            root.contains(&format!("--brand-accent: {DEFAULT_ACCENT};")),
             "{root}"
         );
         assert!(
@@ -745,11 +803,11 @@ mod tests {
         // The tube is built from those two, in the block that derives every brand colour, so it is the
         // stock gradient exactly when they are.
         let derived = stylesheet
-            .split(":root,\n.brand-scope {")
+            .split(":root,\n[data-theme] {")
             .nth(1)
             .and_then(|block| block.split('}').next())
             .unwrap_or_else(|| {
-                panic!("app.css derives the brand colours under :root and .brand-scope")
+                panic!("app.css derives the brand colours under :root and every themed element")
             });
         assert!(
             derived
@@ -775,8 +833,94 @@ mod tests {
         assert_eq!(checked.product_name, DEFAULT_PRODUCT_NAME);
         assert_eq!(checked.accent.as_str(), DEFAULT_ACCENT);
         assert!(checked.show_release);
+        assert_eq!(
+            checked.accent_dark, None,
+            "the stock brand derives its dark accent"
+        );
+        assert_eq!(Brand::stock().accent_dark, None);
         assert_eq!(Brand::stock().mark, None);
         assert_eq!(Brand::stock().revision, 0);
+    }
+
+    /// The value `token` has in the dark theme's block of app.css.
+    fn dark_token(token: &str) -> String {
+        let stylesheet = include_str!("../../../web/src/styles/app.css");
+        let block = stylesheet
+            .split(":root[data-theme=\"dark\"],\n[data-theme=\"dark\"] {")
+            .nth(1)
+            .and_then(|block| block.split('}').next())
+            .unwrap_or_else(|| panic!("app.css has a dark theme block"));
+        block
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(&format!("{token}: ")))
+            .and_then(|value| value.strip_suffix(';'))
+            .unwrap_or_else(|| panic!("the dark theme declares {token}"))
+            .to_owned()
+    }
+
+    #[test]
+    fn the_dark_colours_a_dark_accent_is_checked_against_are_the_stylesheets() {
+        assert_eq!(dark_token("--on-accent"), DARK_ON_ACCENT);
+        assert_eq!(
+            [
+                dark_token("--bg"),
+                dark_token("--surface"),
+                dark_token("--surface-2")
+            ],
+            DARK_GROUNDS
+        );
+    }
+
+    #[test]
+    fn a_dark_accent_is_taken_only_when_it_reads_on_the_dark_surfaces_and_under_dark_text() {
+        // None given, or an empty field, derives one.
+        assert_eq!(check_accent_dark(None), Ok(None));
+        assert_eq!(check_accent_dark(Some("")), Ok(None));
+        assert_eq!(check_accent_dark(Some("  ")), Ok(None));
+        // A light indigo and a light teal read on both; written in either case.
+        assert_eq!(
+            check_accent_dark(Some("#A5B4FC")),
+            Ok(Some(colour("#a5b4fc")))
+        );
+        assert_eq!(
+            check_accent_dark(Some("#5eead4")),
+            Ok(Some(colour("#5eead4")))
+        );
+        // The light theme's own accent is too dark for the dark theme, and so is mid grey.
+        for dark in ["#4f46e5", "#767676", "#0f766e"] {
+            assert!(
+                matches!(
+                    check_accent_dark(Some(dark)),
+                    Err(BrandError::DarkAccentUnreadable { .. })
+                ),
+                "{dark}"
+            );
+        }
+        let refusal = check_accent_dark(Some("#4f46e5")).map_err(|error| error.to_string());
+        assert!(
+            refusal
+                .as_ref()
+                .is_err_and(|message| message.contains("lighter dark accent")),
+            "{refusal:?}"
+        );
+        assert!(matches!(
+            check_accent_dark(Some("indigo")),
+            Err(BrandError::NotAColour {
+                field: "dark accent",
+                ..
+            })
+        ));
+        // And a settings body without the field at all reads as none given.
+        let body: BrandSettings = serde_json::from_value(serde_json::json!({
+            "product_name": "Example Voice",
+            "accent": "#0f766e",
+            "gradient_start": "#14b8a6",
+            "gradient_end": "#0f766e",
+            "sip_product": "Example-Voice/1.0",
+            "show_release": true,
+        }))
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(body.accent_dark, None);
     }
 
     #[test]
@@ -786,6 +930,19 @@ mod tests {
         assert_eq!(rounded(colour("#ffffff").contrast_with_white()), 1.0);
         assert_eq!(rounded(colour("#767676").contrast_with_white()), 4.54);
         assert_eq!(rounded(colour("#777777").contrast_with_white()), 4.48);
+        // Either way round, and against white the same as the white-text ratio.
+        assert_eq!(
+            rounded(colour("#000000").contrast_with(&colour("#ffffff"))),
+            21.0
+        );
+        assert_eq!(
+            rounded(colour("#ffffff").contrast_with(&colour("#767676"))),
+            4.54
+        );
+        assert_eq!(
+            rounded(colour("#767676").contrast_with(&colour("#ffffff"))),
+            4.54
+        );
         // Relative luminance of pure red, green and blue is the channel weight itself.
         assert!((colour("#ff0000").relative_luminance() - 0.2126).abs() < 1e-9);
         assert!((colour("#00ff00").relative_luminance() - 0.7152).abs() < 1e-9);

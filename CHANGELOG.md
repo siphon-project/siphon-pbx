@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A dark theme.** Everyone picks System, Light or Dark from the account menu; the choice is kept in the
+  browser and applied before the page paints. A brand may give its own dark-theme accent, refused unless
+  dark text reads on it and it reads on the dark surfaces; without one, the dark accent is the light one
+  lightened, which is readable for every accent the server takes. Every text and ground pair in both themes
+  is checked for WCAG AA in the tests, which moved a few light-theme shades a step darker to pass (table
+  headers, setup step numbers, the idle pill, the start family's label, an invalid time). Migration 0050 is expanding.
+
 - **A deployment's brand.** An operator sets the product name, accent, gradient, mark and SIP product
   string at runtime (`/api/v1/operator/branding`), with no rebuild. The status carries the brand on the
   operator address and organisations' hostnames (never on a host that is no site), the page title and

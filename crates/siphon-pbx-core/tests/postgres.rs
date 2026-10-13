@@ -1334,12 +1334,12 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // for its media, the feature codes an organisation's own phones may dial, and where a call's audio
     // is sent to be transcribed, the parts a recorded call's audio is kept in, whether that
     // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
-    // may be set up for, and the deployment's brand. No mailbox reads any of them.
+    // may be set up for, the deployment's brand and its dark accent. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49,
+            45, 46, 47, 48, 49, 50,
         ]
     );
     drop(connection);
@@ -3387,12 +3387,12 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // media, the feature codes an organisation's own phones may dial, and where a call's audio is
         // sent to be transcribed, the parts a recorded call's audio is kept in, whether that
         // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
-        // may be set up for, and the deployment's brand, none of which a capture reads.
+        // may be set up for, the deployment's brand and its dark accent, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49,
+                48, 49, 50,
             ]
         );
     }
@@ -20742,6 +20742,7 @@ fn example_brand() -> branding::BrandSettings {
     branding::BrandSettings {
         product_name: "Example Voice".to_owned(),
         accent: "#0F766E".to_owned(),
+        accent_dark: None,
         gradient_start: "#14b8a6".to_owned(),
         gradient_end: "#0f766e".to_owned(),
         sip_product: "Example-Voice/1.0 (office)".to_owned(),
@@ -20891,6 +20892,38 @@ async fn the_brand_is_the_stock_one_until_an_operator_sets_it_and_each_change_is
     assert_eq!(stored.data, png);
     assert_eq!(stored.entity_tag(), format!("\"{digest}\""));
 
+    // A dark accent is kept beside the light one, and an empty one goes back to deriving it.
+    let dark = branding::save(
+        database,
+        &operator,
+        &branding::BrandSettings {
+            accent_dark: Some("#5EEAD4".to_owned()),
+            ..example_brand()
+        },
+    )
+    .await
+    .expect("save");
+    assert_eq!(
+        dark.accent_dark.as_ref().map(branding::Colour::as_str),
+        Some("#5eead4")
+    );
+    assert_eq!(dark.public().accent_dark, dark.accent_dark);
+    assert_eq!(branding::get(database).await.expect("brand"), dark);
+    // One the dark theme cannot read is refused, and changes nothing.
+    assert!(matches!(
+        branding::save(
+            database,
+            &operator,
+            &branding::BrandSettings {
+                accent_dark: Some("#0f766e".to_owned()),
+                ..example_brand()
+            },
+        )
+        .await,
+        Err(Error::Invalid(message)) if message.contains("lighter dark accent")
+    ));
+    assert_eq!(branding::get(database).await.expect("brand"), dark);
+
     // Saving the settings keeps the mark.
     let renamed = branding::save(
         database,
@@ -20903,18 +20936,22 @@ async fn the_brand_is_the_stock_one_until_an_operator_sets_it_and_each_change_is
     .await
     .expect("save");
     assert_eq!(renamed.mark, Some(summary));
-    assert_eq!(renamed.revision, 3);
+    assert_eq!(renamed.revision, 4);
+    assert_eq!(
+        renamed.accent_dark, None,
+        "an empty dark accent derives one again"
+    );
 
     let cleared = branding::clear_mark(database, &operator)
         .await
         .expect("clear");
     assert_eq!(cleared.mark, None);
-    assert_eq!(cleared.revision, 4);
+    assert_eq!(cleared.revision, 5);
     assert_eq!(branding::mark(database).await.expect("mark"), None);
     let again = branding::clear_mark(database, &operator)
         .await
         .expect("clear again");
-    assert_eq!(again.revision, 4, "nothing to clear is no change");
+    assert_eq!(again.revision, 5, "nothing to clear is no change");
 
     // Every change is the operator's, on the machine's own log rather than any organisation's.
     let everything = audit::list(database, AuditScope::Everything, None, 50)
@@ -20939,6 +20976,7 @@ async fn the_brand_is_the_stock_one_until_an_operator_sets_it_and_each_change_is
         vec![
             ("branding.set", "Robin Hale", "Example Voice"),
             ("branding.mark_set", "Robin Hale", "image/png"),
+            ("branding.set", "Robin Hale", "Example Voice"),
             ("branding.set", "Robin Hale", "Example Voice Two"),
             ("branding.mark_removed", "Robin Hale", "mark"),
         ]
@@ -20960,8 +20998,14 @@ async fn the_brand_table_refuses_a_value_that_would_carry_markup_into_a_page() {
         .execute("UPDATE branding SET accent = '#123456'", &[])
         .await
         .expect("a colour");
+    connection
+        .execute("UPDATE branding SET accent_dark = '#a5b4fc'", &[])
+        .await
+        .expect("a dark colour");
     for (column, value) in [
         ("accent", "#123456;}</style><script>"),
+        ("accent_dark", "#a5b4fc;}</style><script>"),
+        ("accent_dark", "#A5B4FC"),
         ("gradient_start", "red"),
         ("product_name", "Example\nVoice"),
         ("product_name", ""),

@@ -50,13 +50,15 @@ describe("a brand's parts", () => {
     expect(wordmarkParts("Voice")).toEqual({ lead: "", tail: "Voice" });
   });
 
-  it("sets the three brand colours and the tube built from them", () => {
-    expect(brandTokens(branded)).toEqual({
-      "--accent": "#0f766e",
+  it("sets the brand colours and the tube built from them, and unsets a dark accent it does not give", () => {
+    expect(brandTokens({ ...branded, accent_dark: null })).toEqual({
+      "--brand-accent": "#0f766e",
+      "--brand-accent-dark": "initial",
       "--tube-start": "#14b8a6",
       "--tube-end": "#0f766e",
       "--tube": "linear-gradient(120deg, #14b8a6, #0f766e)",
     });
+    expect(brandTokens({ ...branded, accent_dark: "#5eead4" })["--brand-accent-dark"]).toBe("#5eead4");
   });
 
   it("is what the status says, read from what the Branding page answered", () => {

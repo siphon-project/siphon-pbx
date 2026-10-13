@@ -51,12 +51,20 @@ export function BrandingPage({ release }: { release: string }) {
   );
 }
 
+/** The dark accent a preview shows: none while the field is empty (the theme derives one), the typed colour
+ *  once it is one, and the saved one while it is half typed. */
+function darkAccentOf(draft: string | null, saved: string | null): string | null {
+  if (!draft?.trim()) return null;
+  return isHexColour(draft) ? draft : saved;
+}
+
 /** The values a preview shows: the draft where it is usable, the saved brand where it is not yet. */
 export function previewOf(draft: BrandSettings, stored: Branding): StatusBrand {
   const colour = (value: string, saved: string) => (isHexColour(value) ? value : saved);
   return {
     product_name: draft.product_name.trim() || stored.product_name,
     accent: colour(draft.accent, stored.accent),
+    accent_dark: darkAccentOf(draft.accent_dark, stored.accent_dark),
     gradient_start: colour(draft.gradient_start, stored.gradient_start),
     gradient_end: colour(draft.gradient_end, stored.gradient_end),
     has_mark: stored.mark !== null,
@@ -80,6 +88,7 @@ export function BrandingForm({
 }) {
   const [draft, setDraft] = useState<BrandSettings>(() => settingsOf(stored));
   const [busy, setBusy] = useState(false);
+  const [previewTheme, setPreviewTheme] = useState<"light" | "dark">("light");
   const picker = useRef<HTMLInputElement>(null);
 
   const changed = !sameSettings(draft, stored);
@@ -123,6 +132,13 @@ export function BrandingForm({
             hint="Primary buttons, links and selection. White text has to be readable on it."
             value={draft.accent}
             onChange={(accent) => set({ accent })}
+          />
+          <ColourField
+            label="Accent in the dark theme"
+            hint="Optional. Dark text has to be readable on it, and it has to read on the dark surfaces as a link. Left empty, it is the accent lightened."
+            value={draft.accent_dark ?? ""}
+            optional
+            onChange={(accent_dark) => set({ accent_dark })}
           />
           <ColourField
             label="Gradient start"
@@ -203,12 +219,27 @@ export function BrandingForm({
         </div>
       </div>
 
-      <div className="card panel stack brand-scope" style={brandTokens(preview) as CSSProperties}>
+      <div className="card panel stack brand-preview" data-theme={previewTheme} style={brandTokens(preview) as CSSProperties}>
         <div className="panel-head">
           <h2>Preview</h2>
           <span className="faint" style={{ fontSize: 12 }}>
             {changed ? "unsaved" : "as saved"}
           </span>
+          <div className="seg brand-preview-theme" role="radiogroup" aria-label="Preview theme">
+            {(["light", "dark"] as const).map((theme) => (
+              <button
+                key={theme}
+                type="button"
+                role="radio"
+                aria-checked={previewTheme === theme}
+                className={previewTheme === theme ? "on" : undefined}
+                onClick={() => setPreviewTheme(theme)}
+              >
+                <Icon name={theme === "light" ? "sun" : "moon"} size={14} />
+                {theme === "light" ? "Light" : "Dark"}
+              </button>
+            ))}
+          </div>
         </div>
         <div className="brand-preview-sidebar" aria-hidden="true">
           <Brand layout="sidebar" brand={preview} tag="Example organisation" />
@@ -242,8 +273,21 @@ export function BrandingForm({
   );
 }
 
-/** A colour as the server takes it, `#rrggbb`: a picker, and the same value as text for pasting one. */
-function ColourField({ label, hint, value, onChange }: { label: string; hint: string; value: string; onChange: (value: string) => void }) {
+/** A colour as the server takes it, `#rrggbb`: a picker, and the same value as text for pasting one. An
+ *  optional one may be left empty, and offers to empty it again. */
+function ColourField({
+  label,
+  hint,
+  value,
+  optional = false,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  value: string;
+  optional?: boolean;
+  onChange: (value: string) => void;
+}) {
   return (
     <div className="field">
       <span className="label">{label}</span>
@@ -260,8 +304,14 @@ function ColourField({ label, hint, value, onChange }: { label: string; hint: st
           value={value}
           maxLength={7}
           spellCheck={false}
+          placeholder={optional ? "Derived" : undefined}
           onChange={(event) => onChange(event.target.value.trim())}
         />
+        {optional && value ? (
+          <button className="btn small" type="button" onClick={() => onChange("")}>
+            Clear
+          </button>
+        ) : null}
       </div>
       <span className="hint">{hint}</span>
     </div>

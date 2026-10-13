@@ -1,8 +1,10 @@
 {
   "operator_branding": {
     "accent": "#0f766e",
+    "accent_dark": "#5eead4",
     "defaults": {
       "accent": "#4f46e5",
+      "accent_dark": null,
       "gradient_end": "#6366f1",
       "gradient_start": "#0ea5e9",
       "product_name": "SIPhon PBX",
@@ -24,6 +26,7 @@
   "operator_status": {
     "brand": {
       "accent": "#0f766e",
+      "accent_dark": "#5eead4",
       "gradient_end": "#0f766e",
       "gradient_start": "#14b8a6",
       "has_mark": true,
@@ -39,6 +42,7 @@
   "organisation_status": {
     "brand": {
       "accent": "#0f766e",
+      "accent_dark": "#5eead4",
       "gradient_end": "#0f766e",
       "gradient_start": "#14b8a6",
       "has_mark": true,

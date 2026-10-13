@@ -464,6 +464,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0049_branding.sql"),
     },
+    // Expanding: a nullable column for the brand's dark accent, which an older release neither reads nor
+    // writes.
+    Migration {
+        version: 50,
+        name: "brand dark accent",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0050_brand_dark_accent.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

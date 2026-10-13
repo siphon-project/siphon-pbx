@@ -7,7 +7,9 @@
 //!
 //! `index.html` carries the deployment's brand, read for each request: its title is the product name and
 //! an inline style sets the brand's colours, so the first paint is already the brand's rather than the
-//! stock look the app would then replace. `/favicon.svg` is the brand's mark when one is set. A host that
+//! stock look the app would then replace. Its head also loads `/theme.js`, a file of the bundle like any
+//! other, which marks the page with the reader's theme before it paints; the brand is written in after it
+//! and leaves it where it is. `/favicon.svg` is the brand's mark when one is set. A host that
 //! is no site gets the stock page, as its status gets no brand.
 //!
 //! A binary built before `web/dist` existed has no UI. It still runs (the API is complete without
@@ -117,6 +119,10 @@ fn escape_html(text: &str) -> String {
 /// `template` (the built `index.html`) carrying `brand`: the product name as its title, escaped, and an
 /// inline style setting the brand's colours, last in the head so it wins over the bundled style sheet.
 ///
+/// The accent is written as `--brand-accent`, which the light theme takes as it is. The dark theme takes
+/// `--brand-accent-dark` when the brand gives one and derives its accent from `--brand-accent` when it does
+/// not, so a brand without one writes nothing for it: declaring it empty would stop the derivation.
+///
 /// The colours are written as they are because a [`branding::Colour`] can only hold `#rrggbb`. A page with
 /// no `<title>` gets one; a page with no `</head>` is returned as it is, since there is nowhere to put
 /// either safely.
@@ -129,8 +135,13 @@ fn render_index(template: &str, brand: &Brand) -> String {
     // The gradient's two ends are tokens of their own, which the style sheet derives other colours from,
     // and `--tube` is restated from them for a style sheet that reads it directly.
     let (start, end) = (brand.gradient_start.as_str(), brand.gradient_end.as_str());
+    let dark = brand
+        .accent_dark
+        .as_ref()
+        .map(|accent| format!("--brand-accent-dark:{};", accent.as_str()))
+        .unwrap_or_default();
     let style = format!(
-        "<style>:root{{--accent:{};--tube-start:{start};--tube-end:{end};--tube:linear-gradient(120deg, {start}, {end})}}</style>",
+        "<style>:root{{--brand-accent:{};{dark}--tube-start:{start};--tube-end:{end};--tube:linear-gradient(120deg, {start}, {end})}}</style>",
         brand.accent.as_str(),
     );
     let existing_title = template[..head_end].find("<title>").and_then(|start| {
@@ -262,11 +273,11 @@ mod tests {
         assert!(page.contains("<title>SIPhon PBX</title>"), "{page}");
         assert_eq!(page.matches("<title>").count(), 1);
         assert!(page.contains(
-            "<style>:root{--accent:#4f46e5;--tube-start:#0ea5e9;--tube-end:#6366f1;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style></head>"
+            "<style>:root{--brand-accent:#4f46e5;--tube-start:#0ea5e9;--tube-end:#6366f1;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style></head>"
         ));
         // Nothing else of the page changed: taking the style out gives the page back.
         let without_style = page.replace(
-            "<style>:root{--accent:#4f46e5;--tube-start:#0ea5e9;--tube-end:#6366f1;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style>",
+            "<style>:root{--brand-accent:#4f46e5;--tube-start:#0ea5e9;--tube-end:#6366f1;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style>",
             "",
         );
         assert_eq!(without_style, SOURCE_INDEX);
@@ -285,7 +296,7 @@ mod tests {
         assert!(page.contains("<title>Example Voice</title>"));
         assert!(!page.contains("SIPhon"));
         assert!(page.contains(
-            "<style>:root{--accent:#0f766e;--tube-start:#14b8a6;--tube-end:#0f766e;--tube:linear-gradient(120deg, #14b8a6, #0f766e)}</style>"
+            "<style>:root{--brand-accent:#0f766e;--tube-start:#14b8a6;--tube-end:#0f766e;--tube:linear-gradient(120deg, #14b8a6, #0f766e)}</style>"
         ));
     }
 
@@ -307,7 +318,46 @@ mod tests {
             "{page}"
         );
         assert!(page.contains("--tube:linear-gradient(120deg, #14b8a6, #0d9488)"));
-        assert!(page.contains(":root{--accent:#0f766e;"));
+        assert!(page.contains(":root{--brand-accent:#0f766e;--tube-start"));
+    }
+
+    #[test]
+    fn a_dark_accent_is_written_only_when_the_brand_gives_one() {
+        let without = render_index(SOURCE_INDEX, &custom_brand());
+        assert!(!without.contains("--brand-accent-dark"), "{without}");
+        let with = render_index(
+            SOURCE_INDEX,
+            &Brand {
+                accent_dark: Some(colour("#5eead4")),
+                ..custom_brand()
+            },
+        );
+        assert!(
+            with.contains(
+                ":root{--brand-accent:#0f766e;--brand-accent-dark:#5eead4;--tube-start:#14b8a6;"
+            ),
+            "{with}"
+        );
+    }
+
+    #[test]
+    fn the_script_that_sets_the_theme_survives_in_the_head_before_the_brand() {
+        // The source page loads it, and the built page Vite writes keeps the tag as it is.
+        let tag = "<script src=\"/theme.js\"></script>";
+        assert!(SOURCE_INDEX.contains(tag), "{SOURCE_INDEX}");
+        for page in [
+            render_index(SOURCE_INDEX, &custom_brand()),
+            page_for(SOURCE_INDEX, None),
+        ] {
+            let head_end = page.find("</head>").unwrap_or(page.len());
+            let at = page.find(tag).unwrap_or_else(|| panic!("{page}"));
+            assert!(at < head_end, "in the head: {page}");
+            assert!(
+                at < page.find("<style>:root").unwrap_or(0),
+                "before the brand's style: {page}"
+            );
+            assert_eq!(page.matches(tag).count(), 1);
+        }
     }
 
     #[test]

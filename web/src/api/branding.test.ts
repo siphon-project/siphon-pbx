@@ -9,6 +9,7 @@ import type { BrandMark, BrandSettings, Branding, StatusBrand } from "./types";
 const statusBrandKeys = {
   product_name: true,
   accent: true,
+  accent_dark: true,
   gradient_start: true,
   gradient_end: true,
   has_mark: true,
@@ -18,6 +19,7 @@ const statusBrandKeys = {
 const settingsKeys = {
   product_name: true,
   accent: true,
+  accent_dark: true,
   gradient_start: true,
   gradient_end: true,
   sip_product: true,
@@ -44,6 +46,7 @@ describe("the brand as the server sends it", () => {
       const brand: StatusBrand = status.brand;
       expect(keys(brand)).toEqual(keys(statusBrandKeys));
       expect(brand.accent).toMatch(/^#[0-9a-f]{6}$/);
+      expect(brand.accent_dark).toMatch(/^#[0-9a-f]{6}$/);
       expect(brand.gradient_start).toMatch(/^#[0-9a-f]{6}$/);
       expect(brand.gradient_end).toMatch(/^#[0-9a-f]{6}$/);
     }
@@ -57,6 +60,8 @@ describe("the brand as the server sends it", () => {
     const defaults: BrandSettings = branding.defaults;
     expect(keys(defaults)).toEqual(keys(settingsKeys));
     expect(defaults.product_name).toBe("SIPhon PBX");
+    // The stock brand gives no dark accent: the dark theme derives one.
+    expect(defaults.accent_dark).toBeNull();
     expect(branding.mark).not.toBeNull();
     expect(keys(branding.mark)).toEqual(keys(markKeys));
     expect(markTypes).toContain(branding.mark.content_type);

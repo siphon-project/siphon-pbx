@@ -1,4 +1,5 @@
-// Who is signed in, and the ways to change the password, set up two-step sign-in, manage passkeys or leave.
+// Who is signed in, and the ways to change the password, set up two-step sign-in, manage passkeys, choose
+// the theme or leave.
 // An organisation's app and the operator console show it at the foot of the sidebar. The flow editor has
 // no sidebar, so it opens the same actions from a button in its top bar.
 
@@ -6,6 +7,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { PasskeysApi, SecondFactorApi } from "../api/client";
 import { avatarTint, initials } from "../format";
+import { THEMES, setTheme, useTheme } from "../theme";
 import { ChangePassword } from "./ChangePassword";
 import { Icon, type IconName } from "./Icon";
 import { Passkeys } from "./Passkeys";
@@ -79,39 +81,67 @@ function useAccountActions(account: Account): {
   };
 }
 
+/** The theme as three choices side by side, the one in use marked. Compact, the sidebar's: icons only, each
+ *  named for a screen reader and on hover. */
+export function ThemePicker({ compact = false }: { compact?: boolean }) {
+  const theme = useTheme();
+  return (
+    <div className={compact ? "seg theme-picker compact" : "seg theme-picker"} role="radiogroup" aria-label="Theme">
+      {THEMES.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          role="radio"
+          aria-checked={theme === option.value}
+          aria-label={compact ? `${option.label} theme` : undefined}
+          title={compact ? `${option.label} theme` : undefined}
+          className={theme === option.value ? "on" : undefined}
+          onClick={() => setTheme(option.value)}
+        >
+          <Icon name={option.icon} size={14} />
+          {compact ? null : option.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function SignedIn(account: Account) {
   const { leaving, settings, signOut, dialog } = useAccountActions(account);
 
   return (
-    <div className="signed-in">
-      <span className="avatar" style={avatarTint(account.email)}>
-        {initials(account.name)}
-      </span>
-      <span className="who">
-        <span className="name" title={account.name}>
-          {account.name}
+    <>
+      <div className="signed-in">
+        <span className="avatar" style={avatarTint(account.email)}>
+          {initials(account.name)}
         </span>
-        <span className="email" title={account.email}>
-          {account.email}
+        <span className="who">
+          <span className="name" title={account.name}>
+            {account.name}
+          </span>
+          <span className="email" title={account.email}>
+            {account.email}
+          </span>
         </span>
-      </span>
-      <span className="actions">
-        {[...settings, signOut].map((action) => (
-          <button
-            key={action.label}
-            className="ghost"
-            type="button"
-            title={action.label}
-            aria-label={action.label}
-            disabled={leaving}
-            onClick={action.run}
-          >
-            <Icon name={action.icon} />
-          </button>
-        ))}
-      </span>
-      {dialog}
-    </div>
+        <span className="actions">
+          {[...settings, signOut].map((action) => (
+            <button
+              key={action.label}
+              className="ghost"
+              type="button"
+              title={action.label}
+              aria-label={action.label}
+              disabled={leaving}
+              onClick={action.run}
+            >
+              <Icon name={action.icon} />
+            </button>
+          ))}
+        </span>
+        {dialog}
+      </div>
+      <ThemePicker compact />
+    </>
   );
 }
 
@@ -180,6 +210,8 @@ export function AccountMenu(account: Account) {
               {action.label}
             </button>
           ))}
+          <span className="account-divider" />
+          <ThemePicker />
           <span className="account-divider" />
           <button className="account-action" type="button" onClick={() => pick(signOut)}>
             <Icon name={signOut.icon} />

@@ -8,6 +8,8 @@ export interface StatusBrand {
   product_name: string;
   /** `#rrggbb`, readable under white text. */
   accent: string;
+  /** The dark theme's accent, readable under dark text and on the dark surfaces; `null` derives it. */
+  accent_dark: string | null;
   gradient_start: string;
   gradient_end: string;
   /** Whether `/api/v1/brand/mark` serves a mark; ask for it with `revision`, which counts every change. */
@@ -29,6 +31,9 @@ export interface BrandSettings {
   product_name: string;
   /** `#rrggbb`; refused unless white text on it reaches 4.5:1. */
   accent: string;
+  /** `#rrggbb` for the dark theme, refused unless it reaches 4.5:1 against the dark theme's text on it and
+   *  its surfaces; `null` or empty derives it from `accent`. */
+  accent_dark: string | null;
   gradient_start: string;
   gradient_end: string;
   /** What siphon-sip calls itself in `Server` and `User-Agent`: SIP's product grammar, no scanner signature. */

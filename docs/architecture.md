@@ -788,10 +788,19 @@ to the stylesheet and page it comes from by a test.
   served at `/api/v1/brand/mark` and as `/favicon.svg` with `nosniff` and a `sandbox` content security
   policy that allows nothing but inline style, so script in an SVG runs nowhere, opened directly or not.
 - **No flash of the stock look.** `index.html` is rendered per request with the brand's name as its
-  (escaped) title and an inline style setting `--accent`, `--tube-start`, `--tube-end` and `--tube`, so the
-  first paint is already the brand's. The app reads the same values from `/api/v1/status`, which carries
-  them on the operator address and an organisation's hostnames. A host that is no site gets no brand from
-  the status, and its page's title names no product, not even the stock one.
+  (escaped) title and an inline style setting `--brand-accent`, `--tube-start`, `--tube-end` and `--tube`
+  (and `--brand-accent-dark` when one is given), so the first paint is already the brand's. The app reads
+  the same values from `/api/v1/status`, which carries them on the operator address and an organisation's
+  hostnames. A host that is no site gets no brand from the status, and its page's title names no product,
+  not even the stock one.
+- **Light, dark or the system's.** Each theme is a set of tokens in `app.css`: the light one on `:root`, the
+  dark one under `[data-theme="dark"]` and, for a reader who left it to the system, under
+  `prefers-color-scheme: dark` (two identical bodies, held identical by a test). The reader's choice is kept
+  in their browser (`siphon-pbx:theme`) and set on `<html>` by `/theme.js`, a same-origin script in the head
+  that runs before the page paints, so a dark reader sees no flash of light. The dark accent is the brand's
+  `accent_dark`, checked for 4.5:1 against the dark text on it and against the dark surfaces, or, when none is
+  given, the light accent mixed with 65% white in OKLab, which reaches 4.5:1 for every accent the server
+  takes. A QR code stays dark on light in both.
 - Every change is an operator's, recorded in the machine's own audit log.
 
 ## First start
