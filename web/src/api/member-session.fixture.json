@@ -1,4 +1,6 @@
 {
+  "default_locale": null,
+  "locale": null,
   "organisation": {
     "name": "Example Office",
     "time_zone": "Europe/Amsterdam"

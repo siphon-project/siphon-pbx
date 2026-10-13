@@ -12,6 +12,7 @@ use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::branding::{self, PublicBrand};
 use siphon_pbx_core::instances::{self, Instance};
 use siphon_pbx_core::invites::{self, InviteDetails};
+use siphon_pbx_core::locale::{self, Locale};
 use siphon_pbx_core::migrate::latest_version;
 use siphon_pbx_core::organisation::{self, Organisation};
 use siphon_pbx_core::second_factor::SignedIn as SignInAttempt;
@@ -110,6 +111,11 @@ pub struct Me {
     /// organisation this is and when the session ends, and offers the way out of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     view: Option<ViewInfo>,
+    /// The language the signed-in user chose, or null when they have not (and always for an operator
+    /// acting as the organisation, who has no account in it).
+    locale: Option<Locale>,
+    /// The language the organisation's people see until they choose one, or null when it has not said.
+    default_locale: Option<Locale>,
 }
 
 /// The signed-in user as the app sees them: who they are, their role, and the extensions they hold, which
@@ -156,10 +162,14 @@ async fn me(state: &AppState, tenant: &TenantId, token: &str) -> ApiResult<Me> {
     let organisation = organisation::get(&state.database, &user.tenant_id).await?;
     let extensions =
         users::held_extensions(&state.database, &user.tenant_id, &user.user_id).await?;
+    let locale = locale::user(&state.database, &user).await?;
+    let default_locale = locale::organisation_default(&state.database, &user.tenant_id).await?;
     Ok(Me {
         user: Some(MeUser { user, extensions }),
         organisation,
         view: None,
+        locale,
+        default_locale,
     })
 }
 
@@ -263,6 +273,8 @@ pub async fn session(
                 operator: viewing.operator.name,
                 expires_at: viewing.expires_at,
             }),
+            locale: None,
+            default_locale: locale::organisation_default(&state.database, &tenant).await?,
         }));
     }
     Err(ApiError::unauthorized())
@@ -291,6 +303,7 @@ pub async fn exchange_view(
             )
         })?;
     let organisation = organisation::get(&state.database, &tenant).await?;
+    let default_locale = locale::organisation_default(&state.database, &tenant).await?;
     let cookie = start_cookie(
         view_cookie(state.secure_cookies),
         &started.token,
@@ -306,6 +319,8 @@ pub async fn exchange_view(
                 operator: started.operator.name,
                 expires_at: started.expires_at,
             }),
+            locale: None,
+            default_locale,
         }),
     )
         .into_response())
@@ -328,6 +343,42 @@ pub async fn change_password(
         }
         PasswordChanged::WrongCurrentPassword => Err(ApiError::wrong_current_password()),
     }
+}
+
+/// A language, or null to clear the choice and fall back to the next one in line.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocaleChoice {
+    pub locale: Option<Locale>,
+}
+
+/// Choose the language the signed-in user sees, or clear the choice with a null. A user of either role
+/// chooses their own; an operator acting as the organisation has no account here to choose for.
+pub async fn set_own_locale(
+    State(state): State<AppState>,
+    SignedIn(user): SignedIn,
+    ApiJson(body): ApiJson<LocaleChoice>,
+) -> ApiResult<Json<LocaleChoice>> {
+    let locale = locale::set_user(&state.database, &user, body.locale).await?;
+    Ok(Json(LocaleChoice { locale }))
+}
+
+/// Set the language the organisation's people see until they choose one, or clear it with a null. An
+/// organisation setting, so an administrator's (or an operator acting as the organisation); a member is
+/// refused. Every one of its people reads it from their session, which is why it has no route of its own.
+pub async fn set_default_locale(
+    State(state): State<AppState>,
+    acting: Acting,
+    ApiJson(body): ApiJson<LocaleChoice>,
+) -> ApiResult<Json<LocaleChoice>> {
+    let locale = locale::set_organisation_default(
+        &state.database,
+        acting.audit_actor(),
+        acting.organisation(),
+        body.locale,
+    )
+    .await?;
+    Ok(Json(LocaleChoice { locale }))
 }
 
 /// The organisation's settings.

@@ -45,11 +45,12 @@ describe("what the app offers", () => {
 
   it("shows an operator acting as the organisation what an administrator sees, and a member what is theirs", () => {
     const organisation = { name: "Example Office", time_zone: "Europe/Amsterdam" };
+    const languages = { locale: null, default_locale: null };
     const user = { user_id: "0f3a", name: "Sam Carter", email: "sam@example.com", extensions: ["201"] };
-    const viewing: Me = { organisation, view: { operator: "Robin Hale", expires_at: "2026-09-29T12:00:00Z" } };
+    const viewing: Me = { ...languages, organisation, view: { operator: "Robin Hale", expires_at: "2026-09-29T12:00:00Z" } };
     expect(roleOf(viewing)).toBe("admin");
-    expect(roleOf({ organisation, user: { ...user, role: "member" } })).toBe("member");
-    expect(roleOf({ organisation, user: { ...user, role: "admin" } })).toBe("admin");
+    expect(roleOf({ ...languages, organisation, user: { ...user, role: "member" } })).toBe("member");
+    expect(roleOf({ ...languages, organisation, user: { ...user, role: "admin" } })).toBe("admin");
   });
 
   it("reads a member from the session the server really sends", () => {

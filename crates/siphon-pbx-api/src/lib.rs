@@ -185,6 +185,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(routes::system::sign_out),
         )
         .route("/session/password", put(routes::system::change_password))
+        .route("/session/locale", put(routes::system::set_own_locale))
         .route(
             "/session/second-factor",
             get(routes::second_factor::status)
@@ -252,6 +253,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/operator/session/password",
             put(routes::operator::change_password),
+        )
+        .route(
+            "/operator/session/locale",
+            put(routes::operator::set_own_locale),
         )
         .route(
             "/operator/session/second-factor",
@@ -401,6 +406,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/organisation",
             get(routes::system::organisation).put(routes::system::update_organisation),
+        )
+        .route(
+            "/organisation/default-locale",
+            put(routes::system::set_default_locale),
         )
         .route(
             "/organisation/dialling-plan",

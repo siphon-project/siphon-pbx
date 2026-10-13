@@ -1,6 +1,7 @@
 // The one way the UI talks to siphon-pbx: the same public API an integration uses.
 
 import type { Flow } from "../flow/model";
+import type { Locale } from "../i18n";
 import type {
   AiModel,
   AiModelSettings,
@@ -47,6 +48,7 @@ import type {
   MailboxSettings,
   MailTestSent,
   MailTransport,
+  LocaleChoice,
   MailTransportSettings,
   MakeLiveOutcome,
   Me,
@@ -277,10 +279,14 @@ export const api = {
   /** Ends every other session of the account; this one goes on. A wrong current password is a 403. */
   changePassword: (currentPassword: string, newPassword: string) =>
     put<null>("/session/password", { current_password: currentPassword, new_password: newPassword }),
+  /** Choose the language the signed-in user sees, or null to clear the choice. */
+  setLocale: (locale: Locale | null) => put<LocaleChoice>("/session/locale", { locale }),
   organisation: {
     get: () => get<Organisation>("/organisation"),
     update: (organisation: Organisation) => put<Organisation>("/organisation", organisation),
     diallingPlan: () => get<DiallingPlanState>("/organisation/dialling-plan"),
+    /** An administrator's: a member is refused with `admin_only`. */
+    setDefaultLocale: (locale: Locale | null) => put<LocaleChoice>("/organisation/default-locale", { locale }),
     outboundFlow: () => get<OutboundFlowState>("/organisation/outbound-flow"),
     setOutboundFlow: (flow_id: string | null) =>
       put<OutboundFlowState>("/organisation/outbound-flow", { flow_id }),
@@ -351,6 +357,8 @@ export const api = {
     passkeys: passkeys("/operator/session"),
     changePassword: (currentPassword: string, newPassword: string) =>
       put<null>("/operator/session/password", { current_password: currentPassword, new_password: newPassword }),
+    /** Choose the language the signed-in operator sees, or null to clear the choice. */
+    setLocale: (locale: Locale | null) => put<LocaleChoice>("/operator/session/locale", { locale }),
     organisations: {
       list: () => get<OrganisationRecord[]>("/operator/organisations"),
       get: (id: string) => get<OrganisationRecord>(`/operator/organisations/${segment(id)}`),

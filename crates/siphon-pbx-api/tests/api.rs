@@ -16425,3 +16425,115 @@ async fn the_brand_is_the_shape_the_web_app_reads() {
     );
     test.finish().await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn each_person_chooses_their_own_language_and_an_administrator_the_organisations() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let mut member = invite_and_join(&mut office, "sam@example.com", "Sam Carter", "member").await;
+
+    // Nobody has chosen yet, and the session says so rather than claiming English.
+    let session = office.get("/api/v1/session").await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+    assert_eq!(session.body["locale"], Value::Null);
+    assert_eq!(session.body["default_locale"], Value::Null);
+
+    // A user of either role chooses their own, and it is theirs alone.
+    for person in [&mut office, &mut member] {
+        let chosen = person
+            .json("PUT", "/api/v1/session/locale", json!({ "locale": "nl" }))
+            .await;
+        assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
+        assert_eq!(chosen.body["locale"], "nl");
+    }
+    let cleared = member
+        .json("PUT", "/api/v1/session/locale", json!({ "locale": null }))
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(office.get("/api/v1/session").await.body["locale"], "nl");
+    assert_eq!(
+        member.get("/api/v1/session").await.body["locale"],
+        Value::Null
+    );
+    // A language the app has no text for is refused, and the choice stays as it was.
+    let unknown = office
+        .json("PUT", "/api/v1/session/locale", json!({ "locale": "fr" }))
+        .await;
+    assert!(unknown.status.is_client_error(), "{}", unknown.body);
+    assert_eq!(office.get("/api/v1/session").await.body["locale"], "nl");
+
+    // The organisation's default is an administrator's. A member is refused on the very path the
+    // administrator then uses, so the refusal is not a route that does not exist.
+    let refused = member
+        .json(
+            "PUT",
+            "/api/v1/organisation/default-locale",
+            json!({ "locale": "nl" }),
+        )
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "admin_only")
+    );
+    let set = office
+        .json(
+            "PUT",
+            "/api/v1/organisation/default-locale",
+            json!({ "locale": "nl" }),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["locale"], "nl");
+    // Every one of its people now reads it from their session, the member included.
+    assert_eq!(
+        member.get("/api/v1/session").await.body["default_locale"],
+        "nl"
+    );
+
+    // An operator chooses their own at the operator address, apart from anybody's in an organisation.
+    assert_eq!(
+        operator.get("/api/v1/operator/session").await.body["locale"],
+        Value::Null
+    );
+    let mine = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/session/locale",
+            json!({ "locale": "en" }),
+        )
+        .await;
+    assert_eq!(mine.status, StatusCode::OK, "{}", mine.body);
+    assert_eq!(
+        operator.get("/api/v1/operator/session").await.body["locale"],
+        "en"
+    );
+    assert_eq!(office.get("/api/v1/session").await.body["locale"], "nl");
+
+    // Acting as the organisation, the operator has no account in it to choose for, while the
+    // organisation's default stays an ordinary change they may make, recorded against them.
+    let id = organisation_id(&mut operator, "office.test").await;
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let own = inside
+        .json("PUT", "/api/v1/session/locale", json!({ "locale": "en" }))
+        .await;
+    assert_eq!(
+        (own.status, error_code(&own)),
+        (StatusCode::FORBIDDEN, "no_account_in_a_view")
+    );
+    let viewed = inside.get("/api/v1/session").await;
+    assert_eq!(viewed.body["locale"], Value::Null);
+    assert_eq!(viewed.body["default_locale"], "nl");
+    let changed = inside
+        .json(
+            "PUT",
+            "/api/v1/organisation/default-locale",
+            json!({ "locale": null }),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(
+        office.get("/api/v1/session").await.body["default_locale"],
+        Value::Null
+    );
+    test.finish().await.expect("cleanup");
+}

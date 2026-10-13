@@ -480,6 +480,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0051_brand_assets.sql"),
     },
+    // Expanding: three nullable columns naming a language, which no older release reads.
+    Migration {
+        version: 52,
+        name: "locales",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0052_locales.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

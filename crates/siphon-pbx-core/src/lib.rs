@@ -35,6 +35,7 @@ pub mod invite_email;
 pub mod invites;
 pub mod linphone;
 pub mod live_calls;
+pub mod locale;
 pub mod mail;
 pub mod mailboxes;
 pub mod message_waiting;

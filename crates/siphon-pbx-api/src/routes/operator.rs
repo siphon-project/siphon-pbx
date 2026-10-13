@@ -12,6 +12,7 @@ use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::hostnames::{self, Hostname};
 use siphon_pbx_core::invite_email::{self, Emailed, Invited};
+use siphon_pbx_core::locale::{self, Locale};
 use siphon_pbx_core::operators::{
     self, JoiningOperator, NewOperator, OPERATOR_SESSION_LIFETIME, OperatorInviteDetails,
     OperatorRecord, SessionOperator,
@@ -24,6 +25,7 @@ use siphon_pbx_core::{Error, OperatorId, TenantId, invites, is_uuid, views};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::second_factor;
+use crate::routes::system::LocaleChoice;
 use crate::session::{
     ApiJson, CurrentOperator, end_cookie, operator_cookie, start_cookie, token, with_cookie,
 };
@@ -39,6 +41,15 @@ pub struct SetupBody {
 #[derive(Serialize)]
 pub struct Me {
     operator: SessionOperator,
+    /// The language the operator chose, or null when they have not.
+    locale: Option<Locale>,
+}
+
+impl Me {
+    async fn of(state: &AppState, operator: SessionOperator) -> ApiResult<Self> {
+        let locale = locale::operator(&state.database, &operator).await?;
+        Ok(Self { operator, locale })
+    }
 }
 
 /// Create the first operator with the one-time code from the log, and sign them in.
@@ -76,7 +87,8 @@ pub(crate) async fn signed_in(
         OPERATOR_SESSION_LIFETIME,
         state.secure_cookies,
     )?;
-    Ok((status, with_cookie(cookie), Json(Me { operator })).into_response())
+    let me = Me::of(state, operator).await?;
+    Ok((status, with_cookie(cookie), Json(me)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -134,8 +146,21 @@ pub async fn sign_out(
 }
 
 /// The signed-in operator.
-pub async fn session(CurrentOperator(operator): CurrentOperator) -> Json<Me> {
-    Json(Me { operator })
+pub async fn session(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+) -> ApiResult<Json<Me>> {
+    Ok(Json(Me::of(&state, operator).await?))
+}
+
+/// Choose the language the signed-in operator sees, or clear the choice with a null.
+pub async fn set_own_locale(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    ApiJson(body): ApiJson<LocaleChoice>,
+) -> ApiResult<Json<LocaleChoice>> {
+    let locale = locale::set_operator(&state.database, &operator, body.locale).await?;
+    Ok(Json(LocaleChoice { locale }))
 }
 
 /// Change the signed-in operator's own password. Their other sessions end; the one this request was

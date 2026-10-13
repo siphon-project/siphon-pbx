@@ -6,6 +6,7 @@
 // nobody notices. A tile that shows 0 where the answer is "nothing measured this" reads as healthy.
 
 import type { Point, Reading } from "./api/types";
+import { intlTag } from "./i18n";
 
 /** The three states a component's reading can be in, as one word the view switches on. */
 export type ReadingState = "not-configured" | "unavailable" | "read";
@@ -56,7 +57,7 @@ export function metricsAreUninitialised(snapshot: unknown): boolean {
  *
  *  A separate word for the absent case rather than a zero, because that is the whole point. */
 export function count(value: number | null): string {
-  return value === null ? "—" : value.toLocaleString("en-GB");
+  return value === null ? "—" : value.toLocaleString(intlTag());
 }
 
 /** A per-mille gauge as a percentage, or nothing. siphon-rtp reports load and CPU in thousandths. */
@@ -189,11 +190,11 @@ export function peak(points: Point[]): number | null {
 /** A rate as the view prints it: two decimals under ten, none over, so a small rate is still readable. */
 export function rate(value: number | null): string {
   if (value === null) return "—";
-  return value >= 10 ? Math.round(value).toLocaleString("en-GB") : value.toFixed(2);
+  return value >= 10 ? Math.round(value).toLocaleString(intlTag()) : value.toLocaleString(intlTag(), { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 /** A log record's time, as hours, minutes and seconds in the browser's own zone. A log is read against the
  *  clock on the wall, so this is deliberately not the organisation's configured zone. */
 export function logTime(timestampMs: number): string {
-  return new Date(timestampMs).toLocaleTimeString("en-GB", { hour12: false });
+  return new Date(timestampMs).toLocaleTimeString(intlTag(), { hour12: false });
 }

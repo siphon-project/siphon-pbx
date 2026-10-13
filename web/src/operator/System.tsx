@@ -34,6 +34,7 @@ import { Confirm } from "../components/Modal";
 import { Empty, Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 import { ago } from "../format";
+import { intlTag } from "../i18n";
 import {
   branchTone,
   callTone,
@@ -448,7 +449,7 @@ export function SystemPage() {
                     The last {pbxLog.capacity} lines this process logged, held in memory. A restart empties
                     it, and it holds whatever the process's own log level admits.
                     {pbxLog.dropped > 0
-                      ? ` ${pbxLog.dropped.toLocaleString("en-GB")} older lines have been dropped to make room.`
+                      ? ` ${pbxLog.dropped.toLocaleString(intlTag())} older lines have been dropped to make room.`
                       : ""}
                   </p>
                   <Log records={pbxLog.records} />
@@ -477,7 +478,7 @@ export function SystemPage() {
                           <div className="notice warn">
                             <Icon name="warning" />
                             <span>
-                              siphon-sip is holding {log.retained.toLocaleString("en-GB")} lines, more than
+                              siphon-sip is holding {log.retained.toLocaleString(intlTag())} lines, more than
                               siphon-pbx reads in one page, so the oldest of them are not shown.
                             </span>
                           </div>
@@ -487,7 +488,7 @@ export function SystemPage() {
                             level rather than that nothing happened. */}
                         <span className="faint" style={{ fontSize: 11.5 }}>
                           siphon-sip is keeping {log.retained_level} and above, up to {sipLog.capacity}{" "}
-                          lines; it holds {log.retained.toLocaleString("en-GB")} now.
+                          lines; it holds {log.retained.toLocaleString(intlTag())} now.
                           {log.streams > 0
                             ? ` ${log.streams} live tail${log.streams === 1 ? "" : "s"} attached to it right now.`
                             : ""}

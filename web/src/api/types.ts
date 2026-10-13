@@ -1,3 +1,4 @@
+import type { Locale } from "../i18n";
 // Response and request shapes of /api/v1, as the Rust handlers serialize them.
 
 import type { Flow, NumberRange, RejectCause } from "../flow/model";
@@ -185,6 +186,16 @@ export interface Me {
   organisation: Organisation;
   /** Present when an operator is acting as this organisation, for the banner and the carve-outs. */
   view?: ViewInfo;
+  /** The language the signed-in user chose, or null when they have not (always, for an operator acting as
+   *  the organisation). */
+  locale: Locale | null;
+  /** The language the organisation's people see until they choose one, or null when it has not said. */
+  default_locale: Locale | null;
+}
+
+/** A language, or null to clear a choice and fall back to the next one in line. */
+export interface LocaleChoice {
+  locale: Locale | null;
 }
 
 /** Who is acting as an organisation from the operator console, and until when. */
@@ -208,6 +219,8 @@ export interface Operator {
 
 export interface OperatorMe {
   operator: Operator;
+  /** The language the operator chose, or null when they have not. */
+  locale: Locale | null;
 }
 
 /** One operator, as the list of operators shows them. All operators are equal. */

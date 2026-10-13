@@ -12,11 +12,12 @@ import { Passkeys } from "../components/Passkeys";
 import { toast, toastError } from "../components/Toasts";
 import { TwoStepSignIn } from "../components/TwoStepSignIn";
 import { avatarTint, initials } from "../format";
+import { type Locale, LOCALES, isLocale, t } from "../i18n";
 import { describeInstanceDefault } from "../mail";
 import { timeZones } from "../timezones";
 import { useViewing, whyReadOnly } from "../view";
 
-export function Settings({ me }: { me: Me }) {
+export function Settings({ me, onDefaultLocale }: { me: Me; onDefaultLocale: (locale: Locale | null) => void }) {
   const [organisation, setOrganisation] = useState<Organisation>(me.organisation);
   const [saved, setSaved] = useState<Organisation>(me.organisation);
   const [system, setSystem] = useState<OrganisationSystem | null>(null);
@@ -74,6 +75,8 @@ export function Settings({ me }: { me: Me }) {
                 </button>
               </div>
             </div>
+
+            <DefaultLanguage current={me.default_locale} onSaved={onDefaultLocale} />
 
             <DiallingPlan />
 
@@ -138,6 +141,44 @@ export function Settings({ me }: { me: Me }) {
       {twoStep ? <TwoStepSignIn secondFactor={api.secondFactor} onClose={() => setTwoStep(false)} /> : null}
       {managingPasskeys ? <Passkeys passkeys={api.passkeys} onClose={() => setManagingPasskeys(false)} /> : null}
     </>
+  );
+}
+
+/** The language the organisation's people see until they choose one. Saved as soon as it is picked, and
+ *  the page follows it at once for anybody who has not chosen a language of their own. */
+function DefaultLanguage({ current, onSaved }: { current: Locale | null; onSaved: (locale: Locale | null) => void }) {
+  const [busy, setBusy] = useState(false);
+
+  const choose = async (value: string) => {
+    const locale = isLocale(value) ? value : null;
+    setBusy(true);
+    try {
+      const saved = await api.organisation.setDefaultLocale(locale);
+      onSaved(saved.locale);
+      toast(t("settings.language.saved"));
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card panel stack">
+      <div className="panel-head">
+        <h2>{t("settings.language.title")}</h2>
+      </div>
+      <Field label={t("settings.language.label")} hint={t("settings.language.hint")}>
+        <select className="select" value={current ?? ""} disabled={busy} onChange={(event) => void choose(event.target.value)}>
+          <option value="">{t("settings.language.browser")}</option>
+          {LOCALES.map((locale) => (
+            <option key={locale} value={locale}>
+              {t(`locale.name.${locale}`)}
+            </option>
+          ))}
+        </select>
+      </Field>
+    </div>
   );
 }
 

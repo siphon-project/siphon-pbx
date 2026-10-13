@@ -1334,12 +1334,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // for its media, the feature codes an organisation's own phones may dial, and where a call's audio
     // is sent to be transcribed, the parts a recorded call's audio is kept in, whether that
     // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
-    // may be set up for, the deployment's brand, its dark accent and its files. No mailbox reads any of them.
+    // may be set up for, the deployment's brand, its dark accent and its files, and the language each
+    // person sees. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51,
+            45, 46, 47, 48, 49, 50, 51, 52,
         ]
     );
     drop(connection);
@@ -3387,12 +3388,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // media, the feature codes an organisation's own phones may dial, and where a call's audio is
         // sent to be transcribed, the parts a recorded call's audio is kept in, whether that
         // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
-        // may be set up for, the deployment's brand, its dark accent and its files, none of which a capture reads.
+        // may be set up for, the deployment's brand, its dark accent and its files, and the language each
+        // person sees, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51,
+                48, 49, 50, 51, 52,
             ]
         );
     }
@@ -21324,5 +21326,114 @@ async fn each_of_the_brands_files_is_kept_beside_the_others_and_every_change_is_
             ),
         ]
     );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_user_an_operator_and_an_organisation_each_keep_their_own_language() {
+    use siphon_pbx_core::locale::{self, Locale};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let operator = the_operator(&test).await;
+
+    // Nobody has chosen: every one reads back none, so the app falls back on its own.
+    assert_eq!(
+        locale::user(database, &administrator).await.expect("user"),
+        None
+    );
+    assert_eq!(
+        locale::operator(database, &operator)
+            .await
+            .expect("operator"),
+        None
+    );
+    assert_eq!(
+        locale::organisation_default(database, &tenant)
+            .await
+            .expect("organisation"),
+        None
+    );
+
+    locale::set_user(database, &administrator, Some(Locale::Nl))
+        .await
+        .expect("set user");
+    locale::set_organisation_default(
+        database,
+        Actor::User(&administrator),
+        &tenant,
+        Some(Locale::Nl),
+    )
+    .await
+    .expect("set organisation");
+    assert_eq!(
+        locale::user(database, &administrator).await.expect("user"),
+        Some(Locale::Nl)
+    );
+    assert_eq!(
+        locale::organisation_default(database, &tenant)
+            .await
+            .expect("organisation"),
+        Some(Locale::Nl)
+    );
+    // The operator's is their own: neither the user's nor the organisation's choice reached it.
+    assert_eq!(
+        locale::operator(database, &operator)
+            .await
+            .expect("operator"),
+        None
+    );
+    locale::set_operator(database, &operator, Some(Locale::En))
+        .await
+        .expect("set operator");
+    assert_eq!(
+        locale::operator(database, &operator)
+            .await
+            .expect("operator"),
+        Some(Locale::En)
+    );
+    // Clearing a choice goes back to none, not to English.
+    locale::set_user(database, &administrator, None)
+        .await
+        .expect("clear");
+    assert_eq!(
+        locale::user(database, &administrator).await.expect("user"),
+        None
+    );
+
+    // The organisation's default is recorded against whoever set it.
+    let connection = database.get().await.expect("connection");
+    let recorded: i64 = connection
+        .query_one(
+            "SELECT count(*) FROM audit_log WHERE tenant_id = $1::text::uuid
+               AND action = 'organisation.default_locale_set' AND subject = 'nl'
+               AND actor_kind = 'user'",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("audit")
+        .get(0);
+    assert_eq!(recorded, 1);
+
+    // The database refuses a language the release has no text for, on all three columns, while the same
+    // statement naming a language it has goes through.
+    for (table, column) in [
+        ("users", "locale"),
+        ("operators", "locale"),
+        ("tenants", "default_locale"),
+    ] {
+        let accepted = connection
+            .execute(&format!("UPDATE {table} SET {column} = 'nl'"), &[])
+            .await;
+        assert!(
+            accepted.is_ok(),
+            "{table}.{column} refused nl: {accepted:?}"
+        );
+        let refused = connection
+            .execute(&format!("UPDATE {table} SET {column} = 'fr'"), &[])
+            .await;
+        assert!(refused.is_err(), "{table}.{column} took fr");
+    }
+    drop(connection);
     test.finish().await.expect("cleanup");
 }

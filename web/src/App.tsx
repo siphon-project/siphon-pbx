@@ -16,6 +16,7 @@ import { type Account, SignedIn, endSession } from "./components/SignedIn";
 import { Toasts } from "./components/Toasts";
 import { ViewBanner } from "./components/ViewBanner";
 import { allowDirectory, clearDirectory, useDirectory } from "./directory";
+import { type Locale, browserLanguages, resolveLocale, setLocale, useLocale } from "./i18n";
 import { FlowEditor } from "./editor/FlowEditor";
 import { Console } from "./operator/Console";
 import { OperatorJoin } from "./operator/OperatorJoin";
@@ -53,11 +54,22 @@ type Boot =
   | { state: "operator-setup"; code: string }
   | { state: "operator-signed-out" }
   | { state: "operator-join"; token: string }
-  | { state: "operator"; operator: Operator }
+  | { state: "operator"; operator: Operator; locale: Locale | null }
   | { state: "invite"; token: string }
   | { state: "join"; token: string }
   | { state: "signed-out" }
   | { state: "signed-in"; me: Me };
+
+/** The language a screen speaks: the signed-in person's own choice, then a user's organisation's default,
+ *  then what the browser asks for, then English. Before anybody signs in, only the browser has a say. */
+function localeOf(boot: Boot): Locale {
+  const browser = browserLanguages();
+  if (boot.state === "signed-in") {
+    return resolveLocale({ choice: boot.me.locale, organisationDefault: boot.me.default_locale, browser });
+  }
+  if (boot.state === "operator") return resolveLocale({ choice: boot.locale, browser });
+  return resolveLocale({ browser });
+}
 
 /** Who a session probe finds signed in, or null when there is no valid session. */
 async function signedInAs<T>(load: () => Promise<T>): Promise<T | null> {
@@ -72,6 +84,16 @@ async function signedInAs<T>(load: () => Promise<T>): Promise<T | null> {
 export function App() {
   const [boot, setBoot] = useState<Boot>({ state: "loading" });
   const [release, setRelease] = useState("");
+  // Everything the app renders follows the language: the root renders again when it changes, and so does
+  // every component below it.
+  useLocale();
+  useEffect(() => setLocale(localeOf(boot)), [boot]);
+
+  /** A user's language changed, theirs or their organisation's: the session keeps it, and the screen
+   *  speaks whatever that now resolves to. */
+  const languagesChanged = useCallback((change: Partial<Pick<Me, "locale" | "default_locale">>) => {
+    setBoot((current): Boot => (current.state === "signed-in" ? { state: "signed-in", me: { ...current.me, ...change } } : current));
+  }, []);
 
   /** Into the organisation's app as `me`. Whether the directory may load is settled here, before any page
    *  that reads it renders: a member's would only be refused. */
@@ -124,7 +146,7 @@ export function App() {
         }
         case "operator": {
           const signedIn = await signedInAs(api.operator.me);
-          setBoot(signedIn ? { state: "operator", operator: signedIn.operator } : { state: "operator-signed-out" });
+          setBoot(signedIn ? { state: "operator", operator: signedIn.operator, locale: signedIn.locale } : { state: "operator-signed-out" });
           break;
         }
         case "organisation": {
@@ -179,7 +201,8 @@ export function App() {
       body = <UnknownSite />;
       break;
     case "operator-setup":
-      body = <OperatorSetup code={boot.code} onDone={(operator) => setBoot({ state: "operator", operator })} />;
+      // A new account has chosen no language yet.
+      body = <OperatorSetup code={boot.code} onDone={(operator) => setBoot({ state: "operator", operator, locale: null })} />;
       break;
     case "operator-signed-out":
       body = (
@@ -189,17 +212,17 @@ export function App() {
           signIn={async (email, password) => {
             const answer = await api.operator.signIn(email, password);
             if (isSecondFactorAsked(answer)) return answer.second_factor;
-            setBoot({ state: "operator", operator: answer.operator });
+            setBoot({ state: "operator", operator: answer.operator, locale: answer.locale });
             return null;
           }}
           completeSignIn={async (pending, step) => {
-            const { operator } = await api.operator.completeSignIn(pending, step);
-            setBoot({ state: "operator", operator });
+            const { operator, locale } = await api.operator.completeSignIn(pending, step);
+            setBoot({ state: "operator", operator, locale });
           }}
           passkeyOptions={api.operator.passkeySignInOptions}
           signInWithPasskey={async (credential) => {
-            const { operator } = await api.operator.signInWithPasskey(credential);
-            setBoot({ state: "operator", operator });
+            const { operator, locale } = await api.operator.signInWithPasskey(credential);
+            setBoot({ state: "operator", operator, locale });
           }}
         />
       );
@@ -209,7 +232,7 @@ export function App() {
         <OperatorJoin
           token={boot.token}
           onDone={(operator) => {
-            setBoot({ state: "operator", operator });
+            setBoot({ state: "operator", operator, locale: null });
             navigate("/organisations", { replace: true });
           }}
           onSignIn={() => {
@@ -220,7 +243,15 @@ export function App() {
       );
       break;
     case "operator":
-      body = <Console operator={boot.operator} release={release} onSignedOut={() => setBoot({ state: "operator-signed-out" })} />;
+      body = (
+        <Console
+          operator={boot.operator}
+          locale={boot.locale}
+          onLocale={(locale) => setBoot((current): Boot => (current.state === "operator" ? { ...current, locale } : current))}
+          release={release}
+          onSignedOut={() => setBoot({ state: "operator-signed-out" })}
+        />
+      );
       break;
     case "invite":
       body = <SetupWizard token={boot.token} onDone={signedIn} onSignIn={() => setBoot({ state: "signed-out" })} />;
@@ -250,6 +281,7 @@ export function App() {
         <Shell
           me={boot.me}
           release={release}
+          onLanguages={languagesChanged}
           onSignedOut={() => {
             clearDirectory();
             setBoot({ state: "signed-out" });
@@ -266,7 +298,17 @@ export function App() {
   );
 }
 
-function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSignedOut: () => void }) {
+function Shell({
+  me,
+  release,
+  onLanguages,
+  onSignedOut,
+}: {
+  me: Me;
+  release: string;
+  onLanguages: (change: Partial<Pick<Me, "locale" | "default_locale">>) => void;
+  onSignedOut: () => void;
+}) {
   const { path } = useLocation();
   const directory = useDirectory();
   // Every hook this component has runs before the full-screen editor is returned below. React counts
@@ -302,6 +344,11 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
         changePassword: api.changePassword,
         secondFactor: api.secondFactor,
         passkeys: api.passkeys,
+        language: {
+          chosen: me.locale,
+          automatic: "user",
+          choose: async (locale) => onLanguages({ locale: (await api.setLocale(locale)).locale }),
+        },
         onSignedOut,
       }
     : null;
@@ -332,7 +379,8 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   else if (path.startsWith("/voice-bots")) page = <VoiceBots />;
   else if (path.startsWith("/transcription")) page = <Transcription />;
   else if (path.startsWith("/tokens")) page = <Tokens />;
-  else if (path.startsWith("/settings")) page = <Settings me={me} />;
+  else if (path.startsWith("/settings"))
+    page = <Settings me={me} onDefaultLocale={(default_locale) => onLanguages({ default_locale })} />;
   else page = <Flows />;
 
   return (

@@ -5,6 +5,7 @@ import { type ReactNode, useEffect } from "react";
 import { api } from "../api/client";
 import type { Operator } from "../api/types";
 import { Brand } from "../components/Brand";
+import type { Locale } from "../i18n";
 import { Icon, type IconName } from "../components/Icon";
 import { SignedIn } from "../components/SignedIn";
 import { Link, match, navigate, useLocation } from "../router";
@@ -25,7 +26,20 @@ const SECTIONS: { to: string; label: string; icon: IconName }[] = [
   { to: "/system", label: "System", icon: "server" },
 ];
 
-export function Console({ operator, release, onSignedOut }: { operator: Operator; release: string; onSignedOut: () => void }) {
+export function Console({
+  operator,
+  locale,
+  onLocale,
+  release,
+  onSignedOut,
+}: {
+  operator: Operator;
+  /** The language the operator chose, or null for their browser's. */
+  locale: Locale | null;
+  onLocale: (locale: Locale | null) => void;
+  release: string;
+  onSignedOut: () => void;
+}) {
   const { path } = useLocation();
 
   useEffect(() => {
@@ -63,6 +77,11 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
             changePassword={api.operator.changePassword}
             secondFactor={api.operator.secondFactor}
             passkeys={api.operator.passkeys}
+            language={{
+              chosen: locale,
+              automatic: "operator",
+              choose: async (chosen) => onLocale((await api.operator.setLocale(chosen)).locale),
+            }}
             onSignedOut={onSignedOut}
           />
           <span>siphon-pbx {release}</span>

@@ -7,10 +7,12 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { PasskeysApi, SecondFactorApi } from "../api/client";
 import { avatarTint, initials } from "../format";
+import { t } from "../i18n";
 import { THEMES, setTheme, useTheme } from "../theme";
 import { ChangePassword } from "./ChangePassword";
 import { HelpLinks } from "./HelpLinks";
 import { Icon, type IconName } from "./Icon";
+import { LanguageDialog, type LanguageChoice } from "./Language";
 import { Passkeys } from "./Passkeys";
 import { toastError } from "./Toasts";
 import { TwoStepSignIn } from "./TwoStepSignIn";
@@ -34,6 +36,8 @@ export interface Account {
   changePassword: (currentPassword: string, newPassword: string) => Promise<unknown>;
   secondFactor: SecondFactorApi;
   passkeys: PasskeysApi;
+  /** The language they see, and the way to choose another. */
+  language: LanguageChoice;
   onSignedOut: () => void;
 }
 
@@ -43,7 +47,7 @@ interface AccountAction {
   run: () => void;
 }
 
-type AccountDialog = "change-password" | "two-step" | "passkeys";
+type AccountDialog = "change-password" | "two-step" | "passkeys" | "language";
 
 /** The account's actions and the dialogs they open. The sidebar and the top bar lay them out each their
  *  own way, and this keeps what they offer the same. */
@@ -61,6 +65,7 @@ function useAccountActions(account: Account): {
   if (opened === "change-password") dialog = <ChangePassword change={account.changePassword} onClose={close} />;
   else if (opened === "two-step") dialog = <TwoStepSignIn secondFactor={account.secondFactor} onClose={close} />;
   else if (opened === "passkeys") dialog = <Passkeys passkeys={account.passkeys} onClose={close} />;
+  else if (opened === "language") dialog = <LanguageDialog language={account.language} onClose={close} />;
 
   return {
     leaving,
@@ -68,6 +73,7 @@ function useAccountActions(account: Account): {
       { label: "Change password", icon: "key", run: () => setOpened("change-password") },
       { label: "Two-step sign-in", icon: "shield", run: () => setOpened("two-step") },
       { label: "Passkeys", icon: "passkey", run: () => setOpened("passkeys") },
+      { label: t("account.language"), icon: "language", run: () => setOpened("language") },
     ],
     signOut: {
       label: "Sign out",

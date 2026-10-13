@@ -27,6 +27,12 @@ All notable changes to siphon-pbx are documented here. The format follows
   is checked for WCAG AA in the tests, which moved a few light-theme shades a step darker to pass (table
   headers, setup step numbers, the idle pill, the start family's label, an invalid time). Migration 0050 is expanding.
 
+- **The groundwork for a Dutch interface.** Every user and operator can choose English or Dutch from the
+  account menu, and an organisation's administrator sets the language its people see until they choose
+  (Settings). Without a choice the app follows the organisation, then the browser, then English. Dates,
+  numbers, relative times and the page's `lang` follow the language; the rest of the text is still
+  English until it is translated area by area. Migration 0052 is expanding.
+
 - **A deployment's brand.** An operator sets the product name, accent, gradient, mark and SIP product
   string at runtime (`/api/v1/operator/branding`), with no rebuild. The status carries the brand on the
   operator address and organisations' hostnames (never on a host that is no site), the page title and
