@@ -27,6 +27,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::api_tokens::{self, TokenGrant};
+use siphon_pbx_core::branding::{self, Brand};
 use siphon_pbx_flow::catalogue::CATALOGUE;
 use siphon_pbx_flow::schema::FLOW_SCHEMA;
 
@@ -104,6 +105,13 @@ enum Era<'a> {
     Legacy,
 }
 
+/// What answers a request: the application's state, and the product name the server goes by, read from
+/// the deployment's brand once per request.
+struct Server<'a> {
+    state: &'a AppState,
+    product_name: &'a str,
+}
+
 /// Serve one MCP message.
 pub async fn handle(
     State(state): State<AppState>,
@@ -115,10 +123,10 @@ pub async fn handle(
         return StatusCode::FORBIDDEN.into_response();
     }
     let grant = match bearer(&headers) {
-        None => return unauthorized(false),
+        None => return challenge(&state, false).await,
         Some(token) => match api_tokens::authenticate(&state.database, &tenant, token).await {
             Ok(Some(grant)) => grant,
-            Ok(None) => return unauthorized(true),
+            Ok(None) => return challenge(&state, true).await,
             Err(error) => return ApiError::from(error).into_response(),
         },
     };
@@ -172,11 +180,21 @@ pub async fn handle(
     };
     tracing::debug!(organisation = %tenant, token = %grant.id, method, "MCP request");
     let params = object.get("params");
+    // Every answer names the server, and the server is called what the deployment's brand calls it. A
+    // brand that cannot be read is the database failing, which every tool would meet too.
+    let brand = match branding::get(&state.database).await {
+        Ok(brand) => brand,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    let server = Server {
+        state: &state,
+        product_name: &brand.product_name,
+    };
     let outcome = match era(params) {
         Ok(Era::Modern(version)) => {
-            modern(&state, &tenant, &grant, &headers, method, params, version).await
+            modern(&server, &tenant, &grant, &headers, method, params, version).await
         }
-        Ok(Era::Legacy) => legacy(&state, &tenant, &grant, &headers, method, params).await,
+        Ok(Era::Legacy) => legacy(&server, &tenant, &grant, &headers, method, params).await,
         Err(failure) => Err(failure),
     };
     match outcome {
@@ -217,19 +235,55 @@ fn too_many_requests(wait: Duration) -> Response {
         .into_response()
 }
 
-/// 401 with the challenge of RFC 6750 section 3, naming the error only when a token was presented.
-fn unauthorized(presented: bool) -> Response {
-    let challenge = if presented {
-        r#"Bearer realm="siphon-pbx", error="invalid_token""#
-    } else {
-        r#"Bearer realm="siphon-pbx""#
+/// The 401 of [`unauthorized`], its realm the deployment's product name.
+///
+/// A brand that cannot be read is logged and the challenge names the stock product instead: the challenge
+/// is what tells a client to present its token, and a 500 in its place would hide that from it. Only an
+/// organisation's hostname reaches this, so the stock name tells nobody anything the site does not.
+async fn challenge(state: &AppState, presented: bool) -> Response {
+    let brand = match branding::get(&state.database).await {
+        Ok(brand) => brand,
+        Err(error) => {
+            tracing::error!(%error, "the brand could not be read; the MCP challenge names the stock product");
+            Brand::stock()
+        }
     };
+    unauthorized(presented, &brand.product_name)
+}
+
+/// `text` as an HTTP quoted-string (RFC 9110 section 5.6.4): in double quotes, with a quote or a
+/// backslash in it escaped.
+fn quoted_string(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for character in text.chars() {
+        if matches!(character, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// 401 with the challenge of RFC 6750 section 3, naming the error only when a token was presented. The
+/// realm is `product_name`; one a header cannot carry (a brand's name holds no control character, so
+/// this is a guard rather than a path) names the stock product.
+fn unauthorized(presented: bool, product_name: &str) -> Response {
+    let realm = |name: &str| {
+        let realm = quoted_string(name);
+        if presented {
+            format!(r#"Bearer realm={realm}, error="invalid_token""#)
+        } else {
+            format!("Bearer realm={realm}")
+        }
+    };
+    let value = HeaderValue::from_str(&realm(product_name))
+        .or_else(|_| HeaderValue::from_str(&realm(branding::DEFAULT_PRODUCT_NAME)))
+        .unwrap_or_else(|_| HeaderValue::from_static("Bearer"));
     (
         StatusCode::UNAUTHORIZED,
-        [(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static(challenge),
-        )],
+        [(header::WWW_AUTHENTICATE, value)],
     )
         .into_response()
 }
@@ -289,8 +343,9 @@ fn era(params: Option<&Value>) -> Result<Era<'_>, Failure> {
     }
 }
 
-fn server_info(state: &AppState) -> Value {
-    json!({ "name": "siphon-pbx", "version": state.release })
+/// The server as it names itself: the deployment's product name, and the release.
+fn server_info(server: &Server<'_>) -> Value {
+    json!({ "name": server.product_name, "version": server.state.release })
 }
 
 fn capabilities() -> Value {
@@ -369,7 +424,7 @@ fn mirrored(headers: &HeaderMap, name: &str, expected: &str) -> Result<(), Failu
 /// A 2026-07-28 request: its headers mirror its body, its `_meta` names the client's capabilities, and
 /// the result names the server in its own `_meta`.
 async fn modern(
-    state: &AppState,
+    server: &Server<'_>,
     tenant: &TenantId,
     grant: &TokenGrant,
     headers: &HeaderMap,
@@ -419,7 +474,7 @@ async fn modern(
         "resources/templates/list" => resource_templates(params)?,
         "resources/read" => read(params)?,
         "tools/list" => tools::list(params, &grant.scopes)?,
-        "tools/call" => tools::call(state, tenant, grant, params).await?,
+        "tools/call" => tools::call(server.state, tenant, grant, params).await?,
         _ => {
             return Err(Failure::new(
                 StatusCode::NOT_FOUND,
@@ -429,10 +484,10 @@ async fn modern(
         }
     };
     if let Some(object) = result.as_object_mut() {
-        let mut server = Map::new();
-        server.insert(SERVER_INFO.to_owned(), server_info(state));
+        let mut named = Map::new();
+        named.insert(SERVER_INFO.to_owned(), server_info(server));
         object.insert("resultType".to_owned(), json!("complete"));
-        object.insert("_meta".to_owned(), Value::Object(server));
+        object.insert("_meta".to_owned(), Value::Object(named));
         if let Some(scope) = cache_scope(method) {
             object.insert("ttlMs".to_owned(), json!(RESOURCE_TTL_MS));
             object.insert("cacheScope".to_owned(), json!(scope));
@@ -455,7 +510,7 @@ fn cache_scope(method: &str) -> Option<&'static str> {
 }
 
 async fn legacy(
-    state: &AppState,
+    server: &Server<'_>,
     tenant: &TenantId,
     grant: &TokenGrant,
     headers: &HeaderMap,
@@ -480,7 +535,7 @@ async fn legacy(
         return Ok(json!({
             "protocolVersion": answered,
             "capabilities": capabilities(),
-            "serverInfo": server_info(state),
+            "serverInfo": server_info(server),
         }));
     }
     let version = header_value(headers, VERSION_HEADER).unwrap_or(ASSUMED_WITHOUT_HEADER);
@@ -500,7 +555,7 @@ async fn legacy(
         "resources/templates/list" => resource_templates(params),
         "resources/read" => read(params),
         "tools/list" => tools::list(params, &grant.scopes),
-        "tools/call" => tools::call(state, tenant, grant, params).await,
+        "tools/call" => tools::call(server.state, tenant, grant, params).await,
         _ => Err(Failure::new(
             StatusCode::OK,
             METHOD_NOT_FOUND,

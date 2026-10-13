@@ -505,7 +505,7 @@ async fn the_mcp_endpoint_takes_an_organisations_bearer_token_on_its_hostnames_a
     );
     assert_eq!(
         result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
-        "siphon-pbx"
+        "SIPhon PBX"
     );
     assert!(result["ttlMs"].as_u64().is_some());
     assert_eq!(result["cacheScope"], "public");
@@ -624,7 +624,7 @@ async fn a_2026_07_28_request_is_served_on_its_own_and_its_headers_must_match_it
     assert_eq!(result["cacheScope"], "public");
     assert_eq!(
         result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
-        "siphon-pbx"
+        "SIPhon PBX"
     );
 
     let request = post(
@@ -872,7 +872,7 @@ async fn an_initialize_based_client_is_served_without_a_session() {
         assert_eq!(result["protocolVersion"], answered, "{asked}");
         assert_eq!(result["capabilities"]["resources"], json!({}));
         assert_eq!(result["capabilities"]["tools"], json!({}));
-        assert_eq!(result["serverInfo"]["name"], "siphon-pbx");
+        assert_eq!(result["serverInfo"]["name"], "SIPhon PBX");
         assert!(
             result.get("resultType").is_none(),
             "shaped for its revision"
@@ -7086,7 +7086,7 @@ async fn an_operator_signs_in_in_two_steps_once_a_second_factor_is_on() {
 
     let (secret, uri, codes, _) = turn_on(&mut operator, "/api/v1/operator/session").await;
     assert!(
-        uri.starts_with("otpauth://totp/siphon-pbx:operator%40example.com?secret="),
+        uri.starts_with("otpauth://totp/SIPhon%20PBX:operator%40example.com?secret="),
         "{uri}"
     );
     let mut laptop = operator.at("pbx.test");
@@ -7595,7 +7595,7 @@ async fn an_operator_adds_a_passkey_and_signs_in_with_it_at_the_operator_address
     );
     assert_eq!(
         options["rp"],
-        json!({ "id": "pbx.test", "name": "siphon-pbx" })
+        json!({ "id": "pbx.test", "name": "SIPhon PBX" })
     );
     assert_eq!(options["user"]["name"], "operator@example.com");
     let mut authenticator = SoftwareAuthenticator::default();
@@ -15492,6 +15492,179 @@ async fn branding_writes(app: &mut App) -> Vec<StatusCode> {
         .status,
         app.delete("/api/v1/operator/branding/mark").await.status,
     ]
+}
+
+/// The `WWW-Authenticate` an MCP request without a token is refused with at `app`'s host.
+async fn mcp_challenge(app: &mut App) -> String {
+    let request = mcp_request(app, &[], &discover_body());
+    let refused = app.send(request).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    refused.headers[header::WWW_AUTHENTICATE]
+        .to_str()
+        .expect("ascii")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn the_mcp_server_names_itself_and_its_realm_by_the_brand() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (token, _) = mcp_token(&mut office, "Assistant").await;
+    let bearer = format!("Bearer {token}");
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "ExampleClient", "version": "1.0.0" }
+        }
+    });
+    let server_names = |office: &App| {
+        let initialized = mcp_request(
+            office,
+            &[
+                ("authorization", bearer.as_str()),
+                ("mcp-protocol-version", "2025-11-25"),
+            ],
+            &initialize.to_string(),
+        );
+        let discovered = mcp_request(
+            office,
+            &[
+                ("authorization", bearer.as_str()),
+                ("mcp-protocol-version", "2026-07-28"),
+                ("mcp-method", "server/discover"),
+            ],
+            &discover_body(),
+        );
+        (initialized, discovered)
+    };
+
+    // Unbranded: the stock name, in the answer and in the challenge.
+    let (initialized, discovered) = server_names(&office);
+    let initialized = office.send(initialized).await;
+    assert_eq!(initialized.status, StatusCode::OK, "{}", initialized.body);
+    assert_eq!(
+        initialized.body["result"]["serverInfo"]["name"],
+        "SIPhon PBX"
+    );
+    let discovered = office.send(discovered).await;
+    assert_eq!(
+        discovered.body["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "SIPhon PBX",
+        "{}",
+        discovered.body
+    );
+    assert_eq!(
+        mcp_challenge(&mut office).await,
+        r#"Bearer realm="SIPhon PBX""#
+    );
+
+    let saved = operator
+        .json("PUT", "/api/v1/operator/branding", example_brand())
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+
+    let (initialized, discovered) = server_names(&office);
+    let initialized = office.send(initialized).await;
+    assert_eq!(
+        initialized.body["result"]["serverInfo"]["name"], "Example Voice",
+        "{}",
+        initialized.body
+    );
+    let discovered = office.send(discovered).await;
+    assert_eq!(
+        discovered.body["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "Example Voice",
+        "{}",
+        discovered.body
+    );
+    assert_eq!(
+        mcp_challenge(&mut office).await,
+        r#"Bearer realm="Example Voice""#
+    );
+    // The resources keep their scheme: it identifies them, it is not a name anyone reads.
+    let request = mcp_request(
+        &office,
+        &[
+            ("authorization", bearer.as_str()),
+            ("mcp-protocol-version", "2025-11-25"),
+        ],
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }).to_string(),
+    );
+    let listed = office.send(request).await;
+    assert_eq!(
+        listed.body["result"]["resources"][0]["uri"], "siphon-pbx://block-catalogue",
+        "{}",
+        listed.body
+    );
+
+    // A name with a quote in it stays one quoted realm.
+    let mut quoted = example_brand();
+    quoted["product_name"] = json!(r#"Example "Voice" \ Office"#);
+    let saved = operator
+        .json("PUT", "/api/v1/operator/branding", quoted)
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(
+        mcp_challenge(&mut office).await,
+        r#"Bearer realm="Example \"Voice\" \\ Office""#
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_host_that_is_no_site_learns_neither_the_stock_name_nor_the_brand() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let saved = operator
+        .json("PUT", "/api/v1/operator/branding", example_brand())
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    // The positive control: the brand is set, and a site shows it.
+    assert_eq!(
+        office.get("/api/v1/status").await.body["brand"]["product_name"],
+        "Example Voice"
+    );
+
+    let mut nowhere = office.at("nowhere.test").with_registration_token("t0ken");
+    let refused = nowhere.get("/api/v1/flows").await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND);
+    assert_eq!(refused.body["error"]["code"], "unknown_site");
+    // The internal routes are not resolved to a site, so a host that is none reaches their challenge.
+    let challenged = nowhere.fetch("/internal/gateways", None, false).await;
+    assert_eq!(challenged.status, StatusCode::UNAUTHORIZED);
+    let challenge = challenged.headers[header::WWW_AUTHENTICATE]
+        .to_str()
+        .expect("ascii")
+        .to_owned();
+    assert_eq!(challenge, r#"Bearer realm="internal""#);
+    // A changing request without X-Requested-With is refused before the site is resolved, so a host that
+    // is none reads that refusal too.
+    let unmarked = Request::builder()
+        .method("POST")
+        .uri("/api/v1/flows")
+        .header(header::HOST, "nowhere.test")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let unmarked = nowhere.send(unmarked).await;
+    assert_eq!(unmarked.status, StatusCode::FORBIDDEN, "{}", unmarked.body);
+    assert_eq!(
+        unmarked.body["error"]["message"],
+        "changing requests must carry the X-Requested-With header"
+    );
+    for said in [
+        refused.body.to_string(),
+        challenge,
+        unmarked.body.to_string(),
+    ] {
+        assert!(!said.to_lowercase().contains("siphon"), "{said}");
+        assert!(!said.contains("Example Voice"), "{said}");
+    }
+    test.finish().await.expect("cleanup");
 }
 
 #[tokio::test]

@@ -543,7 +543,9 @@ fn from_row(row: &tokio_postgres::Row) -> Result<Brand> {
     })
 }
 
-async fn fetch(client: &impl GenericClient) -> Result<Brand> {
+/// The brand as `client` reads it, so a caller already holding a connection or a transaction reads it
+/// there rather than taking a second connection.
+pub(crate) async fn fetch(client: &impl GenericClient) -> Result<Brand> {
     client
         .query_opt(&format!("SELECT {COLUMNS} FROM branding"), &[])
         .await?

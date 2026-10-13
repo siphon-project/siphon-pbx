@@ -62,11 +62,13 @@ fn file(path: &str) -> Option<Response> {
     )
 }
 
-const NOT_BUILT: &str = "<!doctype html><meta charset=utf-8><title>siphon-pbx</title>\
+/// What a binary without the UI answers a page with. It names no product, stock or branded, so it is the
+/// same to every host, a host that is no site among them.
+const NOT_BUILT: &str = "<!doctype html><meta charset=utf-8><title>Web UI not built</title>\
 <body style=\"font:15px system-ui;margin:3rem;max-width:40rem;color:#101828\">\
 <h1 style=\"font-size:20px\">The web UI is not built into this binary</h1>\
 <p>Build it with <code>npm ci &amp;&amp; npm run build</code> in <code>web/</code>, then build \
-siphon-pbx again. The API under <code>/api/v1</code> works without it.</p>";
+the server again. The API under <code>/api/v1</code> works without it.</p>";
 
 /// The title of the page a host that is no site is served: it names no product, the stock one included,
 /// so a host that is no site says nothing about whose deployment answered. The app sets the same words.

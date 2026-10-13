@@ -382,12 +382,17 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
+/// The realm of the internal routes' challenge: neither the product nor the brand. These routes are on
+/// the same listener as everything else and are not resolved to a site, so a request to any name at all
+/// reaches them, and their only rightful caller, siphon-sip, does not read the realm.
+const INTERNAL_REALM: &str = r#"Bearer realm="internal""#;
+
 fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(
             header::WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Bearer realm="siphon-pbx""#),
+            HeaderValue::from_static(INTERNAL_REALM),
         )],
     )
         .into_response()

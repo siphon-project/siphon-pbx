@@ -767,7 +767,9 @@ async fn api_not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such endpoint")
 }
 
-/// Refuse changing requests that lack the `X-Requested-With` header.
+/// Refuse changing requests that lack the `X-Requested-With` header. The refusal names the header but not
+/// the value it takes: it is answered before the request is resolved to a site, so a host that is no site
+/// would otherwise read the product's name in it.
 async fn require_requested_with(request: Request, next: Next) -> Response {
     let safe = matches!(
         *request.method(),
@@ -783,7 +785,7 @@ async fn require_requested_with(request: Request, next: Next) -> Response {
         ApiError::new(
             StatusCode::FORBIDDEN,
             "forbidden",
-            format!("changing requests must carry {REQUESTED_WITH}: {REQUESTED_WITH_VALUE}"),
+            "changing requests must carry the X-Requested-With header",
         )
         .into_response()
     }

@@ -70,4 +70,6 @@ https:// {
 	}
 	# The Host header goes through unchanged: it is how siphon-pbx tells its sites apart.
 	reverse_proxy siphon-pbx:8080
+	# The proxy does not name itself on a page: what a deployment is called is its brand's to say.
+	header -Server
 }

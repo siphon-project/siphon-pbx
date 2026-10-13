@@ -9519,7 +9519,7 @@ async fn an_operators_second_factor_signs_the_operator_in_and_belongs_to_no_orga
     assert!(
         enrolment
             .uri
-            .starts_with("otpauth://totp/siphon-pbx:operator%40example.com?secret="),
+            .starts_with("otpauth://totp/SIPhon%20PBX:operator%40example.com?secret="),
         "{}",
         enrolment.uri
     );
@@ -11379,7 +11379,7 @@ async fn an_operators_passkey_signs_the_operator_in_and_its_changes_belong_to_no
     let options = registration_options(&test, account, "pbx.test").await;
     assert_eq!(
         options["rp"],
-        json!({ "id": "pbx.test", "name": "siphon-pbx" })
+        json!({ "id": "pbx.test", "name": branding::DEFAULT_PRODUCT_NAME })
     );
     assert_eq!(options["user"]["name"], "operator@example.com");
     assert_eq!(options["user"]["displayName"], "Robin Hale");
@@ -18847,7 +18847,11 @@ async fn a_mail_server_password_is_sealed_to_its_row_and_reaches_only_the_server
     assert!(!format!("{transport:?}").contains(secret));
     mail::send(
         &transport,
-        &mail::test_message("someone@example.com", &transport),
+        &mail::test_message(
+            "someone@example.com",
+            &transport,
+            branding::DEFAULT_PRODUCT_NAME,
+        ),
     )
     .await
     .expect("sent");
@@ -20748,6 +20752,74 @@ fn example_brand() -> branding::BrandSettings {
 /// The smallest PNG anyone would upload: its signature and the start of its header chunk.
 fn tiny_png() -> Vec<u8> {
     b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0".to_vec()
+}
+
+#[tokio::test]
+async fn an_operators_authenticator_app_and_passkey_carry_the_brand_while_the_passkey_id_stays_the_host()
+ {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let key = master_key();
+    let operator = the_operator(&test).await;
+    let account = Actor::Operator(&operator);
+
+    // Unbranded, both name the stock product.
+    let stock = second_factor::start_enrolment(database, Some(&key), account, now())
+        .await
+        .expect("enrolment");
+    assert!(
+        stock
+            .uri
+            .starts_with("otpauth://totp/SIPhon%20PBX:operator%40example.com?secret="),
+        "{}",
+        stock.uri
+    );
+    let options = registration_options(&test, account, "pbx.test").await;
+    assert_eq!(
+        options["rp"],
+        json!({ "id": "pbx.test", "name": branding::DEFAULT_PRODUCT_NAME })
+    );
+    // A passkey made before the brand is set.
+    let mut authenticator = SoftwareAuthenticator::default();
+    let answer = authenticator
+        .register(&options, "http://pbx.test", Algorithm::Ed25519)
+        .expect("an answer");
+    done(finish_registration_at(&test, account, "pbx.test", "Console key", &answer, now()).await);
+
+    branding::save(database, &operator, &example_brand())
+        .await
+        .expect("save");
+
+    let branded = second_factor::start_enrolment(database, Some(&key), account, now())
+        .await
+        .expect("enrolment");
+    assert!(
+        branded
+            .uri
+            .starts_with("otpauth://totp/Example%20Voice:operator%40example.com?secret="),
+        "{}",
+        branded.uri
+    );
+    assert!(
+        branded.uri.contains("&issuer=Example%20Voice&"),
+        "{}",
+        branded.uri
+    );
+    // The name changes and the relying party's id does not: it is what a passkey is bound to.
+    assert_eq!(
+        registration_options(&test, account, "pbx.test").await["rp"],
+        json!({ "id": "pbx.test", "name": "Example Voice" })
+    );
+    // So the passkey made under the stock brand still signs the operator in.
+    let signed_in = done(operator_passkey_sign_in(&test, "pbx.test", &mut authenticator, 0).await);
+    assert!(operator_signed_in(&test, &signed_in.token).await);
+
+    // An organisation's users keep seeing their organisation, never the deployment's brand.
+    let (administrator, _session) = administrator_session(&test, &tenant).await;
+    let user_options =
+        registration_options(&test, Actor::User(&administrator), "office.test").await;
+    assert_eq!(user_options["rp"]["name"], "Example Office");
+    test.finish().await.expect("cleanup");
 }
 
 #[tokio::test]

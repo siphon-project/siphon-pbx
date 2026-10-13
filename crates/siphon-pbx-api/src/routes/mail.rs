@@ -18,6 +18,7 @@ use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::TenantId;
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::branding;
 use siphon_pbx_core::mail::{self, MailTransport, Scope, Source, TransportSettings};
 
 use crate::AppState;
@@ -54,7 +55,14 @@ async fn send_test(
     to: &str,
 ) -> ApiResult<impl IntoResponse + use<>> {
     let transport = mail::resolve(&state.database, state.master_key.as_deref(), tenant).await?;
-    mail::send(&transport, &mail::test_message(to, &transport)).await?;
+    // A brand that cannot be read refuses the test rather than sending one under the stock name: nobody is
+    // kept from signing in by it, and a test is only worth what it says.
+    let brand = branding::get(&state.database).await?;
+    mail::send(
+        &transport,
+        &mail::test_message(to, &transport, &brand.product_name),
+    )
+    .await?;
     Ok((
         no_store(),
         Json(TestSent {

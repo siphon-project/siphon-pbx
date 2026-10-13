@@ -42,6 +42,7 @@ use tokio_postgres::{GenericClient, Transaction};
 
 use crate::accounts::locked_password_hash;
 use crate::audit::{self, Actor};
+use crate::branding;
 use crate::cose::{Algorithm, PublicKey};
 use crate::db::Database;
 use crate::error::{Error, Result, conflict_on_duplicate};
@@ -66,8 +67,6 @@ pub const SIGN_IN_CEREMONY_LIMIT: usize = 1000;
 const SIGN_IN_LOCK: i32 = 0x5053_4b59;
 /// The random bytes of a challenge.
 const CHALLENGE_BYTES: usize = 32;
-/// The name an operator's authenticator lists the passkey under.
-const OPERATOR_RELYING_PARTY: &str = "siphon-pbx";
 /// How many transports a passkey may list, and how long a transport's name may be.
 const MAX_TRANSPORTS: usize = 8;
 const MAX_TRANSPORT_CHARS: usize = 32;
@@ -661,7 +660,10 @@ pub async fn start_registration(
             )
             .await?
             .get::<_, String>(0),
-        Site::Operator => OPERATOR_RELYING_PARTY.to_owned(),
+        // The name an operator's authenticator lists the passkey under: the deployment's product name, the
+        // brand's. Only the name: the relying party's id stays the operator address, so a passkey made
+        // under another brand still signs in.
+        Site::Operator => branding::fetch(&transaction).await?.product_name,
     };
     transaction.commit().await?;
     let display_name = match account {

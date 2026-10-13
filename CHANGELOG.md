@@ -23,6 +23,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   the software's own components, show the release only when the brand allows it, and a host that is no
   site shows no product name or logo at all.
 
+- **The server's own words carry the brand.** An operator's authenticator app and passkey list the
+  account under the brand's product name, as do the test e-mail, the MCP server's name and its bearer
+  realm. A passkey's relying party id is still the hostname, so existing passkeys keep working; an app
+  enrolled earlier keeps the name it was enrolled under. Unbranded, these now read `SIPhon PBX` instead
+  of `siphon-pbx`. A host that is no site, the internal routes' challenge and a binary without the UI
+  name no product at all, and the TLS proxy no longer sends its own `Server` header. A changing request
+  without `X-Requested-With` is refused with "changing requests must carry the X-Requested-With header";
+  the header's value is still `siphon-pbx`.
+
 - **A desk phone's transfer is carried out.** Pressing transfer on a phone has always reached
   siphon-pbx as a pending `REFER`; until now every one of them was declined. A **blind** transfer is
   now placed: to an extension of the referrer's own organisation, by ringing the address-of-record the

@@ -44,7 +44,9 @@ pub async fn resolve(State(state): State<AppState>, mut request: Request, next: 
         return ApiError::new(
             StatusCode::NOT_FOUND,
             "unknown_site",
-            "siphon-pbx serves nothing at this address",
+            // Names no product, stock or branded: a host that is no site learns nothing about what
+            // answers it.
+            "nothing is served at this address",
         )
         .into_response();
     }

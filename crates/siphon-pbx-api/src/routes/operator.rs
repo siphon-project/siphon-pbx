@@ -51,7 +51,7 @@ pub async fn setup(
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "setup_code",
-            "the setup code is not right; it is printed in the siphon-pbx log",
+            "the setup code is not right; it is printed in the server's log",
         ));
     }
     let operator = operators::create_first(&state.database, &body.operator).await?;

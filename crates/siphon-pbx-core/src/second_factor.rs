@@ -19,6 +19,7 @@ use tokio_postgres::GenericClient;
 
 use crate::accounts::locked_password_hash;
 use crate::audit::{self, Actor};
+use crate::branding;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::operators::{self, SessionOperator};
@@ -42,8 +43,6 @@ pub const LOCK_DURATION: Duration = Duration::from_secs(15 * 60);
 const SECRET_BYTES: usize = 20;
 /// The random bytes of a recovery code: 64 bits.
 const RECOVERY_CODE_BYTES: usize = 8;
-/// The issuer an operator's authenticator app lists the account under.
-const OPERATOR_ISSUER: &str = "siphon-pbx";
 /// The column a secret is sealed for, in either kind of account's table.
 const SECRET_COLUMN: &str = "secret";
 
@@ -319,7 +318,9 @@ pub async fn start_enrolment(
             "two-step sign-in is already on; turn it off first to set up another app".to_owned(),
         ));
     }
-    // An organisation's users see its name in their app, so two accounts with one address stay apart.
+    // An organisation's users see its name in their app, so two accounts with one address stay apart. An
+    // operator sees the deployment's product name, the brand's; it is read only here, so an app keeps the
+    // name it was enrolled under, and the issuer plays no part in checking a code.
     let issuer = match account {
         Actor::User(user) => connection
             .query_one(
@@ -328,7 +329,7 @@ pub async fn start_enrolment(
             )
             .await?
             .get::<_, String>(0),
-        Actor::Operator(_) => OPERATOR_ISSUER.to_owned(),
+        Actor::Operator(_) => branding::fetch(&*connection).await?.product_name,
     };
     Ok(Enrolment {
         secret: totp::base32(&secret),

@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use tokio_postgres::{GenericClient, Row};
 
 use crate::audit::{self, Actor};
+use crate::branding;
 use crate::config::environment;
 use crate::db::Database;
 use crate::error::{Error, Result, is_unique_violation};
@@ -274,17 +275,19 @@ pub struct Message {
 }
 
 /// The message a "send a test" action sends: nothing in it but what says it is a test, so what the action
-/// can put into somebody's inbox is fixed.
-pub fn test_message(to: &str, transport: &Transport) -> Message {
+/// can put into somebody's inbox is fixed. It names the product as `product_name`, the deployment's brand.
+pub fn test_message(to: &str, transport: &Transport, product_name: &str) -> Message {
     let through = match transport.source {
         Source::Organisation => "this organisation's own mail server",
         Source::Instance => "the instance's default mail server",
     };
+    // A brand's name is checked when it is saved; this keeps a subject one line whatever it holds.
+    let product = one_line(product_name, branding::MAX_PRODUCT_NAME_CHARS);
     Message {
         to: to.to_owned(),
-        subject: "Test message from siphon-pbx".to_owned(),
+        subject: format!("Test message from {product}"),
         text: format!(
-            "This is a test message from siphon-pbx.\r\n\r\nIt left through {through}, {}, as {}. If it arrived, mail from this PBX will arrive too.\r\n",
+            "This is a test message from {product}.\r\n\r\nIt left through {through}, {}, as {}. If it arrived, mail from this PBX will arrive too.\r\n",
             transport.server(),
             transport.from_address()
         ),
@@ -1143,11 +1146,52 @@ mod tests {
         assert_eq!(parts[1].body, audio());
     }
 
+    #[test]
+    fn the_test_message_names_the_product_it_is_given_and_no_other() {
+        let transport = Transport {
+            source: Source::Instance,
+            host: "127.0.0.1".to_owned(),
+            port: 25,
+            security: Security::Plain,
+            credentials: None,
+            from: Mailbox::new(None, Address::from_str("pbx@example.com").unwrap()),
+        };
+        let branded = test_message("someone@example.com", &transport, "Example Voice");
+        assert_eq!(branded.subject, "Test message from Example Voice");
+        assert!(
+            branded
+                .text
+                .starts_with("This is a test message from Example Voice."),
+            "{}",
+            branded.text
+        );
+        for text in [&branded.subject, &branded.text] {
+            assert!(!text.to_lowercase().contains("siphon"), "{text}");
+        }
+        // The stock brand, as a deployment nobody branded sends it.
+        let stock = test_message(
+            "someone@example.com",
+            &transport,
+            branding::DEFAULT_PRODUCT_NAME,
+        );
+        assert_eq!(
+            stock.subject,
+            format!("Test message from {}", branding::DEFAULT_PRODUCT_NAME)
+        );
+        // A name that somehow held a line break still makes a one-line subject.
+        let broken = test_message("someone@example.com", &transport, "Example\r\nBcc: x");
+        assert_eq!(broken.subject, "Test message from Example Bcc: x");
+    }
+
     #[tokio::test]
     async fn a_message_without_credentials_is_sent_without_signing_in() {
         let sink = SmtpSink::start(SinkBehaviour::default()).await;
         let transport = to_sink(&sink, Security::Plain, None);
-        let message = test_message("someone@example.com", &transport);
+        let message = test_message(
+            "someone@example.com",
+            &transport,
+            branding::DEFAULT_PRODUCT_NAME,
+        );
         send(&transport, &message).await.unwrap();
         let delivery = &sink.deliveries()[0];
         assert_eq!(delivery.authenticated, None);
@@ -1167,9 +1211,16 @@ mod tests {
         })
         .await;
         let transport = to_sink(&sink, Security::Plain, Some(("pbx-user", "wrong")));
-        let error = send(&transport, &test_message("someone@example.com", &transport))
-            .await
-            .unwrap_err();
+        let error = send(
+            &transport,
+            &test_message(
+                "someone@example.com",
+                &transport,
+                branding::DEFAULT_PRODUCT_NAME,
+            ),
+        )
+        .await
+        .unwrap_err();
         let text = error.to_string();
         assert!(matches!(error, MailError::Delivery { .. }), "{text}");
         assert!(text.contains("535"), "{text}");
@@ -1187,9 +1238,16 @@ mod tests {
         // The sink offers AUTH and no STARTTLS, which is what a network stripping the offer looks like.
         let sink = SmtpSink::start(SinkBehaviour::default()).await;
         let transport = to_sink(&sink, Security::Starttls, Some(("pbx-user", "s3cret")));
-        let error = send(&transport, &test_message("someone@example.com", &transport))
-            .await
-            .unwrap_err();
+        let error = send(
+            &transport,
+            &test_message(
+                "someone@example.com",
+                &transport,
+                branding::DEFAULT_PRODUCT_NAME,
+            ),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, MailError::Delivery { .. }), "{error}");
         let sessions = sink.sessions();
         assert!(!sessions.is_empty(), "the sink was never reached");
@@ -1206,9 +1264,16 @@ mod tests {
         // The same sink takes the same message when the connection is set up to be plain, so the refusal
         // above is the STARTTLS rule and not a sink that takes nothing.
         let plain = to_sink(&sink, Security::Plain, Some(("pbx-user", "s3cret")));
-        send(&plain, &test_message("someone@example.com", &plain))
-            .await
-            .unwrap();
+        send(
+            &plain,
+            &test_message(
+                "someone@example.com",
+                &plain,
+                branding::DEFAULT_PRODUCT_NAME,
+            ),
+        )
+        .await
+        .unwrap();
         assert_eq!(sink.deliveries().len(), 1);
     }
 
@@ -1222,7 +1287,11 @@ mod tests {
         let transport = to_sink(&sink, Security::Plain, None);
         let error = send_within(
             &transport,
-            &test_message("someone@example.com", &transport),
+            &test_message(
+                "someone@example.com",
+                &transport,
+                branding::DEFAULT_PRODUCT_NAME,
+            ),
             Duration::from_millis(300),
         )
         .await
@@ -1235,7 +1304,8 @@ mod tests {
     async fn a_message_that_is_not_one_is_refused_before_anything_is_sent() {
         let sink = SmtpSink::start(SinkBehaviour::default()).await;
         let transport = to_sink(&sink, Security::Plain, None);
-        let mut message = test_message("not an address", &transport);
+        let mut message =
+            test_message("not an address", &transport, branding::DEFAULT_PRODUCT_NAME);
         assert!(matches!(
             send(&transport, &message).await,
             Err(MailError::Message(_))
