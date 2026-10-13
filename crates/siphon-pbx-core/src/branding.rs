@@ -733,11 +733,37 @@ mod tests {
             "{root}"
         );
         assert!(
-            root.contains(&format!(
-                "--tube: linear-gradient(120deg, {DEFAULT_GRADIENT_START}, {DEFAULT_GRADIENT_END});"
-            )),
+            root.contains(&format!("--tube-start: {DEFAULT_GRADIENT_START};")),
             "{root}"
         );
+        assert!(
+            root.contains(&format!("--tube-end: {DEFAULT_GRADIENT_END};")),
+            "{root}"
+        );
+        // The tube is built from those two, in the block that derives every brand colour, so it is the
+        // stock gradient exactly when they are.
+        let derived = stylesheet
+            .split(":root,\n.brand-scope {")
+            .nth(1)
+            .and_then(|block| block.split('}').next())
+            .unwrap_or_else(|| {
+                panic!("app.css derives the brand colours under :root and .brand-scope")
+            });
+        assert!(
+            derived
+                .contains("--tube: linear-gradient(120deg, var(--tube-start), var(--tube-end));"),
+            "{derived}"
+        );
+        // The web app's own stock brand, which it shows before and unless the status says otherwise.
+        let web = include_str!("../../../web/src/brand.ts");
+        for field in [
+            format!("product_name: \"{DEFAULT_PRODUCT_NAME}\","),
+            format!("accent: \"{DEFAULT_ACCENT}\","),
+            format!("gradient_start: \"{DEFAULT_GRADIENT_START}\","),
+            format!("gradient_end: \"{DEFAULT_GRADIENT_END}\","),
+        ] {
+            assert!(web.contains(&field), "web/src/brand.ts lacks {field}");
+        }
         let page = include_str!("../../../web/index.html");
         assert!(page.contains(&format!("<title>{DEFAULT_PRODUCT_NAME}</title>")));
         assert_eq!(DEFAULT_SIP_PRODUCT, siphon_sip::PRODUCT);
