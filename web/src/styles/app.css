@@ -58,6 +58,82 @@
   --shadow-float: 0 8px 24px -8px rgba(20, 24, 33, 0.16), 0 2px 6px rgba(20, 24, 33, 0.05);
   --sans: "Inter", "Inter var", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", "Cascadia Mono", Menlo, monospace;
+  /* Neutrals with a single job each, named for the job so that a theme can give each its own value. */
+  --on-accent: #ffffff;
+  --border-node: #d9e1ee;
+  --border-node-inner: #edf1f7;
+  --edge: #c3cde0;
+  --jack: #b4c0d4;
+  --switch-track: #d5d9e0;
+  --switch-knob: #ffffff;
+  --topbar-bg: rgba(255, 255, 255, 0.82);
+  --scrim: rgba(16, 24, 40, 0.36);
+  --backdrop: rgba(16, 24, 40, 0.28);
+  --toast-bg: #101828;
+  --toast-error-bg: #7f1d1d;
+  --toast-text: #ffffff;
+  --idle: #64748b;
+  --idle-soft: #f1f5f9;
+  /* Status shades beside the base three: -strong for text on a -soft ground, -ink for a notice's longer
+     text, -border for an outline. */
+  --ok-strong: #047857;
+  --ok-ink: #065f46;
+  --ok-border: #a7f3d0;
+  --warn-ink: #92400e;
+  --crit-strong: #b91c1c;
+  --crit-ink: #991b1b;
+  --crit-border: #fca5a5;
+  --crit-border-soft: #fecaca;
+  --shadow-control: 0 1px 2px rgba(20, 24, 33, 0.04);
+  --shadow-raised: 0 1px 2px rgba(16, 24, 40, 0.08);
+  --shadow-knob: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-lift: 0 6px 16px -8px rgba(20, 24, 33, 0.12);
+  --shadow-drawer: -18px 0 36px -28px rgba(16, 24, 40, 0.32);
+  /* The block families, one tint each: -bg behind a tile's icon, -fg the icon and the family's label,
+     -bar the family's stretch of a simulated call's timeline, a step stronger than the tile. */
+  --fam-start-bg: #e0f2fe;
+  --fam-start-fg: #0284c7;
+  --fam-start-bar: #bae6fd;
+  --fam-route-bg: #fef3c7;
+  --fam-route-fg: #b45309;
+  --fam-route-bar: #fde68a;
+  --fam-prompt-bg: #ede9fe;
+  --fam-prompt-fg: #7c3aed;
+  --fam-prompt-bar: #ddd6fe;
+  --fam-people-bg: #d1fae5;
+  --fam-people-fg: #047857;
+  --fam-people-bar: #a7f3d0;
+  --fam-message-bg: #fce7f3;
+  --fam-message-fg: #be185d;
+  --fam-message-bar: #fbcfe8;
+  /* Fuchsia, deliberately away from the pink the message family already has: the two would otherwise
+     read as the same tint at a glance on a canvas that shows both. */
+  --fam-voice_ai-bg: #fae8ff;
+  --fam-voice_ai-fg: #a21caf;
+  --fam-voice_ai-bar: #f5d0fe;
+  --fam-end-bg: #f1f2f4;
+  --fam-end-fg: #6b7280;
+  --fam-end-bar: #e2e8f0;
+  /* A person's avatar takes one of these pairs, chosen from their name (format.ts avatarTint). */
+  --avatar-1-bg: #e0e7ff;
+  --avatar-1-fg: #4338ca;
+  --avatar-2-bg: #d1fae5;
+  --avatar-2-fg: #047857;
+  --avatar-3-bg: #fef3c7;
+  --avatar-3-fg: #b45309;
+  --avatar-4-bg: #e0f2fe;
+  --avatar-4-fg: #0369a1;
+  --avatar-5-bg: #fce7f3;
+  --avatar-5-fg: #be185d;
+  --avatar-6-bg: #ede9fe;
+  --avatar-6-fg: #6d28d9;
+  /* Corners, in four steps and a circle. A pill is drawn with --radius-lg at half its height or less,
+     so it stays a pill whichever step that is. */
+  --radius-xs: 3px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-round: 50%;
 }
 
 /* Derived from the brand colours. Declared again on .brand-scope so that an element given its own brand
@@ -75,6 +151,14 @@
   );
   --tube-edge: color-mix(in srgb, var(--tube-end) 35%, transparent);
   --tube-ink: color-mix(in oklab, var(--tube-start) 84%, black);
+  /* The accent's lighter and darker shades, which the stock indigo once wrote out and so kept when an
+     operator chose another accent. With the stock accent each lands within a hair of the shade it
+     replaces. */
+  --accent-border: color-mix(in oklab, var(--accent) 27%, white);
+  --accent-focus: color-mix(in oklab, var(--accent) 44%, white);
+  --accent-ink: color-mix(in oklab, var(--accent) 78%, black);
+  --row-hover: color-mix(in oklab, var(--accent) 2%, white);
+  --row-selected: color-mix(in oklab, var(--accent) 5%, white);
 }
 
 * {
@@ -152,11 +236,11 @@ h3 {
   border: 1px solid var(--border-2);
   background: var(--surface);
   color: var(--text);
-  border-radius: 9px;
+  border-radius: var(--radius-md);
   font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
-  box-shadow: 0 1px 2px rgba(20, 24, 33, 0.04);
+  box-shadow: var(--shadow-control);
   cursor: pointer;
   transition: background 0.12s, border-color 0.12s;
 }
@@ -173,7 +257,7 @@ h3 {
 .btn.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #ffffff;
+  color: var(--on-accent);
   box-shadow: 0 1px 2px color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
@@ -184,24 +268,24 @@ h3 {
 
 .btn.active {
   background: var(--accent-soft);
-  border-color: #c7d2fe;
+  border-color: var(--accent-border);
   color: var(--accent-hover);
 }
 
 .btn.danger {
-  color: #b91c1c;
+  color: var(--crit-strong);
 }
 
 .btn.danger:hover:not(:disabled) {
   background: var(--crit-soft);
-  border-color: #fecaca;
+  border-color: var(--crit-border-soft);
 }
 
 .btn.small {
   height: 28px;
   padding: 0 10px;
   font-size: 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
 }
 
 .ghost {
@@ -210,7 +294,7 @@ h3 {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   color: var(--text-2);
   background: none;
   border: none;
@@ -241,7 +325,7 @@ h3 {
 }
 
 .link.danger {
-  color: #b91c1c;
+  color: var(--crit-strong);
 }
 
 /* A row of content that is itself a button (opens a detail): resets the button, and the name it wraps
@@ -292,7 +376,7 @@ h3 {
   height: 34px;
   border: 1px solid var(--border-2);
   background: var(--surface);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding: 0 10px;
   font-size: 13px;
   outline: none;
@@ -318,13 +402,13 @@ h3 {
 .input:focus,
 .select:focus,
 .textarea:focus {
-  border-color: #a5b4fc;
+  border-color: var(--accent-focus);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
 .input.invalid,
 .select.invalid {
-  border-color: #fca5a5;
+  border-color: var(--crit-border);
 }
 
 .input.mono {
@@ -376,8 +460,8 @@ h3 {
 .switch {
   width: 30px;
   height: 18px;
-  border-radius: 9px;
-  background: #d5d9e0;
+  border-radius: var(--radius-md);
+  background: var(--switch-track);
   position: relative;
   flex: none;
   border: none;
@@ -393,9 +477,9 @@ h3 {
   left: 2px;
   width: 14px;
   height: 14px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  border-radius: var(--radius-round);
+  background: var(--switch-knob);
+  box-shadow: var(--shadow-knob);
   transition: left 0.15s;
 }
 
@@ -421,7 +505,7 @@ h3 {
   gap: 2px;
   background: var(--surface-2);
   border: 1px solid var(--border-soft);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
 }
 
 .seg > button {
@@ -431,7 +515,7 @@ h3 {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   font-size: 12.5px;
   color: var(--text-2);
   background: none;
@@ -444,7 +528,7 @@ h3 {
   background: var(--surface);
   color: var(--text);
   font-weight: 500;
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.08), 0 0 0 1px var(--border);
+  box-shadow: var(--shadow-raised), 0 0 0 1px var(--border);
 }
 
 .seg > button:disabled {
@@ -460,7 +544,7 @@ h3 {
 .days > button {
   width: 34px;
   height: 28px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-2);
   background: var(--surface);
   font-size: 12px;
@@ -470,7 +554,7 @@ h3 {
 
 .days > button.on {
   background: var(--accent-soft);
-  border-color: #c7d2fe;
+  border-color: var(--accent-border);
   color: var(--accent-hover);
   font-weight: 600;
 }
@@ -479,14 +563,14 @@ h3 {
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow);
 }
 
 .float {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   box-shadow: var(--shadow-float);
 }
 
@@ -496,7 +580,7 @@ h3 {
   gap: 6px;
   height: 22px;
   padding: 0 9px;
-  border-radius: 11px;
+  border-radius: var(--radius-lg);
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
@@ -504,7 +588,7 @@ h3 {
 
 .pill.ok {
   background: var(--ok-soft);
-  color: #047857;
+  color: var(--ok-strong);
 }
 
 .pill.warn {
@@ -514,12 +598,12 @@ h3 {
 
 .pill.crit {
   background: var(--crit-soft);
-  color: #b91c1c;
+  color: var(--crit-strong);
 }
 
 .pill.idle {
-  background: #f1f5f9;
-  color: #64748b;
+  background: var(--idle-soft);
+  color: var(--idle);
 }
 
 .pill.live {
@@ -530,7 +614,7 @@ h3 {
 .dot {
   width: 7px;
   height: 7px;
-  border-radius: 50%;
+  border-radius: var(--radius-round);
   flex: none;
   display: inline-block;
 }
@@ -541,7 +625,7 @@ h3 {
   gap: 6px;
   height: 26px;
   padding: 0 10px;
-  border-radius: 13px;
+  border-radius: var(--radius-lg);
   background: var(--surface-2);
   border: 1px solid var(--border);
   font-size: 12px;
@@ -565,7 +649,7 @@ button.chip:hover {
 .avatar {
   width: 30px;
   height: 30px;
-  border-radius: 50%;
+  border-radius: var(--radius-round);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -578,29 +662,29 @@ button.chip:hover {
   display: flex;
   gap: 10px;
   padding: 10px 12px;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   font-size: 12.5px;
   line-height: 1.45;
 }
 
 .notice.warn {
   background: var(--warn-soft);
-  color: #92400e;
+  color: var(--warn-ink);
 }
 
 .notice.crit {
   background: var(--crit-soft);
-  color: #991b1b;
+  color: var(--crit-ink);
 }
 
 .notice.info {
   background: var(--accent-soft);
-  color: #3730a3;
+  color: var(--accent-ink);
 }
 
 .notice.ok {
   background: var(--ok-soft);
-  color: #065f46;
+  color: var(--ok-ink);
 }
 
 .notice svg {
@@ -642,11 +726,11 @@ button.chip:hover {
 }
 
 .table tbody tr.clickable:hover td {
-  background: #fafbff;
+  background: var(--row-hover);
 }
 
 .table tbody tr.selected td {
-  background: #f5f6ff;
+  background: var(--row-selected);
 }
 
 .table .actions {
@@ -673,7 +757,7 @@ button.chip:hover {
 .tile {
   width: 24px;
   height: 24px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -683,72 +767,70 @@ button.chip:hover {
 .tile.large {
   width: 34px;
   height: 34px;
-  border-radius: 9px;
+  border-radius: var(--radius-md);
 }
 
 .t-start {
-  background: #e0f2fe;
-  color: #0284c7;
+  background: var(--fam-start-bg);
+  color: var(--fam-start-fg);
 }
 
 .t-route {
-  background: #fef3c7;
-  color: #b45309;
+  background: var(--fam-route-bg);
+  color: var(--fam-route-fg);
 }
 
 .t-prompt {
-  background: #ede9fe;
-  color: #7c3aed;
+  background: var(--fam-prompt-bg);
+  color: var(--fam-prompt-fg);
 }
 
 .t-people {
-  background: #d1fae5;
-  color: #047857;
+  background: var(--fam-people-bg);
+  color: var(--fam-people-fg);
 }
 
 .t-message {
-  background: #fce7f3;
-  color: #be185d;
+  background: var(--fam-message-bg);
+  color: var(--fam-message-fg);
 }
 
-/* Fuchsia, deliberately away from the pink the message family already has: the two would otherwise read
-   as the same tint at a glance on a canvas that shows both. */
 .t-voice_ai {
-  background: #fae8ff;
-  color: #a21caf;
+  background: var(--fam-voice_ai-bg);
+  color: var(--fam-voice_ai-fg);
 }
 
 .t-end {
-  background: #f1f2f4;
-  color: #6b7280;
+  background: var(--fam-end-bg);
+  color: var(--fam-end-fg);
 }
 
 .c-start {
-  color: #0284c7;
+  color: var(--fam-start-fg);
 }
 
 .c-route {
-  color: #b45309;
+  color: var(--fam-route-fg);
 }
 
 .c-prompt {
-  color: #7c3aed;
+  color: var(--fam-prompt-fg);
 }
 
 .c-people {
-  color: #047857;
+  color: var(--fam-people-fg);
 }
 
 .c-message {
-  color: #be185d;
+  color: var(--fam-message-fg);
 }
 
 .c-voice_ai {
-  color: #a21caf;
+  color: var(--fam-voice_ai-fg);
 }
 
 .c-end {
-  color: #6b7280;
+  color: var(--fam-end-fg);
 }
 
 /* The app shell: sidebar, top bar, content. */
@@ -791,7 +873,7 @@ button.chip:hover {
     z-index: 45;
     width: 40px;
     height: 40px;
-    border-radius: 10px;
+    border-radius: var(--radius-md);
     border: 1px solid var(--border);
     background: var(--surface);
     color: var(--text);
@@ -822,7 +904,7 @@ button.chip:hover {
     padding: 0;
     appearance: none;
     cursor: pointer;
-    background: rgba(16, 24, 40, 0.36);
+    background: var(--scrim);
   }
   .content {
     padding-top: 56px;
@@ -846,7 +928,7 @@ button.chip:hover {
 .logo {
   width: 34px;
   height: 34px;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: var(--tube);
   display: flex;
   align-items: center;
@@ -869,7 +951,7 @@ button.chip:hover {
 .logo.small {
   width: 30px;
   height: 30px;
-  border-radius: 9px;
+  border-radius: var(--radius-md);
 }
 
 .wordmark {
@@ -920,7 +1002,7 @@ button.chip:hover {
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   color: var(--text-2);
   font-size: 13.5px;
   border: 1px solid transparent;
@@ -1020,7 +1102,7 @@ button.chip:hover {
   gap: 8px;
   padding: 0 8px 0 3px;
   border: 1px solid transparent;
-  border-radius: 9px;
+  border-radius: var(--radius-md);
   background: none;
   color: var(--text);
   font-size: 13px;
@@ -1101,7 +1183,7 @@ button.chip:hover {
   gap: 10px;
   padding: 0 10px;
   border: none;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   background: none;
   color: var(--text);
   font-size: 13px;
@@ -1142,7 +1224,7 @@ button.chip:hover {
   width: 168px;
   height: 168px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
 }
 
 .qr-code .qr-light {
@@ -1165,7 +1247,7 @@ button.chip:hover {
   padding: 12px 16px;
   list-style: none;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: var(--surface-2);
   font-size: 13px;
   user-select: all;
@@ -1188,7 +1270,7 @@ button.chip:hover {
   gap: 10px;
   padding: 9px 20px;
   background: var(--warn-soft);
-  color: #92400e;
+  color: var(--warn-ink);
   border-bottom: 1px solid var(--border);
   font-size: 12.5px;
   line-height: 1.45;
@@ -1232,7 +1314,7 @@ button.chip:hover {
   gap: 12px;
   padding: 0 22px;
   border-bottom: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.82);
+  background: var(--topbar-bg);
 }
 
 .topbar h1 {
@@ -1313,7 +1395,7 @@ button.chip:hover {
   flex-direction: column;
   background: var(--surface);
   border-left: 1px solid var(--border);
-  box-shadow: -18px 0 36px -28px rgba(16, 24, 40, 0.32);
+  box-shadow: var(--shadow-drawer);
   z-index: 10;
   animation: drawer-in 0.16s ease-out;
 }
@@ -1407,7 +1489,7 @@ button.chip:hover {
   height: 34px;
   padding: 3px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--surface);
   cursor: pointer;
 }
@@ -1415,7 +1497,7 @@ button.chip:hover {
 .brand-preview-sidebar,
 .brand-preview-card {
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: var(--surface);
 }
 
@@ -1452,9 +1534,9 @@ button.chip:hover {
   min-width: 260px;
   max-width: 420px;
   padding: 10px 14px;
-  border-radius: 10px;
-  background: #101828;
-  color: #ffffff;
+  border-radius: var(--radius-md);
+  background: var(--toast-bg);
+  color: var(--toast-text);
   font-size: 13px;
   box-shadow: var(--shadow-float);
   display: flex;
@@ -1463,14 +1545,14 @@ button.chip:hover {
 }
 
 .toast.error {
-  background: #7f1d1d;
+  background: var(--toast-error-bg);
 }
 
 /* Modal */
 .backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(16, 24, 40, 0.28);
+  background: var(--backdrop);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1553,7 +1635,7 @@ button.chip:hover {
 .steps .marker {
   width: 25px;
   height: 25px;
-  border-radius: 50%;
+  border-radius: var(--radius-round);
   border: 1.5px solid var(--border-2);
   color: var(--text-3);
   display: flex;
@@ -1574,7 +1656,7 @@ button.chip:hover {
 .steps li.done .marker {
   background: var(--accent);
   border-color: var(--accent);
-  color: #ffffff;
+  color: var(--on-accent);
 }
 
 .step-text {
@@ -1652,7 +1734,7 @@ button.chip:hover {
 }
 
 .card-choice.selected {
-  border-color: #c7d2fe;
+  border-color: var(--accent-border);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
@@ -1663,7 +1745,7 @@ button.chip:hover {
   gap: 7px;
   padding: 9px 10px;
   border: 1px solid var(--border-soft);
-  border-radius: 9px;
+  border-radius: var(--radius-md);
   background: var(--surface-2);
 }
 
@@ -1721,7 +1803,7 @@ button.chip:hover {
   color: var(--text-2);
   background: var(--surface-2);
   border: 1px solid var(--border-soft);
-  border-radius: 9px;
+  border-radius: var(--radius-md);
   padding: 10px 12px;
   line-height: 1.7;
 }
@@ -1732,13 +1814,13 @@ button.chip:hover {
   gap: 10px;
   padding: 12px;
   border: 1px solid var(--border-soft);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: var(--surface-2);
 }
 
 .message {
   border: 1px solid var(--border-soft);
-  border-radius: 9px;
+  border-radius: var(--radius-md);
   overflow: hidden;
   background: var(--surface);
 }
@@ -1834,7 +1916,7 @@ button.chip:hover {
 .path-step .tile {
   width: 22px;
   height: 22px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   flex: none;
 }
 
@@ -1877,7 +1959,7 @@ button.chip:hover {
 .leg {
   padding: 12px;
   border: 1px solid var(--border-soft);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
 }
 
 /* The System view. Numbers on a row, a line with its gaps in it, and a log.
@@ -1897,7 +1979,7 @@ button.chip:hover {
   gap: 2px;
   padding: 10px 12px;
   border: 1px solid var(--border-soft);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: var(--surface-2);
 }
 
@@ -1931,7 +2013,7 @@ button.chip:hover {
   gap: 6px;
   padding: 12px;
   border: 1px solid var(--border-soft);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
 }
 
 .graph-head {
@@ -1980,7 +2062,7 @@ button.chip:hover {
   max-height: 460px;
   overflow-y: auto;
   border: 1px solid var(--border-soft);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   padding: 8px;
 }
 
@@ -1989,7 +2071,7 @@ button.chip:hover {
   align-items: center;
   gap: 8px;
   padding: 4px 6px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   font-size: 12.5px;
 }
 

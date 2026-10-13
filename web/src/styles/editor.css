@@ -39,7 +39,7 @@
 .flow-name {
   border: 1px solid transparent;
   background: none;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   padding: 2px 6px;
   margin-left: -6px;
   font-size: 15px;
@@ -55,7 +55,7 @@
 
 .flow-name:focus {
   outline: none;
-  border-color: #a5b4fc;
+  border-color: var(--accent-focus);
   background: var(--surface);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
 }
@@ -186,11 +186,11 @@
 }
 
 .tool-status.ok {
-  color: #047857;
+  color: var(--ok-strong);
 }
 
 .tool-status.crit {
-  color: #b91c1c;
+  color: var(--crit-strong);
 }
 
 .canvas-zoom {
@@ -228,25 +228,25 @@
 .block-node {
   width: 156px;
   background: var(--surface);
-  border: 1px solid #d9e1ee;
-  border-radius: 10px;
+  border: 1px solid var(--border-node);
+  border-radius: var(--radius-md);
   padding: 10px 10px 4px;
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 12px 28px -18px rgba(16, 24, 40, 0.25);
+  box-shadow: var(--shadow);
   position: relative;
   font-size: 13px;
 }
 
 .block-node.selected {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent), 0 6px 16px -8px rgba(20, 24, 33, 0.12);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent), var(--shadow-lift);
 }
 
 .block-node.has-errors {
-  border-color: #fca5a5;
+  border-color: var(--crit-border);
 }
 
 .block-node.on-path {
-  border-color: #a5b4fc;
+  border-color: var(--accent-focus);
 }
 
 .block-head {
@@ -309,7 +309,7 @@
 
 .block-ports {
   margin: 8px -10px 0;
-  border-top: 1px solid #edf1f7;
+  border-top: 1px solid var(--border-node-inner);
 }
 
 .block-port {
@@ -344,8 +344,8 @@
   right: -8px;
   width: 18px;
   height: 18px;
-  border-radius: 50%;
-  color: #ffffff;
+  border-radius: var(--radius-round);
+  color: var(--on-accent);
   font-size: 10px;
   font-weight: 600;
   line-height: 18px;
@@ -370,15 +370,15 @@
 .react-flow__handle.jack {
   width: 10px;
   height: 10px;
-  border-radius: 50%;
+  border-radius: var(--radius-round);
   background: var(--surface);
-  border: 2px solid #b4c0d4;
+  border: 2px solid var(--jack);
   min-width: 0;
   min-height: 0;
 }
 
 .react-flow__handle.jack.wired {
-  background: #b4c0d4;
+  background: var(--jack);
 }
 
 .react-flow__handle.jack.taken {
@@ -397,7 +397,7 @@
 
 /* Cables */
 .react-flow__edge-path {
-  stroke: #c3cde0;
+  stroke: var(--edge);
   stroke-width: 2;
 }
 
@@ -458,8 +458,8 @@
 
 .tab-count {
   background: var(--crit-soft);
-  color: #b91c1c;
-  border-radius: 9px;
+  color: var(--crit-strong);
+  border-radius: var(--radius-md);
   padding: 0 6px;
   font-size: 11px;
   font-weight: 600;
@@ -484,12 +484,12 @@
   gap: 4px;
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   align-items: flex-start;
 }
 
 .version.live {
-  border-color: #a7f3d0;
+  border-color: var(--ok-border);
   background: var(--ok-soft);
 }
 
@@ -511,7 +511,7 @@
   gap: 10px;
   padding: 10px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
 }
 
 /* Under a schedule, queue or prompt picker: change the one picked, or make a new one, in the drawer. */
@@ -526,7 +526,7 @@
   max-height: 190px;
   overflow-y: auto;
   border: 1px solid var(--border-2);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding: 4px;
 }
 
@@ -535,7 +535,7 @@
   align-items: center;
   gap: 8px;
   padding: 4px 6px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   font-size: 12.5px;
   cursor: pointer;
 }
@@ -583,7 +583,7 @@
   padding: 10px 12px;
   background: var(--surface-2);
   border: 1px solid var(--border-soft);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
 }
 
 .phone-row {
@@ -631,7 +631,7 @@
   gap: 3px;
   padding: 8px 10px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: var(--surface);
   text-align: left;
   cursor: pointer;
@@ -665,39 +665,39 @@
 .timeline {
   display: flex;
   height: 8px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   overflow: hidden;
   gap: 2px;
 }
 
 .timeline-part {
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
 }
 
 .timeline-part.family-start {
-  background: #bae6fd;
+  background: var(--fam-start-bar);
 }
 
 .timeline-part.family-route {
-  background: #fde68a;
+  background: var(--fam-route-bar);
 }
 
 .timeline-part.family-prompt {
-  background: #ddd6fe;
+  background: var(--fam-prompt-bar);
 }
 
 .timeline-part.family-people {
-  background: #a7f3d0;
+  background: var(--fam-people-bar);
 }
 
 .timeline-part.family-message {
-  background: #fbcfe8;
+  background: var(--fam-message-bar);
 }
 
 .timeline-part.family-voice_ai {
-  background: #f5d0fe;
+  background: var(--fam-voice_ai-bar);
 }
 
 .timeline-part.family-end {
-  background: #e2e8f0;
+  background: var(--fam-end-bar);
 }

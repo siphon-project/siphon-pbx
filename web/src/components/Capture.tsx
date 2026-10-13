@@ -40,7 +40,7 @@ export function KindPicker({ kind, onChange }: { kind: ExchangeKind | null; onCh
 /** What an exchange is, as an icon tile: a registration is not a call and does not read as one. */
 export function KindTile({ kind, size = 20 }: { kind: ExchangeKind; size?: number }) {
   return (
-    <span className={`tile ${kindTone(kind)}`} style={{ width: size, height: size, borderRadius: 6 }} title={kindLabel(kind)}>
+    <span className={`tile ${kindTone(kind)}`} style={{ width: size, height: size, borderRadius: "var(--radius-sm)" }} title={kindLabel(kind)}>
       <Icon name={kindIcon(kind)} size={Math.round(size * 0.6)} />
     </span>
   );
@@ -140,7 +140,7 @@ function Message({ packet, open, onToggle }: { packet: PacketView; open: boolean
     <div className={open ? "message open" : "message"}>
       <button type="button" className="message-head" onClick={onToggle} disabled={!packet.text}>
         <span className="mono faint message-time">{offset(packet.offset_ms)}</span>
-        <span className={`tile ${sip ? "t-start" : "t-people"}`} style={{ width: 20, height: 20, borderRadius: 6 }}>
+        <span className={`tile ${sip ? "t-start" : "t-people"}`} style={{ width: 20, height: 20, borderRadius: "var(--radius-sm)" }}>
           <Icon name={sip ? "phone" : "pulse"} size={12} />
         </span>
         <span className="message-lines">

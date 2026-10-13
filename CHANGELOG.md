@@ -77,6 +77,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A custom accent now reaches every accent shade.** An active button's and a chosen card's outline, a
+  focused field's border, an information notice's text, a selected or hovered table row and a node on the
+  simulated path in the flow editor were written as the stock indigo, so they stayed indigo under any
+  other accent. They are now mixed from the accent; with the stock accent they look as before. Every other
+  colour and corner in the stylesheets now comes from a named token too, with no visible change (corners
+  move by at most a pixel onto four radius steps), which is internal groundwork for further theming.
+
 - **A rung phone is shown the caller at the organisation's own SIP domain.** A ring, a ring group and a
   divert to an extension now name who is calling on every branch: the caller's number at the
   organisation's domain, with the caller's display name. Left unnamed, siphon-sip presents the caller

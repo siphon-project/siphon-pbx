@@ -68,19 +68,13 @@ export function initials(name: string): string {
   return letters.filter(Boolean).join("").toUpperCase() || "?";
 }
 
-const AVATAR_TINTS = [
-  ["#e0e7ff", "#4338ca"],
-  ["#d1fae5", "#047857"],
-  ["#fef3c7", "#b45309"],
-  ["#e0f2fe", "#0369a1"],
-  ["#fce7f3", "#be185d"],
-  ["#ede9fe", "#6d28d9"],
-] as const;
+/** How many avatar tints the stylesheet declares, as `--avatar-<n>-bg` and `--avatar-<n>-fg`. */
+const AVATAR_TINTS = 6;
 
-/** A stable tint for a person, from their number. */
+/** A stable tint for a person, from their number: one of the stylesheet's avatar pairs. */
 export function avatarTint(key: string): { background: string; color: string } {
   let hash = 0;
   for (const character of key) hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
-  const [background, color] = AVATAR_TINTS[hash % AVATAR_TINTS.length] ?? AVATAR_TINTS[0];
-  return { background, color };
+  const tint = (hash % AVATAR_TINTS) + 1;
+  return { background: `var(--avatar-${tint}-bg)`, color: `var(--avatar-${tint}-fg)` };
 }
