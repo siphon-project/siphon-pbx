@@ -68,23 +68,28 @@ const NOT_BUILT: &str = "<!doctype html><meta charset=utf-8><title>siphon-pbx</t
 <p>Build it with <code>npm ci &amp;&amp; npm run build</code> in <code>web/</code>, then build \
 siphon-pbx again. The API under <code>/api/v1</code> works without it.</p>";
 
+/// The title of the page a host that is no site is served: it names no product, the stock one included,
+/// so a host that is no site says nothing about whose deployment answered. The app sets the same words.
+const UNKNOWN_SITE_TITLE: &str = "Nothing is set up here";
+
 /// The brand a page sent to this request's host shows: the deployment's on the operator address and an
 /// organisation's hostname, `None` on a host that is no site.
 ///
-/// A database that cannot be read is logged and answered with the stock brand rather than no page: the
-/// app then reports the database itself, which says more than a blank page would.
+/// On a site, a brand that cannot be read is logged and answered with the stock brand rather than no
+/// page: the app then reports the database itself, which says more than a blank page would. A host whose
+/// site cannot be resolved is treated as no site, so it is never shown a name it may not be owed.
 async fn brand_for(state: &AppState, request: &Head) -> Option<Brand> {
     match site_of_request(state, request).await {
         Ok(Site::Operator | Site::Tenant(_)) => match branding::get(&state.database).await {
             Ok(brand) => Some(brand),
             Err(error) => {
                 tracing::error!(%error, "the brand could not be read; the page shows the stock one");
-                None
+                Some(Brand::stock())
             }
         },
         Ok(Site::Unknown) => None,
         Err(error) => {
-            tracing::error!(%error, "the site of a page could not be resolved; it shows the stock brand");
+            tracing::error!(%error, "the site of a page could not be resolved; it names no product");
             None
         }
     }
@@ -119,11 +124,12 @@ fn render_index(template: &str, brand: &Brand) -> String {
         return template.to_owned();
     };
     let title = format!("<title>{}</title>", escape_html(&brand.product_name));
+    // The gradient's two ends are tokens of their own, which the style sheet derives other colours from,
+    // and `--tube` is restated from them for a style sheet that reads it directly.
+    let (start, end) = (brand.gradient_start.as_str(), brand.gradient_end.as_str());
     let style = format!(
-        "<style>:root{{--accent:{};--tube:linear-gradient(120deg, {}, {})}}</style>",
+        "<style>:root{{--accent:{};--tube-start:{start};--tube-end:{end};--tube:linear-gradient(120deg, {start}, {end})}}</style>",
         brand.accent.as_str(),
-        brand.gradient_start.as_str(),
-        brand.gradient_end.as_str()
     );
     let existing_title = template[..head_end].find("<title>").and_then(|start| {
         template[start..head_end]
@@ -145,9 +151,24 @@ fn render_index(template: &str, brand: &Brand) -> String {
     }
 }
 
-fn index(template: &[u8], brand: &Brand) -> Response {
+/// The page for a site's `brand`, or for a host that is no site when there is none: the stock colours,
+/// and a title that names no product.
+fn page_for(template: &str, brand: Option<&Brand>) -> String {
+    match brand {
+        Some(brand) => render_index(template, brand),
+        None => render_index(
+            template,
+            &Brand {
+                product_name: UNKNOWN_SITE_TITLE.to_owned(),
+                ..Brand::stock()
+            },
+        ),
+    }
+}
+
+fn index(template: &[u8], brand: Option<&Brand>) -> Response {
     let page = match std::str::from_utf8(template) {
-        Ok(text) => render_index(text, brand),
+        Ok(text) => page_for(text, brand),
         Err(error) => {
             tracing::error!(%error, "the built index.html is not UTF-8; it is served without the brand");
             return (
@@ -206,10 +227,8 @@ pub async fn serve(State(state): State<AppState>, request: Request) -> Response 
     }
     match Assets::get(INDEX) {
         Some(asset) => {
-            let brand = brand_for(&state, &request)
-                .await
-                .unwrap_or_else(Brand::stock);
-            index(&asset.data, &brand)
+            let brand = brand_for(&state, &request).await;
+            index(&asset.data, brand.as_ref())
         }
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -241,11 +260,11 @@ mod tests {
         assert!(page.contains("<title>SIPhon PBX</title>"), "{page}");
         assert_eq!(page.matches("<title>").count(), 1);
         assert!(page.contains(
-            "<style>:root{--accent:#4f46e5;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style></head>"
+            "<style>:root{--accent:#4f46e5;--tube-start:#0ea5e9;--tube-end:#6366f1;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style></head>"
         ));
         // Nothing else of the page changed: taking the style out gives the page back.
         let without_style = page.replace(
-            "<style>:root{--accent:#4f46e5;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style>",
+            "<style>:root{--accent:#4f46e5;--tube-start:#0ea5e9;--tube-end:#6366f1;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style>",
             "",
         );
         assert_eq!(without_style, SOURCE_INDEX);
@@ -264,8 +283,47 @@ mod tests {
         assert!(page.contains("<title>Example Voice</title>"));
         assert!(!page.contains("SIPhon"));
         assert!(page.contains(
-            "<style>:root{--accent:#0f766e;--tube:linear-gradient(120deg, #14b8a6, #0f766e)}</style>"
+            "<style>:root{--accent:#0f766e;--tube-start:#14b8a6;--tube-end:#0f766e;--tube:linear-gradient(120deg, #14b8a6, #0f766e)}</style>"
         ));
+    }
+
+    fn custom_brand() -> Brand {
+        Brand {
+            product_name: "Example Voice".to_owned(),
+            accent: colour("#0f766e"),
+            gradient_start: colour("#14b8a6"),
+            gradient_end: colour("#0d9488"),
+            ..Brand::stock()
+        }
+    }
+
+    #[test]
+    fn the_gradient_ends_are_set_as_tokens_of_their_own_beside_the_gradient() {
+        let page = render_index(SOURCE_INDEX, &custom_brand());
+        assert!(
+            page.contains("--tube-start:#14b8a6;--tube-end:#0d9488;"),
+            "{page}"
+        );
+        assert!(page.contains("--tube:linear-gradient(120deg, #14b8a6, #0d9488)"));
+        assert!(page.contains(":root{--accent:#0f766e;"));
+    }
+
+    #[test]
+    fn a_host_that_is_no_site_gets_a_page_naming_no_product() {
+        let nowhere = page_for(SOURCE_INDEX, None);
+        assert!(
+            nowhere.contains("<title>Nothing is set up here</title>"),
+            "{nowhere}"
+        );
+        assert!(!nowhere.contains("SIPhon"), "{nowhere}");
+        assert!(!nowhere.contains("Example Voice"), "{nowhere}");
+        assert_eq!(nowhere.matches("<title>").count(), 1);
+        // The positive control: a site's page with the same template names its brand, and the stock
+        // brand's page names the stock product.
+        let site = page_for(SOURCE_INDEX, Some(&custom_brand()));
+        assert!(site.contains("<title>Example Voice</title>"), "{site}");
+        let stock = page_for(SOURCE_INDEX, Some(&Brand::stock()));
+        assert!(stock.contains("<title>SIPhon PBX</title>"), "{stock}");
     }
 
     #[test]

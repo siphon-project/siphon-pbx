@@ -788,9 +788,10 @@ to the stylesheet and page it comes from by a test.
   served at `/api/v1/brand/mark` and as `/favicon.svg` with `nosniff` and a `sandbox` content security
   policy that allows nothing but inline style, so script in an SVG runs nowhere, opened directly or not.
 - **No flash of the stock look.** `index.html` is rendered per request with the brand's name as its
-  (escaped) title and an inline style setting `--accent` and `--tube`, so the first paint is already the
-  brand's. The app reads the same values from `/api/v1/status`, which carries them on the operator address
-  and an organisation's hostnames. A host that is no site gets no brand, from the status or the page.
+  (escaped) title and an inline style setting `--accent`, `--tube-start`, `--tube-end` and `--tube`, so the
+  first paint is already the brand's. The app reads the same values from `/api/v1/status`, which carries
+  them on the operator address and an organisation's hostnames. A host that is no site gets no brand from
+  the status, and its page's title names no product, not even the stock one.
 - Every change is an operator's, recorded in the machine's own audit log.
 
 ## First start
