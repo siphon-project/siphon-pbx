@@ -13,6 +13,7 @@ import type {
   AssertionCredentialJSON,
   Bans,
   Binding,
+  BrandAssetKind,
   Branding,
   BrandSettings,
   CallRecord,
@@ -393,6 +394,15 @@ export const api = {
         }),
       /** Back to the stock mark. */
       clearMark: () => request<Branding>("DELETE", "/operator/branding/mark"),
+      /** One of the brand's files, its type read from its bytes: a logo is PNG, WebP or SVG and a favicon ICO,
+       *  PNG or SVG, each at most 256 KiB; a font is WOFF2, at most 1 MiB. */
+      setAsset: (kind: BrandAssetKind, file: Blob) =>
+        request<Branding>("PUT", `/operator/branding/assets/${kind}`, {
+          raw: file,
+          contentType: file.type || "application/octet-stream",
+        }),
+      /** Remove one of the brand's files. */
+      clearAsset: (kind: BrandAssetKind) => request<Branding>("DELETE", `/operator/branding/assets/${kind}`),
     },
     /** What an invite to become an operator says; needs no session, and the token travels in a body. */
     joinInvite: (invite: string) => post<OperatorInviteDetails>("/operator/join/invite", { invite }),

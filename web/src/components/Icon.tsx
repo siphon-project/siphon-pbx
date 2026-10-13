@@ -1,9 +1,8 @@
 // Line icons drawn on a 16-unit grid, stroked with the current colour.
 
 import type { ReactNode } from "react";
-import { api } from "../api/client";
 import type { StatusBrand } from "../api/types";
-import { useBrand } from "../brand";
+import { brandAssetUrl, hasAsset, useBrand } from "../brand";
 
 const phone = (
   <path d="M3.5 2.5h2.2l1.1 2.8-1.4 1a7.5 7.5 0 0 0 4.3 4.3l1-1.4 2.8 1.1v2.2a1 1 0 0 1-1 1A11 11 0 0 1 2.5 3.5a1 1 0 0 1 1-1z" />
@@ -287,6 +286,17 @@ const paths = {
       <path d="M6 13.5h4M8 11v2.5" />
     </>
   ),
+  help: (
+    <>
+      <circle cx="8" cy="8" r="6" />
+      <path d="M6.3 6.2a1.8 1.8 0 0 1 3.5.5c0 1.2-1.8 1.5-1.8 2.6M8 11.4h.01" />
+    </>
+  ),
+  book: (
+    <>
+      <path d="M2.5 3.5c1.8-.6 3.7-.4 5.5.8v9c-1.8-1.2-3.7-1.4-5.5-.8zM13.5 3.5c-1.8-.6-3.7-.4-5.5.8v9c1.8-1.2 3.7-1.4 5.5-.8z" />
+    </>
+  ),
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof paths;
@@ -326,10 +336,10 @@ export function Logo({ small = false, brand }: { small?: boolean; brand?: Status
   const deployment = useBrand();
   const shown = brand ?? deployment;
   const size = small ? 16 : 18;
-  if (shown.has_mark) {
+  if (hasAsset(shown, "mark")) {
     return (
       <span className={small ? "logo small has-mark" : "logo has-mark"}>
-        <img src={api.brandMarkUrl(shown.revision)} alt="" />
+        <img src={brandAssetUrl("mark", shown.revision)} alt="" />
       </span>
     );
   }

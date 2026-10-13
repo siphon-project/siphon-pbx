@@ -9,6 +9,7 @@ import type { PasskeysApi, SecondFactorApi } from "../api/client";
 import { avatarTint, initials } from "../format";
 import { THEMES, setTheme, useTheme } from "../theme";
 import { ChangePassword } from "./ChangePassword";
+import { HelpLinks } from "./HelpLinks";
 import { Icon, type IconName } from "./Icon";
 import { Passkeys } from "./Passkeys";
 import { toastError } from "./Toasts";
@@ -213,6 +214,7 @@ export function AccountMenu(account: Account) {
           <span className="account-divider" />
           <ThemePicker />
           <span className="account-divider" />
+          <HelpLinks variant="menu" />
           <button className="account-action" type="button" onClick={() => pick(signOut)}>
             <Icon name={signOut.icon} />
             {signOut.label}

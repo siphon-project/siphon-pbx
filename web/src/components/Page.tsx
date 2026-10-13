@@ -1,6 +1,16 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect } from "react";
+import { setPageTitle } from "../brand";
+
+/** A page's title, which also names the browser tab while the page is shown: `<title> - <product>`. */
+export function usePageTitle(title: string | undefined): void {
+  useEffect(() => {
+    setPageTitle(title);
+    return () => setPageTitle(undefined);
+  }, [title]);
+}
 
 export function Topbar({ title, note, actions }: { title: string; note?: ReactNode; actions?: ReactNode }) {
+  usePageTitle(title);
   return (
     <header className="topbar">
       <h1>{title}</h1>

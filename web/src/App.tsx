@@ -11,6 +11,7 @@ import { setBrand, useBrand } from "./brand";
 import { Brand } from "./components/Brand";
 import { Icon } from "./components/Icon";
 import { LiveStatus } from "./components/LiveStatus";
+import { HelpLinks } from "./components/HelpLinks";
 import { type Account, SignedIn, endSession } from "./components/SignedIn";
 import { Toasts } from "./components/Toasts";
 import { ViewBanner } from "./components/ViewBanner";
@@ -370,6 +371,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
         </nav>
         <div className="sidebar-foot">
           {account ? <SignedIn {...account} /> : null}
+          <HelpLinks />
           <LiveStatus />
           {brand.show_release ? (
             <span>

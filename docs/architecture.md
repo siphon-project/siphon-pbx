@@ -783,13 +783,29 @@ to the stylesheet and page it comes from by a test.
   4.5:1, since it is the primary button's background; the SIP product follows RFC 3261's `server-val`
   grammar and must not contain any scanner `User-Agent` signature siphon-sip drops requests on (the same
   list, not a copy). The table's own CHECKs repeat the ones that keep markup out of a page.
-- **The mark's type is read from its bytes.** The client's content type is never asked; anything that is not
-  a PNG, a WebP or an SVG (an HTML page named `.svg` included) is refused, and 256 KiB is the limit. It is
-  served at `/api/v1/brand/mark` and as `/favicon.svg` with `nosniff` and a `sandbox` content security
-  policy that allows nothing but inline style, so script in an SVG runs nowhere, opened directly or not.
+- **Each file's type is read from its bytes.** The brand holds up to seven files, one per kind, in
+  `brand_assets`: the mark, a full logo for each theme, a favicon for each, and a body and a display font.
+  The client's content type is never asked, and each kind takes only its own types: the mark and logos PNG,
+  WebP or SVG, the favicons ICO, PNG or SVG (256 KiB each), the fonts WOFF2 only (1 MiB). An HTML page named
+  `.svg` and a font offered as a logo are refused, by the release and by the table's CHECK. Each is served at
+  `/api/v1/brand/{kind}` with `nosniff` and a `sandbox` content security policy that allows nothing but
+  inline style, so script in an SVG runs nowhere, opened directly or not; writes are operator-only, at
+  `/api/v1/operator/branding/assets/{kind}`.
+- **The tab icon is the favicon, else the mark, else the stock arch,** linked from `index.html` with the type
+  read from its bytes (the page no longer claims an SVG for a PNG), with a second link for a dark favicon
+  under `prefers-color-scheme: dark` and an `apple-touch-icon` from the first of them that is a PNG. The
+  same chain answers `/favicon.svg` and `/favicon.ico`, which browsers and bookmarks ask for by name. A host
+  that is no site always gets the stock arch.
+- **Corners, fonts and links.** The corner preset (sharp, default, round) sets the four radius tokens; an
+  uploaded font is declared with `@font-face` from our own origin, so `font-src 'self'` and an air-gapped
+  deployment both hold, and goes in front of `--sans` or `--display` (headings and the wordmark). The support
+  link is `https:` or `mailto:` and the documentation link `https:` only, checked in Rust and by the table,
+  and shown at the foot of an organisation's sidebar and in the flow editor's account menu.
 - **No flash of the stock look.** `index.html` is rendered per request with the brand's name as its
   (escaped) title and an inline style setting `--brand-accent`, `--tube-start`, `--tube-end` and `--tube`
-  (and `--brand-accent-dark` when one is given), so the first paint is already the brand's. The app reads
+  (and `--brand-accent-dark` when one is given, the radius tokens for a preset other than the stock one and
+  the typefaces of uploaded fonts), so the first paint is already the brand's. Nothing is added for what a
+  brand leaves stock, so an unbranded page is the page as built. The app reads
   the same values from `/api/v1/status`, which carries them on the operator address and an organisation's
   hostnames. A host that is no site gets no brand from the status, and its page's title names no product,
   not even the stock one.

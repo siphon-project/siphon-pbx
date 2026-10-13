@@ -8,6 +8,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A brand's logos, favicons, fonts, corners and links.** An operator uploads a full logo (with an optional
+  dark-theme one) that replaces the tile and wordmark, a favicon (ICO, PNG or SVG, with an optional one for
+  a dark system) that comes before the mark in the browser tab, and a body and a display font (WOFF2, a
+  variable one recommended; the operator answers for its licence). Each type is read from the file's own
+  bytes and each kind takes only its own types. The page now links the tab icon with its true type rather
+  than always claiming an SVG, `/favicon.ico` is served, and a PNG icon is also the home screen icon. A
+  corner preset (sharp, default, round) and support and documentation links (`https:`, or `mailto:` for
+  support) are set with the brand, and the links show in an organisation's sidebar and the flow editor's
+  account menu. The browser tab now names the page before the product. The mark moves into the new
+  `brand_assets` table with the other files; its old columns are left in place, so after a rollback the
+  mark shows as it was at this upgrade. Migration 0051 is expanding.
+
 - **A dark theme.** Everyone picks System, Light or Dark from the account menu; the choice is kept in the
   browser and applied before the page paints. A brand may give its own dark-theme accent, refused unless
   dark text reads on it and it reads on the dark surfaces; without one, the dark accent is the light one

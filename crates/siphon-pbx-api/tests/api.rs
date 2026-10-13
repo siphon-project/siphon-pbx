@@ -11716,7 +11716,8 @@ fn organisation_routes() -> Vec<(&'static str, String)> {
             .replace("{id}", "00000000-0000-4000-8000-000000000000")
             .replace("{message}", "00000000-0000-4000-8000-000000000001")
             .replace("{code}", "*999")
-            .replace("{position}", "1");
+            .replace("{position}", "1")
+            .replace("{kind}", "mark");
         assert!(!filled.contains('{'), "an unfilled parameter in {path}");
         for method in ["get", "post", "put", "delete"] {
             let call = format!("{method}(");
@@ -15796,6 +15797,10 @@ async fn the_status_carries_the_brand_on_the_operator_address_and_a_hostname_and
         "gradient_start": "#14b8a6",
         "gradient_end": "#0f766e",
         "has_mark": false,
+        "assets": [],
+        "radius": "default",
+        "support_url": null,
+        "docs_url": null,
         "revision": 1,
         "show_release": false,
     });
@@ -15956,6 +15961,415 @@ async fn the_mark_is_served_sandboxed_as_its_bytes_say_and_html_named_as_svg_is_
     test.finish().await.expect("cleanup");
 }
 
+/// A file of each kind's first type, small enough for any limit: a PNG for an image, an ICO for a favicon,
+/// a WOFF2 header for a font.
+fn sample_asset(kind: &str) -> Vec<u8> {
+    match kind {
+        "favicon" | "favicon_dark" => [
+            vec![0, 0, 1, 0, 1, 0],
+            vec![16, 16, 0, 0, 1, 0, 32, 0],
+            vec![0; 8],
+        ]
+        .concat(),
+        "font_body" | "font_display" => [b"wOF2".to_vec(), vec![0; 44]].concat(),
+        _ => {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend_from_slice(kind.as_bytes());
+            png
+        }
+    }
+}
+
+/// Every kind of file a brand holds.
+const ASSET_KINDS: [&str; 7] = [
+    "mark",
+    "logo_light",
+    "logo_dark",
+    "favicon",
+    "favicon_dark",
+    "font_body",
+    "font_display",
+];
+
+/// Setting and removing the file of `kind`, by someone who may not: each answer, in order.
+async fn asset_writes(app: &mut App, kind: &str) -> Vec<StatusCode> {
+    let path = format!("/api/v1/operator/branding/assets/{kind}");
+    vec![
+        app.raw("PUT", &path, "application/octet-stream", sample_asset(kind))
+            .await
+            .status,
+        app.delete(&path).await.status,
+    ]
+}
+
+#[tokio::test]
+async fn only_an_operator_sets_each_of_the_brands_files_and_a_user_or_nobody_is_refused_on_the_same_path()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_cookie = office.cookie.clone().expect("office session");
+    let mut nobody = operator.at("pbx.test");
+    let mut office_at_operator = office.at("pbx.test");
+    office_at_operator.cookie =
+        Some(office_cookie.replacen("siphon_pbx_session=", "siphon_pbx_operator=", 1));
+
+    for kind in ASSET_KINDS {
+        let path = format!("/api/v1/operator/branding/assets/{kind}");
+        // Refused, and nothing changed.
+        assert_eq!(
+            asset_writes(&mut nobody, kind).await,
+            vec![StatusCode::UNAUTHORIZED; 2],
+            "{kind}"
+        );
+        assert_eq!(
+            asset_writes(&mut office_at_operator, kind).await,
+            vec![StatusCode::UNAUTHORIZED; 2],
+            "{kind}"
+        );
+        assert_eq!(
+            asset_writes(&mut office, kind).await,
+            vec![StatusCode::NOT_FOUND; 2],
+            "{kind}"
+        );
+        assert_eq!(
+            office.get(&format!("/api/v1/brand/{kind}")).await.status,
+            StatusCode::NOT_FOUND,
+            "{kind}"
+        );
+
+        // The positive control: the operator, on the same path.
+        let set = operator
+            .raw("PUT", &path, "application/octet-stream", sample_asset(kind))
+            .await;
+        assert_eq!(set.status, StatusCode::OK, "{kind}: {}", set.body);
+        assert!(
+            set.body["assets"]
+                .as_array()
+                .is_some_and(|assets| assets.iter().any(|asset| asset["kind"] == kind)),
+            "{kind}: {}",
+            set.body
+        );
+        assert!(
+            office.get("/api/v1/status").await.body["brand"]["assets"]
+                .as_array()
+                .is_some_and(|assets| assets.contains(&json!(kind))),
+            "{kind}"
+        );
+        let served = office.get(&format!("/api/v1/brand/{kind}")).await;
+        assert_eq!(served.status, StatusCode::OK, "{kind}");
+        assert_eq!(
+            served.body,
+            Value::String(String::from_utf8_lossy(&sample_asset(kind)).into_owned()),
+            "{kind}"
+        );
+
+        // Still refused once it is set, and the refused cannot remove it.
+        assert_eq!(
+            asset_writes(&mut nobody, kind).await,
+            vec![StatusCode::UNAUTHORIZED; 2]
+        );
+        assert_eq!(
+            asset_writes(&mut office, kind).await,
+            vec![StatusCode::NOT_FOUND; 2]
+        );
+        assert_eq!(
+            office.get(&format!("/api/v1/brand/{kind}")).await.status,
+            StatusCode::OK,
+            "{kind} survives the refused removals"
+        );
+
+        let removed = operator.delete(&path).await;
+        assert_eq!(removed.status, StatusCode::OK, "{kind}: {}", removed.body);
+        assert_eq!(
+            office.get(&format!("/api/v1/brand/{kind}")).await.status,
+            StatusCode::NOT_FOUND,
+            "{kind}"
+        );
+    }
+
+    // Each set and each removal is the operator's, in the machine's own audit log.
+    let audit = operator
+        .get("/api/v1/operator/audit")
+        .await
+        .body
+        .to_string();
+    for kind in ASSET_KINDS {
+        for action in [
+            format!("branding.{kind}_set"),
+            format!("branding.{kind}_removed"),
+        ] {
+            assert!(audit.contains(&action), "{action} in {audit}");
+        }
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn each_file_is_served_sandboxed_as_its_bytes_say_and_one_of_the_wrong_kind_is_refused() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let put = |kind: &str| format!("/api/v1/operator/branding/assets/{kind}");
+
+    // A font offered as a logo, a logo offered as a font, and HTML offered as a favicon: each refused with
+    // what the kind has to be, and nothing stored.
+    for (kind, bytes, says) in [
+        ("logo_light", sample_asset("font_body"), "PNG, WebP or SVG"),
+        ("font_body", sample_asset("mark"), "WOFF2"),
+        (
+            "favicon",
+            b"<!doctype html><script>alert(document.cookie)</script>".to_vec(),
+            "ICO, PNG or SVG",
+        ),
+    ] {
+        let refused = operator
+            .raw("PUT", &put(kind), "image/svg+xml", bytes)
+            .await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}");
+        assert!(
+            refused.body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(says)),
+            "{kind}: {}",
+            refused.body
+        );
+        assert_eq!(
+            office.get(&format!("/api/v1/brand/{kind}")).await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    // Sizes: a font may be a mebibyte, an image a quarter of one; past the route's limit is refused before
+    // it is read.
+    let mut font = sample_asset("font_body");
+    font.resize(1024 * 1024 + 1, 0);
+    let over = operator
+        .raw("PUT", &put("font_body"), "font/woff2", font)
+        .await;
+    assert_eq!(
+        over.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        over.body
+    );
+    let mut font = sample_asset("font_body");
+    font.resize(1024 * 1024, 0);
+    assert_eq!(
+        operator
+            .raw("PUT", &put("font_body"), "font/woff2", font)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let mut huge = sample_asset("font_body");
+    huge.resize(2 * 1024 * 1024, 0);
+    assert_eq!(
+        operator
+            .raw("PUT", &put("font_display"), "font/woff2", huge)
+            .await
+            .status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let mut image = sample_asset("logo_dark");
+    image.resize(256 * 1024 + 1, 0);
+    assert_eq!(
+        operator
+            .raw("PUT", &put("logo_dark"), "image/png", image)
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // A kind nobody serves is no route to set, and nothing to read.
+    assert_eq!(
+        operator
+            .raw("PUT", &put("wallpaper"), "image/png", sample_asset("mark"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        office.get("/api/v1/brand/wallpaper").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Each type served as itself, whatever it was sent as, under the policy nothing runs under.
+    let icon = operator
+        .raw("PUT", &put("favicon"), "text/html", sample_asset("favicon"))
+        .await;
+    assert_eq!(icon.status, StatusCode::OK, "{}", icon.body);
+    for (kind, content_type) in [("favicon", "image/x-icon"), ("font_body", "font/woff2")] {
+        let served = office.get(&format!("/api/v1/brand/{kind}")).await;
+        assert_eq!(served.status, StatusCode::OK, "{kind}");
+        assert_eq!(served.headers[header::CONTENT_TYPE], content_type, "{kind}");
+        assert_eq!(
+            served.headers[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        );
+        assert_eq!(served.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        let tag = served.headers[header::ETAG]
+            .to_str()
+            .expect("ascii")
+            .to_owned();
+        let again = office
+            .send(
+                office
+                    .builder("GET", &format!("/api/v1/brand/{kind}"))
+                    .header(header::IF_NONE_MATCH, tag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(again.status, StatusCode::NOT_MODIFIED, "{kind}");
+    }
+    // A host that is no site reads none of them.
+    let mut elsewhere = operator.at("elsewhere.test");
+    for kind in ["favicon", "font_body"] {
+        assert_eq!(
+            elsewhere.get(&format!("/api/v1/brand/{kind}")).await.status,
+            StatusCode::NOT_FOUND,
+            "{kind}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_tab_icon_is_the_favicon_then_the_mark_then_the_stock_arch_and_never_the_brands_elsewhere()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let mut elsewhere = operator.at("elsewhere.test");
+    let lossy = |bytes: &[u8]| Value::String(String::from_utf8_lossy(bytes).into_owned());
+    let stock = office.get("/favicon.ico").await;
+    if siphon_pbx_api::ui_is_built() {
+        // Unbranded: the stock arch, as the SVG it is, by either name.
+        assert_eq!(stock.status, StatusCode::OK);
+        assert_eq!(stock.headers[header::CONTENT_TYPE], "image/svg+xml");
+        assert_eq!(office.get("/favicon.svg").await.body, stock.body);
+    }
+
+    // A PNG mark is the icon by both names, as a PNG.
+    let mark = sample_asset("mark");
+    operator
+        .raw(
+            "PUT",
+            "/api/v1/operator/branding/assets/mark",
+            "image/png",
+            mark.clone(),
+        )
+        .await;
+    for path in ["/favicon.ico", "/favicon.svg"] {
+        let served = office.get(path).await;
+        assert_eq!(served.status, StatusCode::OK, "{path}");
+        assert_eq!(served.headers[header::CONTENT_TYPE], "image/png", "{path}");
+        assert_eq!(served.body, lossy(&mark), "{path}");
+        assert_eq!(
+            served.headers[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        );
+    }
+    // A favicon comes before it.
+    let favicon = sample_asset("favicon");
+    operator
+        .raw(
+            "PUT",
+            "/api/v1/operator/branding/assets/favicon",
+            "image/png",
+            favicon.clone(),
+        )
+        .await;
+    for path in ["/favicon.ico", "/favicon.svg"] {
+        let served = office.get(path).await;
+        assert_eq!(
+            served.headers[header::CONTENT_TYPE],
+            "image/x-icon",
+            "{path}"
+        );
+        assert_eq!(served.body, lossy(&favicon), "{path}");
+    }
+    // A host that is no site gets neither, whatever the brand holds.
+    for path in ["/favicon.ico", "/favicon.svg"] {
+        let served = elsewhere.get(path).await;
+        assert_ne!(served.body, lossy(&favicon), "{path}");
+        assert_ne!(served.body, lossy(&mark), "{path}");
+        if siphon_pbx_api::ui_is_built() {
+            assert_eq!(
+                served.headers[header::CONTENT_TYPE],
+                "image/svg+xml",
+                "{path}"
+            );
+        }
+    }
+    // Removing the favicon falls back to the mark, and removing that to the arch.
+    operator
+        .delete("/api/v1/operator/branding/assets/favicon")
+        .await;
+    assert_eq!(office.get("/favicon.ico").await.body, lossy(&mark));
+    operator.delete("/api/v1/operator/branding/mark").await;
+    let back = office.get("/favicon.ico").await;
+    assert_ne!(back.body, lossy(&mark));
+    if siphon_pbx_api::ui_is_built() {
+        assert_eq!(back.body, stock.body);
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_corners_and_the_links_are_set_with_the_brand_and_a_link_that_runs_something_is_refused()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let mut brand = example_brand();
+    brand["radius"] = json!("round");
+    brand["support_url"] = json!("mailto:help@example.com");
+    brand["docs_url"] = json!("https://docs.example.com/pbx");
+    let saved = operator
+        .json("PUT", "/api/v1/operator/branding", brand.clone())
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let status = office.get("/api/v1/status").await.body;
+    assert_eq!(status["brand"]["radius"], "round");
+    assert_eq!(status["brand"]["support_url"], "mailto:help@example.com");
+    assert_eq!(status["brand"]["docs_url"], "https://docs.example.com/pbx");
+
+    for (field, link) in [
+        ("support_url", "javascript:alert(document.cookie)"),
+        ("support_url", "http://help.example.com"),
+        ("docs_url", "data:text/html,<script>alert(1)</script>"),
+        ("docs_url", "mailto:docs@example.com"),
+    ] {
+        let mut refused = brand.clone();
+        refused[field] = json!(link);
+        let answer = operator
+            .json("PUT", "/api/v1/operator/branding", refused)
+            .await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{link}");
+    }
+    let mut pill = brand.clone();
+    pill["radius"] = json!("pill");
+    assert_eq!(
+        operator
+            .json("PUT", "/api/v1/operator/branding", pill)
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // None of them changed anything.
+    assert_eq!(office.get("/api/v1/status").await.body, status);
+
+    // An empty link is none, and a client that sends neither field keeps the stock corners and no links.
+    brand["support_url"] = json!("");
+    let emptied = operator
+        .json("PUT", "/api/v1/operator/branding", brand)
+        .await;
+    assert_eq!(emptied.body["support_url"], Value::Null);
+    let older = operator
+        .json("PUT", "/api/v1/operator/branding", example_brand())
+        .await;
+    assert_eq!(older.status, StatusCode::OK, "{}", older.body);
+    assert_eq!(older.body["radius"], "default");
+    assert_eq!(older.body["docs_url"], Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
 /// The status and the operator's branding as the web app reads them, pinned to
 /// `web/src/api/branding.fixture.json`: the app's tests read that same file, so the types the app is
 /// written against are the shape this server emits. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
@@ -15963,9 +16377,15 @@ async fn the_mark_is_served_sandboxed_as_its_bytes_say_and_html_named_as_svg_is_
 async fn the_brand_is_the_shape_the_web_app_reads() {
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;
-    operator
-        .json("PUT", "/api/v1/operator/branding", example_brand())
+    // Every field set, so the app reads each in the shape it has when it is not empty.
+    let mut brand = example_brand();
+    brand["radius"] = json!("round");
+    brand["support_url"] = json!("mailto:help@example.com");
+    brand["docs_url"] = json!("https://docs.example.com/pbx");
+    let saved = operator
+        .json("PUT", "/api/v1/operator/branding", brand)
         .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
     operator
         .raw(
             "PUT",

@@ -12,12 +12,25 @@ export interface StatusBrand {
   accent_dark: string | null;
   gradient_start: string;
   gradient_end: string;
-  /** Whether `/api/v1/brand/mark` serves a mark; ask for it with `revision`, which counts every change. */
+  /** Whether `/api/v1/brand/mark` serves a mark. Kept for an older client; `assets` says the same. */
   has_mark: boolean;
+  /** Which files `/api/v1/brand/{kind}` serves; ask for each with `revision`, which counts every change. */
+  assets: BrandAssetKind[];
+  radius: BrandRadius;
+  /** Where an organisation's people find help (`https:` or `mailto:`), or none. */
+  support_url: string | null;
+  /** Where the product's documentation is (`https:`), or none. */
+  docs_url: string | null;
   revision: number;
   /** Whether an organisation's pages show the release. */
   show_release: boolean;
 }
+
+/** The files a brand may hold, one of each at most. */
+export type BrandAssetKind = "mark" | "logo_light" | "logo_dark" | "favicon" | "favicon_dark" | "font_body" | "font_display";
+
+/** How round the corners are: about half the stock corners, the stock ones, or about twice them. */
+export type BrandRadius = "sharp" | "default" | "round";
 
 /** Which site this host is: the operator address, an organisation's hostname, or neither. */
 export type Status =
@@ -39,6 +52,11 @@ export interface BrandSettings {
   /** What siphon-sip calls itself in `Server` and `User-Agent`: SIP's product grammar, no scanner signature. */
   sip_product: string;
   show_release: boolean;
+  radius: BrandRadius;
+  /** `https:` or `mailto:`, at most 512 characters; `null` or empty for no link. */
+  support_url: string | null;
+  /** `https:`, at most 512 characters; `null` or empty for no link. */
+  docs_url: string | null;
 }
 
 /** The stored mark: its type as read from its own bytes, and its digest, which is its entity tag. */
@@ -48,9 +66,19 @@ export interface BrandMark {
   bytes: number;
 }
 
+/** One of the brand's stored files, its type read from its own bytes. */
+export interface BrandAsset {
+  kind: BrandAssetKind;
+  content_type: "image/png" | "image/webp" | "image/svg+xml" | "image/x-icon" | "font/woff2";
+  sha256: string;
+  bytes: number;
+}
+
 /** The brand as the operator's Branding page reads it, with the stock brand to go back to. */
 export interface Branding extends BrandSettings {
+  /** The mark among `assets`, kept for an older client. */
   mark: BrandMark | null;
+  assets: BrandAsset[];
   revision: number;
   defaults: BrandSettings;
 }

@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
-import fixture from "../api/branding.fixture.json";
+import { organisationBrand } from "../api/brandingFixture";
 import { STOCK_BRAND, setBrand } from "../brand";
 import { UnknownSite } from "./UnknownSite";
 
@@ -16,7 +16,7 @@ describe("a host that is no site", () => {
     expect(stock).toContain("Nothing is set up here");
     expect(stock).toContain("nowhere.test");
 
-    setBrand(fixture.organisation_status.brand);
+    setBrand(organisationBrand);
     const branded = renderToStaticMarkup(createElement(UnknownSite, { host: "nowhere.test" }));
     for (const markup of [stock, branded]) {
       expect(markup).not.toMatch(/siphon/i);

@@ -472,6 +472,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0050_brand_dark_accent.sql"),
     },
+    // Expanding: a table of the brand's files, the mark copied into it, and three settings with defaults.
+    // An older release reads neither, and keeps reading the mark columns this leaves in place.
+    Migration {
+        version: 51,
+        name: "brand assets",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0051_brand_assets.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

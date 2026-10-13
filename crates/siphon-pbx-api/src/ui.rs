@@ -9,8 +9,12 @@
 //! an inline style sets the brand's colours, so the first paint is already the brand's rather than the
 //! stock look the app would then replace. Its head also loads `/theme.js`, a file of the bundle like any
 //! other, which marks the page with the reader's theme before it paints; the brand is written in after it
-//! and leaves it where it is. `/favicon.svg` is the brand's mark when one is set. A host that
-//! is no site gets the stock page, as its status gets no brand.
+//! and leaves it where it is. The brand's corner preset and fonts go into the same style, and its tab icon
+//! into the head's icon links, each with the type read from the icon's own bytes.
+//!
+//! `/favicon.svg` and `/favicon.ico`, which browsers and bookmarks ask for by name, are the brand's
+//! favicon, else its mark, else the stock arch, served as whatever type each really is. A host that is no
+//! site gets the stock page and the stock icon, as its status gets no brand.
 //!
 //! A binary built before `web/dist` existed has no UI. It still runs (the API is complete without
 //! it), says so at startup, and answers UI paths with a page explaining how to build it.
@@ -20,7 +24,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
-use siphon_pbx_core::branding::{self, Brand};
+use siphon_pbx_core::branding::{self, AssetKind, AssetType, Brand, RADIUS_TOKENS, Radius};
 
 use crate::AppState;
 use crate::routes::branding::mark_response;
@@ -36,6 +40,21 @@ type Head = axum::http::Request<()>;
 
 const INDEX: &str = "index.html";
 const FAVICON: &str = "favicon.svg";
+const FAVICON_ICO: &str = "favicon.ico";
+
+/// What a browser's tab icon is taken from, in order; the stock arch after them.
+const ICON_CHAIN: [AssetKind; 2] = [AssetKind::Favicon, AssetKind::Mark];
+
+/// The icon link the page is built with: the stock arch.
+const STOCK_ICON_LINK: &str = "<link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\" />";
+
+/// The stock body typeface stack, as app.css declares `--sans`; an uploaded body font goes in front of it.
+const STOCK_SANS: &str =
+    "\"Inter\", \"Inter var\", system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif";
+
+/// The family names an uploaded body and display font are declared under. `web/src/brand.ts` uses the same.
+const BODY_FAMILY: &str = "Brand Body";
+const DISPLAY_FAMILY: &str = "Brand Display";
 
 /// Whether this binary carries the UI.
 pub fn ui_is_built() -> bool {
@@ -127,9 +146,10 @@ fn escape_html(text: &str) -> String {
 /// no `<title>` gets one; a page with no `</head>` is returned as it is, since there is nowhere to put
 /// either safely.
 fn render_index(template: &str, brand: &Brand) -> String {
+    let template = &with_icon_links(template, brand);
     let Some(head_end) = template.find("</head>") else {
         tracing::warn!("index.html has no </head>; it is served without the brand");
-        return template.to_owned();
+        return template.clone();
     };
     let title = format!("<title>{}</title>", escape_html(&brand.product_name));
     // The gradient's two ends are tokens of their own, which the style sheet derives other colours from,
@@ -141,8 +161,11 @@ fn render_index(template: &str, brand: &Brand) -> String {
         .map(|accent| format!("--brand-accent-dark:{};", accent.as_str()))
         .unwrap_or_default();
     let style = format!(
-        "<style>:root{{--brand-accent:{};{dark}--tube-start:{start};--tube-end:{end};--tube:linear-gradient(120deg, {start}, {end})}}</style>",
+        "<style>{fonts}:root{{--brand-accent:{};{dark}--tube-start:{start};--tube-end:{end};--tube:linear-gradient(120deg, {start}, {end}){radius}{families}}}</style>",
         brand.accent.as_str(),
+        fonts = font_faces(brand),
+        radius = radius_tokens(brand.radius),
+        families = font_tokens(brand),
     );
     let existing_title = template[..head_end].find("<title>").and_then(|start| {
         template[start..head_end]
@@ -162,6 +185,103 @@ fn render_index(template: &str, brand: &Brand) -> String {
             &template[head_end..]
         ),
     }
+}
+
+/// The URL a page asks for the brand's file of `kind` by: ours, and the brand's revision in it, so a changed
+/// file is fetched anew.
+fn asset_url(kind: AssetKind, brand: &Brand) -> String {
+    format!("/api/v1/brand/{}?r={}", kind.as_str(), brand.revision)
+}
+
+/// The radius tokens a preset other than the stock one sets, each after a `;`; nothing for the stock one,
+/// whose values app.css already declares.
+fn radius_tokens(radius: Radius) -> String {
+    if radius == Radius::Default {
+        return String::new();
+    }
+    RADIUS_TOKENS
+        .iter()
+        .zip(radius.values())
+        .map(|(token, value)| format!(";{token}:{value}"))
+        .collect()
+}
+
+/// An `@font-face` for each font the brand holds, loaded from our own origin (so the page's `font-src
+/// 'self'` holds, and so does a deployment with no way out), shown in the stock face until it arrives.
+fn font_faces(brand: &Brand) -> String {
+    [
+        (AssetKind::FontBody, BODY_FAMILY),
+        (AssetKind::FontDisplay, DISPLAY_FAMILY),
+    ]
+    .into_iter()
+    .filter(|(kind, _)| brand.asset(*kind).is_some())
+    .map(|(kind, family)| {
+        format!(
+            "@font-face{{font-family:\"{family}\";src:url(\"{}\") format(\"woff2\");font-weight:100 900;font-style:normal;font-display:swap}}",
+            asset_url(kind, brand)
+        )
+    })
+    .collect()
+}
+
+/// The typeface tokens the brand's fonts set, each after a `;`: the body font in front of the stock stack,
+/// and the display font in front of whatever the body is. Nothing for a font it does not hold.
+fn font_tokens(brand: &Brand) -> String {
+    let mut tokens = String::new();
+    if brand.asset(AssetKind::FontBody).is_some() {
+        tokens.push_str(&format!(";--sans:\"{BODY_FAMILY}\", {STOCK_SANS}"));
+    }
+    if brand.asset(AssetKind::FontDisplay).is_some() {
+        tokens.push_str(&format!(";--display:\"{DISPLAY_FAMILY}\", var(--sans)"));
+    }
+    tokens
+}
+
+/// `template` with its icon links for `brand`: the stock link in place while the brand has neither a
+/// favicon nor a mark, else a link to the first of them with the type read from its bytes; a second one,
+/// for a system that prefers dark, when there is a dark favicon; and an `apple-touch-icon` from the first
+/// of them that is a PNG, the one type a home screen takes. A template without the stock link is left as
+/// it is: it is not the page this knows how to change.
+fn with_icon_links(template: &str, brand: &Brand) -> String {
+    let Some(at) = template.find(STOCK_ICON_LINK) else {
+        return template.to_owned();
+    };
+    let link = |kind: AssetKind, content_type: AssetType, media: &str| {
+        format!(
+            "<link rel=\"icon\" href=\"{}\" type=\"{}\"{media} />",
+            asset_url(kind, brand),
+            content_type.content_type()
+        )
+    };
+    let mut links = ICON_CHAIN
+        .into_iter()
+        .find_map(|kind| brand.asset(kind))
+        .map_or_else(
+            || STOCK_ICON_LINK.to_owned(),
+            |icon| link(icon.kind, icon.content_type, ""),
+        );
+    if let Some(dark) = brand.asset(AssetKind::FaviconDark) {
+        links.push_str(&link(
+            dark.kind,
+            dark.content_type,
+            " media=\"(prefers-color-scheme: dark)\"",
+        ));
+    }
+    if let Some(touch) = ICON_CHAIN
+        .into_iter()
+        .filter_map(|kind| brand.asset(kind))
+        .find(|icon| icon.content_type == AssetType::Png)
+    {
+        links.push_str(&format!(
+            "<link rel=\"apple-touch-icon\" href=\"{}\" />",
+            asset_url(touch.kind, brand)
+        ));
+    }
+    format!(
+        "{}{links}{}",
+        &template[..at],
+        &template[at + STOCK_ICON_LINK.len()..]
+    )
 }
 
 /// The page for a site's `brand`, or for a host that is no site when there is none: the stock colours,
@@ -216,18 +336,29 @@ pub async fn serve(State(state): State<AppState>, request: Request) -> Response 
     let (parts, _body) = request.into_parts();
     let request = Head::from_parts(parts, ());
     let path = request.uri().path().trim_start_matches('/').to_owned();
-    if path == FAVICON
+    if (path == FAVICON || path == FAVICON_ICO)
         && let Some(brand) = brand_for(&state, &request).await
-        && brand.mark.is_some()
     {
-        match branding::mark(&state.database).await {
-            Ok(Some(mark)) => return mark_response(mark, request.headers()),
-            // Cleared between the two reads: the stock icon below is right.
-            Ok(None) => {}
-            Err(error) => {
-                tracing::error!(%error, "the brand mark could not be read; the stock icon is served");
+        for kind in ICON_CHAIN
+            .into_iter()
+            .filter(|kind| brand.asset(*kind).is_some())
+        {
+            match branding::asset(&state.database, kind).await {
+                Ok(Some(icon)) => return mark_response(icon, request.headers()),
+                // Removed between the two reads: the next in the chain is right.
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(%error, kind = kind.as_str(), "the brand's icon could not be read; the stock icon is served");
+                    break;
+                }
             }
         }
+    }
+    // A browser asking for the icon by its traditional name gets the stock arch, as the arch's own type.
+    if path == FAVICON_ICO
+        && let Some(response) = file(FAVICON)
+    {
+        return response;
     }
     if path != INDEX
         && let Some(response) = file(&path)
@@ -420,5 +551,229 @@ mod tests {
             page.starts_with("<head><title>SIPhon PBX</title>"),
             "{page}"
         );
+    }
+    /// `brand` holding a file of each of `kinds`, of the type given.
+    fn holding(brand: Brand, kinds: &[(AssetKind, AssetType)]) -> Brand {
+        use siphon_pbx_core::branding::AssetSummary;
+        Brand {
+            assets: kinds
+                .iter()
+                .map(|(kind, content_type)| AssetSummary {
+                    kind: *kind,
+                    content_type: *content_type,
+                    sha256: "0".repeat(64),
+                    bytes: 1,
+                })
+                .collect(),
+            revision: 7,
+            ..brand
+        }
+    }
+
+    /// The `<head>` of `page`.
+    fn head(page: &str) -> &str {
+        page.split("</head>").next().unwrap_or_default()
+    }
+
+    #[test]
+    fn the_page_is_built_with_the_stock_icon_link_this_rewrites() {
+        assert_eq!(SOURCE_INDEX.matches(STOCK_ICON_LINK).count(), 1);
+        // And the stock brand, or one with no icon of its own, leaves it exactly as it is.
+        for brand in [
+            Brand::stock(),
+            custom_brand(),
+            holding(custom_brand(), &[(AssetKind::LogoLight, AssetType::Png)]),
+        ] {
+            let page = render_index(SOURCE_INDEX, &brand);
+            assert!(page.contains(STOCK_ICON_LINK), "{page}");
+            assert!(!page.contains("apple-touch-icon"), "{page}");
+            assert_eq!(page.matches("rel=\"icon\"").count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_mark_is_the_tab_icon_with_its_true_type_and_a_png_one_is_the_home_screen_icon_too() {
+        let png = render_index(
+            SOURCE_INDEX,
+            &holding(custom_brand(), &[(AssetKind::Mark, AssetType::Png)]),
+        );
+        assert!(
+            head(&png).contains(
+                "<link rel=\"icon\" href=\"/api/v1/brand/mark?r=7\" type=\"image/png\" />"
+            ),
+            "{png}"
+        );
+        assert!(
+            !png.contains("image/svg+xml"),
+            "no longer claimed an SVG: {png}"
+        );
+        assert!(
+            head(&png)
+                .contains("<link rel=\"apple-touch-icon\" href=\"/api/v1/brand/mark?r=7\" />"),
+            "{png}"
+        );
+        // An SVG mark is an icon but no home screen takes it.
+        let svg = render_index(
+            SOURCE_INDEX,
+            &holding(custom_brand(), &[(AssetKind::Mark, AssetType::Svg)]),
+        );
+        assert!(svg.contains(
+            "<link rel=\"icon\" href=\"/api/v1/brand/mark?r=7\" type=\"image/svg+xml\" />"
+        ));
+        assert!(!svg.contains("apple-touch-icon"), "{svg}");
+    }
+
+    #[test]
+    fn a_favicon_comes_before_the_mark_and_a_dark_one_is_offered_to_a_dark_system() {
+        let page = render_index(
+            SOURCE_INDEX,
+            &holding(
+                custom_brand(),
+                &[
+                    (AssetKind::Mark, AssetType::Png),
+                    (AssetKind::Favicon, AssetType::Ico),
+                    (AssetKind::FaviconDark, AssetType::Svg),
+                ],
+            ),
+        );
+        let head = head(&page);
+        assert!(
+            head.contains(
+                "<link rel=\"icon\" href=\"/api/v1/brand/favicon?r=7\" type=\"image/x-icon\" />"
+            ),
+            "{head}"
+        );
+        assert!(
+            head.contains("<link rel=\"icon\" href=\"/api/v1/brand/favicon_dark?r=7\" type=\"image/svg+xml\" media=\"(prefers-color-scheme: dark)\" />"),
+            "{head}"
+        );
+        // The light one first, so a browser without media queries on icons keeps it.
+        assert!(
+            head.find("brand/favicon?").unwrap_or(usize::MAX)
+                < head.find("favicon_dark").unwrap_or(0)
+        );
+        assert!(
+            !head.contains("<link rel=\"icon\" href=\"/api/v1/brand/mark"),
+            "the mark is not the tab icon here: {head}"
+        );
+        // The ICO is no home screen icon, so the PNG mark is.
+        assert!(head.contains("<link rel=\"apple-touch-icon\" href=\"/api/v1/brand/mark?r=7\" />"));
+        assert_eq!(head.matches("rel=\"icon\"").count(), 2);
+        // A dark favicon alone keeps the stock icon for the light system.
+        let dark_only = render_index(
+            SOURCE_INDEX,
+            &holding(custom_brand(), &[(AssetKind::FaviconDark, AssetType::Png)]),
+        );
+        assert!(dark_only.contains(STOCK_ICON_LINK), "{dark_only}");
+        assert!(dark_only.contains("favicon_dark?r=7\" type=\"image/png\" media="));
+        assert!(!dark_only.contains("apple-touch-icon"));
+    }
+
+    #[test]
+    fn a_host_that_is_no_site_keeps_the_stock_icon() {
+        let nowhere = page_for(SOURCE_INDEX, None);
+        assert!(nowhere.contains(STOCK_ICON_LINK), "{nowhere}");
+        assert!(!nowhere.contains("/api/v1/brand/"), "{nowhere}");
+        assert!(!nowhere.contains("@font-face"), "{nowhere}");
+        // The positive control: the same template on a site with a mark links the mark.
+        let site = page_for(
+            SOURCE_INDEX,
+            Some(&holding(
+                custom_brand(),
+                &[(AssetKind::Mark, AssetType::Png)],
+            )),
+        );
+        assert!(site.contains("/api/v1/brand/mark?r=7"), "{site}");
+    }
+
+    #[test]
+    fn a_corner_preset_other_than_the_stock_one_sets_the_radius_tokens() {
+        let stock = render_index(SOURCE_INDEX, &custom_brand());
+        assert!(!stock.contains("--radius"), "{stock}");
+        let round = render_index(
+            SOURCE_INDEX,
+            &Brand {
+                radius: Radius::Round,
+                ..custom_brand()
+            },
+        );
+        assert!(
+            round.contains("--tube:linear-gradient(120deg, #14b8a6, #0d9488);--radius-xs:6px;--radius-sm:14px;--radius-md:20px;--radius-lg:24px}</style>"),
+            "{round}"
+        );
+        assert!(!round.contains("--radius-round"), "a circle stays a circle");
+        let sharp = render_index(
+            SOURCE_INDEX,
+            &Brand {
+                radius: Radius::Sharp,
+                ..custom_brand()
+            },
+        );
+        assert!(
+            sharp.contains(";--radius-xs:1px;--radius-sm:3px;--radius-md:5px;--radius-lg:6px}")
+        );
+    }
+
+    #[test]
+    fn an_uploaded_font_is_declared_from_our_origin_only_when_it_is_set() {
+        let none = render_index(SOURCE_INDEX, &custom_brand());
+        assert!(!none.contains("@font-face"), "{none}");
+        assert!(!none.contains("--sans"), "{none}");
+        assert!(!none.contains("--display"), "{none}");
+
+        let body = render_index(
+            SOURCE_INDEX,
+            &holding(custom_brand(), &[(AssetKind::FontBody, AssetType::Woff2)]),
+        );
+        assert!(
+            body.contains("<style>@font-face{font-family:\"Brand Body\";src:url(\"/api/v1/brand/font_body?r=7\") format(\"woff2\");font-weight:100 900;font-style:normal;font-display:swap}:root{"),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(";--sans:\"Brand Body\", {STOCK_SANS}}}</style>")),
+            "{body}"
+        );
+        assert!(!body.contains("Brand Display"), "{body}");
+        assert_eq!(body.matches("@font-face").count(), 1);
+
+        let both = render_index(
+            SOURCE_INDEX,
+            &holding(
+                custom_brand(),
+                &[
+                    (AssetKind::FontBody, AssetType::Woff2),
+                    (AssetKind::FontDisplay, AssetType::Woff2),
+                ],
+            ),
+        );
+        assert_eq!(both.matches("@font-face").count(), 2);
+        assert!(both.contains("src:url(\"/api/v1/brand/font_display?r=7\") format(\"woff2\")"));
+        assert!(
+            both.contains(";--display:\"Brand Display\", var(--sans)}</style>"),
+            "{both}"
+        );
+        // Every URL the page loads a font from is ours: a path on this origin, never a host.
+        for source in both.split("src:url(\"").skip(1) {
+            assert!(source.starts_with("/api/v1/brand/font_"), "{source}");
+        }
+        // The style is still one element, after the theme script.
+        assert_eq!(both.matches("<style>").count(), 1);
+    }
+
+    #[test]
+    fn the_stock_typefaces_written_beside_a_brand_font_are_the_stylesheets() {
+        let stylesheet = include_str!("../../../web/src/styles/app.css");
+        assert!(
+            stylesheet.contains(&format!("  --sans: {STOCK_SANS};\n")),
+            "app.css declares --sans as {STOCK_SANS}"
+        );
+        assert!(stylesheet.contains("  --display: var(--sans);\n"));
+        let web = include_str!("../../../web/src/brand.ts");
+        for family in [BODY_FAMILY, DISPLAY_FAMILY] {
+            assert!(
+                web.contains(&format!("\"{family}\"")),
+                "web/src/brand.ts names {family}"
+            );
+        }
     }
 }

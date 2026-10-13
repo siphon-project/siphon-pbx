@@ -1334,12 +1334,12 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // for its media, the feature codes an organisation's own phones may dial, and where a call's audio
     // is sent to be transcribed, the parts a recorded call's audio is kept in, whether that
     // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
-    // may be set up for, the deployment's brand and its dark accent. No mailbox reads any of them.
+    // may be set up for, the deployment's brand, its dark accent and its files. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50,
+            45, 46, 47, 48, 49, 50, 51,
         ]
     );
     drop(connection);
@@ -3387,12 +3387,12 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // media, the feature codes an organisation's own phones may dial, and where a call's audio is
         // sent to be transcribed, the parts a recorded call's audio is kept in, whether that
         // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
-        // may be set up for, the deployment's brand and its dark accent, none of which a capture reads.
+        // may be set up for, the deployment's brand, its dark accent and its files, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50,
+                48, 49, 50, 51,
             ]
         );
     }
@@ -20747,6 +20747,9 @@ fn example_brand() -> branding::BrandSettings {
         gradient_end: "#0f766e".to_owned(),
         sip_product: "Example-Voice/1.0 (office)".to_owned(),
         show_release: false,
+        radius: branding::Radius::Default,
+        support_url: None,
+        docs_url: None,
     }
 }
 
@@ -21029,5 +21032,297 @@ async fn the_brand_table_refuses_a_value_that_would_carry_markup_into_a_page() {
             .is_err()
     );
     drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_brand_table_refuses_a_link_that_runs_something_and_a_file_of_the_wrong_kind() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    branding::save(database, &operator, &example_brand())
+        .await
+        .expect("save");
+    let connection = database.get().await.expect("connection");
+    // The positive controls: what the release writes, written past it, is taken.
+    for (column, value) in [
+        ("support_url", "https://help.example.com/pbx"),
+        ("support_url", "mailto:help@example.com"),
+        ("docs_url", "HTTPS://docs.example.com"),
+        ("radius", "round"),
+    ] {
+        connection
+            .execute(&format!("UPDATE branding SET {column} = $1"), &[&value])
+            .await
+            .unwrap_or_else(|error| panic!("{column} = {value:?}: {error}"));
+    }
+    for (column, value) in [
+        ("support_url", "javascript:alert(1)"),
+        ("support_url", "data:text/html,x"),
+        ("support_url", "http://help.example.com"),
+        ("support_url", "https://example.com/\"><script>"),
+        ("support_url", "mailto:nobody"),
+        ("docs_url", "mailto:docs@example.com"),
+        ("docs_url", "https://"),
+        ("docs_url", "https://example.com/a b"),
+        ("radius", "pill"),
+    ] {
+        let refused = connection
+            .execute(&format!("UPDATE branding SET {column} = $1"), &[&value])
+            .await;
+        assert!(refused.is_err(), "{column} = {value:?}");
+    }
+    let long = format!("https://example.com/{}", "a".repeat(512));
+    assert!(
+        connection
+            .execute("UPDATE branding SET docs_url = $1", &[&long])
+            .await
+            .is_err()
+    );
+
+    // A file is held to its kind's types and size.
+    let insert = |kind: &'static str, content_type: &'static str, data: Vec<u8>| {
+        let connection = &connection;
+        async move {
+            connection
+                .execute(
+                    "INSERT INTO brand_assets (kind, data, content_type, sha256) VALUES ($1, $2, $3, $4)",
+                    &[&kind, &data, &content_type, &"0".repeat(64)],
+                )
+                .await
+        }
+    };
+    insert("favicon", "image/x-icon", vec![0, 0, 1, 0, 1, 0])
+        .await
+        .expect("an icon is a favicon");
+    insert("font_body", "font/woff2", vec![0; 1024 * 1024])
+        .await
+        .expect("a mebibyte font");
+    for (kind, content_type, size) in [
+        ("logo_light", "font/woff2", 48),
+        ("logo_light", "image/x-icon", 6),
+        ("mark", "text/html", 10),
+        ("font_display", "image/svg+xml", 10),
+        ("font_display", "font/woff2", 1024 * 1024 + 1),
+        ("logo_dark", "image/png", 256 * 1024 + 1),
+        ("logo_dark", "image/png", 0),
+        ("wallpaper", "image/png", 10),
+    ] {
+        assert!(
+            insert(kind, content_type, vec![0; size]).await.is_err(),
+            "{kind} as {content_type}, {size} bytes"
+        );
+    }
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_mark_set_before_the_upgrade_is_the_brands_mark_after_it() {
+    let test = TestDatabase::empty().await.expect("test database");
+    let position = MIGRATIONS
+        .iter()
+        .position(|migration| migration.name == "brand assets")
+        .expect("the brand assets migration");
+    let mut connection = test.database.get().await.expect("connection");
+    migrate(&mut connection, &MIGRATIONS[..position])
+        .await
+        .expect("the older release migrates");
+    // The mark as the release before this one wrote it: in the branding row's own columns.
+    let png = tiny_png();
+    let digest: String = ring::digest::digest(&ring::digest::SHA256, &png)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    connection
+        .execute(
+            "INSERT INTO branding (product_name, accent, gradient_start, gradient_end, sip_product,
+                 show_release, mark, mark_content_type, mark_sha256, revision)
+             VALUES ('Example Voice', '#0f766e', '#14b8a6', '#0f766e', 'Example-Voice/1.0', true,
+                 $1, 'image/png', $2, 3)",
+            &[&png, &digest],
+        )
+        .await
+        .expect("a brand with a mark from before");
+
+    let report = migrate(&mut connection, MIGRATIONS)
+        .await
+        .expect("this release migrates");
+    assert!(
+        report.applied.contains(&MIGRATIONS[position].version),
+        "{:?}",
+        report.applied
+    );
+    drop(connection);
+
+    // **The claim.** The mark is the brand's mark, its bytes and digest unchanged, by every way in.
+    let mark = branding::mark(&test.database)
+        .await
+        .expect("read")
+        .expect("the mark is carried over");
+    assert_eq!(mark.kind, branding::AssetKind::Mark);
+    assert_eq!(mark.data, png);
+    assert_eq!(mark.sha256, digest);
+    assert_eq!(mark.content_type, branding::AssetType::Png);
+    let brand = branding::get(&test.database).await.expect("brand");
+    assert_eq!(
+        brand.revision, 3,
+        "the revision a page asks for it by is kept"
+    );
+    assert_eq!(
+        brand.public().assets,
+        vec![branding::AssetKind::Mark],
+        "nothing but the mark"
+    );
+    assert!(brand.public().has_mark);
+    assert_eq!(brand.radius, branding::Radius::Default);
+    assert_eq!(brand.support_url, None);
+    // The old columns are left as they were, which is what an older release reads after a rollback.
+    let connection = test.database.get().await.expect("connection");
+    let left: Option<Vec<u8>> = connection
+        .query_one("SELECT mark FROM branding", &[])
+        .await
+        .expect("row")
+        .get(0);
+    assert_eq!(left, Some(png));
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_brand_with_no_mark_before_the_upgrade_has_no_files_after_it() {
+    // The positive control for the copy above: it is the mark that is copied, not a row per brand.
+    let test = TestDatabase::empty().await.expect("test database");
+    let position = MIGRATIONS
+        .iter()
+        .position(|migration| migration.name == "brand assets")
+        .expect("the brand assets migration");
+    let mut connection = test.database.get().await.expect("connection");
+    migrate(&mut connection, &MIGRATIONS[..position])
+        .await
+        .expect("the older release migrates");
+    connection
+        .execute(
+            "INSERT INTO branding (product_name, accent, gradient_start, gradient_end, sip_product,
+                 show_release)
+             VALUES ('Example Voice', '#0f766e', '#14b8a6', '#0f766e', 'Example-Voice/1.0', true)",
+            &[],
+        )
+        .await
+        .expect("a brand without a mark");
+    migrate(&mut connection, MIGRATIONS)
+        .await
+        .expect("this release migrates");
+    drop(connection);
+    assert_eq!(branding::mark(&test.database).await.expect("read"), None);
+    assert!(
+        branding::get(&test.database)
+            .await
+            .expect("brand")
+            .assets
+            .is_empty()
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn each_of_the_brands_files_is_kept_beside_the_others_and_every_change_is_audited() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let font = [b"wOF2".to_vec(), vec![0; 44]].concat();
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec();
+
+    // A font offered as a logo is refused, and nothing is stored.
+    assert!(matches!(
+        branding::set_asset(database, &operator, branding::AssetKind::LogoLight, &font).await,
+        Err(Error::Invalid(message)) if message == "the light logo is not a PNG, WebP or SVG image"
+    ));
+    assert_eq!(
+        branding::asset(database, branding::AssetKind::LogoLight)
+            .await
+            .expect("read"),
+        None
+    );
+
+    let first = branding::set_asset(database, &operator, branding::AssetKind::FontBody, &font)
+        .await
+        .expect("a font");
+    assert_eq!(first.revision, 1, "a file is a change a page asks for anew");
+    let second = branding::set_asset(database, &operator, branding::AssetKind::LogoLight, &svg)
+        .await
+        .expect("a logo");
+    assert_eq!(second.revision, 2);
+    assert_eq!(
+        second.public().assets,
+        vec![
+            branding::AssetKind::LogoLight,
+            branding::AssetKind::FontBody
+        ],
+        "in the order of AssetKind::ALL"
+    );
+    assert_eq!(second.mark, None, "neither is the mark");
+    let stored = branding::asset(database, branding::AssetKind::FontBody)
+        .await
+        .expect("read")
+        .expect("set");
+    assert_eq!(stored.content_type, branding::AssetType::Woff2);
+    assert_eq!(stored.data, font);
+
+    // Saving the settings keeps the files; corners and links are kept.
+    let saved = branding::save(
+        database,
+        &operator,
+        &branding::BrandSettings {
+            radius: branding::Radius::Sharp,
+            support_url: Some("mailto:help@example.com".to_owned()),
+            docs_url: Some(" https://docs.example.com ".to_owned()),
+            ..example_brand()
+        },
+    )
+    .await
+    .expect("save");
+    assert_eq!(saved.assets.len(), 2);
+    assert_eq!(saved.radius, branding::Radius::Sharp);
+    assert_eq!(saved.docs_url.as_deref(), Some("https://docs.example.com"));
+    assert_eq!(branding::get(database).await.expect("brand"), saved);
+
+    // Removing one leaves the other; removing it again is no change.
+    let removed = branding::clear_asset(database, &operator, branding::AssetKind::FontBody)
+        .await
+        .expect("remove");
+    assert_eq!(
+        removed.public().assets,
+        vec![branding::AssetKind::LogoLight]
+    );
+    let again = branding::clear_asset(database, &operator, branding::AssetKind::FontBody)
+        .await
+        .expect("remove again");
+    assert_eq!(again.revision, removed.revision);
+
+    let entries: Vec<(String, String)> = audit::list(database, AuditScope::Everything, None, 50)
+        .await
+        .expect("audit log")
+        .into_iter()
+        .rev()
+        .filter(|entry| entry.action.starts_with("branding."))
+        .map(|entry| (entry.action, entry.subject))
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            ("branding.font_body_set".to_owned(), "font/woff2".to_owned()),
+            (
+                "branding.logo_light_set".to_owned(),
+                "image/svg+xml".to_owned()
+            ),
+            ("branding.set".to_owned(), "Example Voice".to_owned()),
+            (
+                "branding.font_body_removed".to_owned(),
+                "font_body".to_owned()
+            ),
+        ]
+    );
     test.finish().await.expect("cleanup");
 }

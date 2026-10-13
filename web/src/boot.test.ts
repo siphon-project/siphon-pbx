@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import branding from "./api/branding.fixture.json";
+import { organisationBrand } from "./api/brandingFixture";
 import type { Status } from "./api/types";
 import { startFor } from "./boot";
 
-const brand = branding.organisation_status.brand;
+const brand = organisationBrand;
 const operator = (setup_required: boolean): Status => ({
   site: "operator",
   setup_required,

@@ -1,13 +1,18 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import fixture from "../api/branding.fixture.json";
-import type { Branding } from "../api/types";
+import { operatorBranding } from "../api/brandingFixture";
+import type { BrandAsset, Branding } from "../api/types";
 import { settingsOf } from "../brand";
-import { BrandingForm, SIP_PRODUCT_NOTE, previewOf } from "./Branding";
+import { ASSET_FIELDS, BrandingForm, FONT_NOTE, SIP_PRODUCT_NOTE, previewOf } from "./Branding";
 
 // What the Rust server answered the operator's GET with (`the_brand_is_the_shape_the_web_app_reads`).
-const stored = fixture.operator_branding as Branding;
+const stored: Branding = operatorBranding;
+
+/** A stored file of `kind`, as the server describes one. */
+function asset(kind: BrandAsset["kind"], content_type: BrandAsset["content_type"]): BrandAsset {
+  return { kind, content_type, sha256: "0".repeat(64), bytes: 2048 };
+}
 
 function form(branding: Branding): string {
   return renderToStaticMarkup(createElement(BrandingForm, { stored: branding, release: "1.2.3", onStored: () => undefined }));
@@ -32,7 +37,8 @@ describe("the Branding page", () => {
   it("offers to remove a stored mark, and only then", () => {
     expect(form(stored)).toContain(">Remove</button>");
     expect(form(stored)).toContain(">Replace</button>");
-    const unmarked = form({ ...stored, mark: null });
+    expect(form(stored).match(/>Remove<\/button>/g)).toHaveLength(1);
+    const unmarked = form({ ...stored, mark: null, assets: [] });
     expect(unmarked).not.toContain(">Remove</button>");
     expect(unmarked).toContain(">Upload</button>");
   });
@@ -91,5 +97,76 @@ describe("the preview", () => {
     expect(preview.accent).toBe("#0f766e");
     expect(preview.product_name).toBe("Example Voice");
     expect(previewOf({ ...stored, accent: "#123456" }, stored).accent).toBe("#123456");
+  });
+});
+
+describe("the images and fonts", () => {
+  it("offers an upload for every kind of file, saying what each takes", () => {
+    const markup = form(stored);
+    expect(ASSET_FIELDS.map((field) => field.kind)).toEqual([
+      "mark",
+      "logo_light",
+      "logo_dark",
+      "favicon",
+      "favicon_dark",
+      "font_body",
+      "font_display",
+    ]);
+    for (const field of ASSET_FIELDS) {
+      expect(markup).toContain(`aria-label="${field.label} file"`);
+    }
+    // One stored (the mark), six to upload.
+    expect(markup.match(/>Upload<\/button>/g)).toHaveLength(6);
+    expect(markup).toContain('accept="image/x-icon,image/vnd.microsoft.icon,image/png,image/svg+xml,.ico"');
+    expect(markup).toContain('accept="font/woff2,.woff2"');
+  });
+
+  it("asks for a variable WOFF2 font and says whose the licence is", () => {
+    expect(FONT_NOTE).toContain("variable font is recommended");
+    expect(FONT_NOTE).toContain("You are responsible for the font's licence");
+    expect(form(stored)).toContain("You are responsible for the font&#x27;s licence");
+  });
+
+  it("shows a stored image as it is and a stored font by its type and size", () => {
+    const markup = form({ ...stored, assets: [...stored.assets, asset("logo_light", "image/png"), asset("font_body", "font/woff2")] });
+    expect(markup).toContain('<img class="asset-preview" src="/api/v1/brand/logo_light?r=2" alt=""/>');
+    expect(markup).not.toContain("/api/v1/brand/font_body?r=2\" alt");
+    expect(markup).toContain("font/woff2, 2.0 KiB");
+    expect(markup.match(/>Remove<\/button>/g)).toHaveLength(3);
+  });
+});
+
+describe("the corners and the links", () => {
+  it("offers the three corner presets with the stored one chosen", () => {
+    const markup = form(stored);
+    expect(markup).toContain('aria-label="Corners"');
+    expect(markup).toMatch(/role="radio" aria-checked="true" class="on">Round<\/button>/);
+    expect(markup).toMatch(/role="radio" aria-checked="false">Sharp<\/button>/);
+  });
+
+  it("shows the stored links, and saves an emptied one as none", () => {
+    const markup = form(stored);
+    expect(markup).toContain('value="mailto:help@example.com"');
+    expect(markup).toContain('value="https://docs.example.com/pbx"');
+    expect(settingsOf({ ...stored, support_url: "  " }).support_url).toBeNull();
+    expect(settingsOf({ ...stored, docs_url: " https://docs.example.com " }).docs_url).toBe("https://docs.example.com");
+  });
+});
+
+describe("the preview of the files, corners and fonts", () => {
+  it("shows the full logo in place of the tile and name once there is one", () => {
+    const markup = form({ ...stored, assets: [...stored.assets, asset("logo_light", "image/svg+xml"), asset("logo_dark", "image/png")] });
+    expect(markup).toContain('<span class="logo-full themed"><img class="logo-light" src="/api/v1/brand/logo_light?r=2" alt="Example Voice"/>');
+    expect(markup).toContain('<img class="logo-dark" src="/api/v1/brand/logo_dark?r=2" alt="Example Voice"/>');
+  });
+
+  it("sets the chosen corners and the uploaded fonts on the preview alone", () => {
+    const markup = form({ ...stored, assets: [...stored.assets, asset("font_body", "font/woff2"), asset("font_display", "font/woff2")] });
+    const preview = markup.match(/class="card panel stack brand-preview" data-theme="light" style="([^"]*)"/)?.[1] ?? "";
+    expect(preview).toContain("--radius-xs:6px;--radius-sm:14px;--radius-md:20px;--radius-lg:24px");
+    expect(preview).toContain("--sans:&quot;Brand Body&quot;, &quot;Inter&quot;");
+    expect(preview).toContain("--display:&quot;Brand Display&quot;, var(--sans)");
+    // A preset not saved yet shows at once.
+    expect(previewOf({ ...settingsOf(stored), radius: "sharp" }, stored).radius).toBe("sharp");
   });
 });

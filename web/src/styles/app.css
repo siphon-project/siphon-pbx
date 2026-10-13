@@ -40,6 +40,9 @@
   --qr-light: #ffffff;
   --sans: "Inter", "Inter var", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", "Cascadia Mono", Menlo, monospace;
+  /* Headings and the wordmark. The body face unless a deployment uploads a display font, which the server
+     and the app then put in front of it. */
+  --display: var(--sans);
   /* Corners, in four steps and a circle. A pill is drawn with --radius-lg at half its height or less,
      so it stays a pill whichever step that is. */
   --radius-xs: 3px;
@@ -55,6 +58,9 @@
 :root,
 [data-theme="light"] {
   color-scheme: light;
+  /* Which of a deployment's two full logos shows: the light one here. */
+  --logo-light-display: block;
+  --logo-dark-display: none;
   --accent: var(--brand-accent);
   /* What a derived colour moves toward to read as "deeper": the hover of a button, accent text. */
   --toward-ink: black;
@@ -164,6 +170,8 @@
 [data-theme="dark"] {
   color-scheme: dark;
   --accent: var(--brand-accent-dark, color-mix(in oklab, var(--brand-accent) 35%, white));
+  --logo-light-display: none;
+  --logo-dark-display: block;
   --toward-ink: white;
   --bg: #0a0f1e;
   --surface: #111a2e;
@@ -251,6 +259,8 @@
   :root:not([data-theme="light"]) {
     color-scheme: dark;
     --accent: var(--brand-accent-dark, color-mix(in oklab, var(--brand-accent) 35%, white));
+    --logo-light-display: none;
+    --logo-dark-display: block;
     --toward-ink: white;
     --bg: #0a0f1e;
     --surface: #111a2e;
@@ -402,6 +412,7 @@ h2,
 h3 {
   margin: 0;
   letter-spacing: -0.01em;
+  font-family: var(--display);
 }
 
 .mono {
@@ -1149,6 +1160,51 @@ button.chip:hover {
   object-fit: contain;
 }
 
+/* A deployment's full logo, in place of the tile and the wordmark: its own proportions, at the wordmark's
+   height. With a dark one, the theme decides which shows; without, the light one shows in both. */
+.logo-full {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.logo-full img {
+  display: block;
+  height: 34px;
+  max-width: 180px;
+  object-fit: contain;
+  object-position: left center;
+}
+
+.logo-full.themed .logo-light {
+  display: var(--logo-light-display);
+}
+
+.logo-full.themed .logo-dark {
+  display: var(--logo-dark-display);
+}
+
+/* A stored image beside its upload button on the Branding page, at the size the tile and logo show. */
+.asset-preview {
+  height: 28px;
+  max-width: 120px;
+  object-fit: contain;
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+}
+
+/* The full logo with the tag under it, where the wordmark's tag would be. */
+.brand-full {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.brand-full .wordmark .tag {
+  margin-top: 0;
+}
+
 .logo.small {
   width: 30px;
   height: 30px;
@@ -1156,6 +1212,7 @@ button.chip:hover {
 }
 
 .wordmark {
+  font-family: var(--display);
   font-weight: 700;
   font-size: 17px;
   letter-spacing: -0.02em;
@@ -1407,6 +1464,30 @@ button.chip:hover {
   background: var(--border-soft);
 }
 
+/* A help link in the menu reads as one of its actions, not as a link. */
+a.account-action:hover {
+  color: var(--text);
+}
+
+/* The brand's support and documentation links at the foot of the sidebar. */
+.help-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font: 12px var(--sans);
+}
+
+.help-links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-2);
+}
+
+.help-links a:hover {
+  color: var(--text);
+}
+
 /* Two-step sign-in: the QR code and the secret key to add to an app, and the recovery codes shown once. */
 .scan {
   display: flex;
@@ -1519,6 +1600,7 @@ button.chip:hover {
 }
 
 .topbar h1 {
+  font-family: var(--display);
   font-size: 15px;
   font-weight: 650;
 }
@@ -1781,6 +1863,7 @@ button.chip:hover {
 }
 
 .modal h2 {
+  font-family: var(--display);
   font-size: 16px;
   font-weight: 600;
   margin-bottom: 14px;

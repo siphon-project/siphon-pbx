@@ -1,20 +1,83 @@
-// The deployment's brand: the name it goes by, its colours, its mark, and what it calls itself on the wire.
+// The deployment's brand: the name it goes by, its colours, corners and links, its images and fonts, and what
+// it calls itself on the wire.
 // One brand for the whole deployment, so it is the operator's to set, and every organisation's pages carry
 // it. The server is the judge of every value (a colour white text is unreadable on, a SIP product a scanner
 // would match); a refusal comes back with its reason and is shown as it is.
 
 import { type CSSProperties, type ChangeEvent, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
-import type { BrandSettings, Branding, StatusBrand } from "../api/types";
-import { brandFrom, brandTokens, isHexColour, setBrand, settingsOf } from "../brand";
+import type { BrandAsset, BrandAssetKind, BrandRadius, BrandSettings, Branding, StatusBrand } from "../api/types";
+import { brandAssetUrl, brandFrom, brandTokens, isHexColour, setBrand, settingsOf } from "../brand";
 import { Brand } from "../components/Brand";
 import { Field, SwitchRow } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { Topbar } from "../components/Page";
 import { toast, toastError } from "../components/Toasts";
 
-/** The image types the server takes for a mark. It reads the type from the bytes; this only narrows the picker. */
-const MARK_TYPES = "image/png,image/webp,image/svg+xml";
+/** What the fonts ask of an operator. */
+export const FONT_NOTE =
+  "WOFF2, at most 1 MiB. A variable font is recommended: the app uses weights from 400 to 700. You are responsible for the font's licence.";
+
+/** Each file the brand may hold, as the Images and fonts panel offers it. The server reads each type from
+ *  the bytes; `accept` only narrows the picker. */
+export const ASSET_FIELDS: { kind: BrandAssetKind; label: string; hint: string; accept: string; image: boolean }[] = [
+  {
+    kind: "mark",
+    label: "Mark",
+    hint: "The square logo tile, and the favicon while none is set below. PNG, WebP or SVG, at most 256 KiB.",
+    accept: "image/png,image/webp,image/svg+xml",
+    image: true,
+  },
+  {
+    kind: "logo_light",
+    label: "Full logo",
+    hint: "Shown instead of the tile and the name. PNG, WebP or SVG, at most 256 KiB, about 34 px high.",
+    accept: "image/png,image/webp,image/svg+xml",
+    image: true,
+  },
+  {
+    kind: "logo_dark",
+    label: "Full logo, dark theme",
+    hint: "Optional. Without it the full logo shows in both themes.",
+    accept: "image/png,image/webp,image/svg+xml",
+    image: true,
+  },
+  {
+    kind: "favicon",
+    label: "Favicon",
+    hint: "The browser tab's icon, before the mark. ICO, PNG or SVG, at most 256 KiB. A PNG is also the home screen icon.",
+    accept: "image/x-icon,image/vnd.microsoft.icon,image/png,image/svg+xml,.ico",
+    image: true,
+  },
+  {
+    kind: "favicon_dark",
+    label: "Favicon, dark system",
+    hint: "Optional, for a browser whose system prefers dark.",
+    accept: "image/x-icon,image/vnd.microsoft.icon,image/png,image/svg+xml,.ico",
+    image: true,
+  },
+  {
+    kind: "font_body",
+    label: "Body font",
+    hint: `The text of every page. ${FONT_NOTE}`,
+    accept: "font/woff2,.woff2",
+    image: false,
+  },
+  {
+    kind: "font_display",
+    label: "Display font",
+    hint: "Headings and the name. Without it they use the body font.",
+    accept: "font/woff2,.woff2",
+    image: false,
+  },
+];
+
+/** The corner presets, in the order the picker shows them. */
+export const RADIUS_CHOICES: { value: BrandRadius; label: string }[] = [
+  { value: "sharp", label: "Sharp" },
+  { value: "default", label: "Default" },
+  { value: "round", label: "Round" },
+];
 
 /** What telephony is told, and when it hears it: siphon-sip reads its identity only when it starts. */
 export const SIP_PRODUCT_NOTE = "Phones and carriers see this from the next telephony restart (any deploy).";
@@ -68,6 +131,10 @@ export function previewOf(draft: BrandSettings, stored: Branding): StatusBrand {
     gradient_start: colour(draft.gradient_start, stored.gradient_start),
     gradient_end: colour(draft.gradient_end, stored.gradient_end),
     has_mark: stored.mark !== null,
+    assets: stored.assets.map((asset) => asset.kind),
+    radius: draft.radius,
+    support_url: draft.support_url?.trim() || null,
+    docs_url: draft.docs_url?.trim() || null,
     revision: stored.revision,
     show_release: draft.show_release,
   };
@@ -89,7 +156,6 @@ export function BrandingForm({
   const [draft, setDraft] = useState<BrandSettings>(() => settingsOf(stored));
   const [busy, setBusy] = useState(false);
   const [previewTheme, setPreviewTheme] = useState<"light" | "dark">("light");
-  const picker = useRef<HTMLInputElement>(null);
 
   const changed = !sameSettings(draft, stored);
   const atDefaults = sameSettings(draft, stored.defaults);
@@ -111,11 +177,10 @@ export function BrandingForm({
     }
   };
 
-  const pick = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (file) void write(() => api.operator.branding.setMark(file), "Mark saved", true);
-  };
+  const upload = (kind: BrandAssetKind, label: string, file: Blob) =>
+    void write(() => api.operator.branding.setAsset(kind, file), `${label} saved`, true);
+  const remove = (kind: BrandAssetKind, label: string) =>
+    void write(() => api.operator.branding.clearAsset(kind), `${label} removed`, true);
 
   return (
     <div className="split">
@@ -155,6 +220,44 @@ export function BrandingForm({
               onChange={(event) => set({ sip_product: event.target.value })}
             />
           </Field>
+          <div className="field">
+            <span className="label">Corners</span>
+            <div className="seg" role="radiogroup" aria-label="Corners">
+              {RADIUS_CHOICES.map((choice) => (
+                <button
+                  key={choice.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={draft.radius === choice.value}
+                  className={draft.radius === choice.value ? "on" : undefined}
+                  onClick={() => set({ radius: choice.value })}
+                >
+                  {choice.label}
+                </button>
+              ))}
+            </div>
+            <span className="hint">How round buttons, fields, cards and dialogs are. Circles stay circles.</span>
+          </div>
+          <Field label="Support link" hint="Optional. Shown to an organisation's people beside their account. https:// or mailto:.">
+            <input
+              className="input"
+              value={draft.support_url ?? ""}
+              maxLength={512}
+              spellCheck={false}
+              placeholder="https://help.example.com"
+              onChange={(event) => set({ support_url: event.target.value })}
+            />
+          </Field>
+          <Field label="Documentation link" hint="Optional. Shown beside the support link. https:// only.">
+            <input
+              className="input"
+              value={draft.docs_url ?? ""}
+              maxLength={512}
+              spellCheck={false}
+              placeholder="https://docs.example.com"
+              onChange={(event) => set({ docs_url: event.target.value })}
+            />
+          </Field>
           <SwitchRow
             label="Show the release to organisations"
             hint="Whether an organisation's sidebar and settings show the version. The operator console always does."
@@ -166,7 +269,7 @@ export function BrandingForm({
               className="btn"
               type="button"
               disabled={busy || atDefaults}
-              title="Fills in the stock values. Nothing changes until you save; the mark has its own Remove."
+              title="Fills in the stock values. Nothing changes until you save; each image and font has its own Remove."
               onClick={() => setDraft(settingsOf(stored.defaults))}
             >
               Reset to default
@@ -184,38 +287,20 @@ export function BrandingForm({
 
         <div className="card panel stack">
           <div className="panel-head">
-            <h2>Mark</h2>
+            <h2>Images and fonts</h2>
           </div>
-          <div className="field">
-            <span className="label">Logo tile and favicon</span>
-            <div className="row">
-              {stored.mark ? (
-                <span className="mono faint" style={{ fontSize: 12 }}>
-                  {stored.mark.content_type}, {(stored.mark.bytes / 1024).toFixed(1)} KiB
-                </span>
-              ) : (
-                <span className="faint">The stock mark</span>
-              )}
-              <input ref={picker} type="file" accept={MARK_TYPES} onChange={pick} className="sr-only" />
-              <span className="row" style={{ marginLeft: "auto", gap: 8 }}>
-                {stored.mark ? (
-                  <button
-                    className="btn small"
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void write(() => api.operator.branding.clearMark(), "Back to the stock mark", true)}
-                  >
-                    Remove
-                  </button>
-                ) : null}
-                <button className="btn small" type="button" disabled={busy} onClick={() => picker.current?.click()}>
-                  <Icon name="upload" size={14} />
-                  {stored.mark ? "Replace" : "Upload"}
-                </button>
-              </span>
-            </div>
-            <span className="hint">PNG, WebP or SVG, at most 256 KiB, shown square. It is saved as soon as it is chosen.</span>
-          </div>
+          {ASSET_FIELDS.map((field) => (
+            <AssetField
+              key={field.kind}
+              field={field}
+              stored={stored.assets.find((asset) => asset.kind === field.kind)}
+              revision={stored.revision}
+              busy={busy}
+              onUpload={(file) => upload(field.kind, field.label, file)}
+              onRemove={() => remove(field.kind, field.label)}
+            />
+          ))}
+          <span className="hint">Each file is saved as soon as it is chosen.</span>
         </div>
       </div>
 
@@ -264,6 +349,8 @@ export function BrandingForm({
         <div className="brand-preview-card" aria-hidden="true">
           <Brand brand={preview} />
           <h1 style={{ fontSize: 18 }}>Sign in</h1>
+          <p className="muted">The quick brown fox answers the call.</p>
+          <input className="input" readOnly tabIndex={-1} value="office@example.com" />
           <button className="btn primary" type="button" tabIndex={-1}>
             Sign in
           </button>
@@ -314,6 +401,59 @@ function ColourField({
         ) : null}
       </div>
       <span className="hint">{hint}</span>
+    </div>
+  );
+}
+
+/** One of the brand's files: what is stored (an image shown as it is, a font named by its size), and the
+ *  buttons to replace or remove it. */
+function AssetField({
+  field,
+  stored,
+  revision,
+  busy,
+  onUpload,
+  onRemove,
+}: {
+  field: (typeof ASSET_FIELDS)[number];
+  stored: BrandAsset | undefined;
+  revision: number;
+  busy: boolean;
+  onUpload: (file: Blob) => void;
+  onRemove: () => void;
+}) {
+  const picker = useRef<HTMLInputElement>(null);
+  const pick = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (file) onUpload(file);
+  };
+  return (
+    <div className="field">
+      <span className="label">{field.label}</span>
+      <div className="row">
+        {stored && field.image ? <img className="asset-preview" src={brandAssetUrl(field.kind, revision)} alt="" /> : null}
+        {stored ? (
+          <span className="mono faint" style={{ fontSize: 12 }}>
+            {stored.content_type}, {(stored.bytes / 1024).toFixed(1)} KiB
+          </span>
+        ) : (
+          <span className="faint">{field.kind === "mark" ? "The stock mark" : "None"}</span>
+        )}
+        <input ref={picker} type="file" accept={field.accept} onChange={pick} className="sr-only" aria-label={`${field.label} file`} />
+        <span className="row" style={{ marginLeft: "auto", gap: 8 }}>
+          {stored ? (
+            <button className="btn small" type="button" disabled={busy} onClick={onRemove}>
+              Remove
+            </button>
+          ) : null}
+          <button className="btn small" type="button" disabled={busy} onClick={() => picker.current?.click()}>
+            <Icon name="upload" size={14} />
+            {stored ? "Replace" : "Upload"}
+          </button>
+        </span>
+      </div>
+      <span className="hint">{field.hint}</span>
     </div>
   );
 }

@@ -2,15 +2,27 @@
   "operator_branding": {
     "accent": "#0f766e",
     "accent_dark": "#5eead4",
+    "assets": [
+      {
+        "bytes": 153,
+        "content_type": "image/svg+xml",
+        "kind": "mark",
+        "sha256": "14610d33a3940fd302cf36816812c61eb5e3baae9182faa92f9144ef57d39f25"
+      }
+    ],
     "defaults": {
       "accent": "#4f46e5",
       "accent_dark": null,
+      "docs_url": null,
       "gradient_end": "#6366f1",
       "gradient_start": "#0ea5e9",
       "product_name": "SIPhon PBX",
+      "radius": "default",
       "show_release": true,
-      "sip_product": "SIPhon PBX"
+      "sip_product": "SIPhon PBX",
+      "support_url": null
     },
+    "docs_url": "https://docs.example.com/pbx",
     "gradient_end": "#0f766e",
     "gradient_start": "#14b8a6",
     "mark": {
@@ -19,20 +31,28 @@
       "sha256": "14610d33a3940fd302cf36816812c61eb5e3baae9182faa92f9144ef57d39f25"
     },
     "product_name": "Example Voice",
+    "radius": "round",
     "revision": 2,
     "show_release": false,
-    "sip_product": "Example-Voice/1.0 (office)"
+    "sip_product": "Example-Voice/1.0 (office)",
+    "support_url": "mailto:help@example.com"
   },
   "operator_status": {
     "brand": {
       "accent": "#0f766e",
       "accent_dark": "#5eead4",
+      "assets": [
+        "mark"
+      ],
+      "docs_url": "https://docs.example.com/pbx",
       "gradient_end": "#0f766e",
       "gradient_start": "#14b8a6",
       "has_mark": true,
       "product_name": "Example Voice",
+      "radius": "round",
       "revision": 2,
-      "show_release": false
+      "show_release": false,
+      "support_url": "mailto:help@example.com"
     },
     "release": "test",
     "schema_version": 1,
@@ -43,12 +63,18 @@
     "brand": {
       "accent": "#0f766e",
       "accent_dark": "#5eead4",
+      "assets": [
+        "mark"
+      ],
+      "docs_url": "https://docs.example.com/pbx",
       "gradient_end": "#0f766e",
       "gradient_start": "#14b8a6",
       "has_mark": true,
       "product_name": "Example Voice",
+      "radius": "round",
       "revision": 2,
-      "show_release": false
+      "show_release": false,
+      "support_url": "mailto:help@example.com"
     },
     "release": "test",
     "schema_version": 1,

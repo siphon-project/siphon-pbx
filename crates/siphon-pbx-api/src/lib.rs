@@ -173,8 +173,9 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/status", get(routes::system::status))
-        // The deployment's mark, for the sign-in page as much as the app, so it needs no session.
-        .route("/brand/mark", get(routes::branding::mark))
+        // The deployment's files (its mark, logos, favicons and fonts), for the sign-in page as much as the
+        // app, so they need no session. `/brand/mark` is one of them.
+        .route("/brand/{kind}", get(routes::branding::asset))
         .route("/setup", post(routes::system::setup))
         .route("/setup/invite", post(routes::system::invite))
         .route(
@@ -338,6 +339,14 @@ pub fn router(state: AppState) -> Router {
                 .delete(routes::branding::operator_clear_mark)
                 .layer(DefaultBodyLimit::max(
                     routes::branding::MAX_MARK_UPLOAD_BYTES,
+                )),
+        )
+        .route(
+            "/operator/branding/assets/{kind}",
+            put(routes::branding::operator_set_asset)
+                .delete(routes::branding::operator_clear_asset)
+                .layer(DefaultBodyLimit::max(
+                    routes::branding::MAX_ASSET_UPLOAD_BYTES,
                 )),
         )
         .route("/operator/system", get(routes::system::operator_system))
