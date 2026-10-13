@@ -18,6 +18,7 @@ use siphon_pbx_core::ai::speech;
 use siphon_pbx_core::ai::transcript::{Segment, Speaker, Transcript};
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
 use siphon_pbx_core::audit::{self, Actor, AuditScope};
+use siphon_pbx_core::branding;
 use siphon_pbx_core::call_recordings;
 use siphon_pbx_core::calls::{self, CallRecord};
 use siphon_pbx_core::capture::attribution::{self, Attribution, ExchangeKind};
@@ -1332,13 +1333,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // reached at somebody else's endpoint or run by this deployment, what a call out offers a carrier
     // for its media, the feature codes an organisation's own phones may dial, and where a call's audio
     // is sent to be transcribed, the parts a recorded call's audio is kept in, whether that
-    // transcriber is somebody else's endpoint or one this deployment runs, and the third thing a model
-    // may be set up for. No mailbox reads any of them.
+    // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
+    // may be set up for, and the deployment's brand. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48,
+            45, 46, 47, 48, 49,
         ]
     );
     drop(connection);
@@ -3385,13 +3386,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // somebody else's endpoint or run by this deployment, what a call out offers a carrier for its
         // media, the feature codes an organisation's own phones may dial, and where a call's audio is
         // sent to be transcribed, the parts a recorded call's audio is kept in, whether that
-        // transcriber is somebody else's endpoint or one this deployment runs, and the third thing a
-        // model may be set up for, none of which a capture reads.
+        // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
+        // may be set up for, and the deployment's brand, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48,
+                48, 49,
             ]
         );
     }
@@ -20727,5 +20728,190 @@ async fn migration_0047_is_contracting_because_an_older_release_reads_the_endpoi
         "0047 is contracting, so it gates an older instance out"
     );
 
+    test.finish().await.expect("cleanup");
+}
+
+// ── branding ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// A brand an operator might set, readable and on the grammar.
+fn example_brand() -> branding::BrandSettings {
+    branding::BrandSettings {
+        product_name: "Example Voice".to_owned(),
+        accent: "#0F766E".to_owned(),
+        gradient_start: "#14b8a6".to_owned(),
+        gradient_end: "#0f766e".to_owned(),
+        sip_product: "Example-Voice/1.0 (office)".to_owned(),
+        show_release: false,
+    }
+}
+
+/// The smallest PNG anyone would upload: its signature and the start of its header chunk.
+fn tiny_png() -> Vec<u8> {
+    b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0".to_vec()
+}
+
+#[tokio::test]
+async fn the_brand_is_the_stock_one_until_an_operator_sets_it_and_each_change_is_audited() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+
+    assert_eq!(
+        branding::get(database).await.expect("brand"),
+        branding::Brand::stock()
+    );
+    assert_eq!(branding::mark(database).await.expect("mark"), None);
+    // Clearing a mark nobody set is no change: no row appears, nothing is recorded.
+    assert_eq!(
+        branding::clear_mark(database, &operator)
+            .await
+            .expect("clear"),
+        branding::Brand::stock()
+    );
+
+    let saved = branding::save(database, &operator, &example_brand())
+        .await
+        .expect("save");
+    assert_eq!(saved.product_name, "Example Voice");
+    assert_eq!(saved.accent.as_str(), "#0f766e", "stored in lower case");
+    assert_eq!(saved.sip_product, "Example-Voice/1.0 (office)");
+    assert!(!saved.show_release);
+    assert_eq!(saved.mark, None);
+    assert_eq!(saved.revision, 1);
+    assert_eq!(branding::get(database).await.expect("brand"), saved);
+
+    // A refused change changes nothing.
+    let mut unreadable = example_brand();
+    unreadable.accent = "#fbbf24".to_owned();
+    assert!(matches!(
+        branding::save(database, &operator, &unreadable).await,
+        Err(Error::Invalid(message)) if message.contains("1.67:1")
+    ));
+    assert_eq!(branding::get(database).await.expect("brand"), saved);
+
+    // The mark's type is read from its bytes; HTML named as an image is refused.
+    assert!(matches!(
+        branding::set_mark(
+            database,
+            &operator,
+            b"<!doctype html><script>alert(1)</script>"
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(branding::mark(database).await.expect("mark"), None);
+    let png = tiny_png();
+    let marked = branding::set_mark(database, &operator, &png)
+        .await
+        .expect("mark");
+    let summary = marked.mark.clone().expect("a mark");
+    assert_eq!(summary.content_type, branding::MarkType::Png);
+    assert_eq!(summary.bytes, i64::try_from(png.len()).expect("length"));
+    let digest: String = ring::digest::digest(&ring::digest::SHA256, &png)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(summary.sha256, digest, "the digest of the bytes stored");
+    assert_eq!(marked.revision, 2);
+    assert_eq!(marked.product_name, "Example Voice", "the rest is kept");
+    let stored = branding::mark(database).await.expect("mark").expect("set");
+    assert_eq!(stored.data, png);
+    assert_eq!(stored.entity_tag(), format!("\"{digest}\""));
+
+    // Saving the settings keeps the mark.
+    let renamed = branding::save(
+        database,
+        &operator,
+        &branding::BrandSettings {
+            product_name: "Example Voice Two".to_owned(),
+            ..example_brand()
+        },
+    )
+    .await
+    .expect("save");
+    assert_eq!(renamed.mark, Some(summary));
+    assert_eq!(renamed.revision, 3);
+
+    let cleared = branding::clear_mark(database, &operator)
+        .await
+        .expect("clear");
+    assert_eq!(cleared.mark, None);
+    assert_eq!(cleared.revision, 4);
+    assert_eq!(branding::mark(database).await.expect("mark"), None);
+    let again = branding::clear_mark(database, &operator)
+        .await
+        .expect("clear again");
+    assert_eq!(again.revision, 4, "nothing to clear is no change");
+
+    // Every change is the operator's, on the machine's own log rather than any organisation's.
+    let everything = audit::list(database, AuditScope::Everything, None, 50)
+        .await
+        .expect("audit log");
+    let branding_entries: Vec<(&str, &str, &str)> = everything
+        .iter()
+        .rev()
+        .filter(|entry| entry.action.starts_with("branding."))
+        .map(|entry| {
+            assert_eq!(entry.actor_kind, audit::ActorKind::Operator);
+            assert_eq!(entry.organisation_id, None);
+            (
+                entry.action.as_str(),
+                entry.actor.as_str(),
+                entry.subject.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        branding_entries,
+        vec![
+            ("branding.set", "Robin Hale", "Example Voice"),
+            ("branding.mark_set", "Robin Hale", "image/png"),
+            ("branding.set", "Robin Hale", "Example Voice Two"),
+            ("branding.mark_removed", "Robin Hale", "mark"),
+        ]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_brand_table_refuses_a_value_that_would_carry_markup_into_a_page() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    branding::save(database, &operator, &example_brand())
+        .await
+        .expect("save");
+    let connection = database.get().await.expect("connection");
+    // The positive control: a well-formed colour written past the release is taken.
+    connection
+        .execute("UPDATE branding SET accent = '#123456'", &[])
+        .await
+        .expect("a colour");
+    for (column, value) in [
+        ("accent", "#123456;}</style><script>"),
+        ("gradient_start", "red"),
+        ("product_name", "Example\nVoice"),
+        ("product_name", ""),
+        ("mark_content_type", "text/html"),
+    ] {
+        let refused = connection
+            .execute(&format!("UPDATE branding SET {column} = $1"), &[&value])
+            .await;
+        assert!(refused.is_err(), "{column} = {value:?}");
+    }
+    // A second row cannot exist.
+    assert!(
+        connection
+            .execute(
+                "INSERT INTO branding (id, product_name, accent, gradient_start, gradient_end,
+                     sip_product, show_release)
+                 VALUES (false, 'x', '#000000', '#000000', '#000000', 'x', true)",
+                &[],
+            )
+            .await
+            .is_err()
+    );
+    drop(connection);
     test.finish().await.expect("cleanup");
 }

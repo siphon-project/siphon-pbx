@@ -1,0 +1,53 @@
+{
+  "operator_branding": {
+    "accent": "#0f766e",
+    "defaults": {
+      "accent": "#4f46e5",
+      "gradient_end": "#6366f1",
+      "gradient_start": "#0ea5e9",
+      "product_name": "SIPhon PBX",
+      "show_release": true,
+      "sip_product": "SIPhon PBX"
+    },
+    "gradient_end": "#0f766e",
+    "gradient_start": "#14b8a6",
+    "mark": {
+      "bytes": 153,
+      "content_type": "image/svg+xml",
+      "sha256": "14610d33a3940fd302cf36816812c61eb5e3baae9182faa92f9144ef57d39f25"
+    },
+    "product_name": "Example Voice",
+    "revision": 2,
+    "show_release": false,
+    "sip_product": "Example-Voice/1.0 (office)"
+  },
+  "operator_status": {
+    "brand": {
+      "accent": "#0f766e",
+      "gradient_end": "#0f766e",
+      "gradient_start": "#14b8a6",
+      "has_mark": true,
+      "product_name": "Example Voice",
+      "revision": 2,
+      "show_release": false
+    },
+    "release": "test",
+    "schema_version": 1,
+    "setup_required": false,
+    "site": "operator"
+  },
+  "organisation_status": {
+    "brand": {
+      "accent": "#0f766e",
+      "gradient_end": "#0f766e",
+      "gradient_start": "#14b8a6",
+      "has_mark": true,
+      "product_name": "Example Voice",
+      "revision": 2,
+      "show_release": false
+    },
+    "release": "test",
+    "schema_version": 1,
+    "site": "organisation"
+  }
+}

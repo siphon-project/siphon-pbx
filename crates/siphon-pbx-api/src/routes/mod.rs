@@ -2,6 +2,7 @@
 
 pub mod ai;
 pub mod audit;
+pub mod branding;
 pub mod calls;
 pub mod captures;
 pub mod copilot;

@@ -13,6 +13,8 @@ import type {
   AssertionCredentialJSON,
   Bans,
   Binding,
+  Branding,
+  BrandSettings,
   CallRecord,
   CallTranscript,
   CopilotAvailability,
@@ -238,6 +240,8 @@ export interface SetupRequest {
 
 export const api = {
   status: () => get<Status>("/status"),
+  /** The deployment's mark, for an `<img>`; `revision` from the status makes a changed mark load anew. */
+  brandMarkUrl: (revision: number) => `/api/v1/brand/mark?r=${revision}`,
   /** The token travels in a body, not the URL, so it stays out of access logs. */
   invite: (invite: string) => post<InviteDetails>("/setup/invite", { invite }),
   setup: (body: SetupRequest) => post<Me>("/setup", body),
@@ -376,6 +380,19 @@ export const api = {
       remove: () => remove("/operator/mail"),
       /** Sends a fixed test message; a server that refuses comes back as a 502 carrying its own words. */
       test: (to: string) => post<MailTestSent>("/operator/mail/test", { to }),
+    },
+    /** The deployment's brand. A refused value is a 422 saying which and why. */
+    branding: {
+      get: () => get<Branding>("/operator/branding"),
+      set: (settings: BrandSettings) => put<Branding>("/operator/branding", settings),
+      /** The image's type is read from its bytes (PNG, WebP or SVG, at most 256 KiB), not from the file's. */
+      setMark: (file: Blob) =>
+        request<Branding>("PUT", "/operator/branding/mark", {
+          raw: file,
+          contentType: file.type || "application/octet-stream",
+        }),
+      /** Back to the stock mark. */
+      clearMark: () => request<Branding>("DELETE", "/operator/branding/mark"),
     },
     /** What an invite to become an operator says; needs no session, and the token travels in a body. */
     joinInvite: (invite: string) => post<OperatorInviteDetails>("/operator/join/invite", { invite }),

@@ -2,11 +2,53 @@
 
 import type { Flow, NumberRange, RejectCause } from "../flow/model";
 
+/** The deployment's brand as every page of the operator address and of an organisation's hostnames reads
+ *  it before anyone signs in. A host that is no site gets none. */
+export interface StatusBrand {
+  product_name: string;
+  /** `#rrggbb`, readable under white text. */
+  accent: string;
+  gradient_start: string;
+  gradient_end: string;
+  /** Whether `/api/v1/brand/mark` serves a mark; ask for it with `revision`, which counts every change. */
+  has_mark: boolean;
+  revision: number;
+  /** Whether an organisation's pages show the release. */
+  show_release: boolean;
+}
+
 /** Which site this host is: the operator address, an organisation's hostname, or neither. */
 export type Status =
-  | { site: "operator"; setup_required: boolean; release: string; schema_version: number }
-  | { site: "organisation"; release: string; schema_version: number }
+  | { site: "operator"; setup_required: boolean; release: string; schema_version: number; brand: StatusBrand }
+  | { site: "organisation"; release: string; schema_version: number; brand: StatusBrand }
   | { site: "unknown" };
+
+/** What an operator sets of the brand: everything but its mark. */
+export interface BrandSettings {
+  /** 1 to 40 characters. */
+  product_name: string;
+  /** `#rrggbb`; refused unless white text on it reaches 4.5:1. */
+  accent: string;
+  gradient_start: string;
+  gradient_end: string;
+  /** What siphon-sip calls itself in `Server` and `User-Agent`: SIP's product grammar, no scanner signature. */
+  sip_product: string;
+  show_release: boolean;
+}
+
+/** The stored mark: its type as read from its own bytes, and its digest, which is its entity tag. */
+export interface BrandMark {
+  content_type: "image/png" | "image/webp" | "image/svg+xml";
+  sha256: string;
+  bytes: number;
+}
+
+/** The brand as the operator's Branding page reads it, with the stock brand to go back to. */
+export interface Branding extends BrandSettings {
+  mark: BrandMark | null;
+  revision: number;
+  defaults: BrandSettings;
+}
 
 export interface Organisation {
   name: string;

@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
+import branding from "./api/branding.fixture.json";
 import type { Status } from "./api/types";
 import { startFor } from "./boot";
 
+const brand = branding.organisation_status.brand;
 const operator = (setup_required: boolean): Status => ({
   site: "operator",
   setup_required,
   release: "test",
   schema_version: 6,
+  brand,
 });
-const organisation: Status = { site: "organisation", release: "test", schema_version: 6 };
+const organisation: Status = { site: "organisation", release: "test", schema_version: 6, brand };
 const at = (path: string) => new URL(path, "http://pbx.test");
 
 describe("what the UI starts with", () => {

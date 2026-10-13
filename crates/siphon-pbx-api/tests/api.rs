@@ -11746,7 +11746,8 @@ fn organisation_routes() -> Vec<(&'static str, String)> {
 /// Whether a route answers without any session, or is about the signed-in account's own way in, which a
 /// member has as much as an administrator does.
 fn about_signing_in(path: &str) -> bool {
-    ["/status", "/setup", "/session", "/view", "/join"]
+    // The brand's mark is shown on the sign-in page, so it answers without a session like the status.
+    ["/status", "/brand", "/setup", "/session", "/view", "/join"]
         .iter()
         .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
 }
@@ -15442,5 +15443,363 @@ async fn a_draft_that_never_settles_comes_back_with_its_errors_and_is_not_demons
         drafted.body
     );
 
+    test.finish().await.expect("cleanup");
+}
+
+// ── branding ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// A brand an operator might set.
+fn example_brand() -> Value {
+    json!({
+        "product_name": "Example Voice",
+        "accent": "#0f766e",
+        "gradient_start": "#14b8a6",
+        "gradient_end": "#0f766e",
+        "sip_product": "Example-Voice/1.0 (office)",
+        "show_release": false,
+    })
+}
+
+/// A small SVG mark.
+const EXAMPLE_MARK: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"10\" fill=\"#0f766e\"/></svg>\n";
+
+impl App {
+    /// A changing request with a raw body, sent as `content_type`.
+    async fn raw(&mut self, method: &str, path: &str, content_type: &str, body: Vec<u8>) -> Reply {
+        let request = self
+            .builder(method, path)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        self.send(request).await
+    }
+}
+
+/// Every way to change the brand, by someone who may not: each answer, in order.
+async fn branding_writes(app: &mut App) -> Vec<StatusCode> {
+    vec![
+        app.get("/api/v1/operator/branding").await.status,
+        app.json("PUT", "/api/v1/operator/branding", example_brand())
+            .await
+            .status,
+        app.raw(
+            "PUT",
+            "/api/v1/operator/branding/mark",
+            "image/svg+xml",
+            EXAMPLE_MARK.as_bytes().to_vec(),
+        )
+        .await
+        .status,
+        app.delete("/api/v1/operator/branding/mark").await.status,
+    ]
+}
+
+#[tokio::test]
+async fn only_an_operator_sets_the_brand_and_a_user_or_nobody_is_refused_on_the_same_paths() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_cookie = office.cookie.clone().expect("office session");
+
+    // Refused: nobody at the operator address, the office's user on its own hostname, and the office's
+    // session presented at the operator address under the operator cookie's name.
+    let mut nobody = operator.at("pbx.test");
+    let mut office_at_operator = office.at("pbx.test");
+    office_at_operator.cookie =
+        Some(office_cookie.replacen("siphon_pbx_session=", "siphon_pbx_operator=", 1));
+    let unauthorised = vec![StatusCode::UNAUTHORIZED; 4];
+    assert_eq!(branding_writes(&mut nobody).await, unauthorised);
+    assert_eq!(branding_writes(&mut office_at_operator).await, unauthorised);
+    assert_eq!(
+        branding_writes(&mut office).await,
+        vec![StatusCode::NOT_FOUND; 4]
+    );
+    // None of them changed anything.
+    assert_eq!(
+        office.get("/api/v1/status").await.body["brand"]["revision"],
+        0
+    );
+
+    // The positive control: the operator, on the same paths.
+    let read = operator.get("/api/v1/operator/branding").await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["product_name"], "SIPhon PBX");
+    assert_eq!(read.body["defaults"]["product_name"], "SIPhon PBX");
+    let saved = operator
+        .json("PUT", "/api/v1/operator/branding", example_brand())
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["product_name"], "Example Voice");
+    assert_eq!(saved.body["revision"], 1);
+    let marked = operator
+        .raw(
+            "PUT",
+            "/api/v1/operator/branding/mark",
+            "application/octet-stream",
+            EXAMPLE_MARK.as_bytes().to_vec(),
+        )
+        .await;
+    assert_eq!(marked.status, StatusCode::OK, "{}", marked.body);
+    assert_eq!(marked.body["mark"]["content_type"], "image/svg+xml");
+    assert_eq!(marked.body["revision"], 2);
+    let cleared = operator.delete("/api/v1/operator/branding/mark").await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["mark"], Value::Null);
+
+    // The refused are still refused once a brand exists, and still change nothing.
+    assert_eq!(branding_writes(&mut nobody).await, unauthorised);
+    assert_eq!(
+        branding_writes(&mut office).await,
+        vec![StatusCode::NOT_FOUND; 4]
+    );
+    let status = office.get("/api/v1/status").await.body;
+    assert_eq!(status["brand"]["revision"], 3);
+    assert_eq!(status["brand"]["product_name"], "Example Voice");
+
+    // A refused brand is refused with the reason, and the brand stays as it was.
+    let mut unreadable = example_brand();
+    unreadable["accent"] = json!("#fbbf24");
+    let refused = operator
+        .json("PUT", "/api/v1/operator/branding", unreadable)
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        refused.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("darker accent")),
+        "{}",
+        refused.body
+    );
+    let mut scanner = example_brand();
+    scanner["sip_product"] = json!("friendly-scanner/1");
+    assert_eq!(
+        operator
+            .json("PUT", "/api/v1/operator/branding", scanner)
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        office.get("/api/v1/status").await.body["brand"]["revision"],
+        3
+    );
+
+    // The operator's changes are in the machine's own audit log.
+    let audit = operator
+        .get("/api/v1/operator/audit")
+        .await
+        .body
+        .to_string();
+    for action in ["branding.set", "branding.mark_set", "branding.mark_removed"] {
+        assert!(audit.contains(action), "{action} in {audit}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_status_carries_the_brand_on_the_operator_address_and_a_hostname_and_nothing_elsewhere()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let saved = operator
+        .json("PUT", "/api/v1/operator/branding", example_brand())
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let expected = json!({
+        "product_name": "Example Voice",
+        "accent": "#0f766e",
+        "gradient_start": "#14b8a6",
+        "gradient_end": "#0f766e",
+        "has_mark": false,
+        "revision": 1,
+        "show_release": false,
+    });
+    assert_eq!(operator.get("/api/v1/status").await.body["brand"], expected);
+    assert_eq!(office.get("/api/v1/status").await.body["brand"], expected);
+    // A host that is no site is told nothing, the brand included, and gets no mark either.
+    let mut elsewhere = operator.at("elsewhere.test");
+    assert_eq!(
+        elsewhere.get("/api/v1/status").await.body,
+        json!({ "site": "unknown" })
+    );
+    let marked = operator
+        .raw(
+            "PUT",
+            "/api/v1/operator/branding/mark",
+            "image/svg+xml",
+            EXAMPLE_MARK.as_bytes().to_vec(),
+        )
+        .await;
+    assert_eq!(marked.status, StatusCode::OK, "{}", marked.body);
+    assert_eq!(
+        office.get("/api/v1/brand/mark").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        elsewhere.get("/api/v1/brand/mark").await.status,
+        StatusCode::NOT_FOUND
+    );
+    let favicon = elsewhere.get("/favicon.svg").await;
+    assert_ne!(favicon.body, Value::String(EXAMPLE_MARK.to_owned()));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_mark_is_served_sandboxed_as_its_bytes_say_and_html_named_as_svg_is_refused() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    assert_eq!(
+        office.get("/api/v1/brand/mark").await.status,
+        StatusCode::NOT_FOUND,
+        "no mark while the stock one applies"
+    );
+
+    // An HTML page sent as an SVG is refused whatever it claims to be, and stores nothing.
+    let page = b"<!doctype html><html><body><script>alert(document.cookie)</script></body></html>";
+    let refused = operator
+        .raw(
+            "PUT",
+            "/api/v1/operator/branding/mark",
+            "image/svg+xml",
+            page.to_vec(),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        office.get("/api/v1/brand/mark").await.status,
+        StatusCode::NOT_FOUND
+    );
+    // Too large: past the body limit, and just under it but over the mark's own limit.
+    let mut large = b"\x89PNG\r\n\x1a\n".to_vec();
+    large.resize(300 * 1024, 0);
+    assert_eq!(
+        operator
+            .raw("PUT", "/api/v1/operator/branding/mark", "image/png", large)
+            .await
+            .status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let mut over = b"\x89PNG\r\n\x1a\n".to_vec();
+    over.resize(256 * 1024 + 1, 0);
+    let over = operator
+        .raw("PUT", "/api/v1/operator/branding/mark", "image/png", over)
+        .await;
+    assert_eq!(
+        over.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        over.body
+    );
+
+    // An SVG sent as HTML is an SVG: the type comes from the bytes.
+    let stored = operator
+        .raw(
+            "PUT",
+            "/api/v1/operator/branding/mark",
+            "text/html",
+            EXAMPLE_MARK.as_bytes().to_vec(),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    let sha256 = stored.body["mark"]["sha256"]
+        .as_str()
+        .expect("a digest")
+        .to_owned();
+
+    // Served without a session, under a policy no script runs under even opened on its own.
+    for path in ["/api/v1/brand/mark", "/favicon.svg"] {
+        let served = office.at("office.test").get(path).await;
+        assert_eq!(served.status, StatusCode::OK, "{path}");
+        assert_eq!(
+            served.body,
+            Value::String(EXAMPLE_MARK.to_owned()),
+            "{path}"
+        );
+        assert_eq!(
+            served.headers[header::CONTENT_TYPE],
+            "image/svg+xml",
+            "{path}"
+        );
+        assert_eq!(
+            served.headers[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+            "{path}"
+        );
+        assert_eq!(served.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            served.headers[header::ETAG].to_str().expect("ascii"),
+            format!("\"{sha256}\"")
+        );
+        assert_eq!(served.cache_control.as_deref(), Some("no-cache"));
+    }
+    // Every other response keeps the app's own policy.
+    let status = office.get("/api/v1/status").await;
+    assert!(
+        status.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii")
+            .starts_with("default-src 'self'")
+    );
+    // A browser holding it is told so.
+    let revalidated = office
+        .send(
+            office
+                .builder("GET", "/api/v1/brand/mark")
+                .header(header::IF_NONE_MATCH, format!("\"{sha256}\""))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(revalidated.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(revalidated.body, Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
+/// The status and the operator's branding as the web app reads them, pinned to
+/// `web/src/api/branding.fixture.json`: the app's tests read that same file, so the types the app is
+/// written against are the shape this server emits. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn the_brand_is_the_shape_the_web_app_reads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    operator
+        .json("PUT", "/api/v1/operator/branding", example_brand())
+        .await;
+    operator
+        .raw(
+            "PUT",
+            "/api/v1/operator/branding/mark",
+            "image/svg+xml",
+            EXAMPLE_MARK.as_bytes().to_vec(),
+        )
+        .await;
+    let mut operator_status = operator.get("/api/v1/status").await.body;
+    let mut organisation_status = office.get("/api/v1/status").await.body;
+    // The only value that changes from one release to the next.
+    for status in [&mut operator_status, &mut organisation_status] {
+        assert_eq!(
+            status["schema_version"],
+            json!(siphon_pbx_core::migrate::latest_version())
+        );
+        status["schema_version"] = json!(1);
+    }
+    let fixture = json!({
+        "operator_status": operator_status,
+        "organisation_status": organisation_status,
+        "operator_branding": operator.get("/api/v1/operator/branding").await.body,
+    });
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture).expect("json")
+    );
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/branding.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/branding.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
     test.finish().await.expect("cleanup");
 }

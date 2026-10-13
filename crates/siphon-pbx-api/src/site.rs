@@ -36,14 +36,9 @@ pub enum Site {
 /// host that is no site gets 404 on everything but the status.
 pub async fn resolve(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     let host = request_host(&request);
-    let site = match &host {
-        Some(host) if host == state.public_address.host() => Site::Operator,
-        Some(host) => match hostnames::tenant_for(&state.database, host).await {
-            Ok(Some(tenant)) => Site::Tenant(tenant),
-            Ok(None) => Site::Unknown,
-            Err(error) => return ApiError::from(error).into_response(),
-        },
-        None => Site::Unknown,
+    let site = match site_of(&state, host.as_ref()).await {
+        Ok(site) => site,
+        Err(error) => return ApiError::from(error).into_response(),
     };
     if site == Site::Unknown && request.uri().path() != STATUS_PATH {
         return ApiError::new(
@@ -58,6 +53,30 @@ pub async fn resolve(State(state): State<AppState>, mut request: Request, next: 
         request.extensions_mut().insert(RequestHost(host));
     }
     next.run(request).await
+}
+
+/// The site a request sent to `host` is for. The UI's own pages are not behind [`resolve`], so they ask
+/// this directly: what a page shows of the deployment's brand depends on the site, as the status does.
+pub(crate) async fn site_of(
+    state: &AppState,
+    host: Option<&Hostname>,
+) -> Result<Site, siphon_pbx_core::Error> {
+    Ok(match host {
+        Some(host) if host == state.public_address.host() => Site::Operator,
+        Some(host) => match hostnames::tenant_for(&state.database, host).await? {
+            Some(tenant) => Site::Tenant(tenant),
+            None => Site::Unknown,
+        },
+        None => Site::Unknown,
+    })
+}
+
+/// The site of `request`, by the host it was sent to.
+pub(crate) async fn site_of_request<B>(
+    state: &AppState,
+    request: &axum::http::Request<B>,
+) -> Result<Site, siphon_pbx_core::Error> {
+    site_of(state, request_host(request).as_ref()).await
 }
 
 /// The hostname a request was sent to, which a passkey ceremony is for. Handlers that take it answer 404

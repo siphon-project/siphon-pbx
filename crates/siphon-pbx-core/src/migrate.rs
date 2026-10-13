@@ -457,6 +457,13 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0048_flow_copilot.sql"),
     },
+    // Expanding: it only adds the deployment's brand, which no older release reads.
+    Migration {
+        version: 49,
+        name: "branding",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0049_branding.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

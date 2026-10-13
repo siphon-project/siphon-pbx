@@ -770,6 +770,29 @@ and its own hostnames.
   one. Link and session are both tied by foreign key to the operator session they were made in, so signing
   out of the console ends them. `SECURITY.md` has the rest.
 
+## Branding
+
+A deployment has one brand, set by an operator at runtime (`/api/v1/operator/branding`), with no rebuild:
+the product name, an accent, the two ends of the brand gradient, an optional mark (PNG, WebP or SVG), the
+SIP product string, and whether an organisation's pages show the release. It is one row
+(`branding.rs`); while there is none the stock brand applies, and the stock brand is the stock look, held
+to the stylesheet and page it comes from by a test.
+
+- **Checked before it is stored, and again by the table.** The name is 1 to 40 characters with no control
+  character; colours are strictly `#rrggbb`; the accent is refused unless white text on it reaches WCAG's
+  4.5:1, since it is the primary button's background; the SIP product follows RFC 3261's `server-val`
+  grammar and must not contain any scanner `User-Agent` signature siphon-sip drops requests on (the same
+  list, not a copy). The table's own CHECKs repeat the ones that keep markup out of a page.
+- **The mark's type is read from its bytes.** The client's content type is never asked; anything that is not
+  a PNG, a WebP or an SVG (an HTML page named `.svg` included) is refused, and 256 KiB is the limit. It is
+  served at `/api/v1/brand/mark` and as `/favicon.svg` with `nosniff` and a `sandbox` content security
+  policy that allows nothing but inline style, so script in an SVG runs nowhere, opened directly or not.
+- **No flash of the stock look.** `index.html` is rendered per request with the brand's name as its
+  (escaped) title and an inline style setting `--accent` and `--tube`, so the first paint is already the
+  brand's. The app reads the same values from `/api/v1/status`, which carries them on the operator address
+  and an organisation's hostnames. A host that is no site gets no brand, from the status or the page.
+- Every change is an operator's, recorded in the machine's own audit log.
+
 ## First start
 
 1. A one-shot `init` container generates the Postgres and Redis passwords and the master key into a

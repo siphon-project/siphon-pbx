@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A deployment's brand.** An operator sets the product name, accent, gradient, mark and SIP product
+  string at runtime (`/api/v1/operator/branding`), with no rebuild. The status carries the brand on the
+  operator address and organisations' hostnames (never on a host that is no site), the page title and
+  colours come from it on first paint, and the mark is served sandboxed with its type read from its own
+  bytes. An unreadable accent, a SIP product off RFC 3261's grammar or carrying a scanner signature, and
+  anything that is not a PNG, WebP or SVG are refused. Unbranded deployments look exactly as before.
+  Migration 0049 is expanding.
+
 - **A desk phone's transfer is carried out.** Pressing transfer on a phone has always reached
   siphon-pbx as a pending `REFER`; until now every one of them was declined. A **blind** transfer is
   now placed: to an extension of the referrer's own organisation, by ringing the address-of-record the

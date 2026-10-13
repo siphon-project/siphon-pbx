@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
 use siphon_pbx_core::audit::Actor;
+use siphon_pbx_core::branding::{self, PublicBrand};
 use siphon_pbx_core::instances::{self, Instance};
 use siphon_pbx_core::invites::{self, InviteDetails};
 use siphon_pbx_core::migrate::latest_version;
@@ -40,14 +41,17 @@ pub enum Status {
         setup_required: bool,
         release: &'static str,
         schema_version: i32,
+        brand: PublicBrand,
     },
     /// An organisation's hostname. Whether the organisation has an administrator yet is not said:
     /// the invite link is what sets it up.
     Organisation {
         release: &'static str,
         schema_version: i32,
+        brand: PublicBrand,
     },
-    /// A host siphon-pbx does not serve is told nothing more.
+    /// A host siphon-pbx does not serve is told nothing more, not even whose deployment it is: it gets
+    /// no brand.
     Unknown,
 }
 
@@ -58,10 +62,12 @@ pub async fn status(State(state): State<AppState>, site: Site) -> ApiResult<Json
             setup_required: !operators::exist(&state.database).await?,
             release: state.release,
             schema_version: latest_version(),
+            brand: branding::get(&state.database).await?.public(),
         },
         Site::Tenant(_) => Status::Organisation {
             release: state.release,
             schema_version: latest_version(),
+            brand: branding::get(&state.database).await?.public(),
         },
         Site::Unknown => Status::Unknown,
     }))

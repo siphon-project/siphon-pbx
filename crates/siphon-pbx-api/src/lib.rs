@@ -173,6 +173,8 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/status", get(routes::system::status))
+        // The deployment's mark, for the sign-in page as much as the app, so it needs no session.
+        .route("/brand/mark", get(routes::branding::mark))
         .route("/setup", post(routes::system::setup))
         .route("/setup/invite", post(routes::system::invite))
         .route(
@@ -325,6 +327,19 @@ pub fn router(state: AppState) -> Router {
                 .delete(routes::mail::operator_delete),
         )
         .route("/operator/mail/test", post(routes::mail::operator_test))
+        // The deployment's brand. The mark arrives as the raw body, its type read from its bytes.
+        .route(
+            "/operator/branding",
+            get(routes::branding::operator_get).put(routes::branding::operator_set),
+        )
+        .route(
+            "/operator/branding/mark",
+            put(routes::branding::operator_set_mark)
+                .delete(routes::branding::operator_clear_mark)
+                .layer(DefaultBodyLimit::max(
+                    routes::branding::MAX_MARK_UPLOAD_BYTES,
+                )),
+        )
         .route("/operator/system", get(routes::system::operator_system))
         // The System view. Mounted per component rather than as one endpoint, so a siphon-sip that is
         // struggling shows as one panel saying so instead of delaying the whole page.
@@ -788,12 +803,12 @@ async fn security_headers(request: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
+    // A response that set its own policy keeps it: the brand mark's is stricter than this one.
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-        ),
-    );
+        ));
     response
 }
 

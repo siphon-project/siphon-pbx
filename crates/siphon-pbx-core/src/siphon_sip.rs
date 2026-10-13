@@ -353,8 +353,9 @@ fn advertised_address_fault(value: &str) -> Option<&'static str> {
     None
 }
 
-/// What siphon-sip calls itself in its `Server` and `User-Agent` headers.
-const PRODUCT: &str = "SIPhon PBX";
+/// What siphon-sip calls itself in its `Server` and `User-Agent` headers, and the stock brand's SIP
+/// product string (`branding::DEFAULT_SIP_PRODUCT`).
+pub const PRODUCT: &str = "SIPhon PBX";
 
 /// How often siphon-sip re-reads what siphon-pbx provisions it with: the carriers a call may go out
 /// through, and the trunks it registers to.
@@ -504,13 +505,17 @@ fn is_usable_cidr(value: &str) -> bool {
 /// from, and the matching request is dropped without a response — a scanner is never told the box is
 /// here.
 ///
-/// Now that [`FailedAuthBan`] is configured there is a ban store for this verdict to escalate into, and
+/// Now that `FailedAuthBan` is configured there is a ban store for this verdict to escalate into, and
 /// siphon-sip does: a scanner signature scores a strong signal, **but only over a connection-oriented
 /// transport**, where the handshake proves the source address. It deliberately does not ban on UDP, since
 /// a source there is forgeable and banning on it would let one datagram get somebody else's address
 /// blocked. So a scanner on the TLS hop is banned in a few probes, and the same scanner on 5060/UDP has
 /// each probe dropped but earns no ban.
-const SCANNER_USER_AGENTS: [&str; 7] = [
+///
+/// Public because a brand's SIP product string is checked against the same list: these are published
+/// signatures, so a deployment calling itself by one would have its own requests dropped as a scanner's by
+/// any carrier or peer that blocks on the same list.
+pub const SCANNER_USER_AGENTS: [&str; 7] = [
     "friendly-scanner",
     "sipvicious",
     "sipcli",
