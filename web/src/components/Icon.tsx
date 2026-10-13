@@ -1,6 +1,9 @@
 // Line icons drawn on a 16-unit grid, stroked with the current colour.
 
 import type { ReactNode } from "react";
+import { api } from "../api/client";
+import type { StatusBrand } from "../api/types";
+import { useBrand } from "../brand";
 
 const phone = (
   <path d="M3.5 2.5h2.2l1.1 2.8-1.4 1a7.5 7.5 0 0 0 4.3 4.3l1-1.4 2.8 1.1v2.2a1 1 0 0 1-1 1A11 11 0 0 1 2.5 3.5a1 1 0 0 1 1-1z" />
@@ -264,6 +267,12 @@ const paths = {
       <path d="M4.5 4.75h.1M4.5 11.25h.1" strokeWidth="2" />
     </>
   ),
+  palette: (
+    <>
+      <path d="M8 2.5a5.5 5.5 0 1 0 0 11c.9 0 1.3-.8.8-1.5-.5-.8 0-1.7.9-1.7h1.4a2.4 2.4 0 0 0 2.4-2.4C13.5 4.8 11 2.5 8 2.5z" />
+      <path d="M5.2 7.3h.1M7.4 5.1h.1M10.2 5.6h.1" strokeWidth="2" />
+    </>
+  ),
   logo: <path d="M4 13V6.5C4 4.3 5.6 3 8 3s4 1.3 4 3.5V13" />,
 } satisfies Record<string, ReactNode>;
 
@@ -298,10 +307,22 @@ export function Icon({
   );
 }
 
-export function Logo({ small = false }: { small?: boolean }) {
+/** The logo tile: the deployment's own mark when it has one, the stock arch on the tube otherwise. `brand`
+ *  overrides the deployment's, for a preview of values not saved yet. */
+export function Logo({ small = false, brand }: { small?: boolean; brand?: StatusBrand }) {
+  const deployment = useBrand();
+  const shown = brand ?? deployment;
+  const size = small ? 16 : 18;
+  if (shown.has_mark) {
+    return (
+      <span className={small ? "logo small has-mark" : "logo has-mark"}>
+        <img src={api.brandMarkUrl(shown.revision)} alt="" />
+      </span>
+    );
+  }
   return (
     <span className={small ? "logo small" : "logo"}>
-      <svg width={small ? 16 : 18} height={small ? 16 : 18} viewBox="0 0 16 16" fill="none" stroke="#ffffff" strokeWidth="1.8" strokeLinecap="round">
+      <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="#ffffff" strokeWidth="1.8" strokeLinecap="round">
         {paths.logo}
       </svg>
     </span>

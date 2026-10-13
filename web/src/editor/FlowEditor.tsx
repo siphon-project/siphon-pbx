@@ -540,7 +540,7 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
           proOptions={{ hideAttribution: true }}
           deleteKeyCode={["Backspace", "Delete"]}
         >
-          <Background variant={BackgroundVariant.Dots} gap={20} size={1.1} color="rgba(15,23,42,.18)" />
+          <Background variant={BackgroundVariant.Dots} gap={20} size={1.1} color="var(--canvas-dot)" />
         </ReactFlow>
 
         <div className="float canvas-tools">

@@ -5,7 +5,8 @@ import { type FormEvent, useEffect, useState } from "react";
 import { ApiError, api } from "../api/client";
 import type { Me, UserInviteDetails } from "../api/types";
 import { Field } from "../components/Fields";
-import { Icon, Logo } from "../components/Icon";
+import { Brand } from "../components/Brand";
+import { Icon } from "../components/Icon";
 import { day } from "../format";
 import { PASSWORD_RULE, newPasswordProblems } from "../password";
 
@@ -55,14 +56,7 @@ export function Join({ token, onDone, onSignIn }: { token: string; onDone: (me: 
     }
   };
 
-  const brand = (
-    <div className="row" style={{ gap: 11 }}>
-      <Logo />
-      <div className="wordmark">
-        SIPhon <b>PBX</b>
-      </div>
-    </div>
-  );
+  const brand = <Brand />;
 
   if (invite.state === "loading") return <div className="loading">Loading…</div>;
   if (invite.state === "unusable")

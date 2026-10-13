@@ -12,7 +12,7 @@ import type {
 } from "./api/types";
 
 /** What a passkey dialog says on a page that is not a secure context. */
-export const INSECURE_PAGE = "Passkeys need a secure page: open siphon-pbx over HTTPS, or on localhost.";
+export const INSECURE_PAGE = "Passkeys need a secure page: open this site over HTTPS, or on localhost.";
 /** What it says in a browser without WebAuthn. */
 export const NO_PASSKEYS = "This browser cannot use passkeys.";
 /** What a passkey's name field says while it cannot be sent. */

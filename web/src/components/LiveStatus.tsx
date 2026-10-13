@@ -1,4 +1,5 @@
-// The sidebar's live-call status: whether this siphon-pbx takes calls, and whether siphon-sip answers it.
+// The sidebar's live-call status: whether this PBX takes calls, and whether call control answers it.
+// An organisation's people see this, so it names no component: those names are the operator's.
 
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
@@ -36,7 +37,7 @@ export function LiveStatus() {
       ? [
           "var(--warn)",
           "live calls off",
-          "No siphon-sip control plane is configured, so this siphon-pbx takes no calls. Everything here can still be built, published and simulated.",
+          "No call control is configured, so this PBX takes no calls. Everything here can still be built, published and simulated.",
         ]
       : live.connected
         ? [
@@ -46,8 +47,8 @@ export function LiveStatus() {
           ]
         : [
             "var(--warn)",
-            "siphon-sip not answering",
-            "Live calls are configured, but siphon-sip's control plane is not answering.",
+            "call control not answering",
+            "Live calls are configured, but call control is not answering.",
           ];
 
   return (

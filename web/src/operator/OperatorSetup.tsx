@@ -5,7 +5,8 @@ import { type FormEvent, useState } from "react";
 import { ApiError, api } from "../api/client";
 import type { Operator } from "../api/types";
 import { Field } from "../components/Fields";
-import { Icon, Logo } from "../components/Icon";
+import { Brand } from "../components/Brand";
+import { Icon } from "../components/Icon";
 import { PASSWORD_RULE, newPasswordProblems } from "../password";
 
 export function OperatorSetup({ code: linked, onDone }: { code: string; onDone: (operator: Operator) => void }) {
@@ -41,12 +42,7 @@ export function OperatorSetup({ code: linked, onDone }: { code: string; onDone: 
   return (
     <div className="center">
       <form className="card auth-card stack" style={{ width: 460 }} onSubmit={submit}>
-        <div className="row" style={{ gap: 11 }}>
-          <Logo />
-          <div className="wordmark">
-            SIPhon <b>PBX</b>
-          </div>
-        </div>
+        <Brand />
         <div>
           <h1 style={{ fontSize: 20 }}>Create the operator account</h1>
           <p className="muted" style={{ margin: "4px 0 0" }}>

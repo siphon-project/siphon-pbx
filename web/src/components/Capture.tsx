@@ -115,7 +115,7 @@ export function CallQuality({ quality }: { quality: Quality | null }) {
         <dt>Reports</dt>
         <dd className="mono">{quality.reports}</dd>
       </dl>
-      <span className="hint">What the far end heard, from its RTCP. siphon-rtp scores the leg it carries itself.</span>
+      <span className="hint">What the far end heard, from its RTCP. The media engine scores the leg it carries itself.</span>
     </div>
   );
 }

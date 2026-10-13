@@ -16,6 +16,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   anything that is not a PNG, WebP or SVG are refused. Unbranded deployments look exactly as before.
   Migration 0049 is expanding.
 
+- **The brand in the web app, and a Branding page to set it.** Every wordmark and logo tile now shows
+  the deployment's product name and mark, the colour tokens and the browser title follow the brand, and a
+  saved brand reaches the open app without a reload. The operator console gains a Branding page with a
+  live preview of the sidebar, sign-in card and primary button. An organisation's pages no longer name
+  the software's own components, show the release only when the brand allows it, and a host that is no
+  site shows no product name or logo at all.
+
 - **A desk phone's transfer is carried out.** Pressing transfer on a phone has always reached
   siphon-pbx as a pending `REFER`; until now every one of them was declined. A **blind** transfer is
   now placed: to an extension of the referrer's own organisation, by ringing the address-of-record the

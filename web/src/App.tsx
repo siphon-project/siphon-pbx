@@ -1,4 +1,4 @@
-// Start-up and the shells. What a host shows depends on the site siphon-pbx says it is: the operator
+// Start-up and the shells. What a host shows depends on the site the server says it is: the operator
 // address (creating the first operator or joining from an invite, then sign-in, then the console), an
 // organisation's hostname (its invite or an invite to join it, then sign-in, then the app), or neither.
 // What the app offers inside an organisation depends on the signed-in user's role (nav.ts).
@@ -7,7 +7,9 @@ import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { ApiError, api, whenUnauthorized } from "./api/client";
 import type { Me, Operator } from "./api/types";
 import { startFor } from "./boot";
-import { Icon, Logo } from "./components/Icon";
+import { setBrand, useBrand } from "./brand";
+import { Brand } from "./components/Brand";
+import { Icon } from "./components/Icon";
 import { LiveStatus } from "./components/LiveStatus";
 import { type Account, SignedIn, endSession } from "./components/SignedIn";
 import { Toasts } from "./components/Toasts";
@@ -80,10 +82,16 @@ export function App() {
   const start = useCallback(async () => {
     try {
       const status = await api.status();
-      if (status.site !== "unknown") setRelease(status.release);
+      if (status.site !== "unknown") {
+        setRelease(status.release);
+        // The one place the brand is read: every wordmark, the colour tokens and the title follow it.
+        setBrand(status.brand);
+      }
       const begin = startFor(status, new URL(window.location.href));
       switch (begin.kind) {
         case "unknown-site":
+          // A host that is no site is told nothing, not even what it is talking to.
+          document.title = "Nothing is set up here";
           setBoot({ state: "unknown-site" });
           break;
         case "operator-setup":
@@ -155,8 +163,7 @@ export function App() {
       body = (
         <div className="center">
           <div className="card auth-card stack">
-            <Logo />
-            <h1 style={{ fontSize: 18 }}>siphon-pbx cannot be reached</h1>
+            <h1 style={{ fontSize: 18 }}>The PBX cannot be reached</h1>
             <p className="muted" style={{ margin: 0 }}>
               {boot.message}
             </p>
@@ -177,7 +184,7 @@ export function App() {
       body = (
         <SignIn
           title="Operator sign-in"
-          note="With the operator account of this siphon-pbx."
+          note="With the operator account of this PBX."
           signIn={async (email, password) => {
             const answer = await api.operator.signIn(email, password);
             if (isSecondFactorAsked(answer)) return answer.second_factor;
@@ -265,6 +272,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
   // hooks per component, so one left on the other side of that return would be skipped whenever a flow
   // is open and run again when it closes, which is an error, not a warning: the app blanks.
   const [menuOpen, setMenuOpen] = useState(false);
+  const brand = useBrand();
   const viewing = me.view ?? null;
   // An operator acting as the organisation reads as an administrator does (roleOf).
   const role = roleOf(me);
@@ -345,15 +353,7 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
       </button>
       <button className="scrim" type="button" aria-label="Close menu" onClick={() => setMenuOpen(false)} />
       <aside className="sidebar">
-        <div className="brand">
-          <Logo />
-          <div className="wordmark">
-            SIPhon <b>PBX</b>
-            <span className="tag" title={me.organisation.name}>
-              {me.organisation.name}
-            </span>
-          </div>
-        </div>
+        <Brand layout="sidebar" tag={me.organisation.name} tagTitle={me.organisation.name} />
         <nav className="nav" aria-label="Main" onClick={() => setMenuOpen(false)}>
           {sections.map((section) => (
             <div key={section.label} style={{ display: "contents" }}>
@@ -371,7 +371,11 @@ function Shell({ me, release, onSignedOut }: { me: Me; release: string; onSigned
         <div className="sidebar-foot">
           {account ? <SignedIn {...account} /> : null}
           <LiveStatus />
-          <span>siphon-pbx {release}</span>
+          {brand.show_release ? (
+            <span>
+              {brand.product_name} {release}
+            </span>
+          ) : null}
         </div>
       </aside>
       <div className="content">

@@ -57,7 +57,7 @@
   outline: none;
   border-color: #a5b4fc;
   background: var(--surface);
-  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.14);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
 .editor-actions {
@@ -238,7 +238,7 @@
 
 .block-node.selected {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.18), 0 6px 16px -8px rgba(20, 24, 33, 0.12);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent), 0 6px 16px -8px rgba(20, 24, 33, 0.12);
 }
 
 .block-node.has-errors {
@@ -384,7 +384,7 @@
 .react-flow__handle.jack.taken {
   background: var(--accent);
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.18);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 .react-flow__handle.jack-in {
@@ -402,7 +402,7 @@
 }
 
 .react-flow__edge.taken .react-flow__edge-path {
-  stroke: #6366f1;
+  stroke: var(--tube-end);
   stroke-width: 2.5;
 }
 

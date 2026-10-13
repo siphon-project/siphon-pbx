@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { Me, Organisation, OrganisationMail, OrganisationSystem } from "../api/types";
+import { useBrand } from "../brand";
 import { ChangePassword } from "../components/ChangePassword";
 import { DiallingPlan } from "../components/DiallingPlan";
 import { Field } from "../components/Fields";
@@ -23,6 +24,7 @@ export function Settings({ me }: { me: Me }) {
   const [changingPassword, setChangingPassword] = useState(false);
   const [twoStep, setTwoStep] = useState(false);
   const [managingPasskeys, setManagingPasskeys] = useState(false);
+  const brand = useBrand();
 
   useEffect(() => {
     api.system().then(setSystem, toastError);
@@ -46,7 +48,7 @@ export function Settings({ me }: { me: Me }) {
 
   return (
     <>
-      <Topbar title="Settings" note={system ? `siphon-pbx ${system.release}` : undefined} />
+      <Topbar title="Settings" note={system && brand.show_release ? `${brand.product_name} ${system.release}` : undefined} />
       <div className="page">
         <div className="split">
           <div className="stack">
@@ -87,7 +89,7 @@ export function Settings({ me }: { me: Me }) {
                   {!system
                     ? "Checking…"
                     : !system.live_calls.configured
-                      ? "This siphon-pbx takes no live calls: no siphon-sip control plane is configured. Flows are still validated, published, versioned and simulated against the same engine that runs live calls."
+                      ? "This PBX takes no live calls: no call control is configured. Flows are still validated, published, versioned and simulated against the same engine that runs live calls."
                       : !system.live_calls.connected
                         ? "The call service is disconnected. New calls cannot run their flows until the connection is restored."
                         : "The call service is connected. Live flows support schedules, announcements, keypad menus, ringing extensions, queues and voicemail."}

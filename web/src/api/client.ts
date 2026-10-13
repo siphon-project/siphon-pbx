@@ -158,7 +158,7 @@ async function request<T>(method: string, path: string, options: RequestOptions 
   try {
     response = await fetch(`/api/v1${path}`, { method, headers, body, credentials: "same-origin" });
   } catch (error) {
-    throw new ApiError(0, "network", "siphon-pbx cannot be reached", error);
+    throw new ApiError(0, "network", "The PBX cannot be reached", error);
   }
   const text = await response.text();
   let parsed: unknown = null;

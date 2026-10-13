@@ -6,7 +6,8 @@
 import { type FormEvent, useState } from "react";
 import type { AssertionCredentialJSON, PendingSignIn, RequestOptionsJSON, SecondStep } from "../api/types";
 import { Field } from "../components/Fields";
-import { Icon, Logo } from "../components/Icon";
+import { Brand } from "../components/Brand";
+import { Icon } from "../components/Icon";
 import { answerWithPasskey, passkeyFailure, passkeysAvailable } from "../passkeys";
 import { afterSecondStepFailed, codeProblem, recoveryCodeProblem, type SecondStepMethod, secondStep } from "../secondFactor";
 
@@ -103,12 +104,7 @@ export function SignIn({
   return (
     <div className="center">
       <form className="card auth-card stack" onSubmit={pending ? submitCode : submitPassword}>
-        <div className="row" style={{ gap: 11 }}>
-          <Logo />
-          <div className="wordmark">
-            SIPhon <b>PBX</b>
-          </div>
-        </div>
+        <Brand />
         <div>
           <h1 style={{ fontSize: 20 }}>{pending ? "Two-step sign-in" : title}</h1>
           <p className="muted" style={{ margin: "4px 0 0" }}>

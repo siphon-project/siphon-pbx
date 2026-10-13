@@ -6,7 +6,8 @@ import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { ApiError, api } from "../api/client";
 import type { InviteDetails, Me } from "../api/types";
 import { Field, SwitchRow } from "../components/Fields";
-import { Icon, Logo } from "../components/Icon";
+import { Brand } from "../components/Brand";
+import { Icon } from "../components/Icon";
 import { day } from "../format";
 import { PASSWORD_RULE, newPasswordProblems } from "../password";
 import { browserZone, timeZones } from "../timezones";
@@ -70,12 +71,7 @@ export function SetupWizard({ token, onDone, onSignIn }: { token: string; onDone
     return (
       <div className="center">
         <div className="card auth-card stack">
-          <div className="row" style={{ gap: 11 }}>
-            <Logo />
-            <div className="wordmark">
-              SIPhon <b>PBX</b>
-            </div>
-          </div>
+          <Brand />
           <div>
             <h1 style={{ fontSize: 20 }}>This invite cannot be used</h1>
             <p className="muted" style={{ margin: "4px 0 0" }}>
@@ -250,12 +246,7 @@ export function SetupWizard({ token, onDone, onSignIn }: { token: string; onDone
   return (
     <div className="setup">
       <aside className="setup-rail">
-        <div className="row" style={{ gap: 11 }}>
-          <Logo />
-          <div className="wordmark">
-            SIPhon <b>PBX</b>
-          </div>
-        </div>
+        <Brand />
         <div>
           <h1 style={{ fontSize: 19, fontWeight: 650 }}>Set up your phone system</h1>
           <p className="muted" style={{ margin: "6px 0 0" }}>

@@ -1,12 +1,14 @@
 // The operator console, at the operator address: the organisations on this siphon-pbx, every call
-// captured, the operators who run it, the mail server it sends through, and the system itself.
+// captured, the operators who run it, the mail server it sends through, its brand, and the system itself.
 
 import { type ReactNode, useEffect } from "react";
 import { api } from "../api/client";
 import type { Operator } from "../api/types";
-import { Icon, type IconName, Logo } from "../components/Icon";
+import { Brand } from "../components/Brand";
+import { Icon, type IconName } from "../components/Icon";
 import { SignedIn } from "../components/SignedIn";
 import { Link, match, navigate, useLocation } from "../router";
+import { BrandingPage } from "./Branding";
 import { Captures } from "./Captures";
 import { MailPage } from "./Mail";
 import { Operators } from "./Operators";
@@ -19,6 +21,7 @@ const SECTIONS: { to: string; label: string; icon: IconName }[] = [
   { to: "/sip", label: "SIP", icon: "pulse" },
   { to: "/operators", label: "Operators", icon: "shield" },
   { to: "/mail", label: "Mail", icon: "mail" },
+  { to: "/branding", label: "Branding", icon: "palette" },
   { to: "/system", label: "System", icon: "server" },
 ];
 
@@ -35,19 +38,14 @@ export function Console({ operator, release, onSignedOut }: { operator: Operator
   else if (path.startsWith("/sip")) page = <Captures />;
   else if (path.startsWith("/operators")) page = <Operators me={operator} />;
   else if (path.startsWith("/mail")) page = <MailPage />;
+  else if (path.startsWith("/branding")) page = <BrandingPage release={release} />;
   else if (path.startsWith("/system")) page = <SystemPage />;
   else page = <Organisations />;
 
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand">
-          <Logo />
-          <div className="wordmark">
-            SIPhon <b>PBX</b>
-            <span className="tag">operator</span>
-          </div>
-        </div>
+        <Brand layout="sidebar" tag="operator" />
         <nav className="nav" aria-label="Main">
           <div className="nav-label">System</div>
           {SECTIONS.map((section) => (
