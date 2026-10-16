@@ -21960,11 +21960,21 @@ async fn an_ims_desk_phone_is_provisioned_through_the_p_cscf_as_its_private_iden
         &NewImsLine {
             impu: "sip:+15550101@ims.example.test".to_owned(),
             msisdn: None,
-            desk_impi: Some("15550101-desk@ims.example.test".to_owned()),
+            // Left out: the desk identity is the one the S-CSCF derives from the public identity.
+            desk_impi: None,
         },
     )
     .await
     .expect("bind");
+    let bound = ims_lines::for_extension(database, &tenant, "201")
+        .await
+        .expect("read")
+        .expect("bound");
+    assert_eq!(
+        bound.desk_impi.as_deref(),
+        Some("+15550101@ims.example.test")
+    );
+    assert!(bound.desk_impi_derived);
     tenants::set_ims_domain(
         database,
         &operator,
@@ -22011,14 +22021,34 @@ async fn an_ims_desk_phone_is_provisioned_through_the_p_cscf_as_its_private_iden
             &profile.account,
             provisioning::Account::Ims { impu, impi, home_domain, pcscf }
                 if impu == "sip:+15550101@ims.example.test"
-                    && impi == "15550101-desk@ims.example.test"
+                    && impi == "+15550101@ims.example.test"
                     && home_domain == "ims.example.test"
                     && pcscf == "pcscf.ims.example.test"
         ),
         "the profile is not the IMS subscriber's"
     );
 
-    // The positive control: 202 has no desk identity, so it still needs a password of its own.
+    // A desk identity the S-CSCF would not derive needs a client that sends Authorization in its first
+    // REGISTER, which Linphone does not: refused for a Linphone link, saying why.
+    ims_lines::bind(
+        database,
+        &operator,
+        &tenant,
+        "201",
+        &NewImsLine {
+            impu: "sip:+15550101@ims.example.test".to_owned(),
+            msisdn: None,
+            desk_impi: Some("15550101-desk@ims.example.test".to_owned()),
+        },
+    )
+    .await
+    .expect("an operator may still name another one");
+    assert!(matches!(
+        provisioning::issue(database, &administrator, &tenant, &number).await,
+        Err(Error::Conflict(message)) if message.contains("Authorization")
+    ));
+
+    // The positive control: 202 has no IMS line, so it still needs a password of its own.
     assert!(matches!(
         provisioning::issue(database, &administrator, &tenant, &ExtensionId::from("202")).await,
         Err(Error::Conflict(_))

@@ -100,7 +100,8 @@ pub async fn issue(
     let row = transaction
         .query_opt(
             "SELECT extension_credentials.realm = tenants.sip_domain,
-                    ims_lines.desk_impi IS NOT NULL, tenants.ims_pcscf IS NOT NULL
+                    ims_lines.desk_impi IS NOT NULL, tenants.ims_pcscf IS NOT NULL,
+                    ims_lines.impu, ims_lines.desk_impi
              FROM extensions
              JOIN tenants ON tenants.id = extensions.tenant_id
              LEFT JOIN extension_credentials
@@ -120,6 +121,21 @@ pub async fn issue(
         row.get::<_, bool>(1),
         row.get::<_, bool>(2),
     );
+    // The document a link renders is Linphone's, and Linphone sends no Authorization in its first
+    // REGISTER, so the S-CSCF serves it as the private identity it derives from the public one
+    // (TS 24.229 §5.4.1.2.1). A desk identity other than that one would be challenged as itself
+    // and never match, so such a phone is refused here rather than left failing to register.
+    if ims_desk {
+        let (impu, desk_impi) = (row.get::<_, String>(3), row.get::<_, String>(4));
+        if crate::ims_lines::derived_impi(&impu).as_deref() != Some(desk_impi.as_str()) {
+            return Err(Error::Conflict(format!(
+                "the desk identity {desk_impi} is not the one the IMS derives from {impu}: a \
+                 Linphone phone sends no Authorization in its first REGISTER, so it can only be \
+                 served as the derived identity; set the desk identity to that, or set the phone up \
+                 by hand with a client that sends Authorization"
+            )));
+        }
+    }
     match (ims_desk, ims_pcscf, current_credential) {
         (true, true, _) | (false, _, Some(true)) => {}
         (true, false, _) => {

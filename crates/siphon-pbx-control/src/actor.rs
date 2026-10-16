@@ -5903,11 +5903,13 @@ mod tests {
                 .ims_lines
                 .iter()
                 .find(|(number, _)| *number == extension)
-                .map(|(number, impu)| siphon_pbx_core::ims_lines::ImsLine {
-                    extension: ExtensionId::from(*number),
-                    impu: (*impu).to_owned(),
-                    msisdn: None,
-                    desk_impi: None,
+                .map(|(number, impu)| {
+                    siphon_pbx_core::ims_lines::ImsLine::new(
+                        ExtensionId::from(*number),
+                        (*impu).to_owned(),
+                        None,
+                        None,
+                    )
                 });
             Box::pin(async move { Ok(line) })
         }

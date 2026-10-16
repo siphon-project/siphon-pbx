@@ -359,6 +359,9 @@ export interface ImsLine {
   msisdn: string | null;
   /** The desk phone's own private identity, its digest username, when the user has one. */
   desk_impi: string | null;
+  /** Whether the desk identity is the one the IMS derives from the public identity, the only one a
+   *  Linphone desk phone (no Authorization in its first REGISTER) can register as. */
+  desk_impi_derived: boolean;
 }
 
 /** An invite just issued. The link carries its token and is shown this once. */

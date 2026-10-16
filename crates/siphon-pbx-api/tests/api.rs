@@ -16589,7 +16589,7 @@ async fn an_operator_binds_an_extension_to_an_ims_identity_and_an_organisation_c
     assert_eq!(
         bound.body.clone(),
         json!({ "extension": "201", "impu": "sip:+15550101@ims.example.test", "msisdn": "+15550101",
-                "desk_impi": null })
+                "desk_impi": "+15550101@ims.example.test", "desk_impi_derived": true })
     );
     // The desk phone's own private identity rides the same binding.
     let desk = operator
@@ -16604,6 +16604,7 @@ async fn an_operator_binds_an_extension_to_an_ims_identity_and_an_organisation_c
         desk.body["desk_impi"],
         json!("15550101-desk@ims.example.test")
     );
+    assert_eq!(desk.body["desk_impi_derived"], json!(false));
     let bound = desk;
     let listed = operator.get(&lines).await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);

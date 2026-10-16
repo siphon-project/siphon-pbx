@@ -199,10 +199,13 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
   sends it back to the S-CSCF unchanged with the control plane's `route`, and the PBX lets go of it.
 - **Desk phones.** A desk phone is an IMS subscriber too, registering the user's public identity through
   the organisation's internet-facing P-CSCF (`PUT .../ims-pcscf`) over TLS, with a private identity of
-  its own (`desk_impi` on the IMS line). Its provisioning link renders that account: identity the IMPU,
-  digest `userid` the desk IMPI, realm the IMS domain, outbound proxy the P-CSCF. It carries no
-  credential, because the subscriber's digest is the home subscriber server's; the phone asks for the
-  password on the first challenge.
+  its own (`desk_impi` on the IMS line). Left out, the desk IMPI is the one the S-CSCF derives from the
+  IMPU for a REGISTER with no Authorization (TS 24.229 §5.4.1.2.1: the IMPU without its scheme, port and
+  parameters), which is the only one a Linphone phone can register as, since it sends no Authorization
+  in its first REGISTER. A Linphone link is refused for any other desk IMPI, and the console says why.
+  The link renders identity the IMPU, digest `userid` the desk IMPI, realm the IMS domain, outbound
+  proxy the P-CSCF. It carries no credential, because the subscriber's digest is the home subscriber
+  server's; the phone asks for the password on the first challenge.
 - **Message waiting.** An IMS phone's `message-summary` SUBSCRIBE, handed over by the S-CSCF, is
   accepted without a digest when siphon-pbx confirms the source is an S-CSCF and the resource is the
   served user's own identity; the NOTIFYs follow the subscription dialog back through the S-CSCF.

@@ -173,6 +173,12 @@ export function ImsCard({
               <span className="mono">{line.extension}</span>
               <span className="mono muted">{line.impu}</span>
               {line.desk_impi ? <span className="mono muted">desk {line.desk_impi}</span> : null}
+              {line.desk_impi && !line.desk_impi_derived ? (
+                <span className="hint" role="note">
+                  Not the identity the IMS derives from {line.impu}: needs a phone that sends Authorization in its
+                  first REGISTER, so no Linphone link is issued for it.
+                </span>
+              ) : null}
               <button className="link danger" type="button" style={{ marginLeft: "auto" }} onClick={() => void unbind(line)}>
                 Unbind
               </button>
@@ -203,7 +209,7 @@ export function ImsCard({
           />
           <input
             className={invalidImpi ? "input mono invalid" : "input mono"}
-            placeholder="desk private identity (optional)"
+            placeholder="desk private identity (default: derived)"
             value={impi}
             onChange={(event) => setImpi(event.target.value)}
             aria-label="Desk phone private identity"

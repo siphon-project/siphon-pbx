@@ -33,6 +33,37 @@ pub struct ImsLine {
     /// through the organisation's internet P-CSCF. Only the identity: its credential is the home
     /// subscriber server's.
     pub desk_impi: Option<String>,
+    /// Whether the desk identity is the one the S-CSCF derives from the public identity, which is
+    /// what a desk phone that sends no Authorization in its first REGISTER (Linphone) is served as.
+    /// Read off the two identities, never stored, so it cannot disagree with them.
+    pub desk_impi_derived: bool,
+}
+
+impl ImsLine {
+    pub fn new(
+        extension: ExtensionId,
+        impu: String,
+        msisdn: Option<String>,
+        desk_impi: Option<String>,
+    ) -> Self {
+        let desk_impi_derived = desk_impi.is_some() && desk_impi == derived_impi(&impu);
+        Self {
+            extension,
+            impu,
+            msisdn,
+            desk_impi,
+            desk_impi_derived,
+        }
+    }
+}
+
+/// The private identity an S-CSCF derives from `impu` for a REGISTER that carries no Authorization
+/// header (TS 24.229 §5.4.1.2.1): the public identity with its scheme, port and parameters taken off,
+/// `+15550101@ims.example.com`. `None` for anything that is not a SIP identity.
+pub fn derived_impi(impu: &str) -> Option<String> {
+    canonical_impu(impu)
+        .ok()
+        .and_then(|canonical| canonical.strip_prefix("sip:").map(str::to_owned))
 }
 
 /// What an operator sends to bind an extension to an IMS public identity.
@@ -43,8 +74,8 @@ pub struct NewImsLine {
     /// Left out, it is read off the IMPU when that is a telephone-number SIP URI.
     #[serde(default)]
     pub msisdn: Option<String>,
-    /// The desk phone's private identity, `user@realm`. Left out, the user has no desk phone to
-    /// provision.
+    /// The desk phone's private identity, `user@realm`. Left out, it is the one the S-CSCF derives
+    /// from the public identity ([`derived_impi`]), which is what a Linphone desk phone is served as.
     #[serde(default)]
     pub desk_impi: Option<String>,
 }
@@ -199,11 +230,13 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<ImsLine>
         .await?;
     Ok(rows
         .iter()
-        .map(|row| ImsLine {
-            extension: ExtensionId::from(row.get::<_, String>(0)),
-            impu: row.get(1),
-            msisdn: row.get(2),
-            desk_impi: row.get(3),
+        .map(|row| {
+            ImsLine::new(
+                ExtensionId::from(row.get::<_, String>(0)),
+                row.get(1),
+                row.get(2),
+                row.get(3),
+            )
         })
         .collect())
 }
@@ -225,11 +258,13 @@ pub async fn for_extension(
             &[&tenant.as_str(), &extension],
         )
         .await?;
-    Ok(row.map(|row| ImsLine {
-        extension: ExtensionId::from(row.get::<_, String>(0)),
-        impu: row.get(1),
-        msisdn: row.get(2),
-        desk_impi: row.get(3),
+    Ok(row.map(|row| {
+        ImsLine::new(
+            ExtensionId::from(row.get::<_, String>(0)),
+            row.get(1),
+            row.get(2),
+            row.get(3),
+        )
     }))
 }
 
@@ -286,12 +321,14 @@ pub async fn bind(
         })?),
         None => ServedIdentity::parse(&impu).and_then(|identity| identity.msisdn),
     };
-    let desk_impi = line
+    let desk_impi = match line
         .desk_impi
         .as_deref()
         .filter(|text| !text.trim().is_empty())
-        .map(check_impi)
-        .transpose()?;
+    {
+        Some(named) => Some(check_impi(named)?),
+        None => derived_impi(&impu),
+    };
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let exists: bool = transaction
@@ -328,12 +365,12 @@ pub async fn bind(
     )
     .await?;
     transaction.commit().await?;
-    Ok(ImsLine {
-        extension: ExtensionId::from(extension.to_owned()),
+    Ok(ImsLine::new(
+        ExtensionId::from(extension.to_owned()),
         impu,
         msisdn,
         desk_impi,
-    })
+    ))
 }
 
 /// Take an extension's IMS line away. The subscriber is untouched; calls for its identity are no longer
@@ -439,6 +476,38 @@ mod tests {
         assert_eq!(e164("+0123"), None);
         assert_eq!(e164("+1"), None);
         assert_eq!(e164("+15550100"), Some("+15550100".to_owned()));
+    }
+
+    #[test]
+    fn the_derived_private_identity_is_the_public_identity_without_its_scheme() {
+        // TS 24.229 §5.4.1.2.1: a REGISTER with no Authorization is served as the IMPI the S-CSCF
+        // derives from the IMPU, which is the IMPU with its scheme, port and parameters taken off.
+        for impu in [
+            "sip:+15550101@ims.example.test",
+            "<sip:+15550101@IMS.example.test:5060;user=phone>",
+        ] {
+            assert_eq!(
+                derived_impi(impu).as_deref(),
+                Some("+15550101@ims.example.test"),
+                "{impu}"
+            );
+        }
+        assert_eq!(derived_impi("tel:+15550101"), None);
+    }
+
+    #[test]
+    fn a_line_says_whether_its_desk_identity_is_the_derived_one() {
+        let line = |desk: Option<&str>| {
+            ImsLine::new(
+                ExtensionId::from("201"),
+                "sip:+15550101@ims.example.test".to_owned(),
+                Some("+15550101".to_owned()),
+                desk.map(str::to_owned),
+            )
+        };
+        assert!(line(Some("+15550101@ims.example.test")).desk_impi_derived);
+        assert!(!line(Some("15550101-desk@ims.example.test")).desk_impi_derived);
+        assert!(!line(None).desk_impi_derived);
     }
 
     #[test]
