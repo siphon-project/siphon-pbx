@@ -1039,8 +1039,20 @@ pub async fn save(
     let checked = check(settings)?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    ensure_row(&transaction).await?;
-    let row = transaction
+    let brand = store_settings(&transaction, by, &checked).await?;
+    transaction.commit().await?;
+    Ok(brand)
+}
+
+/// Store `checked` through `client`, a transaction the caller commits, counting the change and recording
+/// it against `by`; the brand as it is afterwards.
+pub(crate) async fn store_settings(
+    client: &impl GenericClient,
+    by: &SessionOperator,
+    checked: &CheckedSettings,
+) -> Result<Brand> {
+    ensure_row(client).await?;
+    let row = client
         .query_one(
             &format!(
                 "UPDATE branding SET product_name = $1, accent = $2, gradient_start = $3,
@@ -1063,17 +1075,21 @@ pub async fn save(
             ],
         )
         .await?;
-    let brand = from_row(&row, asset_summaries(&transaction).await?)?;
+    let brand = from_row(&row, asset_summaries(client).await?)?;
     audit::record(
-        &transaction,
+        client,
         None,
         Actor::Operator(by),
         "branding.set",
         &brand.product_name,
     )
     .await?;
-    transaction.commit().await?;
     Ok(brand)
+}
+
+/// The SHA-256 of `bytes` in lower-case hex, as a stored file's digest is written.
+pub fn digest(bytes: &[u8]) -> String {
+    to_hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
 /// Set the file of `kind`, whatever type the client said it was: the type is read from `bytes`, and must be
@@ -1085,29 +1101,46 @@ pub async fn set_asset(
     bytes: &[u8],
 ) -> Result<Brand> {
     let content_type = sniff_asset(kind, bytes)?;
-    let sha256 = to_hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    ensure_row(&transaction).await?;
-    transaction
+    let brand = store_asset(&transaction, by, kind, content_type, bytes).await?;
+    transaction.commit().await?;
+    Ok(brand)
+}
+
+/// Store `bytes` as the file of `kind`, already sniffed as `content_type`, through `client`, a transaction
+/// the caller commits, counting the change and recording it against `by`; the brand as it is afterwards.
+pub(crate) async fn store_asset(
+    client: &impl GenericClient,
+    by: &SessionOperator,
+    kind: AssetKind,
+    content_type: AssetType,
+    bytes: &[u8],
+) -> Result<Brand> {
+    ensure_row(client).await?;
+    client
         .execute(
             "INSERT INTO brand_assets (kind, data, content_type, sha256)
              VALUES ($1, $2, $3, $4)
              ON CONFLICT (kind) DO UPDATE SET data = EXCLUDED.data,
                  content_type = EXCLUDED.content_type, sha256 = EXCLUDED.sha256, updated_at = now()",
-            &[&kind.as_str(), &bytes, &content_type.content_type(), &sha256],
+            &[
+                &kind.as_str(),
+                &bytes,
+                &content_type.content_type(),
+                &digest(bytes),
+            ],
         )
         .await?;
-    let brand = bump_revision(&transaction).await?;
+    let brand = bump_revision(client).await?;
     audit::record(
-        &transaction,
+        client,
         None,
         Actor::Operator(by),
         kind.audit_actions().0,
         content_type.content_type(),
     )
     .await?;
-    transaction.commit().await?;
     Ok(brand)
 }
 
@@ -1125,29 +1158,42 @@ pub async fn clear_asset(
 ) -> Result<Brand> {
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
-    let removed = transaction
+    let brand = match remove_asset(&transaction, by, kind).await? {
+        Some(brand) => brand,
+        None => fetch(&transaction).await?,
+    };
+    transaction.commit().await?;
+    Ok(brand)
+}
+
+/// Remove the file of `kind` through `client`, a transaction the caller commits, counting the change and
+/// recording it against `by`: the brand as it is afterwards, or `None` when there was no such file, which is
+/// no change and records nothing.
+pub(crate) async fn remove_asset(
+    client: &impl GenericClient,
+    by: &SessionOperator,
+    kind: AssetKind,
+) -> Result<Option<Brand>> {
+    let removed = client
         .execute(
             "DELETE FROM brand_assets WHERE kind = $1",
             &[&kind.as_str()],
         )
         .await?;
-    let brand = if removed > 0 {
-        ensure_row(&transaction).await?;
-        let brand = bump_revision(&transaction).await?;
-        audit::record(
-            &transaction,
-            None,
-            Actor::Operator(by),
-            kind.audit_actions().1,
-            kind.as_str(),
-        )
-        .await?;
-        brand
-    } else {
-        fetch(&transaction).await?
-    };
-    transaction.commit().await?;
-    Ok(brand)
+    if removed == 0 {
+        return Ok(None);
+    }
+    ensure_row(client).await?;
+    let brand = bump_revision(client).await?;
+    audit::record(
+        client,
+        None,
+        Actor::Operator(by),
+        kind.audit_actions().1,
+        kind.as_str(),
+    )
+    .await?;
+    Ok(Some(brand))
 }
 
 /// Go back to the stock mark: [`clear_asset`] for [`AssetKind::Mark`].

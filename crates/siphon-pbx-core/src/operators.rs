@@ -183,6 +183,26 @@ pub async fn session_operator(database: &Database, token: &str) -> Result<Option
     }))
 }
 
+/// The operator who signs in with `email`, compared as signing in compares it, or `None` when nobody does.
+///
+/// For a change made where siphon-pbx runs rather than through a session, such as `siphon-pbx brand
+/// apply`: the change is recorded against this operator exactly as one they made in the console would be,
+/// so the audit log needs no third kind of actor (an older release would read one as corrupt).
+pub async fn by_email(database: &Database, email: &str) -> Result<Option<SessionOperator>> {
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT id::text, name, email FROM operators WHERE lower(email) = lower($1)",
+            &[&email.trim()],
+        )
+        .await?;
+    Ok(row.map(|row| SessionOperator {
+        operator_id: OperatorId::new(row.get::<_, String>(0)),
+        name: row.get(1),
+        email: row.get(2),
+    }))
+}
+
 /// End an operator's session.
 pub async fn end_session(database: &Database, token: &str) -> Result<()> {
     let connection = database.get().await?;

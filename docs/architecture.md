@@ -819,6 +819,70 @@ to the stylesheet and page it comes from by a test.
   takes. A QR code stays dark on light in both.
 - Every change is an operator's, recorded in the machine's own audit log.
 
+### Applying a brand from configuration management
+
+`siphon-pbx brand apply <dir> --as <operator email> [--check]` sets the brand from a directory, for a
+deployment managed by Ansible or the like rather than by hand. The directory holds `brand.yaml` and the files
+it names, by paths relative to it:
+
+```yaml
+product_name: Example Voice
+accent: "#9a3412"          # quote every colour: unquoted, YAML reads # as a comment
+accent_dark: "#fdba74"     # or null to derive it from the accent
+gradient_start: "#f97316"
+gradient_end: "#9a3412"
+sip_product: Example-Voice/2.1 (office)
+show_release: false
+radius: round              # sharp, default or round
+support_url: mailto:help@example.com
+docs_url: https://docs.example.com/
+assets:                    # mark, logo_light, logo_dark, favicon, favicon_dark, font_body, font_display
+  mark: mark.svg
+  logo_light: logo-light.svg
+  logo_dark: logo-dark.svg
+  favicon: favicon.ico
+  font_body: fonts/body.woff2
+```
+
+- **A key left out keeps the current value; `null` clears.** `null` is taken only where empty means
+  something (`accent_dark`, the two links, and any file, which goes back to the stock one) and refused for
+  the rest. An unknown key or file kind is refused, and so is a colour written without quotes, which YAML
+  would otherwise read as `null`.
+- **The same checks as the console, all of them before anything is written.** The settings go through
+  `branding::check` and each file through `branding::sniff_asset`, so the accent must reach 4.5:1 with white
+  text on it, a dark accent 4.5:1 against the dark theme's text and surfaces, and each file must be one of
+  its kind's types within its size. The gradient's two colours are only checked to be `#rrggbb`: no
+  contrast is asked of them, since nothing is written on the gradient. A file must lie inside the directory:
+  an absolute path, `..` or a link that leads out is refused. One refusal and nothing is written; otherwise
+  every change is written in one transaction.
+- **Recorded against an operator who exists.** `--as` names one by the address they sign in with, and the
+  command refuses to run without one. Each change is written exactly as the console writes it: the same
+  audit entries under that operator, the revision counted once per change. There is no actor of its own for
+  the command, since an older release reads an actor kind it does not know as corrupt.
+- **Idempotent.** The request is compared with the brand as it is, each setting by its checked value and
+  each file by its SHA-256; when nothing differs, nothing is written, no revision is counted and nothing is
+  recorded. `--check` does the same comparison and writes nothing either way.
+- **One line to read.** The last line printed is `brand: unchanged`, `brand: changed (<keys and kinds>)`, or
+  with `--check` `brand: would change (...)`. When the SIP product changed, the line before it is
+  `sip product changed: siphon-sip must be re-rendered (init-telephony) and restarted`: siphon-sip reads its
+  name only when it starts, so nothing else is needed for any other change. A refusal exits non-zero, naming
+  the key or `assets.<kind>` and why.
+
+The compose stack runs it as the `brand-apply` one-shot, which `up` never starts. A playbook templates
+`brand.yaml`, copies the files beside it (readable by uid 10001), then:
+
+```sh
+cd deploy
+SIPHON_PBX_BRAND_DIR=/srv/brand SIPHON_PBX_BRAND_OPERATOR=operator@example.com \
+  docker compose run --rm brand-apply
+# only when that printed the sip product line:
+docker compose up -d --force-recreate --no-deps init-telephony
+docker compose restart siphon-sip
+```
+
+`changed_when` reads the last line for `brand: changed`. Restarting siphon-sip drops its in-memory
+registrations until each phone refreshes, which is why it is done only when the SIP product changed.
+
 ## First start
 
 1. A one-shot `init` container generates the Postgres and Redis passwords and the master key into a

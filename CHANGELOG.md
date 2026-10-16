@@ -8,6 +8,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **`siphon-pbx brand apply <dir> --as <operator email> [--check]`**, and the compose stack's `brand-apply`
+  one-shot, which `up` never starts: the brand set from `brand.yaml` and the files beside it, for
+  configuration management. A key left out keeps its value and `null` clears one that may be empty. Every
+  setting and file goes through the console's own checks before anything is written, and then all of it is
+  written in one transaction under an operator who already exists. Applying the same directory again writes
+  nothing. The last line says `brand: unchanged` or `brand: changed (...)`, and a line before it says when the
+  SIP product changed, since only then must siphon-sip be rendered again and restarted.
 - **A brand's logos, favicons, fonts, corners and links.** An operator uploads a full logo (with an optional
   dark-theme one) that replaces the tile and wordmark, a favicon (ICO, PNG or SVG, with an optional one for
   a dark system) that comes before the mark in the browser tab, and a body and a display font (WOFF2, a

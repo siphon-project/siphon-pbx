@@ -9,6 +9,8 @@
 //! siphon-pbx reset-password --operator <email>
 //! siphon-pbx reset-password --organisation <hostname> <email>
 //!                                            reset a forgotten password and end the account's sessions
+//! siphon-pbx brand apply <dir> --as <operator email> [--check]
+//!                                            apply the deployment's brand from <dir>/brand.yaml
 //! siphon-pbx --version
 //! ```
 //!
@@ -18,8 +20,10 @@
 //! it prints a one-time link to create one, at the operator address. When siphon-sip's control plane
 //! is configured it also takes the calls siphon-sip hands over.
 
+mod brand;
 mod capture;
 mod log_ring;
+mod one_shot;
 mod probe;
 mod recording_retention;
 mod reset;
@@ -80,6 +84,11 @@ usage:
                                              give a forgotten password up for a new one, shown once,
                                              and end the account's sessions; reads the server's
                                              configuration
+  siphon-pbx brand apply <dir> --as <operator email> [--check]
+                                             apply the deployment's brand from <dir>/brand.yaml and
+                                             the files it names, recorded against that operator;
+                                             --check writes nothing and says what would change;
+                                             reads the server's configuration
   siphon-pbx --version
 
 The configuration file is optional (YAML); SIPHON_PBX_CONFIG names one too. Environment variables
@@ -96,6 +105,7 @@ enum Command {
     InitTelephony { secrets: PathBuf, config: PathBuf },
     Probe { wait: Duration, urls: Vec<String> },
     ResetPassword(reset::Account),
+    BrandApply(brand::Apply),
     Version,
     Help,
 }
@@ -161,6 +171,9 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
                 })?,
                 email: email.clone(),
             }))
+        }
+        [command, subcommand, rest @ ..] if command == "brand" && subcommand == "apply" => {
+            Ok(Command::BrandApply(brand::parse_apply(rest)?))
         }
         [flag] if flag == "--version" || flag == "-V" => Ok(Command::Version),
         [flag] if flag == "--help" || flag == "-h" => Ok(Command::Help),
@@ -282,6 +295,30 @@ fn main() -> ExitCode {
             match runtime.block_on(reset::run(&account)) {
                 Ok(report) => {
                     println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::BrandApply(apply) => {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("cannot start the async runtime: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match runtime.block_on(brand::run(&apply)) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(message) => {
@@ -1012,6 +1049,33 @@ mod tests {
             ],
             &["reset-password", "--user", "admin@example.com"],
         ] {
+            assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn brand_apply_is_its_own_command_and_needs_an_operator() {
+        match parse(&arguments(&[
+            "brand",
+            "apply",
+            "/brand",
+            "--as",
+            "operator@example.com",
+            "--check",
+        ])) {
+            Ok(Command::BrandApply(apply)) => {
+                assert_eq!(apply.directory, PathBuf::from("/brand"));
+                assert_eq!(apply.operator, "operator@example.com");
+                assert_eq!(apply.mode, siphon_pbx_core::brand_apply::Mode::Check);
+            }
+            other => panic!("expected brand apply, got {other:?}"),
+        }
+        let without_operator = parse(&arguments(&["brand", "apply", "/brand"]));
+        assert!(
+            matches!(&without_operator, Err(message) if message.contains("--as")),
+            "{without_operator:?}"
+        );
+        for refused in [&["brand"][..], &["brand", "show", "/brand"]] {
             assert!(parse(&arguments(refused)).is_err(), "{refused:?}");
         }
     }

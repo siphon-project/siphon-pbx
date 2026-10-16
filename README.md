@@ -72,6 +72,10 @@ docker compose run --rm --no-deps siphon-pbx reset-password --organisation offic
 
 It prints a new password once and ends every session of the account. Two-step sign-in and passkeys stay.
 
+The deployment's brand can be set from a directory instead of the console, for configuration management:
+`docker compose run --rm brand-apply` applies `brand.yaml` and its files (format in
+[docs/architecture.md](docs/architecture.md), under Branding) and says whether anything changed.
+
 From source, against a Postgres of your own:
 
 ```sh

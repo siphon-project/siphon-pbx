@@ -103,6 +103,40 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # One-shot, and never part of `up` (its profile is never activated): applies the deployment's brand
+  # from a directory, for configuration management. Run it by name:
+  #
+  #   SIPHON_PBX_BRAND_OPERATOR=operator@example.com docker compose run --rm brand-apply
+  #
+  # The directory (SIPHON_PBX_BRAND_DIR, default ./brand beside this file) holds brand.yaml and the files
+  # it names, readable by the image's user (uid 10001); it is mounted read-only. The change is recorded
+  # in the audit log against the operator SIPHON_PBX_BRAND_OPERATOR names, who must already exist. The
+  # last line it prints is `brand: unchanged` or `brand: changed (...)`; when the SIP product changed, a
+  # line before it says so, and init-telephony has to run again and siphon-sip restart before the wire
+  # carries the new name. To see what would change without writing anything, give the command yourself:
+  #
+  #   docker compose run --rm brand-apply brand apply /brand --as operator@example.com --check
+  #
+  # docs/architecture.md (Branding) has the brand.yaml format.
+  brand-apply:
+    logging: *logging
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    profiles: ["brand"]
+    command: ["brand", "apply", "/brand", "--as", "${SIPHON_PBX_BRAND_OPERATOR:-}"]
+    environment:
+      SIPHON_PBX_DATABASE_URL: postgresql://siphon_pbx@postgres:5432/siphon_pbx
+      SIPHON_PBX_DATABASE_PASSWORD_FILE: /secrets/postgres_password
+    volumes:
+      - secrets:/secrets:ro
+      - ${SIPHON_PBX_BRAND_DIR:-./brand}:/brand:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   # What the stack graphs: siphon-pbx here, and siphon-sip and siphon-rtp too in the telephony stack
   # (prometheus.telephony.yml).
   prometheus:

@@ -18,6 +18,7 @@ use siphon_pbx_core::ai::speech;
 use siphon_pbx_core::ai::transcript::{Segment, Speaker, Transcript};
 use siphon_pbx_core::api_tokens::{self, NewToken, Scope};
 use siphon_pbx_core::audit::{self, Actor, AuditScope};
+use siphon_pbx_core::brand_apply;
 use siphon_pbx_core::branding;
 use siphon_pbx_core::call_recordings;
 use siphon_pbx_core::calls::{self, CallRecord};
@@ -21435,5 +21436,256 @@ async fn a_user_an_operator_and_an_organisation_each_keep_their_own_language() {
         assert!(refused.is_err(), "{table}.{column} took fr");
     }
     drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+// ── applying a brand from a directory ────────────────────────────────────────────────────────────────
+
+/// A brand directory of its own, holding `brand.yaml` as `text` and each of `files`.
+fn brand_directory(name: &str, text: &str, files: &[(&str, &[u8])]) -> std::path::PathBuf {
+    let directory = std::env::temp_dir().join(format!(
+        "siphon-pbx-brand-directory-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("brand directory");
+    std::fs::write(directory.join(brand_apply::BRAND_FILE), text).expect("brand.yaml");
+    for (file, bytes) in files {
+        std::fs::write(directory.join(file), bytes).expect("a brand file");
+    }
+    directory
+}
+
+async fn audit_entries(database: &siphon_pbx_core::db::Database) -> Vec<audit::Entry> {
+    audit::list(database, AuditScope::Everything, None, 500)
+        .await
+        .expect("audit log")
+}
+
+const EXAMPLE_LOGO: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\"/>";
+
+const EXAMPLE_BRAND_YAML: &str = "\
+product_name: Example Voice
+accent: \"#9a3412\"
+gradient_start: \"#f97316\"
+gradient_end: \"#9a3412\"
+sip_product: Example-Voice/1.0
+show_release: false
+support_url: mailto:help@example.com
+assets:
+  logo_light: logo.svg
+";
+
+#[tokio::test]
+async fn the_operator_a_brand_is_applied_as_is_found_by_their_address_or_not_at_all() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    // The positive control: the address they sign in with, in any case, finds them.
+    assert_eq!(
+        operators::by_email(database, " OPERATOR@example.com ")
+            .await
+            .expect("lookup"),
+        Some(operator)
+    );
+    assert_eq!(
+        operators::by_email(database, "nobody@example.com")
+            .await
+            .expect("lookup"),
+        None
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_brand_applied_from_a_directory_is_written_once_under_the_named_operator_and_then_unchanged()
+ {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = operators::by_email(database, "operator@example.com")
+        .await
+        .expect("lookup")
+        .expect("the operator");
+    let directory = brand_directory("twice", EXAMPLE_BRAND_YAML, &[("logo.svg", EXAMPLE_LOGO)]);
+    let before = audit_entries(database).await.len();
+
+    let prepared = brand_apply::prepare(&directory).expect("prepared");
+    let first = brand_apply::apply(database, &operator, &prepared, brand_apply::Mode::Write)
+        .await
+        .expect("applied");
+    assert!(first.written);
+    assert_eq!(
+        first.changed,
+        [
+            "product_name",
+            "accent",
+            "gradient_start",
+            "gradient_end",
+            "sip_product",
+            "show_release",
+            "support_url",
+            "logo_light"
+        ]
+    );
+    assert!(first.sip_product_changed);
+    let brand = branding::get(database).await.expect("brand");
+    assert_eq!(brand.product_name, "Example Voice");
+    assert_eq!(
+        brand.support_url.as_deref(),
+        Some("mailto:help@example.com")
+    );
+    assert_eq!(brand.revision, first.revision);
+    let logo = branding::asset(database, branding::AssetKind::LogoLight)
+        .await
+        .expect("read")
+        .expect("the logo");
+    assert_eq!(logo.data, EXAMPLE_LOGO);
+    assert_eq!(logo.content_type, branding::AssetType::Svg);
+    // Recorded as the console records the same changes, under the operator named, as an operator.
+    let entries = audit_entries(database).await;
+    let added: Vec<(&str, &str, audit::ActorKind)> = entries[..entries.len() - before]
+        .iter()
+        .rev()
+        .map(|entry| {
+            (
+                entry.action.as_str(),
+                entry.actor.as_str(),
+                entry.actor_kind,
+            )
+        })
+        .collect();
+    assert_eq!(
+        added,
+        [
+            ("branding.set", "Robin Hale", audit::ActorKind::Operator),
+            (
+                "branding.logo_light_set",
+                "Robin Hale",
+                audit::ActorKind::Operator
+            ),
+        ]
+    );
+
+    // Applied again, the same directory changes nothing: no write, no revision, no entry.
+    let prepared = brand_apply::prepare(&directory).expect("prepared");
+    let second = brand_apply::apply(database, &operator, &prepared, brand_apply::Mode::Write)
+        .await
+        .expect("applied");
+    assert!(second.changed.is_empty(), "{:?}", second.changed);
+    assert!(!second.written);
+    assert!(!second.sip_product_changed);
+    assert_eq!(second.revision, first.revision);
+    assert_eq!(branding::get(database).await.expect("brand"), brand);
+    assert_eq!(audit_entries(database).await.len(), entries.len());
+
+    // A null clears what may be empty; a key left out keeps its value.
+    std::fs::write(
+        directory.join(brand_apply::BRAND_FILE),
+        "support_url: null\nassets:\n  logo_light: null\n",
+    )
+    .expect("brand.yaml");
+    let prepared = brand_apply::prepare(&directory).expect("prepared");
+    let cleared = brand_apply::apply(database, &operator, &prepared, brand_apply::Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(cleared.changed, ["support_url", "logo_light"]);
+    assert!(!cleared.sip_product_changed);
+    let brand = branding::get(database).await.expect("brand");
+    assert_eq!(brand.support_url, None);
+    assert_eq!(brand.product_name, "Example Voice");
+    assert!(brand.assets.is_empty());
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_brand_with_one_bad_setting_writes_none_of_its_settings_or_files() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let entries = audit_entries(database).await.len();
+    // A good logo beside an accent white text cannot be read on.
+    let directory = brand_directory(
+        "all-or-nothing",
+        &EXAMPLE_BRAND_YAML.replace("\"#9a3412\"\ngradient_start", "\"#fbbf24\"\ngradient_start"),
+        &[("logo.svg", EXAMPLE_LOGO)],
+    );
+    let prepared = brand_apply::prepare(&directory).expect("the files are fine");
+    let refused =
+        brand_apply::apply(database, &operator, &prepared, brand_apply::Mode::Write).await;
+    match refused {
+        Err(brand_apply::ApplyError::Refused(refusals)) => {
+            assert_eq!(refusals.len(), 1, "{refusals:?}");
+            assert_eq!(refusals[0].what, "accent");
+            assert!(refusals[0].reason.contains("1.67:1"), "{}", refusals[0]);
+        }
+        other => panic!("expected the accent refused, got {other:?}"),
+    }
+    assert_eq!(
+        branding::get(database).await.expect("brand"),
+        branding::Brand::stock()
+    );
+    assert_eq!(
+        branding::asset(database, branding::AssetKind::LogoLight)
+            .await
+            .expect("read"),
+        None
+    );
+    assert_eq!(audit_entries(database).await.len(), entries);
+
+    // The positive control: the same directory with a readable accent writes both.
+    std::fs::write(directory.join(brand_apply::BRAND_FILE), EXAMPLE_BRAND_YAML)
+        .expect("brand.yaml");
+    let prepared = brand_apply::prepare(&directory).expect("prepared");
+    brand_apply::apply(database, &operator, &prepared, brand_apply::Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(
+        branding::get(database)
+            .await
+            .expect("brand")
+            .accent
+            .as_str(),
+        "#9a3412"
+    );
+    assert!(
+        branding::asset(database, branding::AssetKind::LogoLight)
+            .await
+            .expect("read")
+            .is_some()
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn checking_a_brand_reports_what_would_change_and_writes_nothing() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let entries = audit_entries(database).await.len();
+    let directory = brand_directory("check", EXAMPLE_BRAND_YAML, &[("logo.svg", EXAMPLE_LOGO)]);
+    let prepared = brand_apply::prepare(&directory).expect("prepared");
+
+    let checked = brand_apply::apply(database, &operator, &prepared, brand_apply::Mode::Check)
+        .await
+        .expect("checked");
+    assert!(!checked.written);
+    assert!(checked.sip_product_changed);
+    assert_eq!(checked.changed.len(), 8, "{:?}", checked.changed);
+    assert_eq!(checked.revision, 0);
+    assert_eq!(
+        branding::get(database).await.expect("brand"),
+        branding::Brand::stock()
+    );
+    assert_eq!(audit_entries(database).await.len(), entries);
+
+    // Writing it then reports the same changes, so the check said what applying does.
+    let applied = brand_apply::apply(database, &operator, &prepared, brand_apply::Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(applied.changed, checked.changed);
+    assert!(applied.written);
+    let _ = std::fs::remove_dir_all(&directory);
     test.finish().await.expect("cleanup");
 }
