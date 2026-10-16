@@ -14,6 +14,7 @@ import { inviteNotice } from "../invites";
 import { toHostname } from "../hostname";
 import { Link } from "../router";
 import { timeZones } from "../timezones";
+import { ImsCard } from "./ImsCard";
 
 const EMAIL = /^[^@\s]+@[^@\s]+$/;
 
@@ -407,6 +408,8 @@ export function OrganisationPage({ id }: { id: string }) {
                 </button>
               </div>
             </div>
+
+            <ImsCard id={id} record={record} onRecord={show} />
           </div>
         </div>
       </div>

@@ -245,6 +245,10 @@ SERVED_PACKAGES = f"{MESSAGE_SUMMARY}, {DIALOG}"
 
 # siphon-pbx's internal routes: what a subscriber may watch and what the body says, and the index.
 SUMMARY_PATH = "/internal/message-waiting"
+# The same question for an IMS subscriber whose SUBSCRIBE an S-CSCF handed over on ISC. There is no digest
+# to check: the IMS authenticated the subscriber, and siphon-pbx trusts the request by the S-CSCF's source
+# address, exactly as it trusts a call the S-CSCF hands over.
+IMS_SUMMARY_PATH = "/internal/message-waiting/ims"
 SUBSCRIBED_PATH = "/internal/message-waiting/subscribed"
 ENDED_PATH = "/internal/message-waiting/ended"
 
@@ -345,10 +349,33 @@ async def _subscribe_message_summary(request):
         return
     source = f"{request.source_ip}:{request.source_port}/{request.transport}"
 
+    # Handed over by an S-CSCF on ISC (RFC 5502): an IMS subscriber watching its own mailbox. Whether the
+    # request really came from an S-CSCF, and whose mailbox the served user is, are siphon-pbx's to say;
+    # a P-Served-User from anywhere else is refused there rather than believed here.
+    served_user = request.get_header("P-Served-User")
+    organisation = None
+    summary = None
+    if served_user:
+        status, summary = await _ask(
+            IMS_SUMMARY_PATH,
+            {
+                "source": request.source_ip,
+                # As received: siphon-pbx reads the identity out of it, parameters and all.
+                "served_user": served_user,
+                "resource": f"sip:{extension}@{realm}",
+            },
+            f"the message summary of IMS subscriber {served_user}",
+        )
+        if status != 200:
+            _refuse(request, status, extension, realm, source)
+            return
+        organisation = summary["organisation"]
+        realm = summary["realm"]
+        extension = summary["extension"]
     # The realm is the resource's own SIP domain, so the digest proves the subscriber holds *that*
     # organisation's credential for that username: a phone of another organisation cannot reach the
     # checks below carrying this organisation's identity.
-    if not await auth.require_digest(request, realm=realm):
+    elif not await auth.require_digest(request, realm=realm):
         if request.has_header("Authorization"):
             log.warn(
                 f"SUBSCRIBE {extension}@{realm} from {source} rejected: credentials not accepted"
@@ -372,7 +399,7 @@ async def _subscribe_message_summary(request):
         handle = proxy.subscribe_state.accept(request, expires=0)
         if handle is None:
             return  # 481, already sent: an in-dialog request for a dialog this node does not hold
-        await _forget(handle.id, realm, extension)
+        await _forget(handle.id, realm, extension, organisation)
         await handle.terminate(reason="deactivated")
         log.info(f"message-summary subscription {extension}@{realm} from {source} ended")
         return
@@ -382,14 +409,15 @@ async def _subscribe_message_summary(request):
         return
     granted = min(requested, LONGEST_SUBSCRIPTION_SECS)
 
-    status, summary = await _ask(
-        SUMMARY_PATH,
-        {"realm": realm, "subscriber": request.auth_user or "", "target": extension},
-        f"the message summary of {extension}@{realm}",
-    )
-    if status != 200:
-        _refuse(request, status, extension, realm, source)
-        return
+    if organisation is None:
+        status, summary = await _ask(
+            SUMMARY_PATH,
+            {"realm": realm, "subscriber": request.auth_user or "", "target": extension},
+            f"the message summary of {extension}@{realm}",
+        )
+        if status != 200:
+            _refuse(request, status, extension, realm, source)
+            return
     # After the await, not before it: another subscription may have been accepted while this one waited.
     # A refresh is already counted, and telling one from the other is what the To-tag is for.
     if request.to_tag is None and proxy.subscribe_state.local_count >= MAX_SUBSCRIPTIONS:
@@ -407,15 +435,17 @@ async def _subscribe_message_summary(request):
     # Indexed before the first NOTIFY, so a phone that has been told anything is a phone siphon-pbx can
     # tell again. A subscription it cannot record is one that would go quiet, so it is ended instead of
     # left looking accepted; `probation` is RFC 6665's "the resource is there, try again shortly".
+    subscribed = {
+        "realm": realm,
+        "extension": extension,
+        "dialog": handle.id,
+        "expires_secs": granted,
+    }
+    if organisation is not None:
+        # An IMS domain may be shared by several organisations, so it cannot say whose this is.
+        subscribed["organisation"] = organisation
     recorded, _ = await _ask(
-        SUBSCRIBED_PATH,
-        {
-            "realm": realm,
-            "extension": extension,
-            "dialog": handle.id,
-            "expires_secs": granted,
-        },
-        f"the subscription of {extension}@{realm}",
+        SUBSCRIBED_PATH, subscribed, f"the subscription of {extension}@{realm}"
     )
     if recorded not in (200, 204):
         log.warn(
@@ -434,7 +464,7 @@ async def _subscribe_message_summary(request):
     # that has not read this), but nothing here sends one out of order any more.
     if not await handle.notify(body=summary["body"], content_type=summary["content_type"]):
         log.warn(f"the first NOTIFY for {extension}@{realm} was not sent; ending the subscription")
-        await _forget(handle.id, realm, extension)
+        await _forget(handle.id, realm, extension, organisation)
 
 
 def _accepts(accept_header, body_type):
@@ -610,12 +640,13 @@ def _refuse_dialog(request, status, subscriber, target, realm, source):
         request.reply(503, "Service Unavailable")
 
 
-async def _forget(dialog, realm, extension):
+async def _forget(dialog, realm, extension, organisation=None):
     """Tell siphon-pbx a subscription is over, so it stops pushing to a dialog that has gone."""
+    ended_push = {"realm": realm, "extension": extension, "dialog": dialog}
+    if organisation is not None:
+        ended_push["organisation"] = organisation
     ended, _ = await _ask(
-        ENDED_PATH,
-        {"realm": realm, "extension": extension, "dialog": dialog},
-        f"the end of {extension}@{realm}'s subscription",
+        ENDED_PATH, ended_push, f"the end of {extension}@{realm}'s subscription"
     )
     if ended not in (200, 204):
         # Not fatal: the row carries the expiry siphon-sip granted, and a push to a dialog that is gone

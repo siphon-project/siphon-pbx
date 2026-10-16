@@ -13,7 +13,7 @@ use std::sync::Arc;
 use siphon_pbx_control::control::CallerOrigin;
 use siphon_pbx_control::incoming::CallSource;
 use siphon_pbx_control::prompts::{DatabasePrompts, PromptSource};
-use siphon_pbx_control::resolve::{DatabaseResolver, FlowResolver, Peer, Resolution};
+use siphon_pbx_control::resolve::{DatabaseResolver, FlowResolver, IscPolicy, Peer, Resolution};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::directory;
@@ -58,12 +58,17 @@ fn now() -> jiff::Timestamp {
 fn resolver_for(database: &Database) -> DatabaseResolver {
     let hosts = Arc::new(TrunkHosts::default());
     hosts.install(trunk_hosts::Resolved::new(now(), [], 0));
-    DatabaseResolver::new(database.clone(), hosts, None)
+    DatabaseResolver::new(database.clone(), hosts, None, IscPolicy::default())
 }
 
 /// A resolver reading `hosts`, so a test can say what the sweep learned without a resolver in the way.
 fn resolver_with(database: &Database, hosts: &Arc<TrunkHosts>) -> DatabaseResolver {
-    DatabaseResolver::new(database.clone(), Arc::clone(hosts), None)
+    DatabaseResolver::new(
+        database.clone(),
+        Arc::clone(hosts),
+        None,
+        IscPolicy::default(),
+    )
 }
 
 /// A resolver on a deployment that runs voice bots of its own, reached at `endpoint`.
@@ -77,6 +82,7 @@ fn resolver_running_voice_bots(database: &Database, endpoint: &str) -> DatabaseR
             siphon_pbx_core::voice_bots::VoiceRuntime::new(endpoint, "0123456789abcdef0123")
                 .expect("a voice runtime"),
         )),
+        IscPolicy::default(),
     )
 }
 
@@ -167,7 +173,11 @@ fn placed_by(resolution: &Resolution) -> Option<&str> {
         Resolution::Live {
             caller_extension, ..
         } => caller_extension.as_ref().map(ExtensionId::as_str),
-        Resolution::Unknown { .. } => panic!("expected a live resolution, got {resolution:?}"),
+        Resolution::Unknown { .. }
+        | Resolution::ContinueSession { .. }
+        | Resolution::IscWithoutReturnRoute => {
+            panic!("expected a live resolution, got {resolution:?}")
+        }
     }
 }
 
@@ -306,7 +316,7 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
     .expect("record");
 
     let resolution = resolver
-        .resolve("*72", Some("office.test"), arriving_from(ours), now())
+        .resolve("*72", Some("office.test"), arriving_from(ours), None, now())
         .await
         .expect("resolve");
     let Resolution::Live {
@@ -337,7 +347,13 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
     // put any host it likes in a Request-URI, so this is the shape of the attack.
     unknown_to_a_peer(
         &resolver
-            .resolve("*72", Some("office.test"), CallSource::default(), now())
+            .resolve(
+                "*72",
+                Some("office.test"),
+                CallSource::default(),
+                None,
+                now(),
+            )
             .await
             .expect("resolve"),
     );
@@ -382,7 +398,13 @@ async fn a_feature_code_is_reached_by_the_organisations_own_phone_and_by_nobody_
     .expect("record");
     unknown_to_a_peer(
         &resolver
-            .resolve("*72", Some("office.test"), arriving_from(theirs), now())
+            .resolve(
+                "*72",
+                Some("office.test"),
+                arriving_from(theirs),
+                None,
+                now(),
+            )
             .await
             .expect("resolve"),
     );
@@ -416,7 +438,13 @@ async fn a_code_the_organisation_has_not_claimed_reaches_nothing() {
     .expect("record");
     for dialled in ["*72", "#99", "**"] {
         let resolution = resolver
-            .resolve(dialled, Some("office.test"), arriving_from(ours), now())
+            .resolve(
+                dialled,
+                Some("office.test"),
+                arriving_from(ours),
+                None,
+                now(),
+            )
             .await
             .expect("resolve");
         unknown_to_a_peer(&resolution);
@@ -478,7 +506,7 @@ async fn a_feature_codes_confirmation_is_played_only_where_the_override_was_set(
     .expect("record");
 
     let resolution = resolver
-        .resolve("*72", Some("office.test"), arriving_from(ours), now())
+        .resolve("*72", Some("office.test"), arriving_from(ours), None, now())
         .await
         .expect("resolve");
     let Resolution::Live { flow, .. } = &resolution else {
@@ -531,7 +559,13 @@ async fn a_directly_dialled_extension_resolves_to_a_synthesised_ring_flow() {
     // 202 is an extension of the organisation the call was placed to, and no stored flow claims it, so
     // the resolver synthesises a ring flow with no stored flow id and version 0.
     let resolution = resolver
-        .resolve("202", Some("office.test"), CallSource::default(), now())
+        .resolve(
+            "202",
+            Some("office.test"),
+            CallSource::default(),
+            None,
+            now(),
+        )
         .await
         .expect("resolve");
     let Resolution::Live {
@@ -767,7 +801,13 @@ async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
     // came from, so nothing can be told about it and it is answered rather than dropped.
     unknown_to_a_peer(
         &resolver
-            .resolve("999", Some("office.test"), CallSource::default(), now())
+            .resolve(
+                "999",
+                Some("office.test"),
+                CallSource::default(),
+                None,
+                now(),
+            )
             .await
             .expect("resolve"),
     );
@@ -776,7 +816,13 @@ async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
     // organisation's internal call.
     unknown_to_a_peer(
         &resolver
-            .resolve("202", Some("elsewhere.test"), CallSource::default(), now())
+            .resolve(
+                "202",
+                Some("elsewhere.test"),
+                CallSource::default(),
+                None,
+                now(),
+            )
             .await
             .expect("resolve"),
     );
@@ -784,7 +830,7 @@ async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
     // With no dialled domain there is no organisation to place the extension in.
     unknown_to_a_peer(
         &resolver
-            .resolve("202", None, CallSource::default(), now())
+            .resolve("202", None, CallSource::default(), None, now())
             .await
             .expect("resolve"),
     );
@@ -798,6 +844,7 @@ async fn a_number_that_is_not_an_extension_of_the_organisation_is_unknown() {
                     number,
                     Some("elsewhere.test"),
                     arriving_from("sip:203.0.113.9:5060;transport=udp"),
+                    None,
                     now(),
                 )
                 .await
@@ -845,7 +892,13 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     .expect("record");
 
     let resolution = resolver
-        .resolve("202", Some("198.51.100.7"), arriving_from(source), now())
+        .resolve(
+            "202",
+            Some("198.51.100.7"),
+            arriving_from(source),
+            None,
+            now(),
+        )
         .await
         .expect("resolve");
     // The caller was matched to its own registration, which is the only reason a Request-URI host
@@ -862,6 +915,7 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
             "202",
             Some("office.test"),
             arriving_from("sip:203.0.113.9:5060;transport=udp"),
+            None,
             now(),
         )
         .await
@@ -909,7 +963,13 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
     .await
     .expect("choose");
     let resolution = resolver
-        .resolve("202", Some("198.51.100.7"), arriving_from(source), now())
+        .resolve(
+            "202",
+            Some("198.51.100.7"),
+            arriving_from(source),
+            None,
+            now(),
+        )
         .await
         .expect("resolve");
     rings_the_extension(&resolution, &tenant, "202", CallerOrigin::RegisteredPhone);
@@ -925,6 +985,7 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
                 "0015550100",
                 Some("office.test"),
                 CallSource::default(),
+                None,
                 now(),
             )
             .await
@@ -937,6 +998,7 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
                 "0015550100",
                 Some("office.test"),
                 arriving_from("sip:203.0.113.9:5060;transport=udp"),
+                None,
                 now(),
             )
             .await
@@ -947,6 +1009,7 @@ async fn a_phone_that_dials_an_extension_at_the_servers_address_still_reaches_it
             "0015550100",
             Some("office.test"),
             arriving_from(source),
+            None,
             now(),
         )
         .await
@@ -1041,7 +1104,13 @@ async fn a_phone_of_another_organisation_calling_one_of_this_ones_numbers_places
 
     // This organisation's own 203 placed its call to the number.
     let resolution = resolver
-        .resolve("+15550100", Some("office.test"), arriving_from(ours), now())
+        .resolve(
+            "+15550100",
+            Some("office.test"),
+            arriving_from(ours),
+            None,
+            now(),
+        )
         .await
         .expect("resolve");
     assert!(
@@ -1057,6 +1126,7 @@ async fn a_phone_of_another_organisation_calling_one_of_this_ones_numbers_places
             "+15550100",
             Some("office.test"),
             arriving_from(theirs),
+            None,
             now(),
         )
         .await
@@ -1197,13 +1267,13 @@ async fn a_number_of_an_organisations_own_that_no_flow_claims_reaches_its_catch_
     // control: without it, the assertions below would read the same with the whole lookup taken out.
     unknown_to_a_peer(
         &resolver
-            .resolve(unclaimed, Some("office.test"), carrier, now())
+            .resolve(unclaimed, Some("office.test"), carrier, None, now())
             .await
             .expect("resolve"),
     );
     unknown_to_a_stranger(
         &resolver
-            .resolve(unclaimed, Some("office.test"), stranger, now())
+            .resolve(unclaimed, Some("office.test"), stranger, None, now())
             .await
             .expect("resolve"),
     );
@@ -1233,7 +1303,7 @@ async fn a_number_of_an_organisations_own_that_no_flow_claims_reaches_its_catch_
 
     // The carrier's call for an unclaimed number now reaches the catch-all instead of a 404.
     let resolution = resolver
-        .resolve(unclaimed, Some("office.test"), carrier, now())
+        .resolve(unclaimed, Some("office.test"), carrier, None, now())
         .await
         .expect("resolve");
     assert!(
@@ -1250,7 +1320,7 @@ async fn a_number_of_an_organisations_own_that_no_flow_claims_reaches_its_catch_
     // organisation here for a catch-all to belong to.
     unknown_to_a_stranger(
         &resolver
-            .resolve(unclaimed, Some("office.test"), stranger, now())
+            .resolve(unclaimed, Some("office.test"), stranger, None, now())
             .await
             .expect("resolve"),
     );
@@ -1258,14 +1328,14 @@ async fn a_number_of_an_organisations_own_that_no_flow_claims_reaches_its_catch_
     // to write and so decides nothing.
     unknown_to_a_stranger(
         &resolver
-            .resolve(unclaimed, Some("office.test"), stranger, now())
+            .resolve(unclaimed, Some("office.test"), stranger, None, now())
             .await
             .expect("resolve"),
     );
 
     // A number the organisation does claim still reaches its own flow: the catch-all is last.
     let resolution = resolver
-        .resolve("15550100", Some("office.test"), carrier, now())
+        .resolve("15550100", Some("office.test"), carrier, None, now())
         .await
         .expect("resolve");
     assert!(
@@ -1279,7 +1349,7 @@ async fn a_number_of_an_organisations_own_that_no_flow_claims_reaches_its_catch_
     // And an extension is still an extension: the catch-all does not swallow the internal ring, because a
     // number no flow claims that is an extension of the organisation is resolved before it.
     let resolution = resolver
-        .resolve("202", Some("office.test"), carrier, now())
+        .resolve("202", Some("office.test"), carrier, None, now())
         .await
         .expect("resolve");
     rings_the_extension(&resolution, &tenant, "202", CallerOrigin::Elsewhere);
@@ -1327,7 +1397,7 @@ async fn a_carrier_two_organisations_share_reaches_neither_catch_all() {
     // While the address is one organisation's alone, the catch-all takes the call. That is the positive
     // control for the refusal below: it is the second trunk that changes the answer, nothing else.
     let resolution = resolver
-        .resolve("+15550199", Some("office.test"), carrier, now())
+        .resolve("+15550199", Some("office.test"), carrier, None, now())
         .await
         .expect("resolve");
     assert!(
@@ -1359,7 +1429,7 @@ async fn a_carrier_two_organisations_share_reaches_neither_catch_all() {
     .await;
     unknown_to_a_peer(
         &resolver
-            .resolve("+15550199", Some("office.test"), carrier, now())
+            .resolve("+15550199", Some("office.test"), carrier, None, now())
             .await
             .expect("resolve"),
     );
@@ -1484,7 +1554,13 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
     ] {
         unknown_to_a_peer(
             &resolver
-                .resolve(swept, Some("office.test"), arriving_from(carrier), now())
+                .resolve(
+                    swept,
+                    Some("office.test"),
+                    arriving_from(carrier),
+                    None,
+                    now(),
+                )
                 .await
                 .expect("resolve"),
         );
@@ -1494,7 +1570,13 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
     // nothing at all otherwise. This organisation has no outbound flow, so the number reaches nothing.
     unknown_to_a_peer(
         &resolver
-            .resolve(swept, Some("office.test"), arriving_from(phone), now())
+            .resolve(
+                swept,
+                Some("office.test"),
+                arriving_from(phone),
+                None,
+                now(),
+            )
             .await
             .expect("resolve"),
     );
@@ -1508,7 +1590,13 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
     ] {
         unknown_to_a_stranger(
             &resolver
-                .resolve(swept, Some("192.0.2.10"), arriving_from(stranger), now())
+                .resolve(
+                    swept,
+                    Some("192.0.2.10"),
+                    arriving_from(stranger),
+                    None,
+                    now(),
+                )
                 .await
                 .expect("resolve"),
         );
@@ -1516,7 +1604,13 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         // nothing: a domain in the Request-URI is the sender's to write, so it decides nothing.
         unknown_to_a_stranger(
             &resolver
-                .resolve(swept, Some("office.test"), arriving_from(stranger), now())
+                .resolve(
+                    swept,
+                    Some("office.test"),
+                    arriving_from(stranger),
+                    None,
+                    now(),
+                )
                 .await
                 .expect("resolve"),
         );
@@ -1553,7 +1647,13 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
         .expect("deregister");
     unknown_to_a_stranger(
         &resolver
-            .resolve(swept, Some("office.test"), arriving_from(phone), now())
+            .resolve(
+                swept,
+                Some("office.test"),
+                arriving_from(phone),
+                None,
+                now(),
+            )
             .await
             .expect("resolve"),
     );
@@ -1611,7 +1711,13 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
     for source in [from_the_carrier, from_a_stranger] {
         unknown_to_a_peer(
             &resolver
-                .resolve(swept, Some("office.test"), arriving_from(source), now())
+                .resolve(
+                    swept,
+                    Some("office.test"),
+                    arriving_from(source),
+                    None,
+                    now(),
+                )
                 .await
                 .expect("resolve"),
         );
@@ -1642,6 +1748,7 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
                 swept,
                 Some("office.test"),
                 arriving_from(from_the_carrier),
+                None,
                 now(),
             )
             .await
@@ -1653,6 +1760,7 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
                 swept,
                 Some("office.test"),
                 arriving_from(from_a_stranger),
+                None,
                 now(),
             )
             .await
@@ -1682,6 +1790,7 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
                 swept,
                 Some("office.test"),
                 arriving_from(from_a_stranger),
+                None,
                 now(),
             )
             .await
@@ -1705,6 +1814,7 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
                 swept,
                 Some("office.test"),
                 arriving_from(from_a_stranger),
+                None,
                 now(),
             )
             .await
@@ -2355,5 +2465,336 @@ async fn a_transcribe_step_dials_the_runtime_for_a_hosted_transcriber_and_the_ad
             .is_none()
     );
 
+    test.finish().await.expect("cleanup");
+}
+
+// ── calls an S-CSCF hands over on ISC ───────────────────────────────────────────────────────────────
+
+/// The S-CSCF the IMS tests trust, and the Route entry it hands calls over with.
+const S_CSCF: &str = "192.0.2.30";
+const S_CSCF_ROUTE: &str = "<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>";
+
+/// A resolver that trusts [`S_CSCF`] on ISC and treats an unknown served user by `unknown`.
+fn isc_resolver(
+    database: &Database,
+    unknown: siphon_pbx_core::config::UnknownServedUser,
+) -> DatabaseResolver {
+    let hosts = Arc::new(TrunkHosts::default());
+    hosts.install(trunk_hosts::Resolved::new(now(), [], 0));
+    DatabaseResolver::new(
+        database.clone(),
+        hosts,
+        None,
+        IscPolicy {
+            trusted: vec![siphon_pbx_core::trunks::SourceNetwork::parse(S_CSCF).expect("network")],
+            unknown_served_user: unknown,
+        },
+    )
+}
+
+/// What an S-CSCF hands over for `served_user` on `session_case`.
+fn isc_request(
+    served_user: &str,
+    session_case: siphon_pbx_control::incoming::SessionCase,
+) -> siphon_pbx_control::incoming::IscRequest {
+    siphon_pbx_control::incoming::IscRequest {
+        served_user: served_user.to_owned(),
+        session_case,
+        return_route: vec![S_CSCF_ROUTE.to_owned()],
+        asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
+        charging_vector: Some("icid-value=abc123".to_owned()),
+        request_uri: format!("{served_user};user=phone"),
+    }
+}
+
+fn from_the_s_cscf() -> CallSource<'static> {
+    CallSource {
+        binding: Some("sip:192.0.2.30:5060;transport=udp"),
+        address: Some(S_CSCF.parse().expect("address")),
+    }
+}
+
+/// 202 of [`set_up`]'s organisation is reached through the IMS at `sip:+15550102@ims.example.test`.
+async fn bind_202(database: &Database, operator: &SessionOperator, tenant: &TenantId) {
+    siphon_pbx_core::ims_lines::bind(
+        database,
+        operator,
+        tenant,
+        "202",
+        &siphon_pbx_core::ims_lines::NewImsLine {
+            impu: "sip:+15550102@ims.example.test".to_owned(),
+            msisdn: None,
+        },
+    )
+    .await
+    .expect("bind");
+}
+
+fn ims_of(resolution: &Resolution) -> &siphon_pbx_control::ims::ImsSession {
+    let Resolution::Live { ims: Some(ims), .. } = resolution else {
+        panic!("expected a live IMS resolution, got {resolution:?}");
+    };
+    ims
+}
+
+/// **A terminating call for a bound IMS line runs that organisation's flow — and only from the S-CSCF.**
+///
+/// The positive control and the refusal are one test, for the reason the feature-code test gives: the same
+/// request, against the same binding, is shown to reach the extension from the configured S-CSCF and to be
+/// routed as any other call from anywhere else, where the `P-Served-User` is a header a stranger wrote.
+#[tokio::test]
+async fn a_terminating_call_from_the_s_cscf_rings_the_served_users_extension_and_from_anywhere_else_is_ignored()
+ {
+    use siphon_pbx_control::incoming::SessionCase;
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    bind_202(database, &operator, &tenant).await;
+    let resolver = isc_resolver(database, Default::default());
+    let request = isc_request("sip:+15550102@ims.example.test", SessionCase::Terminating);
+
+    // ── THE POSITIVE CONTROL: from the S-CSCF.
+    let resolution = resolver
+        .resolve(
+            "+15550102",
+            Some("ims.example.test"),
+            from_the_s_cscf(),
+            Some(&request),
+            now(),
+        )
+        .await
+        .expect("resolve");
+    rings_the_extension(&resolution, &tenant, "202", CallerOrigin::Elsewhere);
+    let ims = ims_of(&resolution);
+    assert_eq!(ims.session_case, SessionCase::Terminating);
+    assert_eq!(ims.served_extension.as_str(), "202");
+    assert_eq!(ims.return_route, [S_CSCF_ROUTE]);
+
+    // ── The same request from a source nobody trusts: the header counts for nothing.
+    let stranger = CallSource {
+        binding: Some("sip:203.0.113.66:5060;transport=udp"),
+        address: Some("203.0.113.66".parse().expect("address")),
+    };
+    let resolution = resolver
+        .resolve(
+            "+15550102",
+            Some("ims.example.test"),
+            stranger,
+            Some(&request),
+            now(),
+        )
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(
+            resolution,
+            Resolution::Unknown {
+                peer: Peer::Stranger
+            }
+        ),
+        "a P-Served-User from a stranger reached a flow: {resolution:?}"
+    );
+
+    // ── A tel URI of the same subscriber is the same served user, by its number.
+    let by_number = isc_request("tel:+15550102", SessionCase::Terminating);
+    let resolution = resolver
+        .resolve(
+            "+15550102",
+            None,
+            from_the_s_cscf(),
+            Some(&by_number),
+            now(),
+        )
+        .await
+        .expect("resolve");
+    rings_the_extension(&resolution, &tenant, "202", CallerOrigin::Elsewhere);
+
+    test.finish().await.expect("cleanup");
+}
+
+/// A terminating call enters the flow the organisation published for the user's own number, when there is
+/// one: the user's MSISDN is their DDI.
+#[tokio::test]
+async fn a_terminating_call_enters_the_flow_published_for_the_users_own_number() {
+    use siphon_pbx_control::incoming::SessionCase;
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    bind_202(database, &operator, &tenant).await;
+    let flow_id = publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Sam's calls",
+        Inbound {
+            numbers: vec!["+15550102".to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    let resolution = isc_resolver(database, Default::default())
+        .resolve(
+            "+15550102",
+            None,
+            from_the_s_cscf(),
+            Some(&isc_request(
+                "sip:+15550102@ims.example.test",
+                SessionCase::Terminating,
+            )),
+            now(),
+        )
+        .await
+        .expect("resolve");
+    let Resolution::Live {
+        flow_id: resolved,
+        ims: Some(_),
+        ..
+    } = &resolution
+    else {
+        panic!("expected the published flow, got {resolution:?}");
+    };
+    assert_eq!(resolved.as_ref(), Some(&flow_id));
+    test.finish().await.expect("cleanup");
+}
+
+/// An unknown served user is refused or handed back, as configured; never run as anybody's flow.
+#[tokio::test]
+async fn an_unknown_served_user_is_refused_or_handed_back_as_configured() {
+    use siphon_pbx_control::incoming::SessionCase;
+    use siphon_pbx_core::config::UnknownServedUser;
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    // A bound line exists, so a lookup that matched anything would find it: the unknown user is unknown
+    // because nobody bound *that* identity, not because the table is empty.
+    bind_202(database, &operator, &tenant).await;
+    let request = isc_request("sip:+15550177@ims.example.test", SessionCase::Terminating);
+
+    let rejected = isc_resolver(database, UnknownServedUser::Reject)
+        .resolve("+15550177", None, from_the_s_cscf(), Some(&request), now())
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(rejected, Resolution::Unknown { peer: Peer::Known }),
+        "{rejected:?}"
+    );
+
+    let continued = isc_resolver(database, UnknownServedUser::Continue)
+        .resolve("+15550177", None, from_the_s_cscf(), Some(&request), now())
+        .await
+        .expect("resolve");
+    let Resolution::ContinueSession { onward } = continued else {
+        panic!("expected the session handed back, got {continued:?}");
+    };
+    assert_eq!(onward.uri, "sip:+15550177@ims.example.test;user=phone");
+    assert_eq!(onward.route, [S_CSCF_ROUTE]);
+    assert_eq!(
+        onward.p_asserted_identity.as_deref(),
+        Some("sip:+15550142@ims.example.test")
+    );
+
+    // With no Route below the S-CSCF's entry to this server, nothing can be sent back at all.
+    let mut lost = request.clone();
+    lost.return_route.clear();
+    let refused = isc_resolver(database, UnknownServedUser::Continue)
+        .resolve("+15550177", None, from_the_s_cscf(), Some(&lost), now())
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(refused, Resolution::IscWithoutReturnRoute),
+        "{refused:?}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// **An originating call is the served user's own: a colleague's extension is rung, anything else goes
+/// out through the outbound flow, and an organisation with none hands the session back.**
+#[tokio::test]
+async fn an_originating_call_short_dials_a_colleague_and_goes_out_through_the_outbound_flow() {
+    use siphon_pbx_control::incoming::SessionCase;
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    bind_202(database, &operator, &tenant).await;
+    extensions::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &NewExtension {
+            number: ExtensionId::from("203"),
+            name: "Alex Moreno".to_owned(),
+            voicemail: true,
+        },
+    )
+    .await
+    .expect("extension");
+    let resolver = isc_resolver(database, Default::default());
+    let request = isc_request("sip:+15550102@ims.example.test", SessionCase::Originating);
+
+    // A colleague: rung as an internal call placed by 202.
+    let resolution = resolver
+        .resolve("203", None, from_the_s_cscf(), Some(&request), now())
+        .await
+        .expect("resolve");
+    rings_the_extension(&resolution, &tenant, "203", CallerOrigin::Elsewhere);
+    assert_eq!(placed_by(&resolution), Some("202"));
+    assert_eq!(ims_of(&resolution).session_case, SessionCase::Originating);
+
+    // Out, with no outbound flow: nothing to apply, so the session goes on unchanged.
+    let resolution = resolver
+        .resolve("+15550199", None, from_the_s_cscf(), Some(&request), now())
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(resolution, Resolution::ContinueSession { .. }),
+        "{resolution:?}"
+    );
+
+    // Out, with one: the organisation's caller-ID policy runs.
+    let outbound = flows::create(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        "Going out",
+        FlowDirection::Outbound,
+    )
+    .await
+    .expect("flow");
+    let seen = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    flows::publish(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        &outbound.summary.id,
+        outbound.summary.revision,
+        &seen,
+    )
+    .await
+    .expect("publish");
+    organisation::set_outbound_flow(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        Some(&outbound.summary.id),
+    )
+    .await
+    .expect("choose");
+    let resolution = resolver
+        .resolve("+15550199", None, from_the_s_cscf(), Some(&request), now())
+        .await
+        .expect("resolve");
+    let Resolution::Live {
+        flow_id,
+        caller_extension,
+        ims: Some(ims),
+        ..
+    } = &resolution
+    else {
+        panic!("expected the outbound flow, got {resolution:?}");
+    };
+    assert_eq!(flow_id.as_ref(), Some(&outbound.summary.id));
+    assert_eq!(
+        caller_extension.as_ref().map(ExtensionId::as_str),
+        Some("202")
+    );
+    assert_eq!(ims.served_impu, "sip:+15550102@ims.example.test");
     test.finish().await.expect("cleanup");
 }

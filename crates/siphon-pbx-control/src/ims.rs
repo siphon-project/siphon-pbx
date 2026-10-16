@@ -1,0 +1,299 @@
+//! A call an S-CSCF handed over on ISC, and the legs the PBX sends back into the IMS for it.
+//!
+//! siphon-pbx is a routing B2BUA application server here (TS 24.229 §5.7.5): the S-CSCF hands it an
+//! enterprise user's originating or terminating INVITE with a `P-Served-User`, the PBX runs the user's
+//! organisation's flow, and every leg the flow places goes back through the S-CSCF carrying the Route the
+//! S-CSCF gave it. That Route's original dialog identifier is what tells the S-CSCF which session the leg
+//! continues, so the S-CSCF picks up its filter criteria where it left off.
+//!
+//! Everything here is pure: the resolver settles who the served user is, and these functions only say
+//! what each leg looks like, so the shape of every IMS leg is decided in one place and tested without a
+//! core.
+
+use siphon_pbx_flow::ids::ExtensionId;
+use siphon_pbx_flow::model::CallerId;
+
+use crate::control::ImsLeg;
+use crate::incoming::{IscRequest, SessionCase};
+
+/// The header that carries a session's charging identifier across every leg (RFC 7315 §4.6).
+const CHARGING_VECTOR: &str = "P-Charging-Vector";
+
+/// What a call an S-CSCF handed over carries for the rest of its life: whose session it is, and the way
+/// back into the core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImsSession {
+    pub session_case: SessionCase,
+    /// The extension the served user is, in the organisation the call runs for.
+    pub served_extension: ExtensionId,
+    /// The served user's public identity, canonical.
+    pub served_impu: String,
+    /// The S-CSCF's Route entries as received, which every leg carries back.
+    pub return_route: Vec<String>,
+    /// Who the S-CSCF asserted the caller is: the other party on a terminating session, the served user
+    /// on an originating one.
+    pub asserted_identity: Option<String>,
+    /// The session's charging vector as received.
+    pub charging_vector: Option<String>,
+    /// The organisation's IMS home domain, for an IMS URI the PBX writes itself. When it has none, the
+    /// served user's own domain is used: the identity the core already knows the user by.
+    pub ims_domain: Option<String>,
+}
+
+impl ImsSession {
+    /// The session an ISC request opens for the served user's extension.
+    pub fn new(
+        request: &IscRequest,
+        served_extension: ExtensionId,
+        served_impu: String,
+        ims_domain: Option<String>,
+    ) -> Self {
+        Self {
+            session_case: request.session_case,
+            served_extension,
+            served_impu,
+            return_route: request.return_route.clone(),
+            asserted_identity: request.asserted_identity.clone(),
+            charging_vector: request.charging_vector.clone(),
+            ims_domain,
+        }
+    }
+
+    /// The domain an IMS URI the PBX builds is written in.
+    fn domain(&self) -> &str {
+        self.ims_domain
+            .as_deref()
+            .or_else(|| self.served_impu.split_once('@').map(|(_, host)| host))
+            .unwrap_or_default()
+    }
+
+    /// The identity of the user this session is served for, as the core asserted it where it did.
+    fn served_identity(&self) -> String {
+        match self.session_case {
+            SessionCase::Originating => self
+                .asserted_identity
+                .clone()
+                .unwrap_or_else(|| self.served_impu.clone()),
+            SessionCase::Terminating => self.served_impu.clone(),
+        }
+    }
+
+    /// The charging vector every leg carries, so one session is charged once under one identifier.
+    fn charging_headers(&self) -> Vec<(String, String)> {
+        self.charging_vector
+            .iter()
+            .map(|vector| (CHARGING_VECTOR.to_owned(), vector.clone()))
+            .collect()
+    }
+
+    /// The leg that rings an extension's IMS line: the line's public identity as the Request-URI, sent
+    /// back through the S-CSCF. The caller it shows is the one the core asserted — the other party on a
+    /// terminating session, the served user on an originating one — so the far phone sees the same
+    /// identity it would have without the PBX in the path.
+    pub fn ring_leg(&self, impu: &str) -> ImsLeg {
+        let p_asserted_identity = match self.session_case {
+            SessionCase::Terminating => self.asserted_identity.clone(),
+            SessionCase::Originating => Some(self.served_identity()),
+        };
+        ImsLeg {
+            uri: impu.to_owned(),
+            route: self.return_route.clone(),
+            p_asserted_identity,
+            headers: self.charging_headers(),
+        }
+    }
+
+    /// The leg that places an originating call out: `number` as a telephone-number URI in the IMS domain,
+    /// sent back through the S-CSCF, which with the BGCF owns the breakout. Only an originating session
+    /// places a call out; the caller is the served user.
+    ///
+    /// **The caller-ID policy is the organisation's, and asserting it is the point.** As a trusted
+    /// application server the PBX may assert the identity the call carries (RFC 3325 §9.1), so a call out
+    /// can present the company number rather than the user's own. A withheld caller keeps the user's own
+    /// identity asserted, for the trust domain, and asks for it to be withheld beyond it (RFC 3323).
+    pub fn outbound_leg(&self, number: &str, caller_id: &CallerId) -> ImsLeg {
+        let domain = self.domain();
+        let presented = match caller_id {
+            CallerId::Fixed { number } => phone_uri(number, domain),
+            // The number a trunk is known by is, inside the IMS, the user's own identity: there is no
+            // trunk, and the core already knows the user by it.
+            CallerId::Trunk | CallerId::Caller | CallerId::Withheld => self.served_identity(),
+        };
+        let mut headers = self.charging_headers();
+        if matches!(caller_id, CallerId::Withheld) {
+            headers.push(("Privacy".to_owned(), "id".to_owned()));
+        }
+        ImsLeg {
+            uri: phone_uri(number, domain),
+            route: self.return_route.clone(),
+            p_asserted_identity: Some(presented),
+            headers,
+        }
+    }
+}
+
+/// The leg that hands a session the PBX does not serve back to the S-CSCF unchanged: the Request-URI as
+/// received, through the S-CSCF's own Route, still asserting who the core said the caller is and still
+/// carrying its charging vector, which the B-leg's header policy would otherwise strip.
+pub fn continue_leg(request: &IscRequest) -> ImsLeg {
+    ImsLeg {
+        uri: request.request_uri.clone(),
+        route: request.return_route.clone(),
+        p_asserted_identity: request.asserted_identity.clone(),
+        headers: request
+            .charging_vector
+            .iter()
+            .map(|vector| (CHARGING_VECTOR.to_owned(), vector.clone()))
+            .collect(),
+    }
+}
+
+/// A telephone number as a SIP URI in the IMS domain (RFC 3261 §19.1.6, `user=phone`): what the S-CSCF
+/// and the BGCF route a number on. A number the dialling plan left in its local form stays as dialled;
+/// the core's own number analysis is what reads it.
+fn phone_uri(number: &str, domain: &str) -> String {
+    format!("sip:{number}@{domain};user=phone")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROUTE: &str = "<sip:orig@192.0.2.30:5060;lr;odi=77aa>";
+
+    fn request(session_case: SessionCase) -> IscRequest {
+        IscRequest {
+            served_user: "sip:+15550101@ims.example.test".to_owned(),
+            session_case,
+            return_route: vec![ROUTE.to_owned()],
+            asserted_identity: Some(match session_case {
+                SessionCase::Originating => "sip:+15550101@ims.example.test".to_owned(),
+                SessionCase::Terminating => "sip:+15550142@ims.example.test".to_owned(),
+            }),
+            charging_vector: Some("icid-value=abc123".to_owned()),
+            request_uri: "sip:+15550199@ims.example.test;user=phone".to_owned(),
+        }
+    }
+
+    fn session(session_case: SessionCase, ims_domain: Option<&str>) -> ImsSession {
+        ImsSession::new(
+            &request(session_case),
+            ExtensionId::from("201"),
+            "sip:+15550101@ims.example.test".to_owned(),
+            ims_domain.map(str::to_owned),
+        )
+    }
+
+    fn charging() -> (String, String) {
+        (
+            "P-Charging-Vector".to_owned(),
+            "icid-value=abc123".to_owned(),
+        )
+    }
+
+    #[test]
+    fn a_terminating_ring_goes_back_through_the_s_cscf_showing_the_asserted_caller() {
+        let leg =
+            session(SessionCase::Terminating, None).ring_leg("sip:+15550101@ims.example.test");
+        assert_eq!(
+            leg,
+            ImsLeg {
+                uri: "sip:+15550101@ims.example.test".to_owned(),
+                route: vec![ROUTE.to_owned()],
+                p_asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
+                headers: vec![charging()],
+            }
+        );
+    }
+
+    #[test]
+    fn a_short_dial_rings_the_colleagues_identity_as_the_served_user() {
+        let leg =
+            session(SessionCase::Originating, None).ring_leg("sip:+15550102@ims.example.test");
+        assert_eq!(leg.uri, "sip:+15550102@ims.example.test");
+        assert_eq!(leg.route, [ROUTE]);
+        assert_eq!(
+            leg.p_asserted_identity.as_deref(),
+            Some("sip:+15550101@ims.example.test"),
+            "the colleague sees who dialled them"
+        );
+    }
+
+    #[test]
+    fn an_originating_call_out_presents_the_company_number_when_the_flow_says_so() {
+        let leg = session(SessionCase::Originating, Some("ims.example.test")).outbound_leg(
+            "+15550199",
+            &CallerId::Fixed {
+                number: "+15550100".to_owned(),
+            },
+        );
+        assert_eq!(
+            leg,
+            ImsLeg {
+                uri: "sip:+15550199@ims.example.test;user=phone".to_owned(),
+                route: vec![ROUTE.to_owned()],
+                p_asserted_identity: Some("sip:+15550100@ims.example.test;user=phone".to_owned()),
+                headers: vec![charging()],
+            }
+        );
+    }
+
+    #[test]
+    fn an_originating_call_out_presenting_the_caller_asserts_the_users_own_identity() {
+        for caller_id in [CallerId::Caller, CallerId::Trunk] {
+            let leg = session(SessionCase::Originating, None).outbound_leg("+15550199", &caller_id);
+            assert_eq!(
+                leg.p_asserted_identity.as_deref(),
+                Some("sip:+15550101@ims.example.test"),
+                "{caller_id:?}"
+            );
+            assert!(
+                !leg.headers.iter().any(|(name, _)| name == "Privacy"),
+                "{caller_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_withheld_call_out_keeps_the_identity_for_the_trust_domain_and_asks_for_privacy() {
+        let leg =
+            session(SessionCase::Originating, None).outbound_leg("+15550199", &CallerId::Withheld);
+        assert_eq!(
+            leg.p_asserted_identity.as_deref(),
+            Some("sip:+15550101@ims.example.test")
+        );
+        assert!(
+            leg.headers
+                .contains(&("Privacy".to_owned(), "id".to_owned()))
+        );
+    }
+
+    #[test]
+    fn without_an_ims_domain_a_number_is_written_in_the_served_users_own_domain() {
+        let leg = session(SessionCase::Originating, None).outbound_leg(
+            "+15550199",
+            &CallerId::Fixed {
+                number: "+15550100".to_owned(),
+            },
+        );
+        assert_eq!(leg.uri, "sip:+15550199@ims.example.test;user=phone");
+        assert_eq!(
+            leg.p_asserted_identity.as_deref(),
+            Some("sip:+15550100@ims.example.test;user=phone")
+        );
+    }
+
+    #[test]
+    fn a_session_handed_back_keeps_its_request_uri_route_identity_and_charging() {
+        let leg = continue_leg(&request(SessionCase::Terminating));
+        assert_eq!(
+            leg,
+            ImsLeg {
+                uri: "sip:+15550199@ims.example.test;user=phone".to_owned(),
+                route: vec![ROUTE.to_owned()],
+                p_asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
+                headers: vec![charging()],
+            }
+        );
+    }
+}

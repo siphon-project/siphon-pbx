@@ -212,6 +212,63 @@ pub struct Config {
     /// creates one, and the overlay hands the same file to the runtime.
     #[serde(default)]
     pub voice_runtime_token_file: Option<PathBuf>,
+    /// siphon-pbx as an application server on an IMS core's Service Control interface (ISC). Empty, as
+    /// it is by default, no call is treated as one an S-CSCF handed over, whatever headers it carries.
+    #[serde(default)]
+    pub isc: IscConfig,
+}
+
+/// siphon-pbx as an IMS application server: who may hand it calls on ISC, and what a call for a served
+/// user it does not know becomes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IscConfig {
+    /// The addresses or networks the S-CSCFs send from, as `192.0.2.10` or `198.51.100.0/24`.
+    ///
+    /// **The whole of the trust on this interface.** A call is read as one an S-CSCF handed over — its
+    /// `P-Served-User` believed, and the organisation it runs for taken from it — only when it arrives
+    /// from one of these. Anybody else can write the same header, so from anywhere else it is ignored and
+    /// the call is routed as any other call from that source would be. Empty means no S-CSCF.
+    #[serde(default)]
+    pub trusted_sources: Vec<String>,
+    /// What a call an S-CSCF hands over for a served user no organisation has bound becomes.
+    #[serde(default)]
+    pub unknown_served_user: UnknownServedUser,
+}
+
+/// What a call for a served user no organisation has an IMS line for becomes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownServedUser {
+    /// Refused `404`, so the S-CSCF's default handling decides: with `SESSION_CONTINUED` the session goes
+    /// on without this PBX, with `SESSION_TERMINATED` it ends.
+    #[default]
+    Reject,
+    /// Sent back to the S-CSCF unchanged, through the Route it arrived with, so the session continues
+    /// as if this PBX were not in its path.
+    Continue,
+}
+
+impl UnknownServedUser {
+    fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "reject" => Some(Self::Reject),
+            "continue" => Some(Self::Continue),
+            _ => None,
+        }
+    }
+}
+
+impl IscConfig {
+    /// The trusted sources as networks. Every entry was checked when the configuration was loaded, so an
+    /// entry that does not parse cannot occur here; one that somehow did would trust nobody rather than
+    /// somebody nobody named.
+    pub fn trusted_networks(&self) -> Vec<crate::trunks::SourceNetwork> {
+        self.trusted_sources
+            .iter()
+            .filter_map(|source| crate::trunks::SourceNetwork::parse(source).ok())
+            .collect()
+    }
 }
 
 /// Where siphon-sip's script listens for a message-summary push in the shipped stack: loopback in the
@@ -279,6 +336,7 @@ impl Default for Config {
             admin_token_file: None,
             media_metrics_url: None,
             prometheus_url: None,
+            isc: IscConfig::default(),
         }
     }
 }
@@ -331,6 +389,10 @@ pub mod environment {
     pub const PROMETHEUS_URL: &str = "SIPHON_PBX_PROMETHEUS_URL";
     pub const VOICE_RUNTIME_URL: &str = "SIPHON_PBX_VOICE_RUNTIME_URL";
     pub const VOICE_RUNTIME_TOKEN_FILE: &str = "SIPHON_PBX_VOICE_RUNTIME_TOKEN_FILE";
+    /// Comma-separated addresses or networks the S-CSCFs send from. See `IscConfig::trusted_sources`.
+    pub const ISC_TRUSTED_SOURCES: &str = "SIPHON_PBX_ISC_TRUSTED_SOURCES";
+    /// `reject` or `continue`. See `IscConfig::unknown_served_user`.
+    pub const ISC_UNKNOWN_SERVED_USER: &str = "SIPHON_PBX_ISC_UNKNOWN_SERVED_USER";
 }
 
 impl Config {
@@ -428,6 +490,21 @@ impl Config {
         if let Some(path) = lookup(environment::VOICE_RUNTIME_TOKEN_FILE) {
             config.voice_runtime_token_file = Some(PathBuf::from(path));
         }
+        if let Some(sources) = lookup(environment::ISC_TRUSTED_SOURCES) {
+            config.isc.trusted_sources = sources
+                .split(',')
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(policy) = lookup(environment::ISC_UNKNOWN_SERVED_USER) {
+            config.isc.unknown_served_user =
+                UnknownServedUser::parse(&policy).ok_or_else(|| ConfigError::Environment {
+                    variable: environment::ISC_UNKNOWN_SERVED_USER,
+                    reason: format!("{policy:?} is neither reject nor continue"),
+                })?;
+        }
         config.control = control_from(
             config.control.take(),
             lookup(environment::CONTROL_URL),
@@ -460,6 +537,16 @@ impl Config {
                 "recording_retention_days must be at most {}; recorded audio is roughly 960 KB a minute of call, and a longer window than that belongs in an archive rather than in the database the PBX answers calls out of",
                 crate::call_recordings::MAX_RETENTION_DAYS
             )));
+        }
+        // A trusted source is the whole of the trust on ISC, so one that does not parse is refused rather
+        // than dropped: dropping it would leave the S-CSCF untrusted and every IMS call routed as a
+        // stranger's, which reads as the PBX ignoring the IMS rather than as a typo.
+        for source in &self.isc.trusted_sources {
+            if let Err(error) = crate::trunks::SourceNetwork::parse(source) {
+                return Err(ConfigError::Invalid(format!(
+                    "isc.trusted_sources: {error}"
+                )));
+            }
         }
         if self.database.pool_size == 0 {
             return Err(ConfigError::Invalid(
@@ -847,6 +934,78 @@ mod tests {
         assert_eq!(config.database.url, "postgresql://a@db/a");
         assert_eq!(config.database.pool_size, 2);
         std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn no_s_cscf_is_trusted_until_one_is_named() {
+        let config = Config::load(None, environment(&[])).expect("defaults");
+        assert!(config.isc.trusted_sources.is_empty());
+        assert!(config.isc.trusted_networks().is_empty());
+        assert_eq!(config.isc.unknown_served_user, UnknownServedUser::Reject);
+    }
+
+    #[test]
+    fn the_isc_settings_come_from_the_file_and_the_environment_overrides_them() {
+        let directory =
+            std::env::temp_dir().join(format!("siphon-pbx-config-isc-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("siphon-pbx.yaml");
+        std::fs::write(
+            &path,
+            "isc:\n  trusted_sources: [192.0.2.10]\n  unknown_served_user: continue\n",
+        )
+        .expect("write");
+        let from_file = Config::load(Some(&path), environment(&[])).expect("load");
+        assert_eq!(from_file.isc.trusted_sources, ["192.0.2.10"]);
+        assert_eq!(
+            from_file.isc.unknown_served_user,
+            UnknownServedUser::Continue
+        );
+        let overridden = Config::load(
+            Some(&path),
+            environment(&[
+                (
+                    environment::ISC_TRUSTED_SOURCES,
+                    "198.51.100.0/24, 203.0.113.7",
+                ),
+                (environment::ISC_UNKNOWN_SERVED_USER, "reject"),
+            ]),
+        )
+        .expect("load");
+        assert_eq!(
+            overridden.isc.trusted_sources,
+            ["198.51.100.0/24", "203.0.113.7"]
+        );
+        assert_eq!(
+            overridden.isc.unknown_served_user,
+            UnknownServedUser::Reject
+        );
+        let networks = overridden.isc.trusted_networks();
+        assert!(
+            networks
+                .iter()
+                .any(|network| network.contains("198.51.100.9".parse().expect("address")))
+        );
+        assert!(
+            !networks
+                .iter()
+                .any(|network| network.contains("192.0.2.10".parse().expect("address")))
+        );
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn an_isc_setting_that_cannot_be_honoured_is_refused() {
+        for (variable, value) in [
+            (environment::ISC_TRUSTED_SOURCES, "scscf.example.test"),
+            (environment::ISC_TRUSTED_SOURCES, "198.51.100.1/24"),
+            (environment::ISC_UNKNOWN_SERVED_USER, "ignore"),
+        ] {
+            assert!(
+                Config::load(None, environment(&[(variable, value)])).is_err(),
+                "{variable}={value} was accepted"
+            );
+        }
     }
 
     #[test]

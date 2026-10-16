@@ -31,6 +31,7 @@ pub mod feature_codes;
 pub mod flows;
 pub mod hostnames;
 pub mod https;
+pub mod ims_lines;
 pub mod instances;
 pub mod invite_email;
 pub mod invites;

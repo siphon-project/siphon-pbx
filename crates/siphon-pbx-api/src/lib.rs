@@ -167,6 +167,10 @@ pub struct AppState {
     /// siphon-pbx's own log, in a bounded ring filled by a `tracing` layer. Always present: it is this
     /// process's own memory and needs nothing configured.
     pub log_ring: Arc<siphon_pbx_core::system::logs::LogRing>,
+    /// The networks the S-CSCFs send from (`isc.trusted_sources`), which is what a message-summary
+    /// subscription handed over on ISC is trusted by. Empty means no S-CSCF, and every such subscription
+    /// is refused.
+    pub isc_sources: Arc<[siphon_pbx_core::trunks::SourceNetwork]>,
 }
 
 /// The whole application: API, UI and the middleware around them.
@@ -316,6 +320,21 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/operator/organisations/{id}/sip-domain",
             put(routes::operator::set_sip_domain),
+        )
+        // An organisation served through an IMS core: its IMS domain, and which extensions are reached at
+        // which IMS public identity. The operator's alone, because a binding decides whose flow a call for
+        // that identity runs.
+        .route(
+            "/operator/organisations/{id}/ims-domain",
+            put(routes::operator::set_ims_domain),
+        )
+        .route(
+            "/operator/organisations/{id}/ims-lines",
+            get(routes::operator::ims_lines),
+        )
+        .route(
+            "/operator/organisations/{id}/ims-lines/{extension}",
+            put(routes::operator::bind_ims_line).delete(routes::operator::unbind_ims_line),
         )
         .route(
             "/operator/organisations/{id}/invite",
@@ -703,6 +722,10 @@ pub fn router(state: AppState) -> Router {
             // A lookup, but a POST: it carries SIP identities verbatim rather than URL-encoded into a
             // query string, and its answer is never to be cached anywhere.
             .route("/internal/message-waiting", post(internal::message_waiting))
+            .route(
+                "/internal/message-waiting/ims",
+                post(internal::ims_message_waiting),
+            )
             .route(
                 "/internal/message-waiting/subscribed",
                 post(internal::subscribed),

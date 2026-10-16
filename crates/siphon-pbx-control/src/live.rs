@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
 use crate::control::{
-    CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RecordingFuture, VerbError,
-    VerbFuture, WhenAnswered,
+    CallControl, CallerOrigin, ImsLeg, OutboundLeg, PresentedCaller, RecordingFuture, RingTarget,
+    VerbError, VerbFuture, WhenAnswered,
 };
 use crate::legs::{Branch, BranchEnd};
 use siphon_pbx_core::calls::LegOutcome;
@@ -145,7 +145,7 @@ impl CallControl for LiveCall {
 
     fn dial(
         &self,
-        aors: Vec<String>,
+        targets: Vec<RingTarget>,
         timeout_ms: u64,
         headers: Vec<(String, String)>,
         presented: Option<PresentedCaller>,
@@ -156,13 +156,23 @@ impl CallControl for LiveCall {
                 .command(
                     "dial",
                     ring_arguments(
-                        &aors,
+                        &targets,
                         timeout_ms,
                         &headers,
                         presented.as_ref(),
                         when_answered,
                     ),
                 )
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
+    fn continue_session(&self, onward: ImsLeg) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .command("route", continue_arguments(&onward))
                 .await
                 .map(|_reply| ())
                 .map_err(verb_error)
@@ -960,37 +970,101 @@ fn looping_play_arguments(path: &str) -> serde_json::Value {
 /// went unanswered would leave the organisation's domain behind for a call out placed afterwards. A
 /// target's own identity is that branch's alone.
 fn ring_arguments(
-    aors: &[String],
+    targets: &[RingTarget],
     timeout_ms: u64,
     headers: &[(String, String)],
     presented: Option<&PresentedCaller>,
     when_answered: WhenAnswered,
 ) -> serde_json::Value {
-    let targets: Vec<serde_json::Value> = aors
+    let branches: Vec<serde_json::Value> = targets
         .iter()
-        .map(|aor| match presented {
-            Some(caller) => serde_json::json!({
+        .map(|target| match (target, presented) {
+            (RingTarget::Aor(aor), Some(caller)) => serde_json::json!({
                 "aor": aor,
                 "from": caller.uri,
                 "from_display": caller.display,
             }),
-            None => serde_json::json!({ "aor": aor }),
+            (RingTarget::Aor(aor), None) => serde_json::json!({ "aor": aor }),
+            // An IMS line is shown the caller the S-CSCF asserted, which the leg carries; the
+            // organisation's SIP domain means nothing inside the IMS, so `presented` is not applied.
+            (RingTarget::Ims(leg), _) => ims_target(leg),
         })
         .collect();
     // siphon-sip's dial timeout is whole seconds, at least one; round up so a sub-second ring is not
     // truncated to zero.
     let timeout_secs = timeout_ms.div_ceil(1000).max(1);
     let mut arguments = serde_json::json!({
-        "targets": targets,
+        "targets": branches,
         "strategy": "parallel",
         "timeout": timeout_secs,
-        "profile": siphon_pbx_core::siphon_sip::PHONE_PROFILE,
     });
+    if let Some(profile) = ring_profile(targets, when_answered) {
+        arguments["profile"] = serde_json::json!(profile);
+    }
     if !headers.is_empty() {
         arguments["headers"] = header_object(headers);
     }
     apply_when_answered(&mut arguments, when_answered);
     arguments
+}
+
+/// The media profile a ring is dialled with.
+///
+/// A ring that reaches a phone registered here is anchored under [`siphon_pbx_core::siphon_sip::PHONE_PROFILE`],
+/// as it always was: the phone is behind NAT and may want SDES-SRTP.
+///
+/// A ring that reaches **only IMS lines** is not anchored at all while the caller is still waiting. Both
+/// parties are IMS endpoints on the same core, the media path is theirs to negotiate end to end (and the
+/// IMS's own media functions sit on it already), and an anchor here would only lengthen it. Once the flow
+/// has answered and anchored the caller — a prompt, a menu — a phone cannot be bridged onto that anchor
+/// without a profile of its own, and an IMS leg signals an address its media really comes from with plain
+/// RTP, which is the trunk profile's shape.
+fn ring_profile(targets: &[RingTarget], when_answered: WhenAnswered) -> Option<&'static str> {
+    let only_ims = !targets.is_empty()
+        && targets
+            .iter()
+            .all(|target| matches!(target, RingTarget::Ims(_)));
+    match (only_ims, when_answered) {
+        (false, _) => Some(siphon_pbx_core::siphon_sip::PHONE_PROFILE),
+        (true, WhenAnswered::ConnectTheWaitingCaller) => None,
+        (true, _) => Some(siphon_pbx_core::siphon_sip::TRUNK_PROFILE),
+    }
+}
+
+/// One IMS leg as a `dial` or `route` target: its Request-URI, the route set it is sent through (siphon-sip
+/// the `route` a `{uri}` target takes), and the identity and headers it carries.
+fn ims_target(leg: &ImsLeg) -> serde_json::Value {
+    let mut target = serde_json::json!({
+        "uri": leg.uri,
+        "route": leg.route,
+    });
+    if let Some(identity) = &leg.p_asserted_identity {
+        target["p_asserted_identity"] = serde_json::json!(identity);
+    }
+    if !leg.headers.is_empty() {
+        target["headers"] = header_object(&leg.headers);
+    }
+    target
+}
+
+/// The `route` arguments that hand a call back to the S-CSCF unchanged.
+///
+/// The asserted identity rides the target's headers rather than a typed field, because `route` takes
+/// none: the B-leg's header policy strips the `P-*` the S-CSCF sent, and a header a route target names is
+/// injected after it.
+fn continue_arguments(onward: &ImsLeg) -> serde_json::Value {
+    let mut headers = onward.headers.clone();
+    if let Some(identity) = &onward.p_asserted_identity {
+        headers.push(("P-Asserted-Identity".to_owned(), format!("<{identity}>")));
+    }
+    let mut target = serde_json::json!({
+        "uri": onward.uri,
+        "route": onward.route,
+    });
+    if !headers.is_empty() {
+        target["headers"] = header_object(&headers);
+    }
+    serde_json::json!({ "targets": [target], "strategy": "sequential" })
 }
 
 /// Say how the answer reaches the caller, on a dial of either kind.
@@ -1148,6 +1222,10 @@ fn outbound_arguments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn aor(text: &str) -> RingTarget {
+        RingTarget::Aor(text.to_owned())
+    }
 
     #[test]
     fn a_call_out_presents_the_trunks_own_identity_as_its_from() {
@@ -1442,10 +1520,110 @@ mod tests {
         );
     }
 
+    fn ims_line(impu: &str) -> RingTarget {
+        RingTarget::Ims(ImsLeg {
+            uri: impu.to_owned(),
+            route: vec!["<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>".to_owned()],
+            p_asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
+            headers: vec![(
+                "P-Charging-Vector".to_owned(),
+                "icid-value=abc123".to_owned(),
+            )],
+        })
+    }
+
+    #[test]
+    fn an_ims_line_is_rung_through_the_route_it_came_in_with_and_carries_the_asserted_caller() {
+        let arguments = ring_arguments(
+            &[ims_line("sip:+15550100@ims.example.test")],
+            20_000,
+            &[],
+            // A presented caller at the organisation's SIP domain means nothing inside the IMS, so it is
+            // not put on an IMS line's branch.
+            Some(&PresentedCaller {
+                uri: "sip:+15550142@office.test".to_owned(),
+                display: "Test Caller".to_owned(),
+            }),
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
+        assert_eq!(
+            arguments["targets"],
+            serde_json::json!([{
+                "uri": "sip:+15550100@ims.example.test",
+                "route": ["<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>"],
+                "p_asserted_identity": "sip:+15550142@ims.example.test",
+                "headers": {"P-Charging-Vector": "icid-value=abc123"},
+            }])
+        );
+    }
+
+    #[test]
+    fn a_ring_of_ims_lines_alone_relays_the_media_until_the_caller_has_been_anchored() {
+        let waiting = ring_arguments(
+            &[ims_line("sip:+15550100@ims.example.test")],
+            20_000,
+            &[],
+            None,
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
+        assert!(
+            waiting.get("profile").is_none(),
+            "both parties are IMS endpoints, so nothing is anchored: {waiting}"
+        );
+        let anchored = ring_arguments(
+            &[ims_line("sip:+15550100@ims.example.test")],
+            20_000,
+            &[],
+            None,
+            WhenAnswered::BridgeOntoTheCallersAnchor,
+        );
+        assert_eq!(
+            anchored["profile"],
+            serde_json::json!(siphon_pbx_core::siphon_sip::TRUNK_PROFILE)
+        );
+        // A phone registered here among the targets keeps the anchor a phone needs.
+        let mixed = ring_arguments(
+            &[
+                ims_line("sip:+15550100@ims.example.test"),
+                aor("sip:201@office.test"),
+            ],
+            20_000,
+            &[],
+            None,
+            WhenAnswered::ConnectTheWaitingCaller,
+        );
+        assert_eq!(
+            mixed["profile"],
+            serde_json::json!(siphon_pbx_core::siphon_sip::PHONE_PROFILE)
+        );
+    }
+
+    #[test]
+    fn a_session_handed_back_goes_through_its_route_with_its_identity_and_charging_vector() {
+        let RingTarget::Ims(leg) = ims_line("sip:+15550100@ims.example.test;user=phone") else {
+            unreachable!("built as an IMS line");
+        };
+        let arguments = continue_arguments(&leg);
+        assert_eq!(
+            arguments,
+            serde_json::json!({
+                "strategy": "sequential",
+                "targets": [{
+                    "uri": "sip:+15550100@ims.example.test;user=phone",
+                    "route": ["<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>"],
+                    "headers": {
+                        "P-Charging-Vector": "icid-value=abc123",
+                        "P-Asserted-Identity": "<sip:+15550142@ims.example.test>",
+                    },
+                }],
+            })
+        );
+    }
+
     #[test]
     fn a_ring_is_anchored_at_the_relay() {
         let arguments = ring_arguments(
-            &["sip:201@office.test".to_owned()],
+            &[aor("sip:201@office.test")],
             20_000,
             &[],
             None,
@@ -1465,10 +1643,7 @@ mod tests {
         // siphon-sip 1.10.0 forks a profiled dial, offering the one anchored body to every branch, so
         // a group no longer has to choose between ringing and being heard.
         let arguments = ring_arguments(
-            &[
-                "sip:201@office.test".to_owned(),
-                "sip:202@office.test".to_owned(),
-            ],
+            &[aor("sip:201@office.test"), aor("sip:202@office.test")],
             20_000,
             &[],
             None,
@@ -1487,7 +1662,7 @@ mod tests {
     #[test]
     fn a_ring_for_a_caller_a_prompt_answered_bridges_it_and_gives_it_a_ringback() {
         let arguments = ring_arguments(
-            &["sip:201@office.test".to_owned()],
+            &[aor("sip:201@office.test")],
             20_000,
             &[],
             None,
@@ -1522,7 +1697,7 @@ mod tests {
     #[test]
     fn a_queues_offer_bridges_and_asks_for_no_ringback_where_an_ordinary_ring_asks_for_one() {
         let offered = ring_arguments(
-            &["sip:202@office.test".to_owned()],
+            &[aor("sip:202@office.test")],
             20_000,
             &[],
             None,
@@ -1536,7 +1711,7 @@ mod tests {
         );
 
         let rung = ring_arguments(
-            &["sip:202@office.test".to_owned()],
+            &[aor("sip:202@office.test")],
             20_000,
             &[],
             None,
@@ -1550,7 +1725,7 @@ mod tests {
         // Not merely unnecessary: `ringback` on a connecting dial is refused `bad_request`, because the
         // caller is not answered and what it hears is the callee's own ringback, relayed.
         let arguments = ring_arguments(
-            &["sip:201@office.test".to_owned()],
+            &[aor("sip:201@office.test")],
             20_000,
             &[],
             None,
@@ -1605,7 +1780,7 @@ mod tests {
     #[test]
     fn a_sub_second_ring_is_not_truncated_to_no_ring_at_all() {
         let arguments = ring_arguments(
-            &["sip:201@office.test".to_owned()],
+            &[aor("sip:201@office.test")],
             400,
             &[],
             None,
@@ -1621,10 +1796,7 @@ mod tests {
             display: "Test Caller".to_owned(),
         };
         let arguments = ring_arguments(
-            &[
-                "sip:201@office.test".to_owned(),
-                "sip:202@office.test".to_owned(),
-            ],
+            &[aor("sip:201@office.test"), aor("sip:202@office.test")],
             20_000,
             &[],
             Some(&caller),
@@ -1650,7 +1822,7 @@ mod tests {
             display: String::new(),
         };
         let arguments = ring_arguments(
-            &["sip:201@office.test".to_owned()],
+            &[aor("sip:201@office.test")],
             20_000,
             &[],
             Some(&caller),

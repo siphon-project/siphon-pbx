@@ -1336,12 +1336,12 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // is sent to be transcribed, the parts a recorded call's audio is kept in, whether that
     // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
     // may be set up for, the deployment's brand, its dark accent and its files, and the language each
-    // person sees. No mailbox reads any of them.
+    // person sees, and the IMS lines an extension is reached through. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52,
+            45, 46, 47, 48, 49, 50, 51, 52, 53,
         ]
     );
     drop(connection);
@@ -3390,12 +3390,12 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // sent to be transcribed, the parts a recorded call's audio is kept in, whether that
         // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
         // may be set up for, the deployment's brand, its dark accent and its files, and the language each
-        // person sees, none of which a capture reads.
+        // person sees, and the IMS lines an extension is reached through, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52,
+                48, 49, 50, 51, 52, 53,
             ]
         );
     }
@@ -21687,5 +21687,239 @@ async fn checking_a_brand_reports_what_would_change_and_writes_nothing() {
     assert_eq!(applied.changed, checked.changed);
     assert!(applied.written);
     let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+/// **An IMS public identity is one organisation's at most, and is found by either of its spellings.**
+///
+/// The positive control and the refusal sit together: the first organisation binds the identity and a
+/// served-user lookup by the SIP URI and by the `tel:` number both find that extension; the second
+/// organisation's attempt at the same identity, or at its number, is refused, so no lookup can ever have two
+/// answers to choose between.
+#[tokio::test]
+async fn an_ims_identity_binds_to_one_extension_of_one_organisation_and_is_found_by_either_spelling()
+ {
+    use siphon_pbx_core::ims_lines::{self, NewImsLine, ServedIdentity};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    for organisation in [&tenant, &other] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            organisation,
+            &NewExtension {
+                number: ExtensionId::from("251"),
+                name: "Sam Carter".to_owned(),
+                voicemail: true,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+
+    let bound = ims_lines::bind(
+        database,
+        &operator,
+        &tenant,
+        "251",
+        &NewImsLine {
+            impu: "<sip:+15550102@IMS.example.test;user=phone>".to_owned(),
+            msisdn: None,
+        },
+    )
+    .await
+    .expect("bind");
+    assert_eq!(bound.impu, "sip:+15550102@ims.example.test");
+    assert_eq!(bound.msisdn.as_deref(), Some("+15550102"));
+    assert_eq!(
+        ims_lines::list(database, &tenant).await.expect("list"),
+        std::slice::from_ref(&bound)
+    );
+
+    for spelling in [
+        "sip:+15550102@ims.example.test;user=phone",
+        "tel:+1-555-0102",
+    ] {
+        let served = ims_lines::served(
+            database,
+            &ServedIdentity::parse(spelling).expect("an identity"),
+        )
+        .await
+        .expect("lookup")
+        .unwrap_or_else(|| panic!("{spelling} found nobody"));
+        assert_eq!(served.tenant, tenant, "{spelling}");
+        assert_eq!(served.extension.as_str(), "251", "{spelling}");
+    }
+
+    for claim in [
+        NewImsLine {
+            impu: "sip:+15550102@ims.example.test".to_owned(),
+            msisdn: None,
+        },
+        NewImsLine {
+            impu: "sip:sam@ims.example.test".to_owned(),
+            msisdn: Some("+15550102".to_owned()),
+        },
+    ] {
+        let refused = ims_lines::bind(database, &operator, &other, "251", &claim).await;
+        assert!(
+            matches!(refused, Err(Error::Conflict(_))),
+            "{claim:?}: {refused:?}"
+        );
+    }
+    // An extension the organisation does not have cannot be bound at all.
+    assert!(matches!(
+        ims_lines::bind(
+            database,
+            &operator,
+            &tenant,
+            "299",
+            &NewImsLine {
+                impu: "sip:+15550109@ims.example.test".to_owned(),
+                msisdn: None,
+            },
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Unbinding takes the identity off the organisation; the other may then have it.
+    ims_lines::unbind(database, &operator, &tenant, "251")
+        .await
+        .expect("unbind");
+    assert!(
+        ims_lines::served(
+            database,
+            &ServedIdentity::parse("tel:+15550102").expect("an identity")
+        )
+        .await
+        .expect("lookup")
+        .is_none()
+    );
+    ims_lines::bind(
+        database,
+        &operator,
+        &other,
+        "251",
+        &NewImsLine {
+            impu: "sip:+15550102@ims.example.test".to_owned(),
+            msisdn: None,
+        },
+    )
+    .await
+    .expect("free again");
+
+    // Deleting an extension takes its binding with it.
+    extensions::delete(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &ExtensionId::from("251"),
+    )
+    .await
+    .expect("delete");
+    assert!(
+        ims_lines::list(database, &other)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+
+    // The organisation's IMS domain is the operator's to set, may be shared, and is not an address.
+    let domain = Hostname::parse("ims.example.test").unwrap();
+    for organisation in [&tenant, &other] {
+        tenants::set_ims_domain(database, &operator, organisation, Some(&domain))
+            .await
+            .expect("an IMS domain may be shared");
+    }
+    assert_eq!(
+        tenants::ims_domain(database, &tenant)
+            .await
+            .expect("read")
+            .as_deref(),
+        Some("ims.example.test")
+    );
+    assert!(matches!(
+        tenants::set_ims_domain(
+            database,
+            &operator,
+            &tenant,
+            Some(&Hostname::parse("192.0.2.1").unwrap())
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+/// **A mailbox's change reaches an IMS phone in the domain it subscribed in, with no SIP domain at all.**
+///
+/// An organisation served only through an IMS core has no SIP domain: nothing registers here. Its phones
+/// subscribe through the S-CSCF in their IMS domain, and the summary they are told names that domain's
+/// account. Reading the organisation's SIP domain instead, as the push did before IMS lines, sends such an
+/// organisation's phones nothing at all.
+#[tokio::test]
+async fn a_changed_mailbox_reaches_an_ims_subscription_in_its_own_domain_without_a_sip_domain() {
+    use siphon_pbx_core::message_waiting::{self, Notifier};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    assert_eq!(
+        tenants::sip_domain(database, &tenant).await.expect("read"),
+        None,
+        "the organisation has to have no SIP domain for this to mean anything"
+    );
+    let mailbox = mailboxes::list(database, &everything(&tenant))
+        .await
+        .expect("mailboxes")
+        .into_iter()
+        .find(|mailbox| {
+            mailbox
+                .extension
+                .as_ref()
+                .is_some_and(|owner| owner.as_str() == "201")
+        })
+        .expect("extension 201 owns a mailbox");
+    assert!(
+        message_waiting::subscribed(
+            database,
+            &tenant,
+            "201",
+            "ims.example.test",
+            "ims-dialog",
+            300
+        )
+        .await
+        .expect("recorded")
+    );
+    let (address, mut pushed) = a_script_answering("HTTP/1.1 204 No Content").await;
+    let notifier = Notifier::new(&format!("http://{address}"), "t0ken").expect("a notifier");
+    voicemail::save(
+        database,
+        Some(&notifier),
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &mailbox.id,
+            key: "ims-recording",
+            sip_call_id: "ims@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(1500),
+    )
+    .await
+    .expect("a saved message");
+    let request = pushed.recv().await.expect("a push");
+    assert!(
+        request.starts_with("POST /message-waiting/ims-dialog "),
+        "{request}"
+    );
+    assert!(
+        request.contains("Message-Account: sip:201@ims.example.test"),
+        "{request}"
+    );
     test.finish().await.expect("cleanup");
 }

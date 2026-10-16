@@ -117,6 +117,11 @@ services:
       # security.trusted_cidrs, and that list is applied inside the poller at insert. It is one key for
       # the whole machine, so it belongs in this file's .env and not in any per-organisation setting.
       SIPHON_PBX_APIBAN_KEY: ${SIPHON_PBX_APIBAN_KEY:-}
+      # The S-CSCFs that hand calls over on ISC, when this PBX is an application server in an IMS core:
+      # comma-separated addresses or networks. Rendered into the abuse controls' exemptions, for the
+      # reason a carrier is: a peer that never presents a digest can never clear a ban score. Unset, as
+      # it normally is, there is no S-CSCF. siphon-pbx below reads the same variable.
+      SIPHON_PBX_ISC_TRUSTED_SOURCES: ${SIPHON_PBX_ISC_TRUSTED_SOURCES:-}
     volumes:
       - secrets:/secrets:ro
       - siphon-sip-config:/siphon-sip
@@ -301,6 +306,12 @@ services:
       # /readyz. It has no admin API, no per-call listing and no log surface at all, so the System view
       # says so for that component rather than showing an empty pane.
       SIPHON_PBX_MEDIA_METRICS_URL: http://${SIPHON_PBX_TELEPHONY_ADDRESS:-127.0.0.1}:9091
+      # siphon-pbx as an IMS application server (docs/architecture.md, "In an IMS core"). The sources are
+      # the whole of the trust on ISC: a P-Served-User from anywhere else is ignored. Unset, there is no
+      # S-CSCF and no call is read as one handed over. A served user nobody has bound is refused 404
+      # (`reject`) or sent back to the S-CSCF unchanged (`continue`).
+      SIPHON_PBX_ISC_TRUSTED_SOURCES: ${SIPHON_PBX_ISC_TRUSTED_SOURCES:-}
+      SIPHON_PBX_ISC_UNKNOWN_SERVED_USER: ${SIPHON_PBX_ISC_UNKNOWN_SERVED_USER:-reject}
     depends_on:
       telephony-net:
         condition: service_started

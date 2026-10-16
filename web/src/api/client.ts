@@ -38,6 +38,7 @@ import type {
   FlowRecord,
   FlowSummary,
   FlowVersion,
+  ImsLine,
   Invitation,
   InviteDetails,
   IssuedApiToken,
@@ -371,6 +372,15 @@ export const api = {
         remove(`/operator/organisations/${segment(id)}/hostnames/${segment(hostname)}`),
       setSipDomain: (id: string, sipDomain: string | null) =>
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}/sip-domain`, { sip_domain: sipDomain }),
+      /** The IMS home domain, which several organisations may share; null takes it away. */
+      setImsDomain: (id: string, imsDomain: string | null) =>
+        put<OrganisationRecord>(`/operator/organisations/${segment(id)}/ims-domain`, { ims_domain: imsDomain }),
+      /** Which extensions are reached through an IMS core, and at which public identity. */
+      imsLines: (id: string) => get<ImsLine[]>(`/operator/organisations/${segment(id)}/ims-lines`),
+      bindImsLine: (id: string, extension: string, impu: string) =>
+        put<ImsLine>(`/operator/organisations/${segment(id)}/ims-lines/${segment(extension)}`, { impu }),
+      unbindImsLine: (id: string, extension: string) =>
+        remove(`/operator/organisations/${segment(id)}/ims-lines/${segment(extension)}`),
       invite: (id: string, email: string) => post<Invitation>(`/operator/organisations/${segment(id)}/invite`, { email }),
       /** A one-time link into the organisation, to open on its own hostname and act as it there. */
       view: (id: string) => post<ViewLink>(`/operator/organisations/${segment(id)}/view`),

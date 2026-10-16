@@ -45,6 +45,40 @@ pub struct IncomingCall {
     /// diverts it again appends to this rather than replacing it, so a call forwarded twice arrives at
     /// the far end carrying both hops.
     pub diverted: Diverted,
+    /// What the INVITE says about being handed over by an S-CSCF on ISC, when it carries a
+    /// `P-Served-User` with a session case. **Read, not believed:** anybody can write the header, so
+    /// whether it counts is the resolver's to settle against the configured S-CSCF sources, and from any
+    /// other source it is ignored.
+    pub isc: Option<IscRequest>,
+}
+
+/// Which side of a session the served user is on (RFC 5502 `sescase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCase {
+    /// The served user placed the call: the PBX runs their organisation's dialling plan.
+    Originating,
+    /// The served user is being called: the PBX runs the flow the call to them enters.
+    Terminating,
+}
+
+/// What an S-CSCF hands an application server with a request on ISC (TS 24.229 §5.4.3.2, §5.4.3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IscRequest {
+    /// The served user's public identity, as `P-Served-User` names it, without its parameters.
+    pub served_user: String,
+    pub session_case: SessionCase,
+    /// The Route entries below the one that brought the request here, in order: the S-CSCF's own, with
+    /// the original dialog identifier in it. A routing B2BUA copies them onto the request it sends on
+    /// (TS 24.229 §5.7.5.2.1 step 4), which is how the S-CSCF knows which session that request
+    /// continues. Empty when the request carried nothing below the top entry, which cannot be continued.
+    pub return_route: Vec<String>,
+    /// The first `P-Asserted-Identity`, as a URI: who the S-CSCF asserts the caller is.
+    pub asserted_identity: Option<String>,
+    /// The `P-Charging-Vector` as received, so the legs the PBX places keep the session's charging
+    /// identifier (RFC 7315 §4.6).
+    pub charging_vector: Option<String>,
+    /// The Request-URI as received, which a session the PBX does not serve is sent on with unchanged.
+    pub request_uri: String,
 }
 
 impl IncomingCall {
@@ -92,6 +126,7 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         .ok_or(IncomingError::NoFrom)?;
     let (caller_name, from_uri) = name_addr(from);
     Ok(IncomingCall {
+        isc: isc_request(invite, ruri),
         diverted: Diverted::from_headers(header_pairs(invite)),
         dialled_number,
         dialled_domain: uri_host(ruri),
@@ -100,6 +135,122 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
         source: source_of(payload),
         source_address: source_address_of(payload),
     })
+}
+
+/// The ISC side of a handed-over INVITE: present only when a `P-Served-User` names a served user with a
+/// session case this PBX acts on. A `P-Served-User` with no `sescase`, or one RFC 5502 does not define, is
+/// not a request an application server can place on either side of a session, so it reads as none.
+fn isc_request(invite: &serde_json::Value, ruri: &str) -> Option<IscRequest> {
+    let served = header_values(invite, &["P-Served-User"]).next()?;
+    let (served_user, parameters) = uri_and_parameters(served);
+    let session_case = parameters.iter().find_map(|(name, value)| {
+        if !name.eq_ignore_ascii_case("sescase") {
+            return None;
+        }
+        match value.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("orig") => Some(SessionCase::Originating),
+            Some("term") => Some(SessionCase::Terminating),
+            _ => None,
+        }
+    })?;
+    if served_user.is_empty() {
+        return None;
+    }
+    let route: Vec<String> = header_values(invite, &["Route"])
+        .flat_map(split_list)
+        .collect();
+    Some(IscRequest {
+        served_user: served_user.to_owned(),
+        session_case,
+        // The topmost entry is the one the S-CSCF put there to reach this server (TS 24.229 §5.4.3.2
+        // step 5: "the AS URI ... as the topmost entry followed by its own URI"); siphon-sip hands the
+        // INVITE over with it still in place, so everything below it is the way back.
+        return_route: route.into_iter().skip(1).collect(),
+        asserted_identity: header_values(invite, &["P-Asserted-Identity"])
+            .flat_map(split_list)
+            .next()
+            .map(|identity| uri_and_parameters(&identity).0.to_owned()),
+        charging_vector: header_values(invite, &["P-Charging-Vector"])
+            .next()
+            .map(str::to_owned),
+        request_uri: ruri.to_owned(),
+    })
+}
+
+/// Every value of the headers called any of `names`, whatever their case, in the order they arrived.
+fn header_values<'a>(
+    invite: &'a serde_json::Value,
+    names: &'a [&'a str],
+) -> impl Iterator<Item = &'a str> + 'a {
+    header_pairs(invite).filter_map(move |(name, value)| {
+        names
+            .iter()
+            .any(|wanted| wanted.eq_ignore_ascii_case(name))
+            .then_some(value.trim())
+    })
+}
+
+/// A header value that is a comma-separated list split into its entries, a comma inside angle brackets
+/// or a quoted string not counting (RFC 3261 §7.3.1).
+fn split_list(value: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut current = String::new();
+    let mut in_angle = false;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for character in value.chars() {
+        match character {
+            _ if escaped => escaped = false,
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '<' if !in_quotes => in_angle = true,
+            '>' if !in_quotes => in_angle = false,
+            ',' if !in_angle && !in_quotes => {
+                let entry = current.trim();
+                if !entry.is_empty() {
+                    entries.push(entry.to_owned());
+                }
+                current.clear();
+                continue;
+            }
+            _ => {}
+        }
+        current.push(character);
+    }
+    let entry = current.trim();
+    if !entry.is_empty() {
+        entries.push(entry.to_owned());
+    }
+    entries
+}
+
+/// A name-addr or addr-spec header value split into its URI and its header parameters. Without angle
+/// brackets the first `;` starts the parameters, which is how RFC 3261 §20 reads an addr-spec in a header.
+fn uri_and_parameters(value: &str) -> (&str, Vec<(String, Option<String>)>) {
+    let value = value.trim();
+    let (uri, rest) = match value.find('<') {
+        Some(open) => {
+            let inner = &value[open + 1..];
+            match inner.split_once('>') {
+                Some((uri, rest)) => (uri, rest),
+                None => (inner, ""),
+            }
+        }
+        None => match value.split_once(';') {
+            Some((uri, rest)) => (uri, rest),
+            None => (value, ""),
+        },
+    };
+    let parameters = rest
+        .split(';')
+        .map(str::trim)
+        .filter(|parameter| !parameter.is_empty())
+        .map(|parameter| match parameter.split_once('=') {
+            Some((name, value)) => (name.trim().to_owned(), Some(value.trim().to_owned())),
+            None => (parameter.to_owned(), None),
+        })
+        .collect();
+    (uri.trim(), parameters)
 }
 
 /// Every `[name, value]` header pair the handover carries, in the order they arrived. siphon-sip emits
@@ -412,6 +563,113 @@ mod tests {
             .expect("source_ip");
         let call = parse(&payload).expect("parse");
         assert_eq!(call.source(), CallSource::default());
+    }
+
+    fn isc_payload(extra: Vec<serde_json::Value>) -> serde_json::Value {
+        let mut headers = vec![
+            json!(["Via", "SIP/2.0/UDP 192.0.2.30:5060;branch=z9hG4bK-isc"]),
+            json!(["Route", "<sip:192.0.2.40:5060;lr>"]),
+            json!(["Route", "<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>"]),
+            json!(["From", "<sip:+15550142@ims.example.test>;tag=1"]),
+            json!(["To", "<sip:+15550100@ims.example.test>"]),
+            json!([
+                "P-Asserted-Identity",
+                "<sip:+15550142@ims.example.test>, <tel:+15550142>"
+            ]),
+            json!([
+                "P-Charging-Vector",
+                "icid-value=abc123;orig-ioi=ims.example.test"
+            ]),
+        ];
+        headers.extend(extra);
+        payload_with_headers("sip:+15550100@ims.example.test;user=phone", headers)
+    }
+
+    #[test]
+    fn an_s_cscf_handover_says_whose_call_it_is_and_the_way_back() {
+        let call = parse(&isc_payload(vec![json!([
+            "P-Served-User",
+            "<sip:+15550100@ims.example.test>;sescase=term;regstate=reg"
+        ])]))
+        .expect("parse");
+        assert_eq!(
+            call.isc,
+            Some(IscRequest {
+                served_user: "sip:+15550100@ims.example.test".to_owned(),
+                session_case: SessionCase::Terminating,
+                return_route: vec!["<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>".to_owned()],
+                asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
+                charging_vector: Some("icid-value=abc123;orig-ioi=ims.example.test".to_owned()),
+                request_uri: "sip:+15550100@ims.example.test;user=phone".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn the_session_case_is_read_whatever_its_spelling_and_a_bare_uri_carries_it_too() {
+        for (served, expected) in [
+            (
+                "<sip:+15550101@ims.example.test>;sescase=orig",
+                SessionCase::Originating,
+            ),
+            (
+                "<sip:+15550101@ims.example.test>;SESCASE=ORIG",
+                SessionCase::Originating,
+            ),
+            (
+                "sip:+15550101@ims.example.test;sescase=term;regstate=unreg",
+                SessionCase::Terminating,
+            ),
+        ] {
+            let call = parse(&isc_payload(vec![json!(["P-Served-User", served])])).expect("parse");
+            let isc = call.isc.expect(served);
+            assert_eq!(isc.session_case, expected, "{served}");
+            assert_eq!(
+                isc.served_user, "sip:+15550101@ims.example.test",
+                "{served}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_set_written_as_one_header_is_split_into_its_entries() {
+        let mut payload = isc_payload(vec![json!([
+            "P-Served-User",
+            "<sip:+15550101@ims.example.test>;sescase=orig"
+        ])]);
+        let headers = payload["invite"]["headers"]
+            .as_array_mut()
+            .expect("headers");
+        headers.retain(|header| header[0] != "Route");
+        headers.push(json!([
+            "Route",
+            "<sip:192.0.2.40;lr>, <sip:orig@192.0.2.30;lr;odi=77>, <sip:bgcf.example.test;lr>"
+        ]));
+        let isc = parse(&payload).expect("parse").isc.expect("isc");
+        assert_eq!(
+            isc.return_route,
+            [
+                "<sip:orig@192.0.2.30;lr;odi=77>",
+                "<sip:bgcf.example.test;lr>"
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_session_case_there_is_no_isc_request() {
+        // The positive control is the test above: the same INVITE with `sescase` is one.
+        for extra in [
+            vec![],
+            vec![json!(["P-Served-User", "<sip:+15550101@ims.example.test>"])],
+            vec![json!([
+                "P-Served-User",
+                "<sip:+15550101@ims.example.test>;sescase=orig-cdiv"
+            ])],
+            vec![json!(["P-Served-User", "<>;sescase=orig"])],
+        ] {
+            let call = parse(&isc_payload(extra.clone())).expect("parse");
+            assert_eq!(call.isc, None, "{extra:?}");
+        }
     }
 
     #[test]

@@ -109,6 +109,8 @@ impl App {
             media_engine: None,
             prometheus: None,
             log_ring: Arc::default(),
+            // No S-CSCF: an IMS subscription is refused unless a test trusts one.
+            isc_sources: Arc::from(Vec::new()),
         };
         Self {
             router: router(state.clone()),
@@ -125,6 +127,22 @@ impl App {
                 siphon_pbx_core::voice_bots::VoiceRuntime::new(endpoint, token)
                     .expect("a voice runtime"),
             )),
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    /// The same browser, at a server that trusts an S-CSCF at `source` on ISC.
+    fn trusting_an_s_cscf_at(&self, source: &str) -> Self {
+        let state = AppState {
+            isc_sources: Arc::from(vec![
+                siphon_pbx_core::trunks::SourceNetwork::parse(source).expect("network"),
+            ]),
             ..self.state.clone()
         };
         Self {
@@ -16534,6 +16552,240 @@ async fn each_person_chooses_their_own_language_and_an_administrator_the_organis
     assert_eq!(
         office.get("/api/v1/session").await.body["default_locale"],
         Value::Null
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// **An operator binds an organisation's extension to an IMS public identity; the organisation cannot.**
+///
+/// The binding decides whose flow a call for the identity runs, so the routes are the operator's. The
+/// organisation's own administrator, signed in on its own hostname, is shown to be refused the same
+/// request the operator makes, beside the operator's success.
+#[tokio::test]
+async fn an_operator_binds_an_extension_to_an_ims_identity_and_an_organisation_cannot() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    let lines = format!("/api/v1/operator/organisations/{office_id}/ims-lines");
+
+    let refused = office
+        .json(
+            "PUT",
+            &format!("{lines}/201"),
+            json!({ "impu": "sip:+15550101@ims.example.test" }),
+        )
+        .await;
+    // Not served on an organisation's hostname at all: the operator console lives at the operator address.
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+
+    let bound = operator
+        .json(
+            "PUT",
+            &format!("{lines}/201"),
+            json!({ "impu": "<sip:+15550101@IMS.example.test>;user=phone" }),
+        )
+        .await;
+    assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    assert_eq!(
+        bound.body.clone(),
+        json!({ "extension": "201", "impu": "sip:+15550101@ims.example.test", "msisdn": "+15550101" })
+    );
+    let listed = operator.get(&lines).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body, json!([bound.body.clone()]));
+
+    // Not an identity, and not an extension of the organisation: refused, nothing stored.
+    let malformed = operator
+        .json(
+            "PUT",
+            &format!("{lines}/202"),
+            json!({ "impu": "tel:+15550102" }),
+        )
+        .await;
+    assert_eq!(
+        malformed.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        malformed.body
+    );
+    let missing = operator
+        .json(
+            "PUT",
+            &format!("{lines}/299"),
+            json!({ "impu": "sip:+15550109@ims.example.test" }),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    // The same identity on a second extension is somebody else's already.
+    let taken = operator
+        .json(
+            "PUT",
+            &format!("{lines}/202"),
+            json!({ "impu": "sip:+15550101@ims.example.test" }),
+        )
+        .await;
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
+
+    let domain = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/ims-domain"),
+            json!({ "ims_domain": "ims.example.test" }),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::OK, "{}", domain.body);
+    assert_eq!(domain.body["ims_domain"], json!("ims.example.test"));
+
+    let unbound = operator.delete(&format!("{lines}/201")).await;
+    assert_eq!(unbound.status, StatusCode::NO_CONTENT, "{}", unbound.body);
+    assert_eq!(operator.get(&lines).await.body, json!([]));
+    test.finish().await.expect("cleanup");
+}
+
+/// **An IMS subscriber's message-summary subscription is trusted by the S-CSCF's address and is its own
+/// mailbox's only; once recorded, the mailbox's changes reach it in its own IMS domain.**
+///
+/// Every refusal is beside the success it refuses: the same served user from the S-CSCF is answered, from
+/// anywhere else is `403`; its own identity as the resource is answered, a colleague's is `403`.
+#[tokio::test]
+async fn an_ims_subscriber_watches_its_own_mailbox_through_the_s_cscf_and_nothing_else() {
+    use siphon_pbx_core::message_waiting;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let office_id = tenant_of(&test, "office.test").await;
+    for (extension, impu) in [
+        ("201", "sip:+15550101@ims.example.test"),
+        ("202", "sip:+15550102@ims.example.test"),
+    ] {
+        let bound = operator
+            .json(
+                "PUT",
+                &format!("/api/v1/operator/organisations/{office_id}/ims-lines/{extension}"),
+                json!({ "impu": impu }),
+            )
+            .await;
+        assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
+    }
+    let path = "/internal/message-waiting/ims";
+    let ask = |source: &str, resource: &str| {
+        json!({
+            "source": source,
+            "served_user": "sip:+15550101@ims.example.test",
+            "resource": resource,
+        })
+    };
+
+    // No S-CSCF configured: refused whatever it says.
+    let mut untrusting = office.with_registration_token("t0ken");
+    let refused = untrusting
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            ask("192.0.2.30", "sip:+15550101@ims.example.test"),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+
+    let mut ingest = office
+        .with_registration_token("t0ken")
+        .trusting_an_s_cscf_at("192.0.2.30");
+    let unauthenticated = ingest
+        .push(
+            path,
+            None,
+            false,
+            ask("192.0.2.30", "sip:+15550101@ims.example.test"),
+        )
+        .await;
+    assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+
+    // ── THE POSITIVE CONTROL: from the S-CSCF, its own identity, as a SIP or a tel URI.
+    for resource in ["<sip:+15550101@ims.example.test>", "tel:+15550101"] {
+        let answered = ingest
+            .push(path, Some("t0ken"), false, ask("192.0.2.30", resource))
+            .await;
+        assert_eq!(
+            answered.status,
+            StatusCode::OK,
+            "{resource}: {}",
+            answered.body
+        );
+        assert_eq!(answered.body["organisation"], json!(office_id.as_str()));
+        assert_eq!(answered.body["extension"], json!("201"));
+        assert_eq!(answered.body["realm"], json!("ims.example.test"));
+        assert_eq!(
+            answered.body["content_type"],
+            json!("application/simple-message-summary")
+        );
+        assert!(
+            answered.body["body"]
+                .as_str()
+                .is_some_and(|body| body.contains("Message-Account: sip:201@ims.example.test")),
+            "{}",
+            answered.body
+        );
+    }
+
+    // From anywhere else, or for a colleague's mailbox: refused.
+    let stranger = ingest
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            ask("203.0.113.66", "sip:+15550101@ims.example.test"),
+        )
+        .await;
+    assert_eq!(stranger.status, StatusCode::FORBIDDEN, "{}", stranger.body);
+    let colleague = ingest
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            ask("192.0.2.30", "sip:+15550102@ims.example.test"),
+        )
+        .await;
+    assert_eq!(
+        colleague.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        colleague.body
+    );
+    let unknown = ingest
+        .push(
+            path,
+            Some("t0ken"),
+            false,
+            json!({
+                "source": "192.0.2.30",
+                "served_user": "sip:+15550177@ims.example.test",
+                "resource": "sip:+15550177@ims.example.test",
+            }),
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+
+    // Recorded under the organisation the answer named, though it has no SIP domain at all.
+    let stored = ingest
+        .push(
+            "/internal/message-waiting/subscribed",
+            Some("t0ken"),
+            false,
+            json!({
+                "realm": "ims.example.test",
+                "organisation": office_id.as_str(),
+                "extension": "201",
+                "dialog": "ims-7f3a9c",
+                "expires_secs": 300,
+            }),
+        )
+        .await;
+    assert_eq!(stored.status, StatusCode::NO_CONTENT, "{}", stored.body);
+    assert_eq!(
+        message_waiting::watching(&test.database, &office_id, "201")
+            .await
+            .expect("watching"),
+        [("ims-7f3a9c".to_owned(), "ims.example.test".to_owned())]
     );
     test.finish().await.expect("cleanup");
 }

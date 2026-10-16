@@ -1,0 +1,405 @@
+//! IMS lines: an extension reached through an IMS core rather than through a phone registered here.
+//!
+//! When siphon-pbx is an application server on ISC, the S-CSCF hands it a call with a `P-Served-User`
+//! naming whose call it is (RFC 5502). The served user is an IMS public identity (an IMPU), and an IMS line
+//! is the binding from that identity to one extension of one organisation. It is all the PBX keeps: the
+//! subscriber itself, its private identities and its credentials are the home subscriber server's, and the
+//! PBX only references the IMPU. See migration 0053 for why the identity is unique across the deployment.
+//!
+//! A public identity arrives in more than one spelling — `sip:+15550100@ims.example.test;user=phone`,
+//! `<sip:+15550100@IMS.example.test>`, `tel:+1-555-0100` — so every comparison goes through
+//! [`ServedIdentity::parse`], which reduces it to the SIP URI stored here or to the telephone number beside
+//! it, and nothing compares the raw text.
+
+use serde::{Deserialize, Serialize};
+use siphon_pbx_flow::ids::ExtensionId;
+
+use crate::audit::{self, Actor};
+use crate::db::Database;
+use crate::error::{Error, Result, conflict_on_duplicate};
+use crate::hostnames::Hostname;
+use crate::operators::SessionOperator;
+use crate::{TenantId, is_uuid};
+
+/// One extension's IMS line, as an operator binds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImsLine {
+    pub extension: ExtensionId,
+    /// The public identity, in the canonical SIP URI form [`canonical_impu`] produces.
+    pub impu: String,
+    /// The subscriber's E.164 number, `+` and digits, when it has one.
+    pub msisdn: Option<String>,
+}
+
+/// What an operator sends to bind an extension to an IMS public identity.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewImsLine {
+    pub impu: String,
+    /// Left out, it is read off the IMPU when that is a telephone-number SIP URI.
+    #[serde(default)]
+    pub msisdn: Option<String>,
+}
+
+/// The extension a served user is, once it has been looked up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServedLine {
+    pub tenant: TenantId,
+    pub extension: ExtensionId,
+    pub impu: String,
+    pub msisdn: Option<String>,
+}
+
+/// A public identity as it arrives on ISC, reduced to the two forms a line is stored under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServedIdentity {
+    /// The canonical SIP URI, for a `sip:` or `sips:` identity.
+    pub impu: Option<String>,
+    /// The telephone number it names, for a `tel:` URI or a SIP URI whose user part is one.
+    pub msisdn: Option<String>,
+}
+
+impl ServedIdentity {
+    /// Read an identity URI, bare or in angle brackets with header parameters after it. `None` for
+    /// anything that is neither a SIP nor a tel URI, which no line can be.
+    pub fn parse(text: &str) -> Option<Self> {
+        let uri = addr_spec(text);
+        let (scheme, rest) = uri.split_once(':')?;
+        if scheme.eq_ignore_ascii_case("tel") {
+            let number = rest.split(';').next().unwrap_or_default();
+            return e164(number).map(|msisdn| Self {
+                impu: None,
+                msisdn: Some(msisdn),
+            });
+        }
+        let impu = canonical_impu(uri).ok()?;
+        let user = impu
+            .split_once(':')
+            .and_then(|(_, rest)| rest.split_once('@'))
+            .map(|(user, _)| user)?;
+        Some(Self {
+            msisdn: e164(user),
+            impu: Some(impu),
+        })
+    }
+}
+
+/// The URI inside a name-addr, or the addr-spec itself, without header parameters.
+fn addr_spec(text: &str) -> &str {
+    let text = text.trim();
+    match text.find('<') {
+        Some(open) => {
+            let inner = &text[open + 1..];
+            inner.split('>').next().unwrap_or(inner)
+        }
+        // An addr-spec in a header runs to the first header parameter; in a URI the `;` would be a URI
+        // parameter, which the canonical form drops either way.
+        None => text,
+    }
+}
+
+/// `number` as an E.164 number, `+` and 2 to 15 digits, with the visual separators RFC 3966 allows
+/// removed. `None` for anything else, a local number included: only a global number is the same
+/// subscriber wherever it is written.
+pub fn e164(number: &str) -> Option<String> {
+    let digits = number.strip_prefix('+')?;
+    let digits: String = digits
+        .chars()
+        .filter(|character| !matches!(character, '-' | '.' | '(' | ')'))
+        .collect();
+    let valid = (2..=15).contains(&digits.len())
+        && digits.chars().all(|character| character.is_ascii_digit())
+        && !digits.starts_with('0');
+    valid.then(|| format!("+{digits}"))
+}
+
+/// The canonical form of a SIP URI public identity: `sip:` (a `sips:` identity names the same user), the
+/// user part as given, the host lower-cased, and no port or parameters. Two spellings of one IMPU compare
+/// equal in this form, and it is what an IMS line is stored under.
+pub fn canonical_impu(text: &str) -> Result<String> {
+    let refused = || {
+        Error::Invalid(format!(
+            "{:?} is not an IMS public identity: give a SIP URI such as sip:+15550100@ims.example.com",
+            text.trim()
+        ))
+    };
+    let uri = addr_spec(text);
+    let (scheme, rest) = uri.split_once(':').ok_or_else(refused)?;
+    if !(scheme.eq_ignore_ascii_case("sip") || scheme.eq_ignore_ascii_case("sips")) {
+        return Err(refused());
+    }
+    let rest = rest.split('?').next().unwrap_or(rest);
+    let (user, hostport) = rest.split_once('@').ok_or_else(refused)?;
+    // A user part carries its own parameters only for a telephone-subscriber, and the identity is the
+    // number before them.
+    let user = user.split(';').next().unwrap_or_default();
+    let host = hostport.split(';').next().unwrap_or_default();
+    let host = match host.strip_prefix('[') {
+        Some(_) => host.split(']').next().map(|literal| format!("{literal}]")),
+        None => host.split(':').next().map(str::to_owned),
+    }
+    .unwrap_or_default();
+    if user.is_empty()
+        || host.is_empty()
+        || user.chars().any(|character| {
+            character.is_whitespace() || character.is_control() || "<>\"@".contains(character)
+        })
+        || Hostname::parse(&host).is_err() && !host.starts_with('[')
+    {
+        return Err(refused());
+    }
+    Ok(format!("sip:{user}@{}", host.to_ascii_lowercase()))
+}
+
+/// Every IMS line of an organisation, by extension number.
+pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<ImsLine>> {
+    if !is_uuid(tenant.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let connection = database.get().await?;
+    let rows = connection
+        .query(
+            "SELECT extension_number, impu, msisdn FROM ims_lines
+             WHERE tenant_id = $1::text::uuid
+             ORDER BY length(extension_number), extension_number",
+            &[&tenant.as_str()],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| ImsLine {
+            extension: ExtensionId::from(row.get::<_, String>(0)),
+            impu: row.get(1),
+            msisdn: row.get(2),
+        })
+        .collect())
+}
+
+/// The IMS line of one extension, if it has one: what ringing that extension on an ISC call reaches.
+pub async fn for_extension(
+    database: &Database,
+    tenant: &TenantId,
+    extension: &str,
+) -> Result<Option<ImsLine>> {
+    if !is_uuid(tenant.as_str()) {
+        return Ok(None);
+    }
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT extension_number, impu, msisdn FROM ims_lines
+             WHERE tenant_id = $1::text::uuid AND extension_number = $2",
+            &[&tenant.as_str(), &extension],
+        )
+        .await?;
+    Ok(row.map(|row| ImsLine {
+        extension: ExtensionId::from(row.get::<_, String>(0)),
+        impu: row.get(1),
+        msisdn: row.get(2),
+    }))
+}
+
+/// The line a served user is, looked up by its SIP URI or by the number it names. `None` when no
+/// organisation has bound that identity, which is a served user this PBX does not serve.
+pub async fn served(database: &Database, identity: &ServedIdentity) -> Result<Option<ServedLine>> {
+    if identity.impu.is_none() && identity.msisdn.is_none() {
+        return Ok(None);
+    }
+    let connection = database.get().await?;
+    // The SIP URI first: it is the exact identity, and the number is the other spelling of it. Both
+    // columns are unique across the deployment, so either finds at most one line.
+    let row = connection
+        .query_opt(
+            "SELECT tenant_id::text, extension_number, impu, msisdn FROM ims_lines
+             WHERE impu = $1 OR msisdn = $2
+             ORDER BY (impu = $1) DESC NULLS LAST
+             LIMIT 1",
+            &[&identity.impu, &identity.msisdn],
+        )
+        .await?;
+    Ok(row.map(|row| ServedLine {
+        tenant: TenantId::new(row.get::<_, String>(0)),
+        extension: ExtensionId::from(row.get::<_, String>(1)),
+        impu: row.get(2),
+        msisdn: row.get(3),
+    }))
+}
+
+/// Bind an extension to an IMS public identity, replacing the binding it had. Operator-only, because
+/// the binding decides whose flow a stranger's call to that identity runs: an organisation that could
+/// claim any IMPU could take another organisation's calls.
+pub async fn bind(
+    database: &Database,
+    by: &SessionOperator,
+    tenant: &TenantId,
+    extension: &str,
+    line: &NewImsLine,
+) -> Result<ImsLine> {
+    if !is_uuid(tenant.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let impu = canonical_impu(&line.impu)?;
+    let msisdn = match line
+        .msisdn
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        Some(number) => Some(e164(number).ok_or_else(|| {
+            Error::Invalid(format!(
+                "{number:?} is not an E.164 number: give + and the full international number"
+            ))
+        })?),
+        None => ServedIdentity::parse(&impu).and_then(|identity| identity.msisdn),
+    };
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let exists: bool = transaction
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM extensions WHERE tenant_id = $1::text::uuid AND number = $2)",
+            &[&tenant.as_str(), &extension],
+        )
+        .await?
+        .get(0);
+    if !exists {
+        return Err(Error::NotFound("extension"));
+    }
+    transaction
+        .execute(
+            "INSERT INTO ims_lines (tenant_id, extension_number, impu, msisdn)
+             VALUES ($1::text::uuid, $2, $3, $4)
+             ON CONFLICT (tenant_id, extension_number)
+               DO UPDATE SET impu = excluded.impu, msisdn = excluded.msisdn",
+            &[&tenant.as_str(), &extension, &impu, &msisdn],
+        )
+        .await
+        .map_err(conflict_on_duplicate(|| {
+            format!("{impu} or its number is already another extension's IMS line")
+        }))?;
+    audit::record(
+        &transaction,
+        Some(tenant),
+        Actor::Operator(by),
+        "ims_line.bound",
+        &format!("{extension} {impu}"),
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(ImsLine {
+        extension: ExtensionId::from(extension.to_owned()),
+        impu,
+        msisdn,
+    })
+}
+
+/// Take an extension's IMS line away. The subscriber is untouched; calls for its identity are no longer
+/// this organisation's.
+pub async fn unbind(
+    database: &Database,
+    by: &SessionOperator,
+    tenant: &TenantId,
+    extension: &str,
+) -> Result<()> {
+    if !is_uuid(tenant.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let removed = transaction
+        .query_opt(
+            "DELETE FROM ims_lines WHERE tenant_id = $1::text::uuid AND extension_number = $2
+             RETURNING impu",
+            &[&tenant.as_str(), &extension],
+        )
+        .await?
+        .ok_or(Error::NotFound("IMS line"))?;
+    let impu: String = removed.get(0);
+    audit::record(
+        &transaction,
+        Some(tenant),
+        Actor::Operator(by),
+        "ims_line.unbound",
+        &format!("{extension} {impu}"),
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spellings_of_one_identity_reduce_to_one_canonical_uri() {
+        for spelling in [
+            "sip:+15550100@ims.example.test",
+            "<sip:+15550100@IMS.Example.Test>;sescase=term;regstate=reg",
+            "sips:+15550100@ims.example.test:5061;transport=tls",
+            "sip:+15550100;npdi@ims.example.test;user=phone",
+        ] {
+            assert_eq!(
+                canonical_impu(spelling).expect(spelling),
+                "sip:+15550100@ims.example.test",
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_sip_identity_is_refused() {
+        for text in [
+            "",
+            "tel:+15550100",
+            "sip:ims.example.test",
+            "sip:@ims.example.test",
+            "+15550100",
+            "mailto:someone@example.test",
+            "sip:a b@ims.example.test",
+        ] {
+            assert!(canonical_impu(text).is_err(), "{text:?} was accepted");
+        }
+        // The positive control: the same shape with a user part is an identity.
+        assert!(canonical_impu("sip:alice@ims.example.test").is_ok());
+    }
+
+    #[test]
+    fn a_tel_uri_and_a_telephone_number_sip_uri_name_the_same_number() {
+        assert_eq!(
+            ServedIdentity::parse("<tel:+1-555-0100;phone-context=ims.example.test>"),
+            Some(ServedIdentity {
+                impu: None,
+                msisdn: Some("+15550100".to_owned()),
+            })
+        );
+        assert_eq!(
+            ServedIdentity::parse("sip:+15550100@ims.example.test;user=phone"),
+            Some(ServedIdentity {
+                impu: Some("sip:+15550100@ims.example.test".to_owned()),
+                msisdn: Some("+15550100".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_name_identity_has_no_number_and_a_local_number_is_not_one() {
+        assert_eq!(
+            ServedIdentity::parse("sip:alice@ims.example.test")
+                .expect("an identity")
+                .msisdn,
+            None
+        );
+        // A number without its country code is somebody different in every country, so it never
+        // matches a stored E.164 number.
+        assert_eq!(ServedIdentity::parse("tel:5550100"), None);
+        assert_eq!(e164("+0123"), None);
+        assert_eq!(e164("+1"), None);
+        assert_eq!(e164("+15550100"), Some("+15550100".to_owned()));
+    }
+
+    #[test]
+    fn neither_a_sip_nor_a_tel_uri_is_any_identity() {
+        assert_eq!(ServedIdentity::parse("urn:service:sos"), None);
+        assert_eq!(ServedIdentity::parse("garbage"), None);
+    }
+}

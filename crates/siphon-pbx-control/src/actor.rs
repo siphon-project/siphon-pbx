@@ -27,11 +27,13 @@ use crate::clock::Clock;
 use siphon_pbx_flow::model::CallerId;
 
 use crate::control::{
-    CallControl, CallerOrigin, OutboundLeg, PresentedCaller, VerbError, WhenAnswered,
+    CallControl, CallerOrigin, OutboundLeg, PresentedCaller, RingTarget, VerbError, WhenAnswered,
 };
 use crate::diversion;
 use crate::history::CallHistory;
+use crate::ims::ImsSession;
 use crate::incoming::IncomingCall;
+use crate::incoming::SessionCase;
 use crate::mapping::{Action, translate};
 use crate::media_intent::{self, MediaIntents, Workspace};
 use crate::prompts::PromptSource;
@@ -268,6 +270,9 @@ pub enum Ending {
     LookupFailed,
     /// siphon-sip ended the call before its flow was looked up.
     EndedBeforeFlow,
+    /// A call an S-CSCF handed over that this PBX has nothing to do with, sent back to the S-CSCF
+    /// unchanged. siphon-sip owns it from there.
+    ContinuedSession,
     /// The call ran through its flow and ended like this.
     Flow(FlowEnding),
 }
@@ -407,12 +412,13 @@ pub async fn run(
             &number,
             handover.call.dialled_domain.as_deref(),
             source,
+            handover.call.isc.as_ref(),
             started_at,
         ) => resolution,
     };
     // Every field named, no `..`: what a resolution carries is what the call is set up from, so a field
     // added there has to be answered here rather than quietly dropped. One was, and nothing read it.
-    let (tenant, flow_id, version, flow, directory, caller_origin, caller_extension) =
+    let (tenant, flow_id, version, flow, directory, caller_origin, caller_extension, ims) =
         match resolution {
             Ok(Resolution::Live {
                 tenant,
@@ -422,6 +428,7 @@ pub async fn run(
                 directory,
                 caller,
                 caller_extension,
+                ims,
             }) => (
                 tenant,
                 flow_id,
@@ -430,7 +437,49 @@ pub async fn run(
                 directory,
                 caller,
                 caller_extension,
+                ims,
             ),
+            // Nothing for this PBX to do: the session goes back to the S-CSCF as it came. siphon-sip
+            // takes the call over with the `route`, so this actor is done with it either way. A refusal
+            // still has to answer the INVITE, and a 500 lets the S-CSCF's default handling decide.
+            Ok(Resolution::ContinueSession { onward }) => {
+                return match control.continue_session(onward).await {
+                    Ok(()) => {
+                        tracing::info!(sip_call_id, %number, "the call was handed back to the S-CSCF unchanged");
+                        CallSummary {
+                            ending: Ending::ContinuedSession,
+                            final_code: None,
+                            unsupported: Vec::new(),
+                        }
+                    }
+                    Err(VerbError::Gone) => CallSummary {
+                        ending: Ending::EndedBeforeFlow,
+                        final_code: None,
+                        unsupported: Vec::new(),
+                    },
+                    Err(error) => {
+                        tracing::error!(sip_call_id, %number, %error, "the call could not be handed back to the S-CSCF; refusing it 500");
+                        refuse(
+                            control,
+                            sip_call_id,
+                            500,
+                            "Server Internal Error",
+                            Ending::LookupFailed,
+                        )
+                        .await
+                    }
+                };
+            }
+            Ok(Resolution::IscWithoutReturnRoute) => {
+                return refuse(
+                    control,
+                    sip_call_id,
+                    500,
+                    "Server Internal Error",
+                    Ending::LookupFailed,
+                )
+                .await;
+            }
             Ok(Resolution::Unknown {
                 peer: Peer::Stranger,
             }) => {
@@ -522,6 +571,7 @@ pub async fn run(
         caller_name: handover.call.caller_name.clone(),
         diverted: handover.call.diverted.clone(),
         caller_origin,
+        ims,
         final_code: None,
         unsupported: Vec::new(),
     };
@@ -929,6 +979,9 @@ struct Calling<'a> {
     /// and anchors the call (one leg under one media profile) and when it places a call out or forwards
     /// it (two legs under one). See [`CallerOrigin`].
     caller_origin: CallerOrigin,
+    /// The IMS session this call belongs to, when an S-CSCF handed it over on ISC: every leg the flow
+    /// places for it goes back through the S-CSCF. See [`crate::ims`].
+    ims: Option<ImsSession>,
     final_code: Option<u16>,
     unsupported: Vec<&'static str>,
 }
@@ -1451,15 +1504,19 @@ impl Calling<'_> {
         match ended {
             // Created: its INVITE goes out next.
             None => {
+                // A registered phone's branch is named by its address-of-record; an IMS line's by the
+                // public identity it rang, which is the Request-URI the branch carries.
+                let extension_number = branch
+                    .aor
+                    .as_deref()
+                    .and_then(|aor| self.extension_dialled_at(aor))
+                    .or_else(|| self.extension_dialled_at(&branch.target))
+                    .map(|extension| extension.as_str().to_owned());
                 self.legs.created(siphon_pbx_core::calls::LegRecord {
                     leg_id,
                     sip_call_id: sip_call_id.clone(),
                     target: branch.target,
-                    extension_number: branch
-                        .aor
-                        .as_deref()
-                        .and_then(|aor| self.extension_dialled_at(aor))
-                        .map(|extension| extension.as_str().to_owned()),
+                    extension_number,
                     aor: branch.aor,
                     started_at: services.clock.now(),
                     ended: None,
@@ -1686,7 +1743,7 @@ impl Calling<'_> {
         match self
             .control
             .dial(
-                aors,
+                aors.into_iter().map(RingTarget::Aor).collect(),
                 ring_ms,
                 Vec::new(),
                 presented,
@@ -1999,6 +2056,55 @@ impl Calling<'_> {
         aors
     }
 
+    /// What to ring for each extension on a call an S-CSCF handed over: the extension's IMS line, back
+    /// through the S-CSCF, where it has one, and its phone registered here otherwise — which needs the
+    /// organisation's SIP domain, so an extension with neither is left out and said so.
+    async fn ims_ring_targets(
+        &self,
+        session: &ImsSession,
+        extensions: &[ExtensionId],
+        domain: Option<&str>,
+        services: &Services,
+        tenant: &TenantId,
+    ) -> Vec<(RingTarget, ExtensionId)> {
+        let mut rung = Vec::with_capacity(extensions.len());
+        for extension in extensions {
+            match services.resolver.ims_line(tenant, extension.as_str()).await {
+                Ok(Some(line)) => {
+                    rung.push((
+                        RingTarget::Ims(session.ring_leg(&line.impu)),
+                        extension.clone(),
+                    ));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    sip_call_id = self.sip_call_id,
+                    %error,
+                    extension = extension.as_str(),
+                    "an extension's IMS line could not be read; ringing its registered phone instead"
+                ),
+            }
+            match domain {
+                Some(domain) => {
+                    let aors = self
+                        .aors_for(std::slice::from_ref(extension), domain, services, tenant)
+                        .await;
+                    rung.extend(
+                        aors.into_iter()
+                            .map(|aor| (RingTarget::Aor(aor), extension.clone())),
+                    );
+                }
+                None => tracing::info!(
+                    sip_call_id = self.sip_call_id,
+                    extension = extension.as_str(),
+                    "an extension with no IMS line in an organisation with no SIP domain cannot be rung"
+                ),
+            }
+        }
+        rung
+    }
+
     /// Which extension an address-of-record was dialled for, as the ring recorded it.
     ///
     /// The control plane reports the registrar's own canonical form of the AoR, which need not be spelt
@@ -2081,6 +2187,11 @@ impl Calling<'_> {
         self.legs
             .answered_aor()
             .and_then(|aor| self.extension_dialled_at(aor))
+            .or_else(|| {
+                self.legs
+                    .answered_target()
+                    .and_then(|target| self.extension_dialled_at(target))
+            })
             .or_else(|| self.ringing.first())
             .cloned()
             .unwrap_or_else(|| ExtensionId::from(String::new()))
@@ -2554,23 +2665,82 @@ impl Calling<'_> {
                 targets,
                 timeout_ms,
             } => {
-                let domain = match self.sip_domain(tenant, executor, services, directory).await {
-                    Ok(domain) => domain,
-                    Err(step) => return step,
+                // On a call an S-CSCF handed over, an extension with an IMS line is rung through the
+                // S-CSCF and needs no SIP domain; only a phone registered here does. So the domain is
+                // only demanded of a call with no IMS session, exactly as before.
+                let (rung, domain) = match &self.ims {
+                    None => {
+                        let domain =
+                            match self.sip_domain(tenant, executor, services, directory).await {
+                                Ok(domain) => domain,
+                                Err(step) => return step,
+                            };
+                        let aors = self.aors_for(&targets, &domain, services, tenant).await;
+                        let rung: Vec<(RingTarget, ExtensionId)> = aors
+                            .into_iter()
+                            .map(RingTarget::Aor)
+                            .zip(targets.iter().cloned())
+                            .collect();
+                        (rung, Some(domain))
+                    }
+                    Some(session) => {
+                        let domain = match services.resolver.sip_domain(tenant).await {
+                            Ok(domain) => domain,
+                            Err(error) => {
+                                tracing::warn!(
+                                    sip_call_id = self.sip_call_id,
+                                    %error,
+                                    "the organisation's SIP domain could not be read; only its IMS \
+                                     lines can be rung"
+                                );
+                                None
+                            }
+                        };
+                        let rung = self
+                            .ims_ring_targets(
+                                session,
+                                &targets,
+                                domain.as_deref(),
+                                services,
+                                tenant,
+                            )
+                            .await;
+                        (rung, domain)
+                    }
                 };
-                let aors = self.aors_for(&targets, &domain, services, tenant).await;
-                // Which extension each address-of-record belongs to, so the branch that answers can be
-                // named by the phone that took it rather than by the first extension of the group.
-                self.dialled_at = aors.iter().cloned().zip(targets.iter().cloned()).collect();
+                // Which extension each target belongs to, so the branch that answers can be named by the
+                // phone that took it rather than by the first extension of the group.
+                self.dialled_at = rung
+                    .iter()
+                    .map(|(target, extension)| (target.key().to_owned(), extension.clone()))
+                    .collect();
+                let dialled = rung
+                    .iter()
+                    .map(|(target, _)| target.key())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let rung: Vec<RingTarget> = rung.into_iter().map(|(target, _)| target).collect();
                 self.ringing = targets;
                 self.placing_a_dial(Dialling::Ring);
-                let dialled = aors.join(", ");
                 let when_answered = self.when_answered();
-                let presented =
-                    PresentedCaller::at(&self.caller_number, &self.caller_name, &domain);
+                let presented = domain.as_deref().and_then(|domain| {
+                    PresentedCaller::at(&self.caller_number, &self.caller_name, domain)
+                });
+                if rung.is_empty() {
+                    tracing::info!(
+                        sip_call_id = self.sip_call_id,
+                        "none of the rung extensions has an IMS line or a SIP domain to be reached \
+                         at; taking the ring's unreachable port"
+                    );
+                    return Step::Restart(executor.handle(
+                        services.clock.now(),
+                        Event::RingUnavailable,
+                        directory,
+                    ));
+                }
                 match self
                     .control
-                    .dial(aors, timeout_ms, Vec::new(), presented, when_answered)
+                    .dial(rung, timeout_ms, Vec::new(), presented, when_answered)
                     .await
                 {
                     Ok(()) => Step::Next,
@@ -2615,6 +2785,44 @@ impl Calling<'_> {
                 caller_id,
                 timeout_ms,
             } => {
+                // An IMS line calling out leaves through the IMS, not through the block's trunks: the
+                // S-CSCF and its BGCF own the breakout, and the flow's part is the caller-ID policy the
+                // leg asserts. Only an originating session places a call out of its served user's own.
+                if let Some(session) = self
+                    .ims
+                    .as_ref()
+                    .filter(|session| session.session_case == SessionCase::Originating)
+                {
+                    let leg = session.outbound_leg(&number, &caller_id);
+                    self.placing_a_dial(Dialling::OutThroughTrunk);
+                    let when_answered = self.when_answered();
+                    return match self
+                        .control
+                        .dial(
+                            vec![RingTarget::Ims(leg)],
+                            timeout_ms,
+                            Vec::new(),
+                            None,
+                            when_answered,
+                        )
+                        .await
+                    {
+                        Ok(()) => Step::Next,
+                        Err(error) => {
+                            tracing::info!(
+                                sip_call_id = self.sip_call_id,
+                                %error,
+                                number,
+                                "the call could not be placed out through the IMS"
+                            );
+                            Step::Restart(executor.handle(
+                                services.clock.now(),
+                                Event::DialOutNoRoute,
+                                directory,
+                            ))
+                        }
+                    };
+                }
                 // The number a call out presents belongs to this organisation, so it is named
                 // in the organisation's own SIP domain rather than the carrier's host. Unknown, the
                 // branch falls back to naming it at the carrier, which is better than not at all.
@@ -2744,6 +2952,36 @@ impl Calling<'_> {
                         // desk phone reads whichever of the two it understands.
                         DiversionHeaders::Both,
                     );
+                    // On a call an S-CSCF handed over, an extension with an IMS line is diverted to through
+                    // the S-CSCF, carrying the same history a registered phone would get.
+                    let target = match &self.ims {
+                        Some(session) => {
+                            match services.resolver.ims_line(tenant, extension.as_str()).await {
+                                Ok(Some(line)) => {
+                                    let mut leg = session.ring_leg(&line.impu);
+                                    leg.headers.extend(headers.iter().cloned());
+                                    RingTarget::Ims(leg)
+                                }
+                                Ok(None) => RingTarget::Aor(aor),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        sip_call_id = self.sip_call_id,
+                                        %error,
+                                        extension = extension.as_str(),
+                                        "an extension's IMS line could not be read; diverting to its \
+                                         registered phone"
+                                    );
+                                    RingTarget::Aor(aor)
+                                }
+                            }
+                        }
+                        None => RingTarget::Aor(aor),
+                    };
+                    self.dialled_at = vec![(target.key().to_owned(), extension.clone())];
+                    let headers = match target {
+                        RingTarget::Ims(_) => Vec::new(),
+                        RingTarget::Aor(_) => headers,
+                    };
                     self.ringing = vec![extension];
                     self.placing_a_dial(Dialling::Divert);
                     let when_answered = self.when_answered();
@@ -2751,7 +2989,7 @@ impl Calling<'_> {
                         PresentedCaller::at(&self.caller_number, &self.caller_name, &domain);
                     match self
                         .control
-                        .dial(vec![aor], timeout_ms, headers, presented, when_answered)
+                        .dial(vec![target], timeout_ms, headers, presented, when_answered)
                         .await
                     {
                         Ok(()) => Step::Next,
@@ -4429,11 +4667,14 @@ mod tests {
         /// whose call it is being handed. The last is what decides whether the phone is rung at all: a
         /// connecting dial on a caller a prompt has answered is refused outright.
         Dial(
-            Vec<String>,
+            Vec<RingTarget>,
             Vec<(String, String)>,
             Option<PresentedCaller>,
             WhenAnswered,
         ),
+        /// A call handed back to the S-CSCF unchanged, and the one leg that does it: where it goes, the
+        /// route it goes through, and what it still asserts.
+        ContinueSession(crate::control::ImsLeg),
         /// The branches as the adapter built them, identity fields and all, where the caller is, and how
         /// the answer reaches it: what the dial verb carries is the whole point of a call out, the
         /// caller's origin decides the media profile both its legs are anchored under, and a call out
@@ -4703,11 +4944,26 @@ mod tests {
                 .collect()
         }
 
+        /// What each dial rang, by the key the control plane names its branches with: the
+        /// address-of-record of a registered phone, the Request-URI of an IMS line.
         fn dials(&self) -> Vec<Vec<String>> {
+            self.ring_targets()
+                .into_iter()
+                .map(|targets| {
+                    targets
+                        .iter()
+                        .map(|target| target.key().to_owned())
+                        .collect()
+                })
+                .collect()
+        }
+
+        /// Each dial's targets whole, an IMS line's route and identity included.
+        fn ring_targets(&self) -> Vec<Vec<RingTarget>> {
             self.verbs()
                 .into_iter()
                 .filter_map(|verb| match verb {
-                    Verb::Dial(aors, _headers, _presented, _when_answered) => Some(aors),
+                    Verb::Dial(targets, _headers, _presented, _when_answered) => Some(targets),
                     _ => None,
                 })
                 .collect()
@@ -5087,14 +5343,21 @@ mod tests {
 
         fn dial(
             &self,
-            aors: Vec<String>,
+            targets: Vec<RingTarget>,
             _timeout_ms: u64,
             headers: Vec<(String, String)>,
             presented: Option<PresentedCaller>,
             when_answered: WhenAnswered,
         ) -> VerbFuture<'_> {
-            self.record(Verb::Dial(aors, headers, presented, when_answered));
+            self.record(Verb::Dial(targets, headers, presented, when_answered));
             self.dial_result()
+        }
+
+        /// The call is siphon-sip's from here; nothing about it reaches this actor again, so nothing
+        /// follows.
+        fn continue_session(&self, onward: crate::control::ImsLeg) -> VerbFuture<'_> {
+            self.record(Verb::ContinueSession(onward));
+            Box::pin(async move { Ok(()) })
         }
     }
 
@@ -5444,6 +5707,10 @@ mod tests {
         UnknownFromAStranger,
         Fails,
         NeverAnswers,
+        /// An S-CSCF's call this PBX has nothing to do with, handed back through this leg.
+        ContinueSession(crate::control::ImsLeg),
+        /// An S-CSCF's call with no Route to send it back through.
+        IscWithoutReturnRoute,
     }
 
     struct FakeResolver {
@@ -5469,6 +5736,10 @@ mod tests {
         /// The organisation's published outbound flow, which is what routes a transfer to a number
         /// outside it. `None` is an organisation that publishes none.
         outbound_flow: Option<Flow>,
+        /// The IMS session the resolution carries: a call an S-CSCF handed over.
+        ims: Option<ImsSession>,
+        /// Which extensions have an IMS line, and its public identity.
+        ims_lines: Vec<(&'static str, &'static str)>,
     }
 
     impl FakeResolver {
@@ -5487,7 +5758,22 @@ mod tests {
                 caller_extension: None,
                 voice_bots: Vec::new(),
                 outbound_flow: None,
+                ims: None,
+                ims_lines: Vec::new(),
             }
+        }
+
+        /// An S-CSCF handed the call over on ISC for this session.
+        fn handed_over_by_the_s_cscf(mut self, session: ImsSession) -> Self {
+            self.caller = CallerOrigin::Elsewhere;
+            self.ims = Some(session);
+            self
+        }
+
+        /// These extensions are reached through the IMS, at these public identities.
+        fn with_ims_lines(mut self, lines: &[(&'static str, &'static str)]) -> Self {
+            self.ims_lines = lines.to_vec();
+            self
         }
 
         /// The organisation publishes this flow for the calls its own phones place, which is also what
@@ -5608,11 +5894,29 @@ mod tests {
             })
         }
 
+        fn ims_line<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            extension: &'a str,
+        ) -> crate::resolve::ImsLineFuture<'a> {
+            let line = self
+                .ims_lines
+                .iter()
+                .find(|(number, _)| *number == extension)
+                .map(|(number, impu)| siphon_pbx_core::ims_lines::ImsLine {
+                    extension: ExtensionId::from(*number),
+                    impu: (*impu).to_owned(),
+                    msisdn: None,
+                });
+            Box::pin(async move { Ok(line) })
+        }
+
         fn resolve<'a>(
             &'a self,
             number: &'a str,
             _domain: Option<&'a str>,
             _source: crate::incoming::CallSource<'a>,
+            _isc: Option<&'a crate::incoming::IscRequest>,
             _now: jiff::Timestamp,
         ) -> ResolveFuture<'a> {
             Box::pin(async move {
@@ -5625,6 +5929,7 @@ mod tests {
                         directory: Arc::new(directory()),
                         caller: self.caller,
                         caller_extension: self.caller_extension.clone(),
+                        ims: self.ims.clone(),
                     }),
                     // A synthesised internal-ring flow: no stored flow, so no id and version 0.
                     Lookup::Synthesised(flow) => Ok(Resolution::Live {
@@ -5635,6 +5940,7 @@ mod tests {
                         directory: Arc::new(directory()),
                         caller: self.caller,
                         caller_extension: self.caller_extension.clone(),
+                        ims: self.ims.clone(),
                     }),
                     Lookup::Unknown => Ok(Resolution::Unknown { peer: Peer::Known }),
                     Lookup::UnknownFromAStranger => Ok(Resolution::Unknown {
@@ -5646,6 +5952,10 @@ mod tests {
                     Lookup::NeverAnswers => {
                         std::future::pending::<Result<Resolution, siphon_pbx_core::Error>>().await
                     }
+                    Lookup::ContinueSession(onward) => Ok(Resolution::ContinueSession {
+                        onward: onward.clone(),
+                    }),
+                    Lookup::IscWithoutReturnRoute => Ok(Resolution::IscWithoutReturnRoute),
                 }
             })
         }
@@ -7886,6 +8196,7 @@ mod tests {
                 source: None,
                 source_address: None,
                 diverted: diversion::Received::default(),
+                isc: None,
             },
         }
     }
@@ -10917,5 +11228,264 @@ mod tests {
             }
         );
         assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    // ── calls an S-CSCF handed over on ISC ──────────────────────────────────────────────────────────
+
+    /// The S-CSCF's own Route entry, original dialog identifier and all.
+    const ISC_ROUTE: &str = "<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>";
+    const SERVED_IMPU: &str = "sip:+15550101@ims.example.test";
+    const COLLEAGUE_IMPU: &str = "sip:+15550102@ims.example.test";
+    const CALLER_IMPU: &str = "sip:+15550142@ims.example.test";
+
+    fn ims_session(session_case: SessionCase) -> ImsSession {
+        ImsSession::new(
+            &crate::incoming::IscRequest {
+                served_user: SERVED_IMPU.to_owned(),
+                session_case,
+                return_route: vec![ISC_ROUTE.to_owned()],
+                asserted_identity: Some(match session_case {
+                    SessionCase::Originating => SERVED_IMPU.to_owned(),
+                    SessionCase::Terminating => CALLER_IMPU.to_owned(),
+                }),
+                charging_vector: Some("icid-value=abc123".to_owned()),
+                request_uri: format!("{SERVED_IMPU};user=phone"),
+            },
+            ExtensionId::from("201"),
+            SERVED_IMPU.to_owned(),
+            Some("ims.example.test".to_owned()),
+        )
+    }
+
+    fn ims_leg(uri: &str, asserted: &str) -> crate::control::ImsLeg {
+        crate::control::ImsLeg {
+            uri: uri.to_owned(),
+            route: vec![ISC_ROUTE.to_owned()],
+            p_asserted_identity: Some(asserted.to_owned()),
+            headers: vec![(
+                "P-Charging-Vector".to_owned(),
+                "icid-value=abc123".to_owned(),
+            )],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_terminating_call_rings_the_served_users_ims_line_back_through_the_s_cscf() {
+        // The organisation has no SIP domain at all: nothing registers here, so ringing an IMS line must
+        // not need one. The positive control for that is the next test, where the same flow without an
+        // IMS session does need it.
+        let finished = run_call_with(
+            FakeResolver::without_sip_domain(Lookup::Synthesised(ring_flow()))
+                .handed_over_by_the_s_cscf(ims_session(SessionCase::Terminating))
+                .with_ims_lines(&[("201", SERVED_IMPU)]),
+            handover(Some("+15550101")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let control = finished.verbs.iter().find_map(|verb| match verb {
+            Verb::Dial(targets, headers, presented, when_answered) => Some((
+                targets.clone(),
+                headers.clone(),
+                presented.clone(),
+                *when_answered,
+            )),
+            _ => None,
+        });
+        assert_eq!(
+            control,
+            Some((
+                vec![RingTarget::Ims(ims_leg(SERVED_IMPU, CALLER_IMPU))],
+                Vec::new(),
+                None,
+                WhenAnswered::ConnectTheWaitingCaller,
+            )),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    #[tokio::test]
+    async fn without_an_ims_session_the_same_ring_still_needs_the_organisations_sip_domain() {
+        let finished = run_call_with(
+            FakeResolver::without_sip_domain(Lookup::Synthesised(ring_flow()))
+                .with_ims_lines(&[("201", SERVED_IMPU)]),
+            handover(Some("201")),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(finished.dials.is_empty(), "{:?}", finished.verbs);
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::FlowError));
+    }
+
+    #[tokio::test]
+    async fn an_originating_short_dial_rings_the_colleagues_ims_line_as_the_served_user() {
+        let mut flow = auto_ring_flow_for("202");
+        flow.name = "Extension 202".to_owned();
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Synthesised(flow))
+                .handed_over_by_the_s_cscf(ims_session(SessionCase::Originating))
+                .with_ims_lines(&[("201", SERVED_IMPU), ("202", COLLEAGUE_IMPU)]),
+            handover(Some("202")),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let rung: Vec<Vec<RingTarget>> = finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::Dial(targets, ..) => Some(targets.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rung,
+            [vec![RingTarget::Ims(ims_leg(COLLEAGUE_IMPU, SERVED_IMPU))]],
+            "the colleague is rung through the S-CSCF and shown who dialled them"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_extension_with_no_ims_line_is_rung_at_its_registered_phone_beside_the_ims_lines() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Synthesised(ring_group(&["201", "202"])))
+                .handed_over_by_the_s_cscf(ims_session(SessionCase::Terminating))
+                .with_ims_lines(&[("201", SERVED_IMPU)]),
+            handover(Some("+15550101")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.dials,
+            [vec![
+                SERVED_IMPU.to_owned(),
+                "sip:202@office.test".to_owned()
+            ]]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_originating_call_out_leaves_through_the_s_cscf_presenting_the_company_number() {
+        let flow = dial_out_flow(CallerId::Fixed {
+            number: "+15550100".to_owned(),
+        });
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(flow))
+                .handed_over_by_the_s_cscf(ims_session(SessionCase::Originating)),
+            handover(Some("+15550199")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished.dials_out.is_empty(),
+            "an IMS line's call out does not go through the block's trunks: {:?}",
+            finished.dials_out
+        );
+        let rung: Vec<Vec<RingTarget>> = finished
+            .verbs
+            .iter()
+            .filter_map(|verb| match verb {
+                Verb::Dial(targets, ..) => Some(targets.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rung,
+            [vec![RingTarget::Ims(ims_leg(
+                "sip:+15550199@ims.example.test;user=phone",
+                "sip:+15550100@ims.example.test;user=phone",
+            ))]]
+        );
+        let [record] = finished.records.as_slice() else {
+            panic!("expected one record, got {:?}", finished.records);
+        };
+        assert!(
+            matches!(record.outcome, Outcome::HungUp { .. }),
+            "the call out's no-answer port was taken, so its outcome reached the flow as a call out's: {:?}",
+            record.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminating_ims_call_nobody_answers_reaches_the_extensions_mailbox() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Synthesised(auto_ring_flow_for("201")))
+                .handed_over_by_the_s_cscf(ims_session(SessionCase::Terminating))
+                .with_ims_lines(&[("201", SERVED_IMPU)]),
+            handover(Some("+15550101")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::VoicemailLeft),
+            "{:?}",
+            finished.verbs
+        );
+        // The mailbox answers the caller from the S-CSCF, which signals an address its media really
+        // comes from: the strict gate, not a phone's.
+        assert!(
+            finished
+                .verbs
+                .contains(&Verb::Answer(CallerOrigin::Elsewhere)),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_this_pbx_does_not_serve_is_handed_back_and_never_refused() {
+        let onward = ims_leg(&format!("{SERVED_IMPU};user=phone"), CALLER_IMPU);
+        let finished = run_call(
+            Lookup::ContinueSession(onward.clone()),
+            handover(Some("+15550101")),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.verbs, [Verb::ContinueSession(onward)]);
+        assert!(finished.rejects.is_empty());
+        assert!(
+            finished.records.is_empty(),
+            "nothing ran, so nothing is recorded"
+        );
+        assert_eq!(finished.summary.ending, Ending::ContinuedSession);
+    }
+
+    #[tokio::test]
+    async fn an_s_cscf_call_with_no_way_back_is_refused_500_for_the_s_cscf_to_handle() {
+        let finished = run_call(
+            Lookup::IscWithoutReturnRoute,
+            handover(Some("+15550101")),
+            Plan::default(),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.rejects, [(500, "Server Internal Error")]);
+    }
+
+    /// An internal-ring flow for `number`, as the resolver synthesises it, against the test directory.
+    fn auto_ring_flow_for(number: &str) -> Flow {
+        crate::resolve::auto_ring_flow(number, &directory())
     }
 }

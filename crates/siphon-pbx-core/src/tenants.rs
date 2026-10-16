@@ -24,6 +24,10 @@ pub struct Tenant {
     pub hostnames: Vec<Hostname>,
     /// The realm its phones register in, once the operator has given it one.
     pub sip_domain: Option<Hostname>,
+    /// The IMS home domain its public identities are in, when it is served through an IMS core. What an
+    /// IMS URI the PBX builds for it is written in: a company number presented on a call going out, and
+    /// a number dialled out. See `crate::ims_lines`.
+    pub ims_domain: Option<Hostname>,
     /// Whether its first administrator has an account. Until then it takes an invite.
     pub has_administrator: bool,
     pub open_invite: Option<OpenInvite>,
@@ -43,7 +47,7 @@ const SELECT_TENANTS: &str = "SELECT tenants.id::text, tenants.name, tenants.tim
               WHERE tenant_hostnames.tenant_id = tenants.id
               ORDER BY tenant_hostnames.created_at, tenant_hostnames.hostname),
         EXISTS (SELECT 1 FROM users WHERE users.tenant_id = tenants.id),
-        tenant_invites.email, tenant_invites.expires_at, tenants.sip_domain
+        tenant_invites.email, tenant_invites.expires_at, tenants.sip_domain, tenants.ims_domain
     FROM tenants
     LEFT JOIN tenant_invites ON tenant_invites.tenant_id = tenants.id
         AND tenant_invites.accepted_at IS NULL AND tenant_invites.expires_at > now()";
@@ -192,6 +196,70 @@ pub async fn set_sip_domain(
     Ok(())
 }
 
+/// An organisation's IMS home domain, for writing an IMS URI of its own. `None` when it has none.
+pub async fn ims_domain(database: &Database, id: &TenantId) -> Result<Option<String>> {
+    if !is_uuid(id.as_str()) {
+        return Ok(None);
+    }
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT ims_domain FROM tenants WHERE id = $1::text::uuid",
+            &[&id.as_str()],
+        )
+        .await?;
+    Ok(row.and_then(|row| row.get::<_, Option<String>>(0)))
+}
+
+/// Give an organisation the IMS home domain its public identities are in, or take it away with `None`.
+/// Unlike a SIP domain it may be shared: several organisations can live in the operator's own IMS
+/// domain, told apart by their public identities, which `crate::ims_lines` keeps unique.
+pub async fn set_ims_domain(
+    database: &Database,
+    by: &SessionOperator,
+    id: &TenantId,
+    domain: Option<&Hostname>,
+) -> Result<()> {
+    if let Some(domain) = domain
+        && domain.is_ip_address()
+    {
+        return Err(Error::Invalid(format!(
+            "{domain} is an IP address; an IMS domain is a name"
+        )));
+    }
+    if !is_uuid(id.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let previous: Option<String> = transaction
+        .query_opt(
+            "SELECT ims_domain FROM tenants WHERE id = $1::text::uuid FOR UPDATE",
+            &[&id.as_str()],
+        )
+        .await?
+        .ok_or(Error::NotFound("organisation"))?
+        .get(0);
+    let next = domain.map(Hostname::as_str);
+    if previous.as_deref() == next {
+        return Ok(());
+    }
+    transaction
+        .execute(
+            "UPDATE tenants SET ims_domain = $2 WHERE id = $1::text::uuid",
+            &[&id.as_str(), &next],
+        )
+        .await?;
+    let (action, subject) = match (next, previous.as_deref()) {
+        (Some(domain), _) => ("ims_domain.set", domain),
+        (None, Some(previous)) => ("ims_domain.cleared", previous),
+        (None, None) => ("ims_domain.cleared", ""),
+    };
+    audit::record(&transaction, Some(id), Actor::Operator(by), action, subject).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 fn tenant(row: &Row) -> Result<Tenant> {
     let open_invite = match (
         row.get::<_, Option<String>>(5),
@@ -215,6 +283,7 @@ fn tenant(row: &Row) -> Result<Tenant> {
             .map(Hostname::from_stored)
             .collect(),
         sip_domain: row.get::<_, Option<String>>(7).map(Hostname::from_stored),
+        ims_domain: row.get::<_, Option<String>>(8).map(Hostname::from_stored),
         has_administrator: row.get(4),
         open_invite,
     })

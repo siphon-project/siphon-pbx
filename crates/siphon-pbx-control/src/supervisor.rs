@@ -241,6 +241,7 @@ fn outcome_of(ending: Ending) -> CallOutcome {
         Ending::Dropped => CallOutcome::Dropped,
         Ending::LookupFailed => CallOutcome::LookupFailed,
         Ending::EndedBeforeFlow => CallOutcome::EndedBeforeFlow,
+        Ending::ContinuedSession => CallOutcome::ContinuedSession,
         Ending::Flow(FlowEnding::HungUp) => CallOutcome::HungUp,
         Ending::Flow(FlowEnding::CallerHungUp) => CallOutcome::CallerHungUp,
         Ending::Flow(FlowEnding::FlowError) => CallOutcome::FlowError,
@@ -339,6 +340,7 @@ mod tests {
             (Ending::UnknownNumber, CallOutcome::UnknownNumber),
             (Ending::LookupFailed, CallOutcome::LookupFailed),
             (Ending::EndedBeforeFlow, CallOutcome::EndedBeforeFlow),
+            (Ending::ContinuedSession, CallOutcome::ContinuedSession),
             (Ending::Flow(FlowEnding::HungUp), CallOutcome::HungUp),
             (
                 Ending::Flow(FlowEnding::CallerHungUp),

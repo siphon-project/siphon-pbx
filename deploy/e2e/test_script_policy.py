@@ -215,15 +215,20 @@ def request(
     to_tag=None,
     credentialed=True,
     subscriber=None,
+    served_user=None,
 ):
     """A SUBSCRIBE. `extension` is the resource asked for; `subscriber` is who the digest proved.
 
     They are the same for message-waiting, where a phone may only watch its own mailbox. A busy lamp
     exists to watch somebody else, so they differ there and the two must not be conflated.
+
+    `served_user` is the `P-Served-User` an S-CSCF sends with a SUBSCRIBE it hands over on ISC.
     """
     headers = {"Event": event, "Expires": expires, "Accept": accept}
     if credentialed:
         headers["Authorization"] = 'Digest username="201"'
+    if served_user is not None:
+        headers["P-Served-User"] = served_user
     return SimpleNamespace(
         to_uri=SimpleNamespace(user=extension, host=realm),
         auth_user=extension if subscriber is None else subscriber,
@@ -507,6 +512,97 @@ class Subscriptions(unittest.IsolatedAsyncioTestCase):
             message = await self.subscribe(**broken)
             message.reply.assert_called_once_with(404, "Not Found")
             self.assertEqual(self.exchange.sent, [])
+
+
+class ImsSubscriptions(unittest.IsolatedAsyncioTestCase):
+    """A message-summary SUBSCRIBE an S-CSCF handed over on ISC: no digest, the trust is siphon-pbx's."""
+
+    SERVED = "<sip:+15550101@ims.example.test>;sescase=orig;regstate=reg"
+    ORGANISATION = "0b6c3f5e-2a4d-4e0f-9a4b-1c2d3e4f5a6b"
+
+    def setUp(self):
+        warnings.filterwarnings("error", message="coroutine .* was never awaited")
+        self.script = Script()
+        self.policy = self.script.module
+        self.handle = Handle()
+        self.script.siphon.proxy.subscribe_state.accept.return_value = self.handle
+        self.exchange = self.script.exchange
+        self.exchange.answers[self.policy.IMS_SUMMARY_PATH] = Answer(
+            200,
+            {
+                "organisation": self.ORGANISATION,
+                "realm": "ims.example.test",
+                "extension": "201",
+                "body": summary_body(1, 0, realm="ims.example.test"),
+                "content_type": SUMMARY_TYPE,
+            },
+        )
+        self.exchange.answers[self.policy.SUBSCRIBED_PATH] = Answer(204)
+        self.exchange.answers[self.policy.ENDED_PATH] = Answer(204)
+
+    def tearDown(self):
+        warnings.resetwarnings()
+
+    async def subscribe(self, **arguments):
+        message = request(
+            extension="+15550101",
+            realm="ims.example.test",
+            credentialed=False,
+            served_user=self.SERVED,
+            **arguments,
+        )
+        message.source_ip = "192.0.2.30"
+        await self.policy.subscribe(message)
+        return message
+
+    async def test_an_s_cscf_subscription_is_asked_about_without_a_digest_and_recorded_for_its_organisation(
+        self,
+    ):
+        await self.subscribe()
+        self.script.siphon.auth.require_digest.assert_not_awaited()
+        self.assertEqual(
+            self.exchange.paths(), [self.policy.IMS_SUMMARY_PATH, self.policy.SUBSCRIBED_PATH]
+        )
+        self.assertEqual(
+            self.exchange.payload(self.policy.IMS_SUMMARY_PATH),
+            {
+                "source": "192.0.2.30",
+                "served_user": self.SERVED,
+                "resource": "sip:+15550101@ims.example.test",
+            },
+        )
+        self.assertEqual(
+            self.exchange.payload(self.policy.SUBSCRIBED_PATH),
+            {
+                "realm": "ims.example.test",
+                "organisation": self.ORGANISATION,
+                "extension": "201",
+                "dialog": "7f3a9c",
+                "expires_secs": 300,
+            },
+        )
+        self.handle.notify.assert_awaited_once_with(
+            body=summary_body(1, 0, realm="ims.example.test"), content_type=SUMMARY_TYPE
+        )
+
+    async def test_what_siphon_pbx_refuses_is_refused_and_never_accepted(self):
+        for status, reply in ((403, (403, "Forbidden")), (404, (404, "Not Found"))):
+            self.exchange.answers[self.policy.IMS_SUMMARY_PATH] = Answer(status)
+            message = await self.subscribe()
+            message.reply.assert_called_once_with(*reply)
+        self.script.siphon.proxy.subscribe_state.accept.assert_not_called()
+
+    async def test_an_ims_unsubscribe_is_forgotten_under_its_organisation(self):
+        await self.subscribe(expires="0")
+        self.assertEqual(
+            self.exchange.payload(self.policy.ENDED_PATH),
+            {
+                "realm": "ims.example.test",
+                "organisation": self.ORGANISATION,
+                "extension": "201",
+                "dialog": "7f3a9c",
+            },
+        )
 
 
 class Pushes(unittest.IsolatedAsyncioTestCase):

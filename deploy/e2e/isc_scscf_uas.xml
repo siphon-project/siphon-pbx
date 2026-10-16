@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  The S-CSCF's receiving side: what siphon-pbx sends back into the IMS for a call it was handed on ISC
+  arrives here, because the S-CSCF's own Route entry in isc_invite_uac.xml points at this port. It checks
+  the four things that make the leg a continuation of the session rather than a new call, then answers
+  with plain RTP the way an IMS endpoint behind the core would, and takes the BYE.
+
+  ims.sh writes the expectations over the placeholders, each a regular expression:
+
+    EXPECT_REQUEST_LINE    the Request-URI: the public identity rung, or the number dialled out
+    EXPECT_ODI             the original dialog identifier, which only the S-CSCF's own Route entry carries
+    EXPECT_ASSERTED        the identity asserted to the core: the caller, the served user or the company
+    EXPECT_ICID            the charging identifier, so the session is charged once across its legs
+
+  A check that fails fails this SIPp's exit status, which the harness reads (phone_passed).
+-->
+<scenario name="The S-CSCF receives the leg siphon-pbx sends back">
+
+  <recv request="INVITE" timeout="60000">
+    <action>
+      <ereg regexp="EXPECT_REQUEST_LINE" search_in="msg" check_it="true" assign_to="request_line" />
+      <ereg regexp="odi=EXPECT_ODI" search_in="hdr" header="Route:" check_it="true" assign_to="route" />
+      <ereg regexp="EXPECT_ASSERTED" search_in="hdr" header="P-Asserted-Identity:" check_it="true"
+            assign_to="asserted" />
+      <ereg regexp="icid-value=EXPECT_ICID" search_in="hdr" header="P-Charging-Vector:" check_it="true"
+            assign_to="icid" />
+      <log message="leg back into the IMS: [$request_line] route [$route] asserted [$asserted] [$icid]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 180 Ringing
+[last_Via:]
+[last_From:]
+[last_To:];tag=scscf[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=scscf[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=callee 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv request="ACK" timeout="30000" />
+
+  <recv request="BYE" timeout="60000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+</scenario>

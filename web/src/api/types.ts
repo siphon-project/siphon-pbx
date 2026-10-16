@@ -342,8 +342,19 @@ export interface OrganisationRecord extends Organisation {
   hostnames: string[];
   /** The realm the organisation's phones register in, once the operator has given it one. */
   sip_domain: string | null;
+  /** The IMS home domain its public identities are in, when it is served through an IMS core. */
+  ims_domain: string | null;
   has_administrator: boolean;
   open_invite: OpenInvite | null;
+}
+
+/** An extension reached through an IMS core: the public identity the S-CSCF hands its calls over for. */
+export interface ImsLine {
+  extension: string;
+  /** In the canonical form the server stores: `sip:`, the user part, the lower-cased host. */
+  impu: string;
+  /** The subscriber's E.164 number, when it has one. */
+  msisdn: string | null;
 }
 
 /** An invite just issued. The link carries its token and is shown this once. */

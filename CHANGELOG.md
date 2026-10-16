@@ -8,6 +8,18 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **siphon-pbx as an application server in an IMS core.** A call an S-CSCF hands over on ISC, from an
+  address in `isc.trusted_sources` (`SIPHON_PBX_ISC_TRUSTED_SOURCES`), runs the flow of the organisation
+  whose extension the `P-Served-User` is: a terminating call enters the flow for the user's own number or
+  rings the extension, and an originating one is read as a desk phone's dialling (a colleague's extension,
+  a feature code, the outbound flow). Every leg goes back through the S-CSCF with its Route and original
+  dialog identifier, asserting the caller (or the company number on a call out) and keeping the charging
+  vector. An operator binds an extension to an IMS public identity and gives the organisation an IMS
+  domain (`/api/v1/operator/organisations/{id}/ims-lines`, `/ims-domain`, and the organisation page).
+  A served user nobody has bound is refused `404`, or sent back unchanged with
+  `isc.unknown_served_user: continue`. An IMS phone's message-waiting subscription is served through the
+  S-CSCF. Needs siphon-sip with a route set on a control-plane `dial` and `route` target. Migration 0053 is
+  expanding.
 - **`siphon-pbx brand apply <dir> --as <operator email> [--check]`**, and the compose stack's `brand-apply`
   one-shot, which `up` never starts: the brand set from `brand.yaml` and the files beside it, for
   configuration management. A key left out keeps its value and `null` clears one that may be empty. Every

@@ -11,6 +11,7 @@ pub mod clock;
 pub mod control;
 pub mod diversion;
 pub mod history;
+pub mod ims;
 pub mod incoming;
 pub mod legs;
 pub mod live;

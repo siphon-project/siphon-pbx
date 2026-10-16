@@ -12,8 +12,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use siphon_pbx_core::config::UnknownServedUser;
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::hostnames::Hostname;
+use siphon_pbx_core::ims_lines::{self, ImsLine, ServedIdentity};
 use siphon_pbx_core::trunk_hosts::TrunkHosts;
 use siphon_pbx_core::voice_bots::VoiceRuntime;
 use siphon_pbx_core::{
@@ -28,8 +30,9 @@ use siphon_pbx_flow::model::{
 };
 
 // `CallerOrigin` lives with the control plane, because that is where it is acted on.
-use crate::control::CallerOrigin;
-use crate::incoming::CallSource;
+use crate::control::{CallerOrigin, ImsLeg};
+use crate::ims::{ImsSession, continue_leg};
+use crate::incoming::{CallSource, IscRequest, SessionCase};
 
 /// How long a directly-dialled extension rings before the call gives up.
 const AUTO_RING_SECS: u16 = 30;
@@ -58,10 +61,39 @@ pub enum Resolution {
         /// still a registered phone to the media gate, but its extension number means nothing here, and
         /// recording it would hand the call to whoever holds the same number in this organisation.
         caller_extension: Option<ExtensionId>,
+        /// The IMS session the call belongs to, when an S-CSCF handed it over on ISC for a served user
+        /// one of this organisation's extensions is. Every leg the flow places for it goes back through
+        /// the S-CSCF; see [`crate::ims`].
+        ims: Option<ImsSession>,
     },
     /// No flow claims the number and it is not an extension to ring. How the call ends depends on
     /// who placed it.
     Unknown { peer: Peer },
+    /// A call an S-CSCF handed over that this PBX has nothing to do with, sent back unchanged so the
+    /// session goes on as if the PBX were not in its path: a served user nobody has bound under the
+    /// `continue` setting, or an originating call to a number nothing here claims, for an organisation
+    /// with no outbound flow to apply.
+    ContinueSession { onward: ImsLeg },
+    /// A call an S-CSCF handed over that cannot be sent back at all: it carries no Route below the one
+    /// that brought it here, so there is no session to continue. Refused rather than guessed at; the
+    /// S-CSCF's default handling decides what the caller gets.
+    IscWithoutReturnRoute,
+}
+
+/// How a call handed over on ISC is treated, from the process configuration.
+#[derive(Debug, Clone, Default)]
+pub struct IscPolicy {
+    /// The networks an S-CSCF sends from. A `P-Served-User` from anywhere else is ignored.
+    pub trusted: Vec<trunks::SourceNetwork>,
+    pub unknown_served_user: UnknownServedUser,
+}
+
+impl IscPolicy {
+    /// Whether a call from `address` is one an S-CSCF handed over. A call whose source the handover did
+    /// not give is not: the trust is in the address, and there is none to check.
+    pub fn trusts(&self, address: Option<std::net::IpAddr>) -> bool {
+        address.is_some_and(|address| self.trusted.iter().any(|network| network.contains(address)))
+    }
 }
 
 /// Whether a call siphon-pbx cannot route came from somewhere it has a relationship with.
@@ -109,6 +141,10 @@ pub type VoiceBotFuture<'a> = Pin<
             + 'a,
     >,
 >;
+
+/// An extension's IMS line, once it has been looked up.
+pub type ImsLineFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<ImsLine>, siphon_pbx_core::Error>> + Send + 'a>>;
 
 /// Where a trunk's calls are sent, once it has been looked up.
 pub type TrunkRouteFuture<'a> =
@@ -162,13 +198,21 @@ pub trait FlowResolver: Send + Sync + 'static {
     /// The flow `number` enters, with the directory as it stands at `now`. `domain` is the host part
     /// of the Request-URI (the organisation the call was placed to), used to ring an internal
     /// extension when no stored flow claims the number.
+    ///
+    /// `isc` is what the INVITE says about being handed over by an S-CSCF. It counts only when the call
+    /// came from one of the configured S-CSCF sources; then the served user, not the source, says which
+    /// organisation the call is for.
     fn resolve<'a>(
         &'a self,
         number: &'a str,
         domain: Option<&'a str>,
         source: CallSource<'a>,
+        isc: Option<&'a IscRequest>,
         now: Timestamp,
     ) -> ResolveFuture<'a>;
+    /// The IMS line of one of the organisation's extensions, if it has one: what ringing that extension
+    /// reaches on a call an S-CSCF handed over.
+    fn ims_line<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> ImsLineFuture<'a>;
     /// Whether a call's source is a peer the system has a relationship with, for a call that cannot
     /// be routed at all and so never reaches [`Self::resolve`] — one that dials no number. A
     /// resolution carries the same answer in [`Resolution::Unknown`], settled there without a second
@@ -239,6 +283,8 @@ pub struct DatabaseResolver {
     /// overlay is not deployed, and then a bot of that kind cannot be reached at all — which is a refusal
     /// naming what is missing rather than a bot that looks configured.
     voice_runtime: Option<Arc<VoiceRuntime>>,
+    /// Who may hand calls over on ISC, and what an unknown served user's call becomes.
+    isc: IscPolicy,
 }
 
 impl DatabaseResolver {
@@ -246,11 +292,171 @@ impl DatabaseResolver {
         database: Database,
         trunk_hosts: Arc<TrunkHosts>,
         voice_runtime: Option<Arc<VoiceRuntime>>,
+        isc: IscPolicy,
     ) -> Self {
         Self {
             database,
             trunk_hosts,
             voice_runtime,
+            isc,
+        }
+    }
+
+    /// A call an S-CSCF handed over: the served user says which organisation and extension it is for,
+    /// and the session case which side of the call that extension is on.
+    ///
+    /// **Terminating:** the extension is being called. The flow is the one the organisation published for
+    /// the user's own number (their MSISDN is their DDI), and without one the extension is rung — which,
+    /// on its IMS line, rings every device the S-CSCF holds a registration for.
+    ///
+    /// **Originating:** the extension is calling. The dialled number is read the way a registered desk
+    /// phone's is — a feature code, a number a flow claims, a colleague's extension — and anything else
+    /// goes out through the organisation's outbound flow, whose caller-ID policy is then what the call
+    /// presents. An organisation with no outbound flow has no policy to apply, so the session goes on
+    /// unchanged rather than leaving a mobile unable to call out at all.
+    async fn resolve_isc(
+        &self,
+        number: &str,
+        request: &IscRequest,
+        now: Timestamp,
+    ) -> Result<Resolution, siphon_pbx_core::Error> {
+        if request.return_route.is_empty() {
+            tracing::error!(
+                served_user = request.served_user,
+                "an S-CSCF handed a call over with no Route below this server's own, so it cannot be \
+                 sent back; refusing it"
+            );
+            return Ok(Resolution::IscWithoutReturnRoute);
+        }
+        let line = match ServedIdentity::parse(&request.served_user) {
+            Some(identity) => ims_lines::served(&self.database, &identity).await?,
+            None => None,
+        };
+        let Some(line) = line else {
+            tracing::info!(
+                served_user = request.served_user,
+                policy = ?self.isc.unknown_served_user,
+                "an S-CSCF handed over a call for a served user no organisation has an IMS line for"
+            );
+            return Ok(match self.isc.unknown_served_user {
+                UnknownServedUser::Reject => Resolution::Unknown { peer: Peer::Known },
+                UnknownServedUser::Continue => Resolution::ContinueSession {
+                    onward: continue_leg(request),
+                },
+            });
+        };
+        let ims_domain = tenants::ims_domain(&self.database, &line.tenant).await?;
+        let session = ImsSession::new(
+            request,
+            line.extension.clone(),
+            line.impu.clone(),
+            ims_domain,
+        );
+        let tenant = line.tenant;
+        let directory = directory::load(&self.database, &tenant, now).await?;
+        match request.session_case {
+            SessionCase::Terminating => {
+                // Another of the organisation's own IMS lines calling is recorded as that extension's
+                // call; anybody else is a caller from outside.
+                let caller_extension = match request
+                    .asserted_identity
+                    .as_deref()
+                    .and_then(ServedIdentity::parse)
+                {
+                    Some(identity) => ims_lines::served(&self.database, &identity)
+                        .await?
+                        .filter(|caller| caller.tenant == tenant)
+                        .map(|caller| caller.extension),
+                    None => None,
+                };
+                let claimed = match &line.msisdn {
+                    Some(msisdn) => flows::live_for_number(&self.database, msisdn)
+                        .await?
+                        // A DID leads to one flow on the whole system, so this can only fail to match
+                        // through a misconfiguration; another organisation's flow is never the answer.
+                        .filter(|live| live.tenant == tenant),
+                    None => None,
+                };
+                let (flow_id, version, flow) = match claimed {
+                    Some(live) => (Some(live.flow_id), live.version, live.document),
+                    None => (None, 0, auto_ring_flow(line.extension.as_str(), &directory)),
+                };
+                Ok(Resolution::Live {
+                    tenant,
+                    flow_id,
+                    version,
+                    flow: Arc::new(flow),
+                    directory: Arc::new(directory),
+                    caller: CallerOrigin::Elsewhere,
+                    caller_extension,
+                    ims: Some(session),
+                })
+            }
+            SessionCase::Originating => {
+                let extension = line.extension;
+                let live = |flow_id, version, flow: Flow, directory| Resolution::Live {
+                    tenant: tenant.clone(),
+                    flow_id,
+                    version,
+                    flow: Arc::new(flow),
+                    directory: Arc::new(directory),
+                    // An IMS endpoint signals an address its media really comes from: its access network
+                    // and the P-CSCF see to that, so it is not one of our own phones behind NAT.
+                    caller: CallerOrigin::Elsewhere,
+                    caller_extension: Some(extension.clone()),
+                    ims: Some(session.clone()),
+                };
+                if let Some(code) = feature_codes::lookup(&self.database, &tenant, number).await? {
+                    return Ok(live(None, 0, feature_code_flow(&code), directory));
+                }
+                if let Some(claimed) = flows::live_for_number(&self.database, number).await? {
+                    let directory = if claimed.tenant == tenant {
+                        directory
+                    } else {
+                        directory::load(&self.database, &claimed.tenant, now).await?
+                    };
+                    let caller_extension = (claimed.tenant == tenant).then(|| extension.clone());
+                    return Ok(Resolution::Live {
+                        tenant: claimed.tenant,
+                        flow_id: Some(claimed.flow_id),
+                        version: claimed.version,
+                        flow: Arc::new(claimed.document),
+                        directory: Arc::new(directory),
+                        caller: CallerOrigin::Elsewhere,
+                        caller_extension,
+                        ims: Some(session.clone()),
+                    });
+                }
+                if extensions::exists(&self.database, &tenant, number).await? {
+                    let flow = auto_ring_flow(number, &directory);
+                    return Ok(live(None, 0, flow, directory));
+                }
+                let outbound = match organisation::outbound_flow(&self.database, &tenant).await? {
+                    Some(flow_id) => flows::live_by_id(&self.database, &tenant, &flow_id)
+                        .await?
+                        .map(|published| (flow_id, published)),
+                    None => None,
+                };
+                match outbound {
+                    Some((flow_id, published)) => Ok(live(
+                        Some(flow_id),
+                        published.version,
+                        published.document,
+                        directory,
+                    )),
+                    None => {
+                        tracing::info!(
+                            organisation = %tenant,
+                            extension = extension.as_str(),
+                            "an IMS line dialled a number nothing here claims and the organisation has \
+                             no outbound flow; the session goes on unchanged"
+                        );
+                        Ok(Resolution::ContinueSession {
+                            onward: continue_leg(request),
+                        })
+                    }
+                }
+            }
         }
     }
 
@@ -303,9 +509,22 @@ impl FlowResolver for DatabaseResolver {
         number: &'a str,
         domain: Option<&'a str>,
         source: CallSource<'a>,
+        isc: Option<&'a IscRequest>,
         now: Timestamp,
     ) -> ResolveFuture<'a> {
         Box::pin(async move {
+            // ── A call an S-CSCF handed over on ISC, settled before anything reads the source.
+            //
+            // **Only from a configured S-CSCF**, and that is the whole of the trust: `P-Served-User` is
+            // a header anybody can write, and believed from anywhere else it would let a stranger name
+            // any organisation's user and have that user's flow — and their outbound calling — run for
+            // them. From any other source the header is ignored and the call is routed exactly as it
+            // would be without it.
+            if let Some(request) = isc
+                && self.isc.trusts(source.address)
+            {
+                return self.resolve_isc(number, request, now).await;
+            }
             // Who is calling is settled first, because two branches below need it: it decides which
             // organisation an internal number is looked up in, and it is the gate on a call going out at
             // all, which is the one branch that spends money. The only thing that says who is calling is
@@ -364,6 +583,7 @@ impl FlowResolver for DatabaseResolver {
                     directory: Arc::new(directory),
                     caller: CallerOrigin::RegisteredPhone,
                     caller_extension: Some(extension.clone()),
+                    ims: None,
                 });
             }
             if let Some(live) = flows::live_for_number(&self.database, number).await? {
@@ -377,6 +597,7 @@ impl FlowResolver for DatabaseResolver {
                     directory: Arc::new(directory),
                     caller: origin,
                     caller_extension,
+                    ims: None,
                 });
             }
             // No stored flow claims the number.
@@ -393,6 +614,7 @@ impl FlowResolver for DatabaseResolver {
                     directory: Arc::new(directory),
                     caller: CallerOrigin::RegisteredPhone,
                     caller_extension: Some(extension.clone()),
+                    ims: None,
                 });
             }
             // A call from somewhere that is not one of our phones can still reach an extension of the
@@ -413,6 +635,7 @@ impl FlowResolver for DatabaseResolver {
                     // phones: none at all, or one of another organisation's, whose number is nothing here.
                     caller: CallerOrigin::Elsewhere,
                     caller_extension: None,
+                    ims: None,
                 });
             }
             // Nothing here answers on that number, so it is a call going out, which we pay for. It is
@@ -442,6 +665,7 @@ impl FlowResolver for DatabaseResolver {
                         // This branch is reached only because no registration owns the source.
                         caller: CallerOrigin::Elsewhere,
                         caller_extension: None,
+                        ims: None,
                     });
                 }
                 return Ok(Resolution::Unknown { peer });
@@ -475,6 +699,7 @@ impl FlowResolver for DatabaseResolver {
                 // organisation whose outbound flow it is is that phone's own.
                 caller: CallerOrigin::RegisteredPhone,
                 caller_extension: Some(extension),
+                ims: None,
             })
         })
     }
@@ -496,6 +721,10 @@ impl FlowResolver for DatabaseResolver {
 
     fn sip_domain<'a>(&'a self, tenant: &'a TenantId) -> SipDomainFuture<'a> {
         Box::pin(async move { tenants::sip_domain(&self.database, tenant).await })
+    }
+
+    fn ims_line<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> ImsLineFuture<'a> {
+        Box::pin(async move { ims_lines::for_extension(&self.database, tenant, extension).await })
     }
 
     fn registered_aor<'a>(

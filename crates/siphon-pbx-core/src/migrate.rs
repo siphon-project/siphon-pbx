@@ -487,6 +487,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0052_locales.sql"),
     },
+    // Expanding: a table binding an extension to an IMS public identity, and a nullable IMS domain on the
+    // organisation. An older release reads neither and serves no call as an IMS line.
+    Migration {
+        version: 53,
+        name: "ims lines",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0053_ims_lines.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

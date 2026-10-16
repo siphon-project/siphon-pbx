@@ -39,11 +39,14 @@ pub enum CallOutcome {
     Rejected,
     /// The call was placed out through a trunk and answered.
     DialledOut,
+    /// An S-CSCF handed the call over on ISC and it was handed back unchanged: a served user nobody
+    /// has bound, or a number nothing here claims for an organisation with no outbound flow.
+    ContinuedSession,
 }
 
 impl CallOutcome {
     /// Every outcome, in the order the counters keep them.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::UnknownNumber,
         Self::Dropped,
         Self::LookupFailed,
@@ -58,6 +61,7 @@ impl CallOutcome {
         Self::NoMessageLeft,
         Self::Rejected,
         Self::DialledOut,
+        Self::ContinuedSession,
     ];
 
     /// The metrics label value.
@@ -77,6 +81,7 @@ impl CallOutcome {
             Self::NoMessageLeft => "no_message_left",
             Self::Rejected => "rejected",
             Self::DialledOut => "dialled_out",
+            Self::ContinuedSession => "continued_session",
         }
     }
 

@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  An S-CSCF handing a call over to siphon-pbx on ISC (TS 24.229 §5.4.3.2/§5.4.3.3): the INVITE carries the
+  Route the S-CSCF puts on a request for an application server — this server's own entry first, then the
+  S-CSCF's with an original dialog identifier in it — and a P-Served-User naming whose call it is and on
+  which side. ims.sh writes the final status the step expects over EXPECTED_STATUS; on a 200 the call is
+  acknowledged, held a moment and hung up from this side, which is what the S-CSCF relays when the caller
+  hangs up.
+
+    -s <user>              the Request-URI's user part: the served user on a terminating session, the
+                           dialled number on an originating one
+    -key served <uri>      the served user's public identity
+    -key sescase <case>    orig or term
+    -key odi <id>          the original dialog identifier in the S-CSCF's own Route entry
+    -key asserted <uri>    the P-Asserted-Identity the S-CSCF asserts: the caller
+    -key icid <id>         the P-Charging-Vector's icid-value
+    -cid_str <id>          the Call-ID, so the test can look the call up afterwards
+
+  The S-CSCF's own Route entry points at port 5096 on this address, where isc_scscf_uas.xml is the
+  S-CSCF's receiving side: whatever siphon-pbx sends back into the IMS has to arrive there.
+-->
+<scenario name="An S-CSCF hands a call over on ISC">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@ims.example.test;user=phone SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+Route: <sip:[remote_ip]:[remote_port];lr>, <sip:[sescase]@[local_ip]:5096;lr;odi=[odi]>
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+P-Served-User: <[served]>;sescase=[sescase];regstate=reg
+P-Asserted-Identity: <[asserted]>
+P-Charging-Vector: icid-value=[icid];orig-ioi=ims.example.test
+User-Agent: siphon-pbx-e2e
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=caller 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+  <recv response="180" optional="true" />
+  <recv response="EXPECTED_STATUS" rtd="true" />
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@ims.example.test;user=phone SIP/2.0
+[last_Via:]
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <!-- Answered: hold the call a moment, then hang up as the S-CSCF relays a caller's BYE. -->
+  <pause milliseconds="1000" />
+
+  <send retrans="500">
+    <![CDATA[
+
+BYE sip:[service]@ims.example.test;user=phone SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@ims.example.test;user=phone>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>

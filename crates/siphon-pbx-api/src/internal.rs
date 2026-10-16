@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use siphon_pbx_core::hostnames::Hostname;
 use siphon_pbx_core::{
-    TenantId, extensions, message_waiting, password, registrations, tenants, trunks,
+    TenantId, extensions, ims_lines, message_waiting, password, registrations, tenants, trunks,
 };
 
 use crate::AppState;
@@ -260,12 +260,142 @@ pub async fn message_waiting(
     .into_response()
 }
 
+/// What siphon-sip's SUBSCRIBE handler asks about a message-summary subscription an S-CSCF handed over
+/// on ISC: an IMS subscriber watching its own mailbox. There is no digest to verify — the IMS has
+/// authenticated the subscriber — so the trust is the S-CSCF's source address, checked here against the
+/// configured ISC sources exactly as a call's is, and the identity is the `P-Served-User` it sent.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImsMessageWaitingQuery {
+    /// The address the SUBSCRIBE came from.
+    source: String,
+    /// The served user, as `P-Served-User` names it.
+    served_user: String,
+    /// The resource subscribed to: the request's `To`.
+    resource: String,
+}
+
+/// What an IMS subscription is accepted as: the organisation and extension it watches, the realm its
+/// summary names, and the first NOTIFY's body.
+#[derive(Debug, Serialize)]
+struct ImsMessageWaiting {
+    organisation: String,
+    realm: String,
+    extension: String,
+    content_type: &'static str,
+    body: String,
+}
+
+/// The served user's line, when the identity names one.
+async fn served_line(
+    state: &AppState,
+    identity: &str,
+) -> siphon_pbx_core::Result<Option<ims_lines::ServedLine>> {
+    match ims_lines::ServedIdentity::parse(identity) {
+        Some(identity) => ims_lines::served(&state.database, &identity).await,
+        None => Ok(None),
+    }
+}
+
+/// The message summary for an IMS subscriber's own mailbox, and by answering at all, the decision that
+/// the subscription is allowed.
+///
+/// The statuses are the same contract as [`message_waiting`]'s: `403` a source that is not an S-CSCF or a
+/// subscriber watching something that is not its own, `404` a served user nobody has bound or an
+/// extension that owns no mailbox, `5xx` a summary that could not be read.
+pub async fn ims_message_waiting(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorised(&state, &headers) {
+        return unauthorized();
+    }
+    let Ok(query) = serde_json::from_slice::<ImsMessageWaitingQuery>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let trusted = query
+        .source
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| {
+            state
+                .isc_sources
+                .iter()
+                .any(|network| network.contains(address))
+        });
+    if !trusted {
+        // The same rule a call's P-Served-User is held to: from anywhere but an S-CSCF it is a header
+        // anybody can write, and believing it would let them read any IMS subscriber's mailbox counts.
+        tracing::warn!(
+            source = query.source,
+            served_user = query.served_user,
+            "a message-summary subscription named a served user from a source that is not an S-CSCF"
+        );
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let line = match served_line(&state, &query.served_user).await {
+        Ok(Some(line)) => line,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "finding an IMS subscriber's line failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    match served_line(&state, &query.resource).await {
+        Ok(Some(resource))
+            if resource.tenant == line.tenant && resource.extension == line.extension => {}
+        Ok(_) => {
+            tracing::warn!(organisation = %line.tenant, extension = line.extension.as_str(),
+                resource = query.resource, "an IMS subscriber asked for a mailbox that is not its own and was refused");
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Err(error) => {
+            tracing::warn!(%error, "finding a subscribed resource's line failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    // The account the summary names is the subscriber's own, in the domain its identity is in.
+    let realm = line
+        .impu
+        .split_once('@')
+        .map(|(_, host)| host.to_owned())
+        .unwrap_or_default();
+    match message_waiting::summary(
+        &state.database,
+        &line.tenant,
+        line.extension.as_str(),
+        &realm,
+    )
+    .await
+    {
+        Ok(Some(summary)) => axum::Json(ImsMessageWaiting {
+            organisation: line.tenant.as_str().to_owned(),
+            realm,
+            extension: line.extension.as_str().to_owned(),
+            content_type: message_waiting::CONTENT_TYPE,
+            body: summary.body(),
+        })
+        .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            tracing::warn!(%error, organisation = %line.tenant, "reading an IMS subscriber's message summary failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 /// A subscription siphon-sip has accepted, or one it has ended.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SubscriptionPush {
-    /// The organisation's SIP domain the subscription was accepted in.
+    /// The organisation's SIP domain the subscription was accepted in — or, for an IMS subscriber, the
+    /// IMS domain its summary names, beside [`Self::organisation`].
     realm: String,
+    /// The organisation an IMS subscription belongs to, as [`ims_message_waiting`] answered it. Absent for
+    /// a phone registered here, whose organisation is the one its realm is the SIP domain of; an IMS
+    /// domain may be shared, so it cannot say whose subscription it is.
+    #[serde(default)]
+    organisation: Option<String>,
     /// The extension being watched.
     extension: String,
     /// siphon-sip's own identifier for the dialog, which is what a push back to it names.
@@ -345,6 +475,17 @@ async fn subscription(
     let Ok(realm) = Hostname::parse(&push.realm) else {
         return Err(StatusCode::BAD_REQUEST);
     };
+    if let Some(organisation) = &push.organisation {
+        let tenant = TenantId::new(organisation.clone());
+        return match tenants::get(&state.database, &tenant).await {
+            Ok(_) => Ok((tenant, push)),
+            Err(siphon_pbx_core::Error::NotFound(_)) => Err(StatusCode::NO_CONTENT),
+            Err(error) => {
+                tracing::warn!(%error, "finding an IMS subscription push's organisation failed");
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        };
+    }
     match tenants::with_sip_domain(&state.database, &realm).await {
         Ok(Some(tenant)) => Ok((tenant, push)),
         Ok(None) => {

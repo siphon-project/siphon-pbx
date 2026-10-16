@@ -164,9 +164,13 @@ pub trait CallControl: Send + Sync + 'static {
     ///
     /// `presented` is who each phone is shown as calling. See [`PresentedCaller`] for why it is named
     /// rather than left to siphon-sip, and for the one case where it is `None`.
+    ///
+    /// A target is a phone registered here ([`RingTarget::Aor`]) or an extension's IMS line, rung back
+    /// through the S-CSCF that handed the call over ([`RingTarget::Ims`]). The media profile the dial
+    /// names follows from the mix: see `live.rs`'s `ring_profile`.
     fn dial(
         &self,
-        aors: Vec<String>,
+        targets: Vec<RingTarget>,
         timeout_ms: u64,
         headers: Vec<(String, String)>,
         presented: Option<PresentedCaller>,
@@ -376,6 +380,53 @@ pub trait CallControl: Send + Sync + 'static {
     /// reason [`Self::detach_bot`] is: a verb whose no-op case a flow relies on is a verb whose failure
     /// nobody notices.
     fn detach_tee(&self) -> VerbFuture<'_>;
+    /// Hand a call an S-CSCF handed over back to it unchanged, through the Route it arrived with, and let
+    /// go of it: siphon-sip places the one leg and owns the call from there, and this process is told so by
+    /// the call's end (`StasisEnd` with `routed`).
+    ///
+    /// What a call becomes when this PBX has nothing to do with it on ISC — a served user no organisation
+    /// has bound, under the `continue` setting, or an originating call to a number nothing here claims for
+    /// an organisation with no outbound flow. The session goes on as if this server were not in its path,
+    /// which is what an S-CSCF's own default handling would have done had the server not answered at all,
+    /// without the wait. The control plane's `route` verb.
+    fn continue_session(&self, onward: ImsLeg) -> VerbFuture<'_>;
+}
+
+/// One target of a ring: a phone registered at this PBX, or an extension's IMS line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RingTarget {
+    /// The address-of-record a phone of the organisation registered here under.
+    Aor(String),
+    /// An IMS public identity, rung back through the S-CSCF that handed the call over.
+    Ims(ImsLeg),
+}
+
+impl RingTarget {
+    /// What the control plane will name the branch by: the address-of-record for a registered phone, the
+    /// Request-URI for an IMS line. How an answering branch is traced back to the extension it rang.
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Aor(aor) => aor,
+            Self::Ims(leg) => &leg.uri,
+        }
+    }
+}
+
+/// One leg sent back into an IMS core through the S-CSCF: the request the PBX places as a routing B2BUA
+/// (TS 24.229 §5.7.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImsLeg {
+    /// The Request-URI: the public identity rung, or the number dialled out.
+    pub uri: String,
+    /// The route set the leg carries, topmost first: the S-CSCF's own Route entry as it was received,
+    /// original dialog identifier and all, which is how the S-CSCF knows which session this continues.
+    /// The leg goes to its topmost entry.
+    pub route: Vec<String>,
+    /// The identity asserted to the S-CSCF (RFC 3325): the caller on a terminating session, the served
+    /// user or the company number on an originating one.
+    pub p_asserted_identity: Option<String>,
+    /// Headers the leg carries besides: the session's charging vector, and `Privacy` for a withheld caller.
+    pub headers: Vec<(String, String)>,
 }
 
 /// Where the call came from, which decides how its caller's own leg is gated at the relay — whether the

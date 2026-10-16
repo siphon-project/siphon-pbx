@@ -158,6 +158,20 @@ impl Legs {
             .and_then(|leg| leg.aor.as_deref())
     }
 
+    /// The URI the leg that answered rang, when one has: how an IMS line, which names no
+    /// address-of-record, is traced back to the extension it was rung for.
+    pub fn answered_target(&self) -> Option<&str> {
+        self.order
+            .iter()
+            .filter_map(|leg_id| self.legs.get(leg_id))
+            .find(|leg| {
+                leg.ended
+                    .as_ref()
+                    .is_some_and(|ended| ended.outcome == LegOutcome::Answered)
+            })
+            .map(|leg| leg.target.as_str())
+    }
+
     /// The extension this call dialled the leg standing on `sip_call_id` at, when it dialled one.
     ///
     /// **This is the whole of how a transfer from a party the call *dialled* is authorised.** A REFER

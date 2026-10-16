@@ -1,0 +1,170 @@
+// An organisation served through an IMS core: its IMS domain, and which of its extensions an S-CSCF hands
+// calls over for, at which public identity. The operator's alone, because a binding decides whose flow a
+// call for that identity runs. The subscribers themselves are provisioned on the IMS side; this only
+// references their identities.
+
+import { type FormEvent, useEffect, useState } from "react";
+import { api } from "../api/client";
+import type { ImsLine, OrganisationRecord } from "../api/types";
+import { Field } from "../components/Fields";
+import { Icon } from "../components/Icon";
+import { toast, toastError } from "../components/Toasts";
+import { toHostname } from "../hostname";
+import { toImpu } from "../ims";
+
+const EXTENSION = /^[1-9][0-9]{1,5}$/;
+
+export function ImsCard({
+  id,
+  record,
+  onRecord,
+}: {
+  id: string;
+  record: OrganisationRecord;
+  onRecord: (updated: OrganisationRecord) => void;
+}) {
+  const [domain, setDomain] = useState(record.ims_domain ?? "");
+  const [lines, setLines] = useState<ImsLine[] | null>(null);
+  const [extension, setExtension] = useState("");
+  const [impu, setImpu] = useState("");
+  const [busy, setBusy] = useState<"domain" | "line" | null>(null);
+
+  useEffect(() => setDomain(record.ims_domain ?? ""), [record.ims_domain]);
+
+  useEffect(() => {
+    let active = true;
+    api.operator.organisations.imsLines(id).then(
+      (loaded) => {
+        if (active) setLines(loaded);
+      },
+      (error) => {
+        if (active) toastError(error);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [id]);
+
+  const domainValue = domain.trim() ? toHostname(domain) : null;
+  const invalidDomain = domain.trim() !== "" && domainValue === null;
+  const domainChanged = !invalidDomain && domainValue !== record.ims_domain;
+  const identity = impu.trim() ? toImpu(impu) : null;
+  const canBind = EXTENSION.test(extension.trim()) && identity !== null;
+
+  const saveDomain = async () => {
+    setBusy("domain");
+    try {
+      onRecord(await api.operator.organisations.setImsDomain(id, domainValue));
+      toast(domainValue ? `IMS domain set to ${domainValue}` : "IMS domain removed");
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const bind = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!canBind || !identity) return;
+    setBusy("line");
+    try {
+      const bound = await api.operator.organisations.bindImsLine(id, extension.trim(), identity);
+      setLines((current) =>
+        [...(current ?? []).filter((line) => line.extension !== bound.extension), bound].sort(
+          (left, right) => left.extension.length - right.extension.length || left.extension.localeCompare(right.extension),
+        ),
+      );
+      setExtension("");
+      setImpu("");
+      toast(`${bound.extension} is reached at ${bound.impu}`);
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const unbind = async (line: ImsLine) => {
+    try {
+      await api.operator.organisations.unbindImsLine(id, line.extension);
+      setLines((current) => (current ?? []).filter((kept) => kept.extension !== line.extension));
+      toast(`${line.extension} is no longer reached through the IMS`);
+    } catch (error) {
+      toastError(error);
+    }
+  };
+
+  return (
+    <div className="card panel stack">
+      <div className="panel-head">
+        <h2>IMS</h2>
+      </div>
+      <p className="muted" style={{ margin: 0 }}>
+        For an organisation whose phones are IMS subscribers. The S-CSCF hands their calls to this PBX, which runs
+        the organisation's flows and rings each extension back through the IMS at the identity bound to it.
+      </p>
+      <Field
+        label="IMS domain"
+        hint={invalidDomain ? "A name such as ims.example.com, without a port or a path." : "May be shared by several organisations."}
+      >
+        <input
+          className={invalidDomain ? "input mono invalid" : "input mono"}
+          placeholder="ims.example.com"
+          value={domain}
+          onChange={(event) => setDomain(event.target.value)}
+          spellCheck={false}
+        />
+      </Field>
+      <div className="panel-foot">
+        <button className="btn" type="button" disabled={!domainChanged || busy === "domain"} onClick={() => void saveDomain()}>
+          {busy === "domain" ? "Saving…" : !domainChanged ? "Saved" : domainValue ? "Save domain" : "Remove domain"}
+        </button>
+      </div>
+      {lines === null ? (
+        <span className="muted">Loading…</span>
+      ) : lines.length ? (
+        <div className="stack-tight">
+          {lines.map((line) => (
+            <div key={line.extension} className="list-row">
+              <Icon name="person" size={15} />
+              <span className="mono">{line.extension}</span>
+              <span className="mono muted">{line.impu}</span>
+              <button className="link danger" type="button" style={{ marginLeft: "auto" }} onClick={() => void unbind(line)}>
+                Unbind
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <span className="muted">No extension is reached through the IMS.</span>
+      )}
+      <form className="stack-tight" onSubmit={bind}>
+        <div className="row">
+          <input
+            className="input mono"
+            style={{ maxWidth: "8rem" }}
+            placeholder="201"
+            value={extension}
+            onChange={(event) => setExtension(event.target.value)}
+            aria-label="Extension"
+            inputMode="numeric"
+          />
+          <input
+            className={impu.trim() && !identity ? "input mono invalid" : "input mono"}
+            placeholder="sip:+15550100@ims.example.com"
+            value={impu}
+            onChange={(event) => setImpu(event.target.value)}
+            aria-label="IMS public identity"
+            spellCheck={false}
+          />
+          <button className="btn" type="submit" disabled={!canBind || busy === "line"}>
+            <Icon name="plus" size={14} strokeWidth={1.8} />
+            Bind
+          </button>
+        </div>
+        {impu.trim() && !identity ? <span className="hint">A SIP identity such as sip:+15550100@ims.example.com.</span> : null}
+      </form>
+    </div>
+  );
+}

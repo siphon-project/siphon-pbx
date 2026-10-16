@@ -244,13 +244,36 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            // The S-CSCFs that hand calls over on ISC are exempt from the abuse controls for the reason a
+            // carrier is: a peer that never presents a digest can never clear a score, so any signal
+            // against it would build until it was banned and every IMS call stopped. Read from the
+            // process configuration, not the database, so it renders whatever the database's state.
+            let mut exempt_networks = stored.trunk_networks;
+            match Config::load(
+                std::env::var_os("SIPHON_PBX_CONFIG")
+                    .map(PathBuf::from)
+                    .as_deref(),
+                |name| std::env::var(name).ok(),
+            ) {
+                Ok(loaded) => exempt_networks.extend(
+                    loaded
+                        .isc
+                        .trusted_networks()
+                        .iter()
+                        .map(ToString::to_string),
+                ),
+                Err(error) => {
+                    eprintln!("cannot load the configuration to read the S-CSCF sources: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
             match telephony::init(
                 &secrets,
                 &config,
                 &telephony::Namespace::from_environment(),
                 &address,
                 proxy_cidrs,
-                stored.trunk_networks,
+                exempt_networks,
                 telephony::apiban_api_key(),
                 stored.sip_product,
             ) {
@@ -571,6 +594,10 @@ async fn serve(
                     database.clone(),
                     Arc::clone(&trunk_hosts),
                     voice_runtime.clone(),
+                    siphon_pbx_control::resolve::IscPolicy {
+                        trusted: config.isc.trusted_networks(),
+                        unknown_served_user: config.isc.unknown_served_user,
+                    },
                 )),
                 overrides: Arc::new(siphon_pbx_control::overrides::DatabaseOverrides::new(
                     database.clone(),
@@ -696,6 +723,7 @@ async fn serve(
         media_engine,
         prometheus,
         log_ring,
+        isc_sources: config.isc.trusted_networks().into(),
     };
     let metrics = match config.metrics_listen {
         Some(address) => Some(serve_metrics(address, state.clone()).await?),

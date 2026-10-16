@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use siphon_pbx_core::accounts::{self, PasswordChange, PasswordChanged};
 use siphon_pbx_core::audit::Actor;
 use siphon_pbx_core::hostnames::{self, Hostname};
+use siphon_pbx_core::ims_lines::{self, ImsLine, NewImsLine};
 use siphon_pbx_core::invite_email::{self, Emailed, Invited};
 use siphon_pbx_core::locale::{self, Locale};
 use siphon_pbx_core::operators::{
@@ -306,6 +307,73 @@ pub async fn set_sip_domain(
     tenants::set_sip_domain(&state.database, &operator, &tenant, domain.as_ref()).await?;
     tracing::info!(organisation = %tenant, sip_domain = ?domain.as_ref().map(Hostname::as_str), operator = %operator.operator_id, "SIP domain set");
     Ok(Json(tenants::get(&state.database, &tenant).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImsDomainBody {
+    ims_domain: Option<String>,
+}
+
+/// Give an organisation the IMS home domain its public identities are in, or take it away with `null`.
+/// Several organisations may share one: the operator's own IMS domain is the usual answer.
+pub async fn set_ims_domain(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<ImsDomainBody>,
+) -> ApiResult<Json<Tenant>> {
+    let tenant = organisation_id(&id)?;
+    let domain = body
+        .ims_domain
+        .as_deref()
+        .map(Hostname::parse)
+        .transpose()?;
+    tenants::set_ims_domain(&state.database, &operator, &tenant, domain.as_ref()).await?;
+    tracing::info!(organisation = %tenant, ims_domain = ?domain.as_ref().map(Hostname::as_str), operator = %operator.operator_id, "IMS domain set");
+    Ok(Json(tenants::get(&state.database, &tenant).await?))
+}
+
+/// The organisation's IMS lines: which of its extensions are reached through an IMS core, and at which
+/// public identity.
+pub async fn ims_lines(
+    State(state): State<AppState>,
+    CurrentOperator(_operator): CurrentOperator,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<ImsLine>>> {
+    let tenant = organisation_id(&id)?;
+    // Answered for an organisation that exists, so a mistyped id is a 404 rather than an empty list.
+    tenants::get(&state.database, &tenant).await?;
+    Ok(Json(ims_lines::list(&state.database, &tenant).await?))
+}
+
+/// Bind one of the organisation's extensions to an IMS public identity, replacing what it had.
+///
+/// **The operator's, and never an organisation's.** The binding decides whose flow a call for that identity
+/// runs, so an organisation that could bind any identity could take another organisation's calls. The
+/// identity itself is provisioned on the subscriber side; this only references it.
+pub async fn bind_ims_line(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path((id, extension)): Path<(String, String)>,
+    ApiJson(body): ApiJson<NewImsLine>,
+) -> ApiResult<Json<ImsLine>> {
+    let tenant = organisation_id(&id)?;
+    let line = ims_lines::bind(&state.database, &operator, &tenant, &extension, &body).await?;
+    tracing::info!(organisation = %tenant, extension, impu = line.impu, operator = %operator.operator_id, "IMS line bound");
+    Ok(Json(line))
+}
+
+/// Take an extension's IMS line away. The subscriber is untouched.
+pub async fn unbind_ims_line(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path((id, extension)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let tenant = organisation_id(&id)?;
+    ims_lines::unbind(&state.database, &operator, &tenant, &extension).await?;
+    tracing::info!(organisation = %tenant, extension, operator = %operator.operator_id, "IMS line unbound");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

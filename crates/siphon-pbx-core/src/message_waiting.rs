@@ -34,7 +34,7 @@ use tokio_postgres::Row;
 use crate::TenantId;
 use crate::db::Database;
 use crate::error::Result;
-use crate::{is_uuid, tenants};
+use crate::is_uuid;
 
 /// The body type RFC 3842 defines for the `message-summary` package.
 pub const CONTENT_TYPE: &str = "application/simple-message-summary";
@@ -175,6 +175,22 @@ pub async fn ended(database: &Database, dialog: &str) -> Result<()> {
 /// rather than by a sweep: a subscription that ran out is one siphon-sip has already ended by itself,
 /// and this is the moment its row would otherwise be used.
 pub async fn watchers(database: &Database, tenant: &TenantId, number: &str) -> Result<Vec<String>> {
+    Ok(watching(database, tenant, number)
+        .await?
+        .into_iter()
+        .map(|(dialog, _realm)| dialog)
+        .collect())
+}
+
+/// [`watchers`] with the realm each subscription was accepted in, which is the account its summary
+/// names. Read per subscription rather than from the organisation's SIP domain, because a phone reached
+/// through an IMS core subscribes in its IMS domain, and an organisation served only that way has no SIP
+/// domain at all.
+pub async fn watching(
+    database: &Database,
+    tenant: &TenantId,
+    number: &str,
+) -> Result<Vec<(String, String)>> {
     let connection = database.get().await?;
     connection
         .execute(
@@ -184,12 +200,12 @@ pub async fn watchers(database: &Database, tenant: &TenantId, number: &str) -> R
         .await?;
     let rows = connection
         .query(
-            "SELECT dialog_id FROM message_waiting_subscriptions
+            "SELECT dialog_id, realm FROM message_waiting_subscriptions
              WHERE tenant_id = $1::text::uuid AND number = $2 ORDER BY created_at",
             &[&tenant.as_str(), &number],
         )
         .await?;
-    Ok(rows.iter().map(|row| row.get(0)).collect())
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
 }
 
 /// Where siphon-sip's script serves the route that performs a NOTIFY, and the shared token it requires.
@@ -397,7 +413,7 @@ async fn notify_watchers(
     tenant: &TenantId,
     number: &str,
 ) {
-    let dialogs = match watchers(database, tenant, number).await {
+    let dialogs = match watching(database, tenant, number).await {
         Ok(dialogs) if dialogs.is_empty() => return,
         Ok(dialogs) => dialogs,
         Err(error) => {
@@ -406,23 +422,26 @@ async fn notify_watchers(
             return;
         }
     };
-    let realm = match tenants::sip_domain(database, tenant).await {
-        Ok(Some(realm)) => realm,
-        Ok(None) => return, // No SIP domain: nothing could have registered, let alone subscribed.
-        Err(error) => {
-            tracing::warn!(%error, organisation = %tenant, "an organisation's SIP domain could not be read");
-            return;
-        }
-    };
-    let body = match summary(database, tenant, number, &realm).await {
-        Ok(Some(summary)) => summary.body(),
-        Ok(None) => return, // No mailbox lights it any more.
-        Err(error) => {
-            tracing::warn!(%error, organisation = %tenant, number, "a message summary could not be read");
-            return;
-        }
-    };
-    for dialog in dialogs {
+    // One body per realm the subscriptions were accepted in: the account a summary names is the
+    // subscriber's own, which is the organisation's SIP domain for a phone registered here and its IMS
+    // domain for one reached through an IMS core.
+    let mut bodies: Vec<(String, String)> = Vec::new();
+    for (dialog, realm) in dialogs {
+        let body = match bodies.iter().find(|(known, _)| *known == realm) {
+            Some((_, body)) => body.clone(),
+            None => match summary(database, tenant, number, &realm).await {
+                Ok(Some(summary)) => {
+                    let body = summary.body();
+                    bodies.push((realm.clone(), body.clone()));
+                    body
+                }
+                Ok(None) => return, // No mailbox lights it any more.
+                Err(error) => {
+                    tracing::warn!(%error, organisation = %tenant, number, "a message summary could not be read");
+                    return;
+                }
+            },
+        };
         match notifier.push(&dialog, &body).await {
             Ok(()) => {
                 tracing::debug!(organisation = %tenant, number, dialog, "message summary sent")

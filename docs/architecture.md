@@ -161,6 +161,53 @@ siphon-sip's, one siphon-sip crash left the engine unreachable until it was rest
 pause container has nothing to crash for, so each of the three restarts on its own and rejoins; the
 stack test restarts siphon-sip the way a crash would and checks that.
 
+### In an IMS core
+
+siphon-pbx can be an application server on an IMS core's Service Control interface (ISC), for an
+organisation whose phones, mobile and desk alike, are IMS subscribers. The IMS registers and authenticates
+them; siphon-pbx registers nothing for them and holds no credential of theirs. The S-CSCF's filter
+criteria hand each user's originating and terminating INVITEs to the PBX, and the PBX runs the
+organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
+
+- **Trust is the S-CSCF's address.** `isc.trusted_sources` (`SIPHON_PBX_ISC_TRUSTED_SOURCES`, addresses
+  or networks) names the S-CSCFs. A call from one of them that carries a `P-Served-User` with a session
+  case is read as handed over. The header is believed from nowhere else: from any other source it is
+  ignored and the call is routed as any call from that source would be. The same sources are exempt from
+  siphon-sip's abuse controls, for the reason a carrier is.
+- **IMS lines.** An operator binds an extension to an IMS public identity (`ims_lines`, migration 0053,
+  `PUT /api/v1/operator/organisations/{id}/ims-lines/{extension}`), and gives the organisation its IMS
+  domain. An identity, and the E.164 number read off it, belong to one extension on the whole deployment,
+  because the served user is what decides whose flow runs. Binding is the operator's alone for the same
+  reason. Provisioning the subscriber is the home subscriber server's; the PBX only references it.
+- **Terminating.** The served user's extension is being called. The call enters the flow published for
+  the user's own number (their MSISDN is their DDI), or else rings the extension.
+- **Originating.** The served user is calling. The dialled number is read as a desk phone's is: a feature
+  code, a number a flow claims, a colleague's extension, and otherwise the organisation's outbound flow.
+  An organisation with no outbound flow has no policy to apply, so the call goes back unchanged.
+- **Legs back into the IMS.** Ringing an extension with an IMS line rings its public identity, sent
+  through the S-CSCF with the S-CSCF's own Route entry (its original dialog identifier included), so the
+  S-CSCF continues the session where it left off and forks to every device registered for the identity.
+  A call out leaves the same way, as `sip:<number>@<IMS domain>;user=phone`, with the outbound flow's
+  caller-ID policy asserted; the S-CSCF and its BGCF own the breakout, so the dial-out block's trunks are
+  not used. Each leg asserts the caller the S-CSCF asserted (or, going out, the company number) and keeps
+  the session's `P-Charging-Vector`.
+- **Media.** A ring that reaches only IMS lines is not anchored while the caller waits: both ends are
+  IMS endpoints on one core, and the SDP goes end to end. A caller the flow has answered (a prompt, a
+  mailbox) is anchored, and an IMS line is then bridged under the trunk profile.
+- **A served user nobody has bound.** `isc.unknown_served_user` (`SIPHON_PBX_ISC_UNKNOWN_SERVED_USER`):
+  `reject` (the default) refuses it `404` and leaves the S-CSCF's default handling to decide; `continue`
+  sends it back to the S-CSCF unchanged with the control plane's `route`, and the PBX lets go of it.
+- **Message waiting.** An IMS phone's `message-summary` SUBSCRIBE, handed over by the S-CSCF, is
+  accepted without a digest when siphon-pbx confirms the source is an S-CSCF and the resource is the
+  served user's own identity; the NOTIFYs follow the subscription dialog back through the S-CSCF.
+- **When siphon-pbx is away.** siphon-sip answers a handed-over INVITE `503` at the handover deadline,
+  so the S-CSCF's default handling (`SESSION_CONTINUED`) reaches the user directly.
+
+Not served on ISC yet: an extension with an IMS line is rung through the IMS only on a call an S-CSCF
+handed over (a call in over a trunk rings its phones registered here), a divert to an outside number
+still leaves through the flow's trunks, and transfers, queues, presence and voice AI are not wired for
+IMS lines. It needs siphon-sip with a route set on a `dial` and a `route` target.
+
 ### What siphon-sip still needs
 
 siphon-sip 1.9.0 takes calls and registrations with no routing script and anchors a handed-over call's
