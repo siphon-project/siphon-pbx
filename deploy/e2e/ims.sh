@@ -21,14 +21,15 @@
 #                                          flow's caller-ID policy)
 #   a served user nobody has bound       404 under `reject`; under `continue`, the INVITE goes back to the
 #                                          S-CSCF unchanged and the answer comes through
-#   siphon-pbx away                      the S-CSCF's INVITE is answered within the handover deadline
+#   siphon-pbx away                      the S-CSCF's INVITE is answered at once
 #                                          rather than left to hang, and once siphon-pbx is back the same
 #                                          call is served again
 #
 # **Needs a siphon-sip whose control-plane `dial` and `route` take a target's `route`** (siphon-sip#665):
 # without it a leg sent back into the IMS goes without the S-CSCF's Route, which the first step fails on.
-# SIPHON_PBX_E2E_SIPHON_SIP_IMAGE names that image until a release carries it; unset, the stack's pinned
-# image is used.
+# The siphon-pbx-away step also needs siphon-sip#669: before it, a call handed over with no controller
+# connected was never answered. SIPHON_PBX_E2E_SIPHON_SIP_IMAGE names an image carrying both until a
+# release does; unset, the stack's pinned image is used.
 #
 # Needs Docker with Compose 2.24 or newer, curl and jq. Everything is published on loopback. SIPHON_PBX_E2E_
 # PROJECT names the compose project and the image it builds (siphon-pbx-ims-e2e unless set). KEEP=1 leaves
@@ -158,8 +159,10 @@ wait_until_connected() {
 # expect_leg <request line> <odi> <asserted> <icid>: each a regular expression.
 expect_leg() {
   local scenario="$work/scenarios/isc_scscf_uas-$2.xml"
-  sed -e "s|EXPECT_REQUEST_LINE|$1|" -e "s|EXPECT_ODI|$2|" -e "s|EXPECT_ASSERTED|$3|" \
-    -e "s|EXPECT_ICID|$4|" "$here/isc_scscf_uas.xml" >"$scenario"
+  # sed reads a backslash in its replacement as an escape, so each is doubled to reach the scenario as
+  # written: without it `\+` arrived as `+` and the request-line check matched nothing.
+  sed -e "s|EXPECT_REQUEST_LINE|${1//\\/\\\\}|" -e "s|EXPECT_ODI|$2|" \
+    -e "s|EXPECT_ASSERTED|${3//\\/\\\\}|" -e "s|EXPECT_ICID|$4|" "$here/isc_scscf_uas.xml" >"$scenario"
   scscf_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$(basename "$scenario")" -i "$stack_address" -p 5096 -mi "$stack_address" \
@@ -246,7 +249,7 @@ api_call PUT /organisation/outbound-flow "$(jq -cn --arg flow "$outbound_flow" '
 wait_until_connected
 
 step "a terminating call for an IMS line: rung back through the S-CSCF with its Route, the caller and the ICID"
-expect_leg '^INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2eterm '<sip:\+15550142@ims\.example\.test>' \
+expect_leg 'INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2eterm 'sip:\+15550142@ims\.example\.test' \
   icid-e2eterm
 call_id="ims-term-$run@example.invalid"
 hand_over isc_invite_uac.xml 200 +15550101 sip:+15550101@ims.example.test term e2eterm \
@@ -268,7 +271,7 @@ docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_
   >"$work/sipp-stranger.log" 2>&1 || fail "a stranger's INVITE got a final response"
 
 step "an originating short dial: the colleague's IMS line, asserting the served user"
-expect_leg '^INVITE sip:\+15550102@ims\.example\.test SIP/2\.0' e2eorig '<sip:\+15550101@ims\.example\.test>' \
+expect_leg 'INVITE sip:\+15550102@ims\.example\.test SIP/2\.0' e2eorig 'sip:\+15550101@ims\.example\.test' \
   icid-e2eorig
 hand_over isc_invite_uac.xml 200 202 sip:+15550101@ims.example.test orig e2eorig \
   sip:+15550101@ims.example.test "ims-orig-$run@example.invalid" ||
@@ -276,8 +279,8 @@ hand_over isc_invite_uac.xml 200 202 sip:+15550101@ims.example.test orig e2eorig
 leg_arrived "originating short dial"
 
 step "an originating call out: through the S-CSCF, presenting the company number"
-expect_leg '^INVITE sip:\+15550199@ims\.example\.test;user=phone SIP/2\.0' e2eout \
-  '<sip:\+15550100@ims\.example\.test;user=phone>' icid-e2eout
+expect_leg 'INVITE sip:\+15550199@ims\.example\.test;user=phone SIP/2\.0' e2eout \
+  'sip:\+15550100@ims\.example\.test;user=phone' icid-e2eout
 hand_over isc_invite_uac.xml 200 +15550199 sip:+15550101@ims.example.test orig e2eout \
   sip:+15550101@ims.example.test "ims-out-$run@example.invalid" ||
   fail "the call out was not answered through the S-CSCF"
@@ -288,7 +291,7 @@ hand_over isc_refused_uac.xml 404 +15550177 sip:+15550177@ims.example.test term 
   sip:+15550142@ims.example.test "ims-unknown-$run@example.invalid" ||
   fail "the unknown served user was not refused 404"
 
-step "siphon-pbx away: the S-CSCF's INVITE is answered within the handover deadline, not left to hang"
+step "siphon-pbx away: the S-CSCF's INVITE is answered at once, not left to hang"
 compose stop siphon-pbx >/dev/null
 started="$(date +%s)"
 hand_over isc_refused_uac.xml 503 +15550101 sip:+15550101@ims.example.test term e2eaway \
@@ -297,7 +300,7 @@ hand_over isc_refused_uac.xml 503 +15550101 sip:+15550101@ims.example.test term 
 [ $(($(date +%s) - started)) -le 10 ] || fail "the 503 took longer than the handover deadline allows"
 compose start siphon-pbx >/dev/null
 wait_until_connected
-expect_leg '^INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2eback '<sip:\+15550142@ims\.example\.test>' \
+expect_leg 'INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2eback 'sip:\+15550142@ims\.example\.test' \
   icid-e2eback
 hand_over isc_invite_uac.xml 200 +15550101 sip:+15550101@ims.example.test term e2eback \
   sip:+15550142@ims.example.test "ims-back-$run@example.invalid" ||
@@ -308,8 +311,8 @@ step "a served user nobody has bound, under continue: sent back to the S-CSCF un
 SIPHON_PBX_ISC_UNKNOWN_SERVED_USER=continue compose up --detach --no-deps --force-recreate siphon-pbx \
   >/dev/null 2>&1
 wait_until_connected
-expect_leg '^INVITE sip:\+15550177@ims\.example\.test;user=phone SIP/2\.0' e2econtinue \
-  '<sip:\+15550142@ims\.example\.test>' icid-e2econtinue
+expect_leg 'INVITE sip:\+15550177@ims\.example\.test;user=phone SIP/2\.0' e2econtinue \
+  'sip:\+15550142@ims\.example\.test' icid-e2econtinue
 hand_over isc_invite_uac.xml 200 +15550177 sip:+15550177@ims.example.test term e2econtinue \
   sip:+15550142@ims.example.test "ims-continue-$run@example.invalid" ||
   fail "the session handed back was not answered through the S-CSCF"

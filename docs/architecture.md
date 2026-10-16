@@ -200,8 +200,9 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
 - **Message waiting.** An IMS phone's `message-summary` SUBSCRIBE, handed over by the S-CSCF, is
   accepted without a digest when siphon-pbx confirms the source is an S-CSCF and the resource is the
   served user's own identity; the NOTIFYs follow the subscription dialog back through the S-CSCF.
-- **When siphon-pbx is away.** siphon-sip answers a handed-over INVITE `503` at the handover deadline,
-  so the S-CSCF's default handling (`SESSION_CONTINUED`) reaches the user directly.
+- **When siphon-pbx is away.** siphon-sip answers a handed-over INVITE `503` at once when no controller
+  is connected, so the S-CSCF's default handling (`SESSION_CONTINUED`) reaches the user directly. Releases
+  before siphon-sip#669 never answered it.
 
 Not served on ISC yet: an extension with an IMS line is rung through the IMS only on a call an S-CSCF
 handed over (a call in over a trunk rings its phones registered here), a divert to an outside number
