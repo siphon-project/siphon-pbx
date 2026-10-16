@@ -33,12 +33,64 @@ pub const DEFAULT_SIP_NOTIFY_URL: &str = "http://127.0.0.1:8090";
 /// `no`, `on` and `off` are refused where a boolean is wanted rather than read as one), and `<<` is an
 /// ordinary key, so a merge key is refused as an unknown field instead of being expanded. Duplicate
 /// keys and more than one document are refused, as before.
-pub(crate) fn yaml_options() -> serde_saphyr::Options {
+fn yaml_options() -> serde_saphyr::Options {
     serde_saphyr::options! {
         strict_booleans: true,
         merge_keys: serde_saphyr::MergeKeyPolicy::AsOrdinary,
         duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
     }
+}
+
+/// A YAML file that could not be read as what it should hold: where in the file, by key path and by
+/// line and column, and why.
+#[derive(Debug)]
+pub struct YamlError {
+    /// The key path the error is about, such as `database.pool_size`, or `None` for the document
+    /// itself (a syntax error, or a file that is not a mapping).
+    pub key: Option<String>,
+    /// The parser's error, which carries the line and column and the offending line.
+    pub source: Box<serde_saphyr::Error>,
+}
+
+impl std::fmt::Display for YamlError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.key {
+            Some(key) => write!(formatter, "{key}: {}", self.source),
+            None => write!(formatter, "{}", self.source),
+        }
+    }
+}
+
+impl std::error::Error for YamlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// Read `text` as a `T`, parsed as [`yaml_options`] says, naming the key path of any error.
+pub(crate) fn from_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, YamlError> {
+    let mut key = None;
+    serde_saphyr::with_deserializer_from_str_with_options(text, yaml_options(), |deserializer| {
+        serde_path_to_error::deserialize(deserializer).map_err(|error| {
+            // A key the path cannot spell (a map key that is an enum, such as a brand file's kind) is
+            // left out rather than shown as `?`: `assets` still says where to look.
+            let segments: Vec<String> = error
+                .path()
+                .iter()
+                .filter(|segment| !matches!(segment, serde_path_to_error::Segment::Unknown))
+                .map(ToString::to_string)
+                .collect();
+            if !segments.is_empty() {
+                key = Some(segments.join("."));
+            }
+            // The parser's own error, so it still gets the line, the column and the snippet.
+            error.into_inner()
+        })
+    })
+    .map_err(|source| YamlError {
+        key,
+        source: Box::new(source),
+    })
 }
 
 /// A configuration problem, reported before anything starts.
@@ -50,10 +102,7 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     #[error("{path} is not valid configuration: {source}")]
-    Parse {
-        path: PathBuf,
-        source: Box<serde_saphyr::Error>,
-    },
+    Parse { path: PathBuf, source: YamlError },
     #[error("{variable} is not valid: {reason}")]
     Environment {
         variable: &'static str,
@@ -297,11 +346,9 @@ impl Config {
                     path: path.to_owned(),
                     source,
                 })?;
-                serde_saphyr::from_str_with_options(&text, yaml_options()).map_err(|source| {
-                    ConfigError::Parse {
-                        path: path.to_owned(),
-                        source: Box::new(source),
-                    }
+                from_yaml(&text).map_err(|source| ConfigError::Parse {
+                    path: path.to_owned(),
+                    source,
                 })?
             }
             None => Self::default(),
@@ -738,6 +785,34 @@ mod tests {
         assert_eq!(config.capture_retention_days, 14);
         assert!(config.secure_cookies());
         assert_eq!(config.base_url(), "https://pbx.example.com");
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn a_bad_value_is_reported_by_its_key_path_and_its_line() {
+        let directory =
+            std::env::temp_dir().join(format!("siphon-pbx-config-path-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("siphon-pbx.yaml");
+        std::fs::write(
+            &path,
+            "listen: 127.0.0.1:9090\ndatabase:\n  url: postgresql://a@db/a\n  pool_size: many\n",
+        )
+        .expect("write");
+        let message = match Config::load(Some(&path), environment(&[])) {
+            Err(error @ ConfigError::Parse { .. }) => error.to_string(),
+            other => panic!("expected a parse error, got {other:?}"),
+        };
+        assert!(message.contains("database.pool_size"), "{message}");
+        assert!(message.contains("line 4"), "{message}");
+        // The positive control: the same file with a number there is read.
+        std::fs::write(
+            &path,
+            "listen: 127.0.0.1:9090\ndatabase:\n  url: postgresql://a@db/a\n  pool_size: 4\n",
+        )
+        .expect("write");
+        let config = Config::load(Some(&path), environment(&[])).expect("load");
+        assert_eq!(config.database.pool_size, 4);
         std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 

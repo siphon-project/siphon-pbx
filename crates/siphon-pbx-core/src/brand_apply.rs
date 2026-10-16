@@ -193,10 +193,9 @@ pub fn parse(text: &str) -> Result<BrandFile, ApplyError> {
         return Err(ApplyError::Refused(unquoted));
     }
     // A file holding nothing, or only comments, asks for nothing.
-    let file: Option<BrandFile> =
-        serde_saphyr::from_str_with_options(text, crate::config::yaml_options()).map_err(
-            |error| ApplyError::Unusable(format!("{BRAND_FILE} is not a brand file: {error}")),
-        )?;
+    let file: Option<BrandFile> = crate::config::from_yaml(text).map_err(|error| {
+        ApplyError::Unusable(format!("{BRAND_FILE} is not a brand file: {error}"))
+    })?;
     Ok(file.unwrap_or_default())
 }
 
@@ -570,6 +569,25 @@ mod tests {
                 (AssetKind::Favicon, Some("favicon.ico".to_owned())),
                 (AssetKind::FontBody, Some("fonts/body.woff2".to_owned())),
             ])
+        );
+    }
+
+    #[test]
+    fn a_bad_value_is_reported_by_its_key_path() {
+        match parse("product_name: Example Voice\nassets:\n  mark: [mark.svg]\n") {
+            Err(ApplyError::Unusable(message)) => {
+                // The kind is an enum, which the key path cannot spell, so it names the section.
+                assert!(message.contains(": assets: "), "{message}");
+                assert!(message.contains("line 3"), "{message}");
+            }
+            other => panic!("a list for a file was taken: {other:?}"),
+        }
+        // The positive control: a path for the file is read.
+        assert_eq!(
+            parse("product_name: Example Voice\nassets:\n  mark: mark.svg\n")
+                .expect("a brand file")
+                .assets,
+            BTreeMap::from([(AssetKind::Mark, Some("mark.svg".to_owned()))])
         );
     }
 

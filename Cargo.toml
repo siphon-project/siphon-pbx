@@ -38,6 +38,8 @@ members = [
 # serde-saphyr is approved for YAML, replacing serde_yaml_ng, whose libyaml port (unsafe-libyaml,
 # RUSTSEC-2024-0449) is unmaintained. It and its parser forbid unsafe code. Only `deserialize` and
 # `serialize`: no figment, garde, validator or miette integration.
+# serde_path_to_error names the key a YAML error is about (`database.pool_size`); it is already compiled
+# in through axum's `json` feature, so it adds no new code.
 axum ={ version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.11.1", default-features = false, features = ["client", "http1"] }
@@ -52,6 +54,7 @@ rust-embed = "8.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = "1.0.151"
+serde_path_to_error = "0.1.20"
 siphon-control-client = "=0.8.0"
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

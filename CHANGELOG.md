@@ -190,7 +190,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **YAML is read and written with serde-saphyr instead of serde_yaml_ng**, whose libyaml port
   (unsafe-libyaml, RUSTSEC-2024-0449) is unmaintained. `siphon-pbx.yaml` and `brand.yaml` read as before:
   only `true` and `false` are booleans, and a merge key (`<<`), a repeated key or a second document is
-  refused. A parse error now names the line and column with the offending line beneath it. A few inputs
+  refused. A parse error names the key (`database.pool_size`) as before, and now also the line and column
+  with the offending line beneath it. A few inputs
   that were refused are now taken: a string setting written as an unquoted number or boolean
   (`product_name: 123` is `"123"`), a quoted number or boolean where one is wanted (`"14"`), `1_000`,
   and a file or section that is only `~`, which reads as empty. The rendered `siphon.yaml` reads back to

@@ -28,6 +28,7 @@ ring.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
+serde_path_to_error.workspace = true
 siphon-pbx-flow = { path = "../siphon-pbx-flow" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
