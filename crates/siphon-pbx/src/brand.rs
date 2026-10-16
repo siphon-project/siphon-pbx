@@ -39,7 +39,7 @@ pub fn parse_apply(arguments: &[String]) -> Result<Apply, String> {
                 let email = arguments
                     .next()
                     .filter(|email| !email.starts_with('-') && !email.trim().is_empty())
-                    .ok_or("--as takes the email address of an operator")?;
+                    .ok_or("--as takes the email address of an operator (in the compose stack, SIPHON_PBX_BRAND_OPERATOR)")?;
                 if operator.replace(email.clone()).is_some() {
                     return Err("--as is given more than once".to_owned());
                 }
@@ -156,6 +156,14 @@ mod tests {
                 .as_ref()
                 .is_err_and(|message| message.contains("--as <operator email>")),
             "{missing_operator:?}"
+        );
+        // What the compose service passes when its variable is unset names the variable.
+        let unset = parse_apply(&arguments(&["/brand", "--as", ""]));
+        assert!(
+            unset
+                .as_ref()
+                .is_err_and(|message| message.contains("SIPHON_PBX_BRAND_OPERATOR")),
+            "{unset:?}"
         );
         let missing_directory = parse_apply(&arguments(&["--as", "operator@example.com"]));
         assert!(

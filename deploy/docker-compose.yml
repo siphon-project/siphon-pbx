@@ -109,7 +109,10 @@ services:
   #   SIPHON_PBX_BRAND_OPERATOR=operator@example.com docker compose run --rm brand-apply
   #
   # The directory (SIPHON_PBX_BRAND_DIR, default ./brand beside this file) holds brand.yaml and the files
-  # it names, readable by the image's user (uid 10001); it is mounted read-only. The change is recorded
+  # it names; it is mounted read-only. It runs as root, like init-telephony, so those files can keep
+  # whatever owner and mode the host gives them (a configuration management tool often writes 0600 as
+  # its own user, which the image's uid 10001 cannot read); it only reads them, never follows a link out
+  # of the directory, and writes nothing but the brand in the database. The change is recorded
   # in the audit log against the operator SIPHON_PBX_BRAND_OPERATOR names, who must already exist. The
   # last line it prints is `brand: unchanged` or `brand: changed (...)`; when the SIP product changed, a
   # line before it says so, and init-telephony has to run again and siphon-sip restart before the wire
@@ -124,6 +127,7 @@ services:
       context: ..
       dockerfile: Dockerfile
     image: siphon-pbx:local
+    user: "0:0"
     profiles: ["brand"]
     command: ["brand", "apply", "/brand", "--as", "${SIPHON_PBX_BRAND_OPERATOR:-}"]
     environment:

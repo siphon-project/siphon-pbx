@@ -869,7 +869,8 @@ assets:                    # mark, logo_light, logo_dark, favicon, favicon_dark,
   the key or `assets.<kind>` and why.
 
 The compose stack runs it as the `brand-apply` one-shot, which `up` never starts. A playbook templates
-`brand.yaml`, copies the files beside it (readable by uid 10001), then:
+`brand.yaml` and copies the files beside it, with any owner and mode (the one-shot runs as root, like
+init-telephony, and mounts the directory read-only), then:
 
 ```sh
 cd deploy
