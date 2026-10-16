@@ -16588,8 +16588,23 @@ async fn an_operator_binds_an_extension_to_an_ims_identity_and_an_organisation_c
     assert_eq!(bound.status, StatusCode::OK, "{}", bound.body);
     assert_eq!(
         bound.body.clone(),
-        json!({ "extension": "201", "impu": "sip:+15550101@ims.example.test", "msisdn": "+15550101" })
+        json!({ "extension": "201", "impu": "sip:+15550101@ims.example.test", "msisdn": "+15550101",
+                "desk_impi": null })
     );
+    // The desk phone's own private identity rides the same binding.
+    let desk = operator
+        .json(
+            "PUT",
+            &format!("{lines}/201"),
+            json!({ "impu": "sip:+15550101@ims.example.test", "desk_impi": "15550101-desk@ims.example.test" }),
+        )
+        .await;
+    assert_eq!(desk.status, StatusCode::OK, "{}", desk.body);
+    assert_eq!(
+        desk.body["desk_impi"],
+        json!("15550101-desk@ims.example.test")
+    );
+    let bound = desk;
     let listed = operator.get(&lines).await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
     assert_eq!(listed.body, json!([bound.body.clone()]));
@@ -16635,6 +16650,15 @@ async fn an_operator_binds_an_extension_to_an_ims_identity_and_an_organisation_c
         .await;
     assert_eq!(domain.status, StatusCode::OK, "{}", domain.body);
     assert_eq!(domain.body["ims_domain"], json!("ims.example.test"));
+    let pcscf = operator
+        .json(
+            "PUT",
+            &format!("/api/v1/operator/organisations/{office_id}/ims-pcscf"),
+            json!({ "ims_pcscf": "pcscf.ims.example.test" }),
+        )
+        .await;
+    assert_eq!(pcscf.status, StatusCode::OK, "{}", pcscf.body);
+    assert_eq!(pcscf.body["ims_pcscf"], json!("pcscf.ims.example.test"));
 
     let unbound = operator.delete(&format!("{lines}/201")).await;
     assert_eq!(unbound.status, StatusCode::NO_CONTENT, "{}", unbound.body);

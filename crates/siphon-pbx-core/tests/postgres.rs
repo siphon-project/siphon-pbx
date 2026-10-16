@@ -13941,16 +13941,24 @@ async fn a_provisioning_link_hands_a_phone_its_configuration_once_and_then_never
         .await
         .expect("redeem");
     assert_eq!(profile.number, "201");
-    assert_eq!(profile.sip_domain, "office.test");
-    assert_eq!(profile.realm, "office.test");
+    let provisioning::Account::Pbx {
+        sip_domain,
+        realm,
+        ha1_md5,
+    } = &profile.account
+    else {
+        panic!("an extension with no IMS line registers here");
+    };
+    assert_eq!(sip_domain, "office.test");
+    assert_eq!(realm, "office.test");
     assert_eq!(
-        profile.ha1_md5,
+        *ha1_md5,
         sip_credentials::ha1_md5("201", "office.test", &credential.password)
     );
     assert_eq!(
         what_siphon_sip_reads(&test, "201", "office.test").await,
         vec![(
-            profile.ha1_md5.clone(),
+            ha1_md5.clone(),
             sip_credentials::ha1_sha256("201", "office.test", &credential.password)
         )]
     );
@@ -14066,8 +14074,11 @@ async fn a_provisioning_link_stops_working_when_the_organisations_sip_domain_mov
     let profile = provisioning::redeem(database, &tenant, &link.token)
         .await
         .expect("redeem");
-    assert_eq!(profile.sip_domain, "new.office.test");
-    assert_eq!(profile.realm, "new.office.test");
+    assert!(matches!(
+        &profile.account,
+        provisioning::Account::Pbx { sip_domain, realm, .. }
+            if sip_domain == "new.office.test" && realm == "new.office.test"
+    ));
 
     test.finish().await.expect("cleanup");
 }
@@ -21729,6 +21740,7 @@ async fn an_ims_identity_binds_to_one_extension_of_one_organisation_and_is_found
         &NewImsLine {
             impu: "<sip:+15550102@IMS.example.test;user=phone>".to_owned(),
             msisdn: None,
+            desk_impi: None,
         },
     )
     .await
@@ -21759,10 +21771,12 @@ async fn an_ims_identity_binds_to_one_extension_of_one_organisation_and_is_found
         NewImsLine {
             impu: "sip:+15550102@ims.example.test".to_owned(),
             msisdn: None,
+            desk_impi: None,
         },
         NewImsLine {
             impu: "sip:sam@ims.example.test".to_owned(),
             msisdn: Some("+15550102".to_owned()),
+            desk_impi: None,
         },
     ] {
         let refused = ims_lines::bind(database, &operator, &other, "251", &claim).await;
@@ -21781,6 +21795,7 @@ async fn an_ims_identity_binds_to_one_extension_of_one_organisation_and_is_found
             &NewImsLine {
                 impu: "sip:+15550109@ims.example.test".to_owned(),
                 msisdn: None,
+                desk_impi: None,
             },
         )
         .await,
@@ -21808,6 +21823,7 @@ async fn an_ims_identity_binds_to_one_extension_of_one_organisation_and_is_found
         &NewImsLine {
             impu: "sip:+15550102@ims.example.test".to_owned(),
             msisdn: None,
+            desk_impi: None,
         },
     )
     .await
@@ -21921,5 +21937,91 @@ async fn a_changed_mailbox_reaches_an_ims_subscription_in_its_own_domain_without
         request.contains("Message-Account: sip:201@ims.example.test"),
         "{request}"
     );
+    test.finish().await.expect("cleanup");
+}
+
+/// **A desk phone that is an IMS subscriber is provisioned through the internet P-CSCF, as its own
+/// private identity, with no credential from this PBX.** Refused until the organisation names its
+/// P-CSCF, and the extension without a desk identity beside it still needs its own password — the
+/// positive control that the IMS path did not simply switch the check off.
+#[tokio::test]
+async fn an_ims_desk_phone_is_provisioned_through_the_p_cscf_as_its_private_identity() {
+    use siphon_pbx_core::ims_lines::{self, NewImsLine};
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let number = ExtensionId::from("201");
+    ims_lines::bind(
+        database,
+        &operator,
+        &tenant,
+        "201",
+        &NewImsLine {
+            impu: "sip:+15550101@ims.example.test".to_owned(),
+            msisdn: None,
+            desk_impi: Some("15550101-desk@ims.example.test".to_owned()),
+        },
+    )
+    .await
+    .expect("bind");
+    tenants::set_ims_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("ims.example.test").unwrap()),
+    )
+    .await
+    .expect("IMS domain");
+
+    // No P-CSCF named yet: nothing for the phone to register through.
+    assert!(matches!(
+        provisioning::issue(database, &administrator, &tenant, &number).await,
+        Err(Error::Conflict(_))
+    ));
+    tenants::set_ims_pcscf(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("pcscf.ims.example.test").unwrap()),
+    )
+    .await
+    .expect("P-CSCF");
+    // An address is refused: the phone checks the P-CSCF's certificate against its name.
+    assert!(matches!(
+        tenants::set_ims_pcscf(
+            database,
+            &operator,
+            &tenant,
+            Some(&Hostname::parse("192.0.2.40").unwrap())
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Issued with no password on the extension at all: the credential is the HSS's.
+    let link = provisioning::issue(database, &administrator, &tenant, &number)
+        .await
+        .expect("an IMS desk phone is provisioned without a PBX credential");
+    let profile = provisioning::redeem(database, &tenant, &link.token)
+        .await
+        .expect("redeem");
+    assert!(
+        matches!(
+            &profile.account,
+            provisioning::Account::Ims { impu, impi, home_domain, pcscf }
+                if impu == "sip:+15550101@ims.example.test"
+                    && impi == "15550101-desk@ims.example.test"
+                    && home_domain == "ims.example.test"
+                    && pcscf == "pcscf.ims.example.test"
+        ),
+        "the profile is not the IMS subscriber's"
+    );
+
+    // The positive control: 202 has no desk identity, so it still needs a password of its own.
+    assert!(matches!(
+        provisioning::issue(database, &administrator, &tenant, &ExtensionId::from("202")).await,
+        Err(Error::Conflict(_))
+    ));
     test.finish().await.expect("cleanup");
 }

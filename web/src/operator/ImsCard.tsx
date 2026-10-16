@@ -10,7 +10,7 @@ import { Field } from "../components/Fields";
 import { Icon } from "../components/Icon";
 import { toast, toastError } from "../components/Toasts";
 import { toHostname } from "../hostname";
-import { toImpu } from "../ims";
+import { toImpi, toImpu } from "../ims";
 
 const EXTENSION = /^[1-9][0-9]{1,5}$/;
 
@@ -27,9 +27,12 @@ export function ImsCard({
   const [lines, setLines] = useState<ImsLine[] | null>(null);
   const [extension, setExtension] = useState("");
   const [impu, setImpu] = useState("");
-  const [busy, setBusy] = useState<"domain" | "line" | null>(null);
+  const [impi, setImpi] = useState("");
+  const [pcscf, setPcscf] = useState(record.ims_pcscf ?? "");
+  const [busy, setBusy] = useState<"domain" | "pcscf" | "line" | null>(null);
 
   useEffect(() => setDomain(record.ims_domain ?? ""), [record.ims_domain]);
+  useEffect(() => setPcscf(record.ims_pcscf ?? ""), [record.ims_pcscf]);
 
   useEffect(() => {
     let active = true;
@@ -49,8 +52,25 @@ export function ImsCard({
   const domainValue = domain.trim() ? toHostname(domain) : null;
   const invalidDomain = domain.trim() !== "" && domainValue === null;
   const domainChanged = !invalidDomain && domainValue !== record.ims_domain;
+  const pcscfValue = pcscf.trim() ? toHostname(pcscf) : null;
+  const invalidPcscf = pcscf.trim() !== "" && pcscfValue === null;
+  const pcscfChanged = !invalidPcscf && pcscfValue !== record.ims_pcscf;
   const identity = impu.trim() ? toImpu(impu) : null;
-  const canBind = EXTENSION.test(extension.trim()) && identity !== null;
+  const deskIdentity = impi.trim() ? toImpi(impi) : null;
+  const invalidImpi = impi.trim() !== "" && deskIdentity === null;
+  const canBind = EXTENSION.test(extension.trim()) && identity !== null && !invalidImpi;
+
+  const savePcscf = async () => {
+    setBusy("pcscf");
+    try {
+      onRecord(await api.operator.organisations.setImsPcscf(id, pcscfValue));
+      toast(pcscfValue ? `Desk phones register through ${pcscfValue}` : "P-CSCF removed");
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const saveDomain = async () => {
     setBusy("domain");
@@ -69,7 +89,7 @@ export function ImsCard({
     if (!canBind || !identity) return;
     setBusy("line");
     try {
-      const bound = await api.operator.organisations.bindImsLine(id, extension.trim(), identity);
+      const bound = await api.operator.organisations.bindImsLine(id, extension.trim(), identity, deskIdentity);
       setLines((current) =>
         [...(current ?? []).filter((line) => line.extension !== bound.extension), bound].sort(
           (left, right) => left.extension.length - right.extension.length || left.extension.localeCompare(right.extension),
@@ -77,6 +97,7 @@ export function ImsCard({
       );
       setExtension("");
       setImpu("");
+      setImpi("");
       toast(`${bound.extension} is reached at ${bound.impu}`);
     } catch (error) {
       toastError(error);
@@ -121,6 +142,27 @@ export function ImsCard({
           {busy === "domain" ? "Saving…" : !domainChanged ? "Saved" : domainValue ? "Save domain" : "Remove domain"}
         </button>
       </div>
+      <Field
+        label="Internet P-CSCF"
+        hint={
+          invalidPcscf
+            ? "A name such as pcscf.example.com: the phone checks its certificate against it."
+            : "Where desk phones with an IMS identity register, over TLS."
+        }
+      >
+        <input
+          className={invalidPcscf ? "input mono invalid" : "input mono"}
+          placeholder="pcscf.example.com"
+          value={pcscf}
+          onChange={(event) => setPcscf(event.target.value)}
+          spellCheck={false}
+        />
+      </Field>
+      <div className="panel-foot">
+        <button className="btn" type="button" disabled={!pcscfChanged || busy === "pcscf"} onClick={() => void savePcscf()}>
+          {busy === "pcscf" ? "Saving…" : !pcscfChanged ? "Saved" : pcscfValue ? "Save P-CSCF" : "Remove P-CSCF"}
+        </button>
+      </div>
       {lines === null ? (
         <span className="muted">Loading…</span>
       ) : lines.length ? (
@@ -130,6 +172,7 @@ export function ImsCard({
               <Icon name="person" size={15} />
               <span className="mono">{line.extension}</span>
               <span className="mono muted">{line.impu}</span>
+              {line.desk_impi ? <span className="mono muted">desk {line.desk_impi}</span> : null}
               <button className="link danger" type="button" style={{ marginLeft: "auto" }} onClick={() => void unbind(line)}>
                 Unbind
               </button>
@@ -156,6 +199,14 @@ export function ImsCard({
             value={impu}
             onChange={(event) => setImpu(event.target.value)}
             aria-label="IMS public identity"
+            spellCheck={false}
+          />
+          <input
+            className={invalidImpi ? "input mono invalid" : "input mono"}
+            placeholder="desk private identity (optional)"
+            value={impi}
+            onChange={(event) => setImpi(event.target.value)}
+            aria-label="Desk phone private identity"
             spellCheck={false}
           />
           <button className="btn" type="submit" disabled={!canBind || busy === "line"}>

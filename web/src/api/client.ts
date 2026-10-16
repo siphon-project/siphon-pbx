@@ -377,8 +377,14 @@ export const api = {
         put<OrganisationRecord>(`/operator/organisations/${segment(id)}/ims-domain`, { ims_domain: imsDomain }),
       /** Which extensions are reached through an IMS core, and at which public identity. */
       imsLines: (id: string) => get<ImsLine[]>(`/operator/organisations/${segment(id)}/ims-lines`),
-      bindImsLine: (id: string, extension: string, impu: string) =>
-        put<ImsLine>(`/operator/organisations/${segment(id)}/ims-lines/${segment(extension)}`, { impu }),
+      bindImsLine: (id: string, extension: string, impu: string, deskImpi: string | null) =>
+        put<ImsLine>(`/operator/organisations/${segment(id)}/ims-lines/${segment(extension)}`, {
+          impu,
+          desk_impi: deskImpi,
+        }),
+      /** The internet P-CSCF IMS desk phones register through; null takes it away. */
+      setImsPcscf: (id: string, pcscf: string | null) =>
+        put<OrganisationRecord>(`/operator/organisations/${segment(id)}/ims-pcscf`, { ims_pcscf: pcscf }),
       unbindImsLine: (id: string, extension: string) =>
         remove(`/operator/organisations/${segment(id)}/ims-lines/${segment(extension)}`),
       invite: (id: string, email: string) => post<Invitation>(`/operator/organisations/${segment(id)}/invite`, { email }),

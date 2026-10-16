@@ -197,6 +197,12 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
 - **A served user nobody has bound.** `isc.unknown_served_user` (`SIPHON_PBX_ISC_UNKNOWN_SERVED_USER`):
   `reject` (the default) refuses it `404` and leaves the S-CSCF's default handling to decide; `continue`
   sends it back to the S-CSCF unchanged with the control plane's `route`, and the PBX lets go of it.
+- **Desk phones.** A desk phone is an IMS subscriber too, registering the user's public identity through
+  the organisation's internet-facing P-CSCF (`PUT .../ims-pcscf`) over TLS, with a private identity of
+  its own (`desk_impi` on the IMS line). Its provisioning link renders that account: identity the IMPU,
+  digest `userid` the desk IMPI, realm the IMS domain, outbound proxy the P-CSCF. It carries no
+  credential, because the subscriber's digest is the home subscriber server's; the phone asks for the
+  password on the first challenge.
 - **Message waiting.** An IMS phone's `message-summary` SUBSCRIBE, handed over by the S-CSCF, is
   accepted without a digest when siphon-pbx confirms the source is an S-CSCF and the resource is the
   served user's own identity; the NOTIFYs follow the subscription dialog back through the S-CSCF.

@@ -334,6 +334,28 @@ pub async fn set_ims_domain(
     Ok(Json(tenants::get(&state.database, &tenant).await?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImsPcscfBody {
+    ims_pcscf: Option<String>,
+}
+
+/// Give an organisation the internet-facing P-CSCF its IMS desk phones register through, or take it
+/// away with `null`. A provisioning link for an extension with a desk IMS identity points the phone
+/// there over TLS.
+pub async fn set_ims_pcscf(
+    State(state): State<AppState>,
+    CurrentOperator(operator): CurrentOperator,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<ImsPcscfBody>,
+) -> ApiResult<Json<Tenant>> {
+    let tenant = organisation_id(&id)?;
+    let pcscf = body.ims_pcscf.as_deref().map(Hostname::parse).transpose()?;
+    tenants::set_ims_pcscf(&state.database, &operator, &tenant, pcscf.as_ref()).await?;
+    tracing::info!(organisation = %tenant, ims_pcscf = ?pcscf.as_ref().map(Hostname::as_str), operator = %operator.operator_id, "IMS P-CSCF set");
+    Ok(Json(tenants::get(&state.database, &tenant).await?))
+}
+
 /// The organisation's IMS lines: which of its extensions are reached through an IMS core, and at which
 /// public identity.
 pub async fn ims_lines(

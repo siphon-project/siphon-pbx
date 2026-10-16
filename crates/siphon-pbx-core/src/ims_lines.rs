@@ -29,6 +29,10 @@ pub struct ImsLine {
     pub impu: String,
     /// The subscriber's E.164 number, `+` and digits, when it has one.
     pub msisdn: Option<String>,
+    /// The desk phone's own private identity (IMPI), when the user has a desk phone that registers
+    /// through the organisation's internet P-CSCF. Only the identity: its credential is the home
+    /// subscriber server's.
+    pub desk_impi: Option<String>,
 }
 
 /// What an operator sends to bind an extension to an IMS public identity.
@@ -39,6 +43,34 @@ pub struct NewImsLine {
     /// Left out, it is read off the IMPU when that is a telephone-number SIP URI.
     #[serde(default)]
     pub msisdn: Option<String>,
+    /// The desk phone's private identity, `user@realm`. Left out, the user has no desk phone to
+    /// provision.
+    #[serde(default)]
+    pub desk_impi: Option<String>,
+}
+
+/// A private identity as a desk phone answers a digest challenge with it: a network access identifier,
+/// `user@realm` (TS 23.003 §13.3), with nothing in it a SIP header or a provisioning document would
+/// have to escape.
+pub fn check_impi(text: &str) -> Result<String> {
+    let trimmed = text.trim();
+    let valid = trimmed.split_once('@').is_some_and(|(user, realm)| {
+        !user.is_empty()
+            && !realm.is_empty()
+            && !realm.contains('@')
+            && trimmed.chars().all(|character| {
+                !character.is_whitespace()
+                    && !character.is_control()
+                    && !"<>\"\\".contains(character)
+            })
+    });
+    if valid {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(Error::Invalid(format!(
+            "{trimmed:?} is not a private identity: give one such as 15550101-desk@ims.example.com"
+        )))
+    }
 }
 
 /// The extension a served user is, once it has been looked up.
@@ -159,7 +191,7 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<ImsLine>
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT extension_number, impu, msisdn FROM ims_lines
+            "SELECT extension_number, impu, msisdn, desk_impi FROM ims_lines
              WHERE tenant_id = $1::text::uuid
              ORDER BY length(extension_number), extension_number",
             &[&tenant.as_str()],
@@ -171,6 +203,7 @@ pub async fn list(database: &Database, tenant: &TenantId) -> Result<Vec<ImsLine>
             extension: ExtensionId::from(row.get::<_, String>(0)),
             impu: row.get(1),
             msisdn: row.get(2),
+            desk_impi: row.get(3),
         })
         .collect())
 }
@@ -187,7 +220,7 @@ pub async fn for_extension(
     let connection = database.get().await?;
     let row = connection
         .query_opt(
-            "SELECT extension_number, impu, msisdn FROM ims_lines
+            "SELECT extension_number, impu, msisdn, desk_impi FROM ims_lines
              WHERE tenant_id = $1::text::uuid AND extension_number = $2",
             &[&tenant.as_str(), &extension],
         )
@@ -196,6 +229,7 @@ pub async fn for_extension(
         extension: ExtensionId::from(row.get::<_, String>(0)),
         impu: row.get(1),
         msisdn: row.get(2),
+        desk_impi: row.get(3),
     }))
 }
 
@@ -252,6 +286,12 @@ pub async fn bind(
         })?),
         None => ServedIdentity::parse(&impu).and_then(|identity| identity.msisdn),
     };
+    let desk_impi = line
+        .desk_impi
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .map(check_impi)
+        .transpose()?;
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     let exists: bool = transaction
@@ -266,15 +306,18 @@ pub async fn bind(
     }
     transaction
         .execute(
-            "INSERT INTO ims_lines (tenant_id, extension_number, impu, msisdn)
-             VALUES ($1::text::uuid, $2, $3, $4)
+            "INSERT INTO ims_lines (tenant_id, extension_number, impu, msisdn, desk_impi)
+             VALUES ($1::text::uuid, $2, $3, $4, $5)
              ON CONFLICT (tenant_id, extension_number)
-               DO UPDATE SET impu = excluded.impu, msisdn = excluded.msisdn",
-            &[&tenant.as_str(), &extension, &impu, &msisdn],
+               DO UPDATE SET impu = excluded.impu, msisdn = excluded.msisdn,
+                             desk_impi = excluded.desk_impi",
+            &[&tenant.as_str(), &extension, &impu, &msisdn, &desk_impi],
         )
         .await
         .map_err(conflict_on_duplicate(|| {
-            format!("{impu} or its number is already another extension's IMS line")
+            format!(
+                "{impu}, its number or its desk identity is already another extension's IMS line"
+            )
         }))?;
     audit::record(
         &transaction,
@@ -289,6 +332,7 @@ pub async fn bind(
         extension: ExtensionId::from(extension.to_owned()),
         impu,
         msisdn,
+        desk_impi,
     })
 }
 
@@ -395,6 +439,25 @@ mod tests {
         assert_eq!(e164("+0123"), None);
         assert_eq!(e164("+1"), None);
         assert_eq!(e164("+15550100"), Some("+15550100".to_owned()));
+    }
+
+    #[test]
+    fn a_private_identity_is_a_user_at_a_realm_and_nothing_a_document_would_escape() {
+        assert_eq!(
+            check_impi(" 15550101-desk@ims.example.test ").expect("an IMPI"),
+            "15550101-desk@ims.example.test"
+        );
+        for text in [
+            "",
+            "desk",
+            "@ims.example.test",
+            "desk@",
+            "a@b@c",
+            "de sk@x.test",
+            "<x>@y.test",
+        ] {
+            assert!(check_impi(text).is_err(), "{text:?} was accepted");
+        }
     }
 
     #[test]

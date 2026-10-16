@@ -41,18 +41,42 @@ pub struct IssuedLink {
 /// never written down anywhere else.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Profile {
-    /// The extension's number, which is also the SIP username.
+    /// The extension's number.
     pub number: String,
     /// What to show as the caller's name on the phone.
     pub name: String,
-    /// The organisation's SIP domain: where the phone registers.
-    pub sip_domain: String,
-    /// The realm the stored digest was made for, which is the SIP domain while the credential is
-    /// current.
-    pub realm: String,
-    /// The MD5 HA1 of the extension's credential, which the phone answers a challenge with in place
-    /// of the password nobody kept.
-    pub ha1_md5: String,
+    /// Where the phone registers, and as whom.
+    pub account: Account,
+}
+
+/// The account a provisioned phone registers: at this PBX's own registrar, or as an IMS subscriber.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Account {
+    /// Registered here, as the extension, with the digest this PBX stores.
+    Pbx {
+        /// The organisation's SIP domain: where the phone registers.
+        sip_domain: String,
+        /// The realm the stored digest was made for, which is the SIP domain while the credential is
+        /// current.
+        realm: String,
+        /// The MD5 HA1 of the extension's credential, which the phone answers a challenge with in
+        /// place of the password nobody kept.
+        ha1_md5: String,
+    },
+    /// Registered in the IMS core, through the organisation's internet-facing P-CSCF, as the user's
+    /// public identity and the desk phone's own private identity. **No credential:** the subscriber's
+    /// digest is the home subscriber server's, provisioned there and never held here, so the phone
+    /// asks its user for the password on the first challenge.
+    Ims {
+        /// The public identity the phone registers, which the S-CSCF forks the user's calls to.
+        impu: String,
+        /// The desk phone's private identity, its digest username. Distinct from the mobile's.
+        impi: String,
+        /// The IMS home domain, which is the digest realm.
+        home_domain: String,
+        /// The organisation's internet-facing P-CSCF, the phone's outbound proxy.
+        pcscf: String,
+    },
 }
 
 /// Issue a provisioning link for an extension. Refused while the extension has no credential, or
@@ -70,31 +94,49 @@ pub async fn issue(
     let mut connection = database.get().await?;
     let transaction = connection.transaction().await?;
     // The credential and the organisation's SIP domain are read under one lock, so a domain change
-    // cannot land between the check and the link being issued.
+    // cannot land between the check and the link being issued. An extension with a desk IMS identity
+    // is provisioned as an IMS subscriber instead, which needs no credential here at all, only the
+    // organisation's internet P-CSCF to register through.
     let row = transaction
         .query_opt(
-            "SELECT extension_credentials.realm = tenants.sip_domain
+            "SELECT extension_credentials.realm = tenants.sip_domain,
+                    ims_lines.desk_impi IS NOT NULL, tenants.ims_pcscf IS NOT NULL
              FROM extensions
              JOIN tenants ON tenants.id = extensions.tenant_id
              LEFT JOIN extension_credentials
                ON extension_credentials.tenant_id = extensions.tenant_id
               AND extension_credentials.number = extensions.number
+             LEFT JOIN ims_lines
+               ON ims_lines.tenant_id = extensions.tenant_id
+              AND ims_lines.extension_number = extensions.number
              WHERE extensions.tenant_id = $1::text::uuid AND extensions.number = $2
              FOR SHARE OF tenants",
             &[&tenant.as_str(), &number.as_str()],
         )
         .await?
         .ok_or(Error::NotFound("extension"))?;
-    match row.get::<_, Option<bool>>(0) {
-        Some(true) => {}
-        Some(false) => {
+    let (current_credential, ims_desk, ims_pcscf) = (
+        row.get::<_, Option<bool>>(0),
+        row.get::<_, bool>(1),
+        row.get::<_, bool>(2),
+    );
+    match (ims_desk, ims_pcscf, current_credential) {
+        (true, true, _) | (false, _, Some(true)) => {}
+        (true, false, _) => {
+            return Err(Error::Conflict(
+                "this extension's desk phone is an IMS subscriber, and the organisation has no \
+                 internet P-CSCF for it to register through: the operator sets one first"
+                    .to_owned(),
+            ));
+        }
+        (false, _, Some(false)) => {
             return Err(Error::Conflict(
                 "this extension's password was issued for a SIP domain the organisation no longer \
                  uses: give it a new password first"
                     .to_owned(),
             ));
         }
-        None => {
+        (false, _, None) => {
             return Err(Error::Conflict(
                 "this extension has no password yet: issue one, then a provisioning link sets a \
                  phone up with it"
@@ -151,28 +193,61 @@ pub async fn redeem(database: &Database, tenant: &TenantId, token: &str) -> Resu
     let row = transaction
         .query_opt(
             "SELECT extensions.number, extensions.name, tenants.sip_domain,
-                    extension_credentials.realm, extension_credentials.ha1_md5
+                    extension_credentials.realm, extension_credentials.ha1_md5,
+                    ims_lines.impu, ims_lines.desk_impi, tenants.ims_domain, tenants.ims_pcscf
              FROM extension_provisioning_tokens AS token
              JOIN extensions
                ON extensions.tenant_id = token.tenant_id AND extensions.number = token.number
              JOIN tenants ON tenants.id = token.tenant_id
-             JOIN extension_credentials
+             LEFT JOIN extension_credentials
                ON extension_credentials.tenant_id = token.tenant_id
               AND extension_credentials.number = token.number
+             LEFT JOIN ims_lines
+               ON ims_lines.tenant_id = token.tenant_id
+              AND ims_lines.extension_number = token.number
              WHERE token.token_hash = $1 AND token.tenant_id = $2::text::uuid
                AND token.used_at IS NULL AND token.expires_at > now()
-               AND extension_credentials.realm = tenants.sip_domain
              FOR UPDATE OF token",
             &[&token_hash, &tenant.as_str()],
         )
         .await?
         .ok_or(Error::NotFound("provisioning link"))?;
+    let impu: Option<String> = row.get(5);
+    let desk_impi: Option<String> = row.get(6);
+    let ims_pcscf: Option<String> = row.get(8);
+    let sip_domain: Option<String> = row.get(2);
+    let realm: Option<String> = row.get(3);
+    let ha1_md5: Option<String> = row.get(4);
+    // The same rule the link was issued under, read again now: an extension with a desk IMS identity
+    // is an IMS subscriber, and anything else registers here with a digest made for the current SIP
+    // domain. A link whose extension no longer qualifies answers exactly as a spent one does.
+    let account = match (impu, desk_impi, ims_pcscf) {
+        (Some(impu), Some(impi), Some(pcscf)) => {
+            let home_domain = row.get::<_, Option<String>>(7).unwrap_or_else(|| {
+                impu.split_once('@')
+                    .map(|(_, host)| host.to_owned())
+                    .unwrap_or_default()
+            });
+            Account::Ims {
+                impu,
+                impi,
+                home_domain,
+                pcscf,
+            }
+        }
+        _ => match (sip_domain, realm, ha1_md5) {
+            (Some(sip_domain), Some(realm), Some(ha1_md5)) if realm == sip_domain => Account::Pbx {
+                sip_domain,
+                realm,
+                ha1_md5,
+            },
+            _ => return Err(Error::NotFound("provisioning link")),
+        },
+    };
     let profile = Profile {
         number: row.get(0),
         name: row.get(1),
-        sip_domain: row.get(2),
-        realm: row.get(3),
-        ha1_md5: row.get(4),
+        account,
     };
     transaction
         .execute(

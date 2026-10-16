@@ -28,6 +28,8 @@ pub struct Tenant {
     /// IMS URI the PBX builds for it is written in: a company number presented on a call going out, and
     /// a number dialled out. See `crate::ims_lines`.
     pub ims_domain: Option<Hostname>,
+    /// Its internet-facing P-CSCF, where a desk phone that is an IMS subscriber registers over TLS.
+    pub ims_pcscf: Option<Hostname>,
     /// Whether its first administrator has an account. Until then it takes an invite.
     pub has_administrator: bool,
     pub open_invite: Option<OpenInvite>,
@@ -47,7 +49,8 @@ const SELECT_TENANTS: &str = "SELECT tenants.id::text, tenants.name, tenants.tim
               WHERE tenant_hostnames.tenant_id = tenants.id
               ORDER BY tenant_hostnames.created_at, tenant_hostnames.hostname),
         EXISTS (SELECT 1 FROM users WHERE users.tenant_id = tenants.id),
-        tenant_invites.email, tenant_invites.expires_at, tenants.sip_domain, tenants.ims_domain
+        tenant_invites.email, tenant_invites.expires_at, tenants.sip_domain, tenants.ims_domain,
+        tenants.ims_pcscf
     FROM tenants
     LEFT JOIN tenant_invites ON tenant_invites.tenant_id = tenants.id
         AND tenant_invites.accepted_at IS NULL AND tenant_invites.expires_at > now()";
@@ -260,6 +263,46 @@ pub async fn set_ims_domain(
     Ok(())
 }
 
+/// Give an organisation the internet-facing P-CSCF its IMS desk phones register through, or take it
+/// away with `None`. A name rather than an address: the phone checks the P-CSCF's TLS certificate
+/// against it.
+pub async fn set_ims_pcscf(
+    database: &Database,
+    by: &SessionOperator,
+    id: &TenantId,
+    pcscf: Option<&Hostname>,
+) -> Result<()> {
+    if let Some(pcscf) = pcscf
+        && pcscf.is_ip_address()
+    {
+        return Err(Error::Invalid(format!(
+            "{pcscf} is an IP address; the P-CSCF is named, so a phone can check its certificate"
+        )));
+    }
+    if !is_uuid(id.as_str()) {
+        return Err(Error::NotFound("organisation"));
+    }
+    let mut connection = database.get().await?;
+    let transaction = connection.transaction().await?;
+    let next = pcscf.map(Hostname::as_str);
+    let updated = transaction
+        .execute(
+            "UPDATE tenants SET ims_pcscf = $2 WHERE id = $1::text::uuid",
+            &[&id.as_str(), &next],
+        )
+        .await?;
+    if updated == 0 {
+        return Err(Error::NotFound("organisation"));
+    }
+    let (action, subject) = match next {
+        Some(pcscf) => ("ims_pcscf.set", pcscf),
+        None => ("ims_pcscf.cleared", ""),
+    };
+    audit::record(&transaction, Some(id), Actor::Operator(by), action, subject).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 fn tenant(row: &Row) -> Result<Tenant> {
     let open_invite = match (
         row.get::<_, Option<String>>(5),
@@ -284,6 +327,7 @@ fn tenant(row: &Row) -> Result<Tenant> {
             .collect(),
         sip_domain: row.get::<_, Option<String>>(7).map(Hostname::from_stored),
         ims_domain: row.get::<_, Option<String>>(8).map(Hostname::from_stored),
+        ims_pcscf: row.get::<_, Option<String>>(9).map(Hostname::from_stored),
         has_administrator: row.get(4),
         open_invite,
     })

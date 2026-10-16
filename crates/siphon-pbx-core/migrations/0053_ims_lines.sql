@@ -23,9 +23,13 @@
 -- other model. The column is what the PBX writes an IMS URI it builds in: a company number presented on a
 -- call going out, and a number dialled out.
 --
--- Expanding: one new table and one nullable column, neither of which an older release reads. An older
+-- Expanding: one new table and two nullable columns, none of which an older release reads. An older
 -- release simply serves no call on ISC as an IMS line. `compatible_from` stays at 47.
 ALTER TABLE tenants ADD COLUMN ims_domain text;
+-- The organisation's internet-facing P-CSCF, as a name: where a desk phone that is an IMS subscriber
+-- registers over TLS, which a provisioning link points it at. Unset, no desk phone can be provisioned
+-- as an IMS subscriber.
+ALTER TABLE tenants ADD COLUMN ims_pcscf text;
 
 CREATE TABLE ims_lines (
     tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE CASCADE,
@@ -37,6 +41,10 @@ CREATE TABLE ims_lines (
     -- The E.164 number of the same subscriber, `+` and digits, when it has one: what a `tel:` URI or a
     -- telephone-number SIP URI of it names.
     msisdn text,
+    -- The desk phone's own private identity (IMPI), its digest username when it registers the user's
+    -- public identity through the internet P-CSCF. Distinct from the mobile's, which the PBX never
+    -- needs. Only the identity: the credential behind it is the home subscriber server's, never here.
+    desk_impi text,
     created_at timestamptz NOT NULL DEFAULT now(),
     -- One IMS line per extension: mobile and desk phone share the subscriber's public identity, and the
     -- S-CSCF forks to both, so an extension needs no second row to ring two devices.
@@ -45,6 +53,8 @@ CREATE TABLE ims_lines (
     FOREIGN KEY (tenant_id, extension_number) REFERENCES extensions (tenant_id, number) ON DELETE CASCADE,
     CONSTRAINT ims_lines_impu_key UNIQUE (impu),
     CONSTRAINT ims_lines_msisdn_key UNIQUE (msisdn),
+    CONSTRAINT ims_lines_desk_impi_key UNIQUE (desk_impi),
+    CONSTRAINT ims_lines_desk_impi_is_an_nai CHECK (desk_impi ~ '^[^@\s<>"]+@[^@\s<>"]+$'),
     CONSTRAINT ims_lines_impu_is_a_sip_uri CHECK (impu ~ '^sips?:[^@\s]+@[^@\s]+$'),
     CONSTRAINT ims_lines_msisdn_is_e164 CHECK (msisdn ~ '^\+[1-9][0-9]{1,14}$')
 );

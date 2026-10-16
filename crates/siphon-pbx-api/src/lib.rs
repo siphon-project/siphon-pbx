@@ -329,6 +329,10 @@ pub fn router(state: AppState) -> Router {
             put(routes::operator::set_ims_domain),
         )
         .route(
+            "/operator/organisations/{id}/ims-pcscf",
+            put(routes::operator::set_ims_pcscf),
+        )
+        .route(
             "/operator/organisations/{id}/ims-lines",
             get(routes::operator::ims_lines),
         )

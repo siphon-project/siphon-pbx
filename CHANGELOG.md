@@ -18,7 +18,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   domain (`/api/v1/operator/organisations/{id}/ims-lines`, `/ims-domain`, and the organisation page).
   A served user nobody has bound is refused `404`, or sent back unchanged with
   `isc.unknown_served_user: continue`. An IMS phone's message-waiting subscription is served through the
-  S-CSCF. Needs siphon-sip with a route set on a control-plane `dial` and `route` target. Migration 0053 is
+  S-CSCF. A desk phone of an IMS line is provisioned as an IMS subscriber: the user's public identity, its
+  own private identity and the organisation's internet P-CSCF over TLS, with no credential from the PBX.
+  Needs siphon-sip with a route set on a control-plane `dial` and `route` target. Migration 0053 is
   expanding.
 - **`siphon-pbx brand apply <dir> --as <operator email> [--check]`**, and the compose stack's `brand-apply`
   one-shot, which `up` never starts: the brand set from `brand.yaml` and the files beside it, for

@@ -5907,6 +5907,7 @@ mod tests {
                     extension: ExtensionId::from(*number),
                     impu: (*impu).to_owned(),
                     msisdn: None,
+                    desk_impi: None,
                 });
             Box::pin(async move { Ok(line) })
         }

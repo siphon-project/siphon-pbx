@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { toImpu } from "./ims";
+import { toImpi, toImpu } from "./ims";
+
+describe("toImpi", () => {
+  it("takes a user at a realm and nothing a document would escape", () => {
+    expect(toImpi(" 15550101-desk@ims.example.test ")).toBe("15550101-desk@ims.example.test");
+    for (const text of ["", "desk", "@ims.example.test", "desk@", "a@b@c", "de sk@x.test", "<x>@y.test"]) {
+      expect(toImpi(text), text).toBeNull();
+    }
+  });
+});
 
 describe("toImpu", () => {
   it("reduces the spellings of one identity to the form the server stores", () => {

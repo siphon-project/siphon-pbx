@@ -4,6 +4,15 @@
 
 import { toHostname } from "./hostname";
 
+/** A desk phone's private identity, `user@realm`, or null when it is not one the server takes. */
+export function toImpi(text: string): string | null {
+  const typed = text.trim();
+  const at = typed.indexOf("@");
+  if (at <= 0 || at === typed.length - 1 || typed.indexOf("@", at + 1) >= 0) return null;
+  if (/[\s<>"\\]/.test(typed)) return null;
+  return typed;
+}
+
 /**
  * The identity in the server's stored form — `sip:`, the user part as typed, the host lower-cased, no port
  * or parameters — or null when it is not a SIP URI with a user part. A `tel:` URI is not accepted: an IMS

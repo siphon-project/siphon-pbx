@@ -2524,6 +2524,7 @@ async fn bind_202(database: &Database, operator: &SessionOperator, tenant: &Tena
         &siphon_pbx_core::ims_lines::NewImsLine {
             impu: "sip:+15550102@ims.example.test".to_owned(),
             msisdn: None,
+            desk_impi: None,
         },
     )
     .await

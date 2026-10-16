@@ -344,6 +344,8 @@ export interface OrganisationRecord extends Organisation {
   sip_domain: string | null;
   /** The IMS home domain its public identities are in, when it is served through an IMS core. */
   ims_domain: string | null;
+  /** The internet-facing P-CSCF its IMS desk phones register through over TLS. */
+  ims_pcscf: string | null;
   has_administrator: boolean;
   open_invite: OpenInvite | null;
 }
@@ -355,6 +357,8 @@ export interface ImsLine {
   impu: string;
   /** The subscriber's E.164 number, when it has one. */
   msisdn: string | null;
+  /** The desk phone's own private identity, its digest username, when the user has one. */
+  desk_impi: string | null;
 }
 
 /** An invite just issued. The link carries its token and is shown this once. */
