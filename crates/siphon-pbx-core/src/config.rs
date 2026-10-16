@@ -26,6 +26,21 @@ pub const DEFAULT_CONTROL_APP: &str = "pbx";
 /// Where siphon-sip's script serves the message-summary push route in the shipped telephony stack.
 pub const DEFAULT_SIP_NOTIFY_URL: &str = "http://127.0.0.1:8090";
 
+/// How every YAML file siphon-pbx reads is parsed: `siphon-pbx.yaml` here and `brand.yaml`.
+///
+/// YAML 1.2, as the parser reads it by default, with two of its YAML 1.1 conveniences turned off so a
+/// file means what it meant before the parser changed: only `true` and `false` are booleans (`yes`,
+/// `no`, `on` and `off` are refused where a boolean is wanted rather than read as one), and `<<` is an
+/// ordinary key, so a merge key is refused as an unknown field instead of being expanded. Duplicate
+/// keys and more than one document are refused, as before.
+pub(crate) fn yaml_options() -> serde_saphyr::Options {
+    serde_saphyr::options! {
+        strict_booleans: true,
+        merge_keys: serde_saphyr::MergeKeyPolicy::AsOrdinary,
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
+    }
+}
+
 /// A configuration problem, reported before anything starts.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -37,7 +52,7 @@ pub enum ConfigError {
     #[error("{path} is not valid configuration: {source}")]
     Parse {
         path: PathBuf,
-        source: serde_yaml_ng::Error,
+        source: Box<serde_saphyr::Error>,
     },
     #[error("{variable} is not valid: {reason}")]
     Environment {
@@ -282,9 +297,11 @@ impl Config {
                     path: path.to_owned(),
                     source,
                 })?;
-                serde_yaml_ng::from_str(&text).map_err(|source| ConfigError::Parse {
-                    path: path.to_owned(),
-                    source,
+                serde_saphyr::from_str_with_options(&text, yaml_options()).map_err(|source| {
+                    ConfigError::Parse {
+                        path: path.to_owned(),
+                        source: Box::new(source),
+                    }
                 })?
             }
             None => Self::default(),
@@ -721,6 +738,39 @@ mod tests {
         assert_eq!(config.capture_retention_days, 14);
         assert!(config.secure_cookies());
         assert_eq!(config.base_url(), "https://pbx.example.com");
+        std::fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn a_merge_key_a_repeated_key_or_a_second_document_is_refused() {
+        let directory =
+            std::env::temp_dir().join(format!("siphon-pbx-config-yaml-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        let path = directory.join("siphon-pbx.yaml");
+        for text in [
+            "database:\n  <<: {url: postgresql://a@db/a}\n  pool_size: 2\n",
+            "listen: 127.0.0.1:8080\nlisten: 127.0.0.1:9090\n",
+            "listen: 127.0.0.1:8080\n---\nlisten: 127.0.0.1:9090\n",
+        ] {
+            std::fs::write(&path, text).expect("write");
+            assert!(
+                matches!(
+                    Config::load(Some(&path), environment(&[])),
+                    Err(ConfigError::Parse { .. })
+                ),
+                "{text:?} was taken"
+            );
+        }
+        // The positive control: the same settings written once, in one document, are read.
+        std::fs::write(
+            &path,
+            "listen: 127.0.0.1:9090\ndatabase:\n  url: postgresql://a@db/a\n  pool_size: 2\n",
+        )
+        .expect("write");
+        let config = Config::load(Some(&path), environment(&[])).expect("load");
+        assert_eq!(config.listen, "127.0.0.1:9090".parse().expect("address"));
+        assert_eq!(config.database.url, "postgresql://a@db/a");
+        assert_eq!(config.database.pool_size, 2);
         std::fs::remove_dir_all(&directory).expect("cleanup");
     }
 

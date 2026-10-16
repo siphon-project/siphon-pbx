@@ -193,13 +193,11 @@ pub fn parse(text: &str) -> Result<BrandFile, ApplyError> {
         return Err(ApplyError::Refused(unquoted));
     }
     // A file holding nothing, or only comments, asks for nothing.
-    let document: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)
-        .map_err(|error| ApplyError::Unusable(format!("{BRAND_FILE} is not YAML: {error}")))?;
-    if document.is_null() {
-        return Ok(BrandFile::default());
-    }
-    serde_yaml_ng::from_value(document)
-        .map_err(|error| ApplyError::Unusable(format!("{BRAND_FILE} is not a brand file: {error}")))
+    let file: Option<BrandFile> =
+        serde_saphyr::from_str_with_options(text, crate::config::yaml_options()).map_err(
+            |error| ApplyError::Unusable(format!("{BRAND_FILE} is not a brand file: {error}")),
+        )?;
+    Ok(file.unwrap_or_default())
 }
 
 /// One of the brand's files, read and its type read from its bytes.
@@ -528,6 +526,95 @@ mod tests {
             Err(ApplyError::Refused(refusals)) => refusals,
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    /// The `brand.yaml` the architecture document shows, which is what an operator copies.
+    fn documented_brand_file() -> &'static str {
+        let document = include_str!("../../../docs/architecture.md");
+        document
+            .split("```yaml\n")
+            .skip(1)
+            .filter_map(|block| block.split_once("```").map(|(body, _)| body))
+            .find(|body| body.starts_with("product_name:"))
+            .unwrap_or_else(|| panic!("docs/architecture.md shows no brand.yaml"))
+    }
+
+    #[test]
+    fn the_documented_brand_file_reads_as_written() {
+        let file = parse(documented_brand_file()).expect("the documented brand file");
+        assert_eq!(file.product_name, Change::Set("Example Voice".to_owned()));
+        assert_eq!(file.accent, Change::Set("#9a3412".to_owned()));
+        assert_eq!(file.accent_dark, Change::Set("#fdba74".to_owned()));
+        assert_eq!(file.gradient_start, Change::Set("#f97316".to_owned()));
+        assert_eq!(file.gradient_end, Change::Set("#9a3412".to_owned()));
+        assert_eq!(
+            file.sip_product,
+            Change::Set("Example-Voice/2.1 (office)".to_owned())
+        );
+        assert_eq!(file.show_release, Change::Set(false));
+        assert_eq!(file.radius, Change::Set(Radius::Round));
+        assert_eq!(
+            file.support_url,
+            Change::Set("mailto:help@example.com".to_owned())
+        );
+        assert_eq!(
+            file.docs_url,
+            Change::Set("https://docs.example.com/".to_owned())
+        );
+        assert_eq!(
+            file.assets,
+            BTreeMap::from([
+                (AssetKind::Mark, Some("mark.svg".to_owned())),
+                (AssetKind::LogoLight, Some("logo-light.svg".to_owned())),
+                (AssetKind::LogoDark, Some("logo-dark.svg".to_owned())),
+                (AssetKind::Favicon, Some("favicon.ico".to_owned())),
+                (AssetKind::FontBody, Some("fonts/body.woff2".to_owned())),
+            ])
+        );
+    }
+
+    #[test]
+    fn only_true_and_false_are_booleans() {
+        for word in ["yes", "no", "on", "off", "y", "n"] {
+            let text = format!("show_release: {word}\n");
+            assert!(
+                matches!(parse(&text), Err(ApplyError::Unusable(_))),
+                "{text:?} was read as a boolean"
+            );
+        }
+        // The positive control: the YAML 1.2 spellings are read.
+        for (word, value) in [
+            ("true", true),
+            ("false", false),
+            ("True", true),
+            ("FALSE", false),
+        ] {
+            let text = format!("show_release: {word}\n");
+            assert_eq!(
+                parse(&text).expect("a boolean").show_release,
+                Change::Set(value),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_merge_key_or_a_repeated_key_is_refused() {
+        for text in [
+            "<<: {product_name: Example Voice}\n",
+            "assets:\n  <<: {mark: mark.svg}\n",
+            "product_name: Example Voice\nproduct_name: Other Voice\n",
+            "assets:\n  mark: mark.svg\n  mark: other.svg\n",
+        ] {
+            assert!(
+                matches!(parse(text), Err(ApplyError::Unusable(_))),
+                "{text:?} was taken"
+            );
+        }
+        // The positive control: an anchor and an alias are plain YAML and are read.
+        let file =
+            parse("product_name: &name Example Voice\nsip_product: *name\n").expect("an alias");
+        assert_eq!(file.sip_product, Change::Set("Example Voice".to_owned()));
     }
 
     #[test]

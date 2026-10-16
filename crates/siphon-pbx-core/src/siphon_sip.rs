@@ -1863,8 +1863,8 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
             http: HTTP_EXTENSION_CONFIG,
         },
     };
-    let yaml = serde_yaml_ng::to_string(&document)
-        .map_err(|error| RenderError::Yaml(error.to_string()))?;
+    let yaml =
+        serde_saphyr::to_string(&document).map_err(|error| RenderError::Yaml(error.to_string()))?;
     Ok(format!(
         "# Written by siphon-pbx. Changes made here are lost the next time it writes this file.\n{yaml}"
     ))
@@ -1873,7 +1873,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_yaml_ng::Value;
+    use serde_json::Value;
 
     fn telephony() -> Telephony {
         Telephony {
@@ -1913,7 +1913,7 @@ mod tests {
     /// The strings under `security.trusted_cidrs`.
     fn trusted_cidrs(config: &Value) -> Vec<&str> {
         config["security"]["trusted_cidrs"]
-            .as_sequence()
+            .as_array()
             .unwrap_or_else(|| panic!("trusted_cidrs is not a sequence"))
             .iter()
             .map(text)
@@ -1923,7 +1923,7 @@ mod tests {
     /// The strings under `listen.tls[0].proxy_protocol.from`.
     fn proxy_protocol_from(config: &Value) -> Vec<&str> {
         config["listen"]["tls"][0]["proxy_protocol"]["from"]
-            .as_sequence()
+            .as_array()
             .unwrap_or_else(|| panic!("listen.tls[0].proxy_protocol.from is not a sequence"))
             .iter()
             .map(text)
@@ -1932,7 +1932,7 @@ mod tests {
 
     fn rendered() -> Value {
         let text = render(&telephony()).unwrap_or_else(|error| panic!("render: {error}"));
-        serde_yaml_ng::from_str(&text).unwrap_or_else(|error| panic!("not YAML: {error}\n{text}"))
+        serde_saphyr::from_str(&text).unwrap_or_else(|error| panic!("not YAML: {error}\n{text}"))
     }
 
     #[test]
@@ -1941,7 +1941,7 @@ mod tests {
         telephony.registrant_url = None;
         let text = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
         let config: Value =
-            serde_yaml_ng::from_str(&text).unwrap_or_else(|error| panic!("not YAML: {error}"));
+            serde_saphyr::from_str(&text).unwrap_or_else(|error| panic!("not YAML: {error}"));
         assert!(
             config.get("registrant").is_none(),
             "with nowhere to read the trunks from, no registrant block may be rendered"
@@ -2077,7 +2077,7 @@ mod tests {
                 ..telephony()
             })
             .unwrap_or_else(|error| panic!("{accepted:?} was refused: {error}"));
-            let config: Value = serde_yaml_ng::from_str(&rendered)
+            let config: Value = serde_saphyr::from_str(&rendered)
                 .unwrap_or_else(|error| panic!("not YAML: {error}"));
             assert_eq!(text(&config["admin"]["listen"]), accepted);
         }
@@ -2184,7 +2184,7 @@ mod tests {
         // Written against literals: the query and the list have to agree, and a constant compared
         // with itself would agree with anything.
         let offered: Vec<&str> = config["auth"]["algorithms"]
-            .as_sequence()
+            .as_array()
             .expect("auth.algorithms is a list")
             .iter()
             .map(text)
@@ -2209,7 +2209,7 @@ mod tests {
         // busy lamp is served from, and it is what makes siphon-sip Record-Route a tracked INVITE, so a
         // class appearing here that nothing reads would be a change to the wire for no reason.
         let events = config["control"]["apps"][0]["events"]
-            .as_sequence()
+            .as_array()
             .expect("the app's event classes are a list");
         assert_eq!(
             events.iter().map(text).collect::<Vec<_>>(),
@@ -2246,10 +2246,10 @@ mod tests {
     fn nothing_else_is_set() {
         let config = rendered();
         let mut keys: Vec<&str> = config
-            .as_mapping()
+            .as_object()
             .unwrap_or_else(|| panic!("the document is not a mapping"))
             .keys()
-            .map(text)
+            .map(String::as_str)
             .collect();
         keys.sort_unstable();
         assert_eq!(
@@ -2321,7 +2321,7 @@ mod tests {
             );
             // Both replace the connection address, so a phone's private one never leaves the building.
             let replaced: Vec<&str> = profiles[TRUNK_PROFILE][direction]["replace"]
-                .as_sequence()
+                .as_array()
                 .unwrap_or_else(|| panic!("replace is not a sequence"))
                 .iter()
                 .map(text)
@@ -2498,7 +2498,7 @@ mod tests {
                 // `Exact` regardless. Without it the bot hears nothing from a phone whose media leaves a
                 // different address than its signalling.
                 let gates: Vec<&str> = flags["flags"]
-                    .as_sequence()
+                    .as_array()
                     .unwrap_or_else(|| panic!("a bot leg names no gate ({name} {half})"))
                     .iter()
                     .map(text)
@@ -2561,7 +2561,7 @@ mod tests {
         let profiles = &config["media"]["profiles"];
         for direction in ["offer", "answer"] {
             let gates: Vec<&str> = profiles[PHONE_PROFILE][direction]["flags"]
-                .as_sequence()
+                .as_array()
                 .unwrap_or_else(|| panic!("the phone leg names no flags ({direction})"))
                 .iter()
                 .map(text)
@@ -2619,7 +2619,7 @@ mod tests {
         // live NATed call proves a phone's media leaves the address its signalling did.
         for direction in ["offer", "answer"] {
             let gates: Vec<&str> = profiles[PHONE_PROFILE][direction]["flags"]
-                .as_sequence()
+                .as_array()
                 .unwrap_or_else(|| panic!("the phone leg names no flags ({direction})"))
                 .iter()
                 .map(text)
@@ -2738,7 +2738,7 @@ mod tests {
         })
         .unwrap_or_else(|error| panic!("render: {error}"));
         let config: Value =
-            serde_yaml_ng::from_str(&document).unwrap_or_else(|error| panic!("not YAML: {error}"));
+            serde_saphyr::from_str(&document).unwrap_or_else(|error| panic!("not YAML: {error}"));
         assert_eq!(
             text(&config["server"]["server_header"]),
             "Example-Voice/7.3 (office)"
@@ -2890,7 +2890,7 @@ mod tests {
     fn a_known_scanner_is_dropped_without_being_told_the_box_is_here() {
         let config = rendered();
         let agents: Vec<&str> = config["security"]["scanner_block"]["user_agents"]
-            .as_sequence()
+            .as_array()
             .unwrap_or_else(|| panic!("scanner_block names no user agents"))
             .iter()
             .map(text)
@@ -2909,7 +2909,7 @@ mod tests {
         })
         .unwrap_or_else(|error| panic!("render: {error}"));
         let branded: Value =
-            serde_yaml_ng::from_str(&branded).unwrap_or_else(|error| panic!("not YAML: {error}"));
+            serde_saphyr::from_str(&branded).unwrap_or_else(|error| panic!("not YAML: {error}"));
         for product in [
             text(&config["server"]["server_header"]),
             text(&config["server"]["user_agent_header"]),
@@ -2998,7 +2998,7 @@ mod tests {
     /// The rendered document for `telephony`, parsed.
     fn parse(telephony: &Telephony) -> Value {
         let yaml = render(telephony).unwrap_or_else(|error| panic!("render: {error}"));
-        serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}\n{yaml}"))
+        serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}\n{yaml}"))
     }
 
     /// An obvious fake. The real key is placed by hand into the deployment's environment and is in no
@@ -3027,7 +3027,7 @@ mod tests {
         let (exempt, limit, scanner, ban) = abuse_controls(&config);
         assert_eq!(exempt, vec!["192.0.2.7/32"]);
         assert_eq!(limit["max_requests"].as_u64(), Some(100));
-        assert!(scanner["user_agents"].as_sequence().is_some());
+        assert!(scanner["user_agents"].as_array().is_some());
         assert_eq!(ban["threshold"].as_u64(), Some(10));
     }
 
@@ -3069,10 +3069,10 @@ mod tests {
         }
         // Nothing else appears in the block: the key is all siphon-sip needs and all we know.
         let keys: Vec<&str> = apiban
-            .as_mapping()
+            .as_object()
             .unwrap_or_else(|| panic!("apiban is not a mapping"))
             .keys()
-            .map(text)
+            .map(String::as_str)
             .collect();
         assert_eq!(keys, vec!["api_key"]);
     }
@@ -3114,7 +3114,7 @@ mod tests {
         assert_eq!(limit["max_requests"].as_u64(), Some(100));
         assert_eq!(limit["ban_duration_secs"].as_u64(), Some(600));
         let agents: Vec<&str> = scanner["user_agents"]
-            .as_sequence()
+            .as_array()
             .unwrap_or_else(|| panic!("scanner_block names no user agents"))
             .iter()
             .map(text)
@@ -3149,7 +3149,7 @@ mod tests {
         let yaml = render(&telephony_with_trunk_networks())
             .unwrap_or_else(|error| panic!("render: {error}"));
         let config: Value =
-            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+            serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
         let exempt = trusted_cidrs(&config);
         assert!(exempt.contains(&"198.51.100.0/24"), "{exempt:?}");
         assert!(exempt.contains(&"203.0.113.9/32"), "{exempt:?}");
@@ -3162,7 +3162,7 @@ mod tests {
         let yaml = render(&telephony_with_trunk_networks())
             .unwrap_or_else(|error| panic!("render: {error}"));
         let config: Value =
-            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+            serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
         let exempt = trusted_cidrs(&config);
         for stranger in [
             "198.51.100.0/16",
@@ -3188,7 +3188,7 @@ mod tests {
         let yaml = render(&telephony_with_trunk_networks())
             .unwrap_or_else(|error| panic!("render: {error}"));
         let config: Value =
-            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+            serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
         assert_eq!(proxy_protocol_from(&config), vec!["192.0.2.7/32"]);
         for carrier in ["198.51.100.0/24", "203.0.113.9/32"] {
             assert!(
@@ -3212,7 +3212,7 @@ mod tests {
         ];
         let yaml = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
         let config: Value =
-            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+            serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
         assert_eq!(
             trusted_cidrs(&config),
             vec!["192.0.2.7/32", "203.0.113.9/32"]
@@ -3231,7 +3231,7 @@ mod tests {
         duplicated.trunk_networks.push("192.0.2.7/32".to_owned());
         let yaml = render(&duplicated).unwrap_or_else(|error| panic!("render: {error}"));
         let config: Value =
-            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+            serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
         // A trunk configured at the front's own address does not double the entry.
         assert_eq!(trusted_cidrs(&config).len(), 3);
     }
@@ -3277,7 +3277,7 @@ mod tests {
             vec!["192.0.2.7/32".to_owned(), "2001:db8::7/128".to_owned()];
         let yaml = render(&telephony).unwrap_or_else(|error| panic!("render: {error}"));
         let config: Value =
-            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+            serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
         assert_eq!(
             proxy_protocol_from(&config),
             vec!["192.0.2.7/32", "2001:db8::7/128"]
@@ -3288,7 +3288,7 @@ mod tests {
         with_carrier.trunk_networks = vec!["198.51.100.0/24".to_owned()];
         let yaml = render(&with_carrier).unwrap_or_else(|error| panic!("render: {error}"));
         let config: Value =
-            serde_yaml_ng::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
+            serde_saphyr::from_str(&yaml).unwrap_or_else(|error| panic!("not YAML: {error}"));
         for front in ["192.0.2.7/32", "2001:db8::7/128"] {
             assert!(proxy_protocol_from(&config).contains(&front), "{front}");
             assert!(trusted_cidrs(&config).contains(&front), "{front}");
@@ -3400,7 +3400,7 @@ mod tests {
         // namespace has to diverge, and then both sides move together (the test below).
         let config = rendered();
         let listeners: Vec<&str> = config["listen"]["tls"]
-            .as_sequence()
+            .as_array()
             .unwrap_or_else(|| panic!("listen.tls is not a sequence"))
             .iter()
             .map(|entry| text(&entry["address"]))
@@ -3414,7 +3414,7 @@ mod tests {
         // phone can reach it only by reusing the connection its ring arrived on (upstream P23).
         let mut telephony = telephony();
         telephony.tls_listen = "127.0.0.1:5062".to_owned();
-        let config: Value = serde_yaml_ng::from_str(&render(&telephony).expect("render"))
+        let config: Value = serde_saphyr::from_str(&render(&telephony).expect("render"))
             .expect("the rendered configuration parses");
         assert_eq!(
             text(&config["listen"]["tls"][0]["address"]),
@@ -3432,7 +3432,7 @@ mod tests {
         // certificate, so the block must always be present alongside it.
         let config = rendered();
         let tls_listeners: Vec<&str> = config["listen"]["tls"]
-            .as_sequence()
+            .as_array()
             .unwrap_or_else(|| panic!("listen.tls is not a sequence"))
             .iter()
             .map(|entry| text(&entry["address"]))

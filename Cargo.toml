@@ -35,6 +35,9 @@ members = [
 # idna_adapter is pinned only to choose the backend of lettre's non-optional idna dependency: 1.1.0 is
 # the small unicode-rs one, where 1.2 switches to ICU4X and some twenty crates with five proc-macros.
 # Nothing here calls it; the exact pin is the whole of its purpose.
+# serde-saphyr is approved for YAML, replacing serde_yaml_ng, whose libyaml port (unsafe-libyaml,
+# RUSTSEC-2024-0449) is unmaintained. It and its parser forbid unsafe code. Only `deserialize` and
+# `serialize`: no figment, garde, validator or miette integration.
 axum ={ version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.11.1", default-features = false, features = ["client", "http1"] }
@@ -47,8 +50,8 @@ mime_guess = "2.0.5"
 ring = "0.17.14"
 rust-embed = "8.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
+serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize", "serialize"] }
 serde_json = "1.0.151"
-serde_yaml_ng = "0.10.0"
 siphon-control-client = "=0.8.0"
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
