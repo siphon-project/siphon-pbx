@@ -20,8 +20,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   `isc.unknown_served_user: continue`. An IMS phone's message-waiting subscription is served through the
   S-CSCF. A desk phone of an IMS line is provisioned as an IMS subscriber: the user's public identity, its
   own private identity and the organisation's internet P-CSCF over TLS, with no credential from the PBX.
-  Needs siphon-sip with a route set on a control-plane `dial` and `route` target. Migration 0053 is
-  expanding.
+  Needs siphon-sip 1.14.0, which the compose stack now pins: a control-plane `dial` and `route` target
+  carries its route set, and a call handed over with no controller connected is answered. Migration 0053
+  is expanding.
 - **`siphon-pbx brand apply <dir> --as <operator email> [--check]`**, and the compose stack's `brand-apply`
   one-shot, which `up` never starts: the brand set from `brand.yaml` and the files beside it, for
   configuration management. A key left out keeps its value and `null` clears one that may be empty. Every

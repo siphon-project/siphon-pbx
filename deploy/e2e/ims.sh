@@ -25,11 +25,11 @@
 #                                          rather than left to hang, and once siphon-pbx is back the same
 #                                          call is served again
 #
-# **Needs a siphon-sip whose control-plane `dial` and `route` take a target's `route`** (siphon-sip#665):
-# without it a leg sent back into the IMS goes without the S-CSCF's Route, which the first step fails on.
-# The siphon-pbx-away step also needs siphon-sip#669: before it, a call handed over with no controller
-# connected was never answered. SIPHON_PBX_E2E_SIPHON_SIP_IMAGE names an image carrying both until a
-# release does; unset, the stack's pinned image is used.
+# **Needs siphon-sip 1.14.0 or later**, the stack's pinned image: before it the control-plane `dial` and
+# `route` took no target `route` (siphon-sip#665), so a leg sent back into the IMS went without the
+# S-CSCF's Route, which the first step fails on, and a call handed over with no controller connected was
+# never answered (siphon-sip#669), which the siphon-pbx-away step fails on. SIPHON_PBX_E2E_SIPHON_SIP_IMAGE
+# names another image to run instead; unset, the stack's pinned image is used.
 #
 # Needs Docker with Compose 2.24 or newer, curl and jq. Everything is published on loopback. SIPHON_PBX_E2E_
 # PROJECT names the compose project and the image it builds (siphon-pbx-ims-e2e unless set). KEEP=1 leaves
