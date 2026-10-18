@@ -86,6 +86,10 @@ pub struct IscPolicy {
     /// The networks an S-CSCF sends from. A `P-Served-User` from anywhere else is ignored.
     pub trusted: Vec<trunks::SourceNetwork>,
     pub unknown_served_user: UnknownServedUser,
+    /// The host this server is reached at (`isc.sip_address`): the leading Route entries naming it are
+    /// this server's own, and everything after them is the way back into the IMS. See
+    /// [`IscRequest::return_route`].
+    pub own_host: String,
 }
 
 impl IscPolicy {
@@ -320,9 +324,12 @@ impl DatabaseResolver {
         request: &IscRequest,
         now: Timestamp,
     ) -> Result<Resolution, siphon_pbx_core::Error> {
-        if request.return_route.is_empty() {
+        let return_route = request.return_route(&self.isc.own_host);
+        if return_route.is_empty() {
             tracing::error!(
                 served_user = request.served_user,
+                route = ?request.route,
+                own_host = self.isc.own_host,
                 "an S-CSCF handed a call over with no Route below this server's own, so it cannot be \
                  sent back; refusing it"
             );
@@ -341,13 +348,14 @@ impl DatabaseResolver {
             return Ok(match self.isc.unknown_served_user {
                 UnknownServedUser::Reject => Resolution::Unknown { peer: Peer::Known },
                 UnknownServedUser::Continue => Resolution::ContinueSession {
-                    onward: continue_leg(request),
+                    onward: continue_leg(request, return_route),
                 },
             });
         };
         let ims_domain = tenants::ims_domain(&self.database, &line.tenant).await?;
         let session = ImsSession::new(
             request,
+            return_route.clone(),
             line.extension.clone(),
             line.impu.clone(),
             ims_domain,
@@ -452,7 +460,7 @@ impl DatabaseResolver {
                              no outbound flow; the session goes on unchanged"
                         );
                         Ok(Resolution::ContinueSession {
-                            onward: continue_leg(request),
+                            onward: continue_leg(request, return_route),
                         })
                     }
                 }

@@ -598,6 +598,7 @@ async fn serve(
                     siphon_pbx_control::resolve::IscPolicy {
                         trusted: config.isc.trusted_networks(),
                         unknown_served_user: config.isc.unknown_served_user,
+                        own_host: config.isc.own_host().to_owned(),
                     },
                 )),
                 overrides: Arc::new(siphon_pbx_control::overrides::DatabaseOverrides::new(

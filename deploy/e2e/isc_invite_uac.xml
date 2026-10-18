@@ -18,10 +18,13 @@
     -key odi <id>          the original dialog identifier in the S-CSCF's own Route entry
     -key asserted <uri>    the P-Asserted-Identity the S-CSCF asserts: the caller
     -key icid <id>         the P-Charging-Vector's icid-value
+    -key scscf <address>   where the S-CSCF's own Route entry points: isc_scscf_uas.xml's address
     -cid_str <id>          the Call-ID, so the test can look the call up afterwards
 
-  The S-CSCF's own Route entry points at port 5096 on this address, where isc_scscf_uas.xml is the
-  S-CSCF's receiving side: whatever siphon-pbx sends back into the IMS has to arrive there.
+  The S-CSCF's own Route entry points at port 5096 on the scscf address, where isc_scscf_uas.xml is the
+  S-CSCF's receiving side: whatever siphon-pbx sends back into the IMS has to arrive there. ims.sh writes
+  AS_ENTRY over the placeholder before it: this server's own entry on top (TS 24.229 5.4.3.2 step 5), or
+  nothing, for an S-CSCF that reaches the AS by next hop and sends only its own entry.
 -->
 <scenario name="An S-CSCF hands a call over on ISC">
 
@@ -30,7 +33,7 @@
 
 INVITE sip:[service]@ims.example.test;user=phone SIP/2.0
 Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
-Route: <sip:[remote_ip]:[remote_port];lr>, <sip:[sescase]@[local_ip]:5096;lr;odi=[odi]>
+Route: AS_ENTRY<sip:[sescase]@[scscf]:5096;lr;odi=[odi]>
 From: <[asserted]>;tag=[pid]SIPpTag00[call_number]
 To: <sip:[service]@ims.example.test;user=phone>
 Call-ID: [call_id]

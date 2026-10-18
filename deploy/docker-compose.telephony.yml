@@ -313,6 +313,11 @@ services:
       # (`reject`) or sent back to the S-CSCF unchanged (`continue`).
       SIPHON_PBX_ISC_TRUSTED_SOURCES: ${SIPHON_PBX_ISC_TRUSTED_SOURCES:-}
       SIPHON_PBX_ISC_UNKNOWN_SERVED_USER: ${SIPHON_PBX_ISC_UNKNOWN_SERVED_USER:-reject}
+      # The host the S-CSCF reaches this server at, the one siphon-sip advertises: a Route entry naming
+      # it is this server's own, and what follows is the way back into the IMS. Needed once S-CSCF
+      # sources are set, whichever way the S-CSCF routes to the PBX (an entry of ours on top, or only its
+      # own).
+      SIPHON_PBX_SIP_ADDRESS: ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
     depends_on:
       telephony-net:
         condition: service_started

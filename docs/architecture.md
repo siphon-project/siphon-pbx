@@ -187,6 +187,10 @@ organisation's flows for them as a routing B2BUA (TS 24.229 §5.7.5).
 - **Legs back into the IMS.** Ringing an extension with an IMS line rings its public identity, sent
   through the S-CSCF with the S-CSCF's own Route entry (its original dialog identifier included), so the
   S-CSCF continues the session where it left off and forks to every device registered for the identity.
+  The way back is every Route entry after the PBX's own leading ones, an entry being the PBX's when its
+  host is `isc.sip_address` (`SIPHON_PBX_SIP_ADDRESS`, required with S-CSCF sources). That reads both
+  an S-CSCF that puts the AS on top (TS 24.229 §5.4.3.2 step 5) and one that reaches it by next hop
+  with only its own entry.
   A call out leaves the same way, as `sip:<number>@<IMS domain>;user=phone`, with the outbound flow's
   caller-ID policy asserted; the S-CSCF and its BGCF own the breakout, so the dial-out block's trunks are
   not used. Each leg asserts the caller the S-CSCF asserted (or, going out, the company number) and keeps

@@ -134,6 +134,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   a phone registered directly at the PBX from a carrier's responses. Without S-CSCF sources the rendered
   file is unchanged.
 
+- **A call an S-CSCF hands over with only its own Route is served.** The way back into the IMS was
+  everything below the topmost Route entry, which assumed the S-CSCF had put the AS on top. One that
+  reaches the AS by next hop sends its own entry alone, so that entry was dropped and every such call was
+  refused `500`. The way back is now every entry after the PBX's own leading ones, an entry being the PBX's
+  when its host is `isc.sip_address` (`SIPHON_PBX_SIP_ADDRESS`, compared without case, port or
+  parameters), and a list whose top entry is somebody else's is kept whole. With `isc.trusted_sources`
+  set, the address is required and siphon-pbx refuses to start without it; the compose stack passes it.
+
 - **A custom accent now reaches every accent shade.** An active button's and a chosen card's outline, a
   focused field's border, an information notice's text, a selected or hovered table row and a node on the
   simulated path in the flow editor were written as the stock indigo, so they stayed indigo under any

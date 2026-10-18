@@ -2473,6 +2473,9 @@ async fn a_transcribe_step_dials_the_runtime_for_a_hosted_transcriber_and_the_ad
 /// The S-CSCF the IMS tests trust, and the Route entry it hands calls over with.
 const S_CSCF: &str = "192.0.2.30";
 const S_CSCF_ROUTE: &str = "<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>";
+/// The host this server is reached at, and the entry an S-CSCF puts on top to reach it.
+const PBX_HOST: &str = "192.0.2.40";
+const PBX_ROUTE: &str = "<sip:192.0.2.40:5060;lr>";
 
 /// A resolver that trusts [`S_CSCF`] on ISC and treats an unknown served user by `unknown`.
 fn isc_resolver(
@@ -2488,6 +2491,7 @@ fn isc_resolver(
         IscPolicy {
             trusted: vec![siphon_pbx_core::trunks::SourceNetwork::parse(S_CSCF).expect("network")],
             unknown_served_user: unknown,
+            own_host: PBX_HOST.to_owned(),
         },
     )
 }
@@ -2500,7 +2504,7 @@ fn isc_request(
     siphon_pbx_control::incoming::IscRequest {
         served_user: served_user.to_owned(),
         session_case,
-        return_route: vec![S_CSCF_ROUTE.to_owned()],
+        route: vec![PBX_ROUTE.to_owned(), S_CSCF_ROUTE.to_owned()],
         asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
         charging_vector: Some("icid-value=abc123".to_owned()),
         request_uri: format!("{served_user};user=phone"),
@@ -2693,7 +2697,7 @@ async fn an_unknown_served_user_is_refused_or_handed_back_as_configured() {
 
     // With no Route below the S-CSCF's entry to this server, nothing can be sent back at all.
     let mut lost = request.clone();
-    lost.return_route.clear();
+    lost.route = vec![PBX_ROUTE.to_owned()];
     let refused = isc_resolver(database, UnknownServedUser::Continue)
         .resolve("+15550177", None, from_the_s_cscf(), Some(&lost), now())
         .await

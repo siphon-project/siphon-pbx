@@ -28,7 +28,8 @@ pub struct ImsSession {
     pub served_extension: ExtensionId,
     /// The served user's public identity, canonical.
     pub served_impu: String,
-    /// The S-CSCF's Route entries as received, which every leg carries back.
+    /// The way back into the IMS, [`IscRequest::return_route`]: the S-CSCF's Route entries, which every
+    /// leg carries back.
     pub return_route: Vec<String>,
     /// Who the S-CSCF asserted the caller is: the other party on a terminating session, the served user
     /// on an originating one.
@@ -41,9 +42,11 @@ pub struct ImsSession {
 }
 
 impl ImsSession {
-    /// The session an ISC request opens for the served user's extension.
+    /// The session an ISC request opens for the served user's extension. `return_route` is the
+    /// request's [`IscRequest::return_route`], which every leg carries back.
     pub fn new(
         request: &IscRequest,
+        return_route: Vec<String>,
         served_extension: ExtensionId,
         served_impu: String,
         ims_domain: Option<String>,
@@ -52,7 +55,7 @@ impl ImsSession {
             session_case: request.session_case,
             served_extension,
             served_impu,
-            return_route: request.return_route.clone(),
+            return_route,
             asserted_identity: request.asserted_identity.clone(),
             charging_vector: request.charging_vector.clone(),
             ims_domain,
@@ -134,11 +137,12 @@ impl ImsSession {
 
 /// The leg that hands a session the PBX does not serve back to the S-CSCF unchanged: the Request-URI as
 /// received, through the S-CSCF's own Route, still asserting who the core said the caller is and still
-/// carrying its charging vector, which the B-leg's header policy would otherwise strip.
-pub fn continue_leg(request: &IscRequest) -> ImsLeg {
+/// carrying its charging vector, which the B-leg's header policy would otherwise strip. `return_route` is
+/// the request's [`IscRequest::return_route`].
+pub fn continue_leg(request: &IscRequest, return_route: Vec<String>) -> ImsLeg {
     ImsLeg {
         uri: request.request_uri.clone(),
-        route: request.return_route.clone(),
+        route: return_route,
         p_asserted_identity: request.asserted_identity.clone(),
         headers: request
             .charging_vector
@@ -165,7 +169,7 @@ mod tests {
         IscRequest {
             served_user: "sip:+15550101@ims.example.test".to_owned(),
             session_case,
-            return_route: vec![ROUTE.to_owned()],
+            route: vec![ROUTE.to_owned()],
             asserted_identity: Some(match session_case {
                 SessionCase::Originating => "sip:+15550101@ims.example.test".to_owned(),
                 SessionCase::Terminating => "sip:+15550142@ims.example.test".to_owned(),
@@ -178,6 +182,7 @@ mod tests {
     fn session(session_case: SessionCase, ims_domain: Option<&str>) -> ImsSession {
         ImsSession::new(
             &request(session_case),
+            vec![ROUTE.to_owned()],
             ExtensionId::from("201"),
             "sip:+15550101@ims.example.test".to_owned(),
             ims_domain.map(str::to_owned),
@@ -285,7 +290,7 @@ mod tests {
 
     #[test]
     fn a_session_handed_back_keeps_its_request_uri_route_identity_and_charging() {
-        let leg = continue_leg(&request(SessionCase::Terminating));
+        let leg = continue_leg(&request(SessionCase::Terminating), vec![ROUTE.to_owned()]);
         assert_eq!(
             leg,
             ImsLeg {

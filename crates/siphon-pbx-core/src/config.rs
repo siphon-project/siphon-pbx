@@ -234,6 +234,16 @@ pub struct IscConfig {
     /// What a call an S-CSCF hands over for a served user no organisation has bound becomes.
     #[serde(default)]
     pub unknown_served_user: UnknownServedUser,
+    /// The host the S-CSCF reaches this server at, without a port: the address or name siphon-sip is
+    /// reached at (`SIPHON_PBX_SIP_ADDRESS`, which `init-telephony` advertises too).
+    ///
+    /// It is what tells this server's own Route entries from the S-CSCF's on a handed-over INVITE. An
+    /// S-CSCF may put an entry for this server on top of its own (TS 24.229 §5.4.3.2 step 5) or reach it
+    /// by next hop with its own entry alone, and the way back is whatever follows this server's own
+    /// leading entries. **Required once `trusted_sources` names an S-CSCF**, because without it neither
+    /// shape can be read: guessing would send every leg back to this server or drop the S-CSCF's entry.
+    #[serde(default)]
+    pub sip_address: Option<String>,
 }
 
 /// What a call for a served user no organisation has an IMS line for becomes.
@@ -260,6 +270,15 @@ impl UnknownServedUser {
 }
 
 impl IscConfig {
+    /// The host this server's own Route entries name, or empty when no S-CSCF is configured, in which
+    /// case no call is read as handed over and nothing asks.
+    pub fn own_host(&self) -> &str {
+        self.sip_address
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+    }
+
     /// The trusted sources as networks. Every entry was checked when the configuration was loaded, so an
     /// entry that does not parse cannot occur here; one that somehow did would trust nobody rather than
     /// somebody nobody named.
@@ -269,6 +288,29 @@ impl IscConfig {
             .filter_map(|source| crate::trunks::SourceNetwork::parse(source).ok())
             .collect()
     }
+}
+
+/// Why `host` cannot be compared with the host of a Route entry, or `None` if it can: an IP literal (an
+/// IPv6 one bracketed or not) or a hostname, and never with a port, which a Route entry's host is
+/// compared without.
+fn own_host_fault(host: &str) -> Option<&'static str> {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if host.contains(':') {
+        return Some("give the host alone, without a port");
+    }
+    if !host
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_'))
+    {
+        return Some("it is neither an IP address nor a hostname");
+    }
+    None
 }
 
 /// Where siphon-sip's script listens for a message-summary push in the shipped stack: loopback in the
@@ -393,6 +435,8 @@ pub mod environment {
     pub const ISC_TRUSTED_SOURCES: &str = "SIPHON_PBX_ISC_TRUSTED_SOURCES";
     /// `reject` or `continue`. See `IscConfig::unknown_served_user`.
     pub const ISC_UNKNOWN_SERVED_USER: &str = "SIPHON_PBX_ISC_UNKNOWN_SERVED_USER";
+    /// The host phones, trunks and the S-CSCF reach this machine at. See `IscConfig::sip_address`.
+    pub const SIP_ADDRESS: &str = "SIPHON_PBX_SIP_ADDRESS";
 }
 
 impl Config {
@@ -498,6 +542,9 @@ impl Config {
                 .map(str::to_owned)
                 .collect();
         }
+        if let Some(address) = lookup(environment::SIP_ADDRESS) {
+            config.isc.sip_address = Some(address);
+        }
         if let Some(policy) = lookup(environment::ISC_UNKNOWN_SERVED_USER) {
             config.isc.unknown_served_user =
                 UnknownServedUser::parse(&policy).ok_or_else(|| ConfigError::Environment {
@@ -545,6 +592,19 @@ impl Config {
             if let Err(error) = crate::trunks::SourceNetwork::parse(source) {
                 return Err(ConfigError::Invalid(format!(
                     "isc.trusted_sources: {error}"
+                )));
+            }
+        }
+        if !self.isc.trusted_sources.is_empty() {
+            let host = self.isc.own_host();
+            if host.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "isc.sip_address (SIPHON_PBX_SIP_ADDRESS) must name the host the S-CSCF reaches this server at once isc.trusted_sources is set: without it the S-CSCF's Route entry cannot be told from this server's own, and no call it hands over can be sent back".to_owned(),
+                ));
+            }
+            if let Some(reason) = own_host_fault(host) {
+                return Err(ConfigError::Invalid(format!(
+                    "isc.sip_address {host:?}: {reason}"
                 )));
             }
         }
@@ -952,11 +1012,12 @@ mod tests {
         let path = directory.join("siphon-pbx.yaml");
         std::fs::write(
             &path,
-            "isc:\n  trusted_sources: [192.0.2.10]\n  unknown_served_user: continue\n",
+            "isc:\n  trusted_sources: [192.0.2.10]\n  unknown_served_user: continue\n  sip_address: pbx.ims.example.test\n",
         )
         .expect("write");
         let from_file = Config::load(Some(&path), environment(&[])).expect("load");
         assert_eq!(from_file.isc.trusted_sources, ["192.0.2.10"]);
+        assert_eq!(from_file.isc.own_host(), "pbx.ims.example.test");
         assert_eq!(
             from_file.isc.unknown_served_user,
             UnknownServedUser::Continue
@@ -969,9 +1030,11 @@ mod tests {
                     "198.51.100.0/24, 203.0.113.7",
                 ),
                 (environment::ISC_UNKNOWN_SERVED_USER, "reject"),
+                (environment::SIP_ADDRESS, "192.0.2.40"),
             ]),
         )
         .expect("load");
+        assert_eq!(overridden.isc.own_host(), "192.0.2.40");
         assert_eq!(
             overridden.isc.trusted_sources,
             ["198.51.100.0/24", "203.0.113.7"]
@@ -1002,10 +1065,62 @@ mod tests {
             (environment::ISC_UNKNOWN_SERVED_USER, "ignore"),
         ] {
             assert!(
-                Config::load(None, environment(&[(variable, value)])).is_err(),
+                Config::load(
+                    None,
+                    environment(&[(variable, value), (environment::SIP_ADDRESS, "192.0.2.40")])
+                )
+                .is_err(),
                 "{variable}={value} was accepted"
             );
         }
+    }
+
+    #[test]
+    fn an_s_cscf_cannot_be_trusted_without_naming_the_host_it_reaches_this_server_at() {
+        // Without it a handed-over INVITE's Route cannot be read: which entries are this server's own
+        // and which is the S-CSCF's is exactly what this host decides.
+        for address in [None, Some(""), Some("   ")] {
+            let mut variables = vec![(environment::ISC_TRUSTED_SOURCES, "192.0.2.30")];
+            if let Some(address) = address {
+                variables.push((environment::SIP_ADDRESS, address));
+            }
+            assert!(
+                Config::load(None, environment(&variables)).is_err(),
+                "{address:?} was accepted"
+            );
+        }
+        // A port would never match a Route entry's host, which is compared without one.
+        for address in ["pbx.ims.example.test:5060", "192.0.2.40:5060", "pbx ims"] {
+            assert!(
+                Config::load(
+                    None,
+                    environment(&[
+                        (environment::ISC_TRUSTED_SOURCES, "192.0.2.30"),
+                        (environment::SIP_ADDRESS, address),
+                    ])
+                )
+                .is_err(),
+                "{address:?} was accepted"
+            );
+        }
+        for address in [
+            "pbx.ims.example.test",
+            "192.0.2.40",
+            "2001:db8::40",
+            "[2001:db8::40]",
+        ] {
+            let config = Config::load(
+                None,
+                environment(&[
+                    (environment::ISC_TRUSTED_SOURCES, "192.0.2.30"),
+                    (environment::SIP_ADDRESS, address),
+                ]),
+            )
+            .unwrap_or_else(|error| panic!("{address:?}: {error}"));
+            assert_eq!(config.isc.own_host(), address);
+        }
+        // With no S-CSCF it is not asked for: a PBX outside an IMS core starts as it always did.
+        assert!(Config::load(None, environment(&[])).is_ok());
     }
 
     #[test]

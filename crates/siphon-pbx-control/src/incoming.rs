@@ -67,11 +67,10 @@ pub struct IscRequest {
     /// The served user's public identity, as `P-Served-User` names it, without its parameters.
     pub served_user: String,
     pub session_case: SessionCase,
-    /// The Route entries below the one that brought the request here, in order: the S-CSCF's own, with
-    /// the original dialog identifier in it. A routing B2BUA copies them onto the request it sends on
-    /// (TS 24.229 §5.7.5.2.1 step 4), which is how the S-CSCF knows which session that request
-    /// continues. Empty when the request carried nothing below the top entry, which cannot be continued.
-    pub return_route: Vec<String>,
+    /// Every Route entry the request arrived with, in order and as written. Which of them are this
+    /// server's own is not something the INVITE alone can say, so the way back is read off it with
+    /// [`IscRequest::return_route`].
+    pub route: Vec<String>,
     /// The first `P-Asserted-Identity`, as a URI: who the S-CSCF asserts the caller is.
     pub asserted_identity: Option<String>,
     /// The `P-Charging-Vector` as received, so the legs the PBX places keep the session's charging
@@ -79,6 +78,65 @@ pub struct IscRequest {
     pub charging_vector: Option<String>,
     /// The Request-URI as received, which a session the PBX does not serve is sent on with unchanged.
     pub request_uri: String,
+}
+
+impl IscRequest {
+    /// The Route entries to copy onto every request sent back into the IMS: what the request arrived
+    /// with, less the leading entries that name this server, whose host is `own_host` (compared
+    /// without case, port or parameters). What is left starts with the S-CSCF's own entry, with the
+    /// original dialog identifier in it, and a routing B2BUA copies it onto the request it sends on (TS
+    /// 24.229 §5.7.5.2.1 step 4), which is how the S-CSCF knows which session that request continues.
+    ///
+    /// **Both shapes an S-CSCF sends are read.** TS 24.229 §5.4.3.2 step 5 has it put the AS URI on top
+    /// of its own, and siphon-sip hands the INVITE over with that entry still in place. An S-CSCF that
+    /// reaches the AS by next hop instead sends only its own entry, and an application server must not
+    /// depend on which: skipping the top entry unconditionally threw the S-CSCF's away and left nothing
+    /// to send back. So an entry is skipped only for naming this server, and a list whose top entry
+    /// names somebody else is kept whole.
+    ///
+    /// Empty when nothing below this server's own entries is left, which cannot be continued.
+    pub fn return_route(&self, own_host: &str) -> Vec<String> {
+        let own_host = bare_host(own_host);
+        self.route
+            .iter()
+            .skip_while(|entry| {
+                !own_host.is_empty() && route_host(entry).is_some_and(|host| host == own_host)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// The host a Route entry names, lower-cased, without brackets, port or parameters. `None` for an entry
+/// that is not a sip or sips URI.
+fn route_host(entry: &str) -> Option<String> {
+    let (uri, _parameters) = uri_and_parameters(entry);
+    let (scheme, rest) = uri.split_once(':')?;
+    if !(scheme.eq_ignore_ascii_case("sip") || scheme.eq_ignore_ascii_case("sips")) {
+        return None;
+    }
+    let before_headers = rest.split('?').next().unwrap_or(rest);
+    let hostport = match before_headers.rsplit_once('@') {
+        Some((_userinfo, hostport)) => hostport,
+        None => before_headers,
+    };
+    let hostport = hostport.split(';').next().unwrap_or_default();
+    // An IPv6 reference is bracketed, and its colons are not a port's.
+    let host = match hostport.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or_default(),
+        None => hostport.split(':').next().unwrap_or_default(),
+    };
+    let host = bare_host(host);
+    (!host.is_empty()).then_some(host)
+}
+
+/// A host as configured or as written in a URI, compared as RFC 3261 §19.1.4 compares one: without
+/// case, and an IPv6 reference without its brackets.
+fn bare_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
 }
 
 impl IncomingCall {
@@ -162,10 +220,7 @@ fn isc_request(invite: &serde_json::Value, ruri: &str) -> Option<IscRequest> {
     Some(IscRequest {
         served_user: served_user.to_owned(),
         session_case,
-        // The topmost entry is the one the S-CSCF put there to reach this server (TS 24.229 §5.4.3.2
-        // step 5: "the AS URI ... as the topmost entry followed by its own URI"); siphon-sip hands the
-        // INVITE over with it still in place, so everything below it is the way back.
-        return_route: route.into_iter().skip(1).collect(),
+        route,
         asserted_identity: header_values(invite, &["P-Asserted-Identity"])
             .flat_map(split_list)
             .next()
@@ -597,7 +652,10 @@ mod tests {
             Some(IscRequest {
                 served_user: "sip:+15550100@ims.example.test".to_owned(),
                 session_case: SessionCase::Terminating,
-                return_route: vec!["<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>".to_owned()],
+                route: vec![
+                    "<sip:192.0.2.40:5060;lr>".to_owned(),
+                    "<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>".to_owned()
+                ],
                 asserted_identity: Some("sip:+15550142@ims.example.test".to_owned()),
                 charging_vector: Some("icid-value=abc123;orig-ioi=ims.example.test".to_owned()),
                 request_uri: "sip:+15550100@ims.example.test;user=phone".to_owned(),
@@ -647,12 +705,126 @@ mod tests {
         ]));
         let isc = parse(&payload).expect("parse").isc.expect("isc");
         assert_eq!(
-            isc.return_route,
+            isc.return_route(OWN_HOST),
             [
                 "<sip:orig@192.0.2.30;lr;odi=77>",
                 "<sip:bgcf.example.test;lr>"
             ]
         );
+    }
+
+    /// The host this server's own Route entries name in [`isc_payload`].
+    const OWN_HOST: &str = "192.0.2.40";
+
+    /// An ISC request that arrived with `route`, for the tests of the way back.
+    fn routed(route: &[&str]) -> IscRequest {
+        let mut payload = isc_payload(vec![json!([
+            "P-Served-User",
+            "<sip:+15550101@ims.example.test>;sescase=term"
+        ])]);
+        let headers = payload["invite"]["headers"]
+            .as_array_mut()
+            .expect("headers");
+        headers.retain(|header| header[0] != "Route");
+        for entry in route {
+            headers.push(json!(["Route", entry]));
+        }
+        parse(&payload).expect("parse").isc.expect("isc")
+    }
+
+    #[test]
+    fn with_this_servers_entry_on_top_the_way_back_is_the_s_cscfs_entry_below_it() {
+        // TS 24.229 §5.4.3.2 step 5: the AS URI on top, the S-CSCF's own below it.
+        let request = routed(&[
+            "<sip:192.0.2.40;lr>",
+            "<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>",
+        ]);
+        assert_eq!(
+            request.return_route(OWN_HOST),
+            ["<sip:term@192.0.2.30:5060;lr;odi=4f1c2b>"]
+        );
+    }
+
+    #[test]
+    fn an_s_cscf_that_sends_only_its_own_entry_is_sent_back_through_it() {
+        // The S-CSCF reached this server by next hop and put no entry of ours on top. Skipping the top
+        // entry regardless threw the S-CSCF's away, and every such call was refused for having no way
+        // back.
+        let request = routed(&["<sip:term@scscf-0.ims.example.test:6060;odi=4f1c2b;lr>"]);
+        assert_eq!(
+            request.return_route(OWN_HOST),
+            ["<sip:term@scscf-0.ims.example.test:6060;odi=4f1c2b;lr>"]
+        );
+        // Nor is a whole list cut when the top entry is somebody else's.
+        let request = routed(&[
+            "<sip:term@scscf-0.ims.example.test;lr;odi=4f1c2b>",
+            "<sip:192.0.2.40;lr>",
+        ]);
+        assert_eq!(
+            request.return_route(OWN_HOST),
+            [
+                "<sip:term@scscf-0.ims.example.test;lr;odi=4f1c2b>",
+                "<sip:192.0.2.40;lr>"
+            ]
+        );
+    }
+
+    #[test]
+    fn this_servers_entry_is_recognised_whatever_its_port_parameters_case_or_form() {
+        for own in [
+            "<sip:192.0.2.40:5060;lr>",
+            "<sip:192.0.2.40:5061;transport=tcp;lr>",
+            "<sips:as@192.0.2.40;lr>",
+            "sip:192.0.2.40;lr",
+        ] {
+            let request = routed(&[own, "<sip:term@192.0.2.30;lr;odi=1>"]);
+            assert_eq!(
+                request.return_route(OWN_HOST),
+                ["<sip:term@192.0.2.30;lr;odi=1>"],
+                "{own}"
+            );
+        }
+        // By name too, compared without case, and every leading entry of ours is skipped.
+        let request = routed(&[
+            "<sip:PBX.ims.example.test:5060;lr>",
+            "<sip:pbx.ims.example.test;lr>",
+            "<sip:term@scscf-0.ims.example.test;lr;odi=1>",
+        ]);
+        assert_eq!(
+            request.return_route("pbx.IMS.example.test"),
+            ["<sip:term@scscf-0.ims.example.test;lr;odi=1>"]
+        );
+        // And an IPv6 reference, whose colons are not a port's.
+        let request = routed(&[
+            "<sip:[2001:db8::40]:5060;lr>",
+            "<sip:term@[2001:db8::30];lr;odi=1>",
+        ]);
+        assert_eq!(
+            request.return_route("[2001:DB8::40]"),
+            ["<sip:term@[2001:db8::30];lr;odi=1>"]
+        );
+        assert_eq!(
+            request.return_route("2001:db8::40"),
+            ["<sip:term@[2001:db8::30];lr;odi=1>"]
+        );
+    }
+
+    #[test]
+    fn a_host_that_only_starts_like_this_servers_is_not_this_servers() {
+        let request = routed(&["<sip:192.0.2.401;lr>", "<sip:term@192.0.2.30;lr;odi=1>"]);
+        assert_eq!(request.return_route(OWN_HOST).len(), 2);
+        let request = routed(&["<sip:192.0.2.4;lr>", "<sip:term@192.0.2.30;lr;odi=1>"]);
+        assert_eq!(request.return_route(OWN_HOST).len(), 2);
+    }
+
+    #[test]
+    fn nothing_below_this_servers_own_entries_is_no_way_back() {
+        assert!(
+            routed(&["<sip:192.0.2.40;lr>"])
+                .return_route(OWN_HOST)
+                .is_empty()
+        );
+        assert!(routed(&[]).return_route(OWN_HOST).is_empty());
     }
 
     #[test]

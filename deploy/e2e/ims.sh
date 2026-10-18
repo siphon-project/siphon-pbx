@@ -14,6 +14,8 @@
 #                                          caller with the answering side's P-Asserted-Identity,
 #                                          P-Charging-Vector, P-Charging-Function-Addresses and
 #                                          P-Access-Network-Info (on every answered step)
+#   the same with only the S-CSCF's      the S-CSCF's entry is the way back when it reaches the PBX by next
+#     own Route                            hop and puts no entry for the PBX on top
 #   the same INVITE from anywhere else   dropped in silence: a P-Served-User is a header anybody can write,
 #                                          so from a source that is not the S-CSCF it counts for nothing
 #   an originating short dial            the colleague's IMS line is rung through the S-CSCF, asserting the
@@ -50,6 +52,12 @@ run="$(date +%s)"
 # from 127.0.0.1, which is the S-CSCF source the stack is told to trust, and 127.0.0.2 is a stranger.
 stack_address=127.0.0.1
 stranger_address=127.0.0.2
+# The S-CSCF's receiving side, at an address of its own: a Route entry naming the stack's address is the
+# PBX's own, so one at the same host would be read as the PBX's and skipped.
+scscf_address=127.0.0.3
+# Whether the handed-over INVITE carries the PBX's own Route entry on top of the S-CSCF's (`as-on-top`, TS
+# 24.229 5.4.3.2 step 5) or the S-CSCF's alone (`scscf-only`).
+route_form=as-on-top
 export SIPHON_PBX_SIP_ADDRESS="$stack_address"
 export SIPHON_PBX_ISC_TRUSTED_SOURCES="$stack_address"
 export SIPHON_PBX_ISC_UNKNOWN_SERVED_USER=reject
@@ -167,7 +175,7 @@ expect_leg() {
     -e "s|EXPECT_ASSERTED|${3//\\/\\\\}|" -e "s|EXPECT_ICID|$4|" "$here/isc_scscf_uas.xml" >"$scenario"
   scscf_container="$(docker run --detach $(sipp_network) \
     --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-    -sf "/scenarios/$(basename "$scenario")" -i "$stack_address" -p 5096 -mi "$stack_address" \
+    -sf "/scenarios/$(basename "$scenario")" -i "$scscf_address" -p 5096 -mi "$scscf_address" \
     -mp 6096 -m 1 -timeout 60s)"
   sleep 1
 }
@@ -188,12 +196,14 @@ leg_arrived() {
 # hand_over <scenario> <expected status> <request user> <served> <sescase> <odi> <asserted> <call id> [from]
 hand_over() {
   local scenario="$1" status="$2" user="$3" served="$4" sescase="$5" odi="$6" asserted="$7"
-  local call_id="$8" from="${9:-$stack_address}" log="$work/sipp-$8.log"
-  sed "s/EXPECTED_STATUS/$status/" "$here/$scenario" >"$work/scenarios/$status-$scenario"
+  local call_id="$8" from="${9:-$stack_address}" log="$work/sipp-$8.log" as_entry=""
+  [ "$route_form" = as-on-top ] && as_entry='<sip:[remote_ip]:[remote_port];lr>, '
+  sed -e "s/EXPECTED_STATUS/$status/" -e "s|AS_ENTRY|$as_entry|" "$here/$scenario" \
+    >"$work/scenarios/$status-$scenario"
   docker run --rm $(sipp_network) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
     -sf "/scenarios/$status-$scenario" -i "$from" -p 5094 -s "$user" -cid_str "$call_id" \
     -key served "$served" -key sescase "$sescase" -key odi "$odi" -key asserted "$asserted" \
-    -key icid "icid-$odi" -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$log" 2>&1
+    -key icid "icid-$odi" -key scscf "$scscf_address" -m 1 -timeout 30s -timeout_error "$stack_address:5060" >"$log" 2>&1
 }
 
 step "starting the telephony stack, trusting an S-CSCF at $stack_address"
@@ -264,6 +274,16 @@ for _ in $(seq 20); do
   sleep 0.5
 done
 [ "$recorded" = 1 ] || fail "the terminating call was not recorded for the organisation"
+
+step "the same with only the S-CSCF's own Route: sent back through it"
+expect_leg 'INVITE sip:\+15550101@ims\.example\.test SIP/2\.0' e2enexthop 'sip:\+15550142@ims\.example\.test' \
+  icid-e2enexthop
+route_form=scscf-only
+hand_over isc_invite_uac.xml 200 +15550101 sip:+15550101@ims.example.test term e2enexthop \
+  sip:+15550142@ims.example.test "ims-nexthop-$run@example.invalid" ||
+  fail "a call handed over with only the S-CSCF's Route was not answered through the S-CSCF"
+route_form=as-on-top
+leg_arrived "terminating ring, S-CSCF's own Route only"
 
 step "the same INVITE from a source that is not the S-CSCF: its P-Served-User counts for nothing"
 cp "$here/invite_dropped_uac.xml" "$work/scenarios/invite_dropped_uac.xml"

@@ -11246,7 +11246,7 @@ mod tests {
             &crate::incoming::IscRequest {
                 served_user: SERVED_IMPU.to_owned(),
                 session_case,
-                return_route: vec![ISC_ROUTE.to_owned()],
+                route: vec![ISC_ROUTE.to_owned()],
                 asserted_identity: Some(match session_case {
                     SessionCase::Originating => SERVED_IMPU.to_owned(),
                     SessionCase::Terminating => CALLER_IMPU.to_owned(),
@@ -11254,6 +11254,7 @@ mod tests {
                 charging_vector: Some("icid-value=abc123".to_owned()),
                 request_uri: format!("{SERVED_IMPU};user=phone"),
             },
+            vec![ISC_ROUTE.to_owned()],
             ExtensionId::from("201"),
             SERVED_IMPU.to_owned(),
             Some("ims.example.test".to_owned()),
