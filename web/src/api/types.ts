@@ -33,6 +33,9 @@ export type BrandAssetKind = "mark" | "logo_light" | "logo_dark" | "favicon" | "
 /** How round the corners are: about half the stock corners, the stock ones, or about twice them. */
 export type BrandRadius = "sharp" | "default" | "round";
 
+/** The theme a brand's pages open in for a reader who has not chosen one: the system's own, light or dark. */
+export type BrandDefaultTheme = "system" | "light" | "dark";
+
 /** Which site this host is: the operator address, an organisation's hostname, or neither. */
 export type Status =
   | { site: "operator"; setup_required: boolean; release: string; schema_version: number; brand: StatusBrand }
@@ -54,6 +57,9 @@ export interface BrandSettings {
   sip_product: string;
   show_release: boolean;
   radius: BrandRadius;
+  /** The theme a page opens in for a reader who has not chosen one; their own choice always wins. Left
+   *  out, as by a client written before it existed, it is `system`. */
+  default_theme: BrandDefaultTheme;
   /** `https:` or `mailto:`, at most 512 characters; `null` or empty for no link. */
   support_url: string | null;
   /** `https:`, at most 512 characters; `null` or empty for no link. */

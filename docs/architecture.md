@@ -887,6 +887,13 @@ to the stylesheet and page it comes from by a test.
   `accent_dark`, checked for 4.5:1 against the dark text on it and against the dark surfaces, or, when none is
   given, the light accent mixed with 65% white in OKLab, which reaches 4.5:1 for every accent the server
   takes. A QR code stays dark on light in both.
+- **The brand's default theme.** A brand designed for a light background sets `default_theme: light` (or
+  `dark`), and its pages open in it for a reader who has not chosen: the server writes it onto `<html>` as
+  `data-theme`, so the very first paint is in it, and `/theme.js` leaves it there when nothing is stored. A
+  reader's own choice still wins, and picking "System" in their menu is now stored as `system` rather than
+  as nothing, so it keeps following their system whatever the brand's default. At `system`, the stock
+  value, nothing is written and the page is the page as built. A reader who picked "System" before this
+  existed has nothing stored, so a brand that sets a default applies to them until they pick again.
 - Every change is an operator's, recorded in the machine's own audit log.
 
 ### Applying a brand from configuration management
@@ -904,6 +911,7 @@ gradient_end: "#9a3412"
 sip_product: Example-Voice/2.1 (office)
 show_release: false
 radius: round              # sharp, default or round
+default_theme: light       # system, light or dark: for a reader who has not chosen one
 support_url: mailto:help@example.com
 docs_url: https://docs.example.com/
 assets:                    # mark, logo_light, logo_dark, favicon, favicon_dark, font_body, font_display

@@ -495,6 +495,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 47,
         sql: include_str!("../migrations/0053_ims_lines.sql"),
     },
+    // Expanding: the theme a brand's pages open in for a reader who has not chosen one, defaulting to the
+    // system's, which is what an older release serves every page in.
+    Migration {
+        version: 54,
+        name: "brand default theme",
+        compatible_from: 47,
+        sql: include_str!("../migrations/0054_brand_default_theme.sql"),
+    },
 ];
 
 /// The schema version this release is written against.

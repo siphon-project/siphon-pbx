@@ -10,9 +10,11 @@
         "sha256": "14610d33a3940fd302cf36816812c61eb5e3baae9182faa92f9144ef57d39f25"
       }
     ],
+    "default_theme": "light",
     "defaults": {
       "accent": "#4f46e5",
       "accent_dark": null,
+      "default_theme": "system",
       "docs_url": null,
       "gradient_end": "#6366f1",
       "gradient_start": "#0ea5e9",

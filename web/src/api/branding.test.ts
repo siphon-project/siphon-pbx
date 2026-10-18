@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ASSET_KINDS, ASSET_TYPES, RADII, fixture, operatorBrand, operatorBranding, organisationBrand } from "./brandingFixture";
+import { ASSET_KINDS, ASSET_TYPES, DEFAULT_THEMES, RADII, fixture, operatorBrand, operatorBranding, organisationBrand } from "./brandingFixture";
 import { api } from "./client";
 import type { BrandAsset, BrandMark, BrandSettings, Branding, StatusBrand } from "./types";
 
@@ -29,6 +29,7 @@ const settingsKeys = {
   sip_product: true,
   show_release: true,
   radius: true,
+  default_theme: true,
   support_url: true,
   docs_url: true,
 } satisfies Record<keyof BrandSettings, true>;
@@ -85,8 +86,12 @@ describe("the brand as the server sends it", () => {
       expect(ASSET_TYPES).toContain(asset.content_type);
     }
     expect(branding.assets[0]?.sha256).toBe(branding.mark?.sha256);
-    // The stock brand has the stock corners and no links.
+    // The stock brand has the stock corners, follows the system, and has no links.
     expect(defaults.radius).toBe("default");
+    expect(defaults.default_theme).toBe("system");
+    // The positive control: the brand the server stored defaults to light, as the test set it.
+    expect(branding.default_theme).toBe("light");
+    expect(DEFAULT_THEMES).toContain(branding.default_theme);
     expect(defaults.support_url).toBeNull();
     expect(defaults.docs_url).toBeNull();
     // The status says only whether there is a mark, at the same revision.

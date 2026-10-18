@@ -6,7 +6,15 @@
 
 import { type CSSProperties, type ChangeEvent, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
-import type { BrandAsset, BrandAssetKind, BrandRadius, BrandSettings, Branding, StatusBrand } from "../api/types";
+import type {
+  BrandAsset,
+  BrandAssetKind,
+  BrandDefaultTheme,
+  BrandRadius,
+  BrandSettings,
+  Branding,
+  StatusBrand,
+} from "../api/types";
 import { brandAssetUrl, brandFrom, brandTokens, isHexColour, setBrand, settingsOf } from "../brand";
 import { Brand } from "../components/Brand";
 import { Field, SwitchRow } from "../components/Fields";
@@ -78,6 +86,17 @@ export const RADIUS_CHOICES: { value: BrandRadius; label: string }[] = [
   { value: "default", label: "Default" },
   { value: "round", label: "Round" },
 ];
+
+/** The default themes, in the order the picker shows them, as the reader's own menu orders them. */
+export const DEFAULT_THEME_CHOICES: { value: BrandDefaultTheme; label: string }[] = [
+  { value: "system", label: "System" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
+];
+
+/** What the default theme does, and whom it leaves alone. */
+export const DEFAULT_THEME_NOTE =
+  "What pages open in for someone who has not chosen a theme. Anyone who picks one in their own menu keeps it.";
 
 /** What telephony is told, and when it hears it: siphon-sip reads its identity only when it starts. */
 export const SIP_PRODUCT_NOTE = "Phones and carriers see this from the next telephony restart (any deploy).";
@@ -237,6 +256,24 @@ export function BrandingForm({
               ))}
             </div>
             <span className="hint">How round buttons, fields, cards and dialogs are. Circles stay circles.</span>
+          </div>
+          <div className="field">
+            <span className="label">Default theme</span>
+            <div className="seg" role="radiogroup" aria-label="Default theme">
+              {DEFAULT_THEME_CHOICES.map((choice) => (
+                <button
+                  key={choice.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={draft.default_theme === choice.value}
+                  className={draft.default_theme === choice.value ? "on" : undefined}
+                  onClick={() => set({ default_theme: choice.value })}
+                >
+                  {choice.label}
+                </button>
+              ))}
+            </div>
+            <span className="hint">{DEFAULT_THEME_NOTE}</span>
           </div>
           <Field label="Support link" hint="Optional. Shown to an organisation's people beside their account. https:// or mailto:.">
             <input

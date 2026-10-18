@@ -6,10 +6,11 @@
 // past the compiler.
 
 import fixture from "./branding.fixture.json";
-import type { BrandAsset, BrandAssetKind, BrandRadius, Branding, StatusBrand } from "./types";
+import type { BrandAsset, BrandAssetKind, BrandDefaultTheme, BrandRadius, Branding, StatusBrand } from "./types";
 
 export const ASSET_KINDS: BrandAssetKind[] = ["mark", "logo_light", "logo_dark", "favicon", "favicon_dark", "font_body", "font_display"];
 export const RADII: BrandRadius[] = ["sharp", "default", "round"];
+export const DEFAULT_THEMES: BrandDefaultTheme[] = ["system", "light", "dark"];
 export const ASSET_TYPES: BrandAsset["content_type"][] = ["image/png", "image/webp", "image/svg+xml", "image/x-icon", "font/woff2"];
 
 function known<T extends string>(value: string, known: readonly T[], what: string): T {
@@ -40,7 +41,12 @@ export function brandingOf(value: BrandingJson): Branding {
       content_type: known(asset.content_type, ASSET_TYPES, "the asset type"),
     })),
     radius: known(value.radius, RADII, "the corner preset"),
-    defaults: { ...value.defaults, radius: known(value.defaults.radius, RADII, "the corner preset") },
+    default_theme: known(value.default_theme, DEFAULT_THEMES, "the default theme"),
+    defaults: {
+      ...value.defaults,
+      radius: known(value.defaults.radius, RADII, "the corner preset"),
+      default_theme: known(value.defaults.default_theme, DEFAULT_THEMES, "the default theme"),
+    },
   };
 }
 

@@ -1336,12 +1336,13 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // is sent to be transcribed, the parts a recorded call's audio is kept in, whether that
     // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
     // may be set up for, the deployment's brand, its dark accent and its files, and the language each
-    // person sees, and the IMS lines an extension is reached through. No mailbox reads any of them.
+    // person sees, the IMS lines an extension is reached through, and the theme a brand's pages open in.
+    // No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52, 53,
+            45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
         ]
     );
     drop(connection);
@@ -3390,12 +3391,13 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // sent to be transcribed, the parts a recorded call's audio is kept in, whether that
         // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
         // may be set up for, the deployment's brand, its dark accent and its files, and the language each
-        // person sees, and the IMS lines an extension is reached through, none of which a capture reads.
+        // person sees, the IMS lines an extension is reached through, and the theme a brand's pages open
+        // in, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52, 53,
+                48, 49, 50, 51, 52, 53, 54,
             ]
         );
     }
@@ -20762,6 +20764,7 @@ fn example_brand() -> branding::BrandSettings {
         sip_product: "Example-Voice/1.0 (office)".to_owned(),
         show_release: false,
         radius: branding::Radius::Default,
+        default_theme: branding::DefaultTheme::System,
         support_url: None,
         docs_url: None,
     }
@@ -21698,6 +21701,100 @@ async fn checking_a_brand_reports_what_would_change_and_writes_nothing() {
     assert_eq!(applied.changed, checked.changed);
     assert!(applied.written);
     let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_default_theme_applied_from_a_directory_changes_that_alone_and_then_nothing() {
+    let (test, _tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    assert_eq!(
+        branding::get(database).await.expect("brand").default_theme,
+        branding::DefaultTheme::System
+    );
+    let directory = brand_directory("default-theme", "default_theme: light\n", &[]);
+    let prepared = brand_apply::prepare(&directory).expect("prepared");
+    let first = brand_apply::apply(database, &operator, &prepared, brand_apply::Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(first.changed, ["default_theme"]);
+    assert!(first.written);
+    assert!(!first.sip_product_changed);
+    let brand = branding::get(database).await.expect("brand");
+    assert_eq!(brand.default_theme, branding::DefaultTheme::Light);
+    assert_eq!(brand.revision, first.revision);
+    // Recorded as a change of the brand, as the console records it (the log lists the newest first).
+    assert_eq!(
+        audit_entries(database)
+            .await
+            .first()
+            .map(|entry| entry.action.clone()),
+        Some("branding.set".to_owned())
+    );
+
+    // The second run finds the brand already light: nothing written.
+    let prepared = brand_apply::prepare(&directory).expect("prepared");
+    let second = brand_apply::apply(database, &operator, &prepared, brand_apply::Mode::Write)
+        .await
+        .expect("applied");
+    assert!(second.changed.is_empty(), "{:?}", second.changed);
+    assert!(!second.written);
+    assert_eq!(second.revision, first.revision);
+
+    // A file that leaves the key out keeps light; null is refused, since there is no empty theme.
+    std::fs::write(
+        directory.join(brand_apply::BRAND_FILE),
+        "product_name: Example Voice\n",
+    )
+    .expect("brand.yaml");
+    let prepared = brand_apply::prepare(&directory).expect("prepared");
+    let kept = brand_apply::apply(database, &operator, &prepared, brand_apply::Mode::Write)
+        .await
+        .expect("applied");
+    assert_eq!(kept.changed, ["product_name"]);
+    assert_eq!(
+        branding::get(database).await.expect("brand").default_theme,
+        branding::DefaultTheme::Light
+    );
+    std::fs::write(
+        directory.join(brand_apply::BRAND_FILE),
+        "default_theme: null\n",
+    )
+    .expect("brand.yaml");
+    match brand_apply::prepare(&directory) {
+        Err(brand_apply::ApplyError::Refused(refusals)) => {
+            assert_eq!(refusals.len(), 1, "{refusals:?}");
+            assert_eq!(refusals[0].what, "default_theme");
+        }
+        other => panic!("a null theme was taken: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+/// **The table refuses a theme the release does not know**, as it refuses a corner preset it does not.
+#[tokio::test]
+async fn the_default_theme_column_takes_the_three_themes_and_nothing_else() {
+    let (test, _tenant, _user) = set_up().await;
+    let operator = the_operator(&test).await;
+    branding::save(&test.database, &operator, &branding::BrandSettings::stock())
+        .await
+        .expect("the stock brand stored");
+    let connection = test.database.get().await.expect("connection");
+    for theme in ["system", "light", "dark"] {
+        let accepted = connection
+            .execute("UPDATE branding SET default_theme = $1", &[&theme])
+            .await;
+        assert!(accepted.is_ok(), "{theme} refused: {accepted:?}");
+    }
+    for theme in ["auto", "Light", ""] {
+        let refused = connection
+            .execute("UPDATE branding SET default_theme = $1", &[&theme])
+            .await;
+        assert!(refused.is_err(), "the table took {theme:?}");
+    }
+    drop(connection);
     test.finish().await.expect("cleanup");
 }
 

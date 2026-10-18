@@ -10,7 +10,9 @@
 //! stock look the app would then replace. Its head also loads `/theme.js`, a file of the bundle like any
 //! other, which marks the page with the reader's theme before it paints; the brand is written in after it
 //! and leaves it where it is. The brand's corner preset and fonts go into the same style, and its tab icon
-//! into the head's icon links, each with the type read from the icon's own bytes.
+//! into the head's icon links, each with the type read from the icon's own bytes. A brand whose default
+//! theme is light or dark has it written onto `<html>` as `data-theme`, which `/theme.js` replaces only with
+//! a choice the reader stored.
 //!
 //! `/favicon.svg` and `/favicon.ico`, which browsers and bookmarks ask for by name, are the brand's
 //! favicon, else its mark, else the stock arch, served as whatever type each really is. A host that is no
@@ -24,7 +26,9 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
-use siphon_pbx_core::branding::{self, AssetKind, AssetType, Brand, RADIUS_TOKENS, Radius};
+use siphon_pbx_core::branding::{
+    self, AssetKind, AssetType, Brand, DefaultTheme, RADIUS_TOKENS, Radius,
+};
 
 use crate::AppState;
 use crate::routes::branding::mark_response;
@@ -146,7 +150,7 @@ fn escape_html(text: &str) -> String {
 /// no `<title>` gets one; a page with no `</head>` is returned as it is, since there is nowhere to put
 /// either safely.
 fn render_index(template: &str, brand: &Brand) -> String {
-    let template = &with_icon_links(template, brand);
+    let template = &with_default_theme(&with_icon_links(template, brand), brand.default_theme);
     let Some(head_end) = template.find("</head>") else {
         tracing::warn!("index.html has no </head>; it is served without the brand");
         return template.clone();
@@ -185,6 +189,39 @@ fn render_index(template: &str, brand: &Brand) -> String {
             &template[head_end..]
         ),
     }
+}
+
+/// `template` with the brand's default theme on its `<html>` as `data-theme`, the attribute the stylesheet
+/// already reads and `/theme.js` already sets: so a page opens in the brand's theme from its very first
+/// paint, and `/theme.js` replaces it only with a choice the reader stored. Nothing for `System`, the stock
+/// value, which is what no attribute means. A template whose `<html>` already carries a theme, or that has
+/// no `<html>` tag, is left as it is: it is not the page this knows how to change.
+fn with_default_theme(template: &str, theme: DefaultTheme) -> String {
+    if theme == DefaultTheme::System {
+        return template.to_owned();
+    }
+    let opening = template.match_indices("<html").find(|(at, tag)| {
+        matches!(
+            template.as_bytes().get(at + tag.len()),
+            Some(b' ' | b'>' | b'\n' | b'\t' | b'\r')
+        )
+    });
+    let Some((at, tag)) = opening else {
+        return template.to_owned();
+    };
+    let after = at + tag.len();
+    let tag_end = template[after..]
+        .find('>')
+        .map_or(template.len(), |end| after + end);
+    if template[after..tag_end].contains("data-theme") {
+        return template.to_owned();
+    }
+    format!(
+        "{} data-theme=\"{}\"{}",
+        &template[..after],
+        theme.as_str(),
+        &template[after..]
+    )
 }
 
 /// The URL a page asks for the brand's file of `kind` by: ours, and the brand's revision in it, so a changed
@@ -711,6 +748,100 @@ mod tests {
         );
         assert!(
             sharp.contains(";--radius-xs:1px;--radius-sm:3px;--radius-md:5px;--radius-lg:6px}")
+        );
+    }
+
+    /// A brand with a bit of everything, so a change to the page for the default theme has plenty to disturb.
+    fn full_brand(default_theme: DefaultTheme) -> Brand {
+        Brand {
+            radius: Radius::Round,
+            accent_dark: Some(colour("#5eead4")),
+            default_theme,
+            ..holding(
+                custom_brand(),
+                &[
+                    (AssetKind::Mark, AssetType::Png),
+                    (AssetKind::FontBody, AssetType::Woff2),
+                ],
+            )
+        }
+    }
+
+    #[test]
+    fn a_default_theme_of_light_or_dark_is_written_on_the_html_element_before_anything_paints() {
+        for (theme, attribute) in [
+            (
+                DefaultTheme::Light,
+                "<html data-theme=\"light\" lang=\"en\">",
+            ),
+            (DefaultTheme::Dark, "<html data-theme=\"dark\" lang=\"en\">"),
+        ] {
+            let page = render_index(SOURCE_INDEX, &full_brand(theme));
+            assert!(page.contains(attribute), "{page}");
+            assert_eq!(page.matches("data-theme").count(), 1, "{page}");
+            // On the root element, so before the head, its stylesheet and the theme script.
+            assert!(page.find(attribute) < page.find("<head>"), "{page}");
+            // And nothing else of the page moved: without the attribute it is the system default's page.
+            let without = page.replacen(&format!(" data-theme=\"{}\"", theme.as_str()), "", 1);
+            assert_eq!(
+                without,
+                render_index(SOURCE_INDEX, &full_brand(DefaultTheme::System))
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_theme_of_system_leaves_the_page_exactly_as_it_was_rendered_before() {
+        for brand in [
+            Brand::stock(),
+            custom_brand(),
+            full_brand(DefaultTheme::System),
+        ] {
+            let page = render_index(SOURCE_INDEX, &brand);
+            assert!(!page.contains("data-theme"), "{page}");
+            assert!(page.contains("<html lang=\"en\">"), "{page}");
+        }
+        // Byte for byte the page main renders for the stock brand: the source with only the brand's style
+        // added (the same literal `the_stock_brand_renders_todays_page_with_todays_colours_restated` holds).
+        let stock = render_index(SOURCE_INDEX, &Brand::stock());
+        assert_eq!(
+            stock.replace(
+                "<style>:root{--brand-accent:#4f46e5;--tube-start:#0ea5e9;--tube-end:#6366f1;--tube:linear-gradient(120deg, #0ea5e9, #6366f1)}</style>",
+                "",
+            ),
+            SOURCE_INDEX
+        );
+        // A host that is no site gets no default of anybody's.
+        assert!(!page_for(SOURCE_INDEX, None).contains("data-theme"));
+        // The positive control: the same template on a site whose brand defaults to light is marked.
+        assert!(
+            page_for(SOURCE_INDEX, Some(&full_brand(DefaultTheme::Light)))
+                .contains("data-theme=\"light\"")
+        );
+    }
+
+    #[test]
+    fn the_default_theme_goes_only_on_a_real_html_tag_that_carries_none() {
+        assert_eq!(
+            with_default_theme("<html><head></head></html>", DefaultTheme::Light),
+            "<html data-theme=\"light\"><head></head></html>"
+        );
+        // Not a tag that only begins the same.
+        assert_eq!(
+            with_default_theme("<htmlx><head></head>", DefaultTheme::Dark),
+            "<htmlx><head></head>"
+        );
+        assert_eq!(
+            with_default_theme("<head></head>", DefaultTheme::Dark),
+            "<head></head>"
+        );
+        assert_eq!(
+            with_default_theme("<html data-theme=\"dark\">", DefaultTheme::Light),
+            "<html data-theme=\"dark\">"
+        );
+        assert_eq!(
+            with_default_theme("<!doctype html>\n<html lang=\"en\">", DefaultTheme::Dark),
+            "<!doctype html>\n<html data-theme=\"dark\" lang=\"en\">"
         );
     }
 

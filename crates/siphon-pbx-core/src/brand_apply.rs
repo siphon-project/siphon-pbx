@@ -19,7 +19,9 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Deserializer};
 
-use crate::branding::{self, AssetKind, AssetType, Brand, BrandError, BrandSettings, Radius};
+use crate::branding::{
+    self, AssetKind, AssetType, Brand, BrandError, BrandSettings, DefaultTheme, Radius,
+};
 use crate::db::Database;
 use crate::error::Error;
 use crate::operators::SessionOperator;
@@ -75,6 +77,8 @@ pub struct BrandFile {
     #[serde(default, deserialize_with = "present")]
     pub radius: Change<Radius>,
     #[serde(default, deserialize_with = "present")]
+    pub default_theme: Change<DefaultTheme>,
+    #[serde(default, deserialize_with = "present")]
     pub support_url: Change<String>,
     #[serde(default, deserialize_with = "present")]
     pub docs_url: Change<String>,
@@ -87,7 +91,7 @@ pub struct BrandFile {
 impl BrandFile {
     /// Each setting that has no empty value, and whether the file asks to clear it, which is refused rather
     /// than read as anything.
-    fn not_nullable(&self) -> [(&'static str, bool); 7] {
+    fn not_nullable(&self) -> [(&'static str, bool); 8] {
         [
             ("product_name", self.product_name == Change::Clear),
             ("accent", self.accent == Change::Clear),
@@ -96,6 +100,7 @@ impl BrandFile {
             ("sip_product", self.sip_product == Change::Clear),
             ("show_release", self.show_release == Change::Clear),
             ("radius", self.radius == Change::Clear),
+            ("default_theme", self.default_theme == Change::Clear),
         ]
     }
 }
@@ -373,6 +378,7 @@ fn plan<'a>(current: &Brand, prepared: &'a Prepared) -> Result<Plan<'a>, ApplyEr
         sip_product: kept(&file.sip_product, current.sip_product.clone()),
         show_release: kept(&file.show_release, current.show_release),
         radius: kept(&file.radius, current.radius),
+        default_theme: kept(&file.default_theme, current.default_theme),
         support_url: cleared(&file.support_url, current.support_url.clone()),
         docs_url: cleared(&file.docs_url, current.docs_url.clone()),
     };
@@ -394,6 +400,10 @@ fn plan<'a>(current: &Brand, prepared: &'a Prepared) -> Result<Plan<'a>, ApplyEr
         ("sip_product", checked.sip_product != current.sip_product),
         ("show_release", checked.show_release != current.show_release),
         ("radius", checked.radius != current.radius),
+        (
+            "default_theme",
+            checked.default_theme != current.default_theme,
+        ),
         ("support_url", checked.support_url != current.support_url),
         ("docs_url", checked.docs_url != current.docs_url),
     ];
@@ -552,6 +562,7 @@ mod tests {
         );
         assert_eq!(file.show_release, Change::Set(false));
         assert_eq!(file.radius, Change::Set(Radius::Round));
+        assert_eq!(file.default_theme, Change::Set(DefaultTheme::Light));
         assert_eq!(
             file.support_url,
             Change::Set("mailto:help@example.com".to_owned())
@@ -673,6 +684,7 @@ mod tests {
             ),
             ("assets:\n  banner: banner.png\n", "banner"),
             ("radius: pointy\n", "pointy"),
+            ("default_theme: auto\n", "auto"),
         ] {
             match parse(text) {
                 Err(ApplyError::Unusable(message)) => {
@@ -934,6 +946,18 @@ mod tests {
         assert_eq!(changed.changed, ["accent", "sip_product", "docs_url"]);
         assert!(changed.sip_product_changed);
         assert!(changed.settings.is_some());
+
+        // A default theme is a setting like the rest, and restating the stock one is no change.
+        let theme_file = prepared("default_theme: light\n");
+        let themed = plan(&stock, &theme_file).expect("a plan");
+        assert_eq!(themed.changed, ["default_theme"]);
+        assert!(!themed.sip_product_changed);
+        assert!(
+            plan(&stock, &prepared("default_theme: system\n"))
+                .expect("a plan")
+                .changed
+                .is_empty()
+        );
 
         let light = prepared("accent: \"#fbbf24\"\n");
         let refused = plan(&stock, &light);

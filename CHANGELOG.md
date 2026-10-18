@@ -8,6 +8,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A brand's default theme.** `default_theme` (`system`, `light` or `dark`) on the operator's Branding
+  page, the branding API and `brand.yaml`: what pages open in for a reader who has not chosen a theme, so a
+  brand designed for a light background shows light on a dark system too. The server writes it onto
+  `<html>` as `data-theme`, so the first paint is already in it. A reader's own choice still wins, and
+  picking System in their menu is now stored as itself, so it keeps following their system whatever the
+  brand's default; a reader who picked System before this release has nothing stored and gets the brand's
+  default until they pick again. At `system`, the stock value, the page is unchanged. Migration 0054 is
+  expanding.
 - **siphon-pbx as an application server in an IMS core.** A call an S-CSCF hands over on ISC, from an
   address in `isc.trusted_sources` (`SIPHON_PBX_ISC_TRUSTED_SOURCES`), runs the flow of the organisation
   whose extension the `P-Served-User` is: a terminating call enters the flow for the user's own number or

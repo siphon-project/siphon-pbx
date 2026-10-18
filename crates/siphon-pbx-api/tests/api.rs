@@ -16388,6 +16388,69 @@ async fn the_corners_and_the_links_are_set_with_the_brand_and_a_link_that_runs_s
     test.finish().await.expect("cleanup");
 }
 
+#[tokio::test]
+async fn a_brands_default_theme_is_set_with_the_brand_and_opens_its_pages_in_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let mut elsewhere = operator.at("elsewhere.test");
+    let page = |reply: &Reply| reply.body.as_str().unwrap_or_default().to_owned();
+    let stock_page = page(&office.get("/").await);
+    assert!(!stock_page.contains("data-theme"), "{stock_page}");
+
+    let mut brand = example_brand();
+    brand["default_theme"] = json!("light");
+    let saved = operator
+        .json("PUT", "/api/v1/operator/branding", brand.clone())
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["default_theme"], "light");
+    assert_eq!(
+        operator.get("/api/v1/operator/branding").await.body["default_theme"],
+        "light"
+    );
+    if siphon_pbx_api::ui_is_built() {
+        for site in [&mut office, &mut operator] {
+            let shell = page(&site.get("/").await);
+            assert!(shell.contains("data-theme=\"light\""), "{shell}");
+        }
+        // A host that is no site is never given the brand's default.
+        let nowhere = page(&elsewhere.get("/").await);
+        assert!(!nowhere.contains("data-theme"), "{nowhere}");
+    }
+
+    // A theme the release does not know is refused, and changes nothing.
+    let mut refused = brand.clone();
+    refused["default_theme"] = json!("auto");
+    assert_eq!(
+        operator
+            .json("PUT", "/api/v1/operator/branding", refused)
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        operator.get("/api/v1/operator/branding").await.body["default_theme"],
+        "light"
+    );
+
+    // Back to the system's, the page is the stock page again, attribute and all.
+    brand["default_theme"] = json!("system");
+    let back = operator
+        .json("PUT", "/api/v1/operator/branding", brand)
+        .await;
+    assert_eq!(back.body["default_theme"], "system");
+    let shell = page(&office.get("/").await);
+    assert!(!shell.contains("data-theme"), "{shell}");
+    // Recorded with the brand.
+    let audit = operator
+        .get("/api/v1/operator/audit")
+        .await
+        .body
+        .to_string();
+    assert!(audit.contains("branding.set"), "{audit}");
+    test.finish().await.expect("cleanup");
+}
+
 /// The status and the operator's branding as the web app reads them, pinned to
 /// `web/src/api/branding.fixture.json`: the app's tests read that same file, so the types the app is
 /// written against are the shape this server emits. Regenerate with SIPHON_PBX_WRITE_FIXTURES=1.
@@ -16398,6 +16461,7 @@ async fn the_brand_is_the_shape_the_web_app_reads() {
     // Every field set, so the app reads each in the shape it has when it is not empty.
     let mut brand = example_brand();
     brand["radius"] = json!("round");
+    brand["default_theme"] = json!("light");
     brand["support_url"] = json!("mailto:help@example.com");
     brand["docs_url"] = json!("https://docs.example.com/pbx");
     let saved = operator

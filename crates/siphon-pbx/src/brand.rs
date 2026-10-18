@@ -223,6 +223,10 @@ mod tests {
             report(&applied(&["accent", "logo_light"], false), Mode::Check),
             ["brand: would change (accent, logo_light)"]
         );
+        assert_eq!(
+            report(&applied(&["default_theme"], false), Mode::Write),
+            ["brand: changed (default_theme)"]
+        );
     }
 
     #[test]

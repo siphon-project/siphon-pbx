@@ -117,6 +117,7 @@ export function settingsOf(branding: BrandSettings): BrandSettings {
     sip_product: branding.sip_product,
     show_release: branding.show_release,
     radius: branding.radius,
+    default_theme: branding.default_theme,
     support_url: linkOf(branding.support_url),
     docs_url: linkOf(branding.docs_url),
   };

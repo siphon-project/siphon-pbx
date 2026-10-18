@@ -23,7 +23,9 @@
 //!   was, and each kind takes only its own types ([`AssetKind::allowed`]);
 //! - the support and documentation links are opened from the app, so they are `https:` (and, for support,
 //!   `mailto:`) and nothing that could run or travel in the clear;
-//! - the corner preset is one of three, each a fixed set of the stylesheet's radius tokens.
+//! - the corner preset is one of three, each a fixed set of the stylesheet's radius tokens;
+//! - the default theme is one of three, written onto a page's `<html>` as the theme attribute it already
+//!   takes, never as text of the operator's.
 
 use serde::{Deserialize, Serialize};
 use tokio_postgres::GenericClient;
@@ -215,6 +217,10 @@ pub struct BrandSettings {
     /// How round the corners are. Absent, as from a client written before it existed, is the stock corners.
     #[serde(default)]
     pub radius: Radius,
+    /// The theme a page opens in for a reader who has not chosen one. Absent, as from a client written
+    /// before it existed, is the system's own.
+    #[serde(default)]
+    pub default_theme: DefaultTheme,
     /// Where an organisation's people find help: `https:` or `mailto:`, or `None` (or empty) for no link.
     #[serde(default)]
     pub support_url: Option<String>,
@@ -235,6 +241,7 @@ impl BrandSettings {
             sip_product: DEFAULT_SIP_PRODUCT.to_owned(),
             show_release: true,
             radius: Radius::Default,
+            default_theme: DefaultTheme::System,
             support_url: None,
             docs_url: None,
         }
@@ -252,6 +259,7 @@ pub struct CheckedSettings {
     pub sip_product: String,
     pub show_release: bool,
     pub radius: Radius,
+    pub default_theme: DefaultTheme,
     pub support_url: Option<String>,
     pub docs_url: Option<String>,
 }
@@ -267,6 +275,7 @@ pub fn check(settings: &BrandSettings) -> std::result::Result<CheckedSettings, B
         sip_product: check_sip_product(&settings.sip_product)?,
         show_release: settings.show_release,
         radius: settings.radius,
+        default_theme: settings.default_theme,
         support_url: check_support_url(settings.support_url.as_deref())?,
         docs_url: check_docs_url(settings.docs_url.as_deref())?,
     })
@@ -313,6 +322,38 @@ impl Radius {
             Self::Default => ["3px", "7px", "10px", "12px"],
             Self::Round => ["6px", "14px", "20px", "24px"],
         }
+    }
+}
+
+/// The theme a page opens in for a reader who has not chosen one. The reader's own choice, kept in their
+/// browser, always wins over it; `System` is the stock brand's and writes nothing into the page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultTheme {
+    /// Whatever the reader's system prefers, as every page opened before this existed.
+    #[default]
+    System,
+    /// Light, whatever the system prefers.
+    Light,
+    /// Dark, whatever the system prefers.
+    Dark,
+}
+
+impl DefaultTheme {
+    /// What the column, the API and the page's `data-theme` attribute call it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// `value` as a default theme, or `None` for anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::System, Self::Light, Self::Dark]
+            .into_iter()
+            .find(|theme| theme.as_str() == value)
     }
 }
 
@@ -795,6 +836,8 @@ pub struct Brand {
     pub sip_product: String,
     pub show_release: bool,
     pub radius: Radius,
+    /// The theme a page opens in for a reader who has not chosen one.
+    pub default_theme: DefaultTheme,
     pub support_url: Option<String>,
     pub docs_url: Option<String>,
     /// The logo tile and favicon, or `None` for the stock one. The same as the `mark` among `assets`, kept
@@ -818,6 +861,7 @@ impl Brand {
             sip_product: DEFAULT_SIP_PRODUCT.to_owned(),
             show_release: true,
             radius: Radius::Default,
+            default_theme: DefaultTheme::System,
             support_url: None,
             docs_url: None,
             mark: None,
@@ -872,7 +916,7 @@ pub struct PublicBrand {
 
 const COLUMNS: &str =
     "product_name, accent, gradient_start, gradient_end, sip_product, show_release,
-    revision, accent_dark, radius, support_url, docs_url";
+    revision, accent_dark, radius, support_url, docs_url, default_theme";
 
 fn stored_colour(value: String) -> Result<Colour> {
     Colour::parse(&value).ok_or_else(|| Error::Corrupt {
@@ -898,6 +942,7 @@ fn stored_type(value: &str) -> Result<AssetType> {
 /// The brand in `row` (of [`COLUMNS`]), holding `assets`.
 fn from_row(row: &tokio_postgres::Row, mut assets: Vec<AssetSummary>) -> Result<Brand> {
     let radius: String = row.get(8);
+    let default_theme: String = row.get(11);
     assets.sort_by_key(|asset| asset.kind);
     Ok(Brand {
         product_name: row.get(0),
@@ -913,6 +958,10 @@ fn from_row(row: &tokio_postgres::Row, mut assets: Vec<AssetSummary>) -> Result<
         radius: Radius::parse(&radius).ok_or_else(|| Error::Corrupt {
             what: "brand radius",
             reason: format!("unknown preset {radius:?}"),
+        })?,
+        default_theme: DefaultTheme::parse(&default_theme).ok_or_else(|| Error::Corrupt {
+            what: "brand default theme",
+            reason: format!("unknown theme {default_theme:?}"),
         })?,
         support_url: row.get(9),
         docs_url: row.get(10),
@@ -1029,8 +1078,8 @@ async fn bump_revision(client: &impl GenericClient) -> Result<Brand> {
     from_row(&row, asset_summaries(client).await?)
 }
 
-/// Set the brand's name, colours, SIP product, whether the release shows, its corners and its links. Its
-/// files are left as they are.
+/// Set the brand's name, colours, SIP product, whether the release shows, its corners, its default theme
+/// and its links. Its files are left as they are.
 pub async fn save(
     database: &Database,
     by: &SessionOperator,
@@ -1057,7 +1106,7 @@ pub(crate) async fn store_settings(
             &format!(
                 "UPDATE branding SET product_name = $1, accent = $2, gradient_start = $3,
                      gradient_end = $4, sip_product = $5, show_release = $6, accent_dark = $7,
-                     radius = $8, support_url = $9, docs_url = $10,
+                     radius = $8, support_url = $9, docs_url = $10, default_theme = $11,
                      revision = revision + 1, updated_at = now()
                  RETURNING {COLUMNS}"
             ),
@@ -1072,6 +1121,7 @@ pub(crate) async fn store_settings(
                 &checked.radius.as_str(),
                 &checked.support_url,
                 &checked.docs_url,
+                &checked.default_theme.as_str(),
             ],
         )
         .await?;
@@ -1906,5 +1956,55 @@ mod tests {
             serde_json::from_value::<Radius>(serde_json::json!("pill")).is_err(),
             "only the three presets"
         );
+    }
+
+    #[test]
+    fn a_default_theme_is_one_of_three_and_absent_is_the_systems() {
+        let body: BrandSettings = serde_json::from_value(serde_json::json!({
+            "product_name": "Example Voice",
+            "accent": "#0f766e",
+            "gradient_start": "#14b8a6",
+            "gradient_end": "#0f766e",
+            "sip_product": "Example-Voice/1.0",
+            "show_release": true,
+        }))
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(body.default_theme, DefaultTheme::System);
+        assert_eq!(BrandSettings::stock().default_theme, DefaultTheme::System);
+        assert_eq!(Brand::stock().default_theme, DefaultTheme::System);
+        // The positive control: a body naming light reads as light, and survives the check.
+        let light: BrandSettings = serde_json::from_value(serde_json::json!({
+            "product_name": "Example Voice",
+            "accent": "#0f766e",
+            "gradient_start": "#14b8a6",
+            "gradient_end": "#0f766e",
+            "sip_product": "Example-Voice/1.0",
+            "show_release": true,
+            "default_theme": "light",
+        }))
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(light.default_theme, DefaultTheme::Light);
+        assert_eq!(
+            check(&light).map(|checked| checked.default_theme),
+            Ok(DefaultTheme::Light)
+        );
+        for theme in [
+            DefaultTheme::System,
+            DefaultTheme::Light,
+            DefaultTheme::Dark,
+        ] {
+            assert_eq!(DefaultTheme::parse(theme.as_str()), Some(theme));
+            assert_eq!(
+                serde_json::to_value(theme).unwrap_or_default(),
+                serde_json::json!(theme.as_str())
+            );
+        }
+        for refused in ["auto", "Light", "", "\"><script>"] {
+            assert_eq!(DefaultTheme::parse(refused), None, "{refused}");
+            assert!(
+                serde_json::from_value::<DefaultTheme>(serde_json::json!(refused)).is_err(),
+                "{refused}"
+            );
+        }
     }
 }

@@ -4,7 +4,15 @@ import { describe, expect, it } from "vitest";
 import { operatorBranding } from "../api/brandingFixture";
 import type { BrandAsset, Branding } from "../api/types";
 import { settingsOf } from "../brand";
-import { ASSET_FIELDS, BrandingForm, FONT_NOTE, SIP_PRODUCT_NOTE, previewOf } from "./Branding";
+import {
+  ASSET_FIELDS,
+  BrandingForm,
+  DEFAULT_THEME_CHOICES,
+  DEFAULT_THEME_NOTE,
+  FONT_NOTE,
+  SIP_PRODUCT_NOTE,
+  previewOf,
+} from "./Branding";
 
 // What the Rust server answered the operator's GET with (`the_brand_is_the_shape_the_web_app_reads`).
 const stored: Branding = operatorBranding;
@@ -133,6 +141,31 @@ describe("the images and fonts", () => {
     expect(markup).not.toContain("/api/v1/brand/font_body?r=2\" alt");
     expect(markup).toContain("font/woff2, 2.0 KiB");
     expect(markup.match(/>Remove<\/button>/g)).toHaveLength(3);
+  });
+});
+
+describe("the default theme", () => {
+  /** The default theme picker's markup alone, so a Light or Dark elsewhere on the page cannot answer for it. */
+  function picker(markup: string): string {
+    return markup.match(/<div class="seg" role="radiogroup" aria-label="Default theme">(.*?)<\/div>/)?.[1] ?? "";
+  }
+
+  it("offers system, light and dark with the stored one chosen, and says whom it leaves alone", () => {
+    const markup = form(stored);
+    expect(DEFAULT_THEME_CHOICES.map((choice) => choice.value)).toEqual(["system", "light", "dark"]);
+    // The server stored light (the fixture's brand sets it).
+    expect(picker(markup)).toMatch(/aria-checked="true" class="on">Light<\/button>/);
+    expect(picker(markup)).toMatch(/aria-checked="false">System<\/button>/);
+    expect(markup).toContain(DEFAULT_THEME_NOTE);
+    // The positive control: a brand stored at dark has dark chosen and light not.
+    const dark = picker(form({ ...stored, default_theme: "dark" }));
+    expect(dark).toMatch(/aria-checked="true" class="on">Dark<\/button>/);
+    expect(dark).toMatch(/aria-checked="false">Light<\/button>/);
+  });
+
+  it("is saved with the rest of the settings, and the stock brand's is the system's", () => {
+    expect(settingsOf({ ...stored, default_theme: "dark" }).default_theme).toBe("dark");
+    expect(stored.defaults.default_theme).toBe("system");
   });
 });
 
