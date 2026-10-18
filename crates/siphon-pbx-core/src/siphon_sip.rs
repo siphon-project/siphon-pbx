@@ -280,7 +280,7 @@ pub struct Telephony {
     pub sip_product: String,
     /// Whether this deployment is an application server in an IMS core: true when an S-CSCF is
     /// configured to hand calls over on ISC (`isc.trusted_sources`). It moves every B-leg from
-    /// [`HEADER_POLICY`] to [`ISC_HEADER_POLICY`], which keeps the IMS headers on the responses relayed
+    /// `HEADER_POLICY` to `ISC_HEADER_POLICY`, which keeps the IMS headers on the responses relayed
     /// back to the S-CSCF. False renders exactly the file a PBX with no S-CSCF always had.
     pub isc_application_server: bool,
 }
