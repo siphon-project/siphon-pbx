@@ -178,6 +178,19 @@ All notable changes to siphon-pbx are documented here. The format follows
   where the database's name resolves to nothing once the database is on the host's network, so the
   command could only fail with `cannot reach the database`. It now runs on the host's network with the
   same name mapping init-telephony has, and the telephony end-to-end run checks it in both shapes.
+- **`docker compose up` restarts siphon-sip only when its configuration changed.** siphon-sip depended on
+  init-telephony with `restart: true`, so Compose restarted it whenever that one-shot was recreated, which
+  is every deploy, since a new image recreates it. Every such restart dropped the registrations siphon-sip
+  holds in memory and every call in progress, even when the rendered `siphon.yaml` was byte for byte the
+  same. A new one-shot, `apply-telephony` (`siphon-pbx apply-telephony <dir>`), now compares the file's
+  last write with the running siphon-sip's start: a siphon-sip that started afterwards has read it and is
+  left alone, and one that started before is sent SIGTERM (what `docker stop` sends: it de-registers,
+  drains and exits) and brought back on the new file by its restart policy. `telephony-ready` waits for it.
+  To see and signal siphon-sip without a container runtime's socket, siphon-sip and apply-telephony share
+  the pause container's process namespace, and apply-telephony runs with no network, a read-only view of
+  the file and every capability dropped but `CAP_KILL`. A brand's new SIP product now reaches the wire
+  with a plain `docker compose up -d`. The first deploy of this change restarts siphon-sip once more,
+  because its own definition changed.
 - **An IMS application server's responses keep the IMS headers.** Every leg ran under
   `sip-trunk-edge@2026`, which strips each `P-*` from a response, so an answer relayed back to the S-CSCF
   lost the answering party (`P-Asserted-Identity`, for TIP/COLP), the terminating IOI

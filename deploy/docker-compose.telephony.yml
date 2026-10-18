@@ -81,8 +81,8 @@ services:
     restart: "no"
   # One-shot: writes siphon-sip's siphon.yaml onto a volume only siphon-sip mounts, readable by root
   # alone, because it carries the control token and the engine secret (siphon-sip reads secrets only
-  # literally or from its environment). Running it again rewrites the file only when
-  # SIPHON_PBX_SIP_ADDRESS has changed, and siphon-sip is then restarted to read it.
+  # literally or from its environment). Running it again rewrites the file only when what it would say
+  # has changed, and apply-telephony then restarts siphon-sip to read it.
   init-telephony:
     logging: *logging
     build:
@@ -214,10 +214,16 @@ services:
       nofile:
         soft: 65536
         hard: 65536
+    # In the pause container's process namespace, so apply-telephony can see this process and signal it
+    # (see that service). The pause process holds the namespace, so siphon-sip exiting does not end it.
+    pid: "service:telephony-net"
+    # No `restart: true` on init-telephony, deliberately. Compose restarts a dependent whenever that one-shot
+    # is recreated, which is every deploy (a new image recreates it) whether or not the file changed, and
+    # every such restart drops the registrations siphon-sip holds in memory and every call in progress.
+    # apply-telephony restarts it only when the file is newer than the process.
     depends_on:
       init-telephony:
         condition: service_completed_successfully
-        restart: true
       init-sip-tls:
         condition: service_completed_successfully
       telephony-net:
@@ -326,6 +332,39 @@ services:
       init-prompts:
         condition: service_completed_successfully
 
+  # One-shot: restarts siphon-sip when, and only when, it started before the siphon.yaml init-telephony
+  # rendered was last written, then waits until a siphon-sip that has read it is running. siphon-sip reads
+  # its configuration only when it starts and has no verb to read it again, so a changed file (a new SIP
+  # address, the brand's SIP product, the APIBAN key, the trunk networks the abuse controls exempt) needs a
+  # restart; an unchanged one does not, and gets none. Trunks themselves are not in the file: siphon-sip
+  # reads them from siphon-pbx over HTTP and follows a change with no restart at all.
+  #
+  # The restart is a SIGTERM, which is what `docker stop` sends: siphon-sip de-registers its trunks,
+  # drains, exits, and its restart policy brings it back on the new file. To send it this shares the pause
+  # container's process namespace with siphon-sip, with every capability dropped but CAP_KILL, no network
+  # and a read-only view of the file. Nothing here reaches a container runtime's socket.
+  apply-telephony:
+    logging: *logging
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: siphon-pbx:local
+    user: "0:0"
+    command: ["apply-telephony", "/siphon-sip"]
+    pid: "service:telephony-net"
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [KILL]
+    read_only: true
+    volumes:
+      - siphon-sip-config:/siphon-sip:ro
+    depends_on:
+      init-telephony:
+        condition: service_completed_successfully
+      siphon-sip:
+        condition: service_started
+    restart: "no"
+
   # One-shot: exits once siphon-sip, siphon-rtp and siphon-pbx all answer on their metrics listeners.
   # The engine's image has no shell to run a health check with, so siphon-pbx's image does the asking.
   telephony-ready:
@@ -349,6 +388,10 @@ services:
         condition: service_started
       siphon-pbx:
         condition: service_started
+      # So a siphon-sip restarted onto a new configuration is the one that answers, not the old one still
+      # draining.
+      apply-telephony:
+        condition: service_completed_successfully
     restart: "no"
 
   prometheus:

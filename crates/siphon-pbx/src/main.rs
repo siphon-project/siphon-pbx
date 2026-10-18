@@ -5,6 +5,8 @@
 //! siphon-pbx init-secrets [--key-owner <uid>] <dir>
 //!                                            create the secrets a compose stack needs, if missing
 //! siphon-pbx init-telephony <secrets> <dir>  write siphon-sip's configuration for the telephony stack
+//! siphon-pbx apply-telephony <dir>           restart siphon-sip if it started before <dir>/siphon.yaml
+//!                                            was written
 //! siphon-pbx probe [--wait <secs>] <url>...  wait until every http URL answers 200
 //! siphon-pbx reset-password --operator <email>
 //! siphon-pbx reset-password --organisation <hostname> <email>
@@ -32,6 +34,7 @@ mod recording_retention;
 mod reset;
 mod secrets;
 mod telephony;
+mod telephony_apply;
 mod voice_bot;
 
 /// The volume the media engine writes recordings onto and this process reads them from.
@@ -82,6 +85,9 @@ usage:
                                              create the compose stack's secrets in <dir> if missing,
                                              the master key owned by <uid> (default 10001)
   siphon-pbx init-telephony <secrets> <dir>  write siphon-sip's siphon.yaml into <dir>
+  siphon-pbx apply-telephony <dir>           restart the siphon-sip in this process namespace if it
+                                             started before <dir>/siphon.yaml was written, and wait
+                                             until one that has read it is running
   siphon-pbx probe [--wait <secs>] <url>...  wait until every http://<ip>:<port>/ URL answers 200
   siphon-pbx reset-password --operator <email>
   siphon-pbx reset-password --organisation <hostname> <email>
@@ -113,6 +119,7 @@ enum Command {
     Serve { config: Option<PathBuf> },
     InitSecrets { directory: PathBuf, key_owner: u32 },
     InitTelephony { secrets: PathBuf, config: PathBuf },
+    ApplyTelephony { config: PathBuf },
     Probe { wait: Duration, urls: Vec<String> },
     ResetPassword(reset::Account),
     BrandApply(brand::Apply),
@@ -145,6 +152,11 @@ fn parse(arguments: &[String]) -> Result<Command, String> {
             secrets: PathBuf::from(secrets),
             config: PathBuf::from(config),
         }),
+        [command, config] if command == "apply-telephony" && !config.starts_with('-') => {
+            Ok(Command::ApplyTelephony {
+                config: PathBuf::from(config),
+            })
+        }
         [command, rest @ ..] if command == "probe" => {
             let (wait, urls) = match rest {
                 [flag, seconds, urls @ ..] if flag == "--wait" => (
@@ -333,6 +345,35 @@ fn main() -> ExitCode {
                             println!("{} is up to date", path.display());
                         }
                     }
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::ApplyTelephony { config } => {
+            let sight = telephony_apply::Sight {
+                config_file: config.join(telephony::CONFIG_FILE),
+                proc: PathBuf::from("/proc"),
+            };
+            let file = sight.config_file.display().to_string();
+            match telephony_apply::apply(
+                &sight,
+                telephony_apply::terminate,
+                telephony_apply::RESTART_DEADLINE,
+            ) {
+                Ok(telephony_apply::Outcome::NotRunning) => {
+                    println!("siphon-sip is not running; it reads {file} when it starts");
+                    ExitCode::SUCCESS
+                }
+                Ok(telephony_apply::Outcome::Current) => {
+                    println!("siphon-sip has read {file}; left running");
+                    ExitCode::SUCCESS
+                }
+                Ok(telephony_apply::Outcome::Restarted) => {
+                    println!("siphon-sip started before {file} was written; restarted onto it");
                     ExitCode::SUCCESS
                 }
                 Err(message) => {
@@ -1010,6 +1051,12 @@ mod tests {
             Ok(Command::InitTelephony { .. })
         ));
         assert!(parse(&arguments(&["init-telephony", "/secrets"])).is_err());
+        assert!(matches!(
+            parse(&arguments(&["apply-telephony", "/siphon-sip"])),
+            Ok(Command::ApplyTelephony { .. })
+        ));
+        assert!(parse(&arguments(&["apply-telephony"])).is_err());
+        assert!(parse(&arguments(&["apply-telephony", "--now"])).is_err());
         assert!(matches!(
             parse(&arguments(&["--version"])),
             Ok(Command::Version)

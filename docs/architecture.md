@@ -956,12 +956,14 @@ cd deploy
 SIPHON_PBX_BRAND_DIR=/srv/brand SIPHON_PBX_BRAND_OPERATOR=operator@example.com \
   docker compose run --rm brand-apply
 # only when that printed the sip product line:
-docker compose up -d --force-recreate --no-deps init-telephony
-docker compose restart siphon-sip
+docker compose up -d
 ```
 
-`changed_when` reads the last line for `brand: changed`. Restarting siphon-sip drops its in-memory
-registrations until each phone refreshes, which is why it is done only when the SIP product changed.
+`changed_when` reads the last line for `brand: changed`. `up` renders siphon-sip's configuration again and
+restarts siphon-sip only because that file changed (`apply-telephony` restarts it when it started before the
+file was last written, and leaves it running otherwise), so running it when nothing changed costs nothing.
+Restarting siphon-sip drops its in-memory registrations until each phone refreshes, which is why it happens
+only when the SIP product changed.
 
 ## The voice bot the operator provides
 

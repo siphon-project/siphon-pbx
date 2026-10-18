@@ -127,10 +127,11 @@ That file also decides whether the voice runtime is deployed. When its `COMPOSE_
 `docker-compose.voice.yml`, the script builds the runtime image as well and ships it whenever the server
 does not already hold that build; when it does not, nothing about the runtime is built or copied.
 
-Two things it will tell you rather than let you find out later: the media engine publishes amd64 images
-only, so an arm64 host cannot run this stack; and starting restarts the SIP service even when only the
-application changed, because the configuration is re-rendered on every start, so phones re-register
-within a minute and calls in progress drop.
+It will tell you rather than let you find out later that the media engine publishes amd64 images only, so
+an arm64 host cannot run this stack. Starting re-renders the SIP service's configuration but restarts the
+SIP service only when that configuration changed (a new address, the brand's SIP product, the APIBAN key, a
+trunk's networks), since a restart drops the registrations it holds and the calls in progress. A deploy
+that changes only the application leaves it running.
 
 Rolling back is retagging the previous image and starting again, which the script prints when it
 finishes. A release that applied a database migration may need its dump restored as well, and the

@@ -82,6 +82,8 @@ services:
     image: $image
   telephony-ready:
     image: $image
+  apply-telephony:
+    image: $image
 EOF
 operator_cookies="$work/operator-cookies"
 office_cookies="$work/office-cookies"

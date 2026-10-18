@@ -383,6 +383,8 @@ $carrier_mapping
     image: $image
   voice-bot-apply:
     image: $image
+  apply-telephony:
+    image: $image
   voice-runtime:
     image: siphon-pbx-voice-runtime:$project
 EOF
@@ -833,7 +835,14 @@ compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 # Pulling is its own step so it has its own exit status, and deliberately not quiet: see the same
 # step in tls.sh for what --quiet-pull hid.
 compose pull --ignore-buildable || fail "could not pull the stack's images"
-compose up --detach --build
+# Built first and then started from what was built, the way a deploy starts a loaded image. `up --build`
+# builds the one image once per service that names it, and the image a container records as its own can
+# then be one of the earlier builds rather than the one the tag ended up on. Nothing shows until the next
+# `up`, which sees every such container as out of date and recreates it, siphon-pbx included: measured, and
+# not every time. The brand step below runs `up` again and asserts what it restarts, so it needs a stack
+# whose containers agree with their image.
+compose build || fail "could not build the stack's images"
+compose up --detach --no-build
 compose run --rm --no-deps telephony-ready || fail "the telephony stack did not come up"
 if [ "$host_network" = 1 ]; then
   # Bound, not published, so there is no mapping to look up.
@@ -1261,12 +1270,14 @@ options_server() {
 }
 
 # siphon-sip reads what it calls itself once, at start, from the file init-telephony renders, and has no
-# verb to be told it afterwards. So the brand is saved through the operator API the console uses, the file
-# is rendered again exactly as a deploy renders it, and siphon-sip restarted onto it — the operator's own
-# sequence, nothing faked. Placed straight after the step above restarts siphon-sip anyway, so it costs no
-# registration a later step relies on. The brand stays set for the rest of the run: the trunk step reads it
-# back off the REGISTER the carrier receives.
-step "a brand saved in the console is what siphon-sip calls itself on the wire, from the next render"
+# verb to be told it afterwards. So the brand is saved through the operator API the console uses and then
+# `docker compose up` is run again, exactly as a deploy runs it: init-telephony renders a different file,
+# and apply-telephony restarts siphon-sip because it started before that file was written. Nothing is
+# restarted by hand, so this is also the proof that a real change still reaches siphon-sip now that Compose
+# no longer restarts it on every `up`. Placed straight after the step above restarts siphon-sip anyway, so
+# it costs no registration a later step relies on. The brand stays set for the rest of the run: the trunk
+# step reads it back off the REGISTER the carrier receives.
+step "a brand saved in the console is what siphon-sip calls itself on the wire, from the next up"
 brand_product="Example-Voice/7.3 (e2e-$run)"
 # The stock name first, so the check below is seen to pass for the right value before it is seen to fail
 # for the wrong one.
@@ -1278,17 +1289,28 @@ branding_body="$(operator_call GET /operator/branding | jq -c --arg product "$br
   '{product_name, accent, gradient_start, gradient_end, show_release, sip_product: $product}')"
 saved_product="$(operator_call PUT /operator/branding "$branding_body" | jq -r '.sip_product')"
 [ "$saved_product" = "$brand_product" ] || fail "the brand was not saved: it reads \"$saved_product\""
-rendered="$(compose run --rm --no-deps -T init-telephony 2>&1)" || {
-  printf '%s\n' "$rendered" >&2
-  fail "init-telephony could not render siphon-sip's configuration again"
-}
-case "$rendered" in
-*"replaced "*) ;;
-*) fail "rendering again after a new brand did not replace siphon-sip's configuration: $rendered" ;;
-esac
+sip_started() { docker inspect --format '{{.State.StartedAt}}' "$(compose ps --quiet siphon-sip)"; }
 engine_connections="$(logged siphon-sip "siphon-rtp control connection established")"
 handshakes="$(logged siphon-pbx "control: handshake complete")"
-docker restart "$(compose ps --quiet siphon-sip)" >/dev/null
+started_before="$(sip_started)"
+upped="$(compose up --detach 2>&1)" || {
+  printf '%s\n' "$upped" >&2
+  fail "docker compose up failed after the brand changed"
+}
+# What the up recreated or restarted, for whoever reads a failure below.
+grep -E 'Recreat|Restart|Stopp' <<<"$upped" || true
+rendered="$(compose logs --no-color --no-log-prefix init-telephony | tail -n 1)"
+case "$rendered" in
+*"replaced "*) ;;
+*) fail "the up after a new brand did not replace siphon-sip's configuration: $rendered" ;;
+esac
+applied="$(compose logs --no-color --no-log-prefix apply-telephony | tail -n 1)"
+case "$applied" in
+*"restarted onto it"*) ;;
+*) fail "apply-telephony did not restart siphon-sip onto the new configuration: $applied" ;;
+esac
+[ "$(sip_started)" != "$started_before" ] ||
+  fail "siphon-sip was not restarted, though the configuration it reads changed"
 wait_for_logged siphon-sip "siphon-rtp control connection established" $((engine_connections + 1))
 wait_for_logged siphon-pbx "control: handshake complete" $((handshakes + 1))
 compose run --rm --no-deps telephony-ready || fail "the stack did not answer again after the rebrand"
@@ -1301,6 +1323,30 @@ options_server "$brand_product" 5074 || {
 if options_server "SIPhon PBX" 5074; then
   fail "siphon-sip still answers OPTIONS as the stock product after the rebrand"
 fi
+
+# And the other side: `up` again with nothing changed leaves siphon-sip running, its registrations and
+# calls with it. Beside the restart above, so a check that could not see a restart cannot pass here.
+step "docker compose up with nothing changed leaves siphon-sip running"
+started_before="$(sip_started)"
+upped="$(compose up --detach 2>&1)" || {
+  printf '%s\n' "$upped" >&2
+  fail "docker compose up failed with nothing changed"
+}
+if grep -E 'Recreat|Restart|Stopp' <<<"$upped"; then
+  fail "docker compose up recreated or restarted a container (above) with nothing changed"
+fi
+rendered="$(compose logs --no-color --no-log-prefix init-telephony | tail -n 1)"
+case "$rendered" in
+*"is up to date"*) ;;
+*) fail "an up with nothing changed did not find siphon-sip's configuration up to date: $rendered" ;;
+esac
+applied="$(compose logs --no-color --no-log-prefix apply-telephony | tail -n 1)"
+case "$applied" in
+*"left running"*) ;;
+*) fail "apply-telephony did not leave siphon-sip running with nothing changed: $applied" ;;
+esac
+[ "$(sip_started)" = "$started_before" ] ||
+  fail "siphon-sip restarted on an up that changed nothing"
 place_call +15550100 480 "e2e-480-after-rebrand-$run@example.invalid"
 
 # The brand one-shot is profiled out of `up`, so nothing else in this run starts it, and in the
