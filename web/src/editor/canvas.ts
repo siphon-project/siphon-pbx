@@ -1,11 +1,11 @@
-// The blocks React Flow draws, built afresh from the flow document whenever it changes: a drag moves
+// The blocks and cables React Flow draws, built afresh from the flow document whenever it changes: a drag moves
 // a block at every step, and selecting a block or simulating a call restyles them.
 //
 // Each block carries the size React Flow last measured for it. A node object React Flow has not seen
 // before, without a size, is a block to measure again: React Flow hides it and drops its cables until
 // its ResizeObserver reports, and Firefox reports a frame later, so every step of a drag would blink.
 
-import type { NodeChange, Node as RfNode } from "@xyflow/react";
+import type { NodeChange, Edge as RfEdge, Node as RfNode } from "@xyflow/react";
 import type { Issue } from "../api/types";
 import type { Directory } from "../directory";
 import type { Flow } from "../flow/model";
@@ -53,6 +53,26 @@ export function canvasNodes(flow: Flow, state: CanvasState): RfNode<BlockNodeDat
       connected: flow.edges.filter((edge) => edge.from === node.id).map((edge) => edge.port),
     },
   }));
+}
+
+/**
+ * The React Flow edge for every cable in the flow. A cable is named by the port it leaves from, which
+ * holds at most one. `selected` is the selected cable, if any: the cables are drawn from the document,
+ * so React Flow only knows a cable is selected, and Delete only removes it, if it is marked here.
+ * `taken` holds the cables the simulated call went along.
+ */
+export function canvasEdges(flow: Flow, state: { selected: string | null; taken: ReadonlySet<string> }): RfEdge[] {
+  return flow.edges.map((edge) => {
+    const key = `${edge.from}:${edge.port}`;
+    return {
+      id: key,
+      source: edge.from,
+      sourceHandle: edge.port,
+      target: edge.to,
+      selected: key === state.selected,
+      className: state.taken.has(key) ? "cable taken" : "cable",
+    };
+  });
 }
 
 /** Keeps each size React Flow reports, and forgets a block once React Flow removes it. */

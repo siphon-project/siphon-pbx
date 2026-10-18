@@ -131,6 +131,18 @@ All notable changes to siphon-pbx are documented here. The format follows
   that routes on `To` routed the wrong number. Each branch now names its own `To` (siphon-sip 1.13.0's
   per-target `to`). A desk-phone transfer to an outside number is not covered: siphon-sip's
   `accept_refer` takes no `to`.
+- **Deleting a cable in the flow editor deletes that cable.** A clicked cable never became selected,
+  because the cables were drawn from the document with no selection and React Flow's change to them was
+  not handled, while the block selected before it stayed selected, since letting go of a block was
+  ignored. Delete then removed that block and its cables, or nothing. The editor now follows which block
+  or cable is selected, one or the other, and marks a cable selected when it is.
+- **A flow is offered one entry block.** The palette listed Inbound number and Outbound call even when
+  the flow already started at one, so an inbound flow could gain an outbound block, which publishing
+  then refused. Once a flow has an entry block both are left out of the palette, and adding or dropping
+  one is refused.
+- **Emergency numbers and premium prefixes keep a typed comma or space.** Each keystroke read the list
+  into numbers and wrote them back into the field, which took away a separator before the next number
+  could be typed after it. The field now holds the text as typed, and the plan is read from it.
 - **An IMS application server's responses keep the IMS headers.** Every leg ran under
   `sip-trunk-edge@2026`, which strips each `P-*` from a response, so an answer relayed back to the S-CSCF
   lost the answering party (`P-Asserted-Identity`, for TIP/COLP), the terminating IOI

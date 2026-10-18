@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Issue } from "../api/types";
 import type { Directory } from "../directory";
 import type { Flow, FlowNode } from "../flow/model";
-import { BLOCK_WIDTH, type CanvasState, canvasNodes, rememberSizes, type Size } from "./canvas";
+import { BLOCK_WIDTH, type CanvasState, canvasEdges, canvasNodes, rememberSizes, type Size } from "./canvas";
 import { nodeSummary } from "./summary";
 
 const directory: Directory = {
@@ -108,6 +108,32 @@ describe("blocks on the canvas", () => {
     const nodes = canvasNodes(flow(), state({ path }));
     expect(nodes.map((node) => node.data.step)).toEqual([1, 2, undefined]);
     expect(nodes.map((node) => node.data.takenPorts)).toEqual([[], ["holiday"], []]);
+  });
+});
+
+describe("cables on the canvas", () => {
+  it("draws one cable per edge, named by the port it leaves from", () => {
+    const edges = canvasEdges(flow(), { selected: null, taken: new Set() });
+    expect(edges.map((edge) => [edge.id, edge.source, edge.sourceHandle, edge.target])).toEqual([
+      ["inbound:next", "inbound", "next", "hours"],
+      ["hours:inside", "hours", "inside", "bye"],
+      ["hours:holiday", "hours", "holiday", "bye"],
+    ]);
+  });
+
+  it("marks only the selected cable as selected, so Delete removes that cable and no other", () => {
+    const edges = canvasEdges(flow(), { selected: "hours:inside", taken: new Set() });
+    expect(edges.map((edge) => [edge.id, edge.selected])).toEqual([
+      ["inbound:next", false],
+      ["hours:inside", true],
+      ["hours:holiday", false],
+    ]);
+    expect(canvasEdges(flow(), { selected: null, taken: new Set() }).some((edge) => edge.selected)).toBe(false);
+  });
+
+  it("marks the cables the simulated call went along", () => {
+    const edges = canvasEdges(flow(), { selected: null, taken: new Set(["inbound:next"]) });
+    expect(edges.map((edge) => edge.className)).toEqual(["cable taken", "cable", "cable"]);
   });
 });
 

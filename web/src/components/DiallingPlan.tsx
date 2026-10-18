@@ -6,11 +6,12 @@ import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { NumberPlan } from "../api/types";
 import {
-  formatNumberList,
   NO_PLAN,
-  parseNumberList,
+  type PlanForm,
   planChanged,
+  planForm,
   planIsComplete,
+  typeList,
 } from "../dialling";
 import { Field } from "./Fields";
 import { Icon } from "./Icon";
@@ -18,7 +19,10 @@ import { toast, toastError } from "./Toasts";
 
 export function DiallingPlan() {
   const [stored, setStored] = useState<NumberPlan | null>(null);
-  const [form, setForm] = useState<NumberPlan>(NO_PLAN);
+  // The lists' text lives beside the plan, so a separator just typed is not taken away again.
+  const [editing, setEditing] = useState<PlanForm>(() => planForm(NO_PLAN));
+  const form = editing.plan;
+  const setForm = (plan: NumberPlan) => setEditing({ ...editing, plan });
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -26,7 +30,7 @@ export function DiallingPlan() {
     api.organisation.diallingPlan().then(
       (state) => {
         setStored(state.plan);
-        setForm(state.plan ?? NO_PLAN);
+        setEditing(planForm(state.plan ?? NO_PLAN));
         setLoaded(true);
       },
       (error) => {
@@ -44,7 +48,7 @@ export function DiallingPlan() {
     try {
       const state = await api.organisation.setDiallingPlan(form);
       setStored(state.plan);
-      setForm(state.plan ?? NO_PLAN);
+      setEditing(planForm(state.plan ?? NO_PLAN));
       toast("Dialling plan saved");
     } catch (error) {
       toastError(error);
@@ -58,7 +62,7 @@ export function DiallingPlan() {
     try {
       await api.organisation.setDiallingPlan(null);
       setStored(null);
-      setForm(NO_PLAN);
+      setEditing(planForm(NO_PLAN));
       toast("Dialling plan removed");
     } catch (error) {
       toastError(error);
@@ -117,21 +121,17 @@ export function DiallingPlan() {
       >
         <input
           className="input mono"
-          value={formatNumberList(form.emergency_numbers)}
+          value={editing.typed.emergency_numbers}
           placeholder="112, 911"
-          onChange={(event) =>
-            setForm({ ...form, emergency_numbers: parseNumberList(event.target.value) })
-          }
+          onChange={(event) => setEditing(typeList(editing, "emergency_numbers", event.target.value))}
         />
       </Field>
       <Field label="Premium prefixes" hint="Numbers at home that charge the caller a premium.">
         <input
           className="input mono"
-          value={formatNumberList(form.premium_prefixes)}
+          value={editing.typed.premium_prefixes}
           placeholder="90, 190"
-          onChange={(event) =>
-            setForm({ ...form, premium_prefixes: parseNumberList(event.target.value) })
-          }
+          onChange={(event) => setEditing(typeList(editing, "premium_prefixes", event.target.value))}
         />
       </Field>
       <div className="panel-foot">

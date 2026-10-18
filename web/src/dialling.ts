@@ -31,6 +31,35 @@ export function formatNumberList(values: string[]): string {
   return values.join(", ");
 }
 
+/** The plan's two lists, which are typed as text. */
+export type NumberList = "emergency_numbers" | "premium_prefixes";
+
+/**
+ * The form: the plan it would save, and each list as it was typed. The text is kept as typed rather
+ * than written back from the numbers read out of it, which would take away a comma or a space the
+ * moment it was typed, before the number after it.
+ */
+export interface PlanForm {
+  plan: NumberPlan;
+  typed: Record<NumberList, string>;
+}
+
+/** The form for a plan, as it starts when the plan is loaded or saved. */
+export function planForm(plan: NumberPlan): PlanForm {
+  return {
+    plan,
+    typed: {
+      emergency_numbers: formatNumberList(plan.emergency_numbers),
+      premium_prefixes: formatNumberList(plan.premium_prefixes),
+    },
+  };
+}
+
+/** The form after `text` is typed into one of its lists. */
+export function typeList(form: PlanForm, list: NumberList, text: string): PlanForm {
+  return { plan: { ...form.plan, [list]: parseNumberList(text) }, typed: { ...form.typed, [list]: text } };
+}
+
 /** Whether the form holds anything the stored plan does not. */
 export function planChanged(form: NumberPlan, stored: NumberPlan | null): boolean {
   const saved = stored ?? NO_PLAN;

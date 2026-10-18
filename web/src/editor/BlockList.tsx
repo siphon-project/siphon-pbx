@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
 import { type BlockInfo, CATALOGUE, FAMILY_NAMES, type Family, newBlock } from "../flow/catalogue";
-import { type BlockType, hasInput } from "../flow/model";
+import { type BlockType, type Flow, hasInput } from "../flow/model";
 
 /// The picker's size. Matches .block-picker in editor.css.
 const PICKER_WIDTH = 240;
@@ -12,16 +12,37 @@ const PICKER_HEIGHT = 340;
 /// How far the picker keeps from the edges of the canvas.
 const PICKER_MARGIN = 8;
 
+/** Whether a block of this type is where calls start, which nothing may lead to. */
+function isEntry(type: BlockType): boolean {
+  return !hasInput(newBlock(type, {}));
+}
+
+/** Whether the flow already has the block its calls start at. */
+export function hasEntry(flow: Flow): boolean {
+  return flow.nodes.some((node) => !hasInput(node.block));
+}
+
+/**
+ * Whether a block of this type may be added to the flow. A flow starts at exactly one entry block, so
+ * once it has one, inbound or outbound, a second is refused rather than left for publishing to find.
+ */
+export function mayAdd(flow: Flow, type: BlockType): boolean {
+  return !(isEntry(type) && hasEntry(flow));
+}
+
 /**
  * The catalogue's blocks whose name holds `search`, under their families in catalogue order. With
- * `withInput`, only the blocks a cable may lead to.
+ * `withInput`, only the blocks a cable may lead to; with `withoutEntry`, none of the entry blocks.
  */
-export function blockGroups(search: string, options: { withInput?: boolean } = {}): [Family, BlockInfo[]][] {
+export function blockGroups(
+  search: string,
+  options: { withInput?: boolean; withoutEntry?: boolean } = {},
+): [Family, BlockInfo[]][] {
   const wanted = search.toLowerCase();
   const groups = new Map<Family, BlockInfo[]>();
   for (const entry of CATALOGUE) {
     if (wanted && !entry.name.toLowerCase().includes(wanted)) continue;
-    if (options.withInput && !hasInput(newBlock(entry.type, {}))) continue;
+    if ((options.withInput || options.withoutEntry) && isEntry(entry.type)) continue;
     groups.set(entry.family, [...(groups.get(entry.family) ?? []), entry]);
   }
   return [...groups.entries()];
@@ -31,12 +52,15 @@ export function blockGroups(search: string, options: { withInput?: boolean } = {
 export function BlockList({
   onPick,
   withInput = false,
+  withoutEntry = false,
   draggable = false,
   autoFocus = false,
 }: {
   onPick: (type: BlockType) => void;
   /** Only the blocks a cable may lead to. */
   withInput?: boolean;
+  /** None of the entry blocks, for a flow that already has one. */
+  withoutEntry?: boolean;
   /** Whether a block can be dragged onto the canvas. */
   draggable?: boolean;
   autoFocus?: boolean;
@@ -57,7 +81,7 @@ export function BlockList({
         />
       </div>
       <div className="palette-list">
-        {blockGroups(search, { withInput }).map(([family, entries]) => (
+        {blockGroups(search, { withInput, withoutEntry }).map(([family, entries]) => (
           <div key={family}>
             <div className="palette-group">{FAMILY_NAMES[family]}</div>
             {entries.map((entry) => (

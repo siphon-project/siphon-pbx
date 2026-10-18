@@ -10,6 +10,7 @@ import {
   BackgroundVariant,
   type Connection,
   type Edge as FlowEdge,
+  type EdgeChange,
   type FinalConnectionState,
   type Node as RfNode,
   type NodeChange,
@@ -44,12 +45,13 @@ import { Link, navigate } from "../router";
 import { createAutosave, leave, warnWhileUnsaved } from "./autosave";
 import { BlockForm } from "./BlockForm";
 import { CopilotPanel } from "./CopilotPanel";
-import { BlockList, BlockPicker } from "./BlockList";
+import { BlockList, BlockPicker, hasEntry, mayAdd } from "./BlockList";
 import { BlockNode, type BlockNodeData } from "./BlockNode";
 import { type CableEnd, looseCable, placeBlock, replaceBlock, wire } from "./cables";
-import { canvasNodes, INPUT_JACK_TOP, rememberSizes, type Size } from "./canvas";
+import { canvasEdges, canvasNodes, INPUT_JACK_TOP, rememberSizes, type Size } from "./canvas";
 import { pickResource } from "./drawer";
 import { tidy } from "./layout";
+import { afterBlockChanges, afterCableChanges, type CanvasSelection, NOTHING_SELECTED } from "./selection";
 import { endSessionSavingFirst } from "./signOut";
 import { SimulationPanel } from "./SimulationPanel";
 
@@ -109,7 +111,10 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
   const { unsaved, saving, conflict } = useSyncExternalStore(autosave.subscribe, autosave.status);
   // Where Back was going when the change could not be saved first.
   const [leavingUnsaved, setLeavingUnsaved] = useState<string | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selection, setSelection] = useState<CanvasSelection>(NOTHING_SELECTED);
+  const selected = selection.block;
+  // Picking a block from anywhere but the canvas, or clicking empty canvas, lets go of any cable too.
+  const setSelected = useCallback((block: string | null) => setSelection({ block, cable: null }), []);
   const [tab, setTab] = useState<Tab>("block");
   const [simulating, setSimulating] = useState(false);
   const [simulation, setSimulation] = useState<Simulation | null>(null);
@@ -252,23 +257,18 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
     [flow, directory, issuesByNode, selected, path],
   );
 
-  const rfEdges: FlowEdge[] = useMemo(() => {
-    if (!flow) return [];
-    return flow.edges.map((edge) => {
-      const key = `${edge.from}:${edge.port}`;
-      return {
-        id: key,
-        source: edge.from,
-        sourceHandle: edge.port,
-        target: edge.to,
-        className: path.edges.has(key) ? "cable taken" : "cable",
-      };
-    });
-  }, [flow, path]);
+  const rfEdges = useMemo(
+    () => (flow ? canvasEdges(flow, { selected: selection.cable, taken: path.edges }) : []),
+    [flow, selection.cable, path],
+  );
 
   const onNodesChange = useCallback(
     (changes: NodeChange<RfNode<BlockNodeData>>[]) => {
       rememberSizes(sizes.current, changes);
+      // Letting go of a block counts as much as selecting one: a block left selected after a cable is
+      // clicked is the block Delete would take instead of the cable.
+      setSelection((current) => afterBlockChanges(current, changes));
+      if (changes.some((item) => item.type === "select" && item.selected)) setTab("block");
       if (!flow) return;
       let moved = false;
       let next = flow;
@@ -277,19 +277,20 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
           moved = true;
           const position = item.position;
           next = { ...next, nodes: next.nodes.map((node) => (node.id === item.id ? { ...node, position } : node)) };
-        } else if (item.type === "select" && item.selected) {
-          setSelected(item.id);
-          setTab("block");
         } else if (item.type === "remove") {
           next = removeNode(next, item.id);
-          if (selected === item.id) setSelected(null);
           moved = true;
         }
       }
       if (moved) change(next, { remember: false });
     },
-    [flow, change, selected],
+    [flow, change],
   );
+
+  // Only the selection is followed here; a deleted cable leaves the document through onEdgesDelete.
+  const onEdgesChange = useCallback((changes: EdgeChange[]) => {
+    setSelection((current) => afterCableChanges(current, changes));
+  }, []);
 
   const onConnect = useCallback(
     (connection: Connection) => {
@@ -311,6 +312,11 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
   const addBlock = useCallback(
     async (type: BlockType, at?: { x: number; y: number }, from?: CableEnd) => {
       if (!flow) return;
+      // The palette offers no second entry block, but one can still be dragged in from another tab's.
+      if (!mayAdd(drawn.current ?? flow, type)) {
+        toast("This flow already has the block its calls start at", { error: true });
+        return;
+      }
       // An override block makes its own override first; if that fails, no block is added without one.
       let toggle: string | undefined;
       if (type === "override") {
@@ -517,7 +523,7 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
       ) : null}
 
       <aside className="palette">
-        <BlockList draggable onPick={(type) => void addBlock(type)} />
+        <BlockList draggable withoutEntry={hasEntry(flow)} onPick={(type) => void addBlock(type)} />
       </aside>
 
       <div className="canvas" ref={canvasElement} onDrop={onDrop} onDragOver={(event) => event.preventDefault()}>
@@ -526,6 +532,7 @@ function Editor({ id, account, banner }: { id: string; account: Account | null; 
           edges={rfEdges}
           nodeTypes={nodeTypes}
           onNodesChange={onNodesChange}
+          onEdgesChange={onEdgesChange}
           onEdgesDelete={onEdgesDelete}
           onConnect={onConnect}
           onConnectEnd={onConnectEnd}
